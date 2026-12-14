@@ -1,0 +1,22 @@
+[package]
+name = "terminal-intelligence"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+description = "Track revisioned shell, program, progress and attention signals from terminal events"
+repository = "https://github.com/reyamira/terminal-intelligence"
+keywords = ["terminal", "shell", "osc", "progress", "status"]
+categories = ["command-line-interface", "data-structures"]
+include = ["src/**", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+
+[features]
+schema = ["dep:schemars"]
+
+[dependencies]
+base64 = "0.22.1"
+schemars = { version = "1.2.3", optional = true }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
