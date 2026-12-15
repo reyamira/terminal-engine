@@ -103,6 +103,35 @@ impl Session {
         self.id
     }
 
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn with_terminal<R>(
+        &self,
+        visitor: impl FnOnce(&Terminal<'_, '_>) -> Result<R>,
+    ) -> Result<R> {
+        self.check_reply()?;
+        visitor(&self.terminal)
+    }
+
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn accessibility_select_native(
+        &mut self,
+        revision: u64,
+        selection: Option<crate::accessibility::NativeSelection>,
+    ) -> Result<()> {
+        if self.revision != revision {
+            return Err(crate::Error::new(
+                crate::ErrorKind::Rejected,
+                "stale accessibility revision",
+            ));
+        }
+        self.check_reply()?;
+        crate::accessibility::set_native_selection(&self.terminal, selection)?;
+        self.force_frame = true;
+        self.changed();
+        self.refresh()?;
+        Ok(())
+    }
+
     /// The observed process outcome. Output may still be pending after termination.
     pub fn termination(&self) -> Option<crate::ProcessTermination> {
         self.outbound.termination()

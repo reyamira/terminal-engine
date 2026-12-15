@@ -1,0 +1,229 @@
+use super::*;
+use crate::{SelectionInput, SessionOptions, Theme};
+
+fn renderer() -> Renderer {
+    Renderer {
+        options: RenderOptions {
+            padding: 2,
+            ..Default::default()
+        },
+        fonts: usvg::FontdbResolver::default(),
+    }
+}
+
+fn session() -> Session {
+    let mut session = Session::replay(SessionOptions {
+        columns: 6,
+        rows: 2,
+        cell_width: 10,
+        cell_height: 22,
+        shell_integration: false,
+        ..Default::default()
+    })
+    .unwrap();
+    session
+        .set_theme(&Theme {
+            background: Some(0x102030),
+            ..Default::default()
+        })
+        .unwrap();
+    session
+}
+
+fn pixel(screenshot: &Screenshot, x: u32, y: u32) -> &[u8] {
+    let start = ((y * screenshot.width() + x) * 4) as usize;
+    &screenshot.rgba()[start..start + 4]
+}
+
+#[test]
+fn native_colors_selection_cursor_and_png_round_trip() {
+    let renderer = renderer();
+    let mut session = session();
+    session
+        .feed(b"\x1b[48;2;201;32;48m \x1b[0m\x1b[?25l")
+        .unwrap();
+    let mut view = session.view().unwrap();
+    view.select(SelectionInput {
+        kind: "range".into(),
+        column: 2,
+        row: 0,
+        end_column: Some(2),
+        end_row: Some(0),
+        rectangle: false,
+    })
+    .unwrap();
+    let image = renderer.render_view(&mut view).unwrap();
+    assert_eq!((image.width(), image.height()), (64, 48));
+    assert_eq!(pixel(&image, 0, 0), &[16, 32, 48, 255]);
+    assert_eq!(pixel(&image, 5, 5), &[201, 32, 48, 255]);
+    assert_eq!(pixel(&image, 25, 5), &[54, 79, 115, 255]);
+    assert_eq!(
+        pixel(&renderer.render_session(&mut session).unwrap(), 25, 5),
+        &[16, 32, 48, 255]
+    );
+    assert!(image.rgba().chunks_exact(4).all(|pixel| pixel[3] == 255));
+    let decoded = tiny_skia::Pixmap::decode_png(&image.png().unwrap()).unwrap();
+    assert_eq!(decoded.data(), image.rgba());
+    session.feed(b"\x1b[2;2H\x1b[2 q\x1b[?25h").unwrap();
+    assert_eq!(
+        pixel(&renderer.render_session(&mut session).unwrap(), 15, 25),
+        &[224, 230, 240, 255]
+    );
+}
+
+#[test]
+fn native_unicode_widths_preserve_cell_geometry() {
+    let renderer = renderer();
+    let mut session = session();
+    session
+        .feed("\x1b[48;2;9;80;160m界e\u{301}\x1b[0m\x1b[?25l".as_bytes())
+        .unwrap();
+    let frame = session.frame().unwrap();
+    assert_eq!(frame.lines[0].cells[0].width, 2);
+    assert_eq!(frame.lines[0].cells[1].width, 0);
+    assert_eq!(frame.lines[0].cells[2].text, "e\u{301}");
+    let image = renderer.render_session(&mut session).unwrap();
+    for x in [5, 15, 25] {
+        assert_eq!(pixel(&image, x, 5), &[9, 80, 160, 255]);
+    }
+    assert_eq!(pixel(&image, 35, 5), &[16, 32, 48, 255]);
+}
+
+#[test]
+fn kitty_placements_survive_independent_view_and_crop() {
+    let renderer = renderer();
+    let mut session = session();
+    let pixels = STANDARD.encode([255, 0, 0, 255, 0, 255, 0, 255]);
+    session
+        .feed(format!("\x1b_Ga=T,f=32,s=2,v=1,c=2,r=1;{pixels}\x1b\\\x1b[?25l").as_bytes())
+        .unwrap();
+    let mut view = session.view().unwrap();
+    let image = renderer.render_view(&mut view).unwrap();
+    let left = pixel(&image, 4, 10);
+    let right = pixel(&image, 19, 10);
+    assert!(left[0] > 200 && left[1] < 50, "{left:?}");
+    assert!(right[1] > 200 && right[0] < 50, "{right:?}");
+    assert_eq!(
+        image.rgba(),
+        renderer.render_session(&mut session).unwrap().rgba()
+    );
+    let mut frame = Frame {
+        columns: 1,
+        rows: 1,
+        ..Default::default()
+    };
+    assert!(renderer.render_frame(&frame).is_ok());
+    frame.placements.push(crate::ImagePlacement {
+        generation: 0,
+        image_id: 1,
+        placement_id: 0,
+        layer: "above_text",
+        z: 0,
+        column: 0,
+        row: 0,
+        offset_x: 0,
+        offset_y: 0,
+        width: 10,
+        height: 22,
+        source_x: 1,
+        source_y: 0,
+        source_width: 1,
+        source_height: 1,
+    });
+    let scene = svg::scene(&frame, renderer.options()).unwrap();
+    let crop = renderer
+        .finish(scene, |id| {
+            renderer.image(ImageResource {
+                id,
+                width: 2,
+                height: 1,
+                format: "rgba",
+                pixels: &[255, 0, 0, 255, 0, 255, 0, 255],
+                generation: 0,
+            })
+        })
+        .unwrap();
+    let cropped = pixel(&crop, 7, 12);
+    assert!(cropped[1] > 240 && cropped[0] < 15, "{cropped:?}");
+    frame.background = 0x102030;
+    frame.placements[0].source_x = 0;
+    let translucent = renderer
+        .finish(svg::scene(&frame, renderer.options()).unwrap(), |id| {
+            renderer.image(ImageResource {
+                id,
+                width: 1,
+                height: 1,
+                format: "rgba",
+                pixels: &[255, 0, 0, 128],
+                generation: 0,
+            })
+        })
+        .unwrap();
+    let blended = pixel(&translucent, 7, 12);
+    assert!(
+        blended[0].abs_diff(136) <= 1
+            && blended[1].abs_diff(16) <= 1
+            && blended[2].abs_diff(24) <= 1
+            && blended[3] == 255,
+        "{blended:?}"
+    );
+}
+
+#[test]
+fn invalid_geometry_and_allocation_limits_fail_before_rendering() {
+    assert!(
+        Renderer::new(RenderOptions {
+            font_size: f32::NAN,
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        Renderer::new(RenderOptions {
+            cell_width: 0,
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        Renderer::new(RenderOptions {
+            load_system_fonts: false,
+            ..Default::default()
+        })
+        .is_err()
+    );
+    let mut renderer = renderer();
+    renderer.options.max_pixels = 1;
+    let error = renderer
+        .render_frame(&Frame {
+            columns: 6,
+            rows: 2,
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    let error = renderer
+        .render_frame(&Frame {
+            columns: u32::MAX,
+            rows: u32::MAX,
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    renderer.options.max_pixels = 1024;
+    renderer.options.max_svg_bytes = 1;
+    assert_eq!(
+        renderer
+            .render_frame(&Frame {
+                columns: 1,
+                rows: 1,
+                ..Default::default()
+            })
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+}

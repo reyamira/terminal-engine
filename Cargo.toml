@@ -21,6 +21,8 @@ shared-io = ["transport-experiment"]
 transport-experiment = ["pty", "dep:mio"]
 png = ["session", "libghostty-vt/auto-png"]
 schema = ["dep:schemars"]
+accessibility = ["session", "dep:accesskit"]
+headless = ["session", "dep:resvg"]
 automation = ["session", "dep:similar"]
 recording = ["session", "dep:asciicast-rs"]
 recognition = ["session", "dep:regex", "dep:linkify"]
@@ -28,6 +30,8 @@ persistence = ["session", "dep:flate2", "dep:sha2"]
 gpu-experiment = ["png", "dep:libc", "libghostty-vt/offscreen"]
 
 [dependencies]
+accesskit = { version = "0.25.2", optional = true }
+resvg = { version = "0.51.0", optional = true }
 similar = { version = "2", optional = true }
 asciicast-rs = { version = "0.4.4", optional = true, default-features = false }
 base64 = "0.22.1"
@@ -67,6 +71,10 @@ required-features = ["session"]
 [[example]]
 name = "ingest"
 required-features = ["session"]
+
+[[example]]
+name = "headless"
+required-features = ["headless"]
 
 [[example]]
 name = "gpu"

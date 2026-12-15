@@ -99,6 +99,37 @@ impl View {
         self.source
     }
 
+    #[cfg(any(feature = "accessibility", feature = "headless"))]
+    pub(crate) fn with_terminal<R>(
+        &self,
+        visitor: impl FnOnce(&libghostty_vt::Terminal<'_, '_>) -> Result<R>,
+    ) -> Result<R> {
+        let replica = self.replica.borrow();
+        replica.check()?;
+        visitor(&replica.terminal)
+    }
+
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn accessibility_select_native(
+        &mut self,
+        revision: u64,
+        selection: Option<crate::accessibility::NativeSelection>,
+    ) -> Result<()> {
+        if self.revision() != revision {
+            return Err(crate::Error::new(
+                crate::ErrorKind::Rejected,
+                "stale accessibility revision",
+            ));
+        }
+        self.detach()?;
+        let mut replica = self.replica.borrow_mut();
+        replica.check()?;
+        crate::accessibility::set_native_selection(&replica.terminal, selection)?;
+        replica.force_frame = true;
+        replica.changed();
+        Ok(())
+    }
+
     /// Rebind atomically, clearing all old content and observer state on success.
     /// Failure leaves the old source and its identity unchanged.
     pub fn bind(&mut self, session: &Session) -> Result<()> {

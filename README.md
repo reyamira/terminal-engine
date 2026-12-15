@@ -24,6 +24,8 @@ The default build enables `shared-io` (including `pty`), `png` and `schema`. Dis
 | `session` | Ghostty, attached and replay sessions, scheduling, views, frame deltas and Kitty graphics. |
 | `pty` | Adds local process ownership and shell integration to `session`. Uses dedicated workers without `shared-io`. |
 | `png` | Adds automatic PNG decoding to `session`. |
+| `accessibility` | Adds screen-reader text and semantic navigation to `session`. |
+| `headless` | Renders terminal screenshots on the CPU without a display server or GPU. |
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
 | `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |
 | `recognition` | Adds content detection for text and terminal cells to `session`. |
@@ -180,6 +182,23 @@ starts a search; `review_follow_live` returns to the live viewport.
 
 Set explicit scrollback, image and event limits for untrusted streams. By default, scrollback and images have no configured cap and the event journal uses an anonymous file. `event_retention: Some(0)` disables journal retention without disabling intelligence. Event payloads and snapshots can contain sensitive text.
 
+### Accessibility and headless screenshots
+
+With `accessibility`, use `accessibility::AccessibilitySnapshot::from_session`
+or `from_view` to inspect the visible viewport. Navigate logical lines and
+native prompt, command and output regions. Shell regions depend on OSC 133
+markers, not guesses about prompt text. Refresh positions after a revision
+change. Keep one `AccessKitTree` per observer. Forward its updates to the
+host's platform adapter and translate selection requests with `selection_action`.
+The host owns window focus and platform accessibility registration.
+
+With `headless`, reuse `headless::Renderer` across captures. `render_session`
+and `render_view` return a screenshot with RGBA pixels and PNG export.
+Supply font files through `RenderOptions` for machines without system fonts.
+Match the renderer and terminal cell sizes for image alignment. The example
+writes `target/headless.png`. Screenshots and accessibility trees can reveal
+sensitive terminal output.
+
 ### Commands, observations and updates
 
 Shell integration emits OSC 133 markers. `Session::command_history()` borrows up to 256 commands and 256 primary prompts. Command IDs are session-local. `last_failure()` uses only explicit nonzero exit codes. `duration()` requires both start and end markers. Replay timing measures delivery, not the original process. Use `Intelligence::apply_at` for externally timed events.
@@ -273,6 +292,7 @@ Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0
 ```sh
 cargo run -p terminal-engine --example replay
 cargo run -p terminal-engine --example live
+cargo run -p terminal-engine --no-default-features --features headless --example headless
 cargo run --release --locked -p terminal-engine --features recording,recognition,persistence,automation --example ingest
 cargo run --release --locked -p terminal-engine --features transport-experiment --example pty_scale -- dedicated 32
 cargo run --release --locked -p terminal-engine --features transport-experiment --example pty_scale -- integrated 32

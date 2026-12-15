@@ -15,11 +15,15 @@
 //! # Ok::<(), terminal_engine::Error>(())
 //! ```
 
+#[cfg(feature = "accessibility")]
+pub mod accessibility;
 #[cfg(feature = "automation")]
 pub mod automation;
 #[cfg(feature = "session")]
 mod delta;
 mod error;
+#[cfg(feature = "headless")]
+pub mod headless;
 #[cfg(feature = "session")]
 mod images;
 #[cfg(feature = "session")]
