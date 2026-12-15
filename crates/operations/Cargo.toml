@@ -1,0 +1,17 @@
+[package]
+name = "terminal-engine-operations"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+terminal-engine = { path = "../..", features = ["automation"] }
+opcon = { version = "=0.4.0", features = ["clap"] }
+rmcp = { version = "3.14", features = ["transport-io"] }
+clap = "4.5"
+schemars = "=1.2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "signal"] }
+tokio-util = "0.7"
+shlex = "1"

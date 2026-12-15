@@ -1,0 +1,21 @@
+[package]
+name = "terminal-engine-bindings"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[dependencies]
+terminal-engine = { path = "../..", features = ["automation"] }
+uniffi = { version = "0.30", default-features = false }
+thiserror = "2"
+
+[[bin]]
+name = "terminal-engine-bindgen"
+path = "src/bin/bindgen.rs"
+required-features = ["bindgen"]

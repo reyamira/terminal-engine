@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/native/libghostty-vt", "crates/native/libghostty-vt-sys"]
+members = ["crates/native/libghostty-vt", "crates/native/libghostty-vt-sys", "crates/bindings", "crates/operations"]
 default-members = ["."]
 
 [package]

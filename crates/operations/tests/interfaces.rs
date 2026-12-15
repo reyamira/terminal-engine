@@ -1,0 +1,245 @@
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
+
+struct Process {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: mpsc::Receiver<Value>,
+}
+
+impl Process {
+    fn new(arguments: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_terminal-engine-operations"))
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, output) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let line = line.unwrap();
+                let value = serde_json::from_str(&line).expect("JSON-only stdout");
+                if sender.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            input,
+            output,
+        }
+    }
+
+    fn send(&mut self, value: Value) {
+        self.line(value);
+    }
+
+    fn line(&mut self, line: impl std::fmt::Display) {
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{line}").unwrap();
+        input.flush().unwrap();
+    }
+
+    fn read(&self) -> Value {
+        self.output
+            .recv_timeout(Duration::from_secs(3))
+            .expect("bounded process response")
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        self.send(json!({"tool":tool,"arguments":arguments}));
+        let result = self.read();
+        assert_eq!(result["ok"], true, "{result}");
+        result["result"].clone()
+    }
+
+    fn initialize(&mut self) {
+        self.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"operations-check","version":"1"}
+        }}));
+        let result = self.read();
+        assert_eq!(result["id"], 1);
+        assert!(result.get("error").is_none(), "{result}");
+        self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    }
+
+    fn rpc(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        let result = self.read();
+        assert_eq!(result["id"], id, "{result}");
+        assert!(result.get("error").is_none(), "{result}");
+        result["result"].clone()
+    }
+
+    fn tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        let result = self.rpc(id, "tools/call", json!({"name":name,"arguments":arguments}));
+        assert_ne!(result["isError"], true, "{result}");
+        result["structuredContent"].clone()
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn cli_batch_runs_all_six_operations() {
+    let mut process = Process::new(&["--allow-control", "batch"]);
+    let spawned = process.call("spawn", json!({"executable":"/bin/sh","args":["-c","read value; printf 'cli:%s\\n' \"$value\"; read hold"]}));
+    let id = spawned["session"]["id"].clone();
+    process.call("send", json!({"text":"ready\n"}));
+    let matched = process.call(
+        "wait",
+        json!({"condition":{"kind":"visible_text","text":"cli:ready"},"timeout_ms":2000}),
+    );
+    assert!(
+        matched["visible_text"]
+            .as_str()
+            .unwrap()
+            .contains("cli:ready")
+    );
+    let resized = process.call("resize", json!({"session":id,"columns":92,"rows":32}));
+    assert_eq!(resized["session"]["columns"], 92);
+    let observed = process.call("observe", json!({}));
+    assert_eq!(observed["session"]["rows"], 32);
+    let terminated = process.call("terminate", json!({}));
+    assert_eq!(terminated["session_id"], id);
+    #[cfg(target_os = "linux")]
+    assert!(
+        !std::path::Path::new(&format!(
+            "/proc/{}",
+            spawned["session"]["pid"].as_u64().unwrap()
+        ))
+        .exists()
+    );
+    drop(process.input.take());
+    assert!(process.child.wait().unwrap().success());
+}
+
+#[test]
+fn cli_repl_preserves_sessions_and_closes_them_on_quit() {
+    let mut process = Process::new(&["--allow-control", "repl"]);
+    process.line("spawn --executable /bin/sh --args '[\"-c\",\"printf repl-ready; read hold\"]'");
+    let spawned = process.read();
+    assert_eq!(spawned["ok"], true, "{spawned}");
+    let id = spawned["result"]["session"]["id"].clone();
+    process.line(
+        "wait --condition '{\"kind\":\"visible_text\",\"text\":\"repl-ready\"}' --timeout-ms 2000",
+    );
+    let matched = process.read();
+    assert_eq!(matched["ok"], true, "{matched}");
+    assert!(
+        matched["result"]["visible_text"]
+            .as_str()
+            .unwrap()
+            .contains("repl-ready")
+    );
+    process.line("observe");
+    let observed = process.read();
+    assert_eq!(observed["result"]["session"]["id"], id);
+    process.line("quit");
+    drop(process.input.take());
+    assert!(matches!(
+        process.output.recv_timeout(Duration::from_secs(3)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(process.child.wait().unwrap().success());
+    #[cfg(target_os = "linux")]
+    assert!(
+        !std::path::Path::new(&format!(
+            "/proc/{}",
+            spawned["result"]["session"]["pid"].as_u64().unwrap()
+        ))
+        .exists()
+    );
+}
+
+#[test]
+fn cli_and_mcp_enforce_host_permissions() {
+    let mut cli = Process::new(&["batch"]);
+    cli.send(json!({"tool":"spawn","arguments":{"executable":"/bin/sh"}}));
+    assert_eq!(cli.read()["error"]["code"], "permission_denied");
+    let mut mcp = Process::new(&["mcp"]);
+    mcp.initialize();
+    let result = mcp.rpc(
+        2,
+        "tools/call",
+        json!({"name":"spawn","arguments":{"program":"/bin/sh"}}),
+    );
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["code"], "permission_denied");
+}
+
+#[test]
+fn mcp_stdio_runs_operations_and_cancels_wait() {
+    let mut process = Process::new(&["--allow-control", "mcp"]);
+    process.initialize();
+    let tools = process.rpc(2, "tools/list", json!({}));
+    let observe = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "observe")
+        .unwrap();
+    assert!(observe["inputSchema"]["properties"].get("id").is_some());
+    assert!(
+        observe["inputSchema"]["properties"]
+            .get("session")
+            .is_none()
+    );
+    let spawned = process.tool(3, "spawn", json!({"program":"/bin/sh","args":["-c","read value; printf 'mcp:%s\\n' \"$value\"; read hold"]}));
+    let id = spawned["session"]["id"].clone();
+    process.send(
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait","arguments":{
+            "id":id,"condition":{"kind":"visible_text","text":"never-produced"},"timeout_ms":30_000
+        }}}),
+    );
+    let resized = process.tool(5, "resize", json!({"id":id,"columns":93,"rows":33}));
+    assert_eq!(resized["session"]["columns"], 93);
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4,"reason":"focused check"}}));
+    // rmcp may finish or suppress the cancelled response. Accept neither as a later request's response.
+    process.send(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"observe","arguments":{"id":id}}}));
+    loop {
+        let response = process.read();
+        if response["id"] == 4 {
+            if let Some(code) = response.pointer("/result/structuredContent/code") {
+                assert_eq!(code, "cancelled");
+            }
+            continue;
+        }
+        assert_eq!(response["id"], 6, "{response}");
+        assert_eq!(
+            response["result"]["structuredContent"]["session"]["rows"],
+            33
+        );
+        break;
+    }
+    process.tool(7, "send", json!({"id":id,"text":"ready\n"}));
+    let matched = process.tool(
+        8,
+        "wait",
+        json!({"id":id,"condition":{"kind":"visible_text","text":"mcp:ready"},"timeout_ms":2000}),
+    );
+    assert!(
+        matched["visible_text"]
+            .as_str()
+            .unwrap()
+            .contains("mcp:ready")
+    );
+    let terminated = process.tool(9, "terminate", json!({"id":id}));
+    assert_eq!(terminated["session_id"], id);
+}

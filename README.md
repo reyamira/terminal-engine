@@ -182,6 +182,36 @@ Keep one `FrameDeltaCursor` per consumer. `Session` and `View` return borrowed r
 
 With `automation`, use `automation::Wait::new` for current state or `after_input` to require fresh observations. Conditions cover visible text, quiet output, drained exit, revision changes and prompts. `poll` fits a host event loop. Recheck after notifications or the returned deadline. `run` drives the scheduler and forwards all updates to your callback. `cancellation_handle` lets another thread interrupt a blocked wait. Fresh output does not prove that a command succeeded.
 
+### Optional interface experiments
+
+The workspace includes two independent experiments. Neither changes the
+dependencies of applications that use only `terminal-engine`.
+
+`terminal-engine-operations` shares `spawn`, `observe`, `send`, `wait`,
+`resize` and `terminate` between Rust, a CLI and a stdio MCP server. Use
+`terminal_engine_operations::Client` from Rust. Inspect the public arguments
+with `schema --surface cli` or `schema --surface mcp`. The CLI uses `executable`
+and `session`; MCP uses `program` and `id`.
+
+```sh
+cargo run -p terminal-engine-operations -- --allow spawn batch <<'EOF'
+{"tool":"spawn","arguments":{"executable":"/bin/echo","args":["ready"]}}
+{"tool":"wait","arguments":{"condition":{"kind":"exited"},"timeout_ms":3000}}
+EOF
+```
+
+Use `repl` for interactive commands or `mcp` for a single trusted MCP client.
+Sessions last only for the host process. Control operations require an explicit
+grant. **Granting `spawn` permits arbitrary code execution as the host user.**
+Operation permissions do not sandbox programs or isolate clients.
+
+`terminal-engine-bindings` embeds a session in a Python process through UniFFI.
+Run `bash crates/bindings/run-python-proof.sh` to generate the module and run
+the real PTY example in `crates/bindings/python/proof.py`. Close sessions
+explicitly. Only one wait can be pending per session. Output callbacks run on
+the owner thread and may contain sensitive data. Do not block or call back
+into the session from a callback.
+
 ### Build and examples
 
 Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.x, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
