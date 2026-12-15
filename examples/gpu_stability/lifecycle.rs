@@ -1,4 +1,4 @@
-use super::{Args, Deadline, Result, colored, session, update};
+use super::{Args, Deadline, Result, colored, resources, session, update};
 use std::sync::mpsc;
 use terminal_engine::{
     EglDevice, GpuRenderer as EglRenderer, SelectionInput,
@@ -25,11 +25,12 @@ fn select(view: &mut terminal_engine::View, selected: bool) -> Result<()> {
 
 pub(super) fn views(
     args: &Args,
-    egl: &EglDevice,
-    shared: &GpuResources,
+    egl: Option<&EglDevice>,
+    shared: Option<&GpuResources>,
     options: &RenderOptions,
     batch: usize,
     deadline: &Deadline,
+    report: &mut resources::Report<'_>,
 ) -> Result<()> {
     for round in 0..args.rounds {
         deadline.remaining()?;
@@ -39,24 +40,28 @@ pub(super) fn views(
         let mut portable = Vec::with_capacity(args.views);
         let mut native = Vec::with_capacity(args.views);
         for index in 0..args.views {
-            portable.push((source.view()?, shared.renderer(options.clone())?));
-            // SAFETY: EGL and every renderer remain on this thread. The host
-            // device outlives every renderer and its consumer context.
-            let renderer =
-                unsafe { EglRenderer::from_egl("DejaVu Sans Mono", 12.0, egl.handles())? };
-            let identity = renderer.graphics_info()?.to_string();
-            if ["llvmpipe", "softpipe", "software"]
-                .iter()
-                .any(|name| identity.to_lowercase().contains(name))
-            {
-                return Err(format!("EGL is not a hardware renderer: {identity}").into());
+            if let Some(shared) = shared.filter(|_| args.workload.portable()) {
+                portable.push((source.view()?, shared.renderer(options.clone())?));
             }
-            if batch == 0 && round == 0 && index == 0 {
-                println!("egl={identity}");
+            if let Some(egl) = egl {
+                // SAFETY: EGL and every renderer remain on this thread. The host
+                // device outlives every renderer and its consumer context.
+                let renderer =
+                    unsafe { EglRenderer::from_egl("DejaVu Sans Mono", 12.0, egl.handles())? };
+                let identity = renderer.graphics_info()?.to_string();
+                if ["llvmpipe", "softpipe", "software"]
+                    .iter()
+                    .any(|name| identity.to_lowercase().contains(name))
+                {
+                    return Err(format!("EGL is not a hardware renderer: {identity}").into());
+                }
+                if batch == 0 && round == 0 && index == 0 {
+                    println!("egl={identity}");
+                }
+                let host = renderer.create_host()?;
+                // Tuple drop order closes the consumer before the producer on errors.
+                native.push((source.view()?, host, renderer, 0));
             }
-            let host = renderer.create_host()?;
-            // Tuple drop order also closes the consumer before the producer on errors.
-            native.push((source.view()?, host, renderer, 0));
         }
         let mut previous = Vec::new();
         let mut previous_native = Vec::new();
@@ -121,36 +126,44 @@ pub(super) fn views(
                 }
             }
             if step + 1 == args.resize_steps {
-                if portable_pixels[0] == portable_pixels[1] || native_pixels[0] == native_pixels[1]
-                {
-                    return Err("view selection did not produce independent GPU output".into());
-                }
-                for index in 2..args.views {
-                    if portable_pixels[index] != portable_pixels[index % 2]
-                        || native_pixels[index] != native_pixels[index % 2]
-                    {
-                        return Err(
-                            "views sharing selection state rendered different pixels".into()
-                        );
+                for pixels in [&mut portable_pixels, &mut native_pixels] {
+                    if pixels.is_empty() {
+                        continue;
+                    }
+                    if pixels[0] == pixels[1] {
+                        return Err("view selection did not produce independent GPU output".into());
+                    }
+                    for index in 2..args.views {
+                        if pixels[index] != pixels[index % 2] {
+                            return Err(
+                                "views sharing selection state rendered different pixels".into()
+                            );
+                        }
                     }
                 }
-                previous = portable_pixels.pop().ok_or("missing portable snapshot")?;
-                previous_native = native_pixels.pop().ok_or("missing EGL snapshot")?;
+                previous = portable_pixels.pop().unwrap_or_default();
+                previous_native = native_pixels.pop().unwrap_or_default();
             }
         }
-        // A surviving observer must still render after its peers disappear.
-        let (mut survivor, mut renderer) = portable.pop().ok_or("missing survivor")?;
-        drop(portable);
-        source.feed(b"\x1b[1;1H\x1b[43;30mSURVIVING VIEW UPDATED\x1b[0m")?;
-        renderer.render(&mut survivor)?;
-        let texture = renderer.native_texture();
-        let mut readback = terminal_engine::wgpu_renderer::Readback::new(
-            renderer.device(),
-            texture.width(),
-            texture.height(),
+        report.stage(
+            Some(batch),
+            "views_retained",
+            resources::Snapshot::capture(&args.node)?,
         )?;
-        if readback.read(renderer.device(), renderer.queue(), texture)? == previous {
-            return Err("surviving view did not receive source changes".into());
+        // A surviving observer must still render after its peers disappear.
+        source.feed(b"\x1b[1;1H\x1b[43;30mSURVIVING VIEW UPDATED\x1b[0m")?;
+        if let Some((mut survivor, mut renderer)) = portable.pop() {
+            drop(portable);
+            renderer.render(&mut survivor)?;
+            let texture = renderer.native_texture();
+            let mut readback = terminal_engine::wgpu_renderer::Readback::new(
+                renderer.device(),
+                texture.width(),
+                texture.height(),
+            )?;
+            if readback.read(renderer.device(), renderer.queue(), texture)? == previous {
+                return Err("surviving view did not receive source changes".into());
+            }
         }
         for (index, (mut view, mut host, mut renderer, generation)) in
             native.into_iter().enumerate()
@@ -185,7 +198,13 @@ pub(super) fn views(
     Ok(())
 }
 
-pub(super) fn device_loss(args: &Args, options: &RenderOptions, deadline: &Deadline) -> Result<()> {
+pub(super) fn device_loss(
+    args: &Args,
+    options: &RenderOptions,
+    deadline: &Deadline,
+    batch: usize,
+    report: &mut resources::Report<'_>,
+) -> Result<()> {
     deadline.remaining()?;
     let (device, queue) = pollster::block_on(vulkan::explicit_sync_device(&args.node))?;
     let resources = GpuResources::new(&device, &queue);
@@ -255,5 +274,10 @@ pub(super) fn device_loss(args: &Args, options: &RenderOptions, deadline: &Deadl
         return Err("fresh-device rebind did not restore unchanged owner/view output".into());
     }
     deadline.finish(&replacement_device)?;
+    report.stage(
+        Some(batch),
+        "loss_retained",
+        resources::Snapshot::capture(&args.node)?,
+    )?;
     Ok(())
 }

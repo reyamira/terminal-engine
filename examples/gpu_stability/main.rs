@@ -19,9 +19,34 @@ use terminal_engine::{
 };
 
 type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Workload {
+    All,
+    Portable,
+    Egl,
+    Export,
+    Loss,
+}
+impl Workload {
+    fn portable(self) -> bool {
+        matches!(self, Self::All | Self::Portable)
+    }
+    fn egl(self) -> bool {
+        matches!(self, Self::All | Self::Egl)
+    }
+    fn export(self) -> bool {
+        matches!(self, Self::All | Self::Export)
+    }
+    fn loss(self) -> bool {
+        matches!(self, Self::All | Self::Loss)
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 struct Args {
     node: PathBuf,
+    workload: Workload,
     batches: usize,
     warmup: usize,
     rounds: usize,
@@ -43,13 +68,14 @@ impl Args {
             .any(|value| value == "--help" || value == "-h")
         {
             println!(
-                "gpu_stability [--extended] [--drm-node PATH] [--batches N] [--warmup-batches N] [--rounds N] [--views N] [--resize-steps N] [--export-batches N] [--slots N] [--deadline-secs N] [--rss-growth-mib N] [--vram-growth-mib N] [--fd-growth N] [--output PATH]\nDefaults: batches=4 warmup-batches=1 rounds=1 views=2 resize-steps=4 export-batches=2 slots=3 deadline-secs=120 rss-growth-mib=64 vram-growth-mib=64 fd-growth=0.\n--extended: batches=100 warmup-batches=5 rounds=4 views=4 resize-steps=12 export-batches=8 deadline-secs=1800. Explicit options override the preset.\nEvery batch checks both backends, destroys a real WGPU device, verifies CPU fallback and a fresh-device rebind, and exhausts/reuses the Vulkan pool. Resource limits compare the measured batches with the warmup high-water mark; DRM VRAM counters are required."
+                "gpu_stability [--workload all|portable|egl|export|loss] [--extended] [--drm-node PATH] [--batches N] [--warmup-batches N] [--rounds N] [--views N] [--resize-steps N] [--export-batches N] [--slots N] [--deadline-secs N] [--rss-growth-mib N] [--vram-growth-mib N] [--fd-growth N] [--output PATH]\nDefaults: workload=all batches=4 warmup-batches=1 rounds=1 views=2 resize-steps=4 export-batches=2 slots=3 deadline-secs=120 rss-growth-mib=64 vram-growth-mib=64 fd-growth=0.\n--extended: batches=100 warmup-batches=5 rounds=4 views=4 resize-steps=12 export-batches=8 deadline-secs=1800. Explicit options override the preset.\nIsolated workloads create only their required devices. Stage records distinguish live workload owners, released batch owners, and released devices. Resource limits compare quiescent batch samples with the warmup high-water."
             );
             std::process::exit(0);
         }
         let extended = values.iter().any(|value| value == "--extended");
         let mut args = Self {
             node: "/dev/dri/renderD128".into(),
+            workload: Workload::All,
             batches: if extended { 100 } else { 4 },
             warmup: if extended { 5 } else { 1 },
             rounds: if extended { 4 } else { 1 },
@@ -73,6 +99,16 @@ impl Args {
                 .ok_or_else(|| format!("missing value for {key}"))?;
             match key.as_str() {
                 "--drm-node" => args.node = value.into(),
+                "--workload" => {
+                    args.workload = match value.as_str() {
+                        "all" => Workload::All,
+                        "portable" => Workload::Portable,
+                        "egl" => Workload::Egl,
+                        "export" => Workload::Export,
+                        "loss" => Workload::Loss,
+                        _ => return Err(format!("unknown workload: {value}").into()),
+                    }
+                }
                 "--batches" => args.batches = value.parse()?,
                 "--warmup-batches" => args.warmup = value.parse()?,
                 "--rounds" => args.rounds = value.parse()?,
@@ -167,21 +203,42 @@ fn run() -> Result<()> {
     });
     let result = (|| -> Result<()> {
         let mut report = resources::Report::new(&args)?;
-        let mut egl = EglDevice::new(args.node.to_str().ok_or("DRM path is not UTF-8")?)?;
-        let adapter = pollster::block_on(vulkan::adapter(&args.node))?;
-        let identity = adapter.get_info();
-        if identity.device_type == wgpu::DeviceType::Cpu
-            || identity.backend != wgpu::Backend::Vulkan
-        {
-            return Err(format!("WGPU is not a hardware Vulkan adapter: {identity:?}").into());
-        }
-        println!("wgpu={identity:?}");
-        drop(adapter);
-        let (device, queue) = pollster::block_on(vulkan::explicit_sync_device(&args.node))?;
-        let (consumer, consumer_queue) =
-            pollster::block_on(vulkan::explicit_sync_device(&args.node))?;
-        let shared = GpuResources::new(&device, &queue);
-        shared.install_device_lost_callback();
+        report.stage(
+            None,
+            "before_devices",
+            resources::Snapshot::released(&args.node)?,
+        )?;
+        let egl = if args.workload.egl() {
+            Some(EglDevice::new(
+                args.node.to_str().ok_or("DRM path is not UTF-8")?,
+            )?)
+        } else {
+            None
+        };
+        let producer = if args.workload.portable() || args.workload.export() {
+            let adapter = pollster::block_on(vulkan::adapter(&args.node))?;
+            let identity = adapter.get_info();
+            if identity.device_type == wgpu::DeviceType::Cpu
+                || identity.backend != wgpu::Backend::Vulkan
+            {
+                return Err(format!("WGPU is not a hardware Vulkan adapter: {identity:?}").into());
+            }
+            println!("wgpu={identity:?}");
+            drop(adapter);
+            let (device, queue) = pollster::block_on(vulkan::explicit_sync_device(&args.node))?;
+            let shared = GpuResources::new(&device, &queue);
+            shared.install_device_lost_callback();
+            Some((device, queue, shared))
+        } else {
+            None
+        };
+        let consumer = if args.workload.export() {
+            Some(pollster::block_on(vulkan::explicit_sync_device(
+                &args.node,
+            ))?)
+        } else {
+            None
+        };
         let options = RenderOptions {
             padding: 0,
             show_cursor: false,
@@ -190,33 +247,72 @@ fn run() -> Result<()> {
         for batch in 0..args.batches {
             deadline.remaining()?;
             let before = Instant::now();
-            lifecycle::views(&args, &egl, &shared, &options, batch, &deadline)?;
-            export::batch(
-                &args,
-                &device,
-                &queue,
-                &consumer,
-                &consumer_queue,
-                &shared,
-                &options,
-                batch,
-                &deadline,
-            )?;
-            lifecycle::device_loss(&args, &options, &deadline)?;
-            deadline.finish(&consumer)?;
-            deadline.finish(&device)?;
+            if args.workload.portable() || args.workload.egl() {
+                lifecycle::views(
+                    &args,
+                    egl.as_ref(),
+                    producer.as_ref().map(|(_, _, shared)| shared),
+                    &options,
+                    batch,
+                    &deadline,
+                    &mut report,
+                )?;
+                if let Some((device, _, _)) = &producer {
+                    deadline.finish(device)?;
+                }
+                report.stage(
+                    Some(batch),
+                    "views_released",
+                    resources::Snapshot::capture(&args.node)?,
+                )?;
+            }
+            if let (Some((device, queue, shared)), Some((consumer, consumer_queue))) =
+                (&producer, &consumer)
+            {
+                export::batch(
+                    &args,
+                    device,
+                    queue,
+                    consumer,
+                    consumer_queue,
+                    shared,
+                    &options,
+                    batch,
+                    &deadline,
+                    &mut report,
+                )?;
+                deadline.finish(consumer)?;
+                deadline.finish(device)?;
+                report.stage(
+                    Some(batch),
+                    "export_released",
+                    resources::Snapshot::capture(&args.node)?,
+                )?;
+            }
+            if args.workload.loss() {
+                lifecycle::device_loss(&args, &options, &deadline, batch, &mut report)?;
+                report.stage(
+                    Some(batch),
+                    "loss_released",
+                    resources::Snapshot::released(&args.node)?,
+                )?;
+            }
             report.batch(
                 batch,
                 before.elapsed(),
-                resources::Snapshot::capture(&args.node)?,
+                resources::Snapshot::released(&args.node)?,
             )?;
         }
-        drop(shared);
-        drop(consumer_queue);
         drop(consumer);
-        drop(queue);
-        drop(device);
-        egl.close()?;
+        drop(producer);
+        if let Some(mut egl) = egl {
+            egl.close()?;
+        }
+        report.stage(
+            None,
+            "devices_released",
+            resources::Snapshot::released(&args.node)?,
+        )?;
         report.finish(start.elapsed())?;
         Ok(())
     })();

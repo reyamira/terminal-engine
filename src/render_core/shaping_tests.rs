@@ -180,3 +180,64 @@ fn supplied_fonts_work_without_system_fonts_and_missing_family_falls_back() {
         ErrorKind::InvalidInput
     );
 }
+
+#[cfg(feature = "render-gpu")]
+#[test]
+fn raster_reset_rebuilds_custom_ids_without_changing_glyph_pixels() {
+    let mut resources = resources();
+    let anchors = [(0, 0), (1, 1), (2, 2)];
+    let old = resources.shape("AB", &anchors, false, false);
+    resources.prepare_custom(&old).unwrap();
+    let pixels: Vec<_> = resources
+        .rasters
+        .iter()
+        .map(|raster| raster.data.clone())
+        .collect();
+    assert!(!pixels.is_empty());
+    let epoch = resources.raster_epoch();
+    resources.trim_caches();
+    assert_ne!(resources.raster_epoch(), epoch);
+    assert_eq!(resources.cache_bytes(), 0);
+    let rebuilt = resources.shape("AB", &anchors, false, false);
+    assert!(!Rc::ptr_eq(&old, &rebuilt));
+    resources.prepare_custom(&rebuilt).unwrap();
+    assert_eq!(rebuilt.custom.get().unwrap().len(), pixels.len());
+    for (glyph, expected) in rebuilt.custom.get().unwrap().iter().zip(pixels) {
+        assert_eq!(resources.rasters[glyph.id as usize].data, expected);
+    }
+}
+
+#[cfg(feature = "render-gpu")]
+#[test]
+fn large_live_glyph_sets_trim_only_after_runs_become_unused() {
+    let mut resources = resources();
+    let visible = resources.shape("AB", &[(0, 0), (1, 1), (2, 2)], false, false);
+    resources.prepare_custom(&visible).unwrap();
+    assert!(resources.raster_bytes > 0);
+    // Scale the byte budget to this font instead of allocating a large atlas.
+    resources.options.max_svg_bytes = resources.raster_bytes * 2;
+    assert!(!resources.cache_needs_trim());
+    assert!(!resources.cache_needs_trim());
+    drop(visible);
+    assert!(resources.cache_needs_trim());
+}
+
+#[cfg(feature = "render-gpu")]
+#[test]
+fn failed_raster_preparation_requests_reset_even_with_retained_runs() {
+    let mut resources = resources();
+    let visible = resources.shape("A", &[(0, 0), (1, 1)], false, false);
+    resources.prepare_custom(&visible).unwrap();
+    resources.options.max_svg_bytes = resources.raster_bytes;
+    let next = resources.shape("Z", &[(0, 0), (1, 1)], false, false);
+    assert_eq!(
+        resources.prepare_custom(&next).unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert!(resources.cache_needs_trim());
+    resources.trim_caches();
+    resources.options.max_svg_bytes = MAX_CACHED_BYTES;
+    let recovered = resources.shape("Z", &[(0, 0), (1, 1)], false, false);
+    resources.prepare_custom(&recovered).unwrap();
+    assert!(!recovered.custom.get().unwrap().is_empty());
+}

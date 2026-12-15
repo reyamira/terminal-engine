@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Session, SessionOptions};
 
-fn native_device() -> Result<(wgpu::Device, wgpu::Queue)> {
+pub(super) fn native_device() -> Result<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
@@ -29,7 +29,7 @@ fn native_device() -> Result<(wgpu::Device, wgpu::Queue)> {
     })
 }
 
-fn target(
+pub(super) fn target(
     device: &wgpu::Device,
     width: u32,
     height: u32,

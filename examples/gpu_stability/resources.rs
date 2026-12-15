@@ -19,9 +19,20 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub(super) fn capture(node: &Path) -> Result<Self> {
+        Self::sample(node, true)
+    }
+    pub(super) fn released(node: &Path) -> Result<Self> {
+        Self::sample(node, false)
+    }
+    fn sample(node: &Path, require_active: bool) -> Result<Self> {
         let pci = counters::pci_device(node)?;
         let memory = counters::memory()?;
-        memory.require_device(&pci)?;
+        // In-use glibc space includes thread caches; it is not a live-object count.
+        #[cfg(target_env = "gnu")]
+        let malloc = unsafe { libc::mallinfo2() };
+        if require_active {
+            memory.require_device(&pci)?;
+        }
         let mut sample = Self {
             fds: fs::read_dir("/proc/self/fd")?.count(),
             rss_bytes: memory.rss_kib * 1024,
@@ -31,6 +42,7 @@ impl Snapshot {
         for client in &memory.drm_clients {
             if client.pci_device == pci && client.memory_kib.contains_key("drm-memory-vram") {
                 sample.drm_clients += 1;
+                sample.vram_bytes += client.memory_kib["drm-memory-vram"] * 1024;
                 sample.gtt_bytes += client
                     .memory_kib
                     .get("drm-memory-gtt")
@@ -39,7 +51,7 @@ impl Snapshot {
                     * 1024;
             }
         }
-        if sample.drm_clients == 0 {
+        if require_active && sample.drm_clients == 0 {
             return Err("selected GPU has no per-client DRM VRAM counters".into());
         }
         Ok(sample)
@@ -75,7 +87,8 @@ impl<'a> Report<'a> {
             file,
             "{}",
             serde_json::json!({"event":"configuration", "args":args,
-            "sampling":"quiescent batch boundaries; live shared EGL/Vulkan devices; unique selected-GPU DRM clients",
+            "sampling":"retained owners and quiescent released-owner boundaries; unique selected-GPU DRM clients",
+            "malloc":"glibc only: in-use=uordblks+hblkhd, free=fordblks; in-use includes thread caches, not just live objects",
             "limits":"growth above warmup high-water; allocator caches allowed within configured budgets"})
         )?;
         file.flush()?;
@@ -87,6 +100,20 @@ impl<'a> Report<'a> {
             first: None,
             last: Snapshot::default(),
         })
+    }
+    pub(super) fn stage(
+        &mut self,
+        batch: Option<usize>,
+        stage: &str,
+        sample: Snapshot,
+    ) -> Result<()> {
+        writeln!(
+            self.file,
+            "{}",
+            serde_json::json!({"event":"stage", "batch":batch, "stage":stage, "resources":sample})
+        )?;
+        self.file.flush()?;
+        Ok(())
     }
     pub(super) fn batch(
         &mut self,
@@ -114,8 +141,10 @@ impl<'a> Report<'a> {
             serde_json::json!({"event":"batch", "batch":batch, "warmup":warmup,
             "elapsed_ms":elapsed.as_secs_f64()*1000.0, "resources":sample,
             "growth":{"fds":fd_growth,"rss_bytes":rss_growth,"vram_bytes":vram_growth},
-            "checks":{"resize_and_views":true,"real_device_loss_cpu_fallback_rebind":true,
-            "sampled_export_pixel_equality":true,"pool_backpressure_recovery":true,"resource_limits":passed}})
+            "checks":{"resize_and_views":self.args.workload.portable() || self.args.workload.egl(),
+            "real_device_loss_cpu_fallback_rebind":self.args.workload.loss(),
+            "sampled_export_pixel_equality":self.args.workload.export(),
+            "pool_backpressure_recovery":self.args.workload.export(),"resource_limits":passed}})
         )?;
         self.file.flush()?;
         println!(

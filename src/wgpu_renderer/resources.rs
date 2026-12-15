@@ -27,11 +27,14 @@ pub(super) struct Resources {
     pub image_sampler: wgpu::Sampler,
     pub presentation: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     pub loss: DeviceLossNotifier,
+    pub active_batch: Option<u64>,
+    next_batch: u64,
 }
 
 pub(super) struct TextGroup {
     pub text: SharedText,
     pub atlas: TextAtlas,
+    prepared_batch: Option<u64>,
 }
 
 fn same_text_options(a: &RenderOptions, b: &RenderOptions) -> bool {
@@ -47,6 +50,28 @@ fn same_text_options(a: &RenderOptions, b: &RenderOptions) -> bool {
 }
 
 impl Resources {
+    pub fn prepare_atlas(&self, group: &mut TextGroup) {
+        if self.active_batch.is_none() || group.prepared_batch != self.active_batch {
+            group.atlas.trim();
+            group.prepared_batch = self.active_batch;
+        }
+    }
+
+    pub fn begin_batch(&mut self) -> Result<u64> {
+        if self.active_batch.is_some() {
+            return Err(invalid("a GPU batch already owns this resource pool"));
+        }
+        let batch = self.next_batch.checked_add(1).ok_or_else(|| {
+            crate::Error::new(
+                crate::ErrorKind::LimitExceeded,
+                "GPU batch identifier overflow",
+            )
+        })?;
+        self.next_batch = batch;
+        self.active_batch = Some(batch);
+        Ok(batch)
+    }
+
     pub fn text_group(&mut self, options: &RenderOptions) -> Result<Rc<RefCell<TextGroup>>> {
         self.text_groups
             .retain(|(_, group)| group.strong_count() != 0);
@@ -60,6 +85,7 @@ impl Resources {
         }
         let group = Rc::new(RefCell::new(TextGroup {
             text: Rc::new(RefCell::new(TextResources::new(options)?)),
+            prepared_batch: None,
             atlas: TextAtlas::with_color_mode(
                 &self.device,
                 &self.queue,
@@ -100,6 +126,15 @@ impl DeviceLossNotifier {
 }
 
 impl GpuResources {
+    pub(super) fn ensure_unbatched(&self) -> Result<()> {
+        if self.0.borrow().active_batch.is_some() {
+            return Err(invalid(
+                "submit or drop the GPU batch before using this resource pool",
+            ));
+        }
+        Ok(())
+    }
+
     /// A starting descriptor for memory-efficient terminal devices.
     ///
     /// This only selects wgpu's supported memory-usage hint. Applications can
@@ -143,6 +178,8 @@ impl GpuResources {
             }),
             presentation: HashMap::new(),
             loss: DeviceLossNotifier::default(),
+            active_batch: None,
+            next_batch: 0,
         })))
     }
 

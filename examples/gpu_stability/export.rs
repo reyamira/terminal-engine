@@ -1,4 +1,6 @@
-use super::{Args, Deadline, Result, colored, diagnostic::Snapshot, sample::Sample, session};
+use super::{
+    Args, Deadline, Result, colored, diagnostic::Snapshot, resources, sample::Sample, session,
+};
 use std::os::fd::AsRawFd;
 use terminal_engine::{
     dmabuf::{native::ExportPool, sync_file::SyncFile},
@@ -58,6 +60,7 @@ pub(super) fn batch(
     options: &RenderOptions,
     batch: usize,
     deadline: &Deadline,
+    report: &mut resources::Report<'_>,
 ) -> Result<()> {
     let (columns, rows) = if batch % 2 == 0 { (40, 8) } else { (80, 24) };
     let (width, height) = options.dimensions(columns, rows)?;
@@ -138,9 +141,8 @@ pub(super) fn batch(
             if pool.stats()?.pending != 1 || pool.stats()?.available != 0 {
                 return Err("unsignalled consumer storage became reusable".into());
             }
-            if unsafe { pool.try_publish(&present, u64::MAX) }?.is_some() {
-                return Err("pool reused a pending or leased slot".into());
-            }
+            // Do not publish here: the fence may signal after this observation.
+            // try_publish would then correctly reclaim it before reserving a slot.
         }
         for imported in held {
             fences.push(imported.release()?);
@@ -186,6 +188,12 @@ pub(super) fn batch(
         return Err("abandoned export storage was reused".into());
     }
     deadline.finish(producer)?;
+    deadline.finish(consumer)?;
+    report.stage(
+        Some(batch),
+        "export_retained",
+        resources::Snapshot::capture(&args.node)?,
+    )?;
     println!(
         "export batch={batch} completed={} reuses={} pending_observed={pending_observed} backpressure=true sampled_pixels_equal=true fences=sync_file independent_devices=true",
         stats.completed, stats.reuses

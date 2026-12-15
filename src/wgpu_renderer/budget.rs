@@ -1,0 +1,254 @@
+use super::{GpuRenderer, GpuResources, Result, TextGroup, TextRenderer, resources::FORMAT};
+use glyphon::TextAtlas;
+
+/// Retained resource payloads, not driver or allocator residency.
+///
+/// Textures and buffers use their allocated sizes. CPU cache bytes are estimates;
+/// font databases, pipelines, bind groups and allocator overhead are excluded.
+/// External targets are reported separately and are not charged to this pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuMemoryUsage {
+    pub texture_bytes: u64,
+    pub buffer_bytes: u64,
+    pub cache_bytes: u64,
+    pub external_texture_bytes: u64,
+}
+
+impl GpuMemoryUsage {
+    pub fn total_bytes(self) -> u64 {
+        self.texture_bytes
+            .saturating_add(self.buffer_bytes)
+            .saturating_add(self.cache_bytes)
+    }
+}
+
+fn texture_bytes(texture: &wgpu::Texture) -> u64 {
+    // Renderer-owned textures are single-mip, single-sample RGBA8 images.
+    u64::from(texture.width()) * u64::from(texture.height()) * 4
+}
+
+fn rebuild_group(group: &mut TextGroup, shared: &super::Resources) {
+    group.atlas = TextAtlas::with_color_mode(
+        &shared.device,
+        &shared.queue,
+        &shared.cache,
+        FORMAT,
+        glyphon::ColorMode::Web,
+    );
+    group.text.borrow_mut().trim_caches();
+}
+
+impl GpuResources {
+    /// Shared glyph resources. Add each renderer's usage exactly once.
+    pub fn memory_usage(&self) -> GpuMemoryUsage {
+        let shared = self.0.borrow();
+        let mut usage = GpuMemoryUsage::default();
+        for (_, group) in &shared.text_groups {
+            if let Some(group) = group.upgrade() {
+                let group = group.borrow();
+                usage.texture_bytes = usage
+                    .texture_bytes
+                    .saturating_add(group.atlas.allocation_bytes());
+                usage.cache_bytes = usage
+                    .cache_bytes
+                    .saturating_add(group.text.borrow().cache_bytes());
+            }
+        }
+        usage
+    }
+
+    /// Rebuild shared glyph caches at their minimum size.
+    ///
+    /// Submit previous encoded commands first. This allocates replacement atlas
+    /// textures but does not submit commands. Existing output pixels stay valid;
+    /// each renderer rebuilds its scene and glyph state on its next update.
+    /// Dropping the last renderer releases its group without this allocation.
+    pub fn trim_caches(&self) -> Result<()> {
+        self.ensure_unbatched()?;
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
+        let shared = self.0.borrow();
+        for (_, group) in &shared.text_groups {
+            if let Some(group) = group.upgrade() {
+                rebuild_group(&mut group.borrow_mut(), &shared);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn trim_caches_if_needed(&self) -> Result<()> {
+        self.ensure_unbatched()?;
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
+        let shared = self.0.borrow();
+        for (_, group) in &shared.text_groups {
+            if let Some(group) = group.upgrade() {
+                let mut group = group.borrow_mut();
+                let needs_trim = group.text.borrow_mut().cache_needs_trim();
+                if needs_trim {
+                    rebuild_group(&mut group, &shared);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GpuRenderer {
+    /// Renderer-local allocations, excluding the pool's shared glyph resources.
+    pub fn memory_usage(&self) -> GpuMemoryUsage {
+        let output = texture_bytes(&self.texture);
+        let mut usage = GpuMemoryUsage {
+            texture_bytes: if self.external_target { 0 } else { output },
+            external_texture_bytes: if self.external_target { output } else { 0 },
+            buffer_bytes: self
+                .vertex_buffer
+                .size()
+                .saturating_add(self.text_renderer.allocation_bytes())
+                .saturating_add(self.viewport.allocation_bytes()),
+            cache_bytes: (self.vertices.capacity() * std::mem::size_of::<super::Vertex>()) as u64,
+        };
+        if let Some(under) = &self.under {
+            usage.texture_bytes = usage.texture_bytes.saturating_add(texture_bytes(under));
+        }
+        if let Some(over) = &self.over {
+            usage.texture_bytes = usage
+                .texture_bytes
+                .saturating_add(texture_bytes(&over.texture));
+            if let Some(intermediate) = &over.intermediate {
+                usage.texture_bytes = usage
+                    .texture_bytes
+                    .saturating_add(texture_bytes(&intermediate.texture));
+            }
+        }
+        for layer in [&self.scene.layers.under, &self.scene.layers.over]
+            .into_iter()
+            .flatten()
+        {
+            usage.cache_bytes = usage.cache_bytes.saturating_add(layer.data().len() as u64);
+        }
+        usage
+    }
+
+    /// Release image and geometry caches while preserving the output texture.
+    ///
+    /// Submit previous commands first. The next update rebuilds image layers
+    /// from its source; trimming never changes the native image retention policy.
+    pub fn trim_caches(&mut self) -> Result<()> {
+        self.resources.ensure_unbatched()?;
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
+        self.under = None;
+        self.over = None;
+        self.scene.layers = Default::default();
+        self.vertices = Vec::new();
+        self.vertex_capacity = 256;
+        self.vertex_buffer = Self::vertex_buffer(&self.device, self.vertex_capacity);
+        self.text_renderer = TextRenderer::new(
+            &mut self.text_group.borrow_mut().atlas,
+            &self.device,
+            wgpu::MultisampleState::default(),
+            None,
+        );
+        self.invalidate();
+        Ok(())
+    }
+
+    pub(super) fn prepare_cache_budget(&mut self) -> Result<()> {
+        // Batch creation trims before any glyphs are pinned. A reset here would
+        // invalidate glyphs already encoded by another renderer in that batch.
+        let shared = self.resources.0.borrow();
+        if shared.active_batch.is_none() {
+            let mut group = self.text_group.borrow_mut();
+            let needs_trim = group.text.borrow_mut().cache_needs_trim();
+            if needs_trim {
+                rebuild_group(&mut group, &shared);
+            }
+        }
+        drop(shared);
+        let epoch = self.text_group.borrow().text.borrow().raster_epoch();
+        if self.text_epoch != epoch {
+            self.text_renderer = TextRenderer::new(
+                &mut self.text_group.borrow_mut().atlas,
+                &self.device,
+                wgpu::MultisampleState::default(),
+                None,
+            );
+            self.text_epoch = epoch;
+            self.invalidate();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Session, SessionOptions, wgpu_renderer::Readback};
+
+    #[test]
+    fn shared_and_local_cache_trim_preserve_text_and_image_pixels() -> Result<()> {
+        let (device, queue) = super::super::tests::native_device()?;
+        let resources = GpuResources::new(&device, &queue);
+        let options = super::super::RenderOptions {
+            show_cursor: false,
+            ..Default::default()
+        };
+        let mut first = resources.renderer(options.clone())?;
+        let initial_shared = resources.memory_usage();
+        let mut second = resources.renderer(options)?;
+        assert_eq!(resources.memory_usage(), initial_shared);
+        let mut session = Session::replay(SessionOptions {
+            columns: 8,
+            rows: 2,
+            shell_integration: false,
+            ..Default::default()
+        })?;
+        session.feed(
+            b"\x1b[?25lABcd\x1b[2;1H\x1b_Ga=T,f=32,s=1,v=1,c=2,r=1,z=1,i=7,q=2;/wAAgA==\x1b\\",
+        )?;
+        first.render(&mut session)?;
+        second.render(&mut session)?;
+        let width = first.native_texture().width();
+        let height = first.native_texture().height();
+        let mut readback = Readback::new(&device, width, height)?;
+        let expected = readback.read(&device, &queue, first.native_texture())?;
+        assert!(first.memory_usage().texture_bytes > u64::from(width) * u64::from(height) * 4);
+        resources.trim_caches()?;
+        assert_eq!(resources.memory_usage().cache_bytes, 0);
+        for renderer in [&mut first, &mut second] {
+            renderer.render(&mut session)?;
+            assert_eq!(
+                readback.read(&device, &queue, renderer.native_texture())?,
+                expected
+            );
+        }
+        first.trim_caches()?;
+        let output_bytes = u64::from(width) * u64::from(height) * 4;
+        assert_eq!(first.memory_usage().texture_bytes, output_bytes);
+        assert_eq!(
+            readback.read(&device, &queue, first.native_texture())?,
+            expected
+        );
+        first.render(&mut session)?;
+        assert_eq!(
+            readback.read(&device, &queue, first.native_texture())?,
+            expected
+        );
+        let before = first.memory_usage().texture_bytes;
+        first.set_target(super::super::tests::target(
+            &device,
+            width,
+            height,
+            FORMAT,
+            super::super::TARGET_USAGE,
+        ))?;
+        let external = first.memory_usage();
+        assert_eq!(external.external_texture_bytes, output_bytes);
+        assert_eq!(external.texture_bytes, before - output_bytes);
+        Ok(())
+    }
+}

@@ -46,6 +46,11 @@ impl TextRenderer {
         }
     }
 
+    /// Retained GPU buffer bytes, excluding backend allocation overhead.
+    pub fn allocation_bytes(&self) -> u64 {
+        self.vertex_buffer.size()
+    }
+
     /// Prepares all of the provided text areas for rendering.
     pub fn prepare<'a>(
         &mut self,

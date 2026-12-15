@@ -42,6 +42,11 @@ impl Viewport {
         }
     }
 
+    /// Retained GPU buffer bytes, excluding backend allocation overhead.
+    pub fn allocation_bytes(&self) -> u64 {
+        self.params_buffer.size()
+    }
+
     /// Updates the `Viewport` with the given `resolution`.
     pub fn update(&mut self, queue: &Queue, resolution: Resolution) {
         if self.params.screen_resolution != resolution {

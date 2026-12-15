@@ -30,6 +30,7 @@ struct Args {
     baseline_override: bool,
     direct: bool,
     views: usize,
+    batch_size: std::num::NonZeroUsize,
     view_matrix: Vec<usize>,
     node: PathBuf,
     child: Option<String>,
@@ -47,6 +48,7 @@ impl Args {
             baseline_override: false,
             direct: false,
             views: 1,
+            batch_size: terminal_engine::wgpu_renderer::ManagedRenderer::DEFAULT_BATCH_SIZE,
             view_matrix: vec![1, 4, 16, 32, 64],
             node: "/dev/dri/renderD128".into(),
             child: None,
@@ -55,6 +57,10 @@ impl Args {
         let mut input = std::env::args().skip(1);
         while let Some(flag) = input.next() {
             if flag == "--help" {
+                println!(
+                    "Use --batch-size N to limit WGPU views per direct submission (default {}).",
+                    args.batch_size
+                );
                 println!(
                     "gpu_compare [--direct] [--views 1,4,16,32,64] [--frames 21] [--warmup 3] [--output DIR] [--font FAMILY] [--points 12] [--baseline PX] [--drm-node /dev/dri/renderD128]\nDefault: serial feed -> render -> blocking RGBA readback.\n--direct: serial GPU-complete batches of real Views, GPU presentation to independent offscreen targets, no timed readback. Each backend/view count runs in an isolated process.\nBaseline defaults to EGL's measured physical-pixel baseline. Font pixels = points * 96 / 72."
                 );
@@ -77,6 +83,7 @@ impl Args {
                     args.baseline = value.parse()?;
                     args.baseline_override = true;
                 }
+                "--batch-size" => args.batch_size = value.parse()?,
                 "--views" => {
                     args.view_matrix = value
                         .split(',')
@@ -116,6 +123,7 @@ struct Run {
     backend: String,
     mode: String,
     views: usize,
+    wgpu_views_per_submission: Option<usize>,
     adapter: String,
     pci_device: String,
     font_family: String,
@@ -189,6 +197,7 @@ fn child(args: &Args, name: &str) -> Result<()> {
         warmup_frames_per_workload: args.warmup,
         requested_vulkan_layers: std::env::var("VK_INSTANCE_LAYERS").unwrap_or_default(),
         wgpu_validation: std::env::var("WGPU_VALIDATION").ok(),
+        wgpu_views_per_submission: None,
         completion_boundary: "VT feed -> render -> blocking CPU-owned top-left opaque RGBA8 readback (includes channel/origin normalization); serial, no presentation".into(),
         init_wall_ms, init_cpu_ms, memory_after_init, workloads: Vec::new(),
     };
@@ -263,6 +272,7 @@ fn launch(args: &Args, name: &str, cell: Option<(u32, u32)>) -> Result<Run> {
     }
     if args.direct {
         command.args(["--direct", "--views", &args.views.to_string()]);
+        command.args(["--batch-size", &args.batch_size.to_string()]);
     }
     let output = command.output()?;
     std::fs::write(

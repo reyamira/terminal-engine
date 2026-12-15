@@ -9,8 +9,9 @@ license = "MIT OR Apache-2.0 OR Zlib"
 publish = false
 
 # Library sources: grovesNL/glyphon 7f43114dd17bfe15916127d4132ae3b981f3d5b3.
-# Only src/shader.wgsl differs. Return VertexOutput directly until a release
-# avoids invalid Function layout decorations (gfx-rs/wgpu#7696).
+# src/shader.wgsl returns VertexOutput directly until a release avoids invalid
+# Function layout decorations (gfx-rs/wgpu#7696). TextAtlas, TextRenderer and
+# Viewport expose read-only allocation byte counts for resource budgeting.
 
 [dependencies]
 wgpu = { version = "30.0.0", default-features = false, features = ["wgsl"] }

@@ -1,0 +1,95 @@
+name: Portable GPU backends
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/gpu-portability.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'src/**'
+      - 'crates/native/libghostty-vt/**'
+      - 'crates/native/libghostty-vt-sys/**'
+      - 'crates/vendor/glyphon/**'
+      - 'examples/gpu_portability/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/gpu-portability.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'src/**'
+      - 'crates/native/libghostty-vt/**'
+      - 'crates/native/libghostty-vt-sys/**'
+      - 'crates/vendor/glyphon/**'
+      - 'examples/gpu_portability/**'
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: 'Use trusted self-hosted GPU runners for real Metal and DX12 checks'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-portability-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable-backend:
+    name: ${{ matrix.backend }} / ${{ inputs.hardware && 'hardware smoke' || 'build only' }}
+    # Only an explicit manual dispatch can select self-hosted runners.
+    # Register trusted runners with labels [self-hosted, macOS, gpu] and
+    # [self-hosted, Windows, gpu], with native GPU drivers and system fonts.
+    # Hosted runners provide compilation coverage, not proof of GPU support.
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.hardware && fromJSON(matrix.hardware_runner) || matrix.hosted_runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: metal
+            hosted_runner: macos-14
+            hardware_runner: '["self-hosted", "macOS", "gpu"]'
+          - backend: dx12
+            hosted_runner: windows-2025
+            hardware_runner: '["self-hosted", "Windows", "gpu"]'
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      # Share only this focused build's artifacts, not unrelated example builds.
+      CARGO_TARGET_DIR: target/gpu-portability
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Report build environment
+        run: |
+          rustc --version
+          zig version
+          git config core.longpaths true
+      - name: Build GPU-only portable renderer
+        run: cargo build --release --locked --no-default-features --features render-gpu --example gpu_portability
+      - name: Build portable device-rebind smoke
+        run: cargo build --release --locked --no-default-features --features headless,render-gpu --example gpu_portability
+      - name: Check real hardware backend
+        if: github.event_name == 'workflow_dispatch' && inputs.hardware
+        # The binary enforces a 60-second deadline, rejects software adapters,
+        # and checks readback, all presentation formats and fresh-device rebind.
+        run: cargo run --release --locked --no-default-features --features headless,render-gpu --example gpu_portability -- --backend ${{ matrix.backend }}
+      - name: Report coverage
+        if: always()
+        run: |
+          if [[ '${{ github.event_name == 'workflow_dispatch' && inputs.hardware }}' == 'true' ]]; then
+            echo 'Hardware smoke requested. Check the hardware step result and adapter output.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Build coverage only. Metal/DX12 hardware was not verified.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Run workflow_dispatch with hardware=true after registering both trusted GPU runners.' >> "$GITHUB_STEP_SUMMARY"
+          fi

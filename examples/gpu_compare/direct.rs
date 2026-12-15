@@ -5,7 +5,9 @@ use std::time::Instant;
 use terminal_engine::{
     EglDevice, GpuRenderer as EglRenderer, Session, View,
     dmabuf::vulkan,
-    wgpu_renderer::{GpuRenderer, GpuResources, Readback, RenderOptions, wgpu},
+    wgpu_renderer::{
+        GpuBatch, GpuRenderer, GpuResources, PresentationTarget, Readback, RenderOptions, wgpu,
+    },
 };
 
 struct EglView {
@@ -14,7 +16,7 @@ struct EglView {
 }
 struct WgpuView {
     renderer: GpuRenderer,
-    target: wgpu::Texture,
+    target: PresentationTarget,
 }
 
 enum Backend {
@@ -31,6 +33,7 @@ enum Backend {
         views: Vec<WgpuView>,
         device: wgpu::Device,
         queue: wgpu::Queue,
+        resources: GpuResources,
         identity: String,
         cell: (u32, u32),
     },
@@ -116,12 +119,16 @@ impl Backend {
                         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
                         view_formats: &[],
                     });
-                    views.push(WgpuView { renderer, target });
+                    views.push(WgpuView {
+                        renderer,
+                        target: PresentationTarget::new(target),
+                    });
                 }
                 Ok(Self::Wgpu {
                     views,
                     device,
                     queue,
+                    resources,
                     identity,
                     cell,
                 })
@@ -147,7 +154,7 @@ impl Backend {
         }
     }
 
-    fn frame(&mut self, observers: &mut [View]) -> Result<()> {
+    fn frame(&mut self, observers: &mut [View], batch_size: usize) -> Result<()> {
         match self {
             Self::Egl {
                 views, presenter, ..
@@ -176,23 +183,19 @@ impl Backend {
             Self::Wgpu {
                 views,
                 device,
-                queue,
+                resources,
                 ..
             } => {
                 let mut last = None;
-                for (view, observer) in views.iter_mut().zip(observers) {
-                    let mut encoder =
-                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("direct view render and present"),
-                        });
-                    view.renderer.encode(observer, &mut encoder)?;
-                    encoder.copy_texture_to_texture(
-                        view.renderer.native_texture().as_image_copy(),
-                        view.target.as_image_copy(),
-                        view.target.size(),
-                    );
-                    // Submit each renderer before updating the shared glyph atlas.
-                    last = Some(queue.submit([encoder.finish()]));
+                for (chunk, sources) in views
+                    .chunks_mut(batch_size)
+                    .zip(observers.chunks_mut(batch_size))
+                {
+                    let mut batch = GpuBatch::new(resources)?;
+                    for (view, observer) in chunk.iter_mut().zip(sources) {
+                        batch.render_damage(&mut view.renderer, observer, &view.target)?;
+                    }
+                    last = Some(batch.submit()?);
                 }
                 device.poll(wgpu::PollType::Wait {
                     submission_index: last,
@@ -229,7 +232,7 @@ impl Backend {
                 // Allocate diagnostic staging only after every measured workload.
                 let mut readback = Readback::new(device, dimensions.0, dimensions.1)?;
                 for (index, view) in views.iter().enumerate() {
-                    readback.read_into(device, queue, &view.target, &mut rgba)?;
+                    readback.read_into(device, queue, view.target.texture(), &mut rgba)?;
                     workload::check_marker(&rgba, dimensions.0, cell, marker)?;
                     save_view(args, "wgpu", index, &rgba, dimensions)?;
                 }
@@ -289,9 +292,10 @@ pub(super) fn child(args: &Args, name: &str) -> Result<()> {
         .iter()
         .map(Session::view)
         .collect::<terminal_engine::Result<Vec<_>>>()?;
-    backend.frame(&mut observers)?;
+    backend.frame(&mut observers, args.batch_size.get())?;
     let mut run = Run {
         backend: name.into(), mode: "direct".into(), views: args.views,
+        wgpu_views_per_submission: (name == "wgpu").then_some(args.batch_size.get().min(args.views)),
         adapter: backend.identity().into(), pci_device: report::pci_device(&args.node)?,
         font_family: args.family.clone(), fontconfig_match: report::font_match(&args.family)?,
         font_points: args.points, font_pixels: args.points * 96.0 / 72.0,
@@ -309,13 +313,13 @@ pub(super) fn child(args: &Args, name: &str) -> Result<()> {
     let mut final_marker = [0; 3];
     for case in CASES {
         feed_all(&mut sources, workload::fixture().as_bytes())?;
-        backend.frame(&mut observers)?;
+        backend.frame(&mut observers, args.batch_size.get())?;
         let mut samples = report::FrameSamples::new(args.frames);
         for index in 0..args.warmup + args.frames {
             let (input, marker) = workload::update(case, index)?;
             samples.measure(index >= args.warmup, input.len() * args.views, || {
                 feed_all(&mut sources, input.as_bytes())?;
-                backend.frame(&mut observers)
+                backend.frame(&mut observers, args.batch_size.get())
             })?;
             final_marker = marker;
         }

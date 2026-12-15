@@ -11,7 +11,7 @@ use cosmic_text::{Buffer, CacheKey, Metrics, SwashContent};
 #[cfg(feature = "render-gpu")]
 use glyphon::{ContentType, CustomGlyph, RasterizedCustomGlyph};
 #[cfg(feature = "render-gpu")]
-use std::cell::OnceCell;
+use std::{cell::OnceCell, rc::Weak};
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
@@ -21,6 +21,8 @@ use std::{
 
 const MAX_CACHED_RUNS: usize = 1024;
 const MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(feature = "render-gpu")]
+const MAX_CACHED_RASTERS: usize = 8192;
 
 pub(crate) struct ShapedRun {
     pub glyphs: Vec<LayoutGlyph>,
@@ -36,6 +38,14 @@ struct CachedRun {
     run: Rc<ShapedRun>,
     bytes: usize,
 }
+#[cfg(feature = "render-gpu")]
+struct CachedRaster {
+    id: u16,
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+}
 /// Visible rows own handles independently of the bounded recent-shape cache.
 pub(crate) struct TextResources {
     pub fonts: FontSystem,
@@ -46,9 +56,17 @@ pub(crate) struct TextResources {
     #[cfg(feature = "render-gpu")]
     pub rasters: Vec<RasterizedCustomGlyph>,
     #[cfg(feature = "render-gpu")]
-    raster_ids: HashMap<CacheKey, u16>,
+    raster_ids: HashMap<CacheKey, Option<CachedRaster>>,
     #[cfg(feature = "render-gpu")]
     raster_bytes: usize,
+    #[cfg(feature = "render-gpu")]
+    raster_epoch: u64,
+    #[cfg(feature = "render-gpu")]
+    prepared_runs: Vec<Weak<ShapedRun>>,
+    #[cfg(feature = "render-gpu")]
+    has_unused_rasters: bool,
+    #[cfg(feature = "render-gpu")]
+    raster_exhausted: bool,
     options: RenderOptions,
     family: String,
     shapes: HashMap<u64, Vec<Rc<CachedRun>>>,
@@ -135,6 +153,14 @@ impl TextResources {
             raster_ids: HashMap::new(),
             #[cfg(feature = "render-gpu")]
             raster_bytes: 0,
+            #[cfg(feature = "render-gpu")]
+            raster_epoch: 0,
+            #[cfg(feature = "render-gpu")]
+            prepared_runs: Vec::new(),
+            #[cfg(feature = "render-gpu")]
+            has_unused_rasters: false,
+            #[cfg(feature = "render-gpu")]
+            raster_exhausted: false,
             options: options.clone(),
             family,
             shapes: HashMap::new(),
@@ -247,7 +273,68 @@ impl TextResources {
     }
 
     #[cfg(feature = "render-gpu")]
-    pub fn prepare_custom(&mut self, run: &ShapedRun) -> Result<()> {
+    pub fn raster_epoch(&self) -> u64 {
+        self.raster_epoch
+    }
+
+    #[cfg(feature = "render-gpu")]
+    pub fn cache_needs_trim(&mut self) -> bool {
+        if self.raster_exhausted {
+            return true;
+        }
+        let unused = &mut self.has_unused_rasters;
+        self.prepared_runs.retain(|run| {
+            let alive = run.strong_count() != 0;
+            *unused |= !alive;
+            alive
+        });
+        (self.raster_ids.len() >= MAX_CACHED_RASTERS
+            || self.raster_bytes >= MAX_CACHED_BYTES.min(self.options.max_svg_bytes) / 2)
+            && (self.has_unused_rasters
+                || self
+                    .recent
+                    .iter()
+                    .any(|cached| Rc::strong_count(&cached.run) == 1))
+    }
+
+    /// Clear shape handles together with raster ids. Renderers must invalidate
+    /// their scene when this epoch changes before using any retained custom ids.
+    #[cfg(feature = "render-gpu")]
+    pub fn trim_caches(&mut self) {
+        self.shapes = HashMap::new();
+        self.recent = VecDeque::new();
+        self.cached_bytes = 0;
+        self.rasters = Vec::new();
+        self.raster_ids = HashMap::new();
+        self.raster_bytes = 0;
+        self.swash = SwashCache::new();
+        self.raster_epoch = self.raster_epoch.wrapping_add(1);
+        self.prepared_runs = Vec::new();
+        self.has_unused_rasters = false;
+        self.raster_exhausted = false;
+    }
+
+    /// Payload and container estimate; font files and allocator overhead are excluded.
+    #[cfg(feature = "render-gpu")]
+    pub fn cache_bytes(&self) -> u64 {
+        let rasters = self
+            .rasters
+            .iter()
+            .map(|raster| raster.data.capacity())
+            .sum::<usize>();
+        self.cached_bytes
+            .saturating_add(rasters)
+            .saturating_add(self.rasters.capacity() * std::mem::size_of::<RasterizedCustomGlyph>())
+            .saturating_add(
+                self.raster_ids.capacity()
+                    * std::mem::size_of::<(CacheKey, Option<CachedRaster>)>(),
+            )
+            .saturating_add(self.prepared_runs.capacity() * std::mem::size_of::<Weak<ShapedRun>>())
+            as u64
+    }
+
+    #[cfg(feature = "render-gpu")]
+    pub fn prepare_custom(&mut self, run: &Rc<ShapedRun>) -> Result<()> {
         if run.custom.get().is_some() {
             return Ok(());
         }
@@ -261,50 +348,77 @@ impl TextResources {
         )?;
         for glyph in &run.glyphs {
             let physical = glyph.physical((0.0, self.options.baseline), 1.0);
-            let Some(image) = self.swash.get_image(&mut self.fonts, physical.cache_key) else {
-                continue;
-            };
-            if image.placement.width == 0 || image.placement.height == 0 {
-                continue;
-            }
-            let id = if let Some(id) = self.raster_ids.get(&physical.cache_key) {
-                *id
-            } else {
-                let id = u16::try_from(self.rasters.len())
-                    .map_err(|_| Error::new(ErrorKind::LimitExceeded, "glyph atlas exhausted"))?;
+            if !self.raster_ids.contains_key(&physical.cache_key) {
+                // The retained raster already owns the pixels. Caching a second
+                // Swash image would duplicate every glyph and grow without bound.
+                let Some(image) = self
+                    .swash
+                    .get_image_uncached(&mut self.fonts, physical.cache_key)
+                else {
+                    self.raster_ids.insert(physical.cache_key, None);
+                    continue;
+                };
+                if image.placement.width == 0 || image.placement.height == 0 {
+                    self.raster_ids.insert(physical.cache_key, None);
+                    continue;
+                }
+                let id = u16::try_from(self.rasters.len()).map_err(|_| {
+                    self.raster_exhausted = true;
+                    Error::new(ErrorKind::LimitExceeded, "glyph atlas exhausted")
+                })?;
                 self.options
                     .check_pixels(image.placement.width, image.placement.height)?;
-                self.options
-                    .check_bytes(self.raster_bytes, image.data.len())?;
-                self.rasters.push(RasterizedCustomGlyph {
-                    data: image.data.clone(),
-                    content_type: match image.content {
-                        SwashContent::Mask => ContentType::Mask,
-                        SwashContent::Color => ContentType::Color,
-                        SwashContent::SubpixelMask => {
-                            return Err(Error::new(
-                                ErrorKind::Unsupported,
-                                "unsupported subpixel raster",
-                            ));
-                        }
-                    },
-                });
+                if let Err(error) = self
+                    .options
+                    .check_bytes(self.raster_bytes, image.data.len())
+                {
+                    // A partly prepared frame must not leave the next update
+                    // stuck behind its now-full cache, even while runs are held.
+                    self.raster_exhausted = true;
+                    return Err(error);
+                }
+                let content_type = match image.content {
+                    SwashContent::Mask => ContentType::Mask,
+                    SwashContent::Color => ContentType::Color,
+                    SwashContent::SubpixelMask => {
+                        return Err(Error::new(
+                            ErrorKind::Unsupported,
+                            "unsupported subpixel raster",
+                        ));
+                    }
+                };
                 self.raster_bytes += image.data.len();
-                self.raster_ids.insert(physical.cache_key, id);
-                id
+                self.raster_ids.insert(
+                    physical.cache_key,
+                    Some(CachedRaster {
+                        id,
+                        left: image.placement.left,
+                        top: image.placement.top,
+                        width: image.placement.width,
+                        height: image.placement.height,
+                    }),
+                );
+                self.rasters.push(RasterizedCustomGlyph {
+                    data: image.data,
+                    content_type,
+                });
+            }
+            let Some(raster) = &self.raster_ids[&physical.cache_key] else {
+                continue;
             };
             custom.push(CustomGlyph {
-                id,
-                left: (physical.x + image.placement.left) as f32,
-                top: (physical.y - image.placement.top) as f32,
-                width: image.placement.width as f32,
-                height: image.placement.height as f32,
+                id: raster.id,
+                left: (physical.x + raster.left) as f32,
+                top: (physical.y - raster.top) as f32,
+                width: raster.width as f32,
+                height: raster.height as f32,
                 color: None,
                 snap_to_physical_pixel: true,
                 metadata: 0,
             });
         }
         let _ = run.custom.set(custom);
+        self.prepared_runs.push(Rc::downgrade(run));
         Ok(())
     }
 }

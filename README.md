@@ -278,7 +278,42 @@ For an application-owned target, use `set_target` with a matching texture.
 Use `encode_present` to copy the rendered content to a presentation texture.
 Use `Readback` only when the host needs pixels in CPU memory.
 
+### Multiple views and retained presentation
+
+Use `GpuBatch::new(&resources)` for views on one resource pool. Call `encode`
+for native output or `render` for a full presentation. Call `submit` once.
+Dropping a batch discards its commands and forces fresh draws next time.
+Do not interleave other updates on the same pool while a batch is open.
+
+For a compositor texture that preserves its contents, keep one `PresentationTarget`
+per texture and call `GpuBatch::render_damage`. The engine combines adjacent
+changed rows. It copies RGBA8 regions or draws with a scissor for conversion.
+Invalidate the target after another writer changes it. Use full presentation
+for swapchain images with unknown contents. Outside a batch, commit the receipt
+from `encode_present_damage` only after submitting its encoder.
+
+`ManagedRenderer` takes a resource pool and a retained-byte budget. Register
+each view with `insert`, then use `set_visibility` when a tab or window changes.
+Keep feeding every session. Pass `(ManagedViewId, Source)` pairs to `render`.
+Only focused and unfocused visible views draw. Background, hidden, minimized
+and suspended views catch up on their next visible update.
+
+The manager evicts the least recently used inactive views first. It keeps
+visible output even when that exceeds the budget. Check `ManagedFrame::pressure`
+for the excess. The estimate includes shared atlases, owned textures, buffers
+and selected CPU caches, not driver residency or application-owned targets.
+Use a separate pool to isolate a manager's budget.
+
+See the [rendering parity audit](docs/rendering-parity.md) before replacing
+the native renderer.
+
 ### Rendering checks
+
+Run `cargo run --release --locked --no-default-features --features headless,render-gpu --example gpu_portability -- --backend vulkan`
+on a Vulkan host. Use `metal` on macOS or `dx12` on Windows. The probe requires
+a hardware adapter. The portable GPU workflow builds both targets on hosted
+runners. Only a manual dispatch with `hardware=true` runs the native GPU probes
+on trusted self-hosted runners.
 
 Run `cargo run --release --no-default-features --features render-cpu,render-gpu --example render_scale -- gpu scale`
 for eight active sessions, scrolling, alternate-screen updates and a 3840 × 2156
@@ -298,9 +333,16 @@ Use `WGPU_VALIDATION=1` for a separate validation run, not for timing.
 
 For GPU-only measurements, add `--direct --views 1,4,16,32,64` to the
 `gpu_compare` arguments. The harness updates independent sessions and views.
-It waits for the whole batch of EGL pbuffer blits or WGPU texture copies.
+It waits for all EGL pbuffer blits or WGPU batches with retained damage copies.
+The default matches `ManagedRenderer`: two visible views per submission.
+Use `--batch-size N` to compare other sizes on your device.
 It reads back the final targets outside the timed region. These measurements
 exclude window scheduling, display refresh and scanout.
+
+To compare 64 visible terminals with one visible terminal on Linux, run
+`cargo run --release --locked --no-default-features --features render-gpu,vulkan-interop --example gpu_managed`.
+All 64 sessions receive output in both cases. The example checks restored
+pixels outside the timed region. Set `-- --budget-bytes N` to vary retention.
 
 To check repeated resizing, view destruction, device replacement and pool pressure, run
 `cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_stability`.

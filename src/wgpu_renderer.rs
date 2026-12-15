@@ -4,12 +4,21 @@
 //! reads GPU memory. Use [`Readback`] explicitly when CPU pixels are required.
 //! All textures, encoders and queues passed here must belong to the same device.
 
+mod batch;
+mod budget;
+mod damage;
+mod managed;
+mod present;
 mod readback;
 mod resources;
 #[cfg(test)]
 mod tests;
 
 pub use crate::render_core::{RenderOptions, Source};
+pub use batch::GpuBatch;
+pub use budget::GpuMemoryUsage;
+pub use damage::{PresentationDamageStats, PresentationReceipt, PresentationTarget};
+pub use managed::*;
 pub use readback::Readback;
 pub use resources::{DeviceLossNotifier, GpuResources};
 pub use wgpu;
@@ -56,6 +65,8 @@ pub struct GpuRenderer {
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: u64,
     clear_target: bool,
+    presentation_damage: damage::DamageState,
+    text_epoch: u64,
 }
 
 struct ImageLayer {
@@ -119,6 +130,8 @@ impl GpuRenderer {
             vertex_buffer,
             vertex_capacity,
             clear_target: true,
+            presentation_damage: damage::DamageState::default(),
+            text_epoch: 0,
         })
     }
 
@@ -234,6 +247,7 @@ impl GpuRenderer {
         if let Some(error) = self.device_loss() {
             return Err(error);
         }
+        self.resources.ensure_unbatched()?;
         let result = self.encode_inner(source.into(), encoder);
         let result = result.and_then(|()| match self.device_loss() {
             Some(error) => Err(error),
@@ -336,6 +350,7 @@ impl GpuRenderer {
         if self.external_target {
             validate_texture(&self.texture, width, height, TARGET_USAGE)?;
         }
+        self.prepare_cache_budget()?;
         self.scene.update(source)?;
         let padding = self.scene.options.padding;
         let viewport_width = width - padding * 2;
@@ -386,6 +401,8 @@ impl GpuRenderer {
         if self.scene.dirty.is_empty() {
             return Ok(());
         }
+        let mut group = self.text_group.borrow_mut();
+        shared.prepare_atlas(&mut group);
         let Resources {
             device,
             queue,
@@ -393,10 +410,7 @@ impl GpuRenderer {
             image,
             ..
         } = &mut *shared;
-        let mut group = self.text_group.borrow_mut();
         let atlas = &mut group.atlas;
-        // Previous commands must already be submitted before glyphs become evictable.
-        atlas.trim();
         let mut text_resources = self.scene.resources.borrow_mut();
         for &y in &self.scene.dirty {
             for text in &self.scene.rows[y].text {
@@ -694,89 +708,15 @@ impl GpuRenderer {
                 copy_rows(encoder, &intermediate.texture, &self.texture);
             }
         }
+        self.presentation_damage.record(
+            width,
+            height,
+            padding,
+            cell_height,
+            &self.scene.dirty,
+            self.clear_target || self.scene.dirty.len() == self.scene.rows.len(),
+        );
         self.clear_target = false;
-        Ok(())
-    }
-
-    /// Encode presentation into an exact-size RGBA/BGRA Unorm or sRGB texture.
-    ///
-    /// The target requires RENDER_ATTACHMENT usage. This performs no readback and
-    /// no submission. Submit this encoder after any encoded terminal update.
-    /// sRGB targets receive a transfer-correct conversion, preserving byte colors.
-    pub fn encode_present(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::Texture,
-    ) -> Result<()> {
-        if let Some(error) = self.device_loss() {
-            return Err(error);
-        }
-        validate_texture(
-            target,
-            self.texture.width(),
-            self.texture.height(),
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        )?;
-        if !matches!(
-            target.format(),
-            wgpu::TextureFormat::Rgba8Unorm
-                | wgpu::TextureFormat::Bgra8Unorm
-                | wgpu::TextureFormat::Rgba8UnormSrgb
-                | wgpu::TextureFormat::Bgra8UnormSrgb
-        ) {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "unsupported GPU presentation format",
-            ));
-        }
-        if target == &self.texture {
-            return Err(invalid(
-                "presentation target must differ from the terminal texture",
-            ));
-        }
-        let mut shared = self.resources.0.borrow_mut();
-        let Resources {
-            device,
-            presentation,
-            ..
-        } = &mut *shared;
-        let pipeline = presentation.entry(target.format()).or_insert_with(|| {
-            resources::pipeline(
-                device,
-                include_str!("wgpu_renderer/present.wgsl"),
-                target.format(),
-                None,
-                false,
-            )
-        });
-        let mut bindings = self.presentation_bindings.borrow_mut();
-        let binding = bindings.entry(target.format()).or_insert_with(|| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("terminal presentation binding"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.view),
-                }],
-            })
-        });
-        let target_view = target.create_view(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("terminal presentation"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &*binding, &[]);
-        pass.draw(0..3, 0..1);
         Ok(())
     }
 }
