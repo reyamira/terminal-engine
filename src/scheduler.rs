@@ -1,5 +1,6 @@
 mod resources;
 pub use resources::*;
+mod wake;
 
 #[cfg(any(feature = "pty", test))]
 use crate::SessionOptions;
@@ -12,7 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
 };
@@ -66,24 +67,6 @@ pub struct SchedulerWake {
     alive: Arc<AtomicBool>,
 }
 
-impl SchedulerWake {
-    /// Coalesce notifications until the owner receives the preceding wake.
-    /// Returns false if the scheduler has been dropped.
-    pub fn wake(&self) -> bool {
-        if !self.alive.load(Ordering::Acquire) {
-            return false;
-        }
-        if self.pending.swap(true, Ordering::AcqRel) {
-            return true;
-        }
-        if self.sender.send(Wake::Host).is_err() {
-            self.pending.store(false, Ordering::Release);
-            return false;
-        }
-        true
-    }
-}
-
 #[cfg(feature = "pty")]
 struct SessionWake {
     id: SessionId,
@@ -91,15 +74,6 @@ struct SessionWake {
     sender: Sender<Wake>,
     pending: AtomicBool,
     active: AtomicBool,
-}
-
-#[cfg(feature = "pty")]
-impl SessionWake {
-    fn notify(&self) {
-        if self.active.load(Ordering::Acquire) && !self.pending.swap(true, Ordering::AcqRel) {
-            let _ = self.sender.send(Wake::Session(self.id, self.token.clone()));
-        }
-    }
 }
 
 struct Entry {
@@ -265,56 +239,6 @@ impl Scheduler {
         self.deadlines.first().map(|&(due, _)| due)
     }
 
-    /// Wait for PTY readiness, host requests, animation, or inactive compression.
-    /// `None` waits indefinitely when no native work is scheduled. Returns false
-    /// only when the caller's timeout expires without work. This does not parse.
-    pub fn wait(&mut self, timeout: Option<Duration>) -> bool {
-        self.wait_until(timeout.and_then(|duration| Instant::now().checked_add(duration)))
-    }
-
-    /// Keep absolute deadlines intact for owner loops that already have one.
-    pub(crate) fn wait_until(&mut self, limit: Option<Instant>) -> bool {
-        loop {
-            self.receive_ready();
-            self.queue_deadlines();
-            let host_ready = std::mem::take(&mut self.host_ready);
-            if !self.ready.is_empty() || host_ready {
-                return true;
-            }
-            let deadline = match (limit, self.next_deadline()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some(due) = deadline {
-                let now = Instant::now();
-                if due <= now {
-                    if limit.is_some_and(|limit| limit <= now) {
-                        // Stale notifications must not hide a valid wake behind
-                        // the bounded bookkeeping batch, even for a zero timeout.
-                        match self.receiver.try_recv() {
-                            Ok(wake) => self.accept(wake),
-                            Err(_) => return false,
-                        }
-                    }
-                    continue;
-                }
-                match self
-                    .receiver
-                    .recv_timeout(due.saturating_duration_since(now))
-                {
-                    Ok(wake) => self.accept(wake),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return false,
-                }
-            } else {
-                match self.receiver.recv() {
-                    Ok(wake) => self.accept(wake),
-                    Err(_) => return false,
-                }
-            }
-        }
-    }
-
     /// Service each selected session once, then put unfinished output at the tail.
     /// Errors belong to their session; they do not stop service of other sessions.
     pub fn service(&mut self) -> Vec<SessionUpdate> {
@@ -426,17 +350,6 @@ impl Scheduler {
         updates
     }
 
-    #[cfg(feature = "pty")]
-    fn session_wake(&self, id: SessionId) -> Arc<SessionWake> {
-        Arc::new(SessionWake {
-            id,
-            token: Arc::new(()),
-            sender: self.host.sender.clone(),
-            pending: AtomicBool::new(true),
-            active: AtomicBool::new(true),
-        })
-    }
-
     fn take_entry(&mut self, id: SessionId) -> Option<Entry> {
         let mut entry = self.sessions.remove(&id)?;
         #[cfg(feature = "pty")]
@@ -469,50 +382,6 @@ impl Scheduler {
         entry.queued = true;
         self.sessions.insert(id, entry);
         self.ready.push_back(id);
-    }
-
-    fn accept(&mut self, wake: Wake) {
-        match wake {
-            Wake::Host => {
-                self.host.pending.store(false, Ordering::Release);
-                self.host_ready = true;
-            }
-            #[cfg(feature = "pty")]
-            Wake::Session(id, token) => {
-                if let Some(entry) = self.sessions.get_mut(&id) {
-                    if Arc::ptr_eq(&entry.wake.token, &token) && !entry.queued && !entry.suspended {
-                        entry.queued = true;
-                        self.ready.push_back(id);
-                    }
-                }
-            }
-        }
-    }
-
-    fn receive_ready(&mut self) {
-        // Bound bookkeeping too, including stale notifications from removals.
-        for _ in 0..256 {
-            match self.receiver.try_recv() {
-                Ok(wake) => self.accept(wake),
-                Err(_) => break,
-            }
-        }
-    }
-
-    fn queue_deadlines(&mut self) {
-        let now = Instant::now();
-        while let Some(&(due, id)) = self.deadlines.first() {
-            if due > now {
-                break;
-            }
-            self.deadlines.pop_first();
-            let entry = self.sessions.get_mut(&id).unwrap();
-            entry.deadline = None;
-            if !entry.queued {
-                entry.queued = true;
-                self.ready.push_back(id);
-            }
-        }
     }
 }
 
@@ -570,153 +439,4 @@ impl Drop for Mutation<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(feature = "pty")]
-    #[test]
-    fn final_output_survives_exit_and_bounded_service() {
-        let mut scheduler = Scheduler::new(SchedulerConfig {
-            bytes_per_session: NonZeroUsize::new(1).unwrap(),
-            ..SchedulerConfig::default()
-        });
-        let mut command = Command::new("/bin/sh");
-        // The PTY translates each LF into CRLF. Drain more than two full
-        // buffers and check both the full history and the final partial line.
-        command.args(["-c", "printf '\\033[?25l'; i=0; while [ \"$i\" -lt 30000 ]; do printf 'line\\n'; i=$((i+1)); done; printf final-marker; exit 7"]);
-        let id = scheduler
-            .spawn_command(SessionOptions::default(), command)
-            .unwrap();
-        let limit = Instant::now() + Duration::from_secs(5);
-        let mut total = 0;
-        let mut turns = 0;
-        loop {
-            assert!(scheduler.wait(Some(limit.saturating_duration_since(Instant::now()))));
-            let updates = scheduler.service();
-            assert!(updates.iter().all(|update| update.error.is_none()));
-            for update in &updates {
-                total += update.bytes_consumed;
-                turns += usize::from(update.bytes_consumed > 0);
-            }
-            if updates
-                .iter()
-                .any(|update| update.id == id && !update.alive && update.output_drained)
-            {
-                break;
-            }
-            assert!(Instant::now() < limit, "process did not finish");
-        }
-        assert_eq!(
-            total,
-            b"\x1b[?25l".len() + 30_000 * b"line\r\n".len() + b"final-marker".len()
-        );
-        assert!(turns >= 3);
-        let session = scheduler.session(id).unwrap();
-        assert_eq!(session.info().exit_code, Some(7));
-        assert!(session.info().scrollback_rows > 29_900);
-        assert!(
-            session
-                .read("screen", "plain")
-                .unwrap()
-                .contains("final-marker")
-        );
-    }
-
-    #[test]
-    fn host_wakes_coalesce_and_rearm() {
-        let mut scheduler = Scheduler::default();
-        let wake = scheduler.wake_handle();
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    for _ in 0..1000 {
-                        assert!(wake.wake());
-                    }
-                })
-                .join()
-                .unwrap();
-        });
-        let mut session = Session::replay(SessionOptions::default()).unwrap();
-        session.feed(b"\x1b[?25l").unwrap();
-        let id = scheduler.insert(session).unwrap();
-        assert!(scheduler.wait(Some(Duration::ZERO)));
-        scheduler.service();
-        scheduler.remove(id).unwrap();
-        assert!(!scheduler.wait(Some(Duration::ZERO)));
-        let worker = std::thread::spawn(move || wake.wake());
-        assert!(scheduler.wait(Some(Duration::from_secs(1))));
-        assert!(worker.join().unwrap());
-        let wake = scheduler.wake_handle();
-        drop(scheduler);
-        assert!(!wake.wake());
-    }
-
-    #[test]
-    fn host_mutation_is_serviced_after_unwind() {
-        let mut scheduler = Scheduler::default();
-        let id = scheduler
-            .insert(Session::replay(SessionOptions::default()).unwrap())
-            .unwrap();
-        scheduler.service();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scheduler.with_session(id, |session| {
-                #[cfg(feature = "pty")]
-                session.set_waker(Arc::new(|| {}));
-                session.feed(b"\x1b[?25lhost-marker").unwrap();
-                panic!("host callback failed");
-            });
-        }));
-        assert!(result.is_err());
-        assert!(scheduler.wait(Some(Duration::ZERO)));
-        let updates = scheduler.service();
-        assert!(updates[0].changed);
-        assert!(updates[0].error.is_none());
-        assert!(
-            scheduler
-                .session(id)
-                .unwrap()
-                .read("screen", "plain")
-                .unwrap()
-                .contains("host-marker")
-        );
-        assert!(!scheduler.wait(Some(Duration::ZERO)));
-    }
-
-    #[test]
-    fn replacement_reindexes_and_ignores_old_wakes() {
-        let mut scheduler = Scheduler::default();
-        let old = scheduler
-            .insert(Session::replay(SessionOptions::default()).unwrap())
-            .unwrap();
-        scheduler.service();
-        #[cfg(feature = "pty")]
-        let stale = scheduler.sessions[&old].wake.clone();
-        let replacement = Session::replay(SessionOptions::default()).unwrap();
-        let new = replacement.id();
-        let (current, removed) = scheduler
-            .with_session(old, |session| std::mem::replace(session, replacement))
-            .unwrap();
-        assert_eq!(current, new);
-        assert_eq!(removed.id(), old);
-        assert!(scheduler.session(old).is_none());
-        assert!(scheduler.session(new).is_some());
-        // Model an already-published callback racing with replacement/removal.
-        #[cfg(feature = "pty")]
-        scheduler
-            .host
-            .sender
-            .send(Wake::Session(old, stale.token.clone()))
-            .unwrap();
-        let updates = scheduler.service();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].id, new);
-        scheduler.remove(new).unwrap();
-        #[cfg(feature = "pty")]
-        scheduler
-            .host
-            .sender
-            .send(Wake::Session(new, Arc::new(())))
-            .unwrap();
-        assert!(!scheduler.wait(Some(Duration::ZERO)));
-    }
-}
+mod tests;

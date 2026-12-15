@@ -1,6 +1,5 @@
-use super::{
-    Cancel, Condition, ConditionPoll, Error, Observation, Poll, Wait, check_updates, run_driver,
-};
+use super::driver::{check_updates, run_driver};
+use super::{Cancel, Condition, ConditionPoll, Error, Observation, Poll, Wait};
 use crate::{Scheduler, SessionId, SessionUpdate};
 use std::{
     collections::VecDeque,

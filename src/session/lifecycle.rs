@@ -1,0 +1,295 @@
+use super::{CheckedWriter, Session, launch::Backend, validate_size};
+#[cfg(feature = "pty")]
+use crate::pty;
+use crate::{
+    CursorDefaults, GestureOptions, KeyboardOptions, Result, SessionId, SessionMode,
+    SessionOptions, transport::Outbound, vt,
+};
+use libghostty_vt::{
+    Terminal,
+    key::{Encoder, Event},
+    mouse,
+    render::RenderState,
+    search::{MatchBuffer, Search},
+    selection::gesture,
+};
+use serde_json::json;
+#[cfg(feature = "pty")]
+use std::sync::{Arc, atomic::Ordering};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+impl Session {
+    /// Restore source geometry and VT state under the caller's current policy.
+    /// Native restore evicts older images when the chosen budget cannot hold them.
+    pub fn restore(bytes: &[u8], options: SessionOptions) -> Result<Self> {
+        if bytes.is_empty() {
+            return Err("snapshot must not be empty".into());
+        }
+        #[cfg(feature = "png")]
+        vt::png_setup()?;
+        let mut terminal = vt::decode_snapshot(bytes, options.image_storage_limit, None)?;
+        let columns = u32::from(terminal.cols()?);
+        let rows = u32::from(terminal.rows()?);
+        let cell_width = terminal.width_px()? / columns;
+        let cell_height = terminal.height_px()? / rows;
+        validate_size(columns, rows, cell_width, cell_height)?;
+        // Snapshot decoder restores only VT state, not host access policy.
+        vt::configure(&mut terminal, &options)?;
+        vt::apply_theme(&mut terminal, &options.theme)?;
+        Self::from_terminal(
+            terminal,
+            Backend::Replay,
+            cell_width,
+            cell_height,
+            None,
+            &options,
+            #[cfg(feature = "pty")]
+            None,
+        )
+    }
+
+    pub(super) fn from_terminal(
+        mut terminal: Terminal<'static, 'static>,
+        backend: Backend,
+        cell_width: u32,
+        cell_height: u32,
+        cwd: Option<String>,
+        options: &SessionOptions,
+        #[cfg(feature = "pty")] handler: Option<Box<dyn crate::ResumeHandler>>,
+    ) -> Result<Self> {
+        let effects = Rc::new(RefCell::new(vt::Effects::new(options)?));
+        #[cfg(feature = "pty")]
+        let mut pty = None;
+        let outbound = match backend {
+            #[cfg(feature = "pty")]
+            Backend::Owned(child) => {
+                let transport = Outbound::Owned(child.input.clone(), child.exit.clone());
+                pty = Some(child);
+                transport
+            }
+            Backend::Attached(host) => Outbound::Attached {
+                host: RefCell::new(host),
+                exit: Default::default(),
+            },
+            Backend::Replay => Outbound::Replay,
+        };
+        let outbound = Rc::new(outbound);
+        #[cfg(feature = "pty")]
+        if let (Some(handler), Some(pty)) = (handler, &pty) {
+            effects.borrow_mut().resume = Some(vt::ResumeReports {
+                handler,
+                source: pty.resume_source(),
+            });
+        }
+        vt::callbacks(&mut terminal, &effects, outbound.clone())?;
+        let columns = terminal.cols()?.into();
+        let rows = terminal.rows()?.into();
+        let cwd = vt::optional_text(terminal.pwd()?).or(cwd);
+        let search = Search::new(&terminal)?;
+        let mut session = Self {
+            id: SessionId(uuid::Uuid::new_v4()),
+            resources: Default::default(),
+            views: Default::default(),
+            outbound,
+            terminal,
+            #[cfg(feature = "pty")]
+            pty,
+            effects,
+            search,
+            native_render: RenderState::new()?,
+            renderer: vt::Renderer::new()?,
+            encoder: Encoder::new()?,
+            key_event: Event::new()?,
+            keyboard_options: KeyboardOptions::default(),
+            cursor_defaults: CursorDefaults::default(),
+            mouse_encoder: mouse::Encoder::new()?,
+            mouse_event: mouse::Event::new()?,
+            mouse_buttons: 0,
+            encoded: Vec::with_capacity(128),
+            gesture: gesture::Gesture::new()?,
+            gesture_options: GestureOptions::default(),
+            match_buffer: MatchBuffer::new(),
+            clock: Instant::now(),
+            animation_due: None,
+            columns,
+            rows,
+            cell_width,
+            cell_height,
+            revision: 0,
+            title: String::new(),
+            cwd,
+            output_revision: 0,
+            #[cfg(feature = "automation")]
+            last_output: None,
+            #[cfg(feature = "gpu-experiment")]
+            gpu_activity: 1,
+            scrollback_rows: 0,
+            viewport_offset: 0,
+            alternate_screen: false,
+            exit_code: None,
+            pending: true,
+            force_frame: true,
+        };
+        session.mouse_encoder.set_track_last_cell(true);
+        session.refresh()?;
+        Ok(session)
+    }
+
+    #[cfg(feature = "pty")]
+    /// Install a thread-safe host notification. Existing readiness is checked
+    /// under the producer lock, so attaching after spawn cannot lose an edge.
+    pub fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(pty) = &self.pty {
+            pty.set_waker(waker.clone());
+            if pty.exit.load(Ordering::Acquire) != -1 {
+                waker();
+            }
+        }
+    }
+
+    #[cfg(feature = "pty")]
+    /// Capture a finite turn. Bytes arriving later belong to the next turn.
+    pub fn begin_tick(&self) -> usize {
+        self.pty.as_ref().map_or(0, pty::Pty::begin_output)
+    }
+
+    pub fn pending_output_bytes(&self) -> usize {
+        #[cfg(feature = "pty")]
+        if let Some(pty) = &self.pty {
+            return pty.output_bytes();
+        }
+        0
+    }
+    pub fn output_drained(&self) -> bool {
+        #[cfg(feature = "pty")]
+        if let Some(pty) = &self.pty {
+            return pty.output_drained();
+        }
+        !self.is_alive()
+    }
+
+    #[cfg(feature = "pty")]
+    /// Consume one reusable transport buffer, the scheduling preemption point.
+    /// Native parsing of an already-started buffer is atomic.
+    pub fn consume_output(&mut self) -> Result<usize> {
+        self.check_reply()?;
+        let Some((bytes, count)) = self.pty.as_ref().and_then(pty::Pty::take_output) else {
+            return Ok(0);
+        };
+        let result = self.ingest(&bytes[..count]);
+        self.pty.as_ref().unwrap().recycle_output(bytes);
+        result?;
+        Ok(count)
+    }
+
+    /// Finish deferred native state and service animation or exit deadlines.
+    pub fn finish_tick(&mut self) -> Result<bool> {
+        let changed = self.refresh()?;
+        self.check_reply()?;
+        Ok(changed)
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.animation_due
+            .and_then(|ms| self.clock.checked_add(Duration::from_millis(ms)))
+    }
+
+    pub fn tick(&mut self) -> Result<bool> {
+        #[cfg(feature = "pty")]
+        {
+            let mut remaining = self.begin_tick();
+            while remaining != 0 {
+                let count = self.consume_output()?;
+                if count == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(count);
+                if self
+                    .next_deadline()
+                    .is_some_and(|due| due <= Instant::now())
+                {
+                    break;
+                }
+            }
+        }
+        let changed = self.finish_tick()?;
+        #[cfg(feature = "pty")]
+        if self.pending_output_bytes() != 0 {
+            if let Some(pty) = &self.pty {
+                pty.wake();
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Whether the owned or host-provided transport still accepts input.
+    pub fn is_alive(&self) -> bool {
+        self.mode() != SessionMode::Replay && self.outbound.exit_code().is_none()
+    }
+
+    fn ingest(&mut self, bytes: &[u8]) -> Result<()> {
+        let started = Instant::now();
+        vt::write(&mut self.terminal, &self.effects, bytes)?;
+        self.resources.record_ingest(bytes.len(), started.elapsed());
+        #[cfg(feature = "recording")]
+        self.record_change(|recorder| recorder.output(bytes));
+        #[cfg(feature = "automation")]
+        {
+            self.last_output = Some(Instant::now());
+        }
+        self.views.write(bytes);
+        if self.mode() != SessionMode::Replay {
+            self.output_revision = self.output_revision.saturating_add(1);
+        }
+        self.effects
+            .borrow_mut()
+            .push("output", json!({"bytes":bytes.len()}));
+        self.changed();
+        Ok(())
+    }
+
+    /// Feed a host stream or replay. The engine alone reads an owned PTY.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        #[cfg(feature = "pty")]
+        if self.pty.is_some() {
+            return Err("cannot feed an owned PTY".into());
+        }
+        if self.outbound.exit_code().is_some() {
+            return Err("host already reported exit".into());
+        }
+        if bytes.is_empty() {
+            return self.check_reply();
+        }
+        self.ingest(bytes)?;
+        self.refresh()?;
+        self.check_reply()
+    }
+
+    #[cfg(feature = "pty")]
+    /// Explicit closure discards the host's resume record before PTY termination.
+    pub fn close_resume(&mut self) {
+        if let Some(mut resume) = self.effects.borrow_mut().resume.take() {
+            resume.handler.close();
+        }
+    }
+
+    pub fn snapshot(&mut self) -> Result<Vec<u8>> {
+        let mut writer = CheckedWriter::default();
+        self.terminal.encode_snapshot(&mut writer)?;
+        Ok(writer.bytes)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Host shutdown disarms the handler before owned child termination.
+        // Only explicit closure invokes close(); handler Drop belongs to the host.
+        #[cfg(feature = "pty")]
+        self.effects.borrow_mut().resume.take();
+        self.gesture.reset(&self.terminal);
+    }
+}

@@ -1,4 +1,6 @@
+use super::envelope::parse_envelope;
 use super::*;
+use crate::SessionOptions;
 
 fn metadata() -> Metadata {
     Metadata {

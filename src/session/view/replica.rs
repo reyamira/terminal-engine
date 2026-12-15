@@ -1,0 +1,297 @@
+use super::View;
+use crate::{
+    Result,
+    model::{CursorDefaults, Theme},
+    session::{Session, dimensions, inspection::apply_cursor_defaults, resources},
+    vt,
+};
+use libghostty_vt::{
+    Terminal,
+    render::RenderState,
+    search::{MatchBuffer, Search},
+    terminal::ScrollViewport,
+};
+use std::{
+    cell::{Cell, RefCell},
+    mem::size_of,
+    rc::{Rc, Weak},
+};
+
+pub(super) struct Replica {
+    pub(super) terminal: Terminal<'static, 'static>,
+    pub(super) native_render: RenderState<'static>,
+    pub(super) search: Search<'static>,
+    pub(super) matches: MatchBuffer,
+    pub(super) columns: u32,
+    pub(super) rows: u32,
+    pub(super) revision: u64,
+    pub(super) force_frame: bool,
+    pub(super) shareable: bool,
+    pub(super) row_stamps: Vec<u64>,
+    cursor_defaults: CursorDefaults,
+    error: Option<crate::Error>,
+}
+
+impl Replica {
+    fn snapshot(
+        source: &Terminal<'static, 'static>,
+        columns: u32,
+        rows: u32,
+        cursor_defaults: CursorDefaults,
+    ) -> Result<Self> {
+        // Decode the native allocation directly; no Rust snapshot copy or
+        // deferred output queue is retained.
+        let snapshot = source
+            .encode_snapshot_alloc(None)?
+            .ok_or("native terminal returned an empty snapshot")?;
+        let mut terminal = vt::decode_snapshot(
+            &snapshot,
+            source.kitty_image_storage_limit()?,
+            Some(source.continuation_max_bytes()?),
+        )?;
+        terminal.set_scrollback_max_bytes(source.scrollback_max_bytes()?)?;
+        terminal.set_scrollback_max_lines(source.scrollback_max_lines()?)?;
+        terminal.set_kitty_image_from_file_allowed(false)?;
+        terminal.set_kitty_image_temp_file_dir(None)?;
+        terminal.set_kitty_image_from_shared_mem_allowed(false)?;
+        vt::apply_theme(&mut terminal, &vt::default_theme(source)?)?;
+        apply_cursor_defaults(&mut terminal, cursor_defaults)?;
+        terminal.set_selection(None)?;
+        terminal.scroll_viewport(ScrollViewport::Bottom)?;
+        let search = Search::new(&terminal)?;
+        Ok(Self {
+            terminal,
+            native_render: RenderState::new()?,
+            search,
+            matches: MatchBuffer::new(),
+            columns,
+            rows,
+            revision: 1,
+            force_frame: true,
+            shareable: true,
+            row_stamps: Vec::new(),
+            cursor_defaults,
+            error: None,
+        })
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        match &self.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+/// Session-owned weak subscriptions. No view keeps its source session alive.
+#[derive(Default)]
+pub(crate) struct ViewFeed {
+    replicas: Rc<RefCell<Vec<Weak<RefCell<Replica>>>>>,
+    frames: RefCell<Vec<Weak<Cell<usize>>>>,
+}
+
+impl ViewFeed {
+    pub(super) fn replica(&self, session: &Session) -> Result<Rc<RefCell<Replica>>> {
+        match self.shared() {
+            Some(replica) => Ok(replica),
+            None => {
+                let replica = Rc::new(RefCell::new(Replica::snapshot(
+                    &session.terminal,
+                    session.columns,
+                    session.rows,
+                    session.cursor_defaults,
+                )?));
+                self.attach(&replica);
+                Ok(replica)
+            }
+        }
+    }
+
+    pub(super) fn subscribe(
+        &self,
+        frame_capacity: &Rc<Cell<usize>>,
+    ) -> Weak<RefCell<Vec<Weak<RefCell<Replica>>>>> {
+        let mut frames = self.frames.borrow_mut();
+        frames.retain(|frame| frame.strong_count() != 0);
+        frames.push(Rc::downgrade(frame_capacity));
+        Rc::downgrade(&self.replicas)
+    }
+
+    fn shared(&self) -> Option<Rc<RefCell<Replica>>> {
+        self.replicas.borrow().iter().find_map(|replica| {
+            let replica = replica.upgrade()?;
+            let reusable = {
+                let state = replica.borrow();
+                state.shareable && state.error.is_none()
+            };
+            reusable.then_some(replica)
+        })
+    }
+
+    fn attach(&self, replica: &Rc<RefCell<Replica>>) {
+        let mut replicas = self.replicas.borrow_mut();
+        replicas.retain(|replica| replica.strong_count() != 0);
+        replicas.push(Rc::downgrade(replica));
+    }
+
+    pub(crate) fn memory_usage(&self) -> Result<resources::ViewMemoryAccounting> {
+        let mut replicas = self.replicas.borrow_mut();
+        replicas.retain(|replica| replica.strong_count() != 0);
+        let mut frames = self.frames.borrow_mut();
+        frames.retain(|frame| frame.strong_count() != 0);
+        let mut usage = resources::ViewMemoryAccounting {
+            accounted_rust_capacity_bytes: size_of::<RefCell<Vec<Weak<RefCell<Replica>>>>>()
+                + 2 * size_of::<usize>()
+                + replicas.capacity() * size_of::<Weak<RefCell<Replica>>>()
+                + frames.capacity() * size_of::<Weak<Cell<usize>>>(),
+            ..Default::default()
+        };
+        for replica in replicas.iter().filter_map(Weak::upgrade) {
+            let replica = replica.borrow();
+            let native = replica.terminal.memory_usage()?;
+            usage.native_page_resident_bytes = usage
+                .native_page_resident_bytes
+                .saturating_add(native.primary.resident_bytes)
+                .saturating_add(native.alternate.resident_bytes);
+            usage.native_image_bytes = usage
+                .native_image_bytes
+                .saturating_add(native.primary.image_bytes)
+                .saturating_add(native.alternate.image_bytes);
+            usage.accounted_rust_capacity_bytes = usage
+                .accounted_rust_capacity_bytes
+                .saturating_add(size_of::<RefCell<Replica>>() + 2 * size_of::<usize>())
+                .saturating_add(replica.row_stamps.capacity() * size_of::<u64>())
+                .saturating_add(
+                    replica
+                        .error
+                        .as_ref()
+                        .map_or(0, crate::Error::heap_capacity_bytes),
+                );
+        }
+        for frame in frames.iter().filter_map(Weak::upgrade) {
+            usage.count += 1;
+            usage.accounted_rust_capacity_bytes = usage
+                .accounted_rust_capacity_bytes
+                .saturating_add(size_of::<Cell<usize>>() + 2 * size_of::<usize>())
+                .saturating_add(frame.get());
+        }
+        Ok(usage)
+    }
+
+    fn update(&self, mut update: impl FnMut(&mut Replica) -> Result<()>) {
+        self.replicas.borrow_mut().retain(|replica| {
+            let Some(replica) = replica.upgrade() else {
+                return false;
+            };
+            let mut replica = replica.borrow_mut();
+            if replica.error.is_none() {
+                match update(&mut replica) {
+                    Ok(()) => replica.changed(),
+                    Err(error) => replica.error = Some(error),
+                }
+            }
+            true
+        });
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.update(|replica| {
+            replica.terminal.vt_write(bytes);
+            Ok(())
+        });
+    }
+
+    pub(crate) fn resize(&self, columns: u32, rows: u32, cell_width: u32, cell_height: u32) {
+        self.update(|replica| {
+            let (native_columns, native_rows) = dimensions(columns, rows)?;
+            replica
+                .terminal
+                .resize(native_columns, native_rows, cell_width, cell_height)?;
+            replica.columns = columns;
+            replica.rows = rows;
+            Ok(())
+        });
+    }
+
+    pub(crate) fn set_theme(&self, theme: &Theme) {
+        self.update(|replica| {
+            vt::apply_theme(&mut replica.terminal, theme)?;
+            replica.force_frame = true;
+            Ok(())
+        });
+    }
+
+    pub(crate) fn set_cursor_defaults(&self, defaults: CursorDefaults) {
+        self.update(|replica| {
+            apply_cursor_defaults(&mut replica.terminal, defaults)?;
+            replica.force_frame = true;
+            replica.cursor_defaults = defaults;
+            Ok(())
+        });
+    }
+
+    pub(crate) fn set_resource_limits(&self, limits: &resources::SessionResourceLimits) {
+        self.update(|replica| {
+            limits.apply_native(&mut replica.terminal)?;
+            replica.force_frame = true;
+            Ok(())
+        });
+    }
+
+    pub(crate) fn compress_scrollback(
+        &self,
+        status: &mut resources::ScrollbackCompression,
+    ) -> Result<()> {
+        for replica in self.replicas.borrow().iter().filter_map(Weak::upgrade) {
+            let mut replica = replica.borrow_mut();
+            replica.check()?;
+            status.include(&mut replica.terminal)?;
+        }
+        Ok(())
+    }
+}
+
+impl View {
+    pub(super) fn detach(&mut self) -> Result<()> {
+        let replica = self.replica.borrow();
+        replica.check()?;
+        if !replica.shareable {
+            return Ok(());
+        }
+        if Rc::strong_count(&self.replica) == 1 {
+            drop(replica);
+            let mut replica = self.replica.borrow_mut();
+            // Only shareable replicas need future snapshots. The native parser
+            // already owns the restored continuation; tracking it again is wasted.
+            replica.terminal.set_continuation_max_bytes(0)?;
+            replica.shareable = false;
+            return Ok(());
+        }
+        let mut replacement = Replica::snapshot(
+            &replica.terminal,
+            replica.columns,
+            replica.rows,
+            replica.cursor_defaults,
+        )?;
+        replacement.revision = replica.revision;
+        replacement.terminal.set_continuation_max_bytes(0)?;
+        replacement.shareable = false;
+        drop(replica);
+        let replacement = Rc::new(RefCell::new(replacement));
+        if let Some(subscriptions) = self.subscriptions.upgrade() {
+            let mut subscriptions = subscriptions.borrow_mut();
+            subscriptions.retain(|replica| replica.strong_count() != 0);
+            subscriptions.push(Rc::downgrade(&replacement));
+        }
+        self.replica = replacement;
+        self.captured_revision = None;
+        Ok(())
+    }
+}
