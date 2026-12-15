@@ -244,7 +244,7 @@ impl Drop for Consumer {
 }
 
 pub(crate) fn channel() -> io::Result<(Input, Consumer)> {
-    let spool = super::temporary_file()?;
+    let spool = crate::session::temporary_file()?;
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue {
             spool,

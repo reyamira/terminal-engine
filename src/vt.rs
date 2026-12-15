@@ -3,6 +3,7 @@ mod effects;
 mod render;
 
 pub use callbacks::callbacks;
+#[cfg(feature = "pty")]
 pub(crate) use effects::ResumeReports;
 pub use effects::{Effects, paste, write};
 pub use render::Renderer;
@@ -24,6 +25,7 @@ static CONTINUATION_BASELINE: LazyLock<Result<usize>> = LazyLock::new(|| {
         .map_err(|error| error.to_string())
 });
 
+#[cfg(feature = "png")]
 pub fn png_setup() -> Result<()> {
     libghostty_vt::sys::ensure_png_decoder().map_err(|e| format!("initializing PNG decoder: {e}"))
 }

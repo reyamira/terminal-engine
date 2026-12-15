@@ -1,7 +1,6 @@
 use crate::{
     Event as IntelligenceEvent, Intelligence, IntelligenceSource, Result,
     model::{ClipboardProvider, EventBatch, SessionEvent, SessionOptions},
-    pty,
 };
 use libghostty_vt::{Terminal, effect::ClipboardMime};
 use serde_json::{Value, json};
@@ -33,12 +32,17 @@ pub struct Effects {
     pub reply_error: Option<String>,
     pub explicit_paste: bool,
     pub intelligence: Intelligence,
+    pub output_marks: crate::session::commands::OutputMarks,
+    #[cfg(feature = "automation")]
+    pub prompt_revision: u64,
+    #[cfg(feature = "pty")]
     pub resume: Option<ResumeReports>,
 }
 
+#[cfg(feature = "pty")]
 pub(crate) struct ResumeReports {
     pub handler: Box<dyn crate::ResumeHandler>,
-    pub source: pty::ResumeSource,
+    pub source: crate::pty::ResumeSource,
 }
 
 impl Effects {
@@ -48,7 +52,7 @@ impl Effects {
             events: VecDeque::new(),
             event_file: if options.event_retention.is_none() {
                 Some(BufWriter::new(
-                    pty::temporary_file().map_err(|error| error.to_string())?,
+                    crate::session::temporary_file().map_err(|error| error.to_string())?,
                 ))
             } else {
                 None
@@ -66,6 +70,10 @@ impl Effects {
             reply_error: None,
             explicit_paste: false,
             intelligence: Intelligence::default(),
+            output_marks: Default::default(),
+            #[cfg(feature = "automation")]
+            prompt_revision: 0,
+            #[cfg(feature = "pty")]
             resume: None,
         })
     }
@@ -75,11 +83,14 @@ impl Effects {
             self.apply_intelligence(IntelligenceEvent::Context(body));
         } else if let Some(body) = content.strip_prefix(b"26;") {
             self.apply_intelligence(IntelligenceEvent::Agent(body));
-        } else if let Some(resume) = &mut self.resume {
-            if let Some(body) = content.strip_prefix(b"7577;") {
-                resume.source.report(resume.handler.as_mut(), 7577, body);
-            } else if let Some(body) = content.strip_prefix(b"88;") {
-                resume.source.report(resume.handler.as_mut(), 88, body);
+        } else {
+            #[cfg(feature = "pty")]
+            if let Some(resume) = &mut self.resume {
+                if let Some(body) = content.strip_prefix(b"7577;") {
+                    resume.source.report(resume.handler.as_mut(), 7577, body);
+                } else if let Some(body) = content.strip_prefix(b"88;") {
+                    resume.source.report(resume.handler.as_mut(), 88, body);
+                }
             }
         }
     }

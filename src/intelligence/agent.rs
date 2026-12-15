@@ -8,7 +8,8 @@ use super::{IntelligenceSource, display_text};
 const TASK_LIMIT: usize = 256;
 const TASK_BYTES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentMetadata {
     pub source: IntelligenceSource,
     /// Terminal-bound context, never supplied by TAP.
@@ -27,7 +28,8 @@ pub struct AgentMetadata {
     pub task_progress: Option<AgentTaskProgress>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentStatus {
     Idle,
@@ -38,7 +40,8 @@ pub enum AgentStatus {
     Finished,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentTaskProgress {
     pub done: u32,
     pub total: u32,

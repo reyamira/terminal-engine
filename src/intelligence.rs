@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod commands;
 mod context;
 mod event;
+#[cfg(feature = "session")]
 pub(crate) mod native;
 mod program;
 mod signals;
@@ -11,6 +13,10 @@ mod state;
 mod text;
 
 pub use agent::{AgentMetadata, AgentStatus, AgentTaskProgress};
+pub use commands::{
+    COMMAND_HISTORY_LIMIT, CommandBoundary, CommandHistory, CommandId, CommandRecord,
+    PROMPT_HISTORY_LIMIT, PromptId, PromptRecord,
+};
 pub use context::{ContextExit, ContextExitReason, ExecutionContext, ExecutionContextKind};
 pub use event::Event;
 pub use program::PROGRAM_LIMIT;
@@ -21,7 +27,8 @@ pub use text::{DISPLAY_BYTES, display_text};
 
 /// A bounded current snapshot, independent of event retention and VT snapshots.
 /// All child-provided strings remain untrusted, even after display sanitization.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TerminalIntelligence {
     /// Signal revision, independent of the journal cursor and frame revision.
     pub revision: u64,

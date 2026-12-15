@@ -1,5 +1,8 @@
+use std::time::Instant;
+
 use super::{
-    Event, TerminalIntelligence, agent, context, display_text, signals::*, text::set_text,
+    CommandHistory, CommandId, CommandRecord, Event, PromptId, PromptRecord, TerminalIntelligence,
+    agent, context, display_text, signals::*, text::set_text,
 };
 
 /// One session's current reports. Start a fresh instance for a new session.
@@ -8,6 +11,7 @@ pub struct Intelligence {
     // Program records retain explicit values in update order. Inheritance is
     // resolved only when reading, so ancestor changes cannot become stale.
     pub(super) state: TerminalIntelligence,
+    commands: CommandHistory,
 }
 
 impl Intelligence {
@@ -16,9 +20,63 @@ impl Intelligence {
         self.state.revision
     }
 
+    pub fn command_history(&self) -> &CommandHistory {
+        &self.commands
+    }
+
+    pub fn commands(&self) -> impl DoubleEndedIterator<Item = &CommandRecord> + ExactSizeIterator {
+        self.commands.commands()
+    }
+
+    pub fn command(&self, id: CommandId) -> Option<&CommandRecord> {
+        self.commands.command(id)
+    }
+
+    pub fn latest_command(&self) -> Option<&CommandRecord> {
+        self.commands.latest_command()
+    }
+
+    pub fn active_command(&self) -> Option<&CommandRecord> {
+        self.commands.active_command()
+    }
+
+    pub fn last_completed_command(&self) -> Option<&CommandRecord> {
+        self.commands.last_completed_command()
+    }
+
+    pub fn last_failure(&self) -> Option<&CommandRecord> {
+        self.commands.last_failure()
+    }
+
+    pub fn prompts(&self) -> impl DoubleEndedIterator<Item = &PromptRecord> + ExactSizeIterator {
+        self.commands.prompts()
+    }
+
+    pub fn prompt(&self, id: PromptId) -> Option<&PromptRecord> {
+        self.commands.prompt(id)
+    }
+
+    pub fn previous_prompt(&self, id: PromptId) -> Option<&PromptRecord> {
+        self.commands.previous_prompt(id)
+    }
+
+    pub fn next_prompt(&self, id: PromptId) -> Option<&PromptRecord> {
+        self.commands.next_prompt(id)
+    }
+
     /// Apply one event and return whether the visible state changed. Each explicit
     /// command end is a distinct observation, even if the exit code repeats.
     pub fn apply(&mut self, event: Event<'_>) -> bool {
+        self.apply_with_clock(event, Instant::now)
+    }
+
+    /// Apply an observation with a caller-supplied monotonic timestamp.
+    /// Replay timestamps describe event delivery, not the original execution.
+    pub fn apply_at(&mut self, event: Event<'_>, at: Instant) -> bool {
+        self.apply_with_clock(event, || at)
+    }
+
+    fn apply_with_clock(&mut self, event: Event<'_>, now: impl FnOnce() -> Instant) -> bool {
         let changed = match event {
             Event::Program { .. } => self.program(event),
             Event::ClearProgram(id) => self.clear_program(id),
@@ -28,14 +86,17 @@ impl Intelligence {
                 command_reported,
                 error_reported,
                 exit_code,
-            } => self.shell(ShellSignal {
-                source: IntelligenceSource::ShellIntegration,
-                phase,
-                prompt_kind,
-                command_reported,
-                error_reported,
-                exit_code,
-            }),
+            } => self.shell(
+                ShellSignal {
+                    source: IntelligenceSource::ShellIntegration,
+                    phase,
+                    prompt_kind,
+                    command_reported,
+                    error_reported,
+                    exit_code,
+                },
+                now(),
+            ),
             Event::Progress { state, progress } => self.progress(Some(ProgressSignal {
                 source: IntelligenceSource::Progress,
                 state,
@@ -52,7 +113,7 @@ impl Intelligence {
             Event::Agent(body) => body.len() <= 16 * 1024 && self.agent(body),
             Event::Reset => self.reset(),
             Event::Acknowledge => self.acknowledge(),
-            Event::Exited(code) => self.exited(code),
+            Event::Exited(code) => self.exited(code, now()),
         };
         if changed {
             self.state.revision = self.state.revision.saturating_add(1);
@@ -138,7 +199,11 @@ impl Intelligence {
         })
     }
 
-    fn shell(&mut self, next: ShellSignal) -> bool {
+    fn shell(&mut self, next: ShellSignal, at: Instant) -> bool {
+        let repeated = self.state.shell.as_ref() == Some(&next);
+        let history =
+            self.commands
+                .shell(&next, repeated, self.state.revision.saturating_add(1), at);
         let boundary = matches!(next.phase, ShellPhase::PromptStart | ShellPhase::CommandEnd);
         let completed = next.phase == ShellPhase::CommandEnd;
         if completed {
@@ -147,7 +212,7 @@ impl Intelligence {
                 exit_code: next.exit_code,
             });
         }
-        let changed = completed || self.state.shell.as_ref() != Some(&next);
+        let changed = completed || !repeated || history;
         self.state.shell = Some(next);
         if !boundary {
             return changed;
@@ -200,7 +265,10 @@ impl Intelligence {
         changed
     }
 
-    fn exited(&mut self, exit_code: i32) -> bool {
+    fn exited(&mut self, exit_code: i32, at: Instant) -> bool {
+        let history = self
+            .commands
+            .exited(self.state.revision.saturating_add(1), at);
         let next = ProcessSignal {
             source: IntelligenceSource::Process,
             exit_code,
@@ -211,7 +279,7 @@ impl Intelligence {
         let agent = self.state.agent.take();
         let had_context = !self.state.contexts.is_empty();
         self.state.contexts.clear();
-        changed || programs || agent.is_some() || had_context
+        changed || programs || agent.is_some() || had_context || history
     }
 
     fn acknowledge(&mut self) -> bool {
@@ -224,6 +292,7 @@ impl Intelligence {
     }
 
     fn reset(&mut self) -> bool {
+        let history = self.commands.reset();
         let changed = !self.state.programs.is_empty()
             || self.state.title.is_some()
             || self.state.cwd.is_some()
@@ -232,7 +301,8 @@ impl Intelligence {
             || self.state.progress.is_some()
             || self.state.bell.is_some()
             || self.state.notification.is_some()
-            || self.state.agent.is_some();
+            || self.state.agent.is_some()
+            || history;
         self.state = TerminalIntelligence {
             revision: self.state.revision,
             process: self.state.process.take(),

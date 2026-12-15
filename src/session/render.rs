@@ -46,9 +46,11 @@ impl Session {
             if !live {
                 return Ok(());
             }
+            #[cfg(feature = "pty")]
             if let Some(pty) = &self.pty {
-                pty.resize(size.columns, size.rows, size.width, size.height)
-            } else if let Outbound::Attached { host, .. } = &*self.outbound {
+                return pty.resize(size.columns, size.rows, size.width, size.height);
+            }
+            if let Outbound::Attached { host, .. } = &*self.outbound {
                 host.borrow_mut().resize(size)
             } else {
                 Ok(())

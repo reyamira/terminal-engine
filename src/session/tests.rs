@@ -387,7 +387,22 @@ fn configured_gestures_use_native_word_boundaries_and_click_behaviors() {
 
 #[test]
 fn clipboard_opt_out_denies_osc_without_disabling_explicit_paste_or_selection() {
-    let (tx, mut rx) = crate::pty::input::channel().unwrap();
+    struct Capture(Rc<RefCell<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl HostTransport for Capture {
+        fn resize(&mut self, _: PtySize) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let captured = Rc::new(RefCell::new(Vec::new()));
     let options = SessionOptions {
         clipboard_read: false,
         clipboard_write: false,
@@ -399,10 +414,10 @@ fn clipboard_opt_out_denies_osc_without_disabling_explicit_paste_or_selection() 
     vt::callbacks(
         &mut terminal,
         &effects,
-        Rc::new(Outbound::Owned(
-            tx,
-            Arc::new(std::sync::atomic::AtomicI32::new(-1)),
-        )),
+        Rc::new(Outbound::Attached {
+            host: RefCell::new(Box::new(Capture(captured.clone()))),
+            exit: std::cell::Cell::new(None),
+        }),
     )
     .unwrap();
     terminal.vt_write(concat!(
@@ -414,9 +429,7 @@ fn clipboard_opt_out_denies_osc_without_disabling_explicit_paste_or_selection() 
         "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;c2VjcmV0\x1b\\",
         "\x1b]5522;type=wdata\x1b\\",
     ).as_bytes());
-    let replies: Vec<u8> = std::iter::from_fn(|| rx.next_chunk().unwrap())
-        .flatten()
-        .collect();
+    let replies = std::mem::take(&mut *captured.borrow_mut());
     assert_eq!(
         replies,
         concat!(
@@ -461,9 +474,7 @@ fn clipboard_opt_out_denies_osc_without_disabling_explicit_paste_or_selection() 
     })
     .unwrap();
     assert_eq!(
-        std::iter::from_fn(|| rx.next_chunk().unwrap())
-            .flatten()
-            .collect::<Vec<_>>(),
+        std::mem::take(&mut *captured.borrow_mut()),
         b"\x1b[200~supplied\x1b[201~"
     );
     terminal.vt_write(b"local selection");
@@ -474,9 +485,7 @@ fn clipboard_opt_out_denies_osc_without_disabling_explicit_paste_or_selection() 
     // Explicit actions neither enable OSC requests nor consume their denial policy.
     terminal.vt_write(b"\x1b]52;c;?\x1b\\");
     assert_eq!(
-        std::iter::from_fn(|| rx.next_chunk().unwrap())
-            .flatten()
-            .collect::<Vec<_>>(),
+        std::mem::take(&mut *captured.borrow_mut()),
         b"\x1b]52;c;\x1b\\"
     );
     assert!(!effects.borrow().clipboard_read);
@@ -611,6 +620,7 @@ fn prompt_redraw_capability_keeps_width_resize_from_reflowing_stale_prompts() {
     }
 }
 
+#[cfg(feature = "pty")]
 fn ended_session() -> Session {
     let mut session = Session::spawn(SessionOptions {
         shell: Some("/bin/true".into()),
@@ -729,6 +739,7 @@ fn assert_retained_inspection(session: &mut Session, expected_input_error: &str)
     assert!(!retained.alive);
 }
 
+#[cfg(feature = "pty")]
 #[test]
 fn ended_session_retains_inspection_and_native_layout_without_process_input() {
     let mut session = ended_session();
@@ -758,6 +769,7 @@ fn restored_replay_retains_reporting_modes_without_process_input() {
     assert!(!restored.alternate_scroll().unwrap());
 }
 
+#[cfg(feature = "pty")]
 #[test]
 fn explicit_paste_rejects_reader_triggered_exit_without_discarding_input_as_a_report() {
     for bracketed in [false, true] {

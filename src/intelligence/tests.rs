@@ -1,11 +1,15 @@
 use super::*;
-use crate::{Session, SessionOptions, pty, vt};
+#[cfg(feature = "pty")]
+use crate::pty;
+#[cfg(feature = "session")]
+use crate::{Session, SessionOptions, vt};
+#[cfg(feature = "session")]
 use libghostty_vt::Terminal;
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{Arc, atomic::AtomicI32},
-};
+#[cfg(feature = "pty")]
+use std::sync::{Arc, atomic::AtomicI32};
+use std::time::{Duration, Instant};
+#[cfg(feature = "session")]
+use std::{cell::RefCell, rc::Rc};
 
 fn shell(phase: ShellPhase, exit_code: Option<i32>) -> Event<'static> {
     Event::Shell {
@@ -94,6 +98,7 @@ fn invalid_keys_cannot_merge_or_clear_programs() {
     );
 }
 
+#[cfg(feature = "session")]
 fn replay() -> Session {
     Session::replay(SessionOptions {
         columns: 20,
@@ -104,12 +109,14 @@ fn replay() -> Session {
     .unwrap()
 }
 
+#[cfg(feature = "session")]
 fn report(session: &mut Session, fields: &str) {
     session
         .feed(format!("\x1b]7501;{fields}\x1b\\").as_bytes())
         .unwrap();
 }
 
+#[cfg(feature = "pty")]
 #[test]
 fn native_split_reports_deliver_all_fields_and_queries_use_the_pty() {
     let options = SessionOptions {
@@ -168,6 +175,7 @@ fn native_split_reports_deliver_all_fields_and_queries_use_the_pty() {
     assert_eq!(effects.borrow().intelligence.snapshot(), state);
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn native_extensions_follow_stream_order_and_context_lifetime() {
     let mut session = replay();
@@ -210,6 +218,7 @@ fn native_extensions_follow_stream_order_and_context_lifetime() {
     assert_eq!(session.intelligence().contexts, state.contexts);
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn incomplete_cancelled_and_oversized_extensions_never_apply_a_prefix() {
     let mut session = replay();
@@ -233,6 +242,7 @@ fn incomplete_cancelled_and_oversized_extensions_never_apply_a_prefix() {
     );
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn replacement_inheritance_and_subtree_clear_are_dynamic() {
     let mut session = replay();
@@ -289,6 +299,7 @@ fn replacement_inheritance_and_subtree_clear_are_dynamic() {
     assert!(session.intelligence().programs.is_empty());
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn eviction_uses_last_update_even_when_a_report_is_identical() {
     let mut session = replay();
@@ -306,6 +317,7 @@ fn eviction_uses_last_update_even_when_a_report_is_identical() {
     assert!(state.programs.iter().any(|record| record.id == "new"));
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn prompt_exit_focus_and_reset_have_separate_lifecycles() {
     let mut session = replay();
@@ -395,9 +407,14 @@ fn prompt_exit_focus_and_reset_have_separate_lifecycles() {
     assert_eq!(effects.borrow_mut().cwd_changed.take(), Some(None));
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn other_native_signals_never_invent_program_state_or_expose_command_text() {
-    let mut session = replay();
+    let mut session = Session::replay(SessionOptions {
+        event_retention: Some(32),
+        ..Default::default()
+    })
+    .unwrap();
     session.feed(b"\x1b]2;Agent needs approval\x07\x1b]7;file:///tmp\x07\x1b]9;4;2;42\x07\x07\x1b]777;notify;Agent;done\x07").unwrap();
     session
         .feed(b"\x1b]133;C;cmdline_url=secret%20token\x07")
@@ -423,6 +440,9 @@ fn other_native_signals_never_invent_program_state_or_expose_command_text() {
     assert!(state.shell.as_ref().unwrap().error_reported);
     assert_eq!(state.shell.as_ref().unwrap().exit_code, Some(0));
     assert!(!serde_json::to_string(&state).unwrap().contains("private"));
+    let journal = serde_json::to_string(&session.events(0).unwrap()).unwrap();
+    assert!(!journal.contains("secret") && !journal.contains("private"));
+    assert!(journal.contains("command_reported") && journal.contains("error_reported"));
     assert!(state.programs.is_empty());
     session.focus(true).unwrap();
     let state = session.intelligence();
@@ -432,6 +452,7 @@ fn other_native_signals_never_invent_program_state_or_expose_command_text() {
     assert!(session.intelligence().progress.is_none());
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn current_state_survives_journal_eviction_but_not_snapshot_restore() {
     let mut session = Session::replay(SessionOptions {
@@ -492,7 +513,125 @@ fn display_text_removes_bidi_controls_and_is_utf8_bounded() {
     let bounded = display_text("€".repeat(DISPLAY_BYTES).as_bytes());
     assert!(bounded.len() <= DISPLAY_BYTES);
     assert!(bounded.chars().all(|character| character == '€'));
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn native_program_text_is_display_sanitized() {
     let mut session = replay();
-    report(&mut session, "state=done:msg=QeKArmI="); // A + RLO + b, decoded by Ghostty.
+    report(&mut session, "state=done:msg=QeKArmI=");
     assert_eq!(session.intelligence().programs[0].message, "Ab");
+}
+
+#[test]
+fn command_timing_uses_explicit_markers_and_preserves_repeated_ends() {
+    let mut state = Intelligence::default();
+    let start = Instant::now();
+    let end = start + Duration::from_nanos(1_234_567);
+    state.apply_at(shell(ShellPhase::PromptStart, None), start);
+    let prompt = *state.prompts().next().unwrap();
+    state.apply_at(shell(ShellPhase::InputStart, None), start);
+    assert!(state.active_command().is_none());
+    state.apply_at(shell(ShellPhase::OutputStart, None), start);
+    let id = state.active_command().unwrap().id;
+    assert!(!state.apply_at(shell(ShellPhase::OutputStart, None), end));
+    assert_eq!(state.active_command().unwrap().started_at, Some(start));
+    state.apply_at(shell(ShellPhase::CommandEnd, Some(7)), end);
+    let command = *state.command(id).unwrap();
+    assert_eq!(command.prompt_id, Some(prompt.id));
+    assert_eq!(command.started_at, Some(start));
+    assert_eq!(command.ended_at, Some(end));
+    assert_eq!(command.duration(), Some(Duration::from_nanos(1_234_567)));
+    assert_eq!(command.revision, state.revision());
+    assert_eq!(state.last_failure(), Some(&command));
+    assert!(state.active_command().is_none());
+    state.apply_at(shell(ShellPhase::CommandEnd, Some(7)), end);
+    let repeated = *state.latest_command().unwrap();
+    assert!(repeated.id > id);
+    assert!(repeated.revision > command.revision);
+    assert_eq!(repeated.started_at, None);
+    assert_eq!(repeated.duration(), None);
+    assert_eq!(repeated.prompt_id, None);
+    state.apply_at(shell(ShellPhase::PromptStart, None), end);
+    state.apply_at(Event::Exited(0), end);
+    assert_eq!(state.last_completed_command(), Some(&repeated));
+}
+
+#[test]
+fn command_boundaries_never_infer_completion_or_exit_status() {
+    let mut state = Intelligence::default();
+    let start = Instant::now();
+    let boundary = start + Duration::from_millis(2);
+    state.apply_at(shell(ShellPhase::OutputStart, None), start);
+    let id = state.active_command().unwrap().id;
+    let mut auxiliary = shell(ShellPhase::PromptStart, None);
+    if let Event::Shell { prompt_kind, .. } = &mut auxiliary {
+        *prompt_kind = Some(ShellPromptKind::Right);
+    }
+    state.apply_at(auxiliary, boundary);
+    assert_eq!(state.active_command().unwrap().id, id);
+    assert_eq!(state.prompts().count(), 0);
+    state.apply_at(shell(ShellPhase::PromptStart, None), boundary);
+    let command = state.command(id).unwrap();
+    assert_eq!(command.boundary, Some(CommandBoundary::PromptStart));
+    assert_eq!(command.boundary_at, Some(boundary));
+    assert!(command.ended_at.is_none() && command.duration().is_none());
+    assert!(state.active_command().is_none() && state.last_failure().is_none());
+    state.apply_at(shell(ShellPhase::OutputStart, None), start);
+    let id = state.active_command().unwrap().id;
+    state.apply_at(Event::Exited(9), boundary);
+    let command = state.command(id).unwrap();
+    assert_eq!(command.boundary, Some(CommandBoundary::ProcessExit));
+    assert_eq!(command.boundary_at, Some(boundary));
+    assert!(command.exit_code.is_none() && command.duration().is_none());
+    assert!(state.last_completed_command().is_none());
+    assert!(state.last_failure().is_none());
+    state.apply_at(shell(ShellPhase::OutputStart, None), boundary);
+    state.apply_at(shell(ShellPhase::CommandEnd, Some(0)), start);
+    assert!(state.latest_command().unwrap().duration().is_none());
+}
+
+#[test]
+fn command_history_is_bounded_navigable_and_reset_does_not_reuse_ids() {
+    let mut state = Intelligence::default();
+    let at = Instant::now();
+    for index in 0..=COMMAND_HISTORY_LIMIT.max(PROMPT_HISTORY_LIMIT) {
+        state.apply_at(shell(ShellPhase::PromptStart, None), at);
+        assert!(!state.apply_at(shell(ShellPhase::PromptStart, None), at));
+        state.apply_at(shell(ShellPhase::OutputStart, None), at);
+        state.apply_at(
+            shell(ShellPhase::CommandEnd, Some(if index == 0 { 8 } else { 0 })),
+            at,
+        );
+    }
+    assert_eq!(state.commands().len(), COMMAND_HISTORY_LIMIT);
+    assert_eq!(state.prompts().len(), PROMPT_HISTORY_LIMIT);
+    assert!(state.command(CommandId(1)).is_none());
+    assert!(state.prompt(PromptId(1)).is_none());
+    assert!(state.last_failure().is_none());
+    let first = *state.prompts().next().unwrap();
+    let last = *state.prompts().next_back().unwrap();
+    assert_eq!(state.next_prompt(PromptId(1)), Some(&first));
+    assert!(state.previous_prompt(first.id).is_none());
+    assert_eq!(
+        state.next_prompt(first.id).unwrap().id,
+        PromptId(first.id.0 + 1)
+    );
+    assert_eq!(
+        state.previous_prompt(last.id).unwrap().id,
+        PromptId(last.id.0 - 1)
+    );
+    assert!(state.next_prompt(last.id).is_none());
+    let latest = state.latest_command().unwrap().id;
+    state.apply_at(Event::Acknowledge, at);
+    assert_eq!(state.latest_command().unwrap().id, latest);
+    assert!(state.apply_at(Event::Reset, at));
+    assert_eq!(state.commands().len(), 0);
+    assert_eq!(state.prompts().len(), 0);
+    assert!(state.latest_command().is_none() && state.active_command().is_none());
+    assert!(!state.apply_at(Event::Reset, at));
+    state.apply_at(shell(ShellPhase::PromptStart, None), at);
+    state.apply_at(shell(ShellPhase::OutputStart, None), at);
+    assert!(state.latest_command().unwrap().id > latest);
+    assert!(state.prompts().next().unwrap().id > last.id);
 }

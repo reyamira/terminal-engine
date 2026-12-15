@@ -61,7 +61,8 @@ pub struct ClipboardReadData {
     pub available_mimes: Vec<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionOptions {
     pub shell: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -129,17 +130,18 @@ fn enabled() -> bool {
 }
 
 /// Host defaults only. Application OSC overrides remain a separate native layer.
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Theme {
     #[serde(deserialize_with = "Option::<u32>::deserialize")]
-    #[schemars(required)]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub foreground: Option<u32>,
     #[serde(deserialize_with = "Option::<u32>::deserialize")]
-    #[schemars(required)]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub background: Option<u32>,
     #[serde(deserialize_with = "Option::<u32>::deserialize")]
-    #[schemars(required)]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub cursor: Option<u32>,
     pub palette: Vec<u32>,
 }
@@ -167,7 +169,8 @@ pub struct ThemeReport {
 }
 
 /// Host encoder options, applied after the application's negotiated modes.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KeyboardOptions {
     #[serde(default)]
@@ -176,7 +179,8 @@ pub struct KeyboardOptions {
     pub backarrow_key_mode: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MacosOptionAsAlt {
     #[default]
@@ -187,7 +191,8 @@ pub enum MacosOptionAsAlt {
 }
 
 /// Host selection policy. Native cell-relative drag thresholds remain unchanged.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct GestureOptions {
     /// Native nanosecond storage supports at most u64::MAX / 1_000_000 milliseconds.
@@ -229,7 +234,8 @@ impl GestureOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SelectionBehavior {
     Cell,
@@ -250,14 +256,16 @@ impl From<SelectionBehavior> for libghostty_vt::selection::gesture::Behavior {
 }
 
 /// Defaults restored by application DECSCUSR 0, not a forced cursor override.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CursorDefaults {
     pub style: Option<CursorDefaultStyle>,
     pub blink: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CursorDefaultStyle {
     Block,
@@ -272,7 +280,8 @@ pub struct FrameOptions {
     pub overscan_below: u16,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScrollNavigation {
     Top,
@@ -413,14 +422,16 @@ pub struct ImageResource<'a> {
     pub generation: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionEvent {
     pub sequence: u64,
     pub kind: std::borrow::Cow<'static, str>,
     pub data: Value,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EventBatch {
     pub events: Vec<SessionEvent>,
     /// Last published sequence. Pass this unchanged as the next exclusive `after` cursor.
@@ -429,7 +440,8 @@ pub struct EventBatch {
     pub gap: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum KeyAction {
     Press,
@@ -439,7 +451,8 @@ pub enum KeyAction {
 
 /// Physical keyboard event and committed text. Preedit uses Session::set_preedit.
 /// Frontends must remove platform placeholders from physical events before calling.
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KeyInput {
     pub action: KeyAction,
@@ -447,7 +460,7 @@ pub struct KeyInput {
         serialize_with = "serialize_physical_key",
         deserialize_with = "deserialize_physical_key"
     )]
-    #[schemars(schema_with = "physical_key_schema")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "physical_key_schema"))]
     pub physical_key: PhysicalKey,
     #[serde(default)]
     pub modifiers: u32,
@@ -486,6 +499,7 @@ fn deserialize_physical_key<'de, D: serde::Deserializer<'de>>(
     })
 }
 
+#[cfg(feature = "schema")]
 fn physical_key_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let values: Vec<i32> = (0..=i32::from(PhysicalKey::Paste))
         .filter(|value| PhysicalKey::try_from(*value).is_ok())
@@ -493,7 +507,8 @@ fn physical_key_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({ "type": "integer", "enum": values })
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MouseInput {
     pub action: String,
@@ -509,7 +524,8 @@ pub struct MouseInput {
     pub modifiers: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SelectionInput {
     pub kind: String,
@@ -523,7 +539,8 @@ pub struct SelectionInput {
     pub rectangle: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GestureInput {
     pub action: String,
@@ -550,20 +567,23 @@ fn cell_center() -> f64 {
     0.5
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SearchMatch {
     pub start: CellPosition,
     pub end: CellPosition,
     pub index: Option<usize>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CellPosition {
     pub column: u32,
     pub row: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SearchResult {
     pub query: String,
     pub total_matches: usize,

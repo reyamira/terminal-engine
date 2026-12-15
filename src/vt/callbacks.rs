@@ -74,7 +74,7 @@ pub fn callbacks(
         .map_err(|e| e.to_string())?;
     let commands = effects.clone();
     terminal
-        .on_semantic_prompt(move |_, event| {
+        .on_semantic_prompt(move |term, event| {
             let kind = match event.kind() {
                 Ok(SemanticPromptKind::PromptStart) => "prompt_start",
                 Ok(SemanticPromptKind::InputStart) => "input_start",
@@ -83,15 +83,34 @@ pub fn callbacks(
                 _ => return,
             };
             let mut state = commands.borrow_mut();
-            if let Some(event) = native::shell(event) {
-                state.apply_intelligence(event);
+            let Some(marker @ IntelligenceEvent::Shell { phase, .. }) = native::shell(event) else {
+                return;
+            };
+            #[cfg(feature = "automation")]
+            if matches!(
+                phase,
+                crate::ShellPhase::PromptStart | crate::ShellPhase::InputStart
+            ) {
+                state.prompt_revision = state.prompt_revision.wrapping_add(1);
+            }
+            state.apply_intelligence(marker);
+            if matches!(
+                phase,
+                crate::ShellPhase::OutputStart | crate::ShellPhase::CommandEnd
+            ) && let Some(record) = state.intelligence.latest_command().copied()
+                && let Err(error) = state.output_marks.observe(term, record, phase)
+            {
+                state.push(
+                    "error",
+                    json!({"error":format!("tracking command output: {error}")}),
+                );
             }
             state.push(
                 kind,
                 json!({
-                    "command":optional_text(event.command()),
+                    "command_reported":!event.command().is_empty(),
                     "exit_code":event.exit_code(),
-                    "error":optional_text(event.error()),
+                    "error_reported":!event.error().is_empty(),
                 }),
             );
         })
@@ -122,12 +141,14 @@ pub fn callbacks(
                 return;
             };
             let mut state = reports.borrow_mut();
+            #[cfg(feature = "pty")]
+            let resume_report = state.resume.is_some()
+                && (content.starts_with(b"7577;") || content.starts_with(b"88;"));
+            #[cfg(not(feature = "pty"))]
+            let resume_report = false;
             if terminator == libghostty_vt::osc::Terminator::Bel {
                 state.extension(content);
-            } else if content.starts_with(b"3008;")
-                || content.starts_with(b"26;")
-                || (state.resume.is_some()
-                    && (content.starts_with(b"7577;") || content.starts_with(b"88;")))
+            } else if content.starts_with(b"3008;") || content.starts_with(b"26;") || resume_report
             {
                 state.pending_extension.extend_from_slice(content);
             }
@@ -138,6 +159,7 @@ pub fn callbacks(
         .on_reset(move |_| {
             let mut state = resets.borrow_mut();
             state.apply_intelligence(IntelligenceEvent::Reset);
+            state.output_marks = Default::default();
             // Native reset does not emit title/pwd callbacks.
             state.cwd_changed = Some(None);
         })

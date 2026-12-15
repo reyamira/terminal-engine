@@ -34,6 +34,7 @@ use std::{
 /// does not prevent the source from accepting output. The last state remains
 /// readable after the source is dropped; use `bind` to observe another session.
 pub struct View {
+    id: SessionId,
     source: SessionId,
     replica: Rc<RefCell<Replica>>,
     renderer: vt::Renderer,
@@ -227,6 +228,7 @@ impl View {
         let renderer = vt::Renderer::new()?;
         session.views.attach(&replica);
         Ok(Self {
+            id: SessionId(uuid::Uuid::new_v4()),
             source: session.id(),
             replica,
             renderer,
@@ -236,6 +238,11 @@ impl View {
             clock: session.clock,
             animation_due: None,
         })
+    }
+
+    /// Identity of this observer binding, distinct from its source. Changes on rebind.
+    pub fn id(&self) -> SessionId {
+        self.id
     }
 
     pub fn source_id(&self) -> SessionId {

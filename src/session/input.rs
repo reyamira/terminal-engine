@@ -1,11 +1,11 @@
-use super::Session;
+use super::{Session, temporary_file};
 use crate::{
     Event as IntelligenceEvent, Result, input,
     model::{
         GestureInput, GestureOptions, KeyAction, KeyInput, KeyboardOptions, MacosOptionAsAlt,
         MouseInput, PhysicalKey,
     },
-    pty, vt,
+    vt,
 };
 use libghostty_vt::{
     key::Action,
@@ -153,7 +153,7 @@ impl Session {
     /// Encoded backlog uses an unlinked file, not a second payload-sized buffer.
     pub fn keyboard_batch(&mut self, inputs: impl IntoIterator<Item = KeyInput>) -> Result<()> {
         self.outbound.live()?;
-        let mut batch = pty::temporary_file().map_err(|error| error.to_string())?;
+        let mut batch = temporary_file().map_err(|error| error.to_string())?;
         let mut clear_preedit = false;
         for input in inputs {
             let committed_text = !input.composing && !input.text.is_empty();
@@ -297,7 +297,7 @@ impl Session {
     /// Commit the resulting button state only after successful submission.
     pub fn mouse_batch(&mut self, inputs: impl IntoIterator<Item = MouseInput>) -> Result<()> {
         self.outbound.live()?;
-        let mut batch = pty::temporary_file().map_err(|error| error.to_string())?;
+        let mut batch = temporary_file().map_err(|error| error.to_string())?;
         let mut buttons = self.mouse_buttons;
         for input in inputs {
             buttons = self.prepare_mouse(input, buttons)?;

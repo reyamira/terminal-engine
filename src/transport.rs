@@ -1,11 +1,14 @@
-use crate::{Result, pty};
+use crate::Result;
+#[cfg(feature = "pty")]
+use crate::pty;
+#[cfg(feature = "pty")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicI32, Ordering},
+};
 use std::{
     cell::{Cell, RefCell},
     io::{self, Read, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicI32, Ordering},
-    },
 };
 
 /// Grid dimensions and total physical pixels, validated before any PTY operation.
@@ -27,6 +30,7 @@ pub trait HostTransport: Write {
 
 /// All input paths (including native callbacks) share the same liveness check.
 pub(crate) enum Outbound {
+    #[cfg(feature = "pty")]
     Owned(pty::Input, Arc<AtomicI32>),
     Attached {
         host: RefCell<Box<dyn HostTransport>>,
@@ -38,6 +42,7 @@ pub(crate) enum Outbound {
 impl Outbound {
     pub fn exit_code(&self) -> Option<i32> {
         match self {
+            #[cfg(feature = "pty")]
             Self::Owned(_, exit) => Some(exit.load(Ordering::Acquire)).filter(|code| *code != -1),
             Self::Attached { exit, .. } => exit.get(),
             Self::Replay => None,
@@ -56,6 +61,7 @@ impl Outbound {
 
     pub fn submit(&self, bytes: &[u8]) -> Result<()> {
         match self.live()? {
+            #[cfg(feature = "pty")]
             Self::Owned(input, _) => input.submit(bytes),
             Self::Attached { host, .. } => {
                 let mut writer = host.borrow_mut();
@@ -68,6 +74,7 @@ impl Outbound {
 
     pub fn submit_reader(&self, reader: &mut impl Read) -> Result<()> {
         match self.live()? {
+            #[cfg(feature = "pty")]
             Self::Owned(input, _) => input.submit_reader(reader),
             Self::Attached { host, .. } => {
                 let mut writer = host.borrow_mut();

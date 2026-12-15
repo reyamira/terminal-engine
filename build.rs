@@ -2,6 +2,9 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if env::var_os("CARGO_FEATURE_PTY").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-changed=resources/ghostty/terminfo/ghostty.terminfo");
     println!("cargo:rerun-if-env-changed=TIC");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));

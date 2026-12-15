@@ -1,9 +1,12 @@
+pub(crate) mod commands;
 mod input;
 mod inspection;
 mod launch;
 mod render;
 pub(crate) mod view;
 use crate::Event as IntelligenceEvent;
+#[cfg(feature = "pty")]
+use crate::pty;
 use crate::{HostTransport, PtySize, SessionId, SessionMode, transport::Outbound};
 use crate::{
     Result,
@@ -11,7 +14,7 @@ use crate::{
         CellPosition, CursorDefaults, EventBatch, GestureOptions, KeyboardOptions,
         ScrollNavigation, SearchMatch, SearchResult, SelectionInput, SessionInfo, SessionOptions,
     },
-    pty, vt,
+    vt,
 };
 use launch::Backend;
 use libghostty_vt::{
@@ -26,13 +29,23 @@ use libghostty_vt::{
     snapshot::Decoder,
 };
 use serde_json::json;
+#[cfg(feature = "pty")]
+use std::sync::{Arc, atomic::Ordering};
 use std::{
     cell::RefCell,
     io::{self, Write},
     rc::Rc,
-    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
+
+pub(crate) fn temporary_file() -> io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let file = tempfile::tempfile()?;
+    if file.metadata()?.nlink() != 0 {
+        return Err(io::Error::other("terminal spool file is not anonymous"));
+    }
+    Ok(file)
+}
 
 /// A session owns its VT and optional PTY on one engine thread.
 /// Replayed VT state never impersonates a running process.
@@ -42,6 +55,7 @@ pub struct Session {
     outbound: Rc<Outbound>,
     terminal: Terminal<'static, 'static>,
     renderer: vt::Renderer,
+    #[cfg(feature = "pty")]
     pty: Option<pty::Pty>,
     effects: Rc<RefCell<vt::Effects>>,
     encoder: Encoder<'static>,
@@ -64,6 +78,8 @@ pub struct Session {
     cell_height: u32,
     revision: u64,
     output_revision: u64,
+    #[cfg(feature = "automation")]
+    last_output: Option<Instant>,
     #[cfg(feature = "gpu-experiment")]
     gpu_activity: u64,
     title: String,
@@ -83,6 +99,7 @@ impl Session {
 
     pub fn mode(&self) -> SessionMode {
         match &*self.outbound {
+            #[cfg(feature = "pty")]
             Outbound::Owned(..) => SessionMode::Owned,
             Outbound::Attached { .. } => SessionMode::Attached,
             Outbound::Replay => SessionMode::Replay,
@@ -95,6 +112,7 @@ impl Session {
         if bytes.is_empty() {
             return Err("snapshot must not be empty".into());
         }
+        #[cfg(feature = "png")]
         vt::png_setup()?;
         let mut decoder = Decoder::new_buf(bytes).map_err(|e| e.to_string())?;
         decoder
@@ -123,6 +141,7 @@ impl Session {
             cell_height,
             None,
             &options,
+            #[cfg(feature = "pty")]
             None,
         )
     }
@@ -134,24 +153,26 @@ impl Session {
         cell_height: u32,
         cwd: Option<String>,
         options: &SessionOptions,
-        handler: Option<Box<dyn crate::ResumeHandler>>,
+        #[cfg(feature = "pty")] handler: Option<Box<dyn crate::ResumeHandler>>,
     ) -> Result<Self> {
         let effects = Rc::new(RefCell::new(vt::Effects::new(options)?));
-        let (pty, outbound) = match backend {
-            Backend::Owned(pty) => {
-                let outbound = Outbound::Owned(pty.input.clone(), pty.exit.clone());
-                (Some(pty), outbound)
+        #[cfg(feature = "pty")]
+        let mut pty = None;
+        let outbound = match backend {
+            #[cfg(feature = "pty")]
+            Backend::Owned(child) => {
+                let transport = Outbound::Owned(child.input.clone(), child.exit.clone());
+                pty = Some(child);
+                transport
             }
-            Backend::Attached(host) => (
-                None,
-                Outbound::Attached {
-                    host: RefCell::new(host),
-                    exit: Default::default(),
-                },
-            ),
-            Backend::Replay => (None, Outbound::Replay),
+            Backend::Attached(host) => Outbound::Attached {
+                host: RefCell::new(host),
+                exit: Default::default(),
+            },
+            Backend::Replay => Outbound::Replay,
         };
         let outbound = Rc::new(outbound);
+        #[cfg(feature = "pty")]
         if let (Some(handler), Some(pty)) = (handler, &pty) {
             effects.borrow_mut().resume = Some(vt::ResumeReports {
                 handler,
@@ -168,6 +189,7 @@ impl Session {
             views: Default::default(),
             outbound,
             terminal,
+            #[cfg(feature = "pty")]
             pty,
             effects,
             search,
@@ -193,6 +215,8 @@ impl Session {
             title: String::new(),
             cwd,
             output_revision: 0,
+            #[cfg(feature = "automation")]
+            last_output: None,
             #[cfg(feature = "gpu-experiment")]
             gpu_activity: 1,
             scrollback_rows: 0,
@@ -208,6 +232,7 @@ impl Session {
     }
 
     fn check_reply(&self) -> Result<()> {
+        #[cfg(feature = "pty")]
         if let Some(pty) = &self.pty {
             pty.check_error()?;
         }
@@ -294,6 +319,7 @@ impl Session {
         Ok(true)
     }
 
+    #[cfg(feature = "pty")]
     /// Install a thread-safe host notification. Existing readiness is checked
     /// under the producer lock, so attaching after spawn cannot lose an edge.
     pub fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
@@ -305,21 +331,28 @@ impl Session {
         }
     }
 
+    #[cfg(feature = "pty")]
     /// Capture a finite turn. Bytes arriving later belong to the next turn.
     pub fn begin_tick(&self) -> usize {
         self.pty.as_ref().map_or(0, pty::Pty::begin_output)
     }
 
     pub fn pending_output_bytes(&self) -> usize {
-        self.pty.as_ref().map_or(0, pty::Pty::output_bytes)
+        #[cfg(feature = "pty")]
+        if let Some(pty) = &self.pty {
+            return pty.output_bytes();
+        }
+        0
     }
     pub fn output_drained(&self) -> bool {
-        match &self.pty {
-            Some(pty) => pty.output_drained(),
-            None => !self.is_alive(),
+        #[cfg(feature = "pty")]
+        if let Some(pty) = &self.pty {
+            return pty.output_drained();
         }
+        !self.is_alive()
     }
 
+    #[cfg(feature = "pty")]
     /// Consume one reusable transport buffer, the scheduling preemption point.
     /// Native parsing of an already-started buffer is atomic.
     pub fn consume_output(&mut self) -> Result<usize> {
@@ -346,21 +379,25 @@ impl Session {
     }
 
     pub fn tick(&mut self) -> Result<bool> {
-        let mut remaining = self.begin_tick();
-        while remaining != 0 {
-            let count = self.consume_output()?;
-            if count == 0 {
-                break;
-            }
-            remaining = remaining.saturating_sub(count);
-            if self
-                .next_deadline()
-                .is_some_and(|due| due <= Instant::now())
-            {
-                break;
+        #[cfg(feature = "pty")]
+        {
+            let mut remaining = self.begin_tick();
+            while remaining != 0 {
+                let count = self.consume_output()?;
+                if count == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(count);
+                if self
+                    .next_deadline()
+                    .is_some_and(|due| due <= Instant::now())
+                {
+                    break;
+                }
             }
         }
         let changed = self.finish_tick()?;
+        #[cfg(feature = "pty")]
         if self.pending_output_bytes() != 0 {
             if let Some(pty) = &self.pty {
                 pty.wake();
@@ -388,7 +425,10 @@ impl Session {
                 SessionMode::Attached => "attached",
                 SessionMode::Replay => "replay",
             },
+            #[cfg(feature = "pty")]
             pid: self.pty.as_ref().map(|pty| pty.pid),
+            #[cfg(not(feature = "pty"))]
+            pid: None,
             alive: self.mode() != SessionMode::Replay && exit_code.is_none(),
             exit_code,
             columns: self.columns,
@@ -427,15 +467,42 @@ impl Session {
 
     /// Current signals only. Restoring a VT snapshot never restores these reports.
     pub fn intelligence(&self) -> crate::TerminalIntelligence {
-        let mut snapshot = self.activity_intelligence();
+        let snapshot = self.activity_intelligence();
+        #[cfg(feature = "pty")]
         if let Some(pty) = self.pty.as_ref().filter(|_| self.is_alive()) {
-            snapshot.foreground = pty.foreground();
+            return crate::TerminalIntelligence {
+                foreground: pty.foreground(),
+                ..snapshot
+            };
         }
         snapshot
     }
 
+    /// Time of the latest nonempty input to the parser, not the latest repaint.
+    #[cfg(feature = "automation")]
+    pub fn last_output_at(&self) -> Option<Instant> {
+        self.last_output
+    }
+
+    /// Counts explicit prompt and input markers, even when their fields repeat.
+    #[cfg(feature = "automation")]
+    pub fn prompt_revision(&self) -> u64 {
+        self.effects.borrow().prompt_revision
+    }
+
+    /// True when native shell integration places the cursor at a prompt or its input.
+    pub fn at_prompt(&self) -> Result<bool> {
+        self.terminal
+            .is_cursor_at_prompt()
+            .map_err(|e| e.to_string())
+    }
+
     fn ingest(&mut self, bytes: &[u8]) -> Result<()> {
         vt::write(&mut self.terminal, &self.effects, bytes)?;
+        #[cfg(feature = "automation")]
+        {
+            self.last_output = Some(Instant::now());
+        }
         self.views.write(bytes);
         if self.mode() != SessionMode::Replay {
             self.output_revision = self.output_revision.saturating_add(1);
@@ -449,6 +516,7 @@ impl Session {
 
     /// Feed a host stream or replay. The engine alone reads an owned PTY.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        #[cfg(feature = "pty")]
         if self.pty.is_some() {
             return Err("cannot feed an owned PTY".into());
         }
@@ -563,6 +631,7 @@ impl Session {
         self.effects.borrow().clipboard_write
     }
 
+    #[cfg(feature = "pty")]
     /// Explicit closure discards the host's resume record before PTY termination.
     pub fn close_resume(&mut self) {
         if let Some(mut resume) = self.effects.borrow_mut().resume.take() {
@@ -583,6 +652,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Host shutdown disarms the handler before owned child termination.
         // Only explicit closure invokes close(); handler Drop belongs to the host.
+        #[cfg(feature = "pty")]
         self.effects.borrow_mut().resume.take();
         self.gesture.reset(&self.terminal);
     }

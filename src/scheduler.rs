@@ -1,8 +1,11 @@
-use crate::{Result, Session, SessionId, SessionOptions};
+#[cfg(any(feature = "pty", test))]
+use crate::SessionOptions;
+use crate::{Result, Session, SessionId};
+#[cfg(feature = "pty")]
+use std::process::Command;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     num::NonZeroUsize,
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -44,6 +47,7 @@ pub struct SessionUpdate {
 }
 
 enum Wake {
+    #[cfg(feature = "pty")]
     Session(SessionId, Arc<()>),
     Host,
 }
@@ -75,6 +79,7 @@ impl SchedulerWake {
     }
 }
 
+#[cfg(feature = "pty")]
 struct SessionWake {
     id: SessionId,
     token: Arc<()>,
@@ -83,6 +88,7 @@ struct SessionWake {
     active: AtomicBool,
 }
 
+#[cfg(feature = "pty")]
 impl SessionWake {
     fn notify(&self) {
         if self.active.load(Ordering::Acquire) && !self.pending.swap(true, Ordering::AcqRel) {
@@ -93,9 +99,12 @@ impl SessionWake {
 
 struct Entry {
     session: Session,
+    #[cfg(feature = "pty")]
     wake: Arc<SessionWake>,
+    #[cfg(feature = "pty")]
     callback: Arc<dyn Fn() + Send + Sync>,
     queued: bool,
+    #[cfg(feature = "pty")]
     suspended: bool,
     reported_revision: Option<u64>,
     deadline: Option<Instant>,
@@ -111,7 +120,6 @@ pub struct Scheduler {
     sessions: HashMap<SessionId, Entry>,
     ready: VecDeque<SessionId>,
     deadlines: BTreeSet<(Instant, SessionId)>,
-    sender: Sender<Wake>,
     receiver: Receiver<Wake>,
     host: SchedulerWake,
     host_ready: bool,
@@ -127,7 +135,7 @@ impl Scheduler {
     pub fn new(config: SchedulerConfig) -> Self {
         let (sender, receiver) = mpsc::channel();
         let host = SchedulerWake {
-            sender: sender.clone(),
+            sender,
             pending: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
         };
@@ -136,7 +144,6 @@ impl Scheduler {
             sessions: HashMap::new(),
             ready: VecDeque::new(),
             deadlines: BTreeSet::new(),
-            sender,
             receiver,
             host,
             host_ready: false,
@@ -158,10 +165,12 @@ impl Scheduler {
         self.sessions.get(&id).map(|entry| &entry.session)
     }
 
+    #[cfg(feature = "pty")]
     pub fn spawn(&mut self, options: SessionOptions) -> Result<SessionId> {
         self.insert(Session::spawn(options)?)
     }
 
+    #[cfg(feature = "pty")]
     pub fn spawn_command(
         &mut self,
         options: SessionOptions,
@@ -175,13 +184,18 @@ impl Scheduler {
         if self.sessions.contains_key(&id) {
             return Err("session is already scheduled".into());
         }
+        #[cfg(feature = "pty")]
         let wake = self.session_wake(id);
+        #[cfg(feature = "pty")]
         let notify = wake.clone();
         let entry = Entry {
             session,
+            #[cfg(feature = "pty")]
             wake,
+            #[cfg(feature = "pty")]
             callback: Arc::new(move || notify.notify()),
             queued: false,
+            #[cfg(feature = "pty")]
             suspended: false,
             deadline: None,
             reported_revision: None,
@@ -199,11 +213,14 @@ impl Scheduler {
         id: SessionId,
         mutate: impl FnOnce(&mut Session) -> R,
     ) -> Option<(SessionId, R)> {
+        #[cfg(feature = "pty")]
         self.sessions
             .get(&id)?
             .wake
             .active
             .store(false, Ordering::Release);
+        #[cfg(not(feature = "pty"))]
+        self.sessions.get(&id)?;
         let mutation = Mutation {
             scheduler: self,
             id,
@@ -282,28 +299,36 @@ impl Scheduler {
             entry.queued = false;
             // Rearm before checking the transport. Any later edge owns a new
             // message; readiness already present is caught by the final check.
+            #[cfg(feature = "pty")]
             entry.wake.pending.store(false, Ordering::Release);
             let before = entry.reported_revision;
+            #[cfg(feature = "pty")]
             let start = Instant::now();
+            #[cfg(feature = "pty")]
             let mut consumed = 0usize;
+            #[cfg(not(feature = "pty"))]
+            let consumed = 0usize;
             let mut alive = entry.session.is_alive();
             let result = (|| -> Result<()> {
-                let mut remaining = entry.session.begin_tick();
-                while remaining != 0 {
-                    let count = entry.session.consume_output()?;
-                    if count == 0 {
-                        break;
-                    }
-                    consumed = consumed.saturating_add(count);
-                    remaining = remaining.saturating_sub(count);
-                    if consumed >= self.config.bytes_per_session.get()
-                        || start.elapsed() >= self.config.time_per_session
-                        || entry
-                            .session
-                            .next_deadline()
-                            .is_some_and(|due| due <= Instant::now())
-                    {
-                        break;
+                #[cfg(feature = "pty")]
+                {
+                    let mut remaining = entry.session.begin_tick();
+                    while remaining != 0 {
+                        let count = entry.session.consume_output()?;
+                        if count == 0 {
+                            break;
+                        }
+                        consumed = consumed.saturating_add(count);
+                        remaining = remaining.saturating_sub(count);
+                        if consumed >= self.config.bytes_per_session.get()
+                            || start.elapsed() >= self.config.time_per_session
+                            || entry
+                                .session
+                                .next_deadline()
+                                .is_some_and(|due| due <= Instant::now())
+                        {
+                            break;
+                        }
                     }
                 }
                 // Publish completion only after refresh can observe that exit.
@@ -316,8 +341,11 @@ impl Scheduler {
                 self.deadlines.remove(&(due, id));
             }
             if result.is_err() {
-                entry.suspended = true;
-                entry.wake.pending.store(true, Ordering::Release);
+                #[cfg(feature = "pty")]
+                {
+                    entry.suspended = true;
+                    entry.wake.pending.store(true, Ordering::Release);
+                }
             } else {
                 entry.deadline = entry.session.next_deadline();
                 if let Some(due) = entry.deadline {
@@ -343,11 +371,12 @@ impl Scheduler {
         updates
     }
 
+    #[cfg(feature = "pty")]
     fn session_wake(&self, id: SessionId) -> Arc<SessionWake> {
         Arc::new(SessionWake {
             id,
             token: Arc::new(()),
-            sender: self.sender.clone(),
+            sender: self.host.sender.clone(),
             pending: AtomicBool::new(true),
             active: AtomicBool::new(true),
         })
@@ -355,6 +384,7 @@ impl Scheduler {
 
     fn take_entry(&mut self, id: SessionId) -> Option<Entry> {
         let mut entry = self.sessions.remove(&id)?;
+        #[cfg(feature = "pty")]
         entry.wake.active.store(false, Ordering::Release);
         if let Some(due) = entry.deadline.take() {
             self.deadlines.remove(&(due, id));
@@ -368,17 +398,20 @@ impl Scheduler {
 
     fn restore_entry(&mut self, mut entry: Entry) {
         let id = entry.session.id();
-        if id != entry.wake.id {
-            entry.wake = self.session_wake(id);
-            let wake = entry.wake.clone();
-            entry.callback = Arc::new(move || wake.notify());
-            entry.reported_revision = None;
+        #[cfg(feature = "pty")]
+        {
+            if id != entry.wake.id {
+                entry.wake = self.session_wake(id);
+                let wake = entry.wake.clone();
+                entry.callback = Arc::new(move || wake.notify());
+            }
+            entry.suspended = false;
+            entry.wake.pending.store(true, Ordering::Release);
+            entry.wake.active.store(true, Ordering::Release);
+            entry.session.set_waker(entry.callback.clone());
         }
-        entry.suspended = false;
+        entry.reported_revision = None;
         entry.queued = true;
-        entry.wake.pending.store(true, Ordering::Release);
-        entry.wake.active.store(true, Ordering::Release);
-        entry.session.set_waker(entry.callback.clone());
         self.sessions.insert(id, entry);
         self.ready.push_back(id);
     }
@@ -389,6 +422,7 @@ impl Scheduler {
                 self.host.pending.store(false, Ordering::Release);
                 self.host_ready = true;
             }
+            #[cfg(feature = "pty")]
             Wake::Session(id, token) => {
                 if let Some(entry) = self.sessions.get_mut(&id) {
                     if Arc::ptr_eq(&entry.wake.token, &token) && !entry.queued && !entry.suspended {
@@ -430,6 +464,7 @@ impl Scheduler {
 impl Drop for Scheduler {
     fn drop(&mut self) {
         self.host.alive.store(false, Ordering::Release);
+        #[cfg(feature = "pty")]
         for entry in self.sessions.values() {
             entry.wake.active.store(false, Ordering::Release);
         }
@@ -448,10 +483,13 @@ impl Drop for Mutation<'_> {
             let entry = self.scheduler.take_entry(self.id).unwrap();
             self.scheduler.restore_entry(entry);
         } else {
-            entry.suspended = false;
-            entry.wake.pending.store(true, Ordering::Release);
-            entry.wake.active.store(true, Ordering::Release);
-            entry.session.set_waker(entry.callback.clone());
+            #[cfg(feature = "pty")]
+            {
+                entry.suspended = false;
+                entry.wake.pending.store(true, Ordering::Release);
+                entry.wake.active.store(true, Ordering::Release);
+                entry.session.set_waker(entry.callback.clone());
+            }
             if !entry.queued {
                 entry.queued = true;
                 self.scheduler.ready.push_back(self.id);
@@ -464,6 +502,7 @@ impl Drop for Mutation<'_> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "pty")]
     #[test]
     fn final_output_survives_exit_and_bounded_service() {
         let mut scheduler = Scheduler::new(SchedulerConfig {
@@ -545,6 +584,7 @@ mod tests {
         scheduler.service();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scheduler.with_session(id, |session| {
+                #[cfg(feature = "pty")]
                 session.set_waker(Arc::new(|| {}));
                 session.feed(b"\x1b[?25lhost-marker").unwrap();
                 panic!("host callback failed");
@@ -573,6 +613,7 @@ mod tests {
             .insert(Session::replay(SessionOptions::default()).unwrap())
             .unwrap();
         scheduler.service();
+        #[cfg(feature = "pty")]
         let stale = scheduler.sessions[&old].wake.clone();
         let replacement = Session::replay(SessionOptions::default()).unwrap();
         let new = replacement.id();
@@ -584,7 +625,9 @@ mod tests {
         assert!(scheduler.session(old).is_none());
         assert!(scheduler.session(new).is_some());
         // Model an already-published callback racing with replacement/removal.
+        #[cfg(feature = "pty")]
         scheduler
+            .host
             .sender
             .send(Wake::Session(old, stale.token.clone()))
             .unwrap();
@@ -592,7 +635,9 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].id, new);
         scheduler.remove(new).unwrap();
+        #[cfg(feature = "pty")]
         scheduler
+            .host
             .sender
             .send(Wake::Session(new, Arc::new(())))
             .unwrap();

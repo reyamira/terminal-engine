@@ -1,3 +1,4 @@
+use crate::ForegroundProcess;
 use nix::{
     errno::Errno,
     fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
@@ -27,15 +28,6 @@ mod lifecycle;
 mod output;
 pub use input::Input;
 use lifecycle::{foreground_group, signal_session};
-
-/// The local foreground group leader, not the identity of a remote or nested program.
-#[derive(
-    Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct ForegroundProcess {
-    pub process_group: u32,
-    pub name: String,
-}
 
 pub struct Pty {
     pub input: Input,
@@ -502,15 +494,6 @@ fn io_loop(
         }
     }
     reads.finish();
-}
-
-pub(crate) fn temporary_file() -> io::Result<File> {
-    use std::os::unix::fs::MetadataExt;
-    let file = tempfile::tempfile()?;
-    if file.metadata()?.nlink() != 0 {
-        return Err(io::Error::other("terminal spool file is not anonymous"));
-    }
-    Ok(file)
 }
 
 pub fn validate_shell(shell: &str) -> Result<(), String> {

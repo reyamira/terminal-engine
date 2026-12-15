@@ -4,12 +4,33 @@
 
 ## Embed the engine
 
-Use a path dependency on the repository root. Keep the workspace together: the engine uses its matching native bindings. Do not link a second Ghostty build into the same binary.
+Use a path dependency on the repository root or a Git dependency pinned to a revision containing the features you use. The engine and its matching Ghostty packages are not on crates.io.
 
 ```toml
 [dependencies]
-terminal-engine = { path = "../terminal-engine" }
+terminal-engine = { path = "../terminal-engine", features = ["automation"] }
 ```
+
+The default build enables `pty`, `png` and `schema`. Disable defaults to select a smaller build:
+
+| Features with `default-features = false` | Capabilities |
+| --- | --- |
+| None | Pure Rust event tracking, command and prompt history. No Ghostty, Zig or PTY. |
+| `schema` | JSON Schema derives for enabled models. |
+| `session` | Ghostty, attached and replay sessions, scheduling, views, frame deltas and Kitty graphics. |
+| `pty` | Adds local process ownership and shell integration to `session`. |
+| `png` | Adds automatic PNG decoding to `session`. |
+| `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
+| `gpu-experiment` | Adds offscreen rendering to `png`. |
+
+For example, a tool that only processes shell events needs no native toolchain:
+
+```toml
+[dependencies]
+terminal-engine = { path = "../terminal-engine", default-features = false }
+```
+
+Cargo combines features requested by dependents. Use one Ghostty source across the workspace. Cargo rejects two `links = "ghostty-vt"` packages, even when the versions match. An existing host can keep its PTY and use `session` without `pty`, but must replace its native emulator. A workspace with several engine clients should use `[workspace.dependencies]` and forward optional features from the clients that need them. For publication to crates.io, the engine and both native dependencies need registry releases first.
 
 Choose the owner of the stream:
 
@@ -21,9 +42,33 @@ Each `View` starts from a native snapshot and consumes subsequent output indepen
 
 Set explicit scrollback, image and event limits for untrusted streams. By default, scrollback and images have no configured cap and the event journal uses an anonymous file. `event_retention: Some(0)` disables journal retention without disabling intelligence. Event payloads and snapshots can contain sensitive text.
 
+### Commands, observations and updates
+
+Shell integration emits OSC 133 markers. `Session::command_history()` borrows up to 256 commands and 256 primary prompts. Command IDs are session-local. `last_failure()` uses only explicit nonzero exit codes. `duration()` requires both start and end markers. Replay timing measures delivery, not the original process. Use `Intelligence::apply_at` for externally timed events.
+
+`command_output(id)` reads the current primary grid between explicit output-start and command-end markers. It does not copy output into history. Rewrites can change the text. Missing markers, pruned cells and the alternate screen can make output unavailable. Use `ScrollNavigation::Prompt { delta }` for viewport navigation. Shell journal entries report `command_reported` and `error_reported` instead of command lines or error text.
+
+```rust
+# #[cfg(feature = "session")] {
+use terminal_engine::{FrameDeltaCursor, Session, SessionOptions};
+let mut session = Session::replay(SessionOptions::default())?;
+let mut consumer = FrameDeltaCursor::new();
+assert!(session.frame_delta(&mut consumer)?.is_reset());
+session.feed(b"\x1b]133;C\x07done\x1b]133;D;0\x07")?;
+assert_eq!(session.last_command_output()?.as_deref(), Some("done"));
+let update = session.frame_delta(&mut consumer)?;
+assert!(!update.is_reset());
+# }
+# Ok::<(), String>(())
+```
+
+Keep one `FrameDeltaCursor` per consumer. `Session` and `View` return borrowed row replacements or moves, metadata, and changed placements. Apply moves against the previous frame, not against partially updated rows. Only apply a delta when `base` matches the last applied token or is `None` (full replacement). After a lost update, pass the last applied token to `resume_from` before capturing again. Conservative native invalidations can resend whole rows.
+
+With `automation`, use `AutomationWait::new` for current state or `after_input` to require fresh observations. Conditions cover visible text, quiet output, drained exit, revision changes and prompts. `poll` fits a host event loop. Recheck after notifications or the returned deadline. `run` drives the scheduler and forwards all updates to your callback. `cancellation_handle` lets another thread interrupt a blocked wait. Fresh output does not prove that a command succeeded.
+
 ### Build and examples
 
-The engine targets Linux and macOS. Use Rust 1.96 or newer, Zig 0.17.x, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
+Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.x, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
 
 ```sh
 cargo run -p terminal-engine --example replay
@@ -73,7 +118,7 @@ assert!(state.process.is_none());
 
 Terminal reports are untrusted. Never use them as permission, verified identity, or proof that an action succeeded. Silence is not a status. The API does not request command lines. Display fields, paths and reported identifiers can still contain sensitive information.
 
-Snapshots support Serde and `schemars::JsonSchema`.
+Snapshots support Serde. Enable `schema` for `schemars::JsonSchema`.
 
 ## Intelligence code license
 
