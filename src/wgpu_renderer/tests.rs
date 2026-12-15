@@ -223,3 +223,85 @@ fn native_texture_consumers_rebind_resize_and_present_on_the_existing_device() -
     );
     Ok(())
 }
+
+#[test]
+fn image_layers_reappear_and_resize_without_stale_pixels() -> Result<()> {
+    let (device, queue) = native_device()?;
+    let resources = GpuResources::new(&device, &queue);
+    let options = RenderOptions {
+        cell_width: 10,
+        cell_height: 22,
+        padding: 3,
+        show_cursor: false,
+        ..Default::default()
+    };
+    let mut session = Session::replay(SessionOptions {
+        columns: 4,
+        rows: 2,
+        cell_width: 10,
+        cell_height: 22,
+        shell_integration: false,
+        ..Default::default()
+    })?;
+    session.set_theme(&crate::Theme {
+        background: Some(0),
+        ..Default::default()
+    })?;
+    session.feed(b"\x1b[?25l\x1b[2J")?;
+    let mut renderer = resources.renderer(options.clone())?;
+    let mut external = resources.renderer(options.clone())?;
+    for (index, input) in [
+        "\x1b[1;1H\x1b_Ga=T,f=32,s=1,v=1,c=2,r=1,z=-1,i=7,q=2;/wAA/w==\x1b\\",
+        "\x1b_Ga=d,d=A,q=2\x1b\\",
+        "\x1b[1;1H\x1b_Ga=T,f=32,s=1,v=1,c=2,r=1,z=1,i=8,q=2;/wAAgA==\x1b\\",
+        "",
+        "\x1b_Ga=d,d=A,q=2\x1b\\",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index == 3 {
+            session.resize(6, 3, 10, 22)?;
+        }
+        session.feed(input.as_bytes())?;
+        renderer.render(&mut session)?;
+        let mut fresh = resources.renderer(options.clone())?;
+        fresh.render(&mut session)?;
+        let texture = renderer.native_texture();
+        let mut readback = Readback::new(&device, texture.width(), texture.height())?;
+        let pixels = readback.read(&device, &queue, texture)?;
+        assert_eq!(
+            pixels,
+            readback.read(&device, &queue, fresh.native_texture())?,
+            "retained image layer differs after transition {index}",
+        );
+        if external.native_texture().size() != texture.size() {
+            external.set_target(target(
+                &device,
+                texture.width(),
+                texture.height(),
+                FORMAT,
+                TARGET_USAGE,
+            ))?;
+        }
+        external.render(&mut session)?;
+        assert_eq!(
+            pixels,
+            readback.read(&device, &queue, external.native_texture())?,
+            "external image target differs after transition {index}",
+        );
+        let sample = ((5 + options.padding) * texture.width() + 5 + options.padding) as usize * 4;
+        assert_eq!(
+            &pixels[sample..sample + 4],
+            if index == 1 || index == 4 {
+                &[0, 0, 0, 255]
+            } else if index == 0 {
+                &[255, 0, 0, 255]
+            } else {
+                &[188, 0, 0, 255]
+            },
+            "image was not added or removed at transition {index}",
+        );
+    }
+    Ok(())
+}

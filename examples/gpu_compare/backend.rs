@@ -2,7 +2,7 @@ use super::{Args, COLUMNS, ROWS, Result};
 use terminal_engine::{
     EglDevice, GpuRenderer as EglRenderer, Session,
     dmabuf::vulkan,
-    wgpu_renderer::{GpuRenderer, GpuResources, Readback, RenderOptions, wgpu},
+    wgpu_renderer::{GpuRenderer, GpuResources, Readback, RenderOptions},
 };
 
 pub(super) enum Backend {
@@ -55,7 +55,7 @@ impl Backend {
                     info.driver_info
                 );
                 let (device, queue) = adapter
-                    .request_device(&wgpu::DeviceDescriptor::default())
+                    .request_device(&GpuResources::recommended_device_descriptor())
                     .await?;
                 let resources = GpuResources::new(&device, &queue);
                 let renderer = resources.renderer(RenderOptions {
@@ -86,6 +86,12 @@ impl Backend {
                 (m.width, m.height)
             }
             Self::Wgpu { cell, .. } => *cell,
+        }
+    }
+    pub(super) fn baseline(&self) -> Result<f32> {
+        match self {
+            Self::Egl { renderer, .. } => Ok(renderer.baseline()? as f32),
+            Self::Wgpu { renderer, .. } => Ok(renderer.options().baseline),
         }
     }
     pub(super) fn identity(&self) -> &str {

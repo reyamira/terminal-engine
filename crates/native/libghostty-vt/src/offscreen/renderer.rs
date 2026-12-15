@@ -155,6 +155,11 @@ impl GpuRenderer {
     }
     /// Native font cell size.
     pub fn metrics(&self) -> GpuMetrics { self.metrics }
+    /// Text baseline in physical pixels from the top of the current font cell.
+    pub fn baseline(&self) -> Result<u32> {
+        // SAFETY: The live, owner-thread context retains its current font grid.
+        Ok(unsafe { super::ffi::gizmo_gpu_baseline(self.raw()?) })
+    }
     /// Cached device limits, queried with this renderer's context current at creation.
     /// Reading them neither enters a context nor executes GPU work.
     pub fn render_limits(&self) -> Result<GpuRenderLimits> {

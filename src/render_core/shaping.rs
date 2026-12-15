@@ -3,11 +3,11 @@ use super::RenderOptions;
 use crate::ErrorKind;
 use crate::{Error, Result};
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, LayoutGlyph, Metrics, Shaping, Style, SwashCache, Weight,
-    Wrap, fontdb,
+    Attrs, AttrsList, Family, FontSystem, Hinting, LayoutGlyph, ShapeLine, ShapeSpan, Shaping,
+    Style, SwashCache, Weight, Wrap, fontdb,
 };
 #[cfg(feature = "render-gpu")]
-use cosmic_text::{CacheKey, SwashContent};
+use cosmic_text::{Buffer, CacheKey, Metrics, SwashContent};
 #[cfg(feature = "render-gpu")]
 use glyphon::{ContentType, CustomGlyph, RasterizedCustomGlyph};
 #[cfg(feature = "render-gpu")]
@@ -42,6 +42,7 @@ pub(crate) struct TextResources {
     #[cfg(feature = "render-gpu")]
     pub empty: Buffer,
     pub swash: SwashCache,
+    pub grid_metrics: qwertty_term_sprite::Metrics,
     #[cfg(feature = "render-gpu")]
     pub rasters: Vec<RasterizedCustomGlyph>,
     #[cfg(feature = "render-gpu")]
@@ -112,11 +113,22 @@ impl TextResources {
         } else {
             "monospace".into()
         };
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), database);
+        let primary = fonts
+            .db()
+            .query(&fontdb::Query {
+                families: &[self::family(&family)],
+                ..Default::default()
+            })
+            .and_then(|id| fonts.get_font(id, Weight::NORMAL))
+            .ok_or_else(|| Error::invalid("rendering font could not be loaded"))?;
+        let grid_metrics = grid_metrics(primary.metrics(), options);
         Ok(Self {
-            fonts: FontSystem::new_with_locale_and_db("en-US".into(), database),
+            fonts,
             #[cfg(feature = "render-gpu")]
             empty: Buffer::new_empty(Metrics::new(options.font_size, options.cell_height as f32)),
             swash: SwashCache::new(),
+            grid_metrics,
             #[cfg(feature = "render-gpu")]
             rasters: Vec::new(),
             #[cfg(feature = "render-gpu")]
@@ -151,25 +163,36 @@ impl TextResources {
         }) {
             return cached.run.clone();
         }
-        let mut buffer = Buffer::new(
-            &mut self.fonts,
-            Metrics::new(self.options.font_size, self.options.cell_height as f32),
-        );
-        buffer.set_size(None, Some(self.options.cell_height as f32));
-        buffer.set_wrap(Wrap::None);
-        buffer.set_text(
-            text,
+        let attrs = AttrsList::new(
             &Attrs::new()
                 .family(family(&self.family))
                 .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
                 .style(if italic { Style::Italic } else { Style::Normal }),
-            Shaping::Advanced,
-            None,
         );
-        buffer.shape_until_scroll(&mut self.fonts, false);
-        let mut glyphs: Vec<_> = buffer
-            .layout_runs()
-            .flat_map(|run| run.glyphs.iter().cloned())
+        // Terminal cells already have physical order. Ghostty also forces LTR
+        // shaping: paragraph bidi reordering would move text out of its cells.
+        // Use Cosmic's span shaper so joining, fallback and ligatures still run.
+        let mut line = ShapeLine::new(&mut self.fonts, "", &attrs, Shaping::Advanced, 8);
+        line.spans.push(ShapeSpan::new(
+            &mut self.fonts,
+            text,
+            &attrs,
+            0..text.len(),
+            false,
+            0.into(),
+            Shaping::Advanced,
+        ));
+        let mut glyphs: Vec<_> = line
+            .layout(
+                self.options.font_size,
+                None,
+                Wrap::None,
+                None,
+                None,
+                Hinting::default(),
+            )
+            .into_iter()
+            .flat_map(|line| line.glyphs)
             .collect();
         let mut cluster_left = HashMap::<usize, f32>::new();
         for glyph in &glyphs {
@@ -178,38 +201,12 @@ impl TextResources {
                 .and_modify(|x| *x = x.min(glyph.x))
                 .or_insert(glyph.x);
         }
-        let mut start = 0;
-        while start < glyphs.len() {
-            if glyphs[start].level.is_rtl() {
-                // Preserve joining and visual order within the cells' right edge.
-                let level = glyphs[start].level;
-                let end = start
-                    + glyphs[start..]
-                        .iter()
-                        .position(|glyph| glyph.level != level)
-                        .unwrap_or(glyphs.len() - start);
-                let span = &mut glyphs[start..end];
-                let byte_end = span.iter().map(|glyph| glyph.end).max().unwrap();
-                let anchor = anchors.partition_point(|(byte, _)| *byte < byte_end);
-                let target_right = anchors[anchor].1 as f32 * self.options.cell_width as f32;
-                let right = span
-                    .iter()
-                    .map(|glyph| glyph.x + glyph.w)
-                    .reduce(f32::max)
-                    .unwrap();
-                for glyph in span {
-                    glyph.x += target_right - right;
-                }
-                start = end;
-            } else {
-                let glyph = &mut glyphs[start];
-                let anchor = anchors
-                    .partition_point(|(byte, _)| *byte <= glyph.start)
-                    .saturating_sub(1);
-                glyph.x += anchors[anchor].1 as f32 * self.options.cell_width as f32
-                    - cluster_left[&glyph.start];
-                start += 1;
-            }
+        for glyph in &mut glyphs {
+            let anchor = anchors
+                .partition_point(|(byte, _)| *byte <= glyph.start)
+                .saturating_sub(1);
+            glyph.x += anchors[anchor].1 as f32 * self.options.cell_width as f32
+                - cluster_left[&glyph.start];
         }
         let bytes = text.len()
             + std::mem::size_of_val(anchors)
@@ -310,6 +307,51 @@ impl TextResources {
         let _ = run.custom.set(custom);
         Ok(())
     }
+}
+
+fn grid_metrics(
+    font: &cosmic_text::skrifa::metrics::Metrics,
+    options: &RenderOptions,
+) -> qwertty_term_sprite::Metrics {
+    let scale = options.font_size / f32::from(font.units_per_em);
+    let cap_height = font
+        .cap_height
+        .filter(|&height| height > 0.0)
+        .unwrap_or(font.ascent * 0.75)
+        * scale;
+    let ex_height = font
+        .x_height
+        .filter(|&height| height > 0.0)
+        .map_or(cap_height * 0.75, |height| height * scale);
+    let underline_thickness = font
+        .underline
+        .filter(|line| line.thickness > 0.0)
+        .map_or(ex_height * 0.15, |line| line.thickness * scale);
+    let strike_thickness = font
+        .strikeout
+        .filter(|line| line.thickness > 0.0)
+        .map_or(underline_thickness, |line| line.thickness * scale);
+    let underline_position = font
+        .underline
+        .filter(|line| line.thickness != 0.0 || line.offset != 0.0)
+        .map_or(-underline_thickness, |line| line.offset * scale);
+    let strike_position = font
+        .strikeout
+        .filter(|line| line.thickness != 0.0 || line.offset != 0.0)
+        .map_or((ex_height + strike_thickness) * 0.5, |line| {
+            line.offset * scale
+        });
+    let mut metrics = qwertty_term_sprite::Metrics::simple(options.cell_width, options.cell_height);
+    metrics.cell_baseline = options.baseline.round() as u32;
+    // Ghostty rounds positions, but ceilings thickness to retain thin strokes.
+    metrics.underline_position = (options.baseline - underline_position).round() as u32;
+    metrics.underline_thickness = underline_thickness.ceil().max(1.0) as u32;
+    metrics.strikethrough_position = (options.baseline - strike_position).round() as u32;
+    metrics.strikethrough_thickness = strike_thickness.ceil().max(1.0) as u32;
+    metrics.overline_position = 0;
+    metrics.overline_thickness = metrics.underline_thickness;
+    metrics.box_thickness = metrics.underline_thickness;
+    metrics
 }
 
 fn family(name: &str) -> Family<'_> {

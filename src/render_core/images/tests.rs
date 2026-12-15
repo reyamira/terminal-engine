@@ -83,7 +83,7 @@ fn native_rgb_crop_offsets_and_viewport_clipping() {
             .unwrap()
     );
     assert!(view.frame().unwrap().placements.iter().any(|p| p.row < 0));
-    assert_eq!(pixel(&layers.under, 0, 0), [255, 255, 0, 255]);
+    assert_eq!(pixel(&layers.under, 0, 0), [255, 207, 0, 255]);
 }
 
 #[test]
@@ -134,9 +134,9 @@ fn layers_preserve_background_selection_alpha_and_z_order() {
     );
     assert_eq!(pixel(&layers.under, 0, 0), [0, 255, 0, 255]);
     assert_eq!(pixel(&layers.under, 4, 0), [0x36, 0x4f, 0x73, 255]);
-    assert_eq!(pixel(&layers.under, 8, 0), [127, 0, 128, 255]);
+    assert_eq!(pixel(&layers.under, 8, 0), [187, 0, 188, 255]);
     assert_eq!(pixel(&layers.under, 12, 0), [255, 0, 0, 255]);
-    assert_eq!(pixel(&layers.over, 12, 0), [64, 128, 0, 192]);
+    assert_eq!(pixel(&layers.over, 12, 0), [137, 188, 0, 192]);
     assert_eq!(pixel(&layers.over, 0, 0), [0, 0, 0, 0]);
     let allocation = layers.under.as_ref().unwrap().data().as_ptr();
     assert!(
@@ -429,4 +429,48 @@ fn invalid_native_resources_return_typed_errors_without_pixel_access() {
             kind
         );
     }
+}
+
+#[test]
+fn linear_crop_samples_neighbors_and_clamps_image_edges() {
+    let mut session = session();
+    transmit(
+        &mut session,
+        "a=t,f=24,i=1,s=3,v=1",
+        &[255, 0, 0, 0, 255, 0, 0, 0, 255],
+    );
+    session
+        .feed(b"\x1b_Ga=p,i=1,x=1,w=1,c=1,r=1,z=-1,q=2\x1b\\")
+        .unwrap();
+    let mut layers = Layers::default();
+    layers
+        .update(&mut Source::Session(&mut session), &options())
+        .unwrap();
+    // Clamp to the image, not the crop: both outside crop neighbors contribute.
+    assert_eq!(pixel(&layers.under, 0, 0), [165, 207, 0, 255]);
+    assert_eq!(pixel(&layers.under, 3, 0), [0, 207, 165, 255]);
+    session.feed(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[H").unwrap();
+    transmit(
+        &mut session,
+        "a=T,f=24,i=2,s=2,v=1,c=1,r=1,z=-1",
+        &[255, 0, 0, 0, 0, 255],
+    );
+    layers
+        .update(&mut Source::Session(&mut session), &options())
+        .unwrap();
+    assert_eq!(pixel(&layers.under, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&layers.under, 3, 0), [0, 0, 255, 255]);
+}
+
+#[test]
+fn linear_filter_interpolates_straight_alpha_before_premultiplying() {
+    let sampler = sampling::Sampler::new(&[255, 0, 0, 0, 0, 0, 255, 255], 2, 1, 4);
+    let x = sampler.x(1, 0, 2, 3);
+    let y = sampler.y(0, 0, 1, 1);
+    let mut transparent = [0; 4];
+    sampler.over(x, y, &mut transparent);
+    assert_eq!(transparent, [137, 0, 137, 128]);
+    let mut opaque = [20, 40, 60, 255];
+    sampler.over(x, y, &mut opaque);
+    assert_eq!(opaque, [138, 26, 143, 255]);
 }

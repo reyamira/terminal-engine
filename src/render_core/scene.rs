@@ -11,6 +11,7 @@ pub(crate) struct Rectangle {
     pub width: f32,
     pub height: f32,
     pub color: u32,
+    pub opacity: u8,
 }
 pub(crate) struct Text {
     pub buffer: Rc<super::shaping::ShapedRun>,
@@ -319,6 +320,7 @@ fn build_row(
                     } else {
                         cell.bg
                     },
+                    opacity: 255,
                 },
                 options,
                 budget,
@@ -336,14 +338,14 @@ fn build_row(
         };
         let skip = cell.image_placeholder || cell.invisible;
         let mut geometry_error = None;
+        let mut grid_metrics = resources.grid_metrics;
+        grid_metrics.cell_width = span * options.cell_width;
         let grid = !skip
             && super::grid::rectangles(
                 &cell.text,
                 cell.underline,
-                span * options.cell_width,
-                options.cell_height,
-                options.baseline as u32,
-                |dx, dy, w, h, underline| {
+                &grid_metrics,
+                |dx, dy, w, h, underline, opacity| {
                     if geometry_error.is_none() {
                         geometry_error = push_rectangle(
                             &mut row.decorations,
@@ -357,6 +359,7 @@ fn build_row(
                                 } else {
                                     color
                                 },
+                                opacity,
                             },
                             options,
                             budget,
@@ -374,10 +377,11 @@ fn build_row(
                     &mut row.decorations,
                     Rectangle {
                         x,
-                        y: cy + (options.baseline - options.font_size * 0.375).max(0.0),
+                        y: cy + grid_metrics.strikethrough_position as f32,
                         width,
-                        height: (options.font_size / 16.0).max(1.0),
+                        height: grid_metrics.strikethrough_thickness as f32,
                         color,
+                        opacity: 255,
                     },
                     options,
                     budget,
@@ -388,10 +392,11 @@ fn build_row(
                     &mut row.decorations,
                     Rectangle {
                         x,
-                        y: cy + (ch / 22.0).min(ch - 1.0),
+                        y: cy + grid_metrics.overline_position as f32,
                         width,
-                        height: (options.font_size / 16.0).max(1.0),
+                        height: grid_metrics.overline_thickness as f32,
                         color,
+                        opacity: 255,
                     },
                     options,
                     budget,
@@ -449,6 +454,7 @@ fn build_row(
                     width: w,
                     height: h,
                     color,
+                    opacity: 255,
                 },
                 options,
                 budget,
@@ -473,6 +479,7 @@ fn build_row(
                     width,
                     height: ch,
                     color,
+                    opacity: 255,
                 })
             }
         }

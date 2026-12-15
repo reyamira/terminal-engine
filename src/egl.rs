@@ -148,12 +148,22 @@ impl Device {
             if unsafe { eglBindAPI(0x30a2) } == 0 {
                 return Err(error("cannot bind desktop OpenGL").into());
             }
-            let attributes = [0x3040, 0x0008, 0x3033, 0x0001, 0x3038];
+            // EGL sorts smaller buffers first without channel minima. An RGB565
+            // context cannot present into the renderer's RGBA8 pbuffers.
+            let attributes = [
+                0x3040, 0x0008, // EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT
+                0x3033, 0x0001, // EGL_SURFACE_TYPE, EGL_PBUFFER_BIT
+                0x3024, 8, // EGL_RED_SIZE
+                0x3023, 8, // EGL_GREEN_SIZE
+                0x3022, 8, // EGL_BLUE_SIZE
+                0x3021, 8,      // EGL_ALPHA_SIZE
+                0x3038, // EGL_NONE
+            ];
             let mut config = ptr::null_mut();
             if unsafe { eglChooseConfig(raw, attributes.as_ptr(), &mut config, 1, &mut count) } == 0
                 || count != 1
             {
-                return Err(error("selected device has no OpenGL EGL config").into());
+                return Err(error("selected device has no RGBA8 OpenGL pbuffer config").into());
             }
             let context_attributes = [0x3098, 4, 0x30fb, 3, 0x30fd, 1, 0x3038];
             owner.handles.context = unsafe {

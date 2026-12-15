@@ -39,7 +39,7 @@ async fn hardware() -> Result<GpuResources> {
     }
     eprintln!("{} ({:?})", info.name, info.backend);
     let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor::default())
+        .request_device(&GpuResources::recommended_device_descriptor())
         .await?;
     Ok(GpuResources::new(&device, &queue))
 }

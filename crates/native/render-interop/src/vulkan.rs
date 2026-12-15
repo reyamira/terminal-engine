@@ -85,6 +85,9 @@ async fn device_impl(node: &Path, explicit_sync: bool) -> Result<(wgpu::Device, 
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("explicit-sync Vulkan DMA-BUF device"),
         required_features: feature,
+        // The transport creates its own device. Avoid reserving game-sized
+        // allocation blocks for small compositor images.
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
     };
     if !explicit_sync {

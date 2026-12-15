@@ -34,6 +34,7 @@ pub fn fidelity(mut renderer: impl ViewRenderer) -> Result<()> {
         "\x1b[?25l\x1b[38;2;255;255;255m████\x1b[0m\x1b[4;3H\x1b[48;2;11;19;37m  \x1b[0m"
             .as_bytes(),
     )?;
+    session.feed("\x1b[5;5H\x1b[38;2;255;255;255m▒\x1b[0m".as_bytes())?;
     let mut view = session.view()?;
     let original = observe(&mut renderer, &mut view)?;
     for y in 0..22 {
@@ -50,22 +51,31 @@ pub fn fidelity(mut renderer: impl ViewRenderer) -> Result<()> {
     let low = observe(&mut renderer, &mut view)?;
     expect(&low, 25, 76, [11, 19, 37], "cell background")?;
     expect(&low, 55, 76, [240, 0, 0], "lower RGB image")?;
-    // Crop away the first red pixel. Negative z is below text, above backgrounds.
+    // The blue crop starts halfway between texel centers. Native bilinear
+    // filtering clamps to the texture, not the crop, so red contributes at left.
     place(
         &mut session,
         "i=4,s=2,v=1,x=1,y=0,w=1,h=1,c=4,r=2,z=-1,f=32",
         &[255, 0, 0, 255, 0, 0, 220, 255],
     )?;
     let under = observe(&mut renderer, &mut view)?;
-    expect(&under, 25, 76, [0, 0, 220], "source crop")?;
+    expect(&under, 25, 76, [162, 0, 180], "filtered crop edge")?;
     expect(&under, 55, 76, [0, 0, 220], "scaled crop")?;
+    // Partial glyph coverage must blend with the image, not the cell background.
+    expect(&under, 45, 99, [128, 128, 238], "shade over image")?;
     place(
         &mut session,
-        "i=5,s=1,v=1,c=2,r=1,z=1,f=32",
+        "i=5,s=1,v=1,c=3,r=1,z=1,f=32",
         &[0, 200, 0, 128],
     )?;
     let over = observe(&mut renderer, &mut view)?;
-    expect(&over, 25, 76, [0, 100, 110], "transparent overlay")?;
+    expect(
+        &over,
+        45,
+        76,
+        [0, 147, 161],
+        "linear-light transparent overlay",
+    )?;
     expect(&over, 55, 76, [0, 0, 220], "overlay bounds")?;
     // Explicit frame selection uses the same native storage as timed playback,
     // without scheduling a race between the system clock and GPU readback.
@@ -77,6 +87,17 @@ pub fn fidelity(mut renderer: impl ViewRenderer) -> Result<()> {
     if observe(&mut renderer, &mut view)? != original {
         return Err("stale layer after deleting Kitty images".into());
     }
-    println!("passed: block seams, RGB, background order, crop, scale, alpha, animation, deletion");
+    // Halfway between black and white in linear light is about 188 in sRGB.
+    place(
+        &mut session,
+        "i=6,s=2,v=1,c=4,r=1,f=24",
+        &[0, 0, 0, 255, 255, 255],
+    )?;
+    let gradient = observe(&mut renderer, &mut view)?;
+    expect(&gradient, 39, 76, [183; 3], "linear-light interpolation")?;
+    expect(&gradient, 59, 76, [255; 3], "clamped image edge")?;
+    println!(
+        "passed: block seams, RGB, background order, crop, scale, alpha, shaded text, filtering, animation, deletion"
+    );
     Ok(())
 }

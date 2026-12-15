@@ -249,6 +249,17 @@ Use the `wgpu_renderer::wgpu` re-export for version-compatible types. Create
 one `GpuResources` per device and one renderer per independently updated view.
 The engine does not request a second device or read pixels back for display.
 
+For a new terminal device, pass `&GpuResources::recommended_device_descriptor()`
+to `adapter.request_device`. This selects WGPU's `MemoryHints::MemoryUsage`
+instead of reserving larger blocks for throughput. If the application already
+has a device, reuse it. Constructing `GpuResources` cannot change its allocator.
+Share the pool across views with matching font and cell settings to reuse the
+glyph atlas. Each view still needs its own output texture.
+
+To match a native renderer, use its `metrics()` for cell dimensions and
+`baseline()` for the distance from the cell top in physical pixels.
+Read these again after changing fonts or DPI.
+
 ```rust,no_run
 # #[cfg(feature = "render-gpu")]
 # fn draw(device: &terminal_engine::wgpu_renderer::wgpu::Device,
@@ -284,6 +295,18 @@ The harness uses separate processes on one GPU. It measures from terminal input
 through CPU-owned RGBA readback, not presentation. It saves PNG pairs, raw samples,
 process CPU time and per-client DRM memory snapshots. VRAM samples are not peaks.
 Use `WGPU_VALIDATION=1` for a separate validation run, not for timing.
+
+For GPU-only measurements, add `--direct --views 1,4,16,32,64` to the
+`gpu_compare` arguments. The harness updates independent sessions and views.
+It waits for the whole batch of EGL pbuffer blits or WGPU texture copies.
+It reads back the final targets outside the timed region. These measurements
+exclude window scheduling, display refresh and scanout.
+
+To check repeated resizing, view destruction, device replacement and pool pressure, run
+`cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_stability`.
+Add `-- --extended` for 100 batches. The JSONL report records file descriptors,
+resident memory and DRM allocations after each batch. Use `-- --help` to adjust
+the duration, workload or resource limits.
 
 For the native EGL and DMA-BUF interoperability probe, run
 `EGL_PLATFORM=surfaceless cargo run --no-default-features --features headless,gpu-experiment --example render_interop`

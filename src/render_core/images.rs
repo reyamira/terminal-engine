@@ -3,6 +3,8 @@ use super::{RenderOptions, Source};
 use crate::{Error, ErrorKind, Frame, FrameIdentity, ImagePlacement, ImageResource, Result};
 use tiny_skia::{Color, Pixmap};
 
+mod sampling;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Background {
     column: u32,
@@ -11,7 +13,9 @@ struct Background {
     color: u32,
 }
 
-/// Premultiplied viewport layers. Backends add their configured padding.
+/// Viewport layers; backends add padding. `under` is opaque sRGB.
+/// `over` stores sRGB-encoded premultiplied-linear RGB and linear alpha.
+/// Its bytes are not tiny-skia premultiplied code values; only read its data.
 #[derive(Default)]
 pub(crate) struct Layers {
     pub under: Option<Pixmap>,
@@ -121,7 +125,7 @@ impl Layers {
             self.order.extend(0..self.placements.len());
             self.order.sort_unstable_by_key(|&i| {
                 let p = &self.placements[i];
-                (p.z, p.image_id, p.placement_id)
+                (p.z, p.image_id)
             });
         }
         self.background = frame.background;
@@ -292,41 +296,24 @@ fn composite(
         .saturating_add(i64::from(p.height))
         .clamp(0, i64::from(target.height()));
     let stride = target.width() as usize * 4;
-    // Read straight native RGB(A), and blend into premultiplied RGBA.
+    let sampler = sampling::Sampler::new(image.pixels, image.width, image.height, channels);
+    let unscaled = p.source_width == p.width && p.source_height == p.height;
+    let data = target.data_mut();
     for y in y0..y1 {
-        let sy = u64::from(p.source_y)
-            + ((y - top) as u64 * u64::from(p.source_height) + u64::from(p.source_height) / 2)
-                / u64::from(p.height);
-        if sy >= u64::from(image.height) {
-            continue;
-        }
-        let source_row = sy as usize * image.width as usize * channels;
-        let data = target.data_mut();
-        for x in x0..x1 {
-            let sx = u64::from(p.source_x)
-                + ((x - left) as u64 * u64::from(p.source_width) + u64::from(p.source_width) / 2)
-                    / u64::from(p.width);
-            if sx >= u64::from(image.width) {
-                continue;
+        if unscaled {
+            let sy = (i64::from(p.source_y) + y - top).clamp(0, i64::from(image.height) - 1);
+            for x in x0..x1 {
+                let sx = (i64::from(p.source_x) + x - left).clamp(0, i64::from(image.width) - 1);
+                let offset = y as usize * stride + x as usize * 4;
+                sampler.texel_over(sx as usize, sy as usize, &mut data[offset..offset + 4]);
             }
-            let source = source_row + sx as usize * channels;
-            let alpha = if channels == 4 {
-                u32::from(image.pixels[source + 3])
-            } else {
-                255
-            };
-            if alpha == 0 {
-                continue;
+        } else {
+            let sy = sampler.y(y - top, p.source_y, p.source_height, p.height);
+            for x in x0..x1 {
+                let sx = sampler.x(x - left, p.source_x, p.source_width, p.width);
+                let offset = y as usize * stride + x as usize * 4;
+                sampler.over(sx, sy, &mut data[offset..offset + 4]);
             }
-            let offset = y as usize * stride + x as usize * 4;
-            let target = &mut data[offset..offset + 4];
-            for channel in 0..3 {
-                target[channel] = ((u32::from(image.pixels[source + channel]) * alpha
-                    + u32::from(target[channel]) * (255 - alpha)
-                    + 127)
-                    / 255) as u8;
-            }
-            target[3] = (alpha + (u32::from(target[3]) * (255 - alpha) + 127) / 255) as u8;
         }
     }
     Ok(())

@@ -1,4 +1,44 @@
 use super::rectangles;
+use qwertty_term_sprite::Metrics;
+
+fn metrics(width: u32, height: u32, baseline: u32) -> Metrics {
+    let mut metrics = Metrics::simple(width, height);
+    metrics.cell_baseline = baseline;
+    metrics.underline_position = baseline;
+    metrics
+}
+
+fn coverage(
+    text: &str,
+    underline: &str,
+    width: u32,
+    height: u32,
+    baseline: u32,
+) -> (bool, Vec<u8>, Vec<u8>) {
+    let mut glyph = vec![0; (width * height) as usize];
+    let mut decoration = glyph.clone();
+    let supported = rectangles(
+        text,
+        underline,
+        &metrics(width, height, baseline),
+        |x, y, w, h, under, alpha| {
+            assert!(w > 0 && h > 0);
+            assert!(x + w <= width && y + h <= height, "{text:?} {underline:?}");
+            let target = if under { &mut decoration } else { &mut glyph };
+            for yy in y..y + h {
+                for xx in x..x + w {
+                    let pixel = &mut target[(yy * width + xx) as usize];
+                    assert_eq!(
+                        *pixel, 0,
+                        "overlapping rectangles for {text:?} {underline:?}"
+                    );
+                    *pixel = alpha;
+                }
+            }
+        },
+    );
+    (supported, glyph, decoration)
+}
 
 fn pixels(
     text: &str,
@@ -7,28 +47,12 @@ fn pixels(
     height: u32,
     baseline: u32,
 ) -> (bool, Vec<bool>, Vec<bool>) {
-    let mut glyph = vec![false; (width * height) as usize];
-    let mut decoration = glyph.clone();
-    let supported = rectangles(
-        text,
-        underline,
-        width,
-        height,
-        baseline,
-        |x, y, w, h, under| {
-            assert!(w > 0 && h > 0);
-            assert!(x + w <= width && y + h <= height, "{text:?} {underline:?}");
-            let target = if under { &mut decoration } else { &mut glyph };
-            for yy in y..y + h {
-                for xx in x..x + w {
-                    let pixel = &mut target[(yy * width + xx) as usize];
-                    assert!(!*pixel, "overlapping rectangles for {text:?} {underline:?}");
-                    *pixel = true;
-                }
-            }
-        },
-    );
-    (supported, glyph, decoration)
+    let (supported, glyph, decoration) = coverage(text, underline, width, height, baseline);
+    (
+        supported,
+        glyph.into_iter().map(|alpha| alpha >= 128).collect(),
+        decoration.into_iter().map(|alpha| alpha >= 128).collect(),
+    )
 }
 
 fn edges(mask: &[bool], width: u32, height: u32) -> [Vec<bool>; 4] {
@@ -123,17 +147,29 @@ fn blocks_cover_the_cell_and_shades_preserve_density() {
             assert!(a.into_iter().zip(b).all(|(a, b)| a || b));
         }
     }
-    for (glyph, expected) in [("░", 60), ("▒", 120), ("▓", 180)] {
-        let (_, mask, _) = pixels(glyph, "", 12, 20, 16);
-        assert_eq!(mask.iter().filter(|&&p| p).count(), expected);
+    for (glyph, expected) in [("░", 64), ("▒", 128), ("▓", 192)] {
+        let mut area = 0;
+        assert!(rectangles(
+            glyph,
+            "",
+            &metrics(12, 20, 16),
+            |_, _, w, h, under, coverage| {
+                assert!(!under);
+                assert_eq!(coverage, expected);
+                area += w * h;
+            }
+        ));
+        assert_eq!(area, 12 * 20);
     }
 }
 
 #[test]
 fn powerline_separators_fill_their_base_and_keep_their_direction() {
     for (width, height) in [(7, 13), (10, 22), (11, 23)] {
-        let (_, right, _) = pixels("\u{e0b0}", "", width, height, 10);
-        let (_, left, _) = pixels("\u{e0b2}", "", width, height, 10);
+        let (_, right, _) = coverage("\u{e0b0}", "", width, height, 10);
+        let (_, left, _) = coverage("\u{e0b2}", "", width, height, 10);
+        let right: Vec<_> = right.into_iter().map(|alpha| alpha != 0).collect();
+        let left: Vec<_> = left.into_iter().map(|alpha| alpha != 0).collect();
         for y in 0..height {
             assert!(right[(y * width) as usize]);
             assert!(left[(y * width + width - 1) as usize]);
@@ -146,6 +182,37 @@ fn powerline_separators_fill_their_base_and_keep_their_direction() {
         assert!(left[..width as usize / 2].iter().all(|&p| !p));
         assert!(right.iter().filter(|&&p| p).count() > (width * height / 3) as usize);
         assert!(left.iter().filter(|&&p| p).count() > (width * height / 3) as usize);
+    }
+}
+
+#[test]
+fn braille_dots_keep_cell_positions_and_combine_without_overlap() {
+    let (width, height) = (10, 20);
+    let mut combined = vec![0u8; (width * height) as usize];
+    for bit in 0..8 {
+        let text = char::from_u32(0x2800 + (1 << bit)).unwrap().to_string();
+        let (supported, dot, _) = coverage(&text, "", width, height, 15);
+        assert!(supported);
+        assert!(dot.iter().any(|&alpha| alpha != 0));
+        for (target, alpha) in combined.iter_mut().zip(dot) {
+            assert!(*target == 0 || alpha == 0);
+            *target = (*target).max(alpha);
+        }
+    }
+    let (supported, full, _) = coverage("⣿", "", width, height, 15);
+    assert!(supported);
+    assert_eq!(combined, full);
+    let (_, top_left, _) = coverage("⠁", "", width, height, 15);
+    let (_, bottom_right, _) = coverage("⢀", "", width, height, 15);
+    for (index, (&left, &right)) in top_left.iter().zip(&bottom_right).enumerate() {
+        if left != 0 {
+            assert!(index % (width as usize) < width as usize / 2);
+            assert!(index / (width as usize) < height as usize / 4);
+        }
+        if right != 0 {
+            assert!(index % width as usize >= width as usize / 2);
+            assert!(index / (width as usize) >= 3 * height as usize / 4);
+        }
     }
 }
 
@@ -199,17 +266,13 @@ fn tiny_cells_and_unsupported_text_keep_the_callback_contract() {
     assert!(rectangles(
         "─",
         "single",
-        0,
-        22,
-        16,
-        |_, _, _, _, _| panic!("zero width")
+        &metrics(0, 22, 16),
+        |_, _, _, _, _, _| panic!("zero width")
     ));
     assert!(!rectangles(
         "x",
         "single",
-        10,
-        0,
-        16,
-        |_, _, _, _, _| panic!("zero height")
+        &metrics(10, 0, 16),
+        |_, _, _, _, _, _| panic!("zero height")
     ));
 }

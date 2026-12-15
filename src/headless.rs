@@ -153,7 +153,7 @@ fn rectangles(pixmap: &mut Pixmap, rectangles: &[Rectangle], padding: u32) {
             (rect.color >> 16) as u8,
             (rect.color >> 8) as u8,
             rect.color as u8,
-            255,
+            rect.opacity,
         );
         let x = (rect.x + padding).max(padding);
         let y = (rect.y + padding).max(padding);
@@ -256,11 +256,15 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
                     .chunks_exact_mut(4)
                     .zip(over.data()[y * layer_stride..(y + 1) * layer_stride].chunks_exact(4))
                 {
-                    let alpha = u32::from(source[3]);
+                    let alpha = f32::from(source[3]) / 255.0;
+                    if alpha == 0.0 {
+                        continue;
+                    }
                     for channel in 0..3 {
-                        target[channel] = (u32::from(source[channel])
-                            + (u32::from(target[channel]) * (255 - alpha) + 127) / 255)
-                            .min(255) as u8;
+                        let source = fast_srgb8::srgb8_to_f32(source[channel]);
+                        let destination = fast_srgb8::srgb8_to_f32(target[channel]);
+                        target[channel] =
+                            fast_srgb8::f32_to_srgb8(source + destination * (1.0 - alpha));
                     }
                 }
             }

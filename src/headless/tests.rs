@@ -151,9 +151,9 @@ fn kitty_placements_survive_independent_view_and_crop() {
     let translucent = renderer.render_session(&mut translucent_session).unwrap();
     let blended = pixel(&translucent, 7, 12);
     assert!(
-        blended[0].abs_diff(136) <= 1
-            && blended[1].abs_diff(16) <= 1
-            && blended[2].abs_diff(24) <= 1
+        blended[0].abs_diff(188) <= 1
+            && blended[1].abs_diff(20) <= 1
+            && blended[2].abs_diff(32) <= 1
             && blended[3] == 255,
         "{blended:?}"
     );

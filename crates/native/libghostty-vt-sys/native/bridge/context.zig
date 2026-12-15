@@ -116,6 +116,12 @@ export fn gizmo_gpu_new(family: [*:0]const u8, points: f32, dpi_x: u32, dpi_y: u
     out.* = self;
     return 0;
 }
+
+export fn gizmo_gpu_baseline(self: *const Context) u32 {
+    // Ghostty stores the distance from the bottom; the public grid starts at the top.
+    return self.grid.metrics.cell_height -| self.grid.metrics.cell_baseline;
+}
+
 fn initialize(self: *Context, family: [:0]const u8, points: f32, dpi_x: u32, dpi_y: u32, external: ?*const egl.EglHost, group: u64) !void {
     self.notifications = .{};
     self.surface = .{};

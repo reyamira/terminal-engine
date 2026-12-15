@@ -44,11 +44,11 @@ pub struct GpuRenderer {
     queue: wgpu::Queue,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    image_view: Option<wgpu::TextureView>,
     presentation_bindings: RefCell<HashMap<wgpu::TextureFormat, wgpu::BindGroup>>,
     external_target: bool,
-    under: wgpu::Texture,
-    over: wgpu::Texture,
-    over_binding: wgpu::BindGroup,
+    under: Option<wgpu::Texture>,
+    over: Option<ImageLayer>,
     scene: Scene,
     viewport: Viewport,
     text_renderer: TextRenderer,
@@ -56,6 +56,17 @@ pub struct GpuRenderer {
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: u64,
     clear_target: bool,
+}
+
+struct ImageLayer {
+    texture: wgpu::Texture,
+    intermediate: Option<ImageTarget>,
+    binding: wgpu::BindGroup,
+}
+
+struct ImageTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
 }
 
 impl GpuRenderer {
@@ -77,8 +88,7 @@ impl GpuRenderer {
             TARGET_USAGE,
         );
         let view = target.create_view(&Default::default());
-        let (under, over, over_binding) =
-            Self::layers(&shared, options.cell_width, options.cell_height);
+        // Image layers are allocated only when the scene actually contains them.
         let mut viewport = Viewport::new(&shared.device, &shared.cache);
         viewport.update(&shared.queue, Resolution { width, height });
         let text_renderer = TextRenderer::new(
@@ -97,11 +107,11 @@ impl GpuRenderer {
             queue: shared.queue.clone(),
             texture: target,
             view,
+            image_view: None,
             presentation_bindings: RefCell::new(HashMap::new()),
             external_target: false,
-            under,
-            over,
-            over_binding,
+            under: None,
+            over: None,
             scene: Scene::new(text, options),
             viewport,
             text_renderer,
@@ -159,6 +169,7 @@ impl GpuRenderer {
             return Err(invalid("native GPU target format must be Rgba8Unorm"));
         }
         self.view = target.create_view(&Default::default());
+        self.image_view = None;
         self.texture = target;
         self.presentation_bindings.get_mut().clear();
         self.external_target = true;
@@ -178,6 +189,7 @@ impl GpuRenderer {
         let height = self.texture.height();
         self.texture = texture(&self.device, width, height, "terminal output", TARGET_USAGE);
         self.view = self.texture.create_view(&Default::default());
+        self.image_view = None;
         self.presentation_bindings.get_mut().clear();
         self.external_target = false;
         self.invalidate();
@@ -244,19 +256,8 @@ impl GpuRenderer {
         Ok(())
     }
 
-    fn layers(
-        shared: &Resources,
-        width: u32,
-        height: u32,
-    ) -> (wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
-        let under = texture(
-            &shared.device,
-            width,
-            height,
-            "terminal below-text layers",
-            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-        );
-        let over = texture(
+    fn over_layer(shared: &Resources, width: u32, height: u32) -> ImageLayer {
+        let texture = texture(
             &shared.device,
             width,
             height,
@@ -266,14 +267,27 @@ impl GpuRenderer {
         let binding = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terminal above-text binding"),
             layout: &shared.image.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(
-                    &over.create_view(&Default::default()),
-                ),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture.create_view(
+                        &wgpu::TextureViewDescriptor {
+                            format: Some(FORMAT.add_srgb_suffix()),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&shared.image_sampler),
+                },
+            ],
         });
-        (under, over, binding)
+        ImageLayer {
+            texture,
+            intermediate: None,
+            binding,
+        }
     }
 
     fn vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
@@ -297,12 +311,7 @@ impl GpuRenderer {
         let top = 1.0 - (rect.y + padding) / height as f32 * 2.0;
         let bottom = 1.0 - (rect.y + rect.height + padding) / height as f32 * 2.0;
         let color = rgb(rect.color);
-        let color = [
-            color.r() as f32 / 255.0,
-            color.g() as f32 / 255.0,
-            color.b() as f32 / 255.0,
-            1.0,
-        ];
+        let color = [color.r(), color.g(), color.b(), rect.opacity];
         for position in [
             [left, top],
             [left, bottom],
@@ -336,13 +345,37 @@ impl GpuRenderer {
         {
             self.texture = texture(&self.device, width, height, "terminal output", TARGET_USAGE);
             self.view = self.texture.create_view(&Default::default());
+            self.image_view = None;
             self.presentation_bindings.get_mut().clear();
             self.clear_target = true;
         }
         let mut shared = self.resources.0.borrow_mut();
-        if self.under.width() != viewport_width || self.under.height() != viewport_height {
-            (self.under, self.over, self.over_binding) =
-                Self::layers(&shared, viewport_width, viewport_height);
+        let mut layers_resized = false;
+        if self.scene.layers.under.is_some() {
+            if self.under.as_ref().is_none_or(|layer| {
+                layer.width() != viewport_width || layer.height() != viewport_height
+            }) {
+                self.under = Some(texture(
+                    &shared.device,
+                    viewport_width,
+                    viewport_height,
+                    "terminal below-text layers",
+                    wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                ));
+                layers_resized = true;
+            }
+        } else {
+            self.under = None;
+        }
+        if self.scene.layers.over.is_some() {
+            if self.over.as_ref().is_none_or(|layer| {
+                layer.texture.width() != viewport_width || layer.texture.height() != viewport_height
+            }) {
+                self.over = Some(Self::over_layer(&shared, viewport_width, viewport_height));
+                layers_resized = true;
+            }
+        } else {
+            self.over = None;
         }
         self.viewport
             .update(&shared.queue, Resolution { width, height });
@@ -420,6 +453,7 @@ impl GpuRenderer {
                         width: viewport_width as f32,
                         height: cell_height as f32,
                         color: self.scene.background,
+                        opacity: 255,
                     },
                     width,
                     height,
@@ -454,7 +488,7 @@ impl GpuRenderer {
                         (pad + uv[0] * viewport_width as f32) / width as f32 * 2.0 - 1.0,
                         1.0 - (pad + uv[1] * viewport_height as f32) / height as f32 * 2.0,
                     ],
-                    color: [uv[0], uv[1], 0.0, 1.0],
+                    color: [(uv[0] * 255.0) as u8, (uv[1] * 255.0) as u8, 0, 255],
                 });
             }
         }
@@ -475,12 +509,15 @@ impl GpuRenderer {
             queue.write_buffer(&self.vertex_buffer, 0, bytes);
         }
         // New layer textures must be uploaded even when only the target changed.
-        if self.scene.layers_changed || self.clear_target {
+        if self.scene.layers_changed || self.clear_target || layers_resized {
             for (pixmap, target) in [
-                (&self.scene.layers.under, &self.under),
-                (&self.scene.layers.over, &self.over),
+                (&self.scene.layers.under, self.under.as_ref()),
+                (
+                    &self.scene.layers.over,
+                    self.over.as_ref().map(|layer| &layer.texture),
+                ),
             ] {
-                if let Some(pixmap) = pixmap {
+                if let (Some(pixmap), Some(target)) = (pixmap, target) {
                     queue.write_texture(
                         target.as_image_copy(),
                         pixmap.data(),
@@ -515,13 +552,13 @@ impl GpuRenderer {
                 ..Default::default()
             });
         }
-        if self.scene.layers.under.is_some() {
+        if let Some(under) = &self.under {
             for &y in &self.scene.dirty {
                 let top = y as u32 * cell_height;
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         origin: wgpu::Origin3d { x: 0, y: top, z: 0 },
-                        ..self.under.as_image_copy()
+                        ..under.as_image_copy()
                     },
                     wgpu::TexelCopyTextureInfo {
                         origin: wgpu::Origin3d {
@@ -562,18 +599,99 @@ impl GpuRenderer {
             pass.set_pipeline(rectangles);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.draw(background_end..decoration_end, 0..1);
-            if self.scene.layers.over.is_some() {
-                pass.set_pipeline(image);
-                pass.set_bind_group(0, &self.over_binding, &[]);
-                for &y in &self.scene.dirty {
-                    pass.set_scissor_rect(
-                        padding,
-                        padding + y as u32 * cell_height,
-                        viewport_width,
-                        cell_height,
+        }
+        if let Some(over) = &mut self.over {
+            // Internal targets support an sRGB view, so fixed-function blending
+            // decodes the destination and blends the premultiplied source linearly.
+            // External textures need not declare compatible views. Only that path
+            // uses a reusable intermediate and copies the repainted rows.
+            if self.external_target {
+                if over.intermediate.as_ref().is_none_or(|target| {
+                    target.texture.width() != width || target.texture.height() != height
+                }) {
+                    let texture = texture(
+                        device,
+                        width,
+                        height,
+                        "terminal external image composition",
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::COPY_DST,
                     );
-                    pass.draw(decoration_end..self.vertices.len() as u32, 0..1);
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                        format: Some(FORMAT.add_srgb_suffix()),
+                        ..Default::default()
+                    });
+                    over.intermediate = Some(ImageTarget { texture, view });
                 }
+            } else {
+                over.intermediate = None;
+            }
+            let copy_rows = |encoder: &mut wgpu::CommandEncoder,
+                             source: &wgpu::Texture,
+                             destination: &wgpu::Texture| {
+                for &y in &self.scene.dirty {
+                    let origin = wgpu::Origin3d {
+                        x: padding,
+                        y: padding + y as u32 * cell_height,
+                        z: 0,
+                    };
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            origin,
+                            ..source.as_image_copy()
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            origin,
+                            ..destination.as_image_copy()
+                        },
+                        wgpu::Extent3d {
+                            width: viewport_width,
+                            height: cell_height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            };
+            let view = if let Some(intermediate) = &over.intermediate {
+                copy_rows(encoder, &self.texture, &intermediate.texture);
+                &intermediate.view
+            } else {
+                self.image_view.get_or_insert_with(|| {
+                    self.texture.create_view(&wgpu::TextureViewDescriptor {
+                        format: Some(FORMAT.add_srgb_suffix()),
+                        ..Default::default()
+                    })
+                })
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("terminal above-text images"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(image);
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.set_bind_group(0, &over.binding, &[]);
+            for &y in &self.scene.dirty {
+                pass.set_scissor_rect(
+                    padding,
+                    padding + y as u32 * cell_height,
+                    viewport_width,
+                    cell_height,
+                );
+                pass.draw(decoration_end..self.vertices.len() as u32, 0..1);
+            }
+            drop(pass);
+            if let Some(intermediate) = &over.intermediate {
+                copy_rows(encoder, &intermediate.texture, &self.texture);
             }
         }
         self.clear_target = false;

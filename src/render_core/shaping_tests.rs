@@ -66,30 +66,35 @@ fn runs_keep_cell_anchors_combining_marks_and_fallback() {
 }
 
 #[test]
-fn rtl_spans_keep_visual_order_and_joining_inside_their_cells() {
+fn arabic_keeps_terminal_cell_order_and_contextual_shaping() {
     let mut resources = resources();
     let run = resources.shape(
-        "AسلامB",
-        &[(0, 0), (1, 1), (3, 2), (5, 3), (7, 4), (9, 5), (10, 6)],
+        "سلام",
+        &[(0, 0), (2, 1), (4, 2), (6, 3), (8, 4)],
         false,
         false,
     );
-    let glyphs = &run.glyphs;
-    assert_eq!(glyphs.iter().find(|glyph| glyph.start == 0).unwrap().x, 0.0);
-    assert_eq!(
-        glyphs.iter().find(|glyph| glyph.start == 9).unwrap().x,
-        50.0
-    );
-    let mut arabic: Vec<_> = glyphs.iter().filter(|glyph| glyph.level.is_rtl()).collect();
-    arabic.sort_by_key(|glyph| glyph.start);
-    assert!(arabic.len() >= 3);
-    assert!(arabic.windows(2).all(|pair| pair[0].x > pair[1].x));
-    let right = arabic
+    for (byte, column) in [(0, 0), (2, 1), (4, 2), (6, 3)] {
+        let glyph = run.glyphs.iter().find(|glyph| glyph.start == byte).unwrap();
+        assert_eq!(glyph.x, column as f32 * 10.0);
+        assert!(!glyph.level.is_rtl());
+    }
+    let mut isolated = Vec::new();
+    for text in ["س", "ل", "ا", "م"] {
+        isolated.extend(
+            resources
+                .shape(text, &[(0, 0), (2, 1)], false, false)
+                .glyphs
+                .iter()
+                .map(|glyph| (glyph.font_id, glyph.glyph_id)),
+        );
+    }
+    let joined: Vec<_> = run
+        .glyphs
         .iter()
-        .map(|glyph| glyph.x + glyph.w)
-        .reduce(f32::max)
-        .unwrap();
-    assert_eq!(right, 50.0);
+        .map(|glyph| (glyph.font_id, glyph.glyph_id))
+        .collect();
+    assert_ne!(joined, isolated, "forced LTR must still use Arabic shaping");
 }
 
 #[test]

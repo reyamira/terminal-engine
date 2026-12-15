@@ -31,6 +31,7 @@ pub(super) struct NativeExportStats {
 
 unsafe extern "C" {
     pub(super) fn gizmo_gpu_new(family: *const c_char, points: f32, dpi_x: u32, dpi_y: u32, external: *const GpuEglContext, group: u64, out: *mut *mut c_void, metrics: *mut GpuMetrics) -> u32;
+    pub(super) fn gizmo_gpu_baseline(context: *const c_void) -> u32;
     pub(super) fn gizmo_gpu_font(context: *mut c_void, family: *const c_char, points: f32, dpi_x: u32, dpi_y: u32, metrics: *mut GpuMetrics) -> u32;
     pub(super) fn gizmo_gpu_appearance(context: *mut c_void, appearance: *const NativeAppearance) -> u32;
     pub(super) fn gizmo_gpu_preedit(context: *mut c_void, text: *const u8, len: usize) -> u32;

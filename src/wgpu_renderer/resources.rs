@@ -4,7 +4,7 @@ use glyphon::{Cache, TextAtlas};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{Arc, OnceLock},
 };
 
@@ -14,16 +14,17 @@ pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct Vertex {
     pub position: [f32; 2],
-    pub color: [f32; 4],
+    pub color: [u8; 4],
 }
 
 pub(super) struct Resources {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub cache: Cache,
-    pub text_groups: Vec<(RenderOptions, Rc<RefCell<TextGroup>>)>,
+    pub text_groups: Vec<(RenderOptions, Weak<RefCell<TextGroup>>)>,
     pub rectangles: wgpu::RenderPipeline,
     pub image: wgpu::RenderPipeline,
+    pub image_sampler: wgpu::Sampler,
     pub presentation: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     pub loss: DeviceLossNotifier,
 }
@@ -47,12 +48,15 @@ fn same_text_options(a: &RenderOptions, b: &RenderOptions) -> bool {
 
 impl Resources {
     pub fn text_group(&mut self, options: &RenderOptions) -> Result<Rc<RefCell<TextGroup>>> {
-        if let Some((_, group)) = self
+        self.text_groups
+            .retain(|(_, group)| group.strong_count() != 0);
+        if let Some(group) = self
             .text_groups
             .iter()
             .find(|(key, _)| same_text_options(key, options))
+            .and_then(|(_, group)| group.upgrade())
         {
-            return Ok(group.clone());
+            return Ok(group);
         }
         let group = Rc::new(RefCell::new(TextGroup {
             text: Rc::new(RefCell::new(TextResources::new(options)?)),
@@ -64,7 +68,8 @@ impl Resources {
                 glyphon::ColorMode::Web,
             ),
         }));
-        self.text_groups.push((options.clone(), group.clone()));
+        self.text_groups
+            .push((options.clone(), Rc::downgrade(&group)));
         Ok(group)
     }
 }
@@ -95,6 +100,18 @@ impl DeviceLossNotifier {
 }
 
 impl GpuResources {
+    /// A starting descriptor for memory-efficient terminal devices.
+    ///
+    /// This only selects wgpu's supported memory-usage hint. Applications can
+    /// change the descriptor's features, limits and labels before requesting a
+    /// device. Adapter selection remains entirely application-owned.
+    pub fn recommended_device_descriptor() -> wgpu::DeviceDescriptor<'static> {
+        wgpu::DeviceDescriptor {
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let cache = Cache::new(device);
         Self(Rc::new(RefCell::new(Resources {
@@ -102,14 +119,28 @@ impl GpuResources {
             queue: queue.clone(),
             cache,
             text_groups: Vec::new(),
-            rectangles: pipeline(device, include_str!("rectangles.wgsl"), FORMAT, None, true),
+            rectangles: pipeline(
+                device,
+                include_str!("rectangles.wgsl"),
+                FORMAT,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                true,
+            ),
             image: pipeline(
                 device,
                 include_str!("image.wgsl"),
-                FORMAT,
+                FORMAT.add_srgb_suffix(),
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 true,
             ),
+            image_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("terminal image sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             presentation: HashMap::new(),
             loss: DeviceLossNotifier::default(),
         })))
@@ -158,7 +189,7 @@ pub(super) fn pipeline(
         label: Some("terminal shader"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    let attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
+    let attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4];
     let buffers = [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -214,7 +245,13 @@ pub(super) fn texture(
         dimension: wgpu::TextureDimension::D2,
         format: FORMAT,
         usage,
-        view_formats: &[],
+        view_formats: if usage.intersects(
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        ) {
+            &[wgpu::TextureFormat::Rgba8UnormSrgb]
+        } else {
+            &[]
+        },
     })
 }
 

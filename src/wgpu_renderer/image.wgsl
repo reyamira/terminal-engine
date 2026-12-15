@@ -1,4 +1,5 @@
 @group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var image_sampler: sampler;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -9,7 +10,8 @@ struct VertexOutput {
     return VertexOutput(vec4<f32>(position, 0.0, 1.0), uv.xy);
 }
 
+// The sRGB source view decodes the encoded premultiplied-linear layer.
+// The sRGB attachment performs linear-light premultiplied blending.
 @fragment fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let size = vec2<i32>(textureDimensions(image));
-    return textureLoad(image, clamp(vec2<i32>(input.uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1)), 0);
+    return textureSample(image, image_sampler, input.uv);
 }

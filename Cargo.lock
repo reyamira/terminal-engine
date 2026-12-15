@@ -725,6 +725,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-srgb8"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd2e7510819d6fbf51a5545c8f922716ecfb14df168a3242f7d33e0239efe6a1"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2588,8 +2594,11 @@ dependencies = [
  "base64 0.22.1",
  "bytemuck",
  "cosmic-text",
+ "fast-srgb8",
  "flate2",
+ "glow",
  "glyphon",
+ "khronos-egl",
  "libc",
  "libghostty-vt",
  "libproc",

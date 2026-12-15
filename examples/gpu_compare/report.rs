@@ -14,15 +14,9 @@ pub(super) fn cpu_seconds() -> Result<f64> {
     Ok(time.tv_sec as f64 + time.tv_nsec as f64 * 1e-9)
 }
 
-pub(super) fn pci_device(node: &Path) -> Result<String> {
-    let name = node.file_name().ok_or("invalid DRM node")?;
-    let device = fs::canonicalize(Path::new("/sys/class/drm").join(name).join("device"))?;
-    Ok(device
-        .file_name()
-        .ok_or("missing PCI device")?
-        .to_string_lossy()
-        .into_owned())
-}
+#[path = "../gpu_support/memory.rs"]
+mod counters;
+pub(super) use counters::{Memory, memory, pci_device};
 
 pub(super) fn font_match(family: &str) -> Result<String> {
     let result = std::process::Command::new("fc-match")
@@ -34,103 +28,43 @@ pub(super) fn font_match(family: &str) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-pub(super) struct DrmClient {
-    pci_device: String,
-    client_id: String,
-    memory_kib: BTreeMap<String, u64>,
+pub(super) struct FrameSamples {
+    latency: Vec<f64>,
+    cpu: f64,
+    bytes: usize,
 }
-#[derive(Serialize, Deserialize, Clone)]
-pub(super) struct Memory {
-    rss_kib: u64,
-    drm_vram_kib: u64,
-    drm_clients: Vec<DrmClient>,
-}
-impl Memory {
-    pub(super) fn require_device(&self, expected: &str) -> Result<()> {
-        let mut active = false;
-        for client in &self.drm_clients {
-            // Enumeration can open other adapters. Only clients with allocated
-            // VRAM/GTT count as rendering devices, not those empty probe fds.
-            let allocated = client.memory_kib.iter().any(|(key, value)| {
-                (key == "drm-memory-vram" || key == "drm-memory-gtt") && *value != 0
-            });
-            if allocated {
-                if client.pci_device != expected {
-                    return Err(format!(
-                        "GPU mismatch: allocations on {}, expected {expected}",
-                        client.pci_device
-                    )
-                    .into());
-                }
-                active = true;
-            }
+
+impl FrameSamples {
+    pub(super) fn new(frames: usize) -> Self {
+        Self {
+            latency: Vec::with_capacity(frames),
+            cpu: 0.0,
+            bytes: 0,
         }
-        if !active {
-            return Err("no allocated DRM fdinfo client proves the requested GPU".into());
+    }
+
+    pub(super) fn measure(
+        &mut self,
+        measured: bool,
+        bytes: usize,
+        frame: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let cpu_start = cpu_seconds()?;
+        let start = std::time::Instant::now();
+        frame()?;
+        let elapsed = start.elapsed().as_secs_f64();
+        let cpu = cpu_seconds()? - cpu_start;
+        if measured {
+            self.latency.push(elapsed);
+            self.cpu += cpu;
+            self.bytes += bytes;
         }
         Ok(())
     }
-}
 
-pub(super) fn memory() -> Result<Memory> {
-    let status = fs::read_to_string("/proc/self/status")?;
-    let rss_kib = status
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("VmRSS:")?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
-        .ok_or("missing RSS")?;
-    let mut clients = BTreeMap::new();
-    for entry in fs::read_dir("/proc/self/fdinfo")? {
-        let path = entry?.path();
-        let Ok(text) = fs::read_to_string(path) else {
-            continue;
-        };
-        let values: BTreeMap<_, _> = text
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .map(|(k, v)| (k, v.trim()))
-            .collect();
-        let (Some(pci), Some(id)) = (values.get("drm-pdev"), values.get("drm-client-id")) else {
-            continue;
-        };
-        let mut memory_kib = BTreeMap::new();
-        for (key, value) in &values {
-            if key.starts_with("drm-memory-") {
-                let mut words = value.split_whitespace();
-                let number: u64 = words.next().ok_or("missing DRM memory value")?.parse()?;
-                if words.next() != Some("KiB") {
-                    return Err(
-                        format!("unsupported DRM fdinfo memory unit: {key}: {value}").into(),
-                    );
-                }
-                memory_kib.insert((*key).to_string(), number);
-            }
-        }
-        clients.insert(
-            ((*pci).to_string(), (*id).to_string()),
-            DrmClient {
-                pci_device: (*pci).into(),
-                client_id: (*id).into(),
-                memory_kib,
-            },
-        );
+    pub(super) fn finish(self, case: &str, memory: Memory) -> Measurement {
+        Measurement::new(case, self.latency, self.cpu, self.bytes, memory)
     }
-    let drm_clients: Vec<_> = clients.into_values().collect();
-    let drm_vram_kib = drm_clients
-        .iter()
-        .filter_map(|client| client.memory_kib.get("drm-memory-vram"))
-        .sum();
-    Ok(Memory {
-        rss_kib,
-        drm_vram_kib,
-        drm_clients,
-    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,8 +73,16 @@ pub(super) struct Measurement {
     completed_frames: usize,
     pub(super) median_ms: f64,
     pub(super) p95_ms: f64,
-    pub(super) readback_frames_per_second: f64,
-    readback_mib_per_second: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) completed_views_per_second: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_complete_batches_per_second: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    views_per_batch: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) readback_frames_per_second: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    readback_mib_per_second: Option<f64>,
     process_cpu_ms: f64,
     pub(super) cpu_ms_per_frame: f64,
     input_bytes: usize,
@@ -171,8 +113,11 @@ impl Measurement {
             completed_frames: frames,
             median_ms: median * 1000.0,
             p95_ms: p95 * 1000.0,
-            readback_frames_per_second: frames as f64 / wall_seconds,
-            readback_mib_per_second: 0.0,
+            completed_views_per_second: None,
+            gpu_complete_batches_per_second: None,
+            views_per_batch: None,
+            readback_frames_per_second: Some(frames as f64 / wall_seconds),
+            readback_mib_per_second: Some(0.0),
             process_cpu_ms: cpu * 1000.0,
             cpu_ms_per_frame: cpu * 1000.0 / frames as f64,
             input_bytes: bytes,
@@ -182,8 +127,17 @@ impl Measurement {
         }
     }
     pub(super) fn set_frame_bytes(&mut self, bytes: usize) {
-        self.readback_mib_per_second =
-            self.readback_frames_per_second * bytes as f64 / (1024.0 * 1024.0);
+        self.readback_mib_per_second = self
+            .readback_frames_per_second
+            .map(|fps| fps * bytes as f64 / (1024.0 * 1024.0));
+    }
+    pub(super) fn set_direct(&mut self, views: usize) {
+        let batches = self.completed_frames as f64 / self.wall_seconds;
+        self.completed_views_per_second = Some(batches * views as f64);
+        self.gpu_complete_batches_per_second = Some(batches);
+        self.views_per_batch = Some(views);
+        self.readback_frames_per_second = None;
+        self.readback_mib_per_second = None;
     }
 }
 
@@ -268,7 +222,12 @@ fn fidelity<'a>(pairs: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Result<Fid
 
 pub(super) fn compare(output: &Path, egl: &Run, wgpu: &Run) -> Result<()> {
     let mut comparisons = BTreeMap::new();
-    for case in CASES {
+    let cases: &[&str] = if egl.mode == "direct" {
+        &["unicode_graphics"]
+    } else {
+        &CASES
+    };
+    for &case in cases {
         let a = fs::read(output.join(format!("egl-{case}.rgba")))?;
         let b = fs::read(output.join(format!("wgpu-{case}.rgba")))?;
         let expected = egl.dimensions.0 as usize * egl.dimensions.1 as usize * 4;
@@ -309,15 +268,23 @@ pub(super) fn compare(output: &Path, egl: &Run, wgpu: &Run) -> Result<()> {
         serde_json::to_vec_pretty(&serde_json::json!({
             "egl": egl, "wgpu": wgpu, "fidelity": comparisons,
             "notes": [
-                "Latency starts before VT feed and ends after blocking readback to CPU-owned RGBA. It includes VT, scene capture, render, GPU completion and pixel normalization.",
-                "Throughput is serial completed frames per summed timed frame wall time. No submit-only or display FPS is reported. Warmup and PNG encoding are excluded.",
+                if egl.mode == "direct" {
+                    "Latency starts before feeding every independent Session and ends after all Views render and present to distinct GPU offscreen targets, then synchronized GPU completion. EGL uses RGBA8 pbuffer framebuffer blits and a client-waited GL fence; WGPU uses native RGBA8 texture copies and Device::poll Wait. Both GPU waits have a two-second deadline. No timed readback."
+                } else {
+                    "Latency starts before VT feed and ends after blocking readback to CPU-owned RGBA. It includes VT, scene capture, render, GPU completion and pixel normalization."
+                },
+                "Throughput is serial completed batches per summed timed batch wall time, multiplied by Views for views/s in direct mode. No submit-only or display FPS is reported. Warmup and PNG encoding are excluded.",
                 "Median uses the midpoint of the central pair for even counts. p95 uses nearest rank; small runs are smoke measurements, not stable performance estimates.",
                 "CPU time sums all process threads with CLOCK_PROCESS_CPUTIME_ID within timed frames; no GPU busy-time inference.",
                 "DRM VRAM is deduplicated per PCI device/client-id, sampled after init and each workload completion. Samples are not a transient allocation peak. Driver allocations and caches are included.",
-                "Same fontconfig family, nominal pixel size, physical cells, colors, opaque background, no padding or cursor. Native baseline is unavailable; WGPU uses the reported configured baseline.",
+                "Same fontconfig family, nominal pixel size, physical cells, colors, opaque background, no padding or cursor. WGPU defaults to EGL's measured physical-pixel baseline from the top; --baseline can override it.",
                 "No image alignment or gamma fitting. Native bottom-left RGBA is flipped; WGPU padding/BGRA normalization uses Readback. Opaque sRGB-code bytes are compared as stored.",
                 "Different FreeType versus Swash shaping, hinting, fallback, decorations, and blend transfer functions remain part of observed fidelity. No universal fidelity pass threshold is imposed.",
-                "Every completed frame checks an input-dependent color marker; missing EGL frames and validation VUID messages fail the run."
+                if egl.mode == "direct" {
+                    "Every terminal has an independent Session, one real View, renderer and presentation target. All terminals receive identical updates. WGPU shares one device, queue, pipelines and glyph resources; EGL shares one device/share group and presentation context, with native per-renderer caches. Final unicode_graphics presentation targets are read once per View after all measured workloads and checked against the final input-dependent marker. Fidelity compares the first View. VRAM samples precede every diagnostic readback."
+                } else {
+                    "Every completed frame checks an input-dependent color marker; missing EGL frames and validation VUID messages fail the run."
+                }
             ]
         }))?,
     )?;
