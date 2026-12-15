@@ -33,6 +33,20 @@ impl Default for SessionResourceLimits {
     }
 }
 
+impl SessionResourceLimits {
+    pub(super) fn apply_native(
+        &self,
+        terminal: &mut libghostty_vt::Terminal<'_, '_>,
+    ) -> Result<()> {
+        crate::vt::apply_limits(
+            terminal,
+            self.scrollback_bytes,
+            self.scrollback_lines,
+            self.image_bytes_per_screen,
+        )
+    }
+}
+
 /// An atomic observation of the owned PTY output queue, not the OS PTY buffer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OutputBufferStats {
@@ -191,6 +205,24 @@ pub enum ScrollbackCompression {
     Complete,
 }
 
+impl ScrollbackCompression {
+    /// Visit each terminal once. Any pending work needs another scheduler turn,
+    /// even when another terminal cannot compress its history.
+    pub(super) fn include(&mut self, terminal: &mut libghostty_vt::Terminal<'_, '_>) -> Result<()> {
+        match terminal.compress(CompressionMode::Incremental)? {
+            CompressionResult::Pending => *self = Self::Pending,
+            CompressionResult::Unsupported => {
+                if *self != Self::Pending {
+                    *self = Self::Unsupported;
+                }
+            }
+            CompressionResult::Complete => {}
+            _ => return Err("unsupported native compression result".into()),
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn frame_capacity_bytes(frame: &Frame) -> usize {
     let mut bytes = frame.preedit.capacity().saturating_add(
         frame
@@ -228,12 +260,7 @@ impl Session {
     /// Lowering native budgets can discard history and images immediately.
     /// A scheduler may further restrict these limits under its shared policy.
     pub fn set_resource_limits(&mut self, limits: SessionResourceLimits) -> Result<()> {
-        self.terminal
-            .set_scrollback_max_bytes(Some(limits.scrollback_bytes.unwrap_or(usize::MAX)))?;
-        self.terminal
-            .set_scrollback_max_lines(limits.scrollback_lines)?;
-        self.terminal
-            .set_kitty_image_storage_limit(Some(limits.image_bytes_per_screen))?;
+        limits.apply_native(&mut self.terminal)?;
         self.views.set_resource_limits(&limits);
         #[cfg(feature = "pty")]
         if let Some(pty) = &self.pty {
@@ -292,22 +319,10 @@ impl Session {
     /// One bounded native compression step for the source and each unique attached-view replica.
     /// This preserves logical history and images.
     pub fn compress_scrollback(&mut self) -> Result<ScrollbackCompression> {
-        let source = match self.terminal.compress(CompressionMode::Incremental)? {
-            CompressionResult::Unsupported => ScrollbackCompression::Unsupported,
-            CompressionResult::Pending => ScrollbackCompression::Pending,
-            CompressionResult::Complete => ScrollbackCompression::Complete,
-            _ => return Err("unsupported native compression result".into()),
-        };
-        let views = self.views.compress_scrollback()?;
-        Ok(match (source, views) {
-            (ScrollbackCompression::Pending, _) | (_, ScrollbackCompression::Pending) => {
-                ScrollbackCompression::Pending
-            }
-            (ScrollbackCompression::Unsupported, _) | (_, ScrollbackCompression::Unsupported) => {
-                ScrollbackCompression::Unsupported
-            }
-            _ => ScrollbackCompression::Complete,
-        })
+        let mut status = ScrollbackCompression::Complete;
+        status.include(&mut self.terminal)?;
+        self.views.compress_scrollback(&mut status)?;
+        Ok(status)
     }
 
     pub(crate) fn resource_activity(&self) -> Result<CompressionActivity> {

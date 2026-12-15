@@ -14,7 +14,6 @@ use libghostty_vt::{
     render::RenderState,
     screen::Screen,
     search::{MatchBuffer, Search},
-    snapshot::Decoder,
     terminal::ScrollViewport,
 };
 use std::{
@@ -78,18 +77,17 @@ impl Replica {
         let snapshot = source
             .encode_snapshot_alloc(None)?
             .ok_or("native terminal returned an empty snapshot")?;
-        let mut decoder = Decoder::new_buf(&snapshot)?;
-        decoder.set_retain_continuation(true)?;
-        decoder.set_max_continuation_bytes(source.continuation_max_bytes()?)?;
-        decoder.set_compress_history_enabled(true)?;
-        decoder.set_kitty_image_storage_limit(source.kitty_image_storage_limit()?)?;
-        let mut terminal: Terminal<'static, 'static> = decoder.decode()?;
+        let mut terminal = vt::decode_snapshot(
+            &snapshot,
+            source.kitty_image_storage_limit()?,
+            Some(source.continuation_max_bytes()?),
+        )?;
         terminal.set_scrollback_max_bytes(source.scrollback_max_bytes()?)?;
         terminal.set_scrollback_max_lines(source.scrollback_max_lines()?)?;
         terminal.set_kitty_image_from_file_allowed(false)?;
         terminal.set_kitty_image_temp_file_dir(None)?;
         terminal.set_kitty_image_from_shared_mem_allowed(false)?;
-        vt::apply_theme(&mut terminal, &vt::theme_report(source)?.defaults)?;
+        vt::apply_theme(&mut terminal, &vt::default_theme(source)?)?;
         apply_cursor_defaults(&mut terminal, cursor_defaults)?;
         terminal.set_selection(None)?;
         terminal.scroll_viewport(ScrollViewport::Bottom)?;
@@ -248,37 +246,22 @@ impl ViewFeed {
 
     pub(crate) fn set_resource_limits(&self, limits: &super::resources::SessionResourceLimits) {
         self.update(|replica| {
-            replica
-                .terminal
-                .set_scrollback_max_bytes(Some(limits.scrollback_bytes.unwrap_or(usize::MAX)))?;
-            replica
-                .terminal
-                .set_scrollback_max_lines(limits.scrollback_lines)?;
-            replica
-                .terminal
-                .set_kitty_image_storage_limit(Some(limits.image_bytes_per_screen))?;
+            limits.apply_native(&mut replica.terminal)?;
             replica.force_frame = true;
             Ok(())
         });
     }
 
-    pub(crate) fn compress_scrollback(&self) -> Result<super::resources::ScrollbackCompression> {
-        use super::resources::ScrollbackCompression;
-        use libghostty_vt::terminal::{CompressionMode, CompressionResult};
-
-        let mut result = ScrollbackCompression::Complete;
+    pub(crate) fn compress_scrollback(
+        &self,
+        status: &mut super::resources::ScrollbackCompression,
+    ) -> Result<()> {
         for replica in self.replicas.borrow().iter().filter_map(Weak::upgrade) {
             let mut replica = replica.borrow_mut();
             replica.check()?;
-            match replica.terminal.compress(CompressionMode::Incremental)? {
-                CompressionResult::Pending => result = ScrollbackCompression::Pending,
-                CompressionResult::Unsupported if result != ScrollbackCompression::Pending => {
-                    result = ScrollbackCompression::Unsupported;
-                }
-                _ => {}
-            }
+            status.include(&mut replica.terminal)?;
         }
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -539,47 +522,41 @@ impl View {
         let mut replica = self.replica.borrow_mut();
         replica.check()?;
         let now = self.clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        let revision = replica.revision.wrapping_add(self.revision_offset);
         let animation = self.animation_due.is_some_and(|due| now >= due);
-        if animation || self.captured_revision != Some(revision) {
+        if animation || self.captured_revision != Some(replica.revision) {
             self.animation_due = replica.terminal.kitty_graphics()?.tick_animation(now)?;
             if animation {
                 replica.changed();
             }
         }
-        let revision = replica.revision.wrapping_add(self.revision_offset);
         let overscan = (options.overscan_above, options.overscan_below);
         let capture_changed = self.overscan != overscan;
-        if self.captured_revision != Some(revision) || capture_changed {
+        if self.captured_revision != Some(replica.revision) || capture_changed {
+            let replica = &mut *replica;
             let alternate = replica.terminal.active_screen()? == Screen::Alternate;
             let screen_changed = alternate != self.alternate_screen;
-            // Native update consumes terminal dirty flags. Keep one native
-            // cache per replica; only the materialized frames are view-local.
-            std::mem::swap(&mut self.renderer.native, &mut replica.native_render);
-            let shared = Rc::strong_count(&self.replica) > 1 || !replica.row_stamps.is_empty();
-            let result = (|| {
-                self.renderer.set_overscan(options)?;
-                let replica = &mut *replica;
-                let history = shared.then(|| vt::SharedRows {
-                    stamps: &mut replica.row_stamps,
-                    current: replica.revision,
-                    previous: if capture_changed {
-                        None
-                    } else {
-                        self.captured_revision
-                            .map(|last| last.wrapping_sub(self.revision_offset))
-                    },
-                });
-                self.renderer.update(
-                    &replica.terminal,
-                    replica.force_frame || capture_changed,
+            // A last surviving observer may still have missed earlier captures.
+            let track_rows = Rc::strong_count(&self.replica) > 1 || !replica.row_stamps.is_empty();
+            let shared = track_rows.then_some(vt::SharedRows {
+                stamps: &mut replica.row_stamps,
+                current: replica.revision,
+                previous: if capture_changed {
+                    None
+                } else {
+                    self.captured_revision
+                },
+            });
+            let result = self.renderer.update(
+                &replica.terminal,
+                &mut replica.native_render,
+                vt::RenderUpdate {
+                    revision: replica.revision.wrapping_add(self.revision_offset),
+                    force: replica.force_frame || capture_changed,
                     screen_changed,
-                    revision,
-                    true,
-                    history,
-                )
-            })();
-            std::mem::swap(&mut self.renderer.native, &mut replica.native_render);
+                    capture: Some(options),
+                    shared,
+                },
+            );
             self.frame_capacity.set(
                 super::resources::frame_capacity_bytes(&self.renderer.frame)
                     .saturating_add(self.renderer.scratch_capacity_bytes()),
@@ -588,8 +565,7 @@ impl View {
             replica.force_frame = false;
             self.alternate_screen = alternate;
             self.overscan = overscan;
-            self.renderer.frame.revision = revision;
-            self.captured_revision = Some(revision);
+            self.captured_revision = Some(replica.revision);
         }
         Ok(&self.renderer.frame)
     }

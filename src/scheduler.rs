@@ -269,11 +269,16 @@ impl Scheduler {
     /// `None` waits indefinitely when no native work is scheduled. Returns false
     /// only when the caller's timeout expires without work. This does not parse.
     pub fn wait(&mut self, timeout: Option<Duration>) -> bool {
-        let limit = timeout.and_then(|duration| Instant::now().checked_add(duration));
+        self.wait_until(timeout.and_then(|duration| Instant::now().checked_add(duration)))
+    }
+
+    /// Keep absolute deadlines intact for owner loops that already have one.
+    pub(crate) fn wait_until(&mut self, limit: Option<Instant>) -> bool {
         loop {
             self.receive_ready();
             self.queue_deadlines();
-            if !self.ready.is_empty() || std::mem::take(&mut self.host_ready) {
+            let host_ready = std::mem::take(&mut self.host_ready);
+            if !self.ready.is_empty() || host_ready {
                 return true;
             }
             let deadline = match (limit, self.next_deadline()) {
@@ -631,7 +636,12 @@ mod tests {
                 .join()
                 .unwrap();
         });
+        let mut session = Session::replay(SessionOptions::default()).unwrap();
+        session.feed(b"\x1b[?25l").unwrap();
+        let id = scheduler.insert(session).unwrap();
         assert!(scheduler.wait(Some(Duration::ZERO)));
+        scheduler.service();
+        scheduler.remove(id).unwrap();
         assert!(!scheduler.wait(Some(Duration::ZERO)));
         let worker = std::thread::spawn(move || wake.wake());
         assert!(scheduler.wait(Some(Duration::from_secs(1))));

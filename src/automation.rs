@@ -295,10 +295,12 @@ impl Wait {
         let session = scheduler
             .session(self.id)
             .ok_or(Error::MissingSession(self.id))?;
-        match visible_text {
-            Some(text) => Ok(Observation::with_text(session, text)),
-            None => Observation::capture(session),
-        }
+        let observation = match visible_text {
+            Some(text) => Observation::with_text(session, text),
+            None => Observation::capture(session)?,
+        };
+        self.check_status(Instant::now())?;
+        Ok(observation)
     }
 
     fn evaluate_at(
@@ -424,7 +426,7 @@ fn run_driver(
         match poll(scheduler, &updates)? {
             Poll::Matched(observation) => return Ok(observation),
             Poll::Pending { deadline } => {
-                scheduler.wait(Some(deadline.saturating_duration_since(Instant::now())));
+                scheduler.wait_until(Some(deadline));
             }
         }
     }

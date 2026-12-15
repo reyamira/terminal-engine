@@ -33,14 +33,14 @@ impl Images {
         terminal: &Terminal<'_, '_>,
         screen_changed: bool,
         placements: &mut Vec<ImagePlacement>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let storage_generation = terminal.kitty_graphics().and_then(|g| g.generation())?;
         let generation = snapshot.image_placements_generation()?;
         let changed = screen_changed
             || self.generation != Some(generation)
             || self.storage_generation != storage_generation;
         if !changed {
-            return Ok(false);
+            return Ok(());
         }
         placements.clear();
         self.ids.clear();
@@ -80,7 +80,7 @@ impl Images {
         self.image_count = self.ids.len();
         self.generation = Some(generation);
         self.storage_generation = storage_generation;
-        Ok(true)
+        Ok(())
     }
 }
 

@@ -1,4 +1,4 @@
-use super::output::{Notification, Output};
+use super::{Notification, output::Output};
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, PollTimeout, poll},

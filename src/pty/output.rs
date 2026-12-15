@@ -1,10 +1,8 @@
+use super::Notification;
 use std::{
     collections::VecDeque,
     io::{self, Read},
-    os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
-        unix::net::UnixStream,
-    },
+    os::fd::{AsFd, BorrowedFd},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -12,74 +10,6 @@ use std::{
 // A working buffer size, not an output or queue limit.
 const CHUNK_BYTES: usize = 64 * 1024;
 type Waker = Arc<dyn Fn() + Send + Sync>;
-
-pub(super) struct Notification {
-    receiver: UnixStream,
-    sender: UnixStream,
-}
-
-impl Notification {
-    pub(super) fn new() -> io::Result<Self> {
-        let (receiver, sender) = UnixStream::pair()?;
-        receiver.set_nonblocking(true)?;
-        sender.set_nonblocking(true)?;
-        Ok(Self { receiver, sender })
-    }
-
-    pub(super) fn notify(&self) {
-        let _ = self.try_notify();
-    }
-
-    pub(super) fn try_notify(&self) -> io::Result<()> {
-        let mut sender = &self.sender;
-        loop {
-            // UnixStream suppresses SIGPIPE. A full socket already has a wake pending.
-            match std::io::Write::write(&mut sender, &[1]) {
-                Ok(1) => return Ok(()),
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "PTY notification write returned zero",
-                    ));
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    pub(super) fn drain(&self) -> io::Result<()> {
-        let mut receiver = &self.receiver;
-        let mut bytes = [0; 256];
-        loop {
-            match receiver.read(&mut bytes) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "PTY notification closed",
-                    ));
-                }
-                Ok(_) => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-impl AsRawFd for Notification {
-    fn as_raw_fd(&self) -> RawFd {
-        self.receiver.as_raw_fd()
-    }
-}
-
-impl AsFd for Notification {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.receiver.as_fd()
-    }
-}
 
 struct Chunk {
     bytes: Vec<u8>,
@@ -365,12 +295,6 @@ impl Output {
     }
 }
 
-impl AsRawFd for Output {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0.capacity.as_raw_fd()
-    }
-}
-
 impl AsFd for Output {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.capacity.as_fd()
@@ -380,6 +304,7 @@ impl AsFd for Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::num::NonZeroUsize;
 
     #[test]
@@ -394,9 +319,14 @@ mod tests {
         assert_eq!(stats.received_bytes, 3);
         assert!(stats.backpressured);
         assert_eq!(stats.backpressure_events, 1);
+        let mut ready = [PollFd::new(output.as_fd(), PollFlags::POLLIN)];
+        assert_eq!(poll(&mut ready, PollTimeout::ZERO).unwrap(), 0);
         let (buffer, used) = output.take().unwrap();
         assert_eq!(&buffer[..used], b"abc");
         output.recycle(buffer);
+        assert_eq!(poll(&mut ready, PollTimeout::ZERO).unwrap(), 1);
+        output.drain_notification().unwrap();
+        assert_eq!(poll(&mut ready, PollTimeout::ZERO).unwrap(), 0);
         assert!(!output.stats().backpressured);
         assert_eq!(output.read(&mut input).unwrap(), Some(3));
         assert_eq!(output.stats().backpressure_events, 2);

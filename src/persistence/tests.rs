@@ -201,6 +201,21 @@ fn decompression_and_envelope_limits_reject_expansion_truncation_and_trailing_da
             .kind,
         ErrorKind::Compression
     );
+    let invalid_raw = rewrite_envelope(checkpoint.as_bytes(), |header, payload, length| {
+        header.compression = Compression::None;
+        payload.clear();
+        *length = usize::MAX;
+    });
+    let limits = Limits {
+        max_snapshot_bytes: usize::MAX,
+        ..options.limits.clone()
+    };
+    assert_eq!(
+        RecoveredSnapshot::decode(&invalid_raw, None, &limits)
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidEnvelope
+    );
     let depth = rewrite_envelope(checkpoint.as_bytes(), |header, _, _| {
         header.depth = u32::MAX
     });
@@ -231,19 +246,27 @@ fn decompression_and_envelope_limits_reject_expansion_truncation_and_trailing_da
             ErrorKind::LimitExceeded
         );
     }
-    let tiny = Options {
-        limits: Limits {
+    for limits in [
+        Limits {
             max_envelope_bytes: 1,
             ..options.limits.clone()
         },
-        ..options
-    };
-    assert_eq!(
-        Checkpoint::encode(b"snapshot", metadata(), None, &tiny)
-            .unwrap_err()
-            .kind,
-        ErrorKind::LimitExceeded
-    );
+        Limits {
+            max_metadata_bytes: 1,
+            ..options.limits.clone()
+        },
+    ] {
+        let tiny = Options {
+            limits,
+            ..options.clone()
+        };
+        assert_eq!(
+            Checkpoint::encode(b"snapshot", metadata(), None, &tiny)
+                .unwrap_err()
+                .kind,
+            ErrorKind::LimitExceeded
+        );
+    }
 }
 
 #[test]

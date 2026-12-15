@@ -6,8 +6,7 @@ pub use callbacks::callbacks;
 #[cfg(feature = "pty")]
 pub(crate) use effects::ResumeReports;
 pub use effects::{Effects, paste, write};
-pub use render::Renderer;
-pub(crate) use render::SharedRows;
+pub(crate) use render::{RenderUpdate, Renderer, SharedRows};
 
 use crate::{
     Result,
@@ -16,11 +15,12 @@ use crate::{
 use libghostty_vt::{
     Terminal,
     color::{Palette, Rgb},
+    snapshot::Decoder,
 };
 use std::sync::LazyLock;
 
 static CONTINUATION_BASELINE: LazyLock<Result<usize>> = LazyLock::new(|| {
-    libghostty_vt::snapshot::Decoder::new_buf(&[])?
+    Decoder::new_buf(&[])?
         .max_continuation_bytes()
         .map_err(crate::Error::from)
 });
@@ -35,16 +35,47 @@ pub fn png_setup() -> Result<()> {
     })
 }
 
+/// Replays and views both need a live parser, including incomplete VT sequences.
+/// Apply the image budget before decoding, not after allocating the images.
+pub(crate) fn decode_snapshot(
+    bytes: &[u8],
+    image_limit: u64,
+    continuation_limit: Option<usize>,
+) -> Result<Terminal<'static, 'static>> {
+    let mut decoder = Decoder::new_buf(bytes)?;
+    decoder.set_retain_continuation(true)?;
+    if let Some(limit) = continuation_limit {
+        decoder.set_max_continuation_bytes(limit)?;
+    }
+    decoder.set_compress_history_enabled(true)?;
+    decoder.set_kitty_image_storage_limit(image_limit)?;
+    Ok(decoder.decode()?)
+}
+
+pub(crate) fn apply_limits(
+    terminal: &mut Terminal<'_, '_>,
+    scrollback_bytes: Option<usize>,
+    scrollback_lines: Option<usize>,
+    image_bytes_per_screen: u64,
+) -> Result<()> {
+    // Engine None means unlimited. Native None restores a finite byte budget.
+    terminal.set_scrollback_max_bytes(Some(scrollback_bytes.unwrap_or(usize::MAX)))?;
+    terminal.set_scrollback_max_lines(scrollback_lines)?;
+    terminal.set_kitty_image_storage_limit(Some(image_bytes_per_screen))?;
+    Ok(())
+}
+
 pub fn configure(
     terminal: &mut Terminal<'static, 'static>,
     options: &SessionOptions,
 ) -> Result<()> {
-    // None in our policy means unlimited, not the native byte-budget default.
-    terminal.set_scrollback_max_bytes(Some(options.scrollback_max_bytes.unwrap_or(usize::MAX)))?;
-    terminal.set_scrollback_max_lines(options.scrollback_max_lines)?;
+    apply_limits(
+        terminal,
+        options.scrollback_max_bytes,
+        options.scrollback_max_lines,
+        options.image_storage_limit,
+    )?;
     terminal.set_continuation_max_bytes(CONTINUATION_BASELINE.clone()?)?;
-    // Some(u64::MAX) selects native address-space capacity; None resets to 10 MB.
-    terminal.set_kitty_image_storage_limit(Some(options.image_storage_limit))?;
     terminal.set_kitty_image_from_file_allowed(options.image_file_access)?;
     let temp_dir = std::env::temp_dir();
     terminal.set_kitty_image_temp_file_dir(
@@ -104,8 +135,8 @@ pub fn color_scheme(terminal: &Terminal<'_, '_>) -> Option<libghostty_vt::report
         })
 }
 
-pub fn theme_report(terminal: &Terminal<'_, '_>) -> Result<ThemeReport> {
-    let defaults = Theme {
+pub(crate) fn default_theme(terminal: &Terminal<'_, '_>) -> Result<Theme> {
+    Ok(Theme {
         foreground: terminal.default_fg_color()?.map(rgb),
         background: terminal.default_bg_color()?.map(rgb),
         cursor: terminal.default_cursor_color()?.map(rgb),
@@ -115,7 +146,11 @@ pub fn theme_report(terminal: &Terminal<'_, '_>) -> Result<ThemeReport> {
             .into_iter()
             .map(rgb)
             .collect(),
-    };
+    })
+}
+
+pub fn theme_report(terminal: &Terminal<'_, '_>) -> Result<ThemeReport> {
+    let defaults = default_theme(terminal)?;
     let effective = Theme {
         foreground: terminal.fg_color()?.map(rgb),
         background: terminal.bg_color()?.map(rgb),

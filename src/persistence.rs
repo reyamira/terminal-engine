@@ -282,26 +282,37 @@ impl Checkpoint {
             depth,
             snapshot_digest: hash(snapshot),
         };
-        let metadata = serde_json::to_vec(&header)
-            .map_err(|e| Error::new(ErrorKind::InvalidEnvelope, e.to_string()))?;
-        check_limit(
-            metadata.len(),
-            options.limits.max_metadata_bytes.min(u32::MAX as usize),
-            "metadata",
-        )?;
-        let fixed_size = PREFIX_LEN
-            .checked_add(metadata.len())
-            .and_then(|n| n.checked_add(DIGEST_LEN))
-            .ok_or_else(|| limit_error("envelope size overflow"))?;
+        let fixed_size = PREFIX_LEN + DIGEST_LEN;
         check_limit(fixed_size, options.limits.max_envelope_bytes, "envelope")?;
+        let metadata_limit = options
+            .limits
+            .max_metadata_bytes
+            .min(u32::MAX as usize)
+            .min(options.limits.max_envelope_bytes - fixed_size);
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // metadata length
         bytes.extend_from_slice(&0u64.to_le_bytes()); // encoded payload length
         bytes.extend_from_slice(&(snapshot.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&metadata);
-        let payload_limit = options.limits.max_envelope_bytes - fixed_size;
+        serde_json::to_writer(
+            LimitedWriter {
+                bytes: &mut bytes,
+                remaining: metadata_limit,
+            },
+            &header,
+        )
+        .map_err(|error| {
+            let kind = if error.io_error_kind() == Some(std::io::ErrorKind::OutOfMemory) {
+                ErrorKind::LimitExceeded
+            } else {
+                ErrorKind::InvalidEnvelope
+            };
+            Error::new(kind, error.to_string())
+        })?;
+        let metadata_len = bytes.len() - PREFIX_LEN;
+        bytes[10..14].copy_from_slice(&(metadata_len as u32).to_le_bytes());
+        let payload_limit = options.limits.max_envelope_bytes - fixed_size - metadata_len;
         match options.compression {
             Compression::None => {
                 check_limit(payload.len(), payload_limit, "payload")?;
@@ -317,7 +328,7 @@ impl Checkpoint {
                 encoder.finish().map_err(compression_error)?;
             }
         }
-        let payload_len = bytes.len() - PREFIX_LEN - metadata.len();
+        let payload_len = bytes.len() - PREFIX_LEN - metadata_len;
         bytes[14..22].copy_from_slice(&(payload_len as u64).to_le_bytes());
         let digest = hash(&bytes);
         bytes.extend_from_slice(&digest);
@@ -400,6 +411,12 @@ impl RecoveredSnapshot {
             }
         };
         let payload_len = parsed.snapshot_len - prefix - suffix;
+        if header.compression == Compression::None && parsed.payload.len() != payload_len {
+            return Err(Error::new(
+                ErrorKind::InvalidEnvelope,
+                "payload length differs",
+            ));
+        }
         let mut snapshot = Vec::new();
         snapshot
             .try_reserve_exact(parsed.snapshot_len)
@@ -409,12 +426,6 @@ impl RecoveredSnapshot {
         }
         match header.compression {
             Compression::None => {
-                if parsed.payload.len() != payload_len {
-                    return Err(Error::new(
-                        ErrorKind::InvalidEnvelope,
-                        "payload length differs",
-                    ));
-                }
                 snapshot.extend_from_slice(parsed.payload);
             }
             Compression::Zlib => {
@@ -789,12 +800,12 @@ impl Write for LimitedWriter<'_> {
         if bytes.len() > self.remaining {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::OutOfMemory,
-                "compressed checkpoint exceeds envelope limit",
+                "checkpoint exceeds configured byte limit",
             ));
         }
         self.bytes
             .try_reserve(bytes.len())
-            .map_err(std::io::Error::other)?;
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
         self.bytes.extend_from_slice(bytes);
         self.remaining -= bytes.len();
         Ok(bytes.len())

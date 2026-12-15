@@ -132,15 +132,13 @@ impl Sequence {
                     let capture_text = self
                         .steps
                         .iter()
+                        .take_while(|step| !matches!(step, Step::Send(_)))
                         .any(|step| matches!(step, Step::Expect(Condition::VisibleText(_))));
                     self.wait
                         .submit_input(scheduler, capture_text, |session| session.send(&bytes))?;
                 }
                 None => {
-                    let session = scheduler
-                        .session(self.wait.id)
-                        .ok_or(Error::MissingSession(self.wait.id))?;
-                    return Observation::capture(session).map(Poll::Matched);
+                    return self.wait.observation(scheduler, None).map(Poll::Matched);
                 }
             }
         }

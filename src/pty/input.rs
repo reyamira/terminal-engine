@@ -1,7 +1,11 @@
+use super::Notification;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::fs::FileExt,
+    },
     sync::{Arc, Mutex},
 };
 
@@ -13,20 +17,12 @@ struct Queue {
     read_offset: u64,
     write_offset: u64,
     closed: bool,
-    error: Option<String>,
+    error: Option<crate::Error>,
 }
 
 impl Queue {
     fn reclaim_consumed(&mut self) -> io::Result<()> {
         let unread = self.write_offset - self.read_offset;
-        if unread == 0 {
-            if self.read_offset != 0 {
-                self.spool.set_len(0)?;
-            }
-            self.read_offset = 0;
-            self.write_offset = 0;
-            return Ok(());
-        }
         // Each compaction copies no more than the bytes consumed since the
         // previous compaction. Keep small prefixes to amortize filesystem work.
         if self.read_offset < unread || self.read_offset < CHUNK_BYTES as u64 {
@@ -37,10 +33,8 @@ impl Queue {
         while copied < unread {
             let count = (unread - copied).min(CHUNK_BYTES as u64) as usize;
             self.spool
-                .seek(SeekFrom::Start(self.read_offset + copied))?;
-            self.spool.read_exact(&mut buffer[..count])?;
-            self.spool.seek(SeekFrom::Start(copied))?;
-            self.spool.write_all(&buffer[..count])?;
+                .read_exact_at(&mut buffer[..count], self.read_offset + copied)?;
+            self.spool.write_all_at(&buffer[..count], copied)?;
             copied += count as u64;
         }
         // Source and destination do not overlap: unread <= read_offset.
@@ -54,19 +48,17 @@ impl Queue {
 
 struct Shared {
     queue: Mutex<Queue>,
-    wake: super::output::Notification,
+    wake: Notification,
 }
 
 impl Shared {
-    fn notify(&self) -> io::Result<()> {
-        self.wake.try_notify()
-    }
-
     fn close(&self) {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
-        queue.closed = true;
-        let _ = queue.spool.set_len(0);
-        let _ = self.notify();
+        if !queue.closed {
+            queue.closed = true;
+            let _ = queue.spool.set_len(0);
+            self.wake.notify();
+        }
     }
 }
 
@@ -80,22 +72,19 @@ impl Input {
         if bytes.is_empty() {
             return Ok(());
         }
-        let mut queue = self
-            .shared
-            .queue
-            .lock()
-            .map_err(|_| io::Error::other("PTY is closed"))?;
-        if queue.closed {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "PTY is closed"));
-        }
-        let end = queue
-            .write_offset
-            .checked_add(u64::try_from(bytes.len()).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::other("PTY input offset overflow"))?;
-        self.append(&mut queue, end, |spool| spool.write_all(bytes))
+        self.append(|spool| {
+            spool.write_all(bytes)?;
+            Ok(bytes.len() as u64)
+        })
     }
 
     pub fn submit_reader(&self, reader: &mut impl Read) -> io::Result<()> {
+        self.append(|spool| io::copy(reader, spool))
+    }
+
+    /// Keep each submission atomic. The consumer cannot see a prefix on a
+    /// reader, filesystem or notification failure.
+    fn append(&self, write: impl FnOnce(&mut File) -> io::Result<u64>) -> io::Result<()> {
         let mut queue = self
             .shared
             .queue
@@ -106,50 +95,25 @@ impl Input {
         }
         let start = queue.write_offset;
         queue.spool.seek(SeekFrom::Start(start))?;
-        let mut buffer = [0; CHUNK_BYTES];
-        let mut end = start;
-        let result = (|| {
-            loop {
-                let count = match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) => count,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                };
-                end = end
-                    .checked_add(count as u64)
-                    .ok_or_else(|| io::Error::other("PTY input offset overflow"))?;
-                queue.spool.write_all(&buffer[..count])?;
+        let result = write(&mut queue.spool).and_then(|count| {
+            let end = start
+                .checked_add(count)
+                .ok_or_else(|| io::Error::other("PTY input offset overflow"))?;
+            // Wake only on empty-to-readable transitions. The consumer checks
+            // the offsets under this same lock before blocking on the descriptor.
+            if count != 0 && start == queue.read_offset {
+                self.shared.wake.try_notify()?;
             }
+            queue.write_offset = end;
             Ok(())
-        })();
-        if let Err(error) = result {
+        });
+        if result.is_err() {
             queue.spool.set_len(start)?;
-            return Err(error);
         }
-        queue.write_offset = end;
-        self.shared.notify()
+        result
     }
 
-    fn append(
-        &self,
-        queue: &mut Queue,
-        end: u64,
-        write: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let start = queue.write_offset;
-        queue.spool.seek(SeekFrom::Start(start))?;
-        // Filesystem backpressure never waits for owner-thread output draining.
-        // The queue lock keeps entire submissions in order.
-        if let Err(error) = write(&mut queue.spool) {
-            queue.spool.set_len(start)?;
-            return Err(error);
-        }
-        queue.write_offset = end;
-        self.shared.notify()
-    }
-
-    pub(super) fn check_error(&self) -> Result<(), String> {
+    pub(super) fn check_error(&self) -> crate::Result<()> {
         let queue = self
             .shared
             .queue
@@ -178,7 +142,7 @@ impl Consumer {
             .queue
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        queue.error = Some(error.to_string());
+        queue.error = Some(error.into());
         queue.closed = true;
     }
 
@@ -200,9 +164,7 @@ impl Consumer {
         let mut chunk = self.spare.take().unwrap_or_default();
         chunk.try_reserve_exact(count).map_err(io::Error::other)?;
         chunk.resize(count, 0);
-        let start = queue.read_offset;
-        queue.spool.seek(SeekFrom::Start(start))?;
-        queue.spool.read_exact(&mut chunk)?;
+        queue.spool.read_exact_at(&mut chunk, queue.read_offset)?;
         let consumed = queue.read_offset + count as u64;
         if consumed == queue.write_offset {
             // Keep offsets unchanged until truncation succeeds.
@@ -222,12 +184,6 @@ impl Consumer {
 
     pub(super) fn drain_notification(&self) -> io::Result<()> {
         self.shared.wake.drain()
-    }
-}
-
-impl AsRawFd for Consumer {
-    fn as_raw_fd(&self) -> RawFd {
-        self.shared.wake.as_raw_fd()
     }
 }
 
@@ -253,7 +209,7 @@ pub(crate) fn channel() -> io::Result<(Input, Consumer)> {
             closed: false,
             error: None,
         }),
-        wake: super::output::Notification::new()?,
+        wake: Notification::new()?,
     });
     Ok((
         Input {
@@ -264,4 +220,56 @@ pub(crate) fn channel() -> io::Result<(Input, Consumer)> {
             spare: None,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+    #[test]
+    fn queued_submissions_preserve_order_and_rearm_after_consumption() {
+        let (input, mut consumer) = channel().unwrap();
+        input.submit(b"first").unwrap();
+        struct FailedReader;
+        impl Read for FailedReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        }
+        let mut failed = (&b"discard"[..]).chain(FailedReader);
+        assert_eq!(
+            input.submit_reader(&mut failed).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // End the first chunk in the middle of a streamed submission. The
+        // remaining tail must survive compaction and a subsequent append.
+        input
+            .submit_reader(
+                &mut io::repeat(b'.')
+                    .take((CHUNK_BYTES - 5) as u64)
+                    .chain(&b"second"[..]),
+            )
+            .unwrap();
+        let bytes = consumer.next_chunk().unwrap().unwrap();
+        assert_eq!(&bytes[..5], b"first");
+        assert_eq!(bytes.len(), CHUNK_BYTES);
+        assert!(bytes[5..].iter().all(|byte| *byte == b'.'));
+        consumer.recycle(bytes);
+        let bytes = consumer.next_chunk().unwrap().unwrap();
+        assert_eq!(&bytes, b"second");
+        consumer.recycle(bytes);
+        consumer.drain_notification().unwrap();
+        {
+            let mut ready = [PollFd::new(consumer.as_fd(), PollFlags::POLLIN)];
+            assert_eq!(poll(&mut ready, PollTimeout::ZERO).unwrap(), 0);
+        }
+        input.submit(b"third").unwrap();
+        {
+            let mut ready = [PollFd::new(consumer.as_fd(), PollFlags::POLLIN)];
+            assert_eq!(poll(&mut ready, PollTimeout::ZERO).unwrap(), 1);
+        }
+        consumer.drain_notification().unwrap();
+        assert_eq!(consumer.next_chunk().unwrap().unwrap(), b"third");
+    }
 }

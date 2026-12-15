@@ -25,9 +25,11 @@ use std::{
 
 pub(crate) mod input;
 mod lifecycle;
+mod notification;
 mod output;
 pub use input::Input;
 use lifecycle::{foreground_group, signal_session};
+use notification::Notification;
 
 pub struct Pty {
     pub input: Input,
@@ -38,7 +40,7 @@ pub struct Pty {
     master: Rc<File>,
     io_worker: Option<thread::JoinHandle<()>>,
     supervisor: Option<thread::JoinHandle<()>>,
-    shutdown: Arc<output::Notification>,
+    shutdown: Arc<Notification>,
     _resources: Option<crate::shell::Resources>,
 }
 
@@ -190,7 +192,7 @@ impl Pty {
         let monitor_master = master.try_clone()?;
         let (input, writes) = input::channel()?;
         let output = output::Output::new()?;
-        let shutdown = Arc::new(output::Notification::new()?);
+        let shutdown = Arc::new(Notification::new()?);
         let mut child = command.spawn()?;
         let pid = child.id();
         // Command retains its configured Stdio descriptors after spawn. Close
@@ -295,7 +297,7 @@ impl Pty {
         })
     }
 
-    pub fn check_error(&self) -> Result<(), String> {
+    pub fn check_error(&self) -> crate::Result<()> {
         self.input.check_error()
     }
     pub(super) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
@@ -502,6 +504,8 @@ fn io_loop(
             break;
         }
     }
+    // Publish input closure before the output-finished callback can run.
+    drop(writes);
     reads.finish();
 }
 

@@ -52,7 +52,7 @@ assert_eq!(playback.session().info().columns, 100);
 
 `recording::Options::record_input` defaults to false. Obtain consent before enabling it. Output can still contain secrets, including echoed input. Playback never sends recorded input to a process. Use `play`, `next_deadline`, `tick`, `pause` and `set_speed` to drive playback from an event loop.
 
-Use `to_asciicast` and `from_asciicast` for portable exchange. The portable format cannot preserve all native state, such as an unfinished escape sequence. Native snapshot extensions can include hidden history. Enable native import only for trusted recordings.
+Use `to_asciicast` and `from_asciicast` for portable exchange. Default exports start with the visible viewport, not prior hidden history. They include subsequent output and cannot preserve unfinished escape sequences. Native snapshot extensions can include hidden history. Enable native import only for trusted recordings.
 
 ### Recovery and retention
 
@@ -94,6 +94,7 @@ Cargo combines features requested by dependents. Use one Ghostty source across t
 Choose the owner of the stream:
 
 - `Session::spawn` starts a login shell. `spawn_command` runs a supplied `std::process::Command` with its arguments, without adding shell hooks. Use `Scheduler::wait` and `service` to drive sessions, or integrate `set_waker`, `tick`, and `next_deadline` into the host event loop. For a final screen, wait for both exit and drained output.
+- Dropping an owned session requests shutdown and waits for the direct child. It does not guarantee that every descendant exits. A foreground job that ignores `SIGHUP` can outlive the shell.
 - `Session::attach` leaves the process with the host. Implement `HostTransport` for ordered writes and resize. Call `feed` for output, then `finish_attached` after the last bytes. Writes run synchronously; queue them without blocking the owner thread. See `tests/host.rs`.
 - `Session::replay` and `Session::restore` do not start a process or send replies. A snapshot preserves VT state, not intelligence claims, session identity, input authority or a running program. Use trusted snapshots from a compatible native build. A reviewed file-pinned restart through `Session::resume` creates a new Linux process.
 

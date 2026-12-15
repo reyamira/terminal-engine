@@ -26,10 +26,10 @@ use libghostty_vt::{
     key::{Encoder, Event},
     mouse,
     point::{Point, Space},
+    render::RenderState,
     screen::Screen,
     search::{MatchBuffer, Search},
     selection::{Selection, gesture},
-    snapshot::Decoder,
 };
 use serde_json::json;
 #[cfg(feature = "pty")]
@@ -58,6 +58,7 @@ pub struct Session {
     views: view::ViewFeed,
     outbound: Rc<Outbound>,
     terminal: Terminal<'static, 'static>,
+    native_render: RenderState<'static>,
     renderer: vt::Renderer,
     #[cfg(feature = "pty")]
     pty: Option<pty::Pty>,
@@ -118,11 +119,7 @@ impl Session {
         }
         #[cfg(feature = "png")]
         vt::png_setup()?;
-        let mut decoder = Decoder::new_buf(bytes)?;
-        decoder.set_retain_continuation(true)?;
-        decoder.set_compress_history_enabled(true)?;
-        decoder.set_kitty_image_storage_limit(options.image_storage_limit)?;
-        let mut terminal: Terminal<'static, 'static> = decoder.decode()?;
+        let mut terminal = vt::decode_snapshot(bytes, options.image_storage_limit, None)?;
         let columns = u32::from(terminal.cols()?);
         let rows = u32::from(terminal.rows()?);
         let cell_width = terminal.width_px()? / columns;
@@ -191,6 +188,7 @@ impl Session {
             pty,
             effects,
             search,
+            native_render: RenderState::new()?,
             renderer: vt::Renderer::new()?,
             encoder: Encoder::new()?,
             key_event: Event::new()?,
@@ -305,13 +303,14 @@ impl Session {
         self.revision = self.revision.wrapping_add(1);
         self.renderer.update(
             &self.terminal,
-            self.force_frame,
-            screen_changed,
-            self.revision,
-            false,
-            None,
+            &mut self.native_render,
+            vt::RenderUpdate {
+                revision: self.revision,
+                force: self.force_frame,
+                screen_changed,
+                ..Default::default()
+            },
         )?;
-        self.renderer.frame.revision = self.revision;
         self.force_frame = false;
         self.pending = false;
         Ok(true)

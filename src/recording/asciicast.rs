@@ -60,6 +60,21 @@ struct NativeExtension {
     initial_viewport_row: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct NativeHeader {
+    #[serde(default, deserialize_with = "deserialize_native_extension")]
+    terminal_engine: Option<NativeExtension>,
+}
+
+fn deserialize_native_extension<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<NativeExtension>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    NativeExtension::deserialize(deserializer).map(Some)
+}
+
 impl Recording {
     /// Export asciicast v2 without input or hidden native state.
     /// Only the initial visible viewport is emitted as ANSI at time zero.
@@ -169,14 +184,7 @@ impl Recording {
                     .split(|byte| *byte == b'\n')
                     .find(|line| !line.iter().all(u8::is_ascii_whitespace))
                     .ok_or_else(|| crate::Error::data("missing asciicast header"))?;
-                let mut header: serde_json::Value = serde_json::from_slice(line)?;
-                header
-                    .get_mut("terminal_engine")
-                    .map(|value| {
-                        serde_json::from_value::<NativeExtension>(value.take())
-                            .map_err(crate::Error::from)
-                    })
-                    .transpose()?
+                serde_json::from_slice::<NativeHeader>(line)?.terminal_engine
             } else {
                 None
             };

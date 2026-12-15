@@ -61,8 +61,18 @@ pub(crate) struct SharedRows<'a> {
     pub previous: Option<u64>,
 }
 
+/// Refresh metadata on ingestion. Only a frame request consumes dirty rows.
+#[derive(Default)]
+pub(crate) struct RenderUpdate<'a> {
+    pub revision: u64,
+    pub force: bool,
+    pub screen_changed: bool,
+    pub capture: Option<FrameOptions>,
+    pub shared: Option<SharedRows<'a>>,
+}
+
+/// Per-consumer storage. Native render state belongs to the terminal, not the consumer.
 pub struct Renderer {
-    pub(crate) native: RenderState<'static>,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
     scratch: FrameCell,
@@ -73,7 +83,6 @@ pub struct Renderer {
 impl Renderer {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            native: RenderState::new()?,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
             scratch: FrameCell::default(),
@@ -89,10 +98,10 @@ impl Renderer {
         self.scratch.text.capacity()
     }
 
-    pub fn set_overscan(&mut self, options: FrameOptions) -> Result<()> {
-        let current = self.native.overscan_request()?;
+    fn set_overscan(native: &mut RenderState<'static>, options: FrameOptions) -> Result<()> {
+        let current = native.overscan_request()?;
         if current.above != options.overscan_above || current.below != options.overscan_below {
-            self.native.set_overscan(Overscan {
+            native.set_overscan(Overscan {
                 above: options.overscan_above,
                 below: options.overscan_below,
             })?;
@@ -103,33 +112,32 @@ impl Renderer {
     pub fn update(
         &mut self,
         terminal: &Terminal<'static, 'static>,
-        force: bool,
-        screen_changed: bool,
-        revision: u64,
-        materialize: bool,
-        mut shared: Option<SharedRows<'_>>,
-    ) -> Result<bool> {
+        native: &mut RenderState<'static>,
+        update: RenderUpdate<'_>,
+    ) -> Result<()> {
+        let RenderUpdate {
+            revision,
+            force,
+            screen_changed,
+            capture,
+            mut shared,
+        } = update;
+        if let Some(options) = capture {
+            Self::set_overscan(native, options)?;
+        }
         self.frame.synchronized_output = terminal.mode(libghostty_vt::mode::Mode::SYNC_OUTPUT)?;
         self.frame.mouse_shape = mouse_shape(terminal.mouse_shape()?)?;
-        let snapshot = self.native.update(terminal)?;
-        if force || screen_changed {
-            snapshot.set_dirty(Dirty::Full)?;
-        }
+        let snapshot = native.update(terminal)?;
         let columns = u32::from(snapshot.cols()?);
         let rows = u32::from(snapshot.rows()?);
         let dimensions_changed = columns != self.frame.columns || rows != self.frame.rows;
         let captured = snapshot.overscan()?;
         let capture_changed = captured.above != self.frame.overscan_above
             || captured.below != self.frame.overscan_below;
-        if capture_changed {
+        if force || screen_changed || dimensions_changed || capture_changed {
             snapshot.set_dirty(Dirty::Full)?;
         }
-        if dimensions_changed {
-            snapshot.set_dirty(Dirty::Full)?;
-        }
-        let dirty_state = snapshot.dirty()?;
-        let dirty = dirty_state != Dirty::Clean;
-        let images_changed = self.images.update(
+        self.images.update(
             &snapshot,
             terminal,
             screen_changed || dimensions_changed || capture_changed,
@@ -147,7 +155,8 @@ impl Renderer {
         let colors = snapshot.colors()?;
         self.frame.background = rgb(colors.background);
         // Native dirty flags accumulate until a frame client consumes the rows.
-        if materialize {
+        if capture.is_some() {
+            let dirty_state = snapshot.dirty()?;
             self.frame
                 .lines
                 .resize_with(rows as usize, FrameRow::default);
@@ -169,7 +178,9 @@ impl Renderer {
                     let Some(row) = rows_iter.next() else { break };
                     let stamp = &mut history.stamps[position];
                     position += 1;
-                    if dirty_state == Dirty::Full || (dirty && row.dirty()?) {
+                    if dirty_state == Dirty::Full
+                        || (dirty_state == Dirty::Partial && row.dirty()?)
+                    {
                         *stamp = history.current;
                     }
                     if history
@@ -312,9 +323,10 @@ impl Renderer {
             password_input: cursor.password_input,
             wide_tail: cursor.viewport.is_some_and(|point| point.at_wide_tail),
         };
-        if materialize {
+        if capture.is_some() {
             snapshot.clean()?;
         }
-        Ok(dirty || images_changed || dimensions_changed)
+        self.frame.revision = revision;
+        Ok(())
     }
 }

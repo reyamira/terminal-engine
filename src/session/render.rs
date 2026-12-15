@@ -108,9 +108,15 @@ impl Session {
 
     pub fn frame_with_options(&mut self, options: FrameOptions) -> Result<&Frame> {
         self.refresh()?;
-        self.renderer.set_overscan(options)?;
-        self.renderer
-            .update(&self.terminal, false, false, self.revision, true, None)?;
+        self.renderer.update(
+            &self.terminal,
+            &mut self.native_render,
+            vt::RenderUpdate {
+                revision: self.revision,
+                capture: Some(options),
+                ..Default::default()
+            },
+        )?;
         Ok(&self.renderer.frame)
     }
 
@@ -147,7 +153,7 @@ impl Session {
         let blinking = self.renderer.frame.cursor.blink && self.renderer.frame.cursor.visible;
         gpu.render(
             &mut self.terminal,
-            &mut self.renderer.native,
+            &mut self.native_render,
             blinking,
             self.gpu_activity,
         )
@@ -228,7 +234,7 @@ impl Session {
         }
         self.refresh()?;
         gpu.set_preedit(&self.renderer.frame.preedit)?;
-        gpu.ime_rect(&mut self.terminal, &mut self.renderer.native)
+        gpu.ime_rect(&mut self.terminal, &mut self.native_render)
             .map_err(Into::into)
     }
 
