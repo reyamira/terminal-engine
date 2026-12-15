@@ -1,5 +1,4 @@
 //! Current signals and their provenance. All program-supplied fields are untrusted.
-use crate::{AgentMetadata, ContextExit, ExecutionContext};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -138,27 +137,4 @@ pub struct CommandCompletion {
     pub revision: u64,
     /// None if the shell did not supply an exit code.
     pub exit_code: Option<i32>,
-}
-
-/// Current state, independent of terminal history, painting and event delivery.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Snapshot {
-    /// Signal revision, independent of the journal cursor and frame revision.
-    pub revision: u64,
-    pub programs: Vec<ProgramIntelligence>,
-    /// OSC 3008, outermost to active. Not an OS process or authorization chain.
-    #[serde(default)]
-    pub contexts: Vec<ExecutionContext>,
-    pub context_exit: Option<ContextExit>,
-    /// OSC 26 display hints, not a verified session identity or launch request.
-    pub agent: Option<AgentMetadata>,
-    pub title: Option<TextSignal>,
-    pub cwd: Option<TextSignal>,
-    pub shell: Option<ShellSignal>,
-    /// The latest command end survives a following prompt. A full reset clears it.
-    pub last_command: Option<CommandCompletion>,
-    pub progress: Option<ProgressSignal>,
-    pub bell: Option<BellSignal>,
-    pub notification: Option<NotificationSignal>,
-    pub process: Option<ProcessSignal>,
 }

@@ -1,26 +1,13 @@
-#![forbid(unsafe_code)]
-
-mod agent;
-mod context;
-mod event;
-mod program;
-mod signals;
-mod text;
-
-pub use agent::{AgentMetadata, AgentStatus, AgentTaskProgress};
-pub use context::{ContextExit, ContextExitReason, ExecutionContext, ExecutionContextKind};
-pub use event::Event;
-pub use program::PROGRAM_LIMIT;
-pub use signals::*;
-use text::set_text;
-pub use text::{DISPLAY_BYTES, display_text};
+use super::{
+    Event, TerminalIntelligence, agent, context, display_text, signals::*, text::set_text,
+};
 
 /// One session's current reports. Start a fresh instance for a new session.
 #[derive(Default, Debug)]
 pub struct Intelligence {
     // Program records retain explicit values in update order. Inheritance is
     // resolved only when reading, so ancestor changes cannot become stale.
-    state: Snapshot,
+    pub(super) state: TerminalIntelligence,
 }
 
 impl Intelligence {
@@ -74,7 +61,8 @@ impl Intelligence {
     }
 
     /// Produce an owned snapshot, sorting programs by ID and resolving inherited names.
-    pub fn snapshot(&self) -> Snapshot {
+    /// Only sessions can supply replay status and a foreground process.
+    pub fn snapshot(&self) -> TerminalIntelligence {
         let mut state = self.state.clone();
         for record in &mut state.programs {
             if !record.app.is_empty() || record.id.is_empty() {
@@ -245,17 +233,14 @@ impl Intelligence {
             || self.state.bell.is_some()
             || self.state.notification.is_some()
             || self.state.agent.is_some();
-        self.state = Snapshot {
+        self.state = TerminalIntelligence {
             revision: self.state.revision,
             process: self.state.process.take(),
             // UAPI contexts survive ordinary terminal resets, including RIS.
             contexts: std::mem::take(&mut self.state.contexts),
             context_exit: self.state.context_exit.take(),
-            ..Snapshot::default()
+            ..TerminalIntelligence::default()
         };
         changed
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,10 +1,9 @@
-use crate::IntelligenceSource;
-use crate::TextSignal;
+use super::{IntelligenceSource, TextSignal};
 
 /// Maximum UTF-8 bytes retained for a display field.
 pub const DISPLAY_BYTES: usize = 4096;
 
-pub(crate) fn set_text(
+pub(super) fn set_text(
     slot: &mut Option<TextSignal>,
     source: IntelligenceSource,
     bytes: &[u8],

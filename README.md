@@ -42,6 +42,8 @@ The unpublished engine adapts Gizmo's terminal core and native bindings. Keep th
 
 Use one `Intelligence` per session. Map terminal callbacks to `Event` values in stream order. Read a snapshot when `apply` returns `true`, or compare `revision()` before and after a batch.
 
+`Intelligence::snapshot()` and `Session::intelligence()` both return `TerminalIntelligence`. Only the session sets `replay` and queries the foreground process. Use `Session::activity_intelligence()` to skip that query.
+
 ```rust
 use terminal_engine::{Event, Intelligence, ShellPhase};
 

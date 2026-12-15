@@ -543,8 +543,7 @@ impl Session {
     /// Only revisioned signals belong on the change stream. An OS foreground
     /// query is a point-in-time observation, not a subscribed process monitor.
     pub fn activity_intelligence(&self) -> crate::TerminalIntelligence {
-        let mut snapshot =
-            crate::TerminalIntelligence::from(self.effects.borrow().intelligence.snapshot());
+        let mut snapshot = self.effects.borrow().intelligence.snapshot();
         snapshot.replay = self.mode() == SessionMode::Replay;
         snapshot
     }
@@ -1445,5 +1444,4 @@ impl Write for CheckedWriter {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

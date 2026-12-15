@@ -1,4 +1,4 @@
-use crate::{Intelligence, IntelligenceSource, ProgramIntelligence, display_text};
+use super::{Event, Intelligence, IntelligenceSource, ProgramIntelligence, display_text};
 
 /// Upper bound on current program records, including the root.
 pub const PROGRAM_LIMIT: usize = 256;
@@ -41,8 +41,8 @@ impl Intelligence {
         })
     }
 
-    pub(super) fn program(&mut self, event: crate::Event<'_>) -> bool {
-        let crate::Event::Program {
+    pub(super) fn program(&mut self, event: Event<'_>) -> bool {
+        let Event::Program {
             id,
             app,
             state,

@@ -1,6 +1,7 @@
 use crate::{Event as IntelligenceEvent, Intelligence, IntelligenceSource};
 use crate::{
-    Result, images, intelligence,
+    Result, images,
+    intelligence::native,
     model::{
         ClipboardProvider, Cursor, EventBatch, Frame, FrameCell, FrameOptions, FrameRow,
         SessionEvent, SessionOptions, Theme, ThemeReport,
@@ -501,7 +502,7 @@ pub fn callbacks(
                 _ => return,
             };
             let mut state = commands.borrow_mut();
-            if let Some(event) = intelligence::shell(event) {
+            if let Some(event) = native::shell(event) {
                 state.apply_intelligence(event);
             }
             state.push(
@@ -517,7 +518,7 @@ pub fn callbacks(
     let programs = effects.clone();
     terminal
         .on_program_status(move |_, report| {
-            if let Some(event) = intelligence::program(report) {
+            if let Some(event) = native::program(report) {
                 programs.borrow_mut().apply_intelligence(event);
             }
         })
@@ -669,7 +670,7 @@ pub fn callbacks(
                 _ => return,
             };
             let mut effects = progress.borrow_mut();
-            if let Some(event) = intelligence::progress(report) {
+            if let Some(event) = native::progress(report) {
                 effects.apply_intelligence(event);
             }
             effects.push(
