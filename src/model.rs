@@ -11,13 +11,13 @@ pub use clipboard::{
 };
 pub use frame::{Cursor, Frame, FrameCell, FrameOptions, FrameRow, ImagePlacement, ImageResource};
 pub use input::{
-    GestureInput, GestureOptions, KeyAction, KeyInput, KeyboardOptions, MacosOptionAsAlt,
-    MouseInput, PhysicalKey, ScrollNavigation, SelectionBehavior, SelectionInput,
-    is_valid_key_text,
+    GestureInput, GestureOptions, InputCursor, InputModes, KeyAction, KeyInput, KeyboardOptions,
+    KittyKeyboardFlags, MacosOptionAsAlt, MouseInput, PhysicalKey, ScrollNavigation,
+    SelectionBehavior, SelectionInput, is_valid_key_text,
 };
 pub use search::{CellPosition, SearchMatch, SearchResult};
 pub use session::{
-    DEFAULT_IMAGE_STORAGE_LIMIT, EventBatch, SessionEvent, SessionId, SessionInfo, SessionMode,
-    SessionOptions,
+    DEFAULT_IMAGE_STORAGE_LIMIT, EventBatch, ReplyPolicy, SemanticCapture, SessionEvent, SessionId,
+    SessionInfo, SessionMode, SessionOptions, TerminalIdentity,
 };
 pub use theme::{CursorDefaultStyle, CursorDefaults, Theme, ThemeReport};

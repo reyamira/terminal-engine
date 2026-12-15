@@ -117,16 +117,8 @@ pub(super) fn supervise(
             break;
         }
     }
-    use std::os::unix::process::ExitStatusExt;
-    let code = child
-        .wait()
-        .map(|status| {
-            status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
-        })
-        .unwrap_or(255);
-    exit.store(code, Ordering::Release);
+    let termination = crate::termination::ProcessTermination::from_wait(child.wait());
+    exit.store(termination.encode(), Ordering::Release);
     output.wake();
 }
 

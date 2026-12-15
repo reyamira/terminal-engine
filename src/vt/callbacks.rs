@@ -1,5 +1,8 @@
 use super::{Effects, color_scheme, optional_text};
-use crate::{Event as IntelligenceEvent, Result, intelligence::native};
+use crate::{
+    Event as IntelligenceEvent, ReplyPolicy, Result, SemanticCapture, SessionOptions,
+    intelligence::native,
+};
 use libghostty_vt::{
     Terminal,
     effect::{
@@ -14,8 +17,10 @@ pub fn callbacks(
     terminal: &mut Terminal<'static, 'static>,
     effects: &Rc<RefCell<Effects>>,
     input: Rc<crate::transport::Outbound>,
+    options: &SessionOptions,
 ) -> Result<()> {
     let replies = effects.clone();
+    let reply_policy = options.reply_policy;
     terminal.on_pty_write(move |_, bytes| {
         if bytes.is_empty() {
             return;
@@ -24,14 +29,22 @@ pub fn callbacks(
             let state = replies.borrow();
             (state.explicit_paste, state.reply_error.is_some())
         };
-        if failed {
+        if failed || (!explicit_paste && reply_policy != ReplyPolicy::Native) {
             return;
         }
         let result = if explicit_paste {
-            input.submit(bytes)
+            input.submit(bytes).map(|()| true)
         } else {
             input.report(bytes)
         };
+        if matches!(result, Ok(true)) {
+            let mut state = replies.borrow_mut();
+            if explicit_paste {
+                state.stream.input(crate::stream::InputOrigin::Paste, bytes);
+            } else {
+                state.stream.reply(bytes);
+            }
+        }
         #[cfg(feature = "recording")]
         if explicit_paste
             && result.is_ok()
@@ -72,7 +85,11 @@ pub fn callbacks(
         }
     })?;
     let commands = effects.clone();
+    let semantic_capture = options.semantic_capture;
     terminal.on_semantic_prompt(move |term, event| {
+        if semantic_capture == SemanticCapture::Disabled {
+            return;
+        }
         let kind = match event.kind() {
             Ok(SemanticPromptKind::PromptStart) => "prompt_start",
             Ok(SemanticPromptKind::InputStart) => "input_start",
@@ -126,14 +143,17 @@ pub fn callbacks(
                 json!({"error":format!("tracking command output: {error}")}),
             );
         }
-        state.push(
-            kind,
-            json!({
-                "command_reported":!event.command().is_empty(),
-                "exit_code":event.exit_code(),
-                "error_reported":!event.error().is_empty(),
-            }),
-        );
+        let mut data = json!({
+            "command_reported":!event.command().is_empty(),
+            "exit_code":event.exit_code(),
+            "error_reported":!event.error().is_empty(),
+        });
+        if semantic_capture == SemanticCapture::Full {
+            data["command"] = json!(event.command());
+            data["error"] = json!(event.error());
+        }
+        state.stream.semantic(kind, &data);
+        state.push(kind, data);
     })?;
     let programs = effects.clone();
     terminal.on_program_status(move |_, report| {
@@ -285,8 +305,8 @@ pub fn callbacks(
             json!({"state":state,"progress":report.progress()}),
         );
     })?;
-    terminal.on_xtversion(|_| Some(concat!("terminal-engine ", env!("CARGO_PKG_VERSION"))))?;
-    terminal.on_enquiry(|_| Some("terminal-engine"))?;
+    terminal.set_xtversion_response(options.identity.xtversion.clone())?;
+    terminal.set_enquiry_response(options.identity.enquiry.clone())?;
     terminal.on_device_attributes(|_| None)?;
     terminal.on_color_scheme(color_scheme)?;
     terminal.on_size(|term| {

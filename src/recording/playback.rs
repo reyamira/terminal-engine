@@ -19,7 +19,7 @@ pub struct Playback {
 impl Playback {
     pub fn new(recording: Recording, options: SessionOptions) -> Result<Self> {
         recording.validate()?;
-        let session = Session::restore(recording.checkpoints[0].snapshot(), options.clone())?;
+        let session = recording.checkpoints[0].restore(options.clone())?;
         let mut playback = Self {
             recording,
             options,
@@ -125,7 +125,7 @@ impl Playback {
             .partition_point(|checkpoint| checkpoint.at <= target)
             - 1;
         let checkpoint = &self.recording.checkpoints[checkpoint_index];
-        let mut session = Session::restore(&checkpoint.snapshot, self.options.clone())?;
+        let mut session = checkpoint.restore(self.options.clone())?;
         let mut event_index = checkpoint.event_index;
         let mut exit_code = checkpoint.exit_code;
         while let Some(event) = self

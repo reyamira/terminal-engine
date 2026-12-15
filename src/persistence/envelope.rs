@@ -82,7 +82,7 @@ pub(super) fn parse_envelope<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Par
         ));
     }
     let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
-    if version != VERSION {
+    if version != 1 && version != VERSION {
         return Err(Error::new(
             ErrorKind::UnsupportedVersion,
             format!("unsupported envelope version {version}"),

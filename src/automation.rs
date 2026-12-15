@@ -10,7 +10,7 @@ mod sequence;
 mod text;
 mod wait;
 
-pub use sequence::Sequence;
+pub use sequence::{Sequence, SequenceBudget};
 
 use crate::{SchedulerWake, Session, SessionId, SessionInfo, TerminalIntelligence};
 use std::{
@@ -76,7 +76,8 @@ pub struct Cancel {
 #[derive(Debug)]
 pub enum Poll {
     /// Recheck on a scheduler notification, or at this deadline, whichever is first.
-    /// This is an idle or timeout deadline, never a recurring polling interval.
+    /// Sequences return an immediate deadline when bounded work needs another turn.
+    /// Other deadlines represent idle, pacing, delay, or total timeout boundaries.
     Pending {
         deadline: Instant,
     },
@@ -89,6 +90,10 @@ pub enum Error {
     Cancelled,
     TimedOut,
     DeadlineOverflow,
+    /// An encoded keyboard or mouse action cannot fit in one poll's byte budget.
+    InputExceedsBudget {
+        limit: usize,
+    },
     Session(crate::Error),
     Driver(crate::Error),
 }
@@ -100,6 +105,9 @@ impl fmt::Display for Error {
             Self::Cancelled => f.write_str("automation wait cancelled"),
             Self::TimedOut => f.write_str("automation wait timed out"),
             Self::DeadlineOverflow => f.write_str("automation timeout exceeds the clock range"),
+            Self::InputExceedsBudget { limit } => {
+                write!(f, "automation input exceeds the {limit}-byte poll budget")
+            }
             Self::Session(error) => write!(f, "automation session error: {error}"),
             Self::Driver(error) => write!(f, "automation driver error: {error}"),
         }

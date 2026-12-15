@@ -200,6 +200,8 @@ macro_rules! handlers {
             // The `Terminal::id` of the terminal owning this VTable, for the
             // callback views. See the trampoline above.
             id: u64,
+            enquiry_response: String,
+            xtversion_response: String,
             $($name: Option<::std::boxed::Box<dyn $fnty<'alloc, 'cb>>>),*
         }
 
@@ -213,11 +215,83 @@ macro_rules! handlers {
             pub(crate) fn new(id: u64) -> Self {
                 Self {
                     id,
+                    enquiry_response: String::new(),
+                    xtversion_response: String::new(),
                     $($name: None),*
                 }
             }
         }
     };
+}
+
+impl Terminal<'_, '_> {
+    /// Set a session-owned ENQ response without allocating for each query.
+    pub fn set_enquiry_response(&mut self, response: String) -> Result<&mut Self> {
+        self.set_identity_response(ffi::TerminalOption::ENQUIRY, response)
+    }
+
+    /// Set a session-owned XTVERSION response without allocating for each query.
+    pub fn set_xtversion_response(&mut self, response: String) -> Result<&mut Self> {
+        self.set_identity_response(ffi::TerminalOption::XTVERSION, response)
+    }
+
+    fn set_identity_response(
+        &mut self,
+        option: ffi::TerminalOption::Type,
+        response: String,
+    ) -> Result<&mut Self> {
+        unsafe extern "C" fn enquiry(
+            _: ffi::Terminal,
+            userdata: *mut std::ffi::c_void,
+        ) -> ffi::String {
+            // SAFETY: registration stores the owning VTable pointer. Native
+            // queries run synchronously while the terminal holds exclusive access.
+            let vtable = unsafe { &*userdata.cast::<VTable<'_, '_>>() };
+            vtable.enquiry_response.as_bytes().into()
+        }
+        unsafe extern "C" fn xtversion(
+            _: ffi::Terminal,
+            userdata: *mut std::ffi::c_void,
+        ) -> ffi::String {
+            // SAFETY: the response stays in VTable until the terminal is changed
+            // or dropped, after this synchronous native query has returned.
+            let vtable = unsafe { &*userdata.cast::<VTable<'_, '_>>() };
+            vtable.xtversion_response.as_bytes().into()
+        }
+        let callback: unsafe extern "C" fn(ffi::Terminal, *mut std::ffi::c_void) -> ffi::String =
+            match option {
+                ffi::TerminalOption::ENQUIRY => {
+                    // SAFETY: the exclusive terminal borrow excludes active queries.
+                    unsafe {
+                        (*self.vtable).enquiry_response = response;
+                    }
+                    enquiry
+                }
+                ffi::TerminalOption::XTVERSION => {
+                    // SAFETY: the exclusive terminal borrow excludes active queries.
+                    unsafe {
+                        (*self.vtable).xtversion_response = response;
+                    }
+                    xtversion
+                }
+                _ => unreachable!(),
+            };
+        self.set_ptr(
+            ffi::TerminalOption::USERDATA,
+            self.vtable.cast_const().cast(),
+        )?;
+        crate::sys::GATE.freeze();
+        // SAFETY: both options use the same C signature. VTable owns the response
+        // storage throughout native consumption, including nested write callbacks.
+        crate::error::from_result(unsafe {
+            ffi::ghostty_terminal_set(
+                self.inner.as_raw(),
+                option,
+                callback as *const std::ffi::c_void,
+            )
+        })?;
+        Ok(self)
+    }
 }
 
 handlers! {

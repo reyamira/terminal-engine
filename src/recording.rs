@@ -68,6 +68,8 @@ pub struct Checkpoint {
     /// Index of the first event not yet reflected in this snapshot.
     event_index: usize,
     snapshot: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<crate::CheckpointContinuation>,
     exit_code: Option<i32>,
 }
 
@@ -80,6 +82,18 @@ impl Checkpoint {
     }
     pub fn snapshot(&self) -> &[u8] {
         &self.snapshot
+    }
+    pub fn continuation(&self) -> Option<&crate::CheckpointContinuation> {
+        self.continuation.as_ref()
+    }
+
+    fn restore(&self, options: crate::SessionOptions) -> Result<crate::Session> {
+        match &self.continuation {
+            Some(continuation) => {
+                crate::Session::restore_with_continuation(&self.snapshot, continuation, options)
+            }
+            None => crate::Session::restore(&self.snapshot, options),
+        }
     }
 }
 

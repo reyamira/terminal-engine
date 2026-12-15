@@ -60,13 +60,18 @@ impl Pty {
         size: crate::PtySize,
         shell_integration: bool,
         token: Option<&str>,
+        identity: &crate::TerminalIdentity,
     ) -> io::Result<Self> {
-        spawn::spawn(shell, cwd, size, shell_integration, token)
+        spawn::spawn(shell, cwd, size, shell_integration, token, identity)
     }
 
     /// Launch the supplied program literally, without login arguments or shell integration.
-    pub(crate) fn command(command: Command, size: crate::PtySize) -> io::Result<Self> {
-        spawn::command(command, size)
+    pub(crate) fn command(
+        command: Command,
+        size: crate::PtySize,
+        identity: &crate::TerminalIdentity,
+    ) -> io::Result<Self> {
+        spawn::command(command, size, identity)
     }
 
     #[cfg(target_os = "linux")]
@@ -74,8 +79,9 @@ impl Pty {
         program: crate::ResumeProgram,
         size: crate::PtySize,
         token: Option<&str>,
+        identity: &crate::TerminalIdentity,
     ) -> io::Result<Self> {
-        spawn::resume(program, size, token)
+        spawn::resume(program, size, token, identity)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -83,8 +89,9 @@ impl Pty {
         _program: crate::ResumeProgram,
         _size: crate::PtySize,
         _token: Option<&str>,
+        identity: &crate::TerminalIdentity,
     ) -> io::Result<Self> {
-        spawn::resume(_program, _size, _token)
+        spawn::resume(_program, _size, _token, identity)
     }
 
     pub(super) fn resume_source(&self) -> ResumeSource {
@@ -138,14 +145,17 @@ impl Pty {
     pub(super) fn output_max_bytes(&self) -> Option<std::num::NonZeroUsize> {
         self.output.max_bytes()
     }
-    pub(super) fn take_output(&self) -> Option<(Vec<u8>, usize)> {
+    pub(super) fn take_output(&self) -> Option<output::Chunk> {
         self.output.take()
     }
-    pub(super) fn recycle_output(&self, bytes: Vec<u8>) {
-        self.output.recycle(bytes);
+    pub(super) fn recycle_output(&self, chunk: output::Chunk) {
+        self.output.recycle(chunk);
     }
     pub(super) fn output_drained(&self) -> bool {
         self.output.finished()
+    }
+    pub(super) fn take_delivery(&self, enabled: bool) -> u64 {
+        self.output.take_delivery(enabled)
     }
     pub(super) fn wake(&self) {
         self.output.wake();

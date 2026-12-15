@@ -50,6 +50,7 @@ fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {
                 width: 640,
                 height: 384,
             },
+            &crate::TerminalIdentity::default(),
         )
         .unwrap();
         let exit = pty.exit.clone();
@@ -74,7 +75,13 @@ fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {
     let deadline = Instant::now() + TIMEOUT;
     stop.send(()).unwrap();
     // The shell died on hangup, not via escalation or normal job completion.
-    assert_eq!(done.recv_timeout(TIMEOUT).unwrap(), 128 + libc::SIGHUP);
+    assert_eq!(
+        crate::termination::ProcessTermination::decode(done.recv_timeout(TIMEOUT).unwrap()),
+        Some(crate::termination::ProcessTermination::Signaled {
+            signal: libc::SIGHUP,
+            core_dumped: false,
+        })
+    );
     let limit = PollTimeout::try_from(deadline.saturating_duration_since(Instant::now())).unwrap();
     assert_eq!(
         poll(&mut fds, limit).unwrap(),

@@ -31,7 +31,13 @@ impl Session {
         }
         #[cfg(feature = "png")]
         vt::png_setup()?;
-        let mut terminal = vt::decode_snapshot(bytes, options.image_storage_limit, None)?;
+        let mut terminal = vt::decode_snapshot(
+            bytes,
+            options.image_storage_limit,
+            None,
+            options.scrollback_max_bytes,
+            options.scrollback_max_lines,
+        )?;
         let columns = u32::from(terminal.cols()?);
         let rows = u32::from(terminal.rows()?);
         let cell_width = terminal.width_px()? / columns;
@@ -85,7 +91,7 @@ impl Session {
                 source: pty.resume_source(),
             });
         }
-        vt::callbacks(&mut terminal, &effects, outbound.clone())?;
+        vt::callbacks(&mut terminal, &effects, outbound.clone(), options)?;
         let columns = terminal.cols()?.into();
         let rows = terminal.rows()?.into();
         let cwd = vt::optional_text(terminal.pwd()?).or(cwd);
@@ -95,6 +101,7 @@ impl Session {
             resources: Default::default(),
             views: Default::default(),
             outbound,
+            reply_policy: options.reply_policy,
             terminal,
             #[cfg(feature = "pty")]
             pty,
@@ -177,13 +184,14 @@ impl Session {
     /// Native parsing of an already-started buffer is atomic.
     pub fn consume_output(&mut self) -> Result<usize> {
         self.check_reply()?;
-        let Some((bytes, count)) = self.pty.as_ref().and_then(pty::Pty::take_output) else {
+        let Some(chunk) = self.pty.as_ref().and_then(pty::Pty::take_output) else {
             return Ok(0);
         };
-        let result = self.ingest(&bytes[..count]);
-        self.pty.as_ref().unwrap().recycle_output(bytes);
+        let result = self.ingest(&chunk.bytes[..chunk.used], &chunk.reads);
+        let used = chunk.used;
+        self.pty.as_ref().unwrap().recycle_output(chunk);
         result?;
-        Ok(count)
+        Ok(used)
     }
 
     /// Finish deferred native state and service animation or exit deadlines.
@@ -231,9 +239,23 @@ impl Session {
         self.mode() != SessionMode::Replay && self.outbound.exit_code().is_none()
     }
 
-    fn ingest(&mut self, bytes: &[u8]) -> Result<()> {
+    fn ingest(&mut self, bytes: &[u8], reads: &[(usize, Instant)]) -> Result<()> {
         let started = Instant::now();
-        vt::write(&mut self.terminal, &self.effects, bytes)?;
+        if self.effects.borrow().stream.active() {
+            let mut start = 0;
+            for &(end, at) in reads {
+                let part = &bytes[start..end];
+                self.effects.borrow_mut().stream.output(at, part);
+                vt::write(&mut self.terminal, &self.effects, part)?;
+                start = end;
+            }
+        } else {
+            vt::write(&mut self.terminal, &self.effects, bytes)?;
+        }
+        {
+            let mut effects = self.effects.borrow_mut();
+            effects.applied_bytes = effects.applied_bytes.saturating_add(bytes.len() as u64);
+        }
         self.resources.record_ingest(bytes.len(), started.elapsed());
         #[cfg(feature = "recording")]
         self.record_change(|recorder| recorder.output(bytes));
@@ -254,6 +276,12 @@ impl Session {
 
     /// Feed a host stream or replay. The engine alone reads an owned PTY.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        self.feed_at(bytes, Instant::now())
+    }
+
+    /// Feed with the original host read time. Sequence numbers, not timestamps,
+    /// define the order of effects when earlier reads sat in a queue.
+    pub fn feed_at(&mut self, bytes: &[u8], read_at: Instant) -> Result<()> {
         #[cfg(feature = "pty")]
         if self.pty.is_some() {
             return Err("cannot feed an owned PTY".into());
@@ -264,7 +292,7 @@ impl Session {
         if bytes.is_empty() {
             return self.check_reply();
         }
-        self.ingest(bytes)?;
+        self.ingest(bytes, &[(bytes.len(), read_at)])?;
         self.refresh()?;
         self.check_reply()
     }

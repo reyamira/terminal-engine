@@ -44,7 +44,7 @@ impl Error {
         Self::new(ErrorKind::InvalidInput, message)
     }
 
-    #[cfg(feature = "recording")]
+    #[cfg(feature = "session")]
     pub(crate) fn data(error: impl fmt::Display) -> Self {
         Self::new(ErrorKind::InvalidData, error.to_string())
     }

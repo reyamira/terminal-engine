@@ -42,6 +42,12 @@ mod session;
 #[cfg(feature = "pty")]
 mod shell;
 #[cfg(feature = "session")]
+pub mod stream;
+#[cfg(feature = "session")]
+mod termination;
+#[cfg(feature = "session")]
+pub use termination::ProcessTermination;
+#[cfg(feature = "session")]
 mod transport;
 #[cfg(feature = "session")]
 mod vt;
@@ -55,7 +61,9 @@ pub use libghostty_vt::unicode;
 #[cfg(feature = "session")]
 pub use model::*;
 #[cfg(feature = "session")]
-pub use scheduler::{Scheduler, SchedulerConfig, SchedulerWake, SessionUpdate};
+pub use scheduler::{
+    Scheduler, SchedulerConfig, SchedulerWake, ServiceBudget, SessionService, SessionUpdate,
+};
 /// Shared budgets, per-session limits and diagnostic reports.
 #[cfg(feature = "session")]
 pub mod resources {
@@ -66,9 +74,12 @@ pub mod resources {
     pub use crate::session::resources::*;
 }
 #[cfg(feature = "session")]
-pub use session::view::View;
+pub use session::view::{
+    ReviewCell, ReviewPoint, ReviewRow, ReviewSearch, ReviewSearchProgress, ReviewSelection,
+    ReviewSnapshot, View,
+};
 #[cfg(feature = "session")]
-pub use session::{Session, validate_size};
+pub use session::{CheckpointContinuation, Session, validate_size};
 #[cfg(feature = "session")]
 pub use transport::{HostTransport, PtySize};
 

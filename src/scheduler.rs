@@ -1,6 +1,8 @@
 mod resources;
 pub use resources::*;
+mod service;
 mod wake;
+pub use service::{ServiceBudget, SessionService};
 
 #[cfg(any(feature = "pty", test))]
 use crate::SessionOptions;
@@ -11,7 +13,7 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -65,6 +67,7 @@ pub struct SchedulerWake {
     sender: Sender<Wake>,
     pending: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    callback: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 #[cfg(feature = "pty")]
@@ -74,6 +77,7 @@ struct SessionWake {
     sender: Sender<Wake>,
     pending: AtomicBool,
     active: AtomicBool,
+    host: SchedulerWake,
 }
 
 struct Entry {
@@ -88,6 +92,7 @@ struct Entry {
     reported_revision: Option<u64>,
     deadline: Option<Instant>,
     resources: resources::ManagedResources,
+    turn: service::Turn,
 }
 
 /// Owns all sessions on its calling thread. Only notification handles cross threads.
@@ -120,6 +125,7 @@ impl Scheduler {
             sender,
             pending: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(true)),
+            callback: Arc::new(Mutex::new(None)),
         };
         Self {
             config,
@@ -185,6 +191,7 @@ impl Scheduler {
             deadline: None,
             reported_revision: None,
             resources,
+            turn: service::Turn::default(),
         };
         self.restore_entry(entry);
         if let Err(error) = self.rebalance_session_resources(id) {
@@ -239,115 +246,10 @@ impl Scheduler {
         self.deadlines.first().map(|&(due, _)| due)
     }
 
-    /// Service each selected session once, then put unfinished output at the tail.
+    /// Service each selected session with finite output snapshots and fair buffer turns.
     /// Errors belong to their session; they do not stop service of other sessions.
     pub fn service(&mut self) -> Vec<SessionUpdate> {
-        self.service_calls = self.service_calls.saturating_add(1);
-        self.receive_ready();
-        self.queue_deadlines();
-        let turns = self.ready.len().min(self.config.sessions_per_service.get());
-        let mut updates = Vec::with_capacity(turns);
-        for _ in 0..turns {
-            let id = self.ready.pop_front().unwrap();
-            let entry = self.sessions.get_mut(&id).unwrap();
-            entry.queued = false;
-            // Rearm before checking the transport. Any later edge owns a new
-            // message; readiness already present is caught by the final check.
-            #[cfg(feature = "pty")]
-            entry.wake.pending.store(false, Ordering::Release);
-            let before = entry.reported_revision;
-            #[cfg(feature = "pty")]
-            let mut byte_budget_yield = false;
-            #[cfg(not(feature = "pty"))]
-            let byte_budget_yield = false;
-            #[cfg(feature = "pty")]
-            let mut time_budget_yield = false;
-            #[cfg(not(feature = "pty"))]
-            let time_budget_yield = false;
-            let start = Instant::now();
-            #[cfg(feature = "pty")]
-            let mut consumed = 0usize;
-            #[cfg(not(feature = "pty"))]
-            let consumed = 0usize;
-            let mut alive = entry.session.is_alive();
-            let result = (|| -> Result<()> {
-                #[cfg(feature = "pty")]
-                {
-                    let mut remaining = entry.session.begin_tick();
-                    while remaining != 0 {
-                        let count = entry.session.consume_output()?;
-                        if count == 0 {
-                            break;
-                        }
-                        consumed = consumed.saturating_add(count);
-                        remaining = remaining.saturating_sub(count);
-                        byte_budget_yield = consumed >= self.config.bytes_per_session.get();
-                        let now = Instant::now();
-                        time_budget_yield =
-                            now.duration_since(start) >= self.config.time_per_session;
-                        if byte_budget_yield
-                            || time_budget_yield
-                            || entry.session.next_deadline().is_some_and(|due| due <= now)
-                        {
-                            break;
-                        }
-                    }
-                }
-                // Publish completion only after refresh can observe that exit.
-                // An exit after this snapshot owns a later transport wake.
-                alive = entry.session.is_alive();
-                entry.session.finish_tick()?;
-                resources::maintain(entry, self.config.resources)?;
-                Ok(())
-            })();
-            if let Some(due) = entry.deadline.take() {
-                self.deadlines.remove(&(due, id));
-            }
-            let still_pending = entry.session.pending_output_bytes() != 0;
-            if result.is_err() {
-                #[cfg(feature = "pty")]
-                {
-                    entry.suspended = true;
-                    entry.wake.pending.store(true, Ordering::Release);
-                }
-            } else {
-                entry.deadline = resources::entry_deadline(entry);
-                if let Some(due) = entry.deadline {
-                    self.deadlines.insert((due, id));
-                }
-                if still_pending {
-                    entry.queued = true;
-                    self.ready.push_back(id);
-                }
-            }
-            let revision = entry.session.revision();
-            let elapsed = start.elapsed();
-            entry.resources.statistics.record(
-                consumed,
-                elapsed,
-                byte_budget_yield && still_pending,
-                time_budget_yield && still_pending,
-                result.is_err(),
-            );
-            self.statistics.record(
-                consumed,
-                elapsed,
-                byte_budget_yield && still_pending,
-                time_budget_yield && still_pending,
-                result.is_err(),
-            );
-            entry.reported_revision = Some(revision);
-            updates.push(SessionUpdate {
-                id,
-                revision,
-                changed: before != Some(revision),
-                bytes_consumed: consumed,
-                alive,
-                output_drained: entry.session.output_drained(),
-                error: result.err(),
-            });
-        }
-        updates
+        self.service_while(ServiceBudget::default(), || false)
     }
 
     fn take_entry(&mut self, id: SessionId) -> Option<Entry> {
@@ -382,6 +284,7 @@ impl Scheduler {
         entry.queued = true;
         self.sessions.insert(id, entry);
         self.ready.push_back(id);
+        self.host.notify_owner();
     }
 }
 
@@ -435,6 +338,7 @@ impl Drop for Mutation<'_> {
         if resource_limits_changed {
             let _ = self.scheduler.rebalance_session_resources(current_id);
         }
+        self.scheduler.host.notify_owner();
     }
 }
 

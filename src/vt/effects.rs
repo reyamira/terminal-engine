@@ -15,7 +15,9 @@ use std::{
 // Callbacks run synchronously on the session thread. No VT mutation occurs in callbacks.
 pub struct Effects {
     // Ghostty dispatches ST at ESC. Extension reports require the following '\\'.
-    pub(super) pending_extension: Vec<u8>,
+    pub(crate) pending_extension: Vec<u8>,
+    pub(crate) stream: crate::stream::Capture,
+    pub(crate) applied_bytes: u64,
     events: VecDeque<SessionEvent>,
     event_file: Option<BufWriter<File>>,
     retention: Option<usize>,
@@ -53,6 +55,8 @@ impl Effects {
     pub fn new(options: &SessionOptions) -> Result<Self> {
         Ok(Self {
             pending_extension: Vec::new(),
+            stream: Default::default(),
+            applied_bytes: 0,
             events: VecDeque::new(),
             event_file: if options.event_retention.is_none() {
                 Some(BufWriter::new(crate::session::temporary_file()?))

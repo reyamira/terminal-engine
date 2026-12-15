@@ -30,6 +30,7 @@ pub(super) fn spawn(
     size: crate::PtySize,
     shell_integration: bool,
     token: Option<&str>,
+    identity: &crate::TerminalIdentity,
 ) -> io::Result<Pty> {
     let mut command = Command::new(shell);
     if let Some(cwd) = cwd {
@@ -40,12 +41,23 @@ pub(super) fn spawn(
         .unwrap_or_default()
         .to_string_lossy();
     command.arg0(format!("-{basename}"));
-    spawn_command(command, size, Some((shell, shell_integration)), token, None)
+    spawn_command(
+        command,
+        size,
+        Some((shell, shell_integration)),
+        token,
+        None,
+        identity,
+    )
 }
 
 /// Launch the supplied program literally, without login arguments or shell integration.
-pub(super) fn command(command: Command, size: crate::PtySize) -> io::Result<Pty> {
-    spawn_command(command, size, None, None, None)
+pub(super) fn command(
+    command: Command,
+    size: crate::PtySize,
+    identity: &crate::TerminalIdentity,
+) -> io::Result<Pty> {
+    spawn_command(command, size, None, None, None, identity)
 }
 
 #[cfg(target_os = "linux")]
@@ -53,6 +65,7 @@ pub(super) fn resume(
     program: crate::ResumeProgram,
     size: crate::PtySize,
     token: Option<&str>,
+    identity: &crate::TerminalIdentity,
 ) -> io::Result<Pty> {
     let Some(arg0) = program.argv.first() else {
         return Err(io::Error::new(
@@ -72,7 +85,7 @@ pub(super) fn resume(
         .arg0(arg0)
         .args(&program.argv[1..])
         .current_dir(&program.cwd);
-    spawn_command(command, size, None, token, Some(program))
+    spawn_command(command, size, None, token, Some(program), identity)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -80,6 +93,7 @@ pub(super) fn resume(
     _program: crate::ResumeProgram,
     _size: crate::PtySize,
     _token: Option<&str>,
+    _identity: &crate::TerminalIdentity,
 ) -> io::Result<Pty> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -93,6 +107,7 @@ fn spawn_command(
     shell: Option<(&str, bool)>,
     token: Option<&str>,
     program: Option<crate::ResumeProgram>,
+    identity: &crate::TerminalIdentity,
 ) -> io::Result<Pty> {
     let size = nix::pty::Winsize {
         ws_row: size.rows,
@@ -112,7 +127,8 @@ fn spawn_command(
         .stderr(Stdio::from(slave))
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
-        .env("TERM_PROGRAM", "terminal-engine")
+        .env("TERM_PROGRAM", &identity.term_program)
+        .env("TERM_PROGRAM_VERSION", &identity.term_program_version)
         .env_remove("OSC7577_TOKEN");
     if let Some(token) = token {
         command.env("OSC7577_TOKEN", token);

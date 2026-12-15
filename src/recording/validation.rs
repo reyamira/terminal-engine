@@ -32,7 +32,7 @@ impl Size {
 
 impl Recording {
     pub(super) fn validate(&self) -> Result<()> {
-        if self.version != 1 {
+        if self.version != 1 && self.version != 2 {
             return Err(crate::Error::data("unsupported native recording version"));
         }
         self.size.validate()?;
@@ -82,7 +82,14 @@ impl Recording {
         let mut previous_time = Duration::ZERO;
         let mut exit_code = None;
         let mut scanned = 0;
+        let mut applied_bytes = first
+            .continuation
+            .as_ref()
+            .map(|state| state.applied_bytes());
         for checkpoint in &self.checkpoints {
+            if let Some(continuation) = &checkpoint.continuation {
+                continuation.validate()?;
+            }
             if checkpoint.snapshot.is_empty()
                 || checkpoint.event_index < previous_index
                 || checkpoint.event_index > self.events.len()
@@ -95,6 +102,19 @@ impl Recording {
                 if let Event::Exited { code } = event.kind {
                     exit_code = Some(code);
                 }
+                if let (Some(applied), Event::Output { bytes }) = (&mut applied_bytes, &event.kind)
+                {
+                    *applied = applied.checked_add(bytes.len() as u64).ok_or_else(|| {
+                        crate::Error::data("recording applied-byte watermark overflow")
+                    })?;
+                }
+            }
+            if let (Some(applied), Some(continuation)) = (applied_bytes, &checkpoint.continuation)
+                && applied != continuation.applied_bytes()
+            {
+                return Err(crate::Error::data(
+                    "recording checkpoint applied-byte watermark differs",
+                ));
             }
             if checkpoint.exit_code != exit_code {
                 return Err(crate::Error::data(

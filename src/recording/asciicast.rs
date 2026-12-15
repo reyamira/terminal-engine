@@ -50,4 +50,6 @@ struct NativeExtension {
     bootstrap_events: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     initial_viewport_row: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<crate::CheckpointContinuation>,
 }

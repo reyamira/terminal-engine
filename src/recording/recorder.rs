@@ -14,6 +14,7 @@ pub(crate) struct SessionRecorder {
 impl SessionRecorder {
     pub fn new(
         initial_snapshot: Vec<u8>,
+        continuation: Option<crate::CheckpointContinuation>,
         size: PtySize,
         options: Options,
         initial_viewport_row: Option<usize>,
@@ -29,7 +30,7 @@ impl SessionRecorder {
             options,
             exit_code: None,
             recording: Recording {
-                version: 1,
+                version: 2,
                 size,
                 initial_viewport_row,
                 events: vec![RecordedEvent {
@@ -40,6 +41,7 @@ impl SessionRecorder {
                     at: Duration::ZERO,
                     event_index: 1,
                     snapshot: initial_snapshot,
+                    continuation,
                     exit_code: None,
                 }],
             },
@@ -73,6 +75,9 @@ impl SessionRecorder {
         }
         for checkpoint in &self.recording.checkpoints {
             bytes = bytes.saturating_add(checkpoint.snapshot.capacity());
+            if let Some(continuation) = &checkpoint.continuation {
+                bytes = bytes.saturating_add(continuation.heap_capacity_bytes());
+            }
         }
         bytes
     }
@@ -119,11 +124,12 @@ impl SessionRecorder {
     }
 
     /// The snapshot must reflect all events submitted so far, on the session thread.
-    pub fn checkpoint(&mut self, snapshot: Vec<u8>) {
+    pub fn checkpoint(&mut self, snapshot: Vec<u8>, continuation: crate::CheckpointContinuation) {
         self.recording.checkpoints.push(Checkpoint {
             at: self.recording.duration(),
             event_index: self.recording.events.len(),
             snapshot,
+            continuation: Some(continuation),
             exit_code: self.exit_code,
         });
     }
@@ -154,6 +160,7 @@ mod memory_tests {
         snapshot.push(1);
         let mut recorder = SessionRecorder::new(
             snapshot,
+            None,
             PtySize {
                 columns: 8,
                 rows: 2,

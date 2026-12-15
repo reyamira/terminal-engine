@@ -357,6 +357,44 @@ impl<'alloc> Search<'alloc> {
         self.get(ffi::SearchData::TOTAL_MATCHES)
     }
 
+    /// Index of the selected match, as of the last feed or tick.
+    pub fn selected_index(&self) -> Result<Option<usize>> {
+        crate::sys::GATE.freeze();
+        let mut index = 0;
+        let result = unsafe {
+            ffi::ghostty_search_get(
+                self.inner.as_raw(),
+                ffi::SearchData::SELECTED_INDEX,
+                (&raw mut index).cast(),
+            )
+        };
+        from_optional_result(result, index)
+    }
+
+    /// Refresh and read the selected match without changing the selection.
+    ///
+    /// The bounded feed validates that the original terminal is still alive,
+    /// even if another terminal later occupies its address.
+    pub fn selected_match<'t>(
+        &mut self,
+        terminal: &'t Terminal<'_, '_>,
+    ) -> Result<Option<Selection<'t>>> {
+        self.feed(terminal)?;
+        crate::sys::GATE.freeze();
+        let mut selection = ffi::Selection::default();
+        let result = unsafe {
+            ffi::ghostty_search_get(
+                self.inner.as_raw(),
+                ffi::SearchData::SELECTED_MATCH,
+                (&raw mut selection).cast(),
+            )
+        };
+        // SAFETY: The feed validates ownership. The terminal borrow prevents
+        // mutation while the returned untracked references are in use.
+        Ok(from_optional_result(result, selection)?
+            .map(|raw| unsafe { Selection::from_raw(self.terminal, raw) }))
+    }
+
     /// Current scroll policy.
     pub fn scroll(&self) -> Result<Scroll> {
         self.get::<ffi::SearchScroll::Type>(ffi::SearchData::SELECT_SCROLL)?

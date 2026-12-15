@@ -28,6 +28,9 @@ impl Session {
         Ok(())
     }
 
+    /// Apply queued owned output at the old size before resizing the transport.
+    /// Later arrivals remain queued for the next owner turn.
+    /// Attached hosts must feed earlier output before calling this method.
     pub fn resize(
         &mut self,
         columns: u32,
@@ -40,6 +43,19 @@ impl Session {
             == (columns, rows, cell_width, cell_height)
         {
             return self.check_reply();
+        }
+        self.check_reply()?;
+        #[cfg(feature = "pty")]
+        {
+            // The sealed tail prevents later arrivals from extending this barrier.
+            let mut remaining = self.begin_tick();
+            while remaining != 0 {
+                let count = self.consume_output()?;
+                if count == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(count);
+            }
         }
         let live = self.is_alive();
         let resize_transport = |size: PtySize| -> io::Result<()> {
@@ -57,6 +73,10 @@ impl Session {
             }
         };
         resize_transport(size)?;
+        if live {
+            // Native resize can synchronously emit a size report.
+            self.effects.borrow_mut().stream.resize(size);
+        }
         if let Err(error) = self
             .terminal
             .resize(size.columns, size.rows, cell_width, cell_height)
@@ -65,7 +85,13 @@ impl Session {
             if let Err(rollback) = resize_transport(old) {
                 return Err(format!("{error}; restoring PTY size failed: {rollback}").into());
             }
+            if live {
+                self.effects.borrow_mut().stream.resize(old);
+            }
             return Err(error.into());
+        }
+        if !live {
+            self.effects.borrow_mut().stream.resize(size);
         }
         self.columns = columns;
         self.rows = rows;
@@ -92,11 +118,18 @@ impl Session {
         self.changed();
         self.refresh()?;
         let scheme = vt::color_scheme(&self.terminal);
-        if self.is_alive() && previous != scheme && self.terminal.mode(Mode::COLOR_SCHEME_REPORT)? {
+        if self.is_alive()
+            && self.reply_policy == crate::ReplyPolicy::Native
+            && previous != scheme
+            && self.terminal.mode(Mode::COLOR_SCHEME_REPORT)?
+        {
             if let Some(scheme) = scheme {
                 let mut bytes = [0; 16];
                 let size = scheme.encode(&mut bytes)?;
-                self.outbound.report(&bytes[..size])?;
+                let bytes = &bytes[..size];
+                if self.outbound.report(bytes)? {
+                    self.effects.borrow_mut().stream.reply(bytes);
+                }
             }
         }
         self.check_reply()

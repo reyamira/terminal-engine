@@ -157,7 +157,7 @@ impl ImportBuilder {
     ) -> Result<Self> {
         session_options.columns = size.columns;
         session_options.rows = size.rows;
-        let (mut session, skipped_bootstrap, initial_viewport_row) =
+        let (mut session, skipped_bootstrap, initial_viewport_row, initial_continuation) =
             if let Some(extension) = extension {
                 extension.size.validate()?;
                 if extension.size.columns != size.columns
@@ -172,7 +172,14 @@ impl ImportBuilder {
                 let snapshot = STANDARD
                     .decode(extension.snapshot)
                     .map_err(crate::Error::data)?;
-                let session = Session::restore(&snapshot, session_options)?;
+                let session = match &extension.continuation {
+                    Some(continuation) => Session::restore_with_continuation(
+                        &snapshot,
+                        continuation,
+                        session_options,
+                    )?,
+                    None => Session::restore(&snapshot, session_options)?,
+                };
                 let info = session.info();
                 if info.columns != size.columns
                     || info.rows != size.rows
@@ -187,11 +194,16 @@ impl ImportBuilder {
                     session,
                     extension.bootstrap_events,
                     extension.initial_viewport_row,
+                    extension.continuation,
                 )
             } else {
-                (Session::replay(session_options)?, 0, None)
+                (Session::replay(session_options)?, 0, None, None)
             };
         let snapshot = session.snapshot()?;
+        let continuation = Some(match initial_continuation {
+            Some(continuation) => continuation,
+            None => session.checkpoint_continuation()?,
+        });
         Ok(Self {
             session,
             options,
@@ -199,7 +211,7 @@ impl ImportBuilder {
             skipped_bootstrap,
             exit_code: None,
             recording: Recording {
-                version: 1,
+                version: 2,
                 size,
                 initial_viewport_row,
                 events: vec![RecordedEvent {
@@ -210,6 +222,7 @@ impl ImportBuilder {
                     at: Duration::ZERO,
                     event_index: 1,
                     snapshot,
+                    continuation,
                     exit_code: None,
                 }],
             },
@@ -260,6 +273,7 @@ impl ImportBuilder {
                 at,
                 event_index: self.recording.events.len(),
                 snapshot: self.session.snapshot()?,
+                continuation: Some(self.session.checkpoint_continuation()?),
                 exit_code: self.exit_code,
             });
         }

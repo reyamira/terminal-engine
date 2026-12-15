@@ -55,6 +55,7 @@ impl Recording {
                 size: self.size,
                 bootstrap_events: 1,
                 initial_viewport_row: self.initial_viewport_row,
+                continuation: self.checkpoints[0].continuation.clone(),
             })?;
         }
         write_json_line(writer, &header)?;

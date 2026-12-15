@@ -22,7 +22,15 @@ impl SchedulerWake {
             self.pending.store(false, Ordering::Release);
             return false;
         }
+        self.notify_owner();
         true
+    }
+
+    pub(super) fn notify_owner(&self) {
+        let callback = self.callback.lock().unwrap().clone();
+        if let Some(callback) = callback {
+            callback();
+        }
     }
 }
 
@@ -31,11 +39,26 @@ impl SessionWake {
     pub(super) fn notify(&self) {
         if self.active.load(Ordering::Acquire) && !self.pending.swap(true, Ordering::AcqRel) {
             let _ = self.sender.send(Wake::Session(self.id, self.token.clone()));
+            self.host.notify_owner();
         }
     }
 }
 
 impl Scheduler {
+    /// Notify an external event loop instead of requiring `wait`.
+    /// The callback can run on a producer thread and must not block.
+    /// It must schedule owner-thread service, not call the scheduler directly.
+    /// Existing ready work triggers the newly installed callback immediately.
+    /// Use `next_deadline` to arm host-owned animation and maintenance timers.
+    pub fn set_waker(&mut self, waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        *self.host.callback.lock().unwrap() = waker;
+        self.receive_ready();
+        self.queue_deadlines();
+        if !self.ready.is_empty() || self.host_ready {
+            self.host.notify_owner();
+        }
+    }
+
     /// Wait for PTY readiness, host requests, animation, or inactive compression.
     /// `None` waits indefinitely when no native work is scheduled. Returns false
     /// only when the caller's timeout expires without work. This does not parse.
@@ -94,6 +117,7 @@ impl Scheduler {
             sender: self.host.sender.clone(),
             pending: AtomicBool::new(true),
             active: AtomicBool::new(true),
+            host: self.host.clone(),
         })
     }
 
@@ -120,9 +144,11 @@ impl Scheduler {
         for _ in 0..256 {
             match self.receiver.try_recv() {
                 Ok(wake) => self.accept(wake),
-                Err(_) => break,
+                Err(_) => return,
             }
         }
+        // A full bookkeeping batch can hide a later live edge behind stale wakes.
+        self.host.notify_owner();
     }
 
     pub(super) fn queue_deadlines(&mut self) {

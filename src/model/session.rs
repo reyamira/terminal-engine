@@ -30,6 +30,53 @@ fn default_image_storage_limit() -> u64 {
     DEFAULT_IMAGE_STORAGE_LIMIT
 }
 
+/// Identity advertised to child processes and native terminal queries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct TerminalIdentity {
+    pub term_program: String,
+    pub term_program_version: String,
+    pub enquiry: String,
+    pub xtversion: String,
+}
+
+impl Default for TerminalIdentity {
+    fn default() -> Self {
+        Self {
+            term_program: "terminal-engine".into(),
+            term_program_version: env!("CARGO_PKG_VERSION").into(),
+            enquiry: "terminal-engine".into(),
+            xtversion: concat!("terminal-engine ", env!("CARGO_PKG_VERSION")).into(),
+        }
+    }
+}
+
+/// Shell marker retention. Command and error text require explicit opt-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticCapture {
+    /// Ignore shell markers in engine events and terminal intelligence.
+    Disabled,
+    #[default]
+    /// Retain shell phases, exit codes, and payload-presence flags only.
+    Metadata,
+    /// Also retain command and error payloads as lossless JSON byte arrays.
+    Full,
+}
+
+/// Exactly one party owns terminal replies; explicit user input is independent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyPolicy {
+    #[default]
+    Native,
+    HostManaged,
+    Disabled,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionOptions {
@@ -39,6 +86,12 @@ pub struct SessionOptions {
     pub shell_integration: bool,
     #[serde(default)]
     pub theme: Theme,
+    #[serde(default)]
+    pub identity: TerminalIdentity,
+    #[serde(default)]
+    pub semantic_capture: SemanticCapture,
+    #[serde(default)]
+    pub reply_policy: ReplyPolicy,
     pub columns: u32,
     pub rows: u32,
     pub cell_width: u32,
@@ -77,6 +130,9 @@ impl Default for SessionOptions {
             cwd: None,
             shell_integration: true,
             theme: Theme::default(),
+            identity: TerminalIdentity::default(),
+            semantic_capture: SemanticCapture::default(),
+            reply_policy: ReplyPolicy::default(),
             columns: 80,
             rows: 24,
             cell_width: 10,

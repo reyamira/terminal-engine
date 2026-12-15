@@ -1,5 +1,6 @@
 mod gesture;
 mod keyboard;
+mod modes;
 mod mouse;
 
 use super::Session;
@@ -9,6 +10,10 @@ use libghostty_vt::{mode::Mode, terminal::ScrollViewport};
 impl Session {
     pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
         self.outbound.submit(bytes)?;
+        self.effects
+            .borrow_mut()
+            .stream
+            .input(crate::stream::InputOrigin::Raw, bytes);
         #[cfg(feature = "recording")]
         self.record_input(bytes);
         if !bytes.is_empty() {
@@ -78,6 +83,15 @@ impl Session {
         };
         let mut bytes = [0; 8];
         let size = event.encode(&mut bytes)?;
-        self.outbound.report(&bytes[..size])
+        if self.outbound.report(&bytes[..size])? {
+            self.effects
+                .borrow_mut()
+                .stream
+                .input(crate::stream::InputOrigin::Focus, &bytes[..size]);
+        }
+        self.check_reply()
     }
 }
+
+#[cfg(test)]
+mod tests;

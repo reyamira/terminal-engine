@@ -24,7 +24,10 @@ impl Checkpoint {
         let snapshot = session
             .snapshot()
             .map_err(|e| Error::new(ErrorKind::NativeSnapshot, e.to_string()))?;
-        Self::encode(&snapshot, metadata, base, options)
+        let continuation = session
+            .checkpoint_continuation()
+            .map_err(|e| Error::new(ErrorKind::InvalidEnvelope, e.to_string()))?;
+        Self::encode_with_continuation(&snapshot, Some(continuation), metadata, base, options)
     }
 
     /// Wrap a trusted native snapshot. Native validity is checked when restoring it.
@@ -34,6 +37,22 @@ impl Checkpoint {
         base: Option<&RecoveredSnapshot>,
         options: &Options,
     ) -> Result<Self> {
+        Self::encode_with_continuation(snapshot, None, metadata, base, options)
+    }
+
+    /// Wrap native bytes and their matching continuation. Opaque replay state remains host-owned.
+    pub fn encode_with_continuation(
+        snapshot: &[u8],
+        continuation: Option<crate::CheckpointContinuation>,
+        metadata: Metadata,
+        base: Option<&RecoveredSnapshot>,
+        options: &Options,
+    ) -> Result<Self> {
+        if let Some(continuation) = &continuation {
+            continuation
+                .validate()
+                .map_err(|e| Error::new(ErrorKind::InvalidEnvelope, e.to_string()))?;
+        }
         check_limit(
             snapshot.len(),
             options.limits.max_snapshot_bytes,
@@ -82,6 +101,7 @@ impl Checkpoint {
             encoding,
             depth,
             snapshot_digest: hash(snapshot),
+            continuation,
         };
         envelope::encode(header, payload, snapshot.len(), &options.limits)
     }

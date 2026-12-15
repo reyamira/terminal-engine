@@ -11,14 +11,16 @@ use std::{
 const CHUNK_BYTES: usize = 64 * 1024;
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
-struct Chunk {
-    bytes: Vec<u8>,
-    used: usize,
+pub(crate) struct Chunk {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) used: usize,
+    // Preserve the read boundaries even when the worker coalesces short reads.
+    pub(crate) reads: Vec<(usize, Instant)>,
 }
 
 struct Queue {
     ready: VecDeque<Chunk>,
-    spare: Vec<Vec<u8>>,
+    spare: Vec<Chunk>,
     bytes: usize,
     target: usize,
     max_bytes: Option<usize>,
@@ -31,6 +33,7 @@ struct Queue {
     closed: bool,
     waker: Option<Waker>,
     wake_pending: bool,
+    delivery: Option<u64>,
 }
 
 impl Queue {
@@ -77,6 +80,7 @@ impl Output {
                 closed: false,
                 waker: None,
                 wake_pending: false,
+                delivery: None,
             }),
             capacity: Notification::new()?,
         })))
@@ -93,6 +97,26 @@ impl Output {
         // Publishing the callback and checking readiness share the producer lock.
         if ready {
             waker();
+        }
+    }
+
+    pub(super) fn take_delivery(&self, enabled: bool) -> u64 {
+        let mut queue = self.0.queue.lock().unwrap();
+        std::mem::replace(&mut queue.delivery, enabled.then_some(0)).unwrap_or_default()
+    }
+
+    pub(super) fn delivered(&self, bytes: usize) {
+        let notify = {
+            let mut queue = self.0.queue.lock().unwrap();
+            let Some(count) = &mut queue.delivery else {
+                return;
+            };
+            let first = *count == 0;
+            *count += bytes as u64;
+            first
+        };
+        if notify {
+            self.wake();
         }
     }
 
@@ -178,18 +202,15 @@ impl Output {
 
     pub(super) fn stats(&self) -> crate::session::resources::OutputBufferStats {
         let queue = self.0.queue.lock().unwrap();
-        let allocated_buffer_bytes = queue
-            .ready
-            .iter()
-            .fold(0usize, |sum, chunk| {
-                sum.saturating_add(chunk.bytes.capacity())
-            })
-            .saturating_add(
-                queue
-                    .spare
-                    .iter()
-                    .fold(0usize, |sum, bytes| sum.saturating_add(bytes.capacity())),
-            );
+        let allocated_buffer_bytes =
+            queue
+                .ready
+                .iter()
+                .chain(&queue.spare)
+                .fold(0usize, |sum, chunk| {
+                    sum.saturating_add(chunk.bytes.capacity())
+                        .saturating_add(chunk.reads.capacity() * size_of::<(usize, Instant)>())
+                });
         crate::session::resources::OutputBufferStats {
             queued_bytes: queue.bytes,
             target_bytes: queue.target,
@@ -206,7 +227,7 @@ impl Output {
         }
     }
 
-    pub(super) fn take(&self) -> Option<(Vec<u8>, usize)> {
+    pub(super) fn take(&self) -> Option<Chunk> {
         let mut queue = self.0.queue.lock().unwrap();
         let chunk = queue.ready.pop_front()?;
         let was_full = queue.bytes >= queue.target;
@@ -218,13 +239,19 @@ impl Output {
         if was_full && queue.bytes < queue.target {
             self.0.capacity.notify();
         }
-        Some((chunk.bytes, chunk.used))
+        Some(chunk)
     }
 
-    pub(super) fn recycle(&self, bytes: Vec<u8>) {
+    pub(super) fn recycle(&self, mut chunk: Chunk) {
+        chunk.used = 0;
+        chunk.reads.clear();
+        // Do not retain a large timestamp allocation after unusually fragmented output.
+        if chunk.reads.capacity() * size_of::<(usize, Instant)>() > CHUNK_BYTES {
+            chunk.reads = Vec::new();
+        }
         let mut queue = self.0.queue.lock().unwrap();
         if queue.spare.len() <= queue.target / CHUNK_BYTES {
-            queue.spare.push(bytes);
+            queue.spare.push(chunk);
         }
     }
     pub(super) fn can_read(&self) -> bool {
@@ -246,8 +273,12 @@ impl Output {
                 .back()
                 .is_none_or(|chunk| chunk.used == chunk.bytes.len());
         if new {
-            let bytes = queue.spare.pop().unwrap_or_else(|| vec![0; CHUNK_BYTES]);
-            queue.ready.push_back(Chunk { bytes, used: 0 });
+            let chunk = queue.spare.pop().unwrap_or_else(|| Chunk {
+                bytes: vec![0; CHUNK_BYTES],
+                used: 0,
+                reads: Vec::new(),
+            });
+            queue.ready.push_back(chunk);
             queue.sealed = false;
         }
         let chunk = queue.ready.back_mut().unwrap();
@@ -256,6 +287,7 @@ impl Output {
         let waker = match &result {
             Ok(count) if *count != 0 => {
                 chunk.used += *count;
+                chunk.reads.push((chunk.used, Instant::now()));
                 let empty = queue.bytes == 0;
                 queue.produced = queue.produced.saturating_add(*count);
                 queue.bytes += *count;
@@ -266,7 +298,7 @@ impl Output {
             _ => {
                 if new {
                     let chunk = queue.ready.pop_back().unwrap();
-                    queue.spare.push(chunk.bytes);
+                    queue.spare.push(chunk);
                     queue.sealed = true;
                 }
                 None
@@ -321,9 +353,9 @@ mod tests {
         assert_eq!(stats.backpressure_events, 1);
         let mut ready = [PollFd::new(output.as_fd(), PollFlags::POLLIN)];
         assert_eq!(poll(&mut ready, PollTimeout::ZERO).unwrap(), 0);
-        let (buffer, used) = output.take().unwrap();
-        assert_eq!(&buffer[..used], b"abc");
-        output.recycle(buffer);
+        let chunk = output.take().unwrap();
+        assert_eq!(&chunk.bytes[..chunk.used], b"abc");
+        output.recycle(chunk);
         assert_eq!(poll(&mut ready, PollTimeout::ZERO).unwrap(), 1);
         output.drain_notification().unwrap();
         assert_eq!(poll(&mut ready, PollTimeout::ZERO).unwrap(), 0);

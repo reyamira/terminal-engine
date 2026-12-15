@@ -62,6 +62,7 @@ fn prompt_exit_focus_and_reset_have_separate_lifecycles() {
         &mut terminal,
         &effects,
         Rc::new(crate::transport::Outbound::Replay),
+        &options,
     )
     .unwrap();
     terminal.vt_write(b"\x1b]7501;state=working:id=w\x07\x1b]7501;state=error:id=e\x07");

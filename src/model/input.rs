@@ -1,6 +1,81 @@
 pub use libghostty_vt::key::Key as PhysicalKey;
 use serde::{Deserialize, Serialize};
 
+/// Application-negotiated input state, independent of host encoder overrides.
+/// Mouse flags are individual DEC modes, not an inferred encoder precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct InputModes {
+    pub cursor_keys: bool,
+    pub keypad_keys: bool,
+    pub backarrow_key: bool,
+    pub numlock_keypad: bool,
+    pub alt_esc_prefix: bool,
+    pub alt_sends_esc: bool,
+    pub x10_mouse: bool,
+    pub normal_mouse: bool,
+    pub button_mouse: bool,
+    pub any_mouse: bool,
+    /// Whether Ghostty currently has any mouse tracking mode enabled.
+    pub mouse_tracking: bool,
+    pub utf8_mouse: bool,
+    pub sgr_mouse: bool,
+    pub urxvt_mouse: bool,
+    pub sgr_pixels_mouse: bool,
+    pub focus_events: bool,
+    pub bracketed_paste: bool,
+    /// The negotiated mode, even on the primary screen.
+    pub alternate_scroll: bool,
+    /// The active screen, not the value of an individual screen-switch mode.
+    pub alternate_screen: bool,
+    pub kitty_keyboard: KittyKeyboardFlags,
+    pub cursor: InputCursor,
+}
+
+/// Cursor metadata in the active terminal area, independent of viewport scrolling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct InputCursor {
+    /// Zero-based active-area column.
+    pub column: u16,
+    /// Zero-based active-area row.
+    pub row: u16,
+    /// Application visibility, before viewport clipping or host focus policy.
+    pub visible: bool,
+    pub blinking: bool,
+    pub pending_wrap: bool,
+    /// False when semantic prompt metadata is absent or the alternate screen is active.
+    pub at_prompt: bool,
+}
+
+/// Kitty keyboard protocol flags. Unknown bits remain available through [`Self::bits`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct KittyKeyboardFlags(u8);
+
+impl KittyKeyboardFlags {
+    pub const DISABLED: Self = Self(0);
+    pub const DISAMBIGUATE: Self = Self(1);
+    pub const REPORT_EVENTS: Self = Self(2);
+    pub const REPORT_ALTERNATES: Self = Self(4);
+    pub const REPORT_ALL: Self = Self(8);
+    pub const REPORT_ASSOCIATED: Self = Self(16);
+    pub const ALL: Self = Self(31);
+
+    pub const fn from_bits_retain(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn contains(self, flags: Self) -> bool {
+        self.0 & flags.0 == flags.0
+    }
+}
+
 /// Host encoder options, applied after the application's negotiated modes.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

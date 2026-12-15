@@ -48,9 +48,9 @@ impl Replica {
             &snapshot,
             source.kitty_image_storage_limit()?,
             Some(source.continuation_max_bytes()?),
+            source.scrollback_max_bytes()?,
+            source.scrollback_max_lines()?,
         )?;
-        terminal.set_scrollback_max_bytes(source.scrollback_max_bytes()?)?;
-        terminal.set_scrollback_max_lines(source.scrollback_max_lines()?)?;
         terminal.set_kitty_image_from_file_allowed(false)?;
         terminal.set_kitty_image_temp_file_dir(None)?;
         terminal.set_kitty_image_from_shared_mem_allowed(false)?;

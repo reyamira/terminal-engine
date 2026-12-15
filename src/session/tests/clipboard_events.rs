@@ -38,6 +38,7 @@ fn clipboard_opt_out_denies_osc_without_disabling_explicit_paste_or_selection() 
             host: RefCell::new(Box::new(Capture(captured.clone()))),
             exit: std::cell::Cell::new(None),
         }),
+        &options,
     )
     .unwrap();
     terminal.vt_write(concat!(
@@ -191,6 +192,7 @@ fn explicit_paste_rejects_reader_triggered_exit_without_discarding_input_as_a_re
             &mut terminal,
             &effects,
             Rc::new(Outbound::Owned(tx, exit.clone())),
+            &options,
         )
         .unwrap();
         terminal.set_mode(Mode::BRACKETED_PASTE, bracketed).unwrap();

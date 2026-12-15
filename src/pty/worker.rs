@@ -104,6 +104,7 @@ pub(super) fn io_loop(
                         break;
                     }
                     Ok(count) => {
+                        reads.delivered(count);
                         write_offset += count;
                         if write_offset == bytes.len() {
                             writes.recycle(pending_write.take().unwrap());

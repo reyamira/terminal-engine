@@ -136,7 +136,7 @@ fn corruption_versions_and_native_mismatch_fail_before_restore() {
         ErrorKind::Integrity
     );
     let mut version = checkpoint.as_bytes().to_vec();
-    version[8..10].copy_from_slice(&2u16.to_le_bytes());
+    version[8..10].copy_from_slice(&(VERSION + 1).to_le_bytes());
     assert_eq!(
         RecoveredSnapshot::decode(&version, None, &options.limits)
             .unwrap_err()
@@ -358,4 +358,55 @@ fn retention_preserves_dependency_closure_and_honors_hard_budgets() {
             .remove,
         [catalog[1].digest]
     );
+}
+
+#[test]
+fn extension_continuation_and_opaque_host_state_roundtrip_without_live_claims() {
+    let mut source = Session::replay(SessionOptions::default()).unwrap();
+    source
+        .feed(b"\x1b]3008;start=prior;type=remote\x07")
+        .unwrap();
+    source.feed(b"\x1b]26;CodeAgent=codex\x1b").unwrap();
+    let continuation = source
+        .checkpoint_continuation()
+        .unwrap()
+        .with_replay_state(b"host-offset-17".to_vec())
+        .unwrap();
+    let checkpoint = Checkpoint::encode_with_continuation(
+        &source.snapshot().unwrap(),
+        Some(continuation.clone()),
+        Metadata::capture(&source, 0),
+        None,
+        &Options::default(),
+    )
+    .unwrap();
+    let recovered =
+        RecoveredSnapshot::decode(checkpoint.as_bytes(), None, &Limits::default()).unwrap();
+    let state = recovered.continuation().unwrap();
+    assert_eq!(state.replay_state(), b"host-offset-17");
+    assert_eq!(state.applied_bytes(), continuation.applied_bytes());
+    let mut restored = recovered.restore(SessionOptions::default()).unwrap();
+    assert!(restored.intelligence().contexts.is_empty());
+    assert!(restored.intelligence().agent.is_none());
+    restored.feed(b"\\").unwrap();
+    assert_eq!(restored.intelligence().agent.unwrap().code_agent, "codex");
+}
+
+#[test]
+fn legacy_envelopes_without_continuation_remain_readable() {
+    let checkpoint = Checkpoint::encode(
+        b"legacy native bytes",
+        metadata(),
+        None,
+        &Options::default(),
+    )
+    .unwrap();
+    let mut bytes = checkpoint.into_bytes();
+    bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+    let digest_start = bytes.len() - DIGEST_LEN;
+    let digest = hash(&bytes[..digest_start]);
+    bytes[digest_start..].copy_from_slice(&digest);
+    let recovered = RecoveredSnapshot::decode(&bytes, None, &Limits::default()).unwrap();
+    assert!(recovered.continuation().is_none());
+    assert_eq!(recovered.native_snapshot(), b"legacy native bytes");
 }

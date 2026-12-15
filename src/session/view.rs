@@ -12,6 +12,12 @@ use std::{
 };
 
 mod replica;
+mod review;
+
+pub use review::{
+    ReviewCell, ReviewPoint, ReviewRow, ReviewSearch, ReviewSearchProgress, ReviewSelection,
+    ReviewSnapshot,
+};
 
 use replica::Replica;
 pub(crate) use replica::ViewFeed;
@@ -31,6 +37,8 @@ pub(crate) use replica::ViewFeed;
 pub struct View {
     id: SessionId,
     source: SessionId,
+    // Tracked references and the review search must drop before their replica.
+    review: Option<review::ReviewState>,
     replica: Rc<RefCell<Replica>>,
     subscriptions: Weak<RefCell<Vec<Weak<RefCell<Replica>>>>>,
     frame_capacity: Rc<Cell<usize>>,
@@ -61,6 +69,7 @@ impl View {
         Ok(Self {
             id: SessionId(uuid::Uuid::new_v4()),
             source: session.id(),
+            review: None,
             replica,
             subscriptions,
             frame_capacity,

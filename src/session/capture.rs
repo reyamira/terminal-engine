@@ -24,8 +24,13 @@ impl Session {
                     .map_err(|_| "viewport offset exceeds native range")?,
             )
         };
-        let mut recorder =
-            SessionRecorder::new(self.snapshot()?, size, options, initial_viewport_row)?;
+        let mut recorder = SessionRecorder::new(
+            self.snapshot()?,
+            Some(self.checkpoint_continuation()?),
+            size,
+            options,
+            initial_viewport_row,
+        )?;
         if let Some(code) = self.exit_code {
             recorder.exited(code);
         }
@@ -59,14 +64,17 @@ impl Session {
         }
         // A checkpoint is a seek accelerator. A failed snapshot must never
         // interrupt an already accepted output stream or cause a duplicate write.
-        match self.snapshot() {
-            Ok(snapshot) => self
+        let checkpoint = self
+            .snapshot()
+            .and_then(|snapshot| Ok((snapshot, self.checkpoint_continuation()?)));
+        match checkpoint {
+            Ok((snapshot, continuation)) => self
                 .effects
                 .borrow_mut()
                 .recording
                 .as_mut()
                 .unwrap()
-                .checkpoint(snapshot),
+                .checkpoint(snapshot, continuation),
             Err(error) => self.recording_error(error.to_string()),
         }
     }

@@ -1,6 +1,8 @@
 #[cfg(feature = "recording")]
 mod capture;
 pub(crate) mod commands;
+mod continuation;
+pub use continuation::CheckpointContinuation;
 mod input;
 mod inspection;
 mod launch;
@@ -8,6 +10,7 @@ mod lifecycle;
 mod render;
 pub(crate) mod resources;
 mod selection;
+mod stream;
 pub(crate) mod view;
 use crate::Event as IntelligenceEvent;
 #[cfg(feature = "pty")]
@@ -54,6 +57,7 @@ pub struct Session {
     resources: resources::ResourceCounters,
     views: view::ViewFeed,
     outbound: Rc<Outbound>,
+    reply_policy: crate::ReplyPolicy,
     terminal: Terminal<'static, 'static>,
     native_render: RenderState<'static>,
     renderer: vt::Renderer,
@@ -99,6 +103,11 @@ impl Session {
         self.id
     }
 
+    /// The observed process outcome. Output may still be pending after termination.
+    pub fn termination(&self) -> Option<crate::ProcessTermination> {
+        self.outbound.termination()
+    }
+
     pub fn mode(&self) -> SessionMode {
         match &*self.outbound {
             #[cfg(feature = "pty")]
@@ -111,9 +120,16 @@ impl Session {
     fn check_reply(&self) -> Result<()> {
         #[cfg(feature = "pty")]
         if let Some(pty) = &self.pty {
+            if self.effects.borrow().stream.tracks_delivery() {
+                self.effects
+                    .borrow_mut()
+                    .stream
+                    .delivered(pty.take_delivery(true));
+            }
             pty.check_error()?;
         }
         self.effects.borrow().check_error()?;
+        self.effects.borrow_mut().stream.check()?;
         match self.effects.borrow_mut().reply_error.take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -136,9 +152,20 @@ impl Session {
         if self.animation_due.is_some_and(|due| now >= due) {
             self.pending = true;
         }
-        let exit = self.outbound.exit_code();
+        let termination = self.termination();
+        let exit = termination.map(crate::ProcessTermination::exit_code);
         let exit_changed = exit != self.exit_code;
+        if exit_changed && let Some(status) = termination {
+            self.effects.borrow_mut().stream.exit(status);
+        }
+        if self.effects.borrow().stream.active()
+            && self.mode() != SessionMode::Replay
+            && self.output_drained()
+        {
+            self.effects.borrow_mut().stream.drained();
+        }
         if !self.pending && !exit_changed {
+            self.effects.borrow_mut().stream.check()?;
             return Ok(false);
         }
         // Output can arrive after the exit notification. Apply the boundary again
@@ -157,7 +184,7 @@ impl Session {
             }
             self.effects
                 .borrow_mut()
-                .push("exit", json!({"exit_code":exit}));
+                .push("exit", json!({"exit_code":exit, "termination":termination}));
         }
         self.animation_due = self.terminal.kitty_graphics()?.tick_animation(now)?;
         let title = self.terminal.title()?;
@@ -194,6 +221,7 @@ impl Session {
         )?;
         self.force_frame = false;
         self.pending = false;
+        self.effects.borrow_mut().stream.check()?;
         Ok(true)
     }
 

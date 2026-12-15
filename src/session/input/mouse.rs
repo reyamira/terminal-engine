@@ -37,16 +37,36 @@ impl Session {
     }
 
     pub fn mouse(&mut self, request: MouseInput) -> Result<()> {
+        self.mouse_with_budget(request, usize::MAX).map(|_| ())
+    }
+
+    /// Return None without submitting input or committing buttons when encoding exceeds the budget.
+    /// A rejection resets native motion deduplication so later real input cannot be suppressed.
+    pub(crate) fn mouse_with_budget(
+        &mut self,
+        request: MouseInput,
+        budget: usize,
+    ) -> Result<Option<usize>> {
         self.outbound.live()?;
         let buttons = self.prepare_mouse(request, self.mouse_buttons)?;
         self.encode_mouse()?;
+        let encoded_len = self.encoded.len();
+        if encoded_len > budget {
+            self.mouse_encoder.reset();
+            return Ok(None);
+        }
         if !self.encoded.is_empty() {
             self.outbound.submit(&self.encoded)?;
+            self.effects
+                .borrow_mut()
+                .stream
+                .input(crate::stream::InputOrigin::Mouse, &self.encoded);
             #[cfg(feature = "recording")]
             self.record_input(&self.encoded);
         }
         self.mouse_buttons = buttons;
-        Ok(())
+        self.check_reply()?;
+        Ok(Some(encoded_len))
     }
 
     /// Validate and encode a group before submitting it in order.
@@ -62,10 +82,14 @@ impl Session {
         }
         batch.rewind()?;
         self.outbound.submit_reader(&mut batch)?;
+        self.effects
+            .borrow_mut()
+            .stream
+            .batch(crate::stream::InputOrigin::Mouse, &mut batch);
         #[cfg(feature = "recording")]
         self.record_batch(&mut batch);
         self.mouse_buttons = buttons;
-        Ok(())
+        self.check_reply()
     }
 
     pub(in crate::session) fn prepare_mouse(

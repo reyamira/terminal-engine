@@ -41,6 +41,8 @@ pub(crate) fn decode_snapshot(
     bytes: &[u8],
     image_limit: u64,
     continuation_limit: Option<usize>,
+    scrollback_bytes: Option<usize>,
+    scrollback_lines: Option<usize>,
 ) -> Result<Terminal<'static, 'static>> {
     let mut decoder = Decoder::new_buf(bytes)?;
     decoder.set_retain_continuation(true)?;
@@ -49,7 +51,17 @@ pub(crate) fn decode_snapshot(
     }
     decoder.set_compress_history_enabled(true)?;
     decoder.set_kitty_image_storage_limit(image_limit)?;
-    Ok(decoder.decode()?)
+    // The wire format uses MAX for an unspecified limit. One-shot decoding
+    // can prune history to Ghostty's default before host policy takes effect.
+    let mut restore = decoder.ready()?;
+    restore
+        .terminal_mut()
+        .set_scrollback_max_bytes(Some(scrollback_bytes.unwrap_or(usize::MAX)))?;
+    restore
+        .terminal_mut()
+        .set_scrollback_max_lines(scrollback_lines)?;
+    while restore.next()?.is_some() {}
+    Ok(restore.into_terminal())
 }
 
 pub(crate) fn apply_limits(

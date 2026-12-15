@@ -1,0 +1,133 @@
+use super::*;
+use crate::SessionOptions;
+
+#[test]
+fn host_mutations_remain_visible_in_updates() {
+    let mut session = Session::replay(SessionOptions::default()).unwrap();
+    session.feed(b"\x1b[?25l").unwrap();
+    let mut service = SessionService::default();
+    assert!(service.service([&mut session])[0].changed);
+    assert!(!service.service([&mut session])[0].changed);
+    session.feed(b"host-marker").unwrap();
+    let updates = service.service([&mut session]);
+    assert!(updates[0].changed);
+    assert_eq!(updates[0].revision, session.revision());
+}
+
+#[cfg(feature = "pty")]
+fn finished_session(marker: &str) -> Session {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", "printf '\x1b[?25l%s' \"$1\"; exit 7", "test", marker]);
+    let mut session = Session::spawn_command(SessionOptions::default(), command).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    session.set_waker(Arc::new(move || {
+        let _ = sender.send(());
+    }));
+    let limit = Instant::now() + Duration::from_secs(2);
+    while session.is_alive() || session.pending_output_bytes() < b"\x1b[?25l".len() + marker.len() {
+        receiver
+            .recv_timeout(limit.saturating_duration_since(Instant::now()))
+            .unwrap();
+    }
+    assert!(session.pending_output_bytes() > 0);
+    session
+}
+
+#[cfg(feature = "pty")]
+#[test]
+fn host_interrupt_finishes_healthy_sessions_and_rearms_backlog() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut first = finished_session("first");
+    let mut second = finished_session("second");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let notify = wakes.clone();
+    let mut service = SessionService::default();
+    service.set_waker(Arc::new(move || {
+        notify.fetch_add(1, Ordering::Relaxed);
+    }));
+    let mut checks = 0;
+    let mut before_rearm = 0;
+    let updates =
+        service.service_while([&mut first, &mut second], ServiceBudget::default(), || {
+            checks += 1;
+            if checks == 2 {
+                before_rearm = wakes.load(Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        });
+    assert!(updates[0].bytes_consumed > 0);
+    assert_eq!(updates[1].bytes_consumed, 0);
+    assert!(
+        updates
+            .iter()
+            .all(|update| !update.alive && update.error.is_none())
+    );
+    assert_eq!(first.info().exit_code, Some(7));
+    assert_eq!(second.info().exit_code, Some(7));
+    assert!(wakes.load(Ordering::Relaxed) > before_rearm);
+    let updates = service.service([&mut first, &mut second]);
+    assert!(updates.iter().all(|update| update.error.is_none()));
+    assert_eq!(first.pending_output_bytes(), 0);
+    assert_eq!(second.pending_output_bytes(), 0);
+}
+
+#[cfg(feature = "pty")]
+#[test]
+fn scheduler_global_byte_budget_rotates_between_owner_turns() {
+    let mut scheduler = Scheduler::default();
+    let first = scheduler.insert(finished_session("first")).unwrap();
+    let second = scheduler.insert(finished_session("second")).unwrap();
+    let budget = ServiceBudget {
+        bytes: Some(1),
+        deadline: None,
+    };
+    let updates = scheduler.service_while(budget, || false);
+    assert!(
+        updates
+            .iter()
+            .find(|update| update.id == first)
+            .unwrap()
+            .bytes_consumed
+            > 0
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .find(|update| update.id == second)
+            .unwrap()
+            .bytes_consumed,
+        0
+    );
+    // The unserved session must go first, although the first buffer exceeded one byte.
+    let updates = scheduler.service_while(budget, || false);
+    assert_eq!(updates[0].id, second);
+    assert_eq!(scheduler.session(second).unwrap().pending_output_bytes(), 0);
+    assert!(updates[0].bytes_consumed > 0);
+}
+
+#[cfg(feature = "pty")]
+#[test]
+fn expired_deadline_and_zero_bytes_still_finish_exit() {
+    let mut session = finished_session("pending");
+    let pending = session.pending_output_bytes();
+    let mut service = SessionService::default();
+    let updates = service.service_until([&mut session], Some(Instant::now()));
+    assert_eq!(updates[0].bytes_consumed, 0);
+    assert!(!updates[0].alive);
+    assert!(!updates[0].output_drained);
+    assert_eq!(session.info().exit_code, Some(7));
+    let updates = service.service_while(
+        [&mut session],
+        ServiceBudget {
+            bytes: Some(0),
+            deadline: None,
+        },
+        || false,
+    );
+    assert_eq!(updates[0].bytes_consumed, 0);
+    assert_eq!(session.pending_output_bytes(), pending);
+    service.service([&mut session]);
+    assert_eq!(session.pending_output_bytes(), 0);
+}

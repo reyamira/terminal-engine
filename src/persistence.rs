@@ -19,7 +19,7 @@ pub use recovery::{Recovery, RecoveryDiagnostic, recover};
 pub use retention::{Retention, RetentionPlan};
 
 const MAGIC: &[u8; 8] = b"TERMCP01";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const PREFIX_LEN: usize = 30;
 const DIGEST_LEN: usize = 32;
 
@@ -187,6 +187,8 @@ struct EnvelopeMetadata {
     encoding: CheckpointEncoding,
     depth: u32,
     snapshot_digest: CheckpointDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<crate::CheckpointContinuation>,
 }
 
 /// A catalog entry. Retention plans require entries in oldest-to-newest order.
@@ -215,6 +217,7 @@ pub struct RecoveredSnapshot {
     native: SnapshotNativeCompatibility,
     metadata: Metadata,
     descriptor: CheckpointDescriptor,
+    continuation: Option<crate::CheckpointContinuation>,
 }
 
 fn hash(bytes: &[u8]) -> CheckpointDigest {

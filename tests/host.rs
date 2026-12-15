@@ -1,4 +1,6 @@
 //! Boundary contracts for hosts that already own their PTY or remote transport.
+#[path = "host/stream.rs"]
+mod stream;
 use std::{
     cell::RefCell,
     io::{self, Write},
@@ -162,4 +164,47 @@ fn rejected_resize_and_snapshot_cannot_transfer_process_ownership() {
     session.resize(26, 4, 10, 12).unwrap();
     assert_eq!(host.sizes.borrow().last().unwrap().columns, 25);
     assert!(host.bytes.borrow().is_empty());
+}
+
+#[test]
+fn attached_termination_preserves_status_and_seals_the_transport() {
+    use terminal_engine::ProcessTermination;
+
+    for termination in [
+        ProcessTermination::Exited { code: -1 },
+        ProcessTermination::Exited { code: 255 },
+        ProcessTermination::Signaled {
+            signal: 11,
+            core_dumped: true,
+        },
+        ProcessTermination::WaitFailed { errno: Some(10) },
+        ProcessTermination::WaitFailed { errno: None },
+    ] {
+        let host = Host::default();
+        let mut session = Session::attach(SessionOptions::default(), host.clone()).unwrap();
+        assert_eq!(session.termination(), None);
+        session.feed(b"final output").unwrap();
+        session
+            .finish_attached_with_termination(termination)
+            .unwrap();
+        assert_eq!(session.termination(), Some(termination));
+        assert_eq!(session.info().exit_code, Some(termination.exit_code()));
+        assert_eq!(
+            session.intelligence().process.unwrap().exit_code,
+            termination.exit_code()
+        );
+        assert!(!session.is_alive());
+        assert!(session.output_drained());
+        assert!(
+            session
+                .read("screen", "plain")
+                .unwrap()
+                .contains("final output")
+        );
+        assert!(session.feed(b"late output").is_err());
+        assert!(session.send(b"late input").is_err());
+        assert!(host.bytes.borrow().is_empty());
+        assert!(session.finish_attached(0).is_err());
+        assert_eq!(session.termination(), Some(termination));
+    }
 }

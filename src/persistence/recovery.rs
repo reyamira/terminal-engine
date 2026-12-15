@@ -135,6 +135,7 @@ impl RecoveredSnapshot {
             native: header.native,
             metadata: header.session,
             descriptor,
+            continuation: header.continuation,
         })
     }
 
@@ -148,11 +149,20 @@ impl RecoveredSnapshot {
         &self.snapshot
     }
 
+    pub fn continuation(&self) -> Option<&crate::CheckpointContinuation> {
+        self.continuation.as_ref()
+    }
+
     /// Apply current host policy. Historical metadata never restores permissions,
     /// process ownership, PID, live intelligence, or the original session identity.
     pub fn restore(&self, options: SessionOptions) -> Result<Session> {
-        Session::restore(&self.snapshot, options)
-            .map_err(|e| Error::new(ErrorKind::NativeSnapshot, e.to_string()))
+        let restored = match &self.continuation {
+            Some(continuation) => {
+                Session::restore_with_continuation(&self.snapshot, continuation, options)
+            }
+            None => Session::restore(&self.snapshot, options),
+        };
+        restored.map_err(|e| Error::new(ErrorKind::NativeSnapshot, e.to_string()))
     }
 }
 

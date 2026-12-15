@@ -23,6 +23,7 @@ fn size() -> PtySize {
 fn recorder(session: &mut Session, record_input: bool) -> SessionRecorder {
     SessionRecorder::new(
         session.snapshot().unwrap(),
+        Some(session.checkpoint_continuation().unwrap()),
         size(),
         Options {
             record_input,
@@ -78,7 +79,10 @@ fn playback_seeks_across_native_parser_checkpoint_resize_input_and_exit() {
     let mut recorder = recorder(&mut session, true);
     session.feed(b"\x1b[3").unwrap();
     recorder.output(b"\x1b[3");
-    recorder.checkpoint(session.snapshot().unwrap());
+    recorder.checkpoint(
+        session.snapshot().unwrap(),
+        session.checkpoint_continuation().unwrap(),
+    );
     session.feed(b"1mRED").unwrap();
     recorder.output(b"1mRED");
     session.resize(12, 4, 8, 16).unwrap();
@@ -411,5 +415,157 @@ fn malformed_timelines_and_checkpoint_boundaries_return_errors() {
     let recording = recorder(&mut session, false).finish();
     let mut value = serde_json::to_value(&recording).unwrap();
     value["checkpoints"][0]["event_index"] = 0.into();
+    assert!(Recording::from_json(&serde_json::to_vec(&value).unwrap()).is_err());
+}
+
+#[test]
+fn recording_restores_initial_and_seek_extension_continuations() {
+    for report in [
+        b"\x1b]26;CodeAgent=codex\x1b".as_slice(),
+        b"\x1b]3008;start=work;type=app\x1b".as_slice(),
+    ] {
+        let mut source = Session::replay(options()).unwrap();
+        source.feed(report).unwrap();
+        source
+            .start_recording(Options {
+                checkpoint_interval: Duration::ZERO,
+                ..Options::default()
+            })
+            .unwrap();
+        source.feed(b"\\").unwrap();
+        source.feed(report).unwrap();
+        source.feed(b"\\").unwrap();
+        let mut recording = source.stop_recording().unwrap();
+        fixed_times(&mut recording);
+        let restored = Recording::from_json(&recording.to_json().unwrap()).unwrap();
+        let mut playback = Playback::new(restored, options()).unwrap();
+        assert!(playback.session().intelligence().contexts.is_empty());
+        assert!(playback.session().intelligence().agent.is_none());
+        playback.play();
+        playback.advance(Duration::from_secs(1)).unwrap();
+        if report.starts_with(b"\x1b]26;") {
+            assert_eq!(
+                playback.session().intelligence().agent.unwrap().code_agent,
+                "codex"
+            );
+        } else {
+            assert_eq!(playback.session().intelligence().contexts.len(), 1);
+        }
+        playback.seek(Duration::from_secs(2)).unwrap();
+        assert!(playback.session().intelligence().contexts.is_empty());
+        assert!(playback.session().intelligence().agent.is_none());
+        playback.seek(Duration::from_secs(3)).unwrap();
+        // Seek directly through the pending checkpoint, not the already-completed one.
+        playback.seek(Duration::from_secs(2)).unwrap();
+        playback.play();
+        playback.advance(Duration::from_secs(1)).unwrap();
+        if report.starts_with(b"\x1b]26;") {
+            assert_eq!(
+                playback.session().intelligence().agent.unwrap().code_agent,
+                "codex"
+            );
+        } else {
+            assert_eq!(playback.session().intelligence().contexts.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn legacy_recording_without_continuation_remains_readable() {
+    let mut source = Session::replay(options()).unwrap();
+    source.start_recording(Options::default()).unwrap();
+    source.feed(b"legacy").unwrap();
+    let recording = source.stop_recording().unwrap();
+    let mut value = serde_json::to_value(recording).unwrap();
+    value["version"] = serde_json::json!(1);
+    for checkpoint in value["checkpoints"].as_array_mut().unwrap() {
+        checkpoint.as_object_mut().unwrap().remove("continuation");
+    }
+    let recording = Recording::from_json(&serde_json::to_vec(&value).unwrap()).unwrap();
+    let mut playback = Playback::new(recording, options()).unwrap();
+    playback.seek(playback.duration()).unwrap();
+    assert_eq!(
+        playback.session().read("screen", "plain").unwrap(),
+        "legacy"
+    );
+}
+
+#[test]
+fn asciicast_continuation_requires_native_export_and_trusted_import() {
+    let mut source = Session::replay(options()).unwrap();
+    source.feed(b"\x1b]26;CodeAgent=codex\x1b").unwrap();
+    source.start_recording(Options::default()).unwrap();
+    let recording = source.stop_recording().unwrap();
+    for version in [AsciicastVersion::V2, AsciicastVersion::V3] {
+        let standard = recording
+            .to_asciicast_with_options(AsciicastExportOptions {
+                version,
+                ..AsciicastExportOptions::default()
+            })
+            .unwrap();
+        assert!(!standard.contains("continuation"));
+        let native = recording
+            .to_asciicast_with_options(AsciicastExportOptions {
+                version,
+                include_native_snapshot: true,
+                ..AsciicastExportOptions::default()
+            })
+            .unwrap();
+        let imported = Recording::from_asciicast_with_options(
+            native.as_bytes(),
+            options(),
+            AsciicastImportOptions {
+                trust_native_snapshot: true,
+                ..AsciicastImportOptions::default()
+            },
+        )
+        .unwrap();
+        let mut playback = Playback::new(imported, options()).unwrap();
+        assert!(playback.session().intelligence().agent.is_none());
+        playback.session_mut().feed(b"\\").unwrap();
+        assert_eq!(
+            playback.session().intelligence().agent.unwrap().code_agent,
+            "codex"
+        );
+        let imported = Recording::from_asciicast(native.as_bytes(), options()).unwrap();
+        let mut playback = Playback::new(imported, options()).unwrap();
+        playback.session_mut().feed(b"\\").unwrap();
+        assert!(playback.session().intelligence().agent.is_none());
+
+        let mut lines = native.lines();
+        let mut header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        header["terminal_engine"]
+            .as_object_mut()
+            .unwrap()
+            .remove("continuation");
+        let legacy = format!("{}\n{}\n", header, lines.collect::<Vec<_>>().join("\n"));
+        let imported = Recording::from_asciicast_with_options(
+            legacy.as_bytes(),
+            options(),
+            AsciicastImportOptions {
+                trust_native_snapshot: true,
+                ..AsciicastImportOptions::default()
+            },
+        )
+        .unwrap();
+        let mut playback = Playback::new(imported, options()).unwrap();
+        playback.session_mut().feed(b"\\").unwrap();
+        assert!(playback.session().intelligence().agent.is_none());
+    }
+}
+
+#[test]
+fn recording_rejects_checkpoint_watermark_that_skips_output() {
+    let mut source = Session::replay(options()).unwrap();
+    source
+        .start_recording(Options {
+            checkpoint_interval: Duration::ZERO,
+            ..Options::default()
+        })
+        .unwrap();
+    source.feed(b"one").unwrap();
+    let mut value = serde_json::to_value(source.stop_recording().unwrap()).unwrap();
+    let watermark = &mut value["checkpoints"][1]["continuation"]["applied_bytes"];
+    *watermark = serde_json::json!(watermark.as_u64().unwrap() + 1);
     assert!(Recording::from_json(&serde_json::to_vec(&value).unwrap()).is_err());
 }

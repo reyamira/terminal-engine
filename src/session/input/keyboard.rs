@@ -69,22 +69,40 @@ impl Session {
     }
 
     pub fn keyboard(&mut self, input: KeyInput) -> Result<()> {
+        self.keyboard_with_budget(input, usize::MAX).map(|_| ())
+    }
+
+    /// Return None without submitting input or changing preedit when encoding exceeds the budget.
+    pub(crate) fn keyboard_with_budget(
+        &mut self,
+        input: KeyInput,
+        budget: usize,
+    ) -> Result<Option<usize>> {
         self.outbound.live()?;
         let committed_text = !input.composing && !input.text.is_empty();
         let cancel = input.physical_key == PhysicalKey::Escape;
         let pressed = !matches!(input.action, KeyAction::Release);
         self.encode_key(input)?;
+        let encoded_len = self.encoded.len();
+        if encoded_len > budget {
+            return Ok(None);
+        }
         let has_output = !self.encoded.is_empty();
         // Legacy releases and modifier-only events can legitimately produce no bytes.
         if has_output {
             self.outbound.submit(&self.encoded)?;
+            self.effects
+                .borrow_mut()
+                .stream
+                .input(crate::stream::InputOrigin::Keyboard, &self.encoded);
             #[cfg(feature = "recording")]
             self.record_input(&self.encoded);
         }
         self.finish_keyboard(
             pressed && (cancel || (committed_text && has_output)),
             has_output,
-        )
+        )?;
+        Ok(Some(encoded_len))
     }
 
     /// Validate and encode a group before submitting it in order.
@@ -106,6 +124,10 @@ impl Session {
         batch.rewind()?;
         if has_output {
             self.outbound.submit_reader(&mut batch)?;
+            self.effects
+                .borrow_mut()
+                .stream
+                .batch(crate::stream::InputOrigin::Keyboard, &mut batch);
             #[cfg(feature = "recording")]
             self.record_batch(&mut batch);
         }

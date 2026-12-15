@@ -27,6 +27,7 @@ fn native_split_reports_deliver_all_fields_and_queries_use_the_pty() {
             tx,
             Arc::new(AtomicI32::new(-1)),
         )),
+        &options,
     )
     .unwrap();
     // Split inside the introducer, the base64 field and the ST terminator.

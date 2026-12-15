@@ -1,6 +1,6 @@
-use crate::Result;
 #[cfg(feature = "pty")]
 use crate::pty;
+use crate::{Result, termination::ProcessTermination};
 #[cfg(feature = "pty")]
 use std::sync::{
     Arc,
@@ -34,19 +34,23 @@ pub(crate) enum Outbound {
     Owned(pty::Input, Arc<AtomicI32>),
     Attached {
         host: RefCell<Box<dyn HostTransport>>,
-        exit: Cell<Option<i32>>,
+        exit: Cell<Option<ProcessTermination>>,
     },
     Replay,
 }
 
 impl Outbound {
-    pub fn exit_code(&self) -> Option<i32> {
+    pub fn termination(&self) -> Option<ProcessTermination> {
         match self {
             #[cfg(feature = "pty")]
-            Self::Owned(_, exit) => Some(exit.load(Ordering::Acquire)).filter(|code| *code != -1),
+            Self::Owned(_, exit) => ProcessTermination::decode(exit.load(Ordering::Acquire)),
             Self::Attached { exit, .. } => exit.get(),
             Self::Replay => None,
         }
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.termination().map(ProcessTermination::exit_code)
     }
 
     pub fn live(&self) -> Result<&Self> {
@@ -87,13 +91,14 @@ impl Outbound {
 
     /// Automatic reports from retained output have no recipient after exit.
     /// Explicit paste/input, by contrast, must report non-delivery.
-    pub fn report(&self, bytes: &[u8]) -> Result<()> {
+    /// Returns true only when the transport accepted the bytes.
+    pub fn report(&self, bytes: &[u8]) -> Result<bool> {
         if matches!(self, Self::Replay) || self.exit_code().is_some() {
-            return Ok(());
+            return Ok(false);
         }
         match self.submit(bytes) {
-            Err(_) if self.exit_code().is_some() => Ok(()),
-            result => result,
+            Err(_) if self.exit_code().is_some() => Ok(false),
+            result => result.map(|()| true),
         }
     }
 }

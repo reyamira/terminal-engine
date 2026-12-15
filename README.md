@@ -32,6 +32,33 @@ The default build enables `pty`, `png` and `schema`. Disable defaults to select 
 
 ### Capture and playback
 
+For incremental capture, install a `stream::Sink` with `Session::start_stream`.
+Its callback borrows the bytes synchronously. Do not block or re-enter the session.
+Raw output can include secrets. `stream::Options` disables client input and replies
+unless you enable each separately. `feed_at` accepts the host's original read time.
+Use event sequence numbers for order, not timestamps. Transport acceptance does
+not prove a process consumed the bytes. A sink error stops capture; do not resend
+an action that may already have reached the transport.
+
+Input events distinguish raw bytes, keyboard, mouse, focus and paste. Shell
+reports follow `semantic_capture`. Set `stream::Options::delivery` to observe
+completed write counts, including redacted bytes. Owned PTYs coalesce counts
+between service calls. Attached hosts call `report_attached_delivery` after
+actual writes. Neither event proves that the application read the bytes.
+
+The `recording` feature adds `stream::JsonLines::new(writer)` for incremental
+output without retaining the timeline. Each line includes a sequence, signed
+time offset in microseconds, and event kind. Byte events use padded base64.
+Call `stop_stream` to flush. This event log is not an asciicast or seekable
+recording. The host owns storage, durability and recovery of incomplete lines.
+
+Raw `Session::snapshot()` bytes contain only native VT state. For exact replay
+across a split OSC 26 or 3008 terminator, also capture `checkpoint_continuation()`
+at the same boundary and use `restore_with_continuation`. Recording checkpoints
+and `persistence::Checkpoint::capture` do this automatically. `applied_bytes()`
+counts parsed output, not queued output or acknowledged replies. Host replay
+metadata is opaque and limited to 16 KiB. Do not store credentials or permissions.
+
 Enable `recording` to capture a session from its current state. The recorder keeps the timeline and seek checkpoints in memory. Stop capture before the recording exceeds your storage budget.
 
 ```rust
@@ -98,7 +125,29 @@ Choose the owner of the stream:
 - `Session::attach` leaves the process with the host. Implement `HostTransport` for ordered writes and resize. Call `feed` for output, then `finish_attached` after the last bytes. Writes run synchronously; queue them without blocking the owner thread. See `tests/host.rs`.
 - `Session::replay` and `Session::restore` do not start a process or send replies. A snapshot preserves VT state, not intelligence claims, session identity, input authority or a running program. Use trusted snapshots from a compatible native build. A reviewed file-pinned restart through `Session::resume` creates a new Linux process.
 
+Use `Session::termination()` to distinguish normal exit, Unix signal termination
+and wait failure. `exit_code` is only a numeric projection. Attached hosts can
+provide structured status with `finish_attached_with_termination`.
+
+When the host owns the session registry, use `SessionService::service_while`
+with sessions in stable order, a `ServiceBudget` and an interrupt check.
+Install a nonblocking waker and honor `next_deadline`. Each turn finishes healthy
+sessions even when interrupted between buffers. Resize processes the finite
+backlog at the old dimensions first. Attached hosts must feed earlier output
+before requesting the resize.
+
+`SessionOptions.identity` controls launch identity, ENQ and XTVERSION. Inspect
+active input protocols with `input_modes()` and cursor state with `input_cursor()`.
+`ReplyPolicy::Native` lets Ghostty answer queries. With `HostManaged`, the host
+supplies replies via `send_reply`; `Disabled` suppresses automatic replies.
+Explicit input, including paste, remains separate from query responses.
+
 Views that follow the live screen can share one native replica. Each view keeps independent rendering state. Scrolling, search and selection stay local and can require a separate replica. Views never open new file-backed or shared-memory images. The primary session also disables these accesses and OSC clipboard access by default.
+
+Call `View::review()` for revision-scoped review state. Use that revision for
+`review_seek` and `review_set_selection`. Refresh the snapshot after eviction
+or a stale revision instead of reusing old coordinates. `review_set_needle`
+starts a search; `review_follow_live` returns to the live viewport.
 
 Set explicit scrollback, image and event limits for untrusted streams. By default, scrollback and images have no configured cap and the event journal uses an anonymous file. `event_retention: Some(0)` disables journal retention without disabling intelligence. Event payloads and snapshots can contain sensitive text.
 
@@ -106,7 +155,12 @@ Set explicit scrollback, image and event limits for untrusted streams. By defaul
 
 Shell integration emits OSC 133 markers. `Session::command_history()` borrows up to 256 commands and 256 primary prompts. Command IDs are session-local. `last_failure()` uses only explicit nonzero exit codes. `duration()` requires both start and end markers. Replay timing measures delivery, not the original process. Use `Intelligence::apply_at` for externally timed events.
 
-`command_output(id)` reads the current primary grid between explicit output-start and command-end markers. It does not copy output into history. Rewrites can change the text. Missing markers, pruned cells and the alternate screen can make output unavailable. Use `ScrollNavigation::Prompt { delta }` for viewport navigation. Shell journal entries report `command_reported` and `error_reported` instead of command lines or error text.
+`command_output(id)` reads the current primary grid between explicit output-start and command-end markers. It does not copy output into history. Rewrites can change the text. Missing markers, pruned cells and the alternate screen can make output unavailable. Use `ScrollNavigation::Prompt { delta }` for viewport navigation. By default shell journal entries report `command_reported` and `error_reported` instead of command lines or error text. Set `semantic_capture` to `SemanticCapture::Full` only with consent to retain sensitive command and error data.
+
+Use `automation::Sequence::send_paced` to space literal bytes, or `delay` between
+`keyboard` and `mouse` actions. `with_budget` bounds work per poll. When a poll
+returns an already due deadline, service other ready work before resuming.
+Pacing never extends the sequence timeout.
 
 ```rust
 # #[cfg(feature = "session")] {

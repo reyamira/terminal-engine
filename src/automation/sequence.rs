@@ -1,31 +1,67 @@
 use super::driver::{check_updates, run_driver};
 use super::{Cancel, Condition, ConditionPoll, Error, Observation, Poll, Wait};
-use crate::{Scheduler, SessionId, SessionUpdate};
+use crate::{KeyInput, MouseInput, Scheduler, SessionId, SessionUpdate};
 use std::{
     collections::VecDeque,
+    num::NonZeroUsize,
     time::{Duration, Instant},
 };
 
-enum Step {
-    Expect(Condition),
-    Send(Vec<u8>),
+/// Maximum work in one sequence poll. Raw input can span multiple polls.
+/// Encoded keyboard and mouse actions are atomic and must fit `bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SequenceBudget {
+    pub actions: NonZeroUsize,
+    pub bytes: NonZeroUsize,
 }
 
-/// An ordered expect/send program with one deadline and cancellation handle.
+impl Default for SequenceBudget {
+    fn default() -> Self {
+        Self {
+            actions: NonZeroUsize::new(32).unwrap(),
+            bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+        }
+    }
+}
+
+enum Input {
+    Bytes {
+        bytes: Vec<u8>,
+        offset: usize,
+        interval: Duration,
+        due: Option<Instant>,
+    },
+    Keyboard(Option<KeyInput>),
+    Mouse(Option<MouseInput>),
+}
+
+enum Step {
+    Expect(Condition),
+    Input {
+        input: Input,
+        capture_text: bool,
+    },
+    Delay {
+        duration: Duration,
+        due: Option<Instant>,
+    },
+}
+
+/// An ordered input/expect program with one deadline and cancellation handle.
 ///
-/// Build with `expect` and `send`. Use `run` for a blocking scheduler driver, or
-/// service sessions and call `poll_updates` from the existing owner loop.
-/// `Pending` supplies the next idle or timeout deadline; it is not a poll interval.
-/// Stop driving after `Matched` or an error. Each send executes at most once,
-/// including when a transport reports failure after delivering a prefix.
+/// Service output before each poll. After a budget yield, service output again
+/// and resume immediately; a past `Pending` deadline is a continuation, not a timer.
+/// Other pending steps resume on notifications or their returned deadline.
+/// Each submitted chunk executes at most once, even after partial write failure.
 ///
-/// Expectations after a send use the same freshness rules as
-/// `Wait::after_input`, until the next send establishes a new boundary.
+/// Expectations use `Wait::after_input` freshness rules from the latest input
+/// chunk. Delays and pacing never reset the total timeout.
 pub struct Sequence {
     wait: Wait,
     steps: VecDeque<Step>,
     expecting: bool,
     failure: Option<Error>,
+    budget: SequenceBudget,
 }
 
 impl Sequence {
@@ -40,18 +76,72 @@ impl Sequence {
             steps: VecDeque::new(),
             expecting: false,
             failure: None,
+            budget: SequenceBudget::default(),
         })
+    }
+
+    /// Set nonzero action and submitted-byte limits for each poll.
+    pub fn with_budget(mut self, budget: SequenceBudget) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// Append an expectation. No input or scheduler service occurs here.
     pub fn expect(mut self, condition: Condition) -> Self {
+        if matches!(condition, Condition::VisibleText(_))
+            && let Some(Step::Input { capture_text, .. }) = self
+                .steps
+                .iter_mut()
+                .rev()
+                .find(|step| matches!(step, Step::Input { .. }))
+        {
+            *capture_text = true;
+        }
         self.steps.push_back(Step::Expect(condition));
         self
     }
 
-    /// Append literal input bytes. This does not add a newline or shell escaping.
-    pub fn send(mut self, bytes: impl Into<Vec<u8>>) -> Self {
-        self.steps.push_back(Step::Send(bytes.into()));
+    fn input(mut self, input: Input) -> Self {
+        self.steps.push_back(Step::Input {
+            input,
+            capture_text: false,
+        });
+        self
+    }
+
+    /// Append literal bytes, without newline or shell escaping.
+    /// Large inputs split at byte boundaries to preserve the poll budget.
+    pub fn send(self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.send_paced(bytes, Duration::ZERO)
+    }
+
+    /// Send one literal byte at a time, with this minimum interval between bytes.
+    /// A zero interval uses normal bounded bulk input.
+    pub fn send_paced(self, bytes: impl Into<Vec<u8>>, interval: Duration) -> Self {
+        self.input(Input::Bytes {
+            bytes: bytes.into(),
+            offset: 0,
+            interval,
+            due: None,
+        })
+    }
+
+    /// Encode a keyboard action against terminal modes at execution time.
+    pub fn keyboard(self, input: KeyInput) -> Self {
+        self.input(Input::Keyboard(Some(input)))
+    }
+
+    /// Encode a mouse action against terminal modes at execution time.
+    pub fn mouse(self, input: MouseInput) -> Self {
+        self.input(Input::Mouse(Some(input)))
+    }
+
+    /// Wait from the time this step starts, without blocking output service.
+    pub fn delay(mut self, duration: Duration) -> Self {
+        self.steps.push_back(Step::Delay {
+            duration,
+            due: None,
+        });
         self
     }
 
@@ -59,18 +149,26 @@ impl Sequence {
         self.wait.cancellation_handle()
     }
 
-    /// The total timeout, never extended by a matched expectation or sent input.
+    /// The total timeout, never extended by a completed action.
     pub fn deadline(&self) -> Instant {
         self.wait.deadline()
     }
 
-    /// Advance ready steps without servicing output or waiting.
+    /// Advance bounded ready work without servicing output or waiting.
     /// Returns `Matched` only after every step completes, with a final snapshot.
     pub fn poll(&mut self, scheduler: &mut Scheduler) -> crate::Result<Poll, Error> {
+        self.poll_with_clock(scheduler, Instant::now)
+    }
+
+    fn poll_with_clock(
+        &mut self,
+        scheduler: &mut Scheduler,
+        now: impl FnMut() -> Instant,
+    ) -> crate::Result<Poll, Error> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
-        let result = self.advance(scheduler);
+        let result = self.advance(scheduler, now);
         if let Err(error) = &result {
             self.failure = Some(error.clone());
         }
@@ -98,47 +196,142 @@ impl Sequence {
         self.poll(scheduler)
     }
 
-    fn advance(&mut self, scheduler: &mut Scheduler) -> crate::Result<Poll, Error> {
+    fn advance(
+        &mut self,
+        scheduler: &mut Scheduler,
+        mut clock: impl FnMut() -> Instant,
+    ) -> crate::Result<Poll, Error> {
+        let mut actions = 0;
+        let mut bytes_sent = 0;
         loop {
-            self.wait.check_status(Instant::now())?;
+            let now = clock();
+            self.wait.check_status(now)?;
+            if scheduler.session(self.wait.id).is_none() {
+                return Err(Error::MissingSession(self.wait.id));
+            }
+            if !self.expecting && self.steps.is_empty() {
+                return self.wait.observation(scheduler, None).map(Poll::Matched);
+            }
+            if actions == self.budget.actions.get() || bytes_sent == self.budget.bytes.get() {
+                return Ok(Poll::Pending { deadline: now });
+            }
             if self.expecting {
-                match self.wait.evaluate_at(scheduler, Instant::now())? {
+                match self.wait.evaluate_at(scheduler, now)? {
                     ConditionPoll::Pending { deadline } => {
                         return Ok(Poll::Pending { deadline });
                     }
                     ConditionPoll::Matched { visible_text } => {
                         self.expecting = false;
+                        actions += 1;
                         if self.steps.is_empty() {
                             return self
                                 .wait
                                 .observation(scheduler, visible_text)
                                 .map(Poll::Matched);
                         }
+                        continue;
                     }
                 }
             }
-            match self.steps.pop_front() {
-                Some(Step::Expect(mut condition)) => {
-                    if let Condition::RevisionChanged(after) = &mut condition
+            let mut complete = true;
+            match self.steps.front_mut().unwrap() {
+                Step::Expect(condition) => {
+                    if let Condition::RevisionChanged(after) = condition
                         && let Some(input) = &self.wait.input
                     {
                         *after = input.revision;
                     }
+                    // Move the condition without cloning a potentially large needle.
+                    let Step::Expect(condition) = self.steps.pop_front().unwrap() else {
+                        unreachable!()
+                    };
                     self.wait.condition = condition;
                     self.expecting = true;
+                    continue;
                 }
-                Some(Step::Send(bytes)) => {
-                    let capture_text = self
-                        .steps
-                        .iter()
-                        .take_while(|step| !matches!(step, Step::Send(_)))
-                        .any(|step| matches!(step, Step::Expect(Condition::VisibleText(_))));
-                    self.wait
-                        .submit_input(scheduler, capture_text, |session| session.send(&bytes))?;
+                Step::Delay { duration, due } => {
+                    let due = *due.get_or_insert_with(|| {
+                        now.checked_add(*duration).unwrap_or(self.wait.deadline)
+                    });
+                    if now < due {
+                        return Ok(Poll::Pending {
+                            deadline: due.min(self.wait.deadline),
+                        });
+                    }
                 }
-                None => {
-                    return self.wait.observation(scheduler, None).map(Poll::Matched);
+                Step::Input {
+                    input,
+                    capture_text,
+                } => {
+                    let available = self.budget.bytes.get() - bytes_sent;
+                    match input {
+                        Input::Bytes {
+                            bytes,
+                            offset,
+                            interval,
+                            due,
+                        } => {
+                            if let Some(due) = *due
+                                && now < due
+                            {
+                                return Ok(Poll::Pending {
+                                    deadline: due.min(self.wait.deadline),
+                                });
+                            }
+                            let remaining = bytes.len() - *offset;
+                            let count =
+                                remaining.min(if interval.is_zero() { available } else { 1 });
+                            if count != 0 {
+                                self.wait
+                                    .submit_input(scheduler, *capture_text, |session| {
+                                        session.send(&bytes[*offset..*offset + count])
+                                    })?;
+                                *offset += count;
+                                bytes_sent += count;
+                            }
+                            complete = *offset == bytes.len();
+                            if !complete && !interval.is_zero() {
+                                *due = Some(
+                                    clock().checked_add(*interval).unwrap_or(self.wait.deadline),
+                                );
+                            }
+                        }
+                        Input::Keyboard(input) => {
+                            // An atomic action gets the full byte allowance. A rejected
+                            // oversized event is terminal, never retried or partly sent.
+                            if bytes_sent != 0 {
+                                return Ok(Poll::Pending { deadline: now });
+                            }
+                            let mut submitted = None;
+                            self.wait
+                                .submit_input(scheduler, *capture_text, |session| {
+                                    submitted = session
+                                        .keyboard_with_budget(input.take().unwrap(), available)?;
+                                    Ok(())
+                                })?;
+                            bytes_sent +=
+                                submitted.ok_or(Error::InputExceedsBudget { limit: available })?;
+                        }
+                        Input::Mouse(input) => {
+                            if bytes_sent != 0 {
+                                return Ok(Poll::Pending { deadline: now });
+                            }
+                            let mut submitted = None;
+                            self.wait
+                                .submit_input(scheduler, *capture_text, |session| {
+                                    submitted = session
+                                        .mouse_with_budget(input.take().unwrap(), available)?;
+                                    Ok(())
+                                })?;
+                            bytes_sent +=
+                                submitted.ok_or(Error::InputExceedsBudget { limit: available })?;
+                        }
+                    }
                 }
+            }
+            actions += 1;
+            if complete {
+                self.steps.pop_front();
             }
         }
     }
@@ -376,3 +569,7 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), b"answer\r");
     }
 }
+
+#[cfg(test)]
+#[path = "pacing_tests.rs"]
+mod pacing_tests;
