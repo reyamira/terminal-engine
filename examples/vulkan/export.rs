@@ -3,12 +3,12 @@ mod diagnostic;
 mod sample;
 
 use diagnostic::Snapshot;
-use render_interop::{Result, native::ExportPool, sync_file::SyncFile, vulkan};
 use std::{
     os::fd::{AsRawFd, OwnedFd},
     path::Path,
     time::{Duration, Instant},
 };
+use terminal_engine::dmabuf::{Result, native::ExportPool, sync_file::SyncFile, vulkan};
 use terminal_engine::{
     Session, SessionOptions,
     wgpu_renderer::{GpuResources, RenderOptions},
@@ -58,7 +58,7 @@ fn main() -> Result<()> {
     let rows: u32 = args.next().map_or(Ok(8), |v| v.parse())?;
     let iterations: u32 = args.next().map_or(Ok(6), |v| v.parse())?;
     if columns == 0 || rows == 0 || iterations < 4 || args.next().is_some() {
-        return Err("usage: native-export [render-node [columns rows iterations]]; positive dimensions, iterations >= 4".into());
+        return Err("usage: vulkan_export [render-node [columns rows iterations]]; positive dimensions, iterations >= 4".into());
     }
     let (producer, producer_queue) =
         pollster::block_on(vulkan::explicit_sync_device(Path::new(&node)))?;

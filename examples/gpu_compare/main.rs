@@ -1,0 +1,285 @@
+//! Serial, readback-inclusive EGL versus Vulkan/WGPU comparison in isolated processes.
+//! cargo run --release --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_compare -- --frames 21 --output target/gpu-compare
+mod backend;
+mod report;
+mod workload;
+
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    time::Instant,
+};
+use terminal_engine::{Session, SessionOptions, Theme};
+
+type Result<T> = terminal_engine::dmabuf::Result<T>;
+const COLUMNS: u32 = 80;
+const ROWS: u32 = 24;
+const CASES: [&str; 4] = ["sparse", "scroll", "full_repaint", "unicode_graphics"];
+
+#[derive(Clone, Debug)]
+struct Args {
+    output: PathBuf,
+    frames: usize,
+    warmup: usize,
+    family: String,
+    points: f32,
+    baseline: f32,
+    node: PathBuf,
+    child: Option<String>,
+    cell: Option<(u32, u32)>,
+}
+impl Args {
+    fn parse() -> Result<Self> {
+        let mut args = Self {
+            output: "target/gpu-compare".into(),
+            frames: 21,
+            warmup: 3,
+            family: "DejaVu Sans Mono".into(),
+            points: 12.0,
+            baseline: 16.0,
+            node: "/dev/dri/renderD128".into(),
+            child: None,
+            cell: None,
+        };
+        let mut input = std::env::args().skip(1);
+        while let Some(flag) = input.next() {
+            if flag == "--help" {
+                println!(
+                    "gpu_compare [--frames 21] [--warmup 3] [--output DIR] [--font FAMILY] [--points 12] [--baseline 16] [--drm-node /dev/dri/renderD128]\nOne in-flight frame; feed -> render -> blocking RGBA readback. No display or presentation timing.\nBaseline is configured, not exposed by the native font API. Font pixels = points * 96 / 72."
+                );
+                std::process::exit(0);
+            }
+            let value = input
+                .next()
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            match flag.as_str() {
+                "--output" => args.output = value.into(),
+                "--frames" => args.frames = value.parse()?,
+                "--warmup" => args.warmup = value.parse()?,
+                "--font" => args.family = value,
+                "--points" => args.points = value.parse()?,
+                "--baseline" => args.baseline = value.parse()?,
+                "--drm-node" => args.node = value.into(),
+                "--child" => args.child = Some(value),
+                "--cell" => {
+                    let (w, h) = value.split_once('x').ok_or("invalid --cell")?;
+                    args.cell = Some((w.parse()?, h.parse()?));
+                }
+                _ => return Err(format!("unknown argument {flag}").into()),
+            }
+        }
+        if args.frames < 2
+            || args.frames > 10000
+            || args.warmup > 1000
+            || !args.points.is_finite()
+            || args.points <= 0.0
+            || !args.baseline.is_finite()
+            || args.baseline <= 0.0
+        {
+            return Err("invalid frame count or font metrics".into());
+        }
+        Ok(args)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Run {
+    backend: String,
+    adapter: String,
+    pci_device: String,
+    font_family: String,
+    fontconfig_match: String,
+    font_points: f32,
+    font_pixels: f32,
+    configured_wgpu_baseline: f32,
+    cell: (u32, u32),
+    dimensions: (u32, u32),
+    warmup_frames_per_workload: usize,
+    requested_vulkan_layers: String,
+    wgpu_validation: Option<String>,
+    completion_boundary: String,
+    init_wall_ms: f64,
+    init_cpu_ms: f64,
+    memory_after_init: report::Memory,
+    workloads: Vec<report::Measurement>,
+}
+
+fn session(cell: (u32, u32)) -> Result<Session> {
+    let mut session = Session::replay(SessionOptions {
+        columns: COLUMNS,
+        rows: ROWS,
+        cell_width: cell.0,
+        cell_height: cell.1,
+        shell_integration: false,
+        ..Default::default()
+    })?;
+    session.set_theme(&Theme {
+        foreground: Some(0xd5deef),
+        background: Some(0x101827),
+        ..Default::default()
+    })?;
+    session.feed(b"\x1b[?25l")?;
+    Ok(session)
+}
+
+fn save(path: &Path, rgba: &[u8], dimensions: (u32, u32)) -> Result<()> {
+    let pixmap = tiny_skia::Pixmap::from_vec(
+        rgba.to_vec(),
+        tiny_skia::IntSize::from_wh(dimensions.0, dimensions.1).ok_or("invalid dimensions")?,
+    )
+    .ok_or("incorrect RGBA size")?;
+    pixmap.save_png(path.with_extension("png"))?;
+    std::fs::write(path.with_extension("rgba"), rgba)?;
+    Ok(())
+}
+
+fn child(args: &Args, name: &str) -> Result<()> {
+    let init_cpu = report::cpu_seconds()?;
+    let init = Instant::now();
+    let mut backend = backend::Backend::new(args, name)?;
+    let cell = backend.cell();
+    let dimensions = (COLUMNS * cell.0, ROWS * cell.1);
+    let init_wall_ms = init.elapsed().as_secs_f64() * 1000.0;
+    let init_cpu_ms = (report::cpu_seconds()? - init_cpu) * 1000.0;
+    let memory_after_init = report::memory()?;
+    let mut run = Run {
+        backend: name.into(), adapter: backend.identity().into(), pci_device: report::pci_device(&args.node)?,
+        font_family: args.family.clone(), fontconfig_match: report::font_match(&args.family)?,
+        font_points: args.points, font_pixels: args.points * 96.0 / 72.0,
+        configured_wgpu_baseline: args.baseline, cell, dimensions,
+        warmup_frames_per_workload: args.warmup,
+        requested_vulkan_layers: std::env::var("VK_INSTANCE_LAYERS").unwrap_or_default(),
+        wgpu_validation: std::env::var("WGPU_VALIDATION").ok(),
+        completion_boundary: "VT feed -> render -> blocking CPU-owned top-left opaque RGBA8 readback (includes channel/origin normalization); serial, no presentation".into(),
+        init_wall_ms, init_cpu_ms, memory_after_init, workloads: Vec::new(),
+    };
+    let mut rgba = Vec::with_capacity(dimensions.0 as usize * dimensions.1 as usize * 4);
+    let mut session = session(cell)?;
+    for case in CASES {
+        session.feed(workload::fixture().as_bytes())?;
+        backend.frame(&mut session, &mut rgba)?;
+        let mut latency = Vec::with_capacity(args.frames);
+        let mut cpu = 0.0;
+        let mut bytes = 0;
+        for index in 0..args.warmup + args.frames {
+            let (input, marker) = workload::update(case, index)?;
+            let cpu_start = report::cpu_seconds()?;
+            let start = Instant::now();
+            session.feed(input.as_bytes())?;
+            backend.frame(&mut session, &mut rgba)?;
+            let elapsed = start.elapsed().as_secs_f64();
+            let used_cpu = report::cpu_seconds()? - cpu_start;
+            workload::check_marker(&rgba, dimensions.0, cell, marker)?;
+            if index >= args.warmup {
+                latency.push(elapsed);
+                cpu += used_cpu;
+                bytes += input.len();
+            }
+        }
+        let memory = report::memory()?;
+        memory.require_device(&run.pci_device)?;
+        save(
+            &args.output.join(format!("{name}-{case}")),
+            &rgba,
+            dimensions,
+        )?;
+        let mut measurement = report::Measurement::new(case, latency, cpu, bytes, memory);
+        measurement.set_frame_bytes(rgba.len());
+        println!(
+            "{name} {case}: median={:.3}ms p95={:.3}ms readback_fps={:.1} cpu={:.3}ms/frame",
+            measurement.median_ms,
+            measurement.p95_ms,
+            measurement.readback_frames_per_second,
+            measurement.cpu_ms_per_frame
+        );
+        run.workloads.push(measurement);
+    }
+    backend.finish()?;
+    std::fs::write(
+        args.output.join(format!("{name}.json")),
+        serde_json::to_vec_pretty(&run)?,
+    )?;
+    Ok(())
+}
+
+fn launch(args: &Args, name: &str, cell: Option<(u32, u32)>) -> Result<Run> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args([
+            "--child",
+            name,
+            "--frames",
+            &args.frames.to_string(),
+            "--warmup",
+            &args.warmup.to_string(),
+            "--font",
+            &args.family,
+            "--points",
+            &args.points.to_string(),
+            "--baseline",
+            &args.baseline.to_string(),
+            "--output",
+        ])
+        .arg(&args.output)
+        .arg("--drm-node")
+        .arg(&args.node)
+        .env("EGL_PLATFORM", "surfaceless")
+        .env("GIZMO_DRM_RENDER_NODE", &args.node)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY");
+    if let Some((w, h)) = cell {
+        command.args(["--cell", &format!("{w}x{h}")]);
+    }
+    let output = command.output()?;
+    std::fs::write(
+        args.output.join(format!("{name}.stdout.log")),
+        &output.stdout,
+    )?;
+    std::fs::write(
+        args.output.join(format!("{name}.stderr.log")),
+        &output.stderr,
+    )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        || [&stdout, &stderr]
+            .iter()
+            .any(|text| text.contains("VUID-") || text.contains("Validation Error"))
+    {
+        return Err(format!("{name} failed ({}): {stderr}", output.status).into());
+    }
+    Ok(serde_json::from_slice(&std::fs::read(
+        args.output.join(format!("{name}.json")),
+    )?)?)
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse()?;
+    std::fs::create_dir_all(&args.output)?;
+    if let Some(name) = &args.child {
+        return child(&args, name);
+    }
+    let egl = launch(&args, "egl", None)?;
+    let wgpu = launch(&args, "wgpu", Some(egl.cell))?;
+    if egl.pci_device != wgpu.pci_device
+        || egl.cell != wgpu.cell
+        || egl.fontconfig_match != wgpu.fontconfig_match
+    {
+        return Err("backend GPU/font/geometry mismatch".into());
+    }
+    report::compare(&args.output, &egl, &wgpu)?;
+    println!(
+        "GPU={} cell={}x{}; PNG pairs, raw RGBA, logs and numeric comparison: {}",
+        egl.pci_device,
+        egl.cell.0,
+        egl.cell.1,
+        args.output.display()
+    );
+    println!(
+        "All timings include readback. WGPU baseline={}px is configured; native baseline is unavailable. Different shaping, fallback, rasterization and gamma remain measurable fidelity differences.",
+        args.baseline
+    );
+    Ok(())
+}

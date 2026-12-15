@@ -2,7 +2,7 @@
 //! No normal WGPU texture export is implemented or implied by this probe.
 //! Arguments: render-node columns rows iterations. All dimensions are terminal cells.
 mod sample;
-use render_interop::{Result, vulkan};
+use terminal_engine::dmabuf::{Result, vulkan};
 
 use std::{
     os::fd::AsRawFd,
@@ -68,7 +68,7 @@ fn main() -> Result<()> {
     let rows: u32 = args.next().map_or(Ok(24), |v| v.parse())?;
     let iterations: u32 = args.next().map_or(Ok(8), |v| v.parse())?;
     if columns == 0 || rows == 0 || iterations < 2 || args.next().is_some() {
-        return Err("usage: render-interop [render-node [columns rows iterations]]; dimensions positive, iterations >= 2".into());
+        return Err("usage: vulkan_ghostty [render-node [columns rows iterations]]; dimensions positive, iterations >= 2".into());
     }
     let (device, queue) = pollster::block_on(vulkan::device(Path::new(&node)))?;
     let mut owner = EglDevice::new(&node)?;

@@ -1,6 +1,7 @@
 # Linux GPU interoperability
 
-This package provides a public Rust library and two real-hardware probes. It does not open windows or change desktop applications.
+Use `terminal_engine::dmabuf` on Linux to share GPU images between WGPU devices
+or processes. The transport does not need a window or a display server.
 
 ## Repeat commands
 
@@ -16,31 +17,36 @@ export GIZMO_DRM_RENDER_NODE=/dev/dri/renderD128
 export WGPU_VALIDATION=1
 unset DISPLAY WAYLAND_DISPLAY
 
-# Existing Ghostty EGL export -> WGPU Vulkan composition remains the default.
-cargo run --release --manifest-path experiments/render/interop/Cargo.toml -- /dev/dri/renderD128 40 8 4
+# Native Ghostty EGL export to a Vulkan compositor.
+cargo run --release --locked --no-default-features --features gpu-experiment,render-gpu,vulkan-interop \
+  --example vulkan_ghostty -- /dev/dri/renderD128 40 8 4
 
-# Production glyphon -> asynchronous pooled DMA-BUF -> independent compositor.
-cargo run --release --manifest-path experiments/render/interop/Cargo.toml \
-  --bin native-export -- /dev/dri/renderD128 80 24 6
+# Separate WGPU devices in the same process.
+cargo run --release --locked --no-default-features --features render-gpu,vulkan-interop \
+  --example vulkan_export -- /dev/dri/renderD128 80 24 6
 
-# Build only the reusable library, without the terminal/Ghostty probe dependency.
-cargo build --release --manifest-path experiments/render/interop/Cargo.toml \
-  --lib --no-default-features
+# Separate producer and compositor processes.
+cargo run --release --locked --no-default-features --features render-gpu,vulkan-interop \
+  --example vulkan_process -- /dev/dri/renderD128 80 24 6
+
+# A compositor can use the transport without Ghostty, Zig, or glyphon.
+cargo build --release --locked --no-default-features --features vulkan-interop --lib
 ```
 
 The probes require the configured Ghostty source archive and Zig dependencies. The library-only build does not require them.
 
-Both probes accept `render-node columns rows iterations`. Dimensions must be positive. The native probe requires at least four revisions.
-
-The native probe uses three storage slots. Six revisions check two full batches and three storage reuses.
+The examples accept `render-node columns rows iterations`. Use positive dimensions.
+The single-process Vulkan example uses three slots and needs at least four frames.
+Six frames exercise two full batches.
 
 `WGPU_VALIDATION=1` enables Vulkan validation. It requires the installed Khronos validation layer.
 
 ## Public Rust API
 
-External projects can depend on `render-interop` by path, with `default-features = false`. Import the library as `render_interop`.
-
-The `probes` feature enables both binaries and their production terminal renderer dependency. It remains enabled by default.
+Enable `vulkan-interop` for the transport. Add `render-gpu` on the terminal
+producer if you need glyphon rendering. Use `terminal_engine::dmabuf::wgpu`
+for matching WGPU types. The transport is also available as the workspace
+crate `render-interop`.
 
 ### Device and storage
 
@@ -78,6 +84,25 @@ Do not destroy the imported texture, or use texture clones after release. Keep b
 
 ### External consumers and FD transport
 
+For two trusted processes, use `transport::Channel` on a private Unix
+`SOCK_SEQPACKET` socket. Set the physical-device UUID, a deadline and local
+`transport::Limits` on both ends. The limits cover width, height, slot count
+and bytes per allocation. Do not use peer data to set these limits.
+
+1. Give each connection one export pool. Give each slot increasing revision numbers.
+2. Call `transport::Producer::send` with the owned lease. The producer keeps it
+   while the socket transfers descriptors with `SCM_RIGHTS`.
+3. Call `transport::Consumer::receive` to get the frame and acquire fence.
+   Submit the GPU wait before sampling. Release ownership after the final read.
+4. Call `Consumer::release` with the frame metadata and release fence.
+5. Call `Producer::receive_release` to match the release to the outstanding
+   slot and revision. Reclaim the storage only after the fence succeeds.
+
+On disconnect, drop the producer to quarantine outstanding slots. Start a new
+pool for a new peer. The transport cannot revoke previously transferred FDs.
+
+### Other compositors
+
 `ExportLease::descriptor()` returns a `FrameDescriptor` with independent owned DMA-BUF and acquire-fence descriptors.
 
 `FrameInfo` supplies width, height, stride, offset, fourcc, modifier, revision, and slot index.
@@ -96,7 +121,8 @@ After final use, consumers must release ownership to `VK_QUEUE_FAMILY_EXTERNAL` 
 
 `vulkan::import_fd` and the ownership helpers expose the lower-level unsafe Vulkan import boundary. They do not supply synchronization automatically.
 
-The probe verifies independent logical devices in one process. It does not test cross-process FD transport.
+Only exchange descriptors with trusted peers. A valid packet cannot establish
+that a peer released its Vulkan ownership or stopped accessing the storage.
 
 ### Completion, cleanup, and errors
 
@@ -136,7 +162,7 @@ The probe holds three revisions before consumer release, checks exhaustion, and 
 
 Diagnostic GPU readbacks wait once per batch and device. These waits are separate from the nonblocking export and release API.
 
-The unchanged default Ghostty probe still uses its original bounded, blocking diagnostic fence waits.
+The Ghostty example uses bounded diagnostic fence waits.
 
 ## Constraints
 

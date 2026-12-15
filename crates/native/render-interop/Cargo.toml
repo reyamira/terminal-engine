@@ -1,0 +1,12 @@
+[package]
+name = "render-interop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Linux Vulkan DMA-BUF transport for WGPU"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"] }
+ash = "0.38"
+libc = "0.2"
+rustix = { version = "1.1.6", features = ["net", "fs", "event", "process"] }

@@ -6,6 +6,8 @@
 
 pub mod native;
 pub mod sync_file;
+pub mod transport;
 pub mod vulkan;
+pub use wgpu;
 
 pub type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;

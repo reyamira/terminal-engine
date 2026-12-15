@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/native/libghostty-vt", "crates/native/libghostty-vt-sys", "crates/bindings", "crates/operations"]
+members = ["crates/native/libghostty-vt", "crates/native/libghostty-vt-sys", "crates/native/render-interop", "crates/bindings", "crates/operations"]
 default-members = ["."]
 exclude = ["crates/vendor/glyphon"]
 
@@ -32,6 +32,7 @@ recording = ["session", "dep:asciicast-rs"]
 recognition = ["session", "dep:regex", "dep:linkify"]
 persistence = ["session", "dep:flate2", "dep:sha2"]
 gpu-experiment = ["png", "dep:libc", "libghostty-vt/offscreen"]
+vulkan-interop = ["dep:render-interop", "dep:libc"]
 
 [dependencies]
 accesskit = { version = "0.25.2", optional = true }
@@ -63,6 +64,9 @@ serde_json = { version = "1", optional = true }
 [dev-dependencies]
 pollster = "0.4"
 serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+render-interop = { path = "crates/native/render-interop", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = { version = "0.14", optional = true }
@@ -98,6 +102,26 @@ required-features = ["gpu-experiment"]
 [[example]]
 name = "render_interop"
 required-features = ["headless", "gpu-experiment"]
+
+[[example]]
+name = "gpu_compare"
+path = "examples/gpu_compare/main.rs"
+required-features = ["headless", "render-gpu", "gpu-experiment", "vulkan-interop"]
+
+[[example]]
+name = "vulkan_ghostty"
+path = "examples/vulkan/ghostty.rs"
+required-features = ["render-gpu", "gpu-experiment", "vulkan-interop"]
+
+[[example]]
+name = "vulkan_export"
+path = "examples/vulkan/export.rs"
+required-features = ["render-gpu", "vulkan-interop"]
+
+[[example]]
+name = "vulkan_process"
+path = "examples/vulkan/process.rs"
+required-features = ["render-gpu", "vulkan-interop"]
 
 [[example]]
 name = "pty_scale"

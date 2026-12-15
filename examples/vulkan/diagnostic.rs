@@ -1,6 +1,6 @@
 //! Probe-only batched readbacks. Transport never maps pixel buffers or waits.
-use render_interop::Result;
 use std::sync::mpsc::{Receiver, sync_channel};
+use terminal_engine::dmabuf::Result;
 
 pub struct Snapshot {
     buffer: wgpu::Buffer,

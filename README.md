@@ -27,6 +27,7 @@ The default build enables `shared-io` (including `pty`), `png` and `schema`. Dis
 | `accessibility` | Adds screen-reader text and semantic navigation to `session`. |
 | `render-cpu` or `headless` | CPU screenshots with cosmic-text and tiny-skia. No WGPU or display required. |
 | `render-gpu` | Portable glyphon rendering on a WGPU 30 device and queue supplied by the caller. |
+| `vulkan-interop` | Linux Vulkan DMA-BUF import and export with explicit fences. No terminal session or Zig required. |
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
 | `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |
 | `recognition` | Adds content detection for text and terminal cells to `session`. |
@@ -277,21 +278,33 @@ retained output against a fresh render. Batch time includes all active panes.
 Draw time ends at submission. Total time includes RGBA readback. Linux DRM
 memory counters, when available, are separate from process RSS.
 
+For a matched comparison on Linux, run
+`cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_compare -- --frames 41 --warmup 5 --drm-node /dev/dri/renderD128 --output target/gpu-compare`.
+The harness uses separate processes on one GPU. It measures from terminal input
+through CPU-owned RGBA readback, not presentation. It saves PNG pairs, raw samples,
+process CPU time and per-client DRM memory snapshots. VRAM samples are not peaks.
+Use `WGPU_VALIDATION=1` for a separate validation run, not for timing.
+
 For the native EGL and DMA-BUF interoperability probe, run
 `EGL_PLATFORM=surfaceless cargo run --no-default-features --features headless,gpu-experiment --example render_interop`
 on a supported Linux GPU. A native texture lease is not a portable DMA-BUF.
-For import into a separate Vulkan device, use
-`cargo run --release --locked --manifest-path experiments/render/interop/Cargo.toml -- /dev/dri/renderD128 80 24 32`.
-Choose the same render node for producer and consumer. Both commands use
-Ghostty's export pool.
 
-To test glyphon output instead, run
-`cargo run --release --locked --manifest-path experiments/render/interop/Cargo.toml --bin native-export -- /dev/dri/renderD128 80 24 8`.
-This Linux probe converts RGBA to BGRA and copies into a pool of exportable
-linear Vulkan images. Another logical device imports each DMA-BUF.
-The devices exchange `sync_file` fences for acquisition and release.
-See the [interop guide](experiments/render/interop/README.md) for requirements
-and limits. Ordinary WGPU textures are not directly exportable.
+### Linux Vulkan transport
+
+For a WGPU terminal producer, enable `render-gpu` and `vulkan-interop`.
+For a standalone compositor, use `default-features = false` and enable only
+`vulkan-interop`. Both can use `terminal_engine::dmabuf::wgpu` for compatible types.
+
+The producer copies BGRA pixels into a bounded pool of linear DMA-BUF images.
+It does not export arbitrary WGPU textures. The consumer waits on the producer's
+`sync_file` fence on the GPU. The pool waits for the return fence before reuse.
+If all slots are busy, `try_publish` returns `None` instead of blocking.
+
+Use the same physical GPU and a trusted peer. The
+[interop guide](crates/native/render-interop/README.md) covers ownership, queue
+serialization and the `vulkan_process`, `vulkan_export` and `vulkan_ghostty` examples.
+
+### Shader compatibility
 
 The engine uses the glyphon 0.12 library sources in `crates/vendor/glyphon`.
 The vertex shader constructs its output directly to avoid invalid SPIR-V layout

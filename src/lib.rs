@@ -74,6 +74,9 @@ pub use intelligence::*;
 pub use libghostty_vt::unicode;
 #[cfg(feature = "session")]
 pub use model::*;
+/// Linux Vulkan DMA-BUF pools, explicit fences and trusted Unix socket transport.
+#[cfg(all(target_os = "linux", feature = "vulkan-interop"))]
+pub use render_interop as dmabuf;
 #[cfg(feature = "session")]
 pub use scheduler::{
     Scheduler, SchedulerConfig, SchedulerWake, ServiceBudget, SessionService, SessionUpdate,
