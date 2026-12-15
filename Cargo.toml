@@ -14,7 +14,7 @@ repository = "https://github.com/reyamira/terminal-engine"
 include = ["Cargo.toml", "build.rs", "src/**", "tests/**", "examples/**", "resources/**", "resources/ghostty/shell-integration/zsh/.zshenv", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
 
 [features]
-default = ["pty", "png", "schema"]
+default = ["shared-io", "png", "schema"]
 session = ["dep:libghostty-vt", "dep:tempfile", "dep:uuid", "dep:serde_json"]
 pty = ["session", "dep:nix", "dep:rustix", "dep:libc", "dep:libproc"]
 shared-io = ["transport-experiment"]

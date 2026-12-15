@@ -15,14 +15,14 @@ Import `Session`, `View`, `Scheduler` and their core options from `terminal_engi
 
 `terminal_engine::Result<T>` now carries `terminal_engine::Error`, not a string. Match `error.kind()` for categories such as `ErrorKind::Io`, `Rejected` or `LimitExceeded`. Use `Display` for diagnostics. Automation and persistence keep their own errors for cancellation, deadlines and recovery decisions.
 
-The default build enables `pty`, `png` and `schema`. Disable defaults to select a smaller build:
+The default build enables `shared-io` (including `pty`), `png` and `schema`. Disable defaults to select a smaller build:
 
 | Features with `default-features = false` | Capabilities |
 | --- | --- |
 | None | Pure Rust event tracking, command and prompt history. No Ghostty, Zig or PTY. |
 | `schema` | JSON Schema derives for enabled models. |
 | `session` | Ghostty, attached and replay sessions, scheduling, views, frame deltas and Kitty graphics. |
-| `pty` | Adds local process ownership and shell integration to `session`. |
+| `pty` | Adds local process ownership and shell integration to `session`. Uses dedicated workers without `shared-io`. |
 | `png` | Adds automatic PNG decoding to `session`. |
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
 | `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |
@@ -203,11 +203,15 @@ and honor each `gpu_deadline`, even while hidden. `View::set_gpu_font` and
 `set_gpu_appearance` affect presentation only. The session owns the terminal
 grid and PTY size. Scrolling, selection and search stay local to each view.
 
-The default transport uses a dedicated I/O thread and supervisor per PTY.
-`shared-io` selects experimental direct Mio readiness instead. Each shard
-handles both I/O and process supervision. Wake callbacks must not block:
-one blocked callback stalls the whole shard. Cargo unifies features, so
-`--all-features` also selects this transport.
+The default `shared-io` transport uses adaptive Mio shards. Each shard handles
+both I/O and process supervision. Wake callbacks must not block: one blocked
+callback stalls the whole shard.
+
+For a dedicated I/O worker and supervisor per PTY, set `default-features = false`
+and `features = ["pty", "png", "schema"]`. Cargo unifies features across
+dependencies. If another dependency enables `shared-io`, use
+`transport_experiment::with_backend(Backend::Dedicated, || ...)` around
+the spawn to select dedicated workers for that session.
 
 With `transport-experiment`, wrap synchronous spawns in
 `transport_experiment::with_backend(Backend::Integrated, || ...)`. Selection
