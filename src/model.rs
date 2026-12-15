@@ -373,7 +373,7 @@ fn serialize_row_id<S: serde::Serializer>(
 
 /// Colors are final display RGB values, with inverse, faint, and invisible applied.
 /// Style flags preserve protocol state. Consumers must not apply those effects again.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FrameCell {
     pub text: String,
     pub width: u8,

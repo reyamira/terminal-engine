@@ -116,7 +116,7 @@ struct LogicalLine {
 impl LogicalLine {
     fn at(frame: &Frame, column: u32, row: u32) -> Result<Self> {
         if column >= frame.columns || row >= frame.rows {
-            return Err("cell lies outside the viewport".into());
+            return Err(crate::Error::invalid("cell lies outside the viewport"));
         }
         let mut first = row as usize;
         while first > 0 && frame.lines[first - 1].wrapped {
@@ -127,7 +127,10 @@ impl LogicalLine {
             last += 1;
         }
         if (last - first + 1) * frame.columns as usize > MAX_TEXT_BYTES {
-            return Err("logical line exceeds recognition cell limit".into());
+            return Err(crate::Error::new(
+                crate::ErrorKind::LimitExceeded,
+                "logical line exceeds recognition cell limit",
+            ));
         }
         let mut text = String::new();
         let mut cells = Vec::new();
@@ -139,7 +142,10 @@ impl LogicalLine {
                 }
                 let start = text.len();
                 if cell.text.len() > MAX_TEXT_BYTES - text.len() {
-                    return Err("logical line exceeds recognition byte limit".into());
+                    return Err(crate::Error::new(
+                        crate::ErrorKind::LimitExceeded,
+                        "logical line exceeds recognition byte limit",
+                    ));
                 }
                 text.push_str(&cell.text);
                 cells.push(MappedCell {
@@ -162,7 +168,10 @@ impl LogicalLine {
 
     fn extend(&mut self, mut prefix: String, suffix: String) -> Result<()> {
         if prefix.len() + self.text.len() + suffix.len() > MAX_TEXT_BYTES {
-            return Err("logical line exceeds recognition byte limit".into());
+            return Err(crate::Error::new(
+                crate::ErrorKind::LimitExceeded,
+                "logical line exceeds recognition byte limit",
+            ));
         }
         if !prefix.is_empty() {
             for cell in &mut self.cells {

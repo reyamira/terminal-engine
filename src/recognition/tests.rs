@@ -250,7 +250,7 @@ fn unbroken_history_cannot_force_unbounded_lookback() {
         .feed(format!("https://example.org/{}", "a".repeat(8 * 300)).as_bytes())
         .unwrap();
     assert_eq!(
-        owner.detect_at(0, 0).unwrap_err(),
+        owner.detect_at(0, 0).unwrap_err().to_string(),
         "logical line exceeds recognition row limit"
     );
 }

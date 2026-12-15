@@ -184,7 +184,7 @@ pub fn recognize_text(text: &str) -> Vec<Recognition> {
         // Decimal-only hashes need explicit commit context, unlike counters.
         let context = text[..hash.start()].trim_end();
         if !hash.as_str().bytes().any(|b| b.is_ascii_alphabetic())
-            && context.split_whitespace().last() != Some("commit")
+            && context.split_whitespace().next_back() != Some("commit")
             && !context.ends_with('#')
         {
             continue;

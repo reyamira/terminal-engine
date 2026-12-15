@@ -5,7 +5,7 @@
 //! Add `LIBGL_ALWAYS_SOFTWARE=1` to select Mesa software rendering.
 use terminal_engine::{GpuRenderer, Session, SessionOptions};
 
-fn main() -> Result<(), String> {
+fn main() -> terminal_engine::Result<()> {
     let mut gpu = GpuRenderer::new("monospace", 14.0)?;
     println!("{}", gpu.graphics_info()?);
     let metrics = gpu.metrics();

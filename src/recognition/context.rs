@@ -20,36 +20,34 @@ pub(crate) fn line_context(
     let mut suffix = String::new();
     let mut visited = last - first + 1;
     if visited > MAX_CONTEXT_ROWS {
-        return Err("logical line exceeds recognition row limit".into());
+        return Err(crate::Error::new(
+            crate::ErrorKind::LimitExceeded,
+            "logical line exceeds recognition row limit",
+        ));
     }
     if first == 0 {
-        let grid = terminal
-            .grid_ref(Point::Viewport(Coordinate { x: 0, y: first }))
-            .map_err(|e| e.to_string())?;
-        if grid
-            .row()
-            .and_then(|row| row.is_wrap_continuation())
-            .map_err(|e| e.to_string())?
-        {
+        let grid = terminal.grid_ref(Point::Viewport(Coordinate { x: 0, y: first }))?;
+        if grid.row().and_then(|row| row.is_wrap_continuation())? {
             let screen = terminal
-                .point_from_grid_ref(grid, Space::Screen)
-                .map_err(|e| e.to_string())?
-                .ok_or("viewport row has no screen coordinate")?;
+                .point_from_grid_ref(grid, Space::Screen)?
+                .ok_or_else(|| crate::Error::invalid("viewport row has no screen coordinate"))?;
             let mut start = screen.y;
             while start > 0 {
                 if visited == MAX_CONTEXT_ROWS {
-                    return Err("logical line exceeds recognition row limit".into());
+                    return Err(crate::Error::new(
+                        crate::ErrorKind::LimitExceeded,
+                        "logical line exceeds recognition row limit",
+                    ));
                 }
-                let previous = terminal
-                    .grid_ref(Point::Screen(Coordinate { x: 0, y: start - 1 }))
-                    .map_err(|e| e.to_string())?;
-                let row = previous.row().map_err(|e| e.to_string())?;
-                if !row.is_wrapped().map_err(|e| e.to_string())? {
+                let previous =
+                    terminal.grid_ref(Point::Screen(Coordinate { x: 0, y: start - 1 }))?;
+                let row = previous.row()?;
+                if !row.is_wrapped()? {
                     break;
                 }
                 visited += 1;
                 start -= 1;
-                if !row.is_wrap_continuation().map_err(|e| e.to_string())? {
+                if !row.is_wrap_continuation()? {
                     break;
                 }
             }
@@ -59,36 +57,26 @@ pub(crate) fn line_context(
         }
     }
     if last + 1 == rows {
-        let grid = terminal
-            .grid_ref(Point::Viewport(Coordinate { x: 0, y: last }))
-            .map_err(|e| e.to_string())?;
-        if grid
-            .row()
-            .and_then(|row| row.is_wrapped())
-            .map_err(|e| e.to_string())?
-        {
+        let grid = terminal.grid_ref(Point::Viewport(Coordinate { x: 0, y: last }))?;
+        if grid.row().and_then(|row| row.is_wrapped())? {
             let screen = terminal
-                .point_from_grid_ref(grid, Space::Screen)
-                .map_err(|e| e.to_string())?
-                .ok_or("viewport row has no screen coordinate")?;
-            let total = terminal.scrollbar().map_err(|e| e.to_string())?.total;
+                .point_from_grid_ref(grid, Space::Screen)?
+                .ok_or_else(|| crate::Error::invalid("viewport row has no screen coordinate"))?;
+            let total = terminal.scrollbar()?.total;
             let mut end = screen.y;
             while u64::from(end) + 1 < total {
                 if visited == MAX_CONTEXT_ROWS {
-                    return Err("logical line exceeds recognition row limit".into());
+                    return Err(crate::Error::new(
+                        crate::ErrorKind::LimitExceeded,
+                        "logical line exceeds recognition row limit",
+                    ));
                 }
                 end = end
                     .checked_add(1)
                     .ok_or("screen coordinate exceeds recognition range")?;
                 visited += 1;
-                let next = terminal
-                    .grid_ref(Point::Screen(Coordinate { x: 0, y: end }))
-                    .map_err(|e| e.to_string())?;
-                if !next
-                    .row()
-                    .and_then(|row| row.is_wrapped())
-                    .map_err(|e| e.to_string())?
-                {
+                let next = terminal.grid_ref(Point::Screen(Coordinate { x: 0, y: end }))?;
+                if !next.row().and_then(|row| row.is_wrapped())? {
                     break;
                 }
             }
@@ -106,29 +94,24 @@ fn formatted_rows(
     first: u32,
     last: u32,
 ) -> Result<String> {
-    let start = terminal
-        .grid_ref(Point::Screen(Coordinate { x: 0, y: first }))
-        .map_err(|e| e.to_string())?;
-    let end = terminal
-        .grid_ref(Point::Screen(Coordinate {
-            x: (columns - 1) as u16,
-            y: last,
-        }))
-        .map_err(|e| e.to_string())?;
-    let mut formatter = Formatter::new(terminal).map_err(|e| e.to_string())?;
-    formatter
-        .set_selection(Some(terminal.select(start, end, false)))
-        .map_err(|e| e.to_string())?;
-    formatter.set_unwrap(true).map_err(|e| e.to_string())?;
-    formatter.set_trim(false).map_err(|e| e.to_string())?;
-    let size = formatter.format_len().map_err(|e| e.to_string())?;
+    let start = terminal.grid_ref(Point::Screen(Coordinate { x: 0, y: first }))?;
+    let end = terminal.grid_ref(Point::Screen(Coordinate {
+        x: (columns - 1) as u16,
+        y: last,
+    }))?;
+    let mut formatter = Formatter::new(terminal)?;
+    formatter.set_selection(Some(terminal.select(start, end, false)))?;
+    formatter.set_unwrap(true)?;
+    formatter.set_trim(false)?;
+    let size = formatter.format_len()?;
     if size > MAX_TEXT_BYTES {
-        return Err("logical line exceeds recognition byte limit".into());
+        return Err(crate::Error::new(
+            crate::ErrorKind::LimitExceeded,
+            "logical line exceeds recognition byte limit",
+        ));
     }
     let mut bytes = vec![0; size];
-    let written = formatter
-        .format_buf(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    let written = formatter.format_buf(&mut bytes)?;
     bytes.truncate(written);
-    String::from_utf8(bytes).map_err(|e| e.to_string())
+    String::from_utf8(bytes).map_err(crate::Error::from)
 }

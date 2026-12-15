@@ -5,7 +5,7 @@ use std::{
 };
 use terminal_engine::{Scheduler, SessionOptions};
 
-fn main() -> Result<(), String> {
+fn main() -> terminal_engine::Result<()> {
     let mut sessions = Scheduler::default();
     let mut command = Command::new("/bin/sh");
     command.args([

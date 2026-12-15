@@ -714,19 +714,22 @@ fn assert_retained_inspection(session: &mut Session, expected_input_error: &str)
     assert_eq!(session.info().viewport_offset, 0);
     let frame = session.frame().unwrap();
     assert_eq!((frame.columns, frame.rows), (24, 4));
-    assert_eq!(session.key("enter").unwrap_err(), expected_input_error);
+    assert_eq!(
+        session.key("enter").unwrap_err().to_string(),
+        expected_input_error
+    );
     session.set_preedit("pending commit").unwrap();
     assert_eq!(
-        session.commit_text("\u{f700}").unwrap_err(),
+        session.commit_text("\u{f700}").unwrap_err().to_string(),
         expected_input_error
     );
     assert_eq!(session.frame().unwrap().preedit, "pending commit");
     assert_eq!(
-        session.paste(b"must not run").unwrap_err(),
+        session.paste(b"must not run").unwrap_err().to_string(),
         expected_input_error
     );
     assert_eq!(
-        session.send(b"must not run").unwrap_err(),
+        session.send(b"must not run").unwrap_err().to_string(),
         expected_input_error
     );
     assert!(session.terminal.mode(Mode::FOCUS_EVENT).unwrap());
@@ -804,7 +807,8 @@ fn explicit_paste_rejects_reader_triggered_exit_without_discarding_input_as_a_re
             exit.store(0, Ordering::Release);
             writer.write_all(b"must not run")
         })
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert_eq!(error, "shell has exited");
         assert!(rx.next_chunk().unwrap().is_none());
         // The explicit context must end even when its callback rejects output.

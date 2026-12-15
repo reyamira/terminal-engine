@@ -8,7 +8,7 @@
 mod sequence;
 mod text;
 
-pub use sequence::AutomationSequence;
+pub use sequence::Sequence;
 
 use crate::{
     Scheduler, SchedulerWake, Session, SessionId, SessionInfo, SessionMode, SessionUpdate,
@@ -25,7 +25,7 @@ use std::{
 
 /// Conditions inspect native VT state, not raw escape sequences or event retention.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AutomationCondition {
+pub enum Condition {
     /// A literal substring of the current viewport's plain text.
     VisibleText(String),
     /// No ingested output for this duration, with no output waiting for service.
@@ -43,7 +43,7 @@ pub enum AutomationCondition {
 /// A fresh snapshot captured only when a condition matches, or on explicit request.
 /// Terminal text and child-reported intelligence remain untrusted data.
 #[derive(Clone, Debug)]
-pub struct AutomationObservation {
+pub struct Observation {
     pub session: SessionInfo,
     pub visible_text: String,
     pub intelligence: TerminalIntelligence,
@@ -51,13 +51,11 @@ pub struct AutomationObservation {
     pub output_drained: bool,
 }
 
-impl AutomationObservation {
+impl Observation {
     /// Capture current state without servicing the scheduler or waiting for output.
     /// The owner must service pending output first when a drained snapshot is needed.
-    pub fn capture(session: &Session) -> Result<Self, AutomationError> {
-        let visible_text = session
-            .read("viewport", "plain")
-            .map_err(AutomationError::Session)?;
+    pub fn capture(session: &Session) -> crate::Result<Self, Error> {
+        let visible_text = session.read("viewport", "plain").map_err(Error::Session)?;
         Ok(Self::with_text(session, visible_text))
     }
 
@@ -74,12 +72,12 @@ impl AutomationObservation {
 
 /// A thread-safe, one-way cancellation request, tied to the owning scheduler.
 #[derive(Clone)]
-pub struct AutomationCancel {
+pub struct Cancel {
     cancelled: Arc<AtomicBool>,
     wake: SchedulerWake,
 }
 
-impl AutomationCancel {
+impl Cancel {
     /// Publish cancellation before waking the owner, including a cancellation
     /// that races with its transition from `poll` to `Scheduler::wait`.
     pub fn cancel(&self) {
@@ -93,26 +91,26 @@ impl AutomationCancel {
 }
 
 #[derive(Debug)]
-pub enum AutomationPoll {
+pub enum Poll {
     /// Recheck on a scheduler notification, or at this deadline, whichever is first.
     /// This is an idle or timeout deadline, never a recurring polling interval.
     Pending {
         deadline: Instant,
     },
-    Matched(AutomationObservation),
+    Matched(Observation),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AutomationError {
+pub enum Error {
     MissingSession(SessionId),
     Cancelled,
     TimedOut,
     DeadlineOverflow,
-    Session(String),
-    Driver(String),
+    Session(crate::Error),
+    Driver(crate::Error),
 }
 
-impl fmt::Display for AutomationError {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingSession(id) => write!(f, "session {id} is not scheduled"),
@@ -125,7 +123,14 @@ impl fmt::Display for AutomationError {
     }
 }
 
-impl std::error::Error for AutomationError {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Session(error) | Self::Driver(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 struct InputBoundary {
     started: Instant,
@@ -141,35 +146,35 @@ enum ConditionPoll {
 
 /// A bounded wait that does not own or borrow the scheduler between polls.
 /// Cancellation is permanent. Drop the wait and its cancellation handles when done.
-pub struct AutomationWait {
+pub struct Wait {
     id: SessionId,
-    condition: AutomationCondition,
+    condition: Condition,
     started: Instant,
     deadline: Instant,
-    cancel: AutomationCancel,
+    cancel: Cancel,
     input: Option<InputBoundary>,
 }
 
-impl AutomationWait {
+impl Wait {
     pub fn new(
         scheduler: &Scheduler,
         id: SessionId,
-        condition: AutomationCondition,
+        condition: Condition,
         timeout: Duration,
-    ) -> Result<Self, AutomationError> {
+    ) -> crate::Result<Self, Error> {
         if scheduler.session(id).is_none() {
-            return Err(AutomationError::MissingSession(id));
+            return Err(Error::MissingSession(id));
         }
         let started = Instant::now();
         let deadline = started
             .checked_add(timeout)
-            .ok_or(AutomationError::DeadlineOverflow)?;
+            .ok_or(Error::DeadlineOverflow)?;
         Ok(Self {
             id,
             condition,
             started,
             deadline,
-            cancel: AutomationCancel {
+            cancel: Cancel {
                 cancelled: Arc::new(AtomicBool::new(false)),
                 wake: scheduler.wake_handle(),
             },
@@ -189,12 +194,12 @@ impl AutomationWait {
     pub fn after_input(
         scheduler: &mut Scheduler,
         id: SessionId,
-        condition: AutomationCondition,
+        condition: Condition,
         timeout: Duration,
         input: impl FnOnce(&mut Session) -> crate::Result<()>,
-    ) -> Result<Self, AutomationError> {
+    ) -> crate::Result<Self, Error> {
         let mut wait = Self::new(scheduler, id, condition, timeout)?;
-        let capture_text = matches!(wait.condition, AutomationCondition::VisibleText(_));
+        let capture_text = matches!(wait.condition, Condition::VisibleText(_));
         wait.submit_input(scheduler, capture_text, input)?;
         Ok(wait)
     }
@@ -204,24 +209,24 @@ impl AutomationWait {
         scheduler: &mut Scheduler,
         capture_text: bool,
         input: impl FnOnce(&mut Session) -> crate::Result<()>,
-    ) -> Result<(), AutomationError> {
+    ) -> crate::Result<(), Error> {
         self.check_status(Instant::now())?;
         let session = scheduler
             .session(self.id)
-            .ok_or(AutomationError::MissingSession(self.id))?;
+            .ok_or(Error::MissingSession(self.id))?;
         let prompt_revision = session.prompt_start_revision();
         let visible_text = capture_text
             .then(|| session.read("viewport", "plain"))
             .transpose()
-            .map_err(AutomationError::Session)?;
+            .map_err(Error::Session)?;
         self.check_status(Instant::now())?;
         let started = Instant::now();
         let (current, result) = scheduler
             .with_session(self.id, input)
-            .ok_or(AutomationError::MissingSession(self.id))?;
-        result.map_err(AutomationError::Session)?;
+            .ok_or(Error::MissingSession(self.id))?;
+        result.map_err(Error::Session)?;
         if current != self.id {
-            return Err(AutomationError::MissingSession(self.id));
+            return Err(Error::MissingSession(self.id));
         }
         let revision = scheduler.session(self.id).unwrap().revision();
         self.input = Some(InputBoundary {
@@ -230,18 +235,18 @@ impl AutomationWait {
             revision,
             visible_text,
         });
-        if let AutomationCondition::RevisionChanged(after) = &mut self.condition {
+        if let Condition::RevisionChanged(after) = &mut self.condition {
             *after = revision;
         }
         Ok(())
     }
 
-    fn check_status(&self, now: Instant) -> Result<(), AutomationError> {
+    fn check_status(&self, now: Instant) -> crate::Result<(), Error> {
         if self.cancel.is_cancelled() {
-            return Err(AutomationError::Cancelled);
+            return Err(Error::Cancelled);
         }
         if now >= self.deadline {
-            return Err(AutomationError::TimedOut);
+            return Err(Error::TimedOut);
         }
         Ok(())
     }
@@ -252,13 +257,13 @@ impl AutomationWait {
         &self,
         scheduler: &Scheduler,
         updates: &[SessionUpdate],
-    ) -> Result<AutomationPoll, AutomationError> {
+    ) -> crate::Result<Poll, Error> {
         self.check_status(Instant::now())?;
         check_updates(self.id, updates)?;
         self.poll(scheduler)
     }
 
-    pub fn cancellation_handle(&self) -> AutomationCancel {
+    pub fn cancellation_handle(&self) -> Cancel {
         self.cancel.clone()
     }
 
@@ -269,20 +274,16 @@ impl AutomationWait {
     /// Evaluate without waiting, parsing pending output, or consuming updates.
     /// Service the scheduler first, then poll after host requests have been applied.
     /// Cancellation and the timeout take precedence over a matching condition.
-    pub fn poll(&self, scheduler: &Scheduler) -> Result<AutomationPoll, AutomationError> {
+    pub fn poll(&self, scheduler: &Scheduler) -> crate::Result<Poll, Error> {
         self.poll_at(scheduler, Instant::now())
     }
 
-    fn poll_at(
-        &self,
-        scheduler: &Scheduler,
-        now: Instant,
-    ) -> Result<AutomationPoll, AutomationError> {
+    fn poll_at(&self, scheduler: &Scheduler, now: Instant) -> crate::Result<Poll, Error> {
         match self.evaluate_at(scheduler, now)? {
-            ConditionPoll::Pending { deadline } => Ok(AutomationPoll::Pending { deadline }),
-            ConditionPoll::Matched { visible_text } => self
-                .observation(scheduler, visible_text)
-                .map(AutomationPoll::Matched),
+            ConditionPoll::Pending { deadline } => Ok(Poll::Pending { deadline }),
+            ConditionPoll::Matched { visible_text } => {
+                self.observation(scheduler, visible_text).map(Poll::Matched)
+            }
         }
     }
 
@@ -290,13 +291,13 @@ impl AutomationWait {
         &self,
         scheduler: &Scheduler,
         visible_text: Option<String>,
-    ) -> Result<AutomationObservation, AutomationError> {
+    ) -> crate::Result<Observation, Error> {
         let session = scheduler
             .session(self.id)
-            .ok_or(AutomationError::MissingSession(self.id))?;
+            .ok_or(Error::MissingSession(self.id))?;
         match visible_text {
-            Some(text) => Ok(AutomationObservation::with_text(session, text)),
-            None => AutomationObservation::capture(session),
+            Some(text) => Ok(Observation::with_text(session, text)),
+            None => Observation::capture(session),
         }
     }
 
@@ -304,24 +305,22 @@ impl AutomationWait {
         &self,
         scheduler: &Scheduler,
         now: Instant,
-    ) -> Result<ConditionPoll, AutomationError> {
+    ) -> crate::Result<ConditionPoll, Error> {
         self.check_status(now)?;
         let session = scheduler
             .session(self.id)
-            .ok_or(AutomationError::MissingSession(self.id))?;
+            .ok_or(Error::MissingSession(self.id))?;
         let mut next = self.deadline;
         let mut visible_text = None;
         let matched = match &self.condition {
-            AutomationCondition::VisibleText(needle) => {
+            Condition::VisibleText(needle) => {
                 let fresh = self.input.as_ref().is_none_or(|input| {
                     session
                         .last_output_at()
                         .is_some_and(|last| last >= input.started)
                 });
                 if fresh {
-                    let text = session
-                        .read("viewport", "plain")
-                        .map_err(AutomationError::Session)?;
+                    let text = session.read("viewport", "plain").map_err(Error::Session)?;
                     let matched = match self
                         .input
                         .as_ref()
@@ -336,7 +335,7 @@ impl AutomationWait {
                     false
                 }
             }
-            AutomationCondition::Idle(quiet) => {
+            Condition::Idle(quiet) => {
                 let mut last = session.last_output_at().unwrap_or(self.started);
                 if let Some(input) = &self.input {
                     last = last.max(input.started);
@@ -352,18 +351,18 @@ impl AutomationWait {
                     false
                 }
             }
-            AutomationCondition::Exited => {
+            Condition::Exited => {
                 session.mode() != SessionMode::Replay
                     && !session.is_alive()
                     && session.output_drained()
             }
-            AutomationCondition::RevisionChanged(after) => session.revision() != *after,
-            AutomationCondition::Prompt => {
+            Condition::RevisionChanged(after) => session.revision() != *after,
+            Condition::Prompt => {
                 let fresh = self
                     .input
                     .as_ref()
                     .is_none_or(|input| session.prompt_start_revision() != input.prompt_revision);
-                fresh && session.at_prompt().map_err(AutomationError::Session)?
+                fresh && session.at_prompt().map_err(Error::Session)?
             }
         };
         if matched {
@@ -384,7 +383,7 @@ impl AutomationWait {
         &self,
         scheduler: &mut Scheduler,
         drive: impl FnMut(&mut Scheduler, &[SessionUpdate]) -> crate::Result<()>,
-    ) -> Result<AutomationObservation, AutomationError> {
+    ) -> crate::Result<Observation, Error> {
         run_driver(
             scheduler,
             self.deadline,
@@ -395,13 +394,13 @@ impl AutomationWait {
     }
 }
 
-fn check_updates(id: SessionId, updates: &[SessionUpdate]) -> Result<(), AutomationError> {
+fn check_updates(id: SessionId, updates: &[SessionUpdate]) -> crate::Result<(), Error> {
     if let Some(error) = updates
         .iter()
         .filter(|update| update.id == id)
         .find_map(|update| update.error.as_ref())
     {
-        return Err(AutomationError::Session(error.clone()));
+        return Err(Error::Session(error.clone()));
     }
     Ok(())
 }
@@ -409,22 +408,22 @@ fn check_updates(id: SessionId, updates: &[SessionUpdate]) -> Result<(), Automat
 fn run_driver(
     scheduler: &mut Scheduler,
     deadline: Instant,
-    cancel: &AutomationCancel,
+    cancel: &Cancel,
     mut drive: impl FnMut(&mut Scheduler, &[SessionUpdate]) -> crate::Result<()>,
-    mut poll: impl FnMut(&mut Scheduler, &[SessionUpdate]) -> Result<AutomationPoll, AutomationError>,
-) -> Result<AutomationObservation, AutomationError> {
+    mut poll: impl FnMut(&mut Scheduler, &[SessionUpdate]) -> crate::Result<Poll, Error>,
+) -> crate::Result<Observation, Error> {
     loop {
         if cancel.is_cancelled() {
-            return Err(AutomationError::Cancelled);
+            return Err(Error::Cancelled);
         }
         if Instant::now() >= deadline {
-            return Err(AutomationError::TimedOut);
+            return Err(Error::TimedOut);
         }
         let updates = scheduler.service();
-        drive(scheduler, &updates).map_err(AutomationError::Driver)?;
+        drive(scheduler, &updates).map_err(Error::Driver)?;
         match poll(scheduler, &updates)? {
-            AutomationPoll::Matched(observation) => return Ok(observation),
-            AutomationPoll::Pending { deadline } => {
+            Poll::Matched(observation) => return Ok(observation),
+            Poll::Pending { deadline } => {
                 scheduler.wait(Some(deadline.saturating_duration_since(Instant::now())));
             }
         }
@@ -469,10 +468,10 @@ mod tests {
             .unwrap();
     }
 
-    fn matched(wait: &AutomationWait, scheduler: &Scheduler) -> AutomationObservation {
+    fn matched(wait: &Wait, scheduler: &Scheduler) -> Observation {
         match wait.poll(scheduler).unwrap() {
-            AutomationPoll::Matched(observation) => observation,
-            AutomationPoll::Pending { .. } => panic!("condition did not match"),
+            Poll::Matched(observation) => observation,
+            Poll::Pending { .. } => panic!("condition did not match"),
         }
     }
 
@@ -481,18 +480,15 @@ mod tests {
         let mut scheduler = Scheduler::default();
         let id = attached(&mut scheduler);
         feed(&mut scheduler, id, b"old ready");
-        let wait = AutomationWait::after_input(
+        let wait = Wait::after_input(
             &mut scheduler,
             id,
-            AutomationCondition::VisibleText("new ready".into()),
+            Condition::VisibleText("new ready".into()),
             Duration::from_secs(1),
             |session| session.send(b"command\r"),
         )
         .unwrap();
-        assert!(matches!(
-            wait.poll(&scheduler),
-            Ok(AutomationPoll::Pending { .. })
-        ));
+        assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
         feed(&mut scheduler, id, b"\r\x1b[2Knew ready");
         let observation = matched(&wait, &scheduler);
         assert!(observation.visible_text.contains("new ready"));
@@ -514,17 +510,14 @@ mod tests {
         .unwrap();
         let id = scheduler.insert(session).unwrap();
         feed(&mut scheduler, id, b"old-marker\r\nmiddle\r\nnew-marker");
-        let wait = AutomationWait::new(
+        let wait = Wait::new(
             &scheduler,
             id,
-            AutomationCondition::VisibleText("old-marker".into()),
+            Condition::VisibleText("old-marker".into()),
             Duration::from_secs(1),
         )
         .unwrap();
-        assert!(matches!(
-            wait.poll(&scheduler),
-            Ok(AutomationPoll::Pending { .. })
-        ));
+        assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
         scheduler
             .with_session(id, |session| session.scroll(crate::ScrollNavigation::Top))
             .unwrap()
@@ -540,27 +533,18 @@ mod tests {
         let mut scheduler = Scheduler::default();
         let id = attached(&mut scheduler);
         feed(&mut scheduler, id, b"\x1b]133;A\x07> \x1b]133;B\x07");
-        let current = AutomationWait::new(
-            &scheduler,
-            id,
-            AutomationCondition::Prompt,
-            Duration::from_secs(1),
-        )
-        .unwrap();
+        let current = Wait::new(&scheduler, id, Condition::Prompt, Duration::from_secs(1)).unwrap();
         matched(&current, &scheduler);
-        let wait = AutomationWait::after_input(
+        let wait = Wait::after_input(
             &mut scheduler,
             id,
-            AutomationCondition::Prompt,
+            Condition::Prompt,
             Duration::from_secs(1),
             |session| session.send(b"command\r"),
         )
         .unwrap();
         feed(&mut scheduler, id, b"unrelated output");
-        assert!(matches!(
-            wait.poll(&scheduler),
-            Ok(AutomationPoll::Pending { .. })
-        ));
+        assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
         feed(
             &mut scheduler,
             id,
@@ -574,19 +558,16 @@ mod tests {
         let mut scheduler = Scheduler::default();
         let id = attached(&mut scheduler);
         feed(&mut scheduler, id, b"\x1b]133;A\x07> ");
-        let wait = AutomationWait::after_input(
+        let wait = Wait::after_input(
             &mut scheduler,
             id,
-            AutomationCondition::Prompt,
+            Condition::Prompt,
             Duration::from_secs(1),
             |session| session.send(b"command\r"),
         )
         .unwrap();
         feed(&mut scheduler, id, b"\x1b]133;B\x07");
-        assert!(matches!(
-            wait.poll(&scheduler),
-            Ok(AutomationPoll::Pending { .. })
-        ));
+        assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
         feed(
             &mut scheduler,
             id,
@@ -600,17 +581,17 @@ mod tests {
         let mut scheduler = Scheduler::default();
         let id = attached(&mut scheduler);
         let called = std::cell::Cell::new(false);
-        let result = AutomationWait::after_input(
+        let result = Wait::after_input(
             &mut scheduler,
             id,
-            AutomationCondition::Prompt,
+            Condition::Prompt,
             Duration::ZERO,
             |_| {
                 called.set(true);
                 Ok(())
             },
         );
-        assert!(matches!(result, Err(AutomationError::TimedOut)));
+        assert!(matches!(result, Err(Error::TimedOut)));
         assert!(!called.get());
     }
 
@@ -623,10 +604,10 @@ mod tests {
         feed(&mut scheduler, id, b"output");
         let output = scheduler.session(id).unwrap().last_output_at().unwrap();
         let quiet = Duration::from_millis(20);
-        let wait = AutomationWait::new(
+        let wait = Wait::new(
             &scheduler,
             id,
-            AutomationCondition::Idle(quiet),
+            Condition::Idle(quiet),
             Duration::from_secs(1),
         )
         .unwrap();
@@ -641,24 +622,24 @@ mod tests {
         );
         assert!(matches!(
             wait.poll_at(&scheduler, output + quiet - Duration::from_nanos(1)),
-            Ok(AutomationPoll::Pending { deadline }) if deadline == output + quiet
+            Ok(Poll::Pending { deadline }) if deadline == output + quiet
         ));
         assert!(matches!(
             wait.poll_at(&scheduler, output + quiet),
-            Ok(AutomationPoll::Matched(_))
+            Ok(Poll::Matched(_))
         ));
         feed(&mut scheduler, id, b"more");
         let newer = scheduler.session(id).unwrap().last_output_at().unwrap();
         assert!(matches!(
             wait.poll_at(&scheduler, newer + quiet - Duration::from_nanos(1)),
-            Ok(AutomationPoll::Pending { deadline }) if deadline == newer + quiet
+            Ok(Poll::Pending { deadline }) if deadline == newer + quiet
         ));
 
         let host = attached(&mut scheduler);
-        let wait = AutomationWait::after_input(
+        let wait = Wait::after_input(
             &mut scheduler,
             host,
-            AutomationCondition::Idle(quiet),
+            Condition::Idle(quiet),
             Duration::from_secs(1),
             |session| session.send(b"input"),
         )
@@ -666,7 +647,7 @@ mod tests {
         let since = wait.input.as_ref().unwrap().started;
         assert!(matches!(
             wait.poll_at(&scheduler, since + quiet),
-            Ok(AutomationPoll::Matched(_))
+            Ok(Poll::Matched(_))
         ));
     }
 
@@ -676,25 +657,16 @@ mod tests {
         let replay = scheduler
             .insert(Session::replay(SessionOptions::default()).unwrap())
             .unwrap();
-        let wait = AutomationWait::new(
+        let wait = Wait::new(
             &scheduler,
             replay,
-            AutomationCondition::Exited,
+            Condition::Exited,
             Duration::from_secs(1),
         )
         .unwrap();
-        assert!(matches!(
-            wait.poll(&scheduler),
-            Ok(AutomationPoll::Pending { .. })
-        ));
+        assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
         let id = attached(&mut scheduler);
-        let wait = AutomationWait::new(
-            &scheduler,
-            id,
-            AutomationCondition::Exited,
-            Duration::from_secs(1),
-        )
-        .unwrap();
+        let wait = Wait::new(&scheduler, id, Condition::Exited, Duration::from_secs(1)).unwrap();
         feed(&mut scheduler, id, b"final output");
         scheduler
             .with_session(id, |session| session.finish_attached(7))
@@ -712,20 +684,33 @@ mod tests {
         let mut scheduler = Scheduler::default();
         let id = attached(&mut scheduler);
         let before = scheduler.session(id).unwrap().revision();
-        let wait = AutomationWait::after_input(
+        let wait = Wait::after_input(
             &mut scheduler,
             id,
-            AutomationCondition::RevisionChanged(before),
+            Condition::RevisionChanged(before),
             Duration::from_secs(1),
             |session| session.send(b"input"),
         )
         .unwrap();
-        assert!(matches!(
-            wait.poll(&scheduler),
-            Ok(AutomationPoll::Pending { .. })
-        ));
+        assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
         feed(&mut scheduler, id, b"response");
         matched(&wait, &scheduler);
+    }
+
+    #[test]
+    fn driver_failure_keeps_its_typed_cause_and_error_source() {
+        let mut scheduler = Scheduler::default();
+        let id = attached(&mut scheduler);
+        let wait = Wait::new(&scheduler, id, Condition::Prompt, Duration::from_secs(1)).unwrap();
+        let cause = crate::Error::from("host stopped");
+        let error = wait
+            .run(&mut scheduler, |_, _| Err(cause.clone()))
+            .unwrap_err();
+        assert!(matches!(&error, Error::Driver(error) if error == &cause));
+        assert_eq!(
+            std::error::Error::source(&error).unwrap().to_string(),
+            cause.to_string()
+        );
     }
 
     #[test]
@@ -735,10 +720,10 @@ mod tests {
         let other = attached(&mut scheduler);
         let wake = scheduler.wake_handle();
         let (send, receive) = std::sync::mpsc::channel();
-        let wait = AutomationWait::new(
+        let wait = Wait::new(
             &scheduler,
             target,
-            AutomationCondition::VisibleText("host response".into()),
+            Condition::VisibleText("host response".into()),
             Duration::from_secs(1),
         )
         .unwrap();
@@ -769,10 +754,10 @@ mod tests {
     fn cancellation_wakes_a_driver_without_output_or_sleeping() {
         let mut scheduler = Scheduler::default();
         let id = attached(&mut scheduler);
-        let wait = AutomationWait::new(
+        let wait = Wait::new(
             &scheduler,
             id,
-            AutomationCondition::VisibleText("never".into()),
+            Condition::VisibleText("never".into()),
             Duration::from_secs(1),
         )
         .unwrap();
@@ -790,36 +775,27 @@ mod tests {
             Ok(())
         });
         producer.join().unwrap();
-        assert!(matches!(result, Err(AutomationError::Cancelled)));
+        assert!(matches!(result, Err(Error::Cancelled)));
     }
 
     #[test]
     fn timeout_cancel_and_removed_session_are_terminal_errors() {
         let mut scheduler = Scheduler::default();
         let id = attached(&mut scheduler);
-        let wait = AutomationWait::new(
-            &scheduler,
-            id,
-            AutomationCondition::Prompt,
-            Duration::from_secs(1),
-        )
-        .unwrap();
+        let wait = Wait::new(&scheduler, id, Condition::Prompt, Duration::from_secs(1)).unwrap();
         assert!(matches!(
             wait.poll_at(&scheduler, wait.deadline()),
-            Err(AutomationError::TimedOut)
+            Err(Error::TimedOut)
         ));
         scheduler.remove(id).unwrap();
         assert!(
-            matches!(wait.poll(&scheduler), Err(AutomationError::MissingSession(missing)) if missing == id)
+            matches!(wait.poll(&scheduler), Err(Error::MissingSession(missing)) if missing == id)
         );
         wait.cancellation_handle().cancel();
+        assert!(matches!(wait.poll(&scheduler), Err(Error::Cancelled)));
         assert!(matches!(
-            wait.poll(&scheduler),
-            Err(AutomationError::Cancelled)
-        ));
-        assert!(matches!(
-            AutomationWait::new(&scheduler, id, AutomationCondition::Prompt, Duration::from_secs(1)),
-            Err(AutomationError::MissingSession(missing)) if missing == id
+            Wait::new(&scheduler, id, Condition::Prompt, Duration::from_secs(1)),
+            Err(Error::MissingSession(missing)) if missing == id
         ));
     }
 
@@ -838,13 +814,7 @@ mod tests {
         let id = scheduler
             .spawn_command(SessionOptions::default(), command)
             .unwrap();
-        let wait = AutomationWait::new(
-            &scheduler,
-            id,
-            AutomationCondition::Exited,
-            Duration::from_secs(3),
-        )
-        .unwrap();
+        let wait = Wait::new(&scheduler, id, Condition::Exited, Duration::from_secs(3)).unwrap();
         let mut output_turns = 0;
         let mut gate_sent = false;
         let observation = wait
@@ -885,19 +855,19 @@ mod tests {
         let id = scheduler
             .spawn_command(SessionOptions::default(), command)
             .unwrap();
-        AutomationWait::new(
+        Wait::new(
             &scheduler,
             id,
-            AutomationCondition::VisibleText("ready".into()),
+            Condition::VisibleText("ready".into()),
             Duration::from_secs(3),
         )
         .unwrap()
         .run(&mut scheduler, |_, _| Ok(()))
         .unwrap();
-        let wait = AutomationWait::after_input(
+        let wait = Wait::after_input(
             &mut scheduler,
             id,
-            AutomationCondition::VisibleText("reply:hello".into()),
+            Condition::VisibleText("reply:hello".into()),
             Duration::from_secs(3),
             |session| session.send(b"hello\n"),
         )

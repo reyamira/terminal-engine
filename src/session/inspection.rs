@@ -13,7 +13,9 @@ use libghostty_vt::{
 
 pub(super) fn point(columns: u32, rows: u32, column: u32, row: u32) -> Result<Point> {
     if column >= columns || row >= rows {
-        return Err("cell position is outside the viewport".into());
+        return Err(crate::Error::invalid(
+            "cell position is outside the viewport",
+        ));
     }
     Ok(Point::Viewport(Coordinate {
         x: column as u16,
@@ -44,48 +46,44 @@ pub(super) fn select(
     request: SelectionInput,
 ) -> Result<()> {
     let selection = if request.kind == "all" {
-        terminal.select_all().map_err(|e| e.to_string())?
+        terminal.select_all()?
     } else {
-        let start = terminal
-            .grid_ref(point(columns, rows, request.column, request.row)?)
-            .map_err(|e| e.to_string())?;
+        let start = terminal.grid_ref(point(columns, rows, request.column, request.row)?)?;
         match request.kind.as_str() {
             "range" => {
-                let end = terminal
-                    .grid_ref(point(
-                        columns,
-                        rows,
-                        request.end_column.ok_or("range requires end_column")?,
-                        request.end_row.ok_or("range requires end_row")?,
-                    )?)
-                    .map_err(|e| e.to_string())?;
+                let end = terminal.grid_ref(point(
+                    columns,
+                    rows,
+                    request
+                        .end_column
+                        .ok_or_else(|| crate::Error::invalid("range requires end_column"))?,
+                    request
+                        .end_row
+                        .ok_or_else(|| crate::Error::invalid("range requires end_row"))?,
+                )?)?;
                 Some(terminal.select(start, end, request.rectangle))
             }
-            "word" => terminal
-                .select_word(start)
-                .finish()
-                .map_err(|e| e.to_string())?,
-            "line" => terminal
-                .select_line(start)
-                .finish()
-                .map_err(|e| e.to_string())?,
-            "output" => terminal.select_output(start).map_err(|e| e.to_string())?,
-            _ => return Err("selection kind must be range, word, line, output, or all".into()),
+            "word" => terminal.select_word(start).finish()?,
+            "line" => terminal.select_line(start).finish()?,
+            "output" => terminal.select_output(start)?,
+            _ => {
+                return Err(crate::Error::invalid(
+                    "selection kind must be range, word, line, output, or all",
+                ));
+            }
         }
     };
-    terminal
-        .set_selection(selection)
-        .map_err(|e| e.to_string())?;
+    terminal.set_selection(selection)?;
     Ok(())
 }
 
 pub(super) fn clear_selection(terminal: &Terminal<'_, '_>) -> Result<()> {
-    terminal.set_selection(None).map_err(|e| e.to_string())?;
+    terminal.set_selection(None)?;
     Ok(())
 }
 
 pub(super) fn selection_text(terminal: &Terminal<'_, '_>) -> Result<String> {
-    match terminal.selection().map_err(|e| e.to_string())? {
+    match terminal.selection()? {
         Some(selection) => format_selection(terminal, Some(selection), Format::Plain),
         None => Ok(String::new()),
     }
@@ -101,54 +99,46 @@ pub(super) fn search(
 ) -> Result<SearchResult> {
     if let Some(direction) = direction {
         if direction != "next" && direction != "previous" {
-            return Err("search direction must be next or previous".into());
+            return Err(crate::Error::invalid(
+                "search direction must be next or previous",
+            ));
         }
-        if search
-            .needle()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default()
-            != query.as_bytes()
-        {
-            return Err("search navigation requires the current query".into());
+        if search.needle()?.unwrap_or_default() != query.as_bytes() {
+            return Err(crate::Error::invalid(
+                "search navigation requires the current query",
+            ));
         }
     } else {
-        search
-            .set_needle(terminal, b"")
-            .map_err(|e| e.to_string())?;
-        search
-            .set_needle(terminal, query)
-            .map_err(|e| e.to_string())?;
+        search.set_needle(terminal, b"")?;
+        search.set_needle(terminal, query)?;
     }
     // Native search feeds its own work in chunks.
-    search.run(terminal).map_err(|e| e.to_string())?;
+    search.run(terminal)?;
     let selected = match direction {
-        Some("previous") => search.select_prev(terminal).map_err(|e| e.to_string())?,
-        _ if !query.is_empty() => search.select_next(terminal).map_err(|e| e.to_string())?,
+        Some("previous") => search.select_prev(terminal)?,
+        _ if !query.is_empty() => search.select_next(terminal)?,
         _ => None,
     };
     let selected = if let Some(selected) = selected {
         selection_match(
             terminal,
-            selected.selection().map_err(|e| e.to_string())?,
+            selected.selection()?,
             rows,
-            Some(selected.index().map_err(|e| e.to_string())?),
+            Some(selected.index()?),
         )?
     } else {
         None
     };
-    search.feed(terminal).map_err(|e| e.to_string())?;
+    search.feed(terminal)?;
     let mut visible = Vec::new();
-    for selection in search
-        .viewport_matches(terminal, matches)
-        .map_err(|e| e.to_string())?
-    {
+    for selection in search.viewport_matches(terminal, matches)? {
         if let Some(found) = selection_match(terminal, selection, rows, None)? {
             visible.push(found);
         }
     }
     Ok(SearchResult {
         query: query.into(),
-        total_matches: search.total_matches().map_err(|e| e.to_string())?,
+        total_matches: search.total_matches()?,
         matches: visible,
         selected,
     })
@@ -159,7 +149,7 @@ pub(super) fn parse_format(format: &str) -> Result<Format> {
         "plain" => Ok(Format::Plain),
         "vt" => Ok(Format::Vt),
         "html" => Ok(Format::Html),
-        _ => Err("format must be plain, vt, or html".into()),
+        _ => Err(crate::Error::invalid("format must be plain, vt, or html")),
     }
 }
 
@@ -201,10 +191,14 @@ pub(super) fn read(
                 }),
             )
         }
-        _ => return Err("scope must be viewport, screen, or history".into()),
+        _ => {
+            return Err(crate::Error::invalid(
+                "scope must be viewport, screen, or history",
+            ));
+        }
     };
-    let start = terminal.grid_ref(start).map_err(|e| e.to_string())?;
-    let end = terminal.grid_ref(end).map_err(|e| e.to_string())?;
+    let start = terminal.grid_ref(start)?;
+    let end = terminal.grid_ref(end)?;
     format_selection(terminal, Some(terminal.select(start, end, false)), format)
 }
 
@@ -218,12 +212,8 @@ pub(super) fn apply_cursor_defaults(
         CursorDefaultStyle::Underline => CursorStyle::Underline,
         CursorDefaultStyle::Hollow => CursorStyle::BlockHollow,
     });
-    terminal
-        .set_default_cursor_style(style)
-        .map_err(|e| e.to_string())?;
-    terminal
-        .set_default_cursor_blink(defaults.blink)
-        .map_err(|e| e.to_string())?;
+    terminal.set_default_cursor_style(style)?;
+    terminal.set_default_cursor_blink(defaults.blink)?;
     Ok(())
 }
 

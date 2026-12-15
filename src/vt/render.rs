@@ -53,10 +53,19 @@ fn mouse_shape(shape: libghostty_vt::mouse::Shape) -> Result<&'static str> {
     })
 }
 
+/// Native dirty flags are consumed by the first observer. Keep the last change
+/// per row so slower observers can catch up without decoding every cell.
+pub(crate) struct SharedRows<'a> {
+    pub stamps: &'a mut Vec<u64>,
+    pub current: u64,
+    pub previous: Option<u64>,
+}
+
 pub struct Renderer {
     pub(crate) native: RenderState<'static>,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
+    scratch: FrameCell,
     pub images: images::Images,
     pub frame: Frame,
 }
@@ -64,9 +73,10 @@ pub struct Renderer {
 impl Renderer {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            native: RenderState::new().map_err(|e| e.to_string())?,
-            rows: RowIterator::new().map_err(|e| e.to_string())?,
-            cells: CellIterator::new().map_err(|e| e.to_string())?,
+            native: RenderState::new()?,
+            rows: RowIterator::new()?,
+            cells: CellIterator::new()?,
+            scratch: FrameCell::default(),
             images: images::Images::new()?,
             frame: Frame {
                 image_screen: 1,
@@ -75,15 +85,17 @@ impl Renderer {
         })
     }
 
+    pub(crate) fn scratch_capacity_bytes(&self) -> usize {
+        self.scratch.text.capacity()
+    }
+
     pub fn set_overscan(&mut self, options: FrameOptions) -> Result<()> {
-        let current = self.native.overscan_request().map_err(|e| e.to_string())?;
+        let current = self.native.overscan_request()?;
         if current.above != options.overscan_above || current.below != options.overscan_below {
-            self.native
-                .set_overscan(Overscan {
-                    above: options.overscan_above,
-                    below: options.overscan_below,
-                })
-                .map_err(|e| e.to_string())?;
+            self.native.set_overscan(Overscan {
+                above: options.overscan_above,
+                below: options.overscan_below,
+            })?;
         }
         Ok(())
     }
@@ -95,28 +107,28 @@ impl Renderer {
         screen_changed: bool,
         revision: u64,
         materialize: bool,
+        mut shared: Option<SharedRows<'_>>,
     ) -> Result<bool> {
-        self.frame.synchronized_output = terminal
-            .mode(libghostty_vt::mode::Mode::SYNC_OUTPUT)
-            .map_err(|e| e.to_string())?;
-        self.frame.mouse_shape = mouse_shape(terminal.mouse_shape().map_err(|e| e.to_string())?)?;
-        let snapshot = self.native.update(terminal).map_err(|e| e.to_string())?;
+        self.frame.synchronized_output = terminal.mode(libghostty_vt::mode::Mode::SYNC_OUTPUT)?;
+        self.frame.mouse_shape = mouse_shape(terminal.mouse_shape()?)?;
+        let snapshot = self.native.update(terminal)?;
         if force || screen_changed {
-            snapshot.set_dirty(Dirty::Full).map_err(|e| e.to_string())?;
+            snapshot.set_dirty(Dirty::Full)?;
         }
-        let columns = u32::from(snapshot.cols().map_err(|e| e.to_string())?);
-        let rows = u32::from(snapshot.rows().map_err(|e| e.to_string())?);
+        let columns = u32::from(snapshot.cols()?);
+        let rows = u32::from(snapshot.rows()?);
         let dimensions_changed = columns != self.frame.columns || rows != self.frame.rows;
-        let captured = snapshot.overscan().map_err(|e| e.to_string())?;
+        let captured = snapshot.overscan()?;
         let capture_changed = captured.above != self.frame.overscan_above
             || captured.below != self.frame.overscan_below;
         if capture_changed {
-            snapshot.set_dirty(Dirty::Full).map_err(|e| e.to_string())?;
+            snapshot.set_dirty(Dirty::Full)?;
         }
         if dimensions_changed {
-            snapshot.set_dirty(Dirty::Full).map_err(|e| e.to_string())?;
+            snapshot.set_dirty(Dirty::Full)?;
         }
-        let dirty = snapshot.dirty().map_err(|e| e.to_string())? != Dirty::Clean;
+        let dirty_state = snapshot.dirty()?;
+        let dirty = dirty_state != Dirty::Clean;
         let images_changed = self.images.update(
             &snapshot,
             terminal,
@@ -132,7 +144,7 @@ impl Renderer {
         self.frame.rows = rows;
         self.frame.overscan_above = captured.above;
         self.frame.overscan_below = captured.below;
-        let colors = snapshot.colors().map_err(|e| e.to_string())?;
+        let colors = snapshot.colors()?;
         self.frame.background = rgb(colors.background);
         // Native dirty flags accumulate until a frame client consumes the rows.
         if materialize {
@@ -143,9 +155,37 @@ impl Renderer {
                 usize::from(captured.above) + usize::from(captured.below),
                 FrameRow::default,
             );
-            let mut rows_iter = self.rows.update(&snapshot).map_err(|e| e.to_string())?;
-            while let Some((_, row)) = rows_iter.next_dirty() {
-                let viewport_y = row.viewport_y().map_err(|e| e.to_string())?;
+            let mut rows_iter = self.rows.update(&snapshot)?;
+            let compare = shared.is_some();
+            if let Some(history) = &mut shared {
+                history.stamps.resize(
+                    rows as usize + self.frame.overscan_lines.len(),
+                    history.current,
+                );
+            }
+            let mut position = 0;
+            loop {
+                let row = if let Some(history) = &mut shared {
+                    let Some(row) = rows_iter.next() else { break };
+                    let stamp = &mut history.stamps[position];
+                    position += 1;
+                    if dirty_state == Dirty::Full || (dirty && row.dirty()?) {
+                        *stamp = history.current;
+                    }
+                    if history
+                        .previous
+                        .is_some_and(|last| *stamp <= last && last <= history.current)
+                    {
+                        continue;
+                    }
+                    row
+                } else {
+                    let Some((_, row)) = rows_iter.next_dirty() else {
+                        break;
+                    };
+                    row
+                };
+                let viewport_y = row.viewport_y()?;
                 let line = if viewport_y >= 0 && viewport_y < rows as i32 {
                     &mut self.frame.lines[viewport_y as usize]
                 } else {
@@ -162,42 +202,41 @@ impl Renderer {
                     };
                     line
                 };
-                line.index =
+                let index =
                     (viewport_y >= 0 && viewport_y < rows as i32).then_some(viewport_y as u32);
+                let id = Some(row.id()?);
+                let wrapped = row.raw_row().and_then(|r| r.is_wrapped())?;
+                let mut row_changed = !compare
+                    || line.index != index
+                    || line.viewport_y != viewport_y
+                    || line.id != id
+                    || line.wrapped != wrapped
+                    || line.cells.len() != columns as usize;
+                line.index = index;
                 line.viewport_y = viewport_y;
-                line.id = Some(row.id().map_err(|e| e.to_string())?);
-                line.revision = revision;
-                line.wrapped = row
-                    .raw_row()
-                    .and_then(|r| r.is_wrapped())
-                    .map_err(|e| e.to_string())?;
+                line.id = id;
+                line.wrapped = wrapped;
                 line.cells.resize_with(columns as usize, FrameCell::default);
-                let selection = row.selection().map_err(|e| e.to_string())?;
-                let mut cells_iter = self.cells.update(row).map_err(|e| e.to_string())?;
+                let selection = row.selection()?;
+                let mut cells_iter = self.cells.update(row)?;
                 let mut column = 0usize;
                 while let Some(cell) = cells_iter.next() {
                     if column >= columns as usize {
                         break;
                     }
-                    let target = &mut line.cells[column];
-                    target.width = match cell
-                        .raw_cell()
-                        .and_then(|c| c.wide())
-                        .map_err(|e| e.to_string())?
-                    {
+                    let target = if compare {
+                        &mut self.scratch
+                    } else {
+                        &mut line.cells[column]
+                    };
+                    target.width = match cell.raw_cell().and_then(|c| c.wide())? {
                         CellWide::Narrow => 1,
                         CellWide::Wide => 2,
                         CellWide::SpacerTail | CellWide::SpacerHead => 0,
                     };
-                    let style = cell.style().map_err(|e| e.to_string())?;
-                    let mut fg = cell
-                        .fg_color()
-                        .map_err(|e| e.to_string())?
-                        .unwrap_or(colors.foreground);
-                    let mut bg = cell
-                        .bg_color()
-                        .map_err(|e| e.to_string())?
-                        .unwrap_or(colors.background);
+                    let style = cell.style()?;
+                    let mut fg = cell.fg_color()?.unwrap_or(colors.foreground);
+                    let mut bg = cell.bg_color()?.unwrap_or(colors.background);
                     if style.inverse {
                         std::mem::swap(&mut fg, &mut bg);
                     }
@@ -213,8 +252,7 @@ impl Renderer {
                     }
                     target.fg = rgb(fg);
                     target.bg = rgb(bg);
-                    cell.graphemes_utf8(&mut target.text)
-                        .map_err(|e| e.to_string())?;
+                    cell.graphemes_utf8(&mut target.text)?;
                     if target.width == 0 {
                         target.text.clear();
                     } else if target.text.is_empty() {
@@ -246,11 +284,18 @@ impl Renderer {
                         column >= range.start_x as usize && column <= range.end_x as usize
                     });
                     target.image_placeholder = target.text.starts_with('\u{10eeee}');
+                    if compare && self.scratch != line.cells[column] {
+                        std::mem::swap(&mut self.scratch, &mut line.cells[column]);
+                        row_changed = true;
+                    }
                     column += 1;
+                }
+                if row_changed {
+                    line.revision = revision;
                 }
             }
         }
-        let cursor = snapshot.cursor().map_err(|e| e.to_string())?;
+        let cursor = snapshot.cursor()?;
         self.frame.cursor = Cursor {
             column: cursor.viewport.map_or(0, |point| point.x.into()),
             row: cursor.viewport.map_or(0, |point| point.y.into()),
@@ -263,12 +308,12 @@ impl Renderer {
                 _ => return Err("unsupported native cursor style".into()),
             },
             blink: cursor.blinking,
-            color: snapshot.cursor_color().map_err(|e| e.to_string())?.map(rgb),
+            color: snapshot.cursor_color()?.map(rgb),
             password_input: cursor.password_input,
             wide_tail: cursor.viewport.is_some_and(|point| point.at_wide_tail),
         };
         if materialize {
-            snapshot.clean().map_err(|e| e.to_string())?;
+            snapshot.clean()?;
         }
         Ok(dirty || images_changed || dimensions_changed)
     }

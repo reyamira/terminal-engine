@@ -29,9 +29,7 @@ impl Session {
         if !bytes.is_empty() {
             self.clear_preedit();
         }
-        self.terminal
-            .scroll_viewport(ScrollViewport::Bottom)
-            .map_err(|e| e.to_string())?;
+        self.terminal.scroll_viewport(ScrollViewport::Bottom)?;
         self.changed();
         self.refresh()?;
         Ok(())
@@ -45,7 +43,9 @@ impl Session {
     /// An empty string cancels composition. Commit with keyboard, send, or paste.
     pub fn set_preedit(&mut self, text: &str) -> Result<()> {
         if text.chars().any(char::is_control) {
-            return Err("preedit must not contain control characters".into());
+            return Err(crate::Error::invalid(
+                "preedit must not contain control characters",
+            ));
         }
         if self.renderer.frame.preedit == text {
             return Ok(());
@@ -88,10 +88,12 @@ impl Session {
 
     fn prepare_key(&mut self, input: KeyInput) -> Result<()> {
         if input.modifiers & !1023 != 0 || input.consumed_modifiers & !1023 != 0 {
-            return Err("unknown keyboard modifier bits".into());
+            return Err(crate::Error::invalid("unknown keyboard modifier bits"));
         }
         if !crate::is_valid_key_text(&input.text) {
-            return Err("keyboard text must not contain C0 or DEL".into());
+            return Err(crate::Error::invalid(
+                "keyboard text must not contain C0 or DEL",
+            ));
         }
         self.key_event
             .set_action(match input.action {
@@ -129,8 +131,7 @@ impl Session {
         self.prepare_key(input)?;
         self.encoded.clear();
         self.encoder
-            .encode_to_vec(&self.key_event, &mut self.encoded)
-            .map_err(|e| e.to_string())?;
+            .encode_to_vec(&self.key_event, &mut self.encoded)?;
         Ok(())
     }
 
@@ -157,7 +158,7 @@ impl Session {
     /// Encoded backlog uses an unlinked file, not a second payload-sized buffer.
     pub fn keyboard_batch(&mut self, inputs: impl IntoIterator<Item = KeyInput>) -> Result<()> {
         self.outbound.live()?;
-        let mut batch = temporary_file().map_err(|error| error.to_string())?;
+        let mut batch = temporary_file()?;
         let mut clear_preedit = false;
         for input in inputs {
             let committed_text = !input.composing && !input.text.is_empty();
@@ -165,13 +166,11 @@ impl Session {
             let pressed = !matches!(input.action, KeyAction::Release);
             self.encode_key(input)?;
             let has_output = !self.encoded.is_empty();
-            batch
-                .write_all(&self.encoded)
-                .map_err(|error| error.to_string())?;
+            batch.write_all(&self.encoded)?;
             clear_preedit |= pressed && (cancel || (committed_text && has_output));
         }
-        let has_output = batch.stream_position().map_err(|error| error.to_string())? != 0;
-        batch.rewind().map_err(|error| error.to_string())?;
+        let has_output = batch.stream_position()? != 0;
+        batch.rewind()?;
         if has_output {
             self.outbound.submit_reader(&mut batch)?;
             #[cfg(feature = "recording")]
@@ -188,9 +187,7 @@ impl Session {
             self.refresh()?;
             return Ok(());
         }
-        self.terminal
-            .scroll_viewport(ScrollViewport::Bottom)
-            .map_err(|e| e.to_string())?;
+        self.terminal.scroll_viewport(ScrollViewport::Bottom)?;
         self.changed();
         self.refresh()?;
         Ok(())
@@ -218,9 +215,7 @@ impl Session {
         })?;
         self.check_reply()?;
         self.clear_preedit();
-        self.terminal
-            .scroll_viewport(ScrollViewport::Bottom)
-            .map_err(|e| e.to_string())?;
+        self.terminal.scroll_viewport(ScrollViewport::Bottom)?;
         self.changed();
         self.refresh()?;
         Ok(())
@@ -235,12 +230,7 @@ impl Session {
             self.clear_preedit();
             self.refresh()?;
         }
-        if !self.is_alive()
-            || !self
-                .terminal
-                .mode(Mode::FOCUS_EVENT)
-                .map_err(|e| e.to_string())?
-        {
+        if !self.is_alive() || !self.terminal.mode(Mode::FOCUS_EVENT)? {
             return Ok(());
         }
         let event = if focused {
@@ -249,7 +239,7 @@ impl Session {
             libghostty_vt::focus::Event::Lost
         };
         let mut bytes = [0; 8];
-        let size = event.encode(&mut bytes).map_err(|e| e.to_string())?;
+        let size = event.encode(&mut bytes)?;
         self.outbound.report(&bytes[..size])
     }
 
@@ -264,7 +254,7 @@ impl Session {
             Mode::BUTTON_MOUSE,
             Mode::ANY_MOUSE,
         ] {
-            if self.terminal.mode(mode).map_err(|e| e.to_string())? {
+            if self.terminal.mode(mode)? {
                 return Ok(true);
             }
         }
@@ -281,11 +271,8 @@ impl Session {
     /// Whether wheel input should become cursor keys for a running alternate-screen application.
     pub fn alternate_scroll(&self) -> Result<bool> {
         Ok(self.is_alive()
-            && self.terminal.active_screen().map_err(|e| e.to_string())? == Screen::Alternate
-            && self
-                .terminal
-                .mode(Mode::ALT_SCROLL)
-                .map_err(|e| e.to_string())?)
+            && self.terminal.active_screen()? == Screen::Alternate
+            && self.terminal.mode(Mode::ALT_SCROLL)?)
     }
 
     pub fn mouse(&mut self, request: MouseInput) -> Result<()> {
@@ -305,16 +292,14 @@ impl Session {
     /// Commit the resulting button state only after successful submission.
     pub fn mouse_batch(&mut self, inputs: impl IntoIterator<Item = MouseInput>) -> Result<()> {
         self.outbound.live()?;
-        let mut batch = temporary_file().map_err(|error| error.to_string())?;
+        let mut batch = temporary_file()?;
         let mut buttons = self.mouse_buttons;
         for input in inputs {
             buttons = self.prepare_mouse(input, buttons)?;
             self.encode_mouse()?;
-            batch
-                .write_all(&self.encoded)
-                .map_err(|error| error.to_string())?;
+            batch.write_all(&self.encoded)?;
         }
-        batch.rewind().map_err(|error| error.to_string())?;
+        batch.rewind()?;
         self.outbound.submit_reader(&mut batch)?;
         #[cfg(feature = "recording")]
         self.record_batch(&mut batch);
@@ -334,13 +319,17 @@ impl Session {
             );
         }
         if request.modifiers & !15 != 0 {
-            return Err("unsupported mouse modifiers".into());
+            return Err(crate::Error::invalid("unsupported mouse modifiers"));
         }
         let action = match request.action.as_str() {
             "press" => mouse::Action::Press,
             "release" => mouse::Action::Release,
             "move" => mouse::Action::Motion,
-            _ => return Err("mouse action must be press, release, or move".into()),
+            _ => {
+                return Err(crate::Error::invalid(
+                    "mouse action must be press, release, or move",
+                ));
+            }
         };
         let (button, bit) = match request.button.as_str() {
             "left" => (Some(mouse::Button::Left), 1),
@@ -353,7 +342,7 @@ impl Session {
             "button_8" => (Some(mouse::Button::Eight), 8),
             "button_9" => (Some(mouse::Button::Nine), 16),
             "none" => (None, 0),
-            _ => return Err("unknown mouse button".into()),
+            _ => return Err(crate::Error::invalid("unknown mouse button")),
         };
         self.mouse_event
             .set_action(action)
@@ -367,15 +356,13 @@ impl Session {
             });
         self.mouse_encoder.set_options_from_terminal(&self.terminal);
         self.mouse_encoder.set_any_button_pressed(buttons != 0);
-        self.mouse_encoder
-            .set_size(mouse::EncoderSize {
-                screen_width: self.columns * self.cell_width,
-                screen_height: self.rows * self.cell_height,
-                cell_width: self.cell_width,
-                cell_height: self.cell_height,
-                ..Default::default()
-            })
-            .map_err(|e| e.to_string())?;
+        self.mouse_encoder.set_size(mouse::EncoderSize {
+            screen_width: self.columns * self.cell_width,
+            screen_height: self.rows * self.cell_height,
+            cell_width: self.cell_width,
+            cell_height: self.cell_height,
+            ..Default::default()
+        })?;
         Ok(match action {
             mouse::Action::Press => buttons | bit,
             mouse::Action::Release => buttons & !bit,
@@ -386,14 +373,15 @@ impl Session {
     pub(super) fn encode_mouse(&mut self) -> Result<()> {
         self.encoded.clear();
         self.mouse_encoder
-            .encode_to_vec(&self.mouse_event, &mut self.encoded)
-            .map_err(|e| e.to_string())?;
+            .encode_to_vec(&self.mouse_event, &mut self.encoded)?;
         Ok(())
     }
 
     pub fn gesture(&mut self, request: GestureInput) -> Result<String> {
         if request.modifiers & !4 != 0 {
-            return Err("native selection gestures support only the Alt rectangle modifier".into());
+            return Err(crate::Error::invalid(
+                "native selection gestures support only the Alt rectangle modifier",
+            ));
         }
         let column = request.column.clamp(0, self.columns as i32 - 1) as u32;
         let row = request.row.clamp(0, self.rows as i32 - 1) as u32;
@@ -406,7 +394,9 @@ impl Session {
             || !(0.0..=1.0).contains(&request.column_fraction)
             || !(0.0..=1.0).contains(&request.row_fraction)
         {
-            return Err("gesture fractions must be finite numbers from 0.0 through 1.0".into());
+            return Err(crate::Error::invalid(
+                "gesture fractions must be finite numbers from 0.0 through 1.0",
+            ));
         }
         // Native drag thresholds depend on the precise position within each cell.
         // Cell-center defaults retain native policy; supplied fractions retain pointer precision.
@@ -423,28 +413,22 @@ impl Session {
         let selection = match request.action.as_str() {
             "press" => {
                 if !(1..=3).contains(&request.click_count) {
-                    return Err("click_count must be 1..3".into());
+                    return Err(crate::Error::invalid("click_count must be 1..3"));
                 }
-                let mut event = gesture::PressEvent::new().map_err(|e| e.to_string())?;
+                let mut event = gesture::PressEvent::new()?;
                 event
-                    .set_position(position.0, position.1)
-                    .map_err(|e| e.to_string())?
-                    .set_time(self.clock.elapsed())
-                    .map_err(|e| e.to_string())?
+                    .set_position(position.0, position.1)?
+                    .set_time(self.clock.elapsed())?
                     .set_repeat_interval(Duration::from_millis(
                         self.gesture_options.multi_click_interval_ms,
-                    ))
-                    .map_err(|e| e.to_string())?
+                    ))?
                     .set_repeat_distance(
                         self.gesture_options
                             .multi_click_distance_px
                             .unwrap_or(f64::from(self.cell_width)),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    )?;
                 if let Some(codepoints) = &self.gesture_options.word_boundary_codepoints {
-                    event
-                        .set_word_boundary_codepoints(codepoints)
-                        .map_err(|e| e.to_string())?;
+                    event.set_word_boundary_codepoints(codepoints)?;
                 }
                 // Explicit multi-click hints choose native behavior, not a text scanner.
                 let options = &self.gesture_options;
@@ -464,75 +448,48 @@ impl Session {
                         .with_double_click_behavior(options.double_click.into())
                         .with_triple_click_behavior(options.triple_click.into())
                 };
-                event.set_behaviors(&behaviors).map_err(|e| e.to_string())?;
-                let grid = self
-                    .terminal
-                    .grid_ref(Point::Viewport(point))
-                    .map_err(|e| e.to_string())?;
-                event
-                    .apply(&mut self.gesture, &self.terminal, grid)
-                    .map_err(|e| e.to_string())?
+                event.set_behaviors(&behaviors)?;
+                let grid = self.terminal.grid_ref(Point::Viewport(point))?;
+                event.apply(&mut self.gesture, &self.terminal, grid)?
             }
             "drag" => {
-                let mut event = gesture::DragEvent::new().map_err(|e| e.to_string())?;
+                let mut event = gesture::DragEvent::new()?;
                 event
-                    .set_position(position.0, position.1)
-                    .map_err(|e| e.to_string())?
-                    .set_rectangle(request.modifiers & 4 != 0)
-                    .map_err(|e| e.to_string())?;
+                    .set_position(position.0, position.1)?
+                    .set_rectangle(request.modifiers & 4 != 0)?;
                 if let Some(codepoints) = &self.gesture_options.word_boundary_codepoints {
-                    event
-                        .set_word_boundary_codepoints(codepoints)
-                        .map_err(|e| e.to_string())?;
+                    event.set_word_boundary_codepoints(codepoints)?;
                 }
-                let grid = self
-                    .terminal
-                    .grid_ref(Point::Viewport(point))
-                    .map_err(|e| e.to_string())?;
-                event
-                    .apply(&mut self.gesture, &self.terminal, grid, geometry)
-                    .map_err(|e| e.to_string())?
+                let grid = self.terminal.grid_ref(Point::Viewport(point))?;
+                event.apply(&mut self.gesture, &self.terminal, grid, geometry)?
             }
             "release" => {
-                let grid = self
-                    .terminal
-                    .grid_ref(Point::Viewport(point))
-                    .map_err(|e| e.to_string())?;
-                gesture::ReleaseEvent::new()
-                    .map_err(|e| e.to_string())?
-                    .apply(&mut self.gesture, &self.terminal, Some(grid))
-                    .map_err(|e| e.to_string())?;
+                let grid = self.terminal.grid_ref(Point::Viewport(point))?;
+                gesture::ReleaseEvent::new()?.apply(
+                    &mut self.gesture,
+                    &self.terminal,
+                    Some(grid),
+                )?;
                 return self.selection_text();
             }
             "autoscroll" => {
-                let delta = match self
-                    .gesture
-                    .autoscroll(&self.terminal)
-                    .map_err(|e| e.to_string())?
-                {
+                let delta = match self.gesture.autoscroll(&self.terminal)? {
                     gesture::Autoscroll::Up => -1,
                     gesture::Autoscroll::Down => 1,
                     _ => 0,
                 };
                 if delta != 0 {
                     self.terminal
-                        .scroll_viewport(ScrollViewport::Delta(delta))
-                        .map_err(|e| e.to_string())?;
+                        .scroll_viewport(ScrollViewport::Delta(delta))?;
                 }
-                let mut event = gesture::AutoscrollTickEvent::new().map_err(|e| e.to_string())?;
+                let mut event = gesture::AutoscrollTickEvent::new()?;
                 event
-                    .set_position(position.0, position.1)
-                    .map_err(|e| e.to_string())?
-                    .set_rectangle(request.modifiers & 4 != 0)
-                    .map_err(|e| e.to_string())?;
+                    .set_position(position.0, position.1)?
+                    .set_rectangle(request.modifiers & 4 != 0)?;
                 if let Some(codepoints) = &self.gesture_options.word_boundary_codepoints {
-                    event
-                        .set_word_boundary_codepoints(codepoints)
-                        .map_err(|e| e.to_string())?;
+                    event.set_word_boundary_codepoints(codepoints)?;
                 }
-                event
-                    .apply(&mut self.gesture, &self.terminal, point, geometry)
-                    .map_err(|e| e.to_string())?
+                event.apply(&mut self.gesture, &self.terminal, point, geometry)?
             }
             "reset" => {
                 self.gesture.reset(&self.terminal);
@@ -544,9 +501,7 @@ impl Session {
                 );
             }
         };
-        self.terminal
-            .set_selection(selection)
-            .map_err(|e| e.to_string())?;
+        self.terminal.set_selection(selection)?;
         self.force_frame = true;
         self.changed();
         self.refresh()?;

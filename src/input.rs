@@ -90,7 +90,7 @@ fn character_key(character: char) -> Key {
     }
 }
 
-pub fn agent_key(name: &str) -> Result<KeyInput, String> {
+pub fn agent_key(name: &str) -> crate::Result<KeyInput> {
     let mut modifiers = 0;
     let mut pieces = name.split('+').peekable();
     let mut key = "";
@@ -104,7 +104,7 @@ pub fn agent_key(name: &str) -> Result<KeyInput, String> {
             "alt" => 4,
             "shift" => 1,
             "super" | "meta" => 8,
-            _ => return Err("unknown key modifier".into()),
+            _ => return Err(crate::Error::invalid("unknown key modifier")),
         };
     }
     let lower = key.to_ascii_lowercase();
@@ -137,7 +137,7 @@ pub fn agent_key(name: &str) -> Result<KeyInput, String> {
         "f12" => Key::F12,
         "space" => Key::Space,
         _ if key.chars().count() == 1 => character_key(key.chars().next().unwrap()),
-        _ => return Err("unknown key name".into()),
+        _ => return Err(crate::Error::invalid("unknown key name")),
     };
     let text = if lower == "space" {
         " "

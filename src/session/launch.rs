@@ -36,7 +36,7 @@ impl Session {
     ) -> Result<Self> {
         let shell = match &options.shell {
             Some(shell) => shell.clone(),
-            None => crate::shell::default_shell().map_err(|e| e.to_string())?,
+            None => crate::shell::default_shell()?,
         };
         pty::validate_shell(&shell)?;
         Self::start(options, handler, |options, size, token| {
@@ -82,8 +82,7 @@ impl Session {
         spawn: impl FnOnce(&SessionOptions, PtySize, Option<&str>) -> io::Result<pty::Pty>,
     ) -> Result<Self> {
         let (terminal, size) = Self::new_terminal(&options)?;
-        let pty = spawn(&options, size, handler.as_ref().map(|h| h.token()))
-            .map_err(|e| e.to_string())?;
+        let pty = spawn(&options, size, handler.as_ref().map(|h| h.token()))?;
         let cwd = options
             .cwd
             .as_deref()
@@ -113,17 +112,15 @@ impl Session {
         )?;
         #[cfg(feature = "png")]
         vt::png_setup()?;
-        let mut terminal = Terminal::new(size.columns, size.rows).map_err(|e| e.to_string())?;
+        let mut terminal = Terminal::new(size.columns, size.rows)?;
         vt::configure(&mut terminal, options)?;
         vt::apply_theme(&mut terminal, &options.theme)?;
-        terminal
-            .resize(
-                size.columns,
-                size.rows,
-                options.cell_width,
-                options.cell_height,
-            )
-            .map_err(|e| e.to_string())?;
+        terminal.resize(
+            size.columns,
+            size.rows,
+            options.cell_width,
+            options.cell_height,
+        )?;
         Ok((terminal, size))
     }
 
@@ -131,7 +128,7 @@ impl Session {
     /// after draining it. The engine never launches, signals or waits for that process.
     pub fn attach(options: SessionOptions, mut host: impl HostTransport + 'static) -> Result<Self> {
         let (terminal, size) = Self::new_terminal(&options)?;
-        host.resize(size).map_err(|e| e.to_string())?;
+        host.resize(size)?;
         let cwd = options
             .cwd
             .as_deref()

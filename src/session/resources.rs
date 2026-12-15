@@ -1,5 +1,5 @@
 use super::Session;
-use crate::{FrameCell, FrameRow, ImagePlacement, Result};
+use crate::{Frame, FrameCell, FrameRow, ImagePlacement, Result};
 use libghostty_vt::terminal::{CompressionActivity, CompressionMode, CompressionResult};
 use std::{
     mem::size_of,
@@ -129,30 +129,47 @@ impl From<libghostty_vt::terminal::ScreenMemoryUsage> for ScreenMemoryAccounting
     }
 }
 
+/// Attached views only. Shared native replicas contribute once, not once per view.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewMemoryAccounting {
+    pub count: usize,
+    pub native_page_resident_bytes: u64,
+    pub native_image_bytes: u64,
+    /// View frame, subscription and replica capacities, excluding native render/search state.
+    /// Already included in SessionMemoryUsage::accounted_rust_capacity_bytes.
+    pub accounted_rust_capacity_bytes: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SessionMemoryUsage {
     pub primary: ScreenMemoryAccounting,
     pub alternate: ScreenMemoryAccounting,
     pub compression_supported: bool,
-    /// Capacities of materialized frame rows/cells/text, input encoding, title and cwd.
-    /// Excludes allocator overhead, native render/search state, events, views and GPU resources.
-    /// This is partial accounting, not an estimate of those omitted allocations.
+    pub views: ViewMemoryAccounting,
+    /// Capacities of source and view frames, input encoding, title, cwd, and active recording.
+    /// Includes view subscriptions and replica storage. Recording includes event payloads and checkpoints.
+    /// Excludes allocator overhead, other native state, event queues, host buffers and GPU resources.
+    /// This is partial accounting, not an estimate of the omitted allocations or process RSS.
     pub accounted_rust_capacity_bytes: usize,
     /// None for host transports and replay; host-side and kernel buffers are not measured.
     pub output: Option<OutputBufferStats>,
 }
 
 impl SessionMemoryUsage {
+    /// Source and attached-view native pages. Shared replicas contribute once.
     pub fn native_page_resident_bytes(&self) -> u64 {
         self.primary
             .page_resident_bytes
             .saturating_add(self.alternate.page_resident_bytes)
+            .saturating_add(self.views.native_page_resident_bytes)
     }
 
+    /// Source and attached-view decoded images. Shared replicas contribute once.
     pub fn native_image_bytes(&self) -> u64 {
         self.primary
             .image_bytes
             .saturating_add(self.alternate.image_bytes)
+            .saturating_add(self.views.native_image_bytes)
     }
 
     /// Sum of measured components only. This is not total memory consumption or RSS.
@@ -174,6 +191,26 @@ pub enum ScrollbackCompression {
     Complete,
 }
 
+pub(super) fn frame_capacity_bytes(frame: &Frame) -> usize {
+    let mut bytes = frame.preedit.capacity().saturating_add(
+        frame
+            .placements
+            .capacity()
+            .saturating_mul(size_of::<ImagePlacement>()),
+    );
+    for rows in [&frame.lines, &frame.overscan_lines] {
+        bytes = bytes.saturating_add(rows.capacity().saturating_mul(size_of::<FrameRow>()));
+        for row in rows {
+            bytes =
+                bytes.saturating_add(row.cells.capacity().saturating_mul(size_of::<FrameCell>()));
+            for cell in &row.cells {
+                bytes = bytes.saturating_add(cell.text.capacity());
+            }
+        }
+    }
+    bytes
+}
+
 impl Session {
     pub fn resource_limits(&self) -> Result<SessionResourceLimits> {
         #[cfg(feature = "pty")]
@@ -181,18 +218,9 @@ impl Session {
         #[cfg(not(feature = "pty"))]
         let output_buffer_bytes = None;
         Ok(SessionResourceLimits {
-            scrollback_bytes: self
-                .terminal
-                .scrollback_max_bytes()
-                .map_err(|e| e.to_string())?,
-            scrollback_lines: self
-                .terminal
-                .scrollback_max_lines()
-                .map_err(|e| e.to_string())?,
-            image_bytes_per_screen: self
-                .terminal
-                .kitty_image_storage_limit()
-                .map_err(|e| e.to_string())?,
+            scrollback_bytes: self.terminal.scrollback_max_bytes()?,
+            scrollback_lines: self.terminal.scrollback_max_lines()?,
+            image_bytes_per_screen: self.terminal.kitty_image_storage_limit()?,
             output_buffer_bytes,
         })
     }
@@ -201,14 +229,12 @@ impl Session {
     /// A scheduler may further restrict these limits under its shared policy.
     pub fn set_resource_limits(&mut self, limits: SessionResourceLimits) -> Result<()> {
         self.terminal
-            .set_scrollback_max_bytes(Some(limits.scrollback_bytes.unwrap_or(usize::MAX)))
-            .map_err(|e| e.to_string())?;
+            .set_scrollback_max_bytes(Some(limits.scrollback_bytes.unwrap_or(usize::MAX)))?;
         self.terminal
-            .set_scrollback_max_lines(limits.scrollback_lines)
-            .map_err(|e| e.to_string())?;
+            .set_scrollback_max_lines(limits.scrollback_lines)?;
         self.terminal
-            .set_kitty_image_storage_limit(Some(limits.image_bytes_per_screen))
-            .map_err(|e| e.to_string())?;
+            .set_kitty_image_storage_limit(Some(limits.image_bytes_per_screen))?;
+        self.views.set_resource_limits(&limits);
         #[cfg(feature = "pty")]
         if let Some(pty) = &self.pty {
             pty.set_output_max_bytes(limits.output_buffer_bytes);
@@ -231,60 +257,63 @@ impl Session {
         None
     }
 
-    /// Visits native pages without decompressing them. Query on demand, not after each write.
+    /// Visits source and attached-view pages without decompressing them.
+    /// Also visits retained frame cells and recording events/checkpoints. Query on demand, not after each write.
     pub fn memory_usage(&self) -> Result<SessionMemoryUsage> {
-        let usage = self.terminal.memory_usage().map_err(|e| e.to_string())?;
-        let frame = &self.renderer.frame;
-        let mut rust_bytes = self
+        let usage = self.terminal.memory_usage()?;
+        let views = self.views.memory_usage()?;
+        let rust_bytes = self
             .encoded
             .capacity()
             .saturating_add(self.title.capacity())
             .saturating_add(self.cwd.as_ref().map_or(0, String::capacity))
-            .saturating_add(frame.preedit.capacity())
-            .saturating_add(
-                frame
-                    .placements
-                    .capacity()
-                    .saturating_mul(size_of::<ImagePlacement>()),
-            );
-        for rows in [&frame.lines, &frame.overscan_lines] {
-            rust_bytes =
-                rust_bytes.saturating_add(rows.capacity().saturating_mul(size_of::<FrameRow>()));
-            for row in rows {
-                rust_bytes = rust_bytes
-                    .saturating_add(row.cells.capacity().saturating_mul(size_of::<FrameCell>()));
-                for cell in &row.cells {
-                    rust_bytes = rust_bytes.saturating_add(cell.text.capacity());
-                }
-            }
-        }
+            .saturating_add(frame_capacity_bytes(&self.renderer.frame))
+            .saturating_add(self.renderer.scratch_capacity_bytes())
+            .saturating_add(views.accounted_rust_capacity_bytes);
+        #[cfg(feature = "recording")]
+        let rust_bytes =
+            rust_bytes.saturating_add(self.effects.borrow().recording.as_ref().map_or(
+                0,
+                |recorder| {
+                    size_of::<crate::recording::SessionRecorder>()
+                        .saturating_add(recorder.heap_capacity_bytes())
+                },
+            ));
         Ok(SessionMemoryUsage {
             primary: usage.primary.into(),
             alternate: usage.alternate.into(),
             compression_supported: usage.compression_supported,
+            views,
             accounted_rust_capacity_bytes: rust_bytes,
             output: self.output_buffer_stats(),
         })
     }
 
-    /// One bounded native compression step. This preserves logical history and images.
+    /// One bounded native compression step for the source and each unique attached-view replica.
+    /// This preserves logical history and images.
     pub fn compress_scrollback(&mut self) -> Result<ScrollbackCompression> {
-        match self
-            .terminal
-            .compress(CompressionMode::Incremental)
-            .map_err(|e| e.to_string())?
-        {
-            CompressionResult::Unsupported => Ok(ScrollbackCompression::Unsupported),
-            CompressionResult::Pending => Ok(ScrollbackCompression::Pending),
-            CompressionResult::Complete => Ok(ScrollbackCompression::Complete),
-            _ => Err("unsupported native compression result".into()),
-        }
+        let source = match self.terminal.compress(CompressionMode::Incremental)? {
+            CompressionResult::Unsupported => ScrollbackCompression::Unsupported,
+            CompressionResult::Pending => ScrollbackCompression::Pending,
+            CompressionResult::Complete => ScrollbackCompression::Complete,
+            _ => return Err("unsupported native compression result".into()),
+        };
+        let views = self.views.compress_scrollback()?;
+        Ok(match (source, views) {
+            (ScrollbackCompression::Pending, _) | (_, ScrollbackCompression::Pending) => {
+                ScrollbackCompression::Pending
+            }
+            (ScrollbackCompression::Unsupported, _) | (_, ScrollbackCompression::Unsupported) => {
+                ScrollbackCompression::Unsupported
+            }
+            _ => ScrollbackCompression::Complete,
+        })
     }
 
     pub(crate) fn resource_activity(&self) -> Result<CompressionActivity> {
         self.terminal
             .compression_activity()
-            .map_err(|e| e.to_string())
+            .map_err(crate::Error::from)
     }
 }
 
@@ -325,6 +354,118 @@ mod tests {
     }
 
     #[test]
+    fn attached_views_account_frames_and_release_native_storage_after_drop() {
+        let mut session = Session::replay(SessionOptions {
+            columns: 12,
+            rows: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        session.feed(b"first\r\nsecond\r\nthird").unwrap();
+        let mut first = session.view().unwrap();
+        let mut second = session.view().unwrap();
+        first.frame().unwrap();
+        second.frame().unwrap();
+        let both = session.memory_usage().unwrap();
+        assert_eq!(both.views.count, 2);
+        assert!(both.views.native_page_resident_bytes > 0);
+        let first_frame_bytes = frame_capacity_bytes(first.frame().unwrap());
+        let second_frame_bytes = frame_capacity_bytes(second.frame().unwrap());
+        assert!(both.views.accounted_rust_capacity_bytes >= first_frame_bytes + second_frame_bytes);
+        assert_eq!(
+            both.native_page_resident_bytes(),
+            both.primary.page_resident_bytes
+                + both.alternate.page_resident_bytes
+                + both.views.native_page_resident_bytes
+        );
+
+        second.scroll(crate::ScrollNavigation::Top).unwrap();
+        second.frame().unwrap();
+        let detached = session.memory_usage().unwrap();
+        assert!(detached.views.native_page_resident_bytes > both.views.native_page_resident_bytes);
+        drop(second);
+        let one = session.memory_usage().unwrap();
+        assert_eq!(one.views.count, 1);
+        assert_eq!(
+            one.views.native_page_resident_bytes,
+            both.views.native_page_resident_bytes
+        );
+        assert!(
+            detached.views.accounted_rust_capacity_bytes
+                >= one.views.accounted_rust_capacity_bytes + second_frame_bytes
+        );
+        drop(first);
+        let none = session.memory_usage().unwrap();
+        assert_eq!(none.views.count, 0);
+        assert_eq!(none.views.native_page_resident_bytes, 0);
+        assert_eq!(none.views.native_image_bytes, 0);
+        assert!(none.accounted_bytes() < one.accounted_bytes());
+    }
+
+    #[test]
+    fn memory_counts_retained_frame_string_capacity_not_only_text_length() {
+        let mut session = Session::replay(SessionOptions {
+            columns: 2,
+            rows: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        session.frame().unwrap();
+        let before = session.memory_usage().unwrap();
+        let frame = &mut session.renderer.frame;
+        let preedit_before = frame.preedit.capacity();
+        frame.preedit.reserve(128);
+        let preedit_added = frame.preedit.capacity() - preedit_before;
+        let cell = &mut frame.lines[0].cells[0];
+        let text_before = cell.text.capacity();
+        cell.text.reserve(64);
+        let text_added = cell.text.capacity() - text_before;
+        let after = session.memory_usage().unwrap();
+        assert_eq!(
+            after.accounted_rust_capacity_bytes - before.accounted_rust_capacity_bytes,
+            preedit_added + text_added
+        );
+    }
+
+    #[cfg(feature = "recording")]
+    #[test]
+    fn active_recording_accounts_checkpoints_and_releases_capacity_when_taken() {
+        let mut session = Session::replay(SessionOptions {
+            columns: 8,
+            rows: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let before = session.memory_usage().unwrap();
+        session
+            .start_recording(crate::recording::Options {
+                checkpoint_interval: Duration::ZERO,
+                ..Default::default()
+            })
+            .unwrap();
+        let started = session.memory_usage().unwrap();
+        assert!(started.accounted_rust_capacity_bytes > before.accounted_rust_capacity_bytes);
+        session.feed(b"retained output").unwrap();
+        let recording = session.memory_usage().unwrap();
+        let retained = session
+            .effects
+            .borrow()
+            .recording
+            .as_ref()
+            .unwrap()
+            .heap_capacity_bytes()
+            + size_of::<crate::recording::SessionRecorder>();
+        assert!(recording.accounted_rust_capacity_bytes > started.accounted_rust_capacity_bytes);
+        let timeline = session.stop_recording().unwrap();
+        assert!(timeline.checkpoints().len() >= 2);
+        let stopped = session.memory_usage().unwrap();
+        assert_eq!(
+            recording.accounted_rust_capacity_bytes - stopped.accounted_rust_capacity_bytes,
+            retained
+        );
+    }
+
+    #[test]
     fn disabling_history_uses_native_pruning_and_preserves_screen() {
         let mut session = Session::replay(SessionOptions {
             columns: 8,
@@ -353,9 +494,12 @@ mod tests {
         session
             .feed(b"\x1b[?1049h\x1b_Ga=t,f=24,s=1,v=1,i=2,q=2;BAUG\x1b\\")
             .unwrap();
+        let _view = session.view().unwrap();
         let memory = session.memory_usage().unwrap();
         assert_eq!(memory.primary.image_bytes, 3);
         assert_eq!(memory.alternate.image_bytes, 3);
+        assert_eq!(memory.views.native_image_bytes, 6);
+        assert_eq!(memory.native_image_bytes(), 12);
         let mut limits = session.resource_limits().unwrap();
         limits.image_bytes_per_screen = 0;
         session.set_resource_limits(limits).unwrap();

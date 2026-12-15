@@ -56,16 +56,16 @@ impl Session {
                 Ok(())
             }
         };
-        resize_transport(size).map_err(|e| e.to_string())?;
+        resize_transport(size)?;
         if let Err(error) = self
             .terminal
             .resize(size.columns, size.rows, cell_width, cell_height)
         {
             let old = PtySize::new(self.columns, self.rows, self.cell_width, self.cell_height)?;
             if let Err(rollback) = resize_transport(old) {
-                return Err(format!("{error}; restoring PTY size failed: {rollback}"));
+                return Err(format!("{error}; restoring PTY size failed: {rollback}").into());
             }
-            return Err(error.to_string());
+            return Err(error.into());
         }
         self.columns = columns;
         self.rows = rows;
@@ -92,16 +92,10 @@ impl Session {
         self.changed();
         self.refresh()?;
         let scheme = vt::color_scheme(&self.terminal);
-        if self.is_alive()
-            && previous != scheme
-            && self
-                .terminal
-                .mode(Mode::COLOR_SCHEME_REPORT)
-                .map_err(|e| e.to_string())?
-        {
+        if self.is_alive() && previous != scheme && self.terminal.mode(Mode::COLOR_SCHEME_REPORT)? {
             if let Some(scheme) = scheme {
                 let mut bytes = [0; 16];
-                let size = scheme.encode(&mut bytes).map_err(|e| e.to_string())?;
+                let size = scheme.encode(&mut bytes)?;
                 self.outbound.report(&bytes[..size])?;
             }
         }
@@ -116,7 +110,7 @@ impl Session {
         self.refresh()?;
         self.renderer.set_overscan(options)?;
         self.renderer
-            .update(&self.terminal, false, false, self.revision, true)?;
+            .update(&self.terminal, false, false, self.revision, true, None)?;
         Ok(&self.renderer.frame)
     }
 
@@ -125,7 +119,7 @@ impl Session {
     pub fn image_storage_limit(&self) -> Result<u64> {
         self.terminal
             .kitty_image_storage_limit()
-            .map_err(|e| e.to_string())
+            .map_err(crate::Error::from)
     }
 
     pub fn with_image<R>(
@@ -148,9 +142,7 @@ impl Session {
         }
         self.refresh()?;
         gpu.set_preedit(&self.renderer.frame.preedit)?;
-        self.search
-            .feed(&self.terminal)
-            .map_err(|e| e.to_string())?;
+        self.search.feed(&self.terminal)?;
         gpu.set_search(&self.terminal, Some(&self.search))?;
         let blinking = self.renderer.frame.cursor.blink && self.renderer.frame.cursor.visible;
         gpu.render(
@@ -159,12 +151,13 @@ impl Session {
             blinking,
             self.gpu_activity,
         )
+        .map_err(Into::into)
     }
 
     /// Optional screenshot readback, separate from leased GPU presentation.
     pub fn capture_gpu<'a>(&mut self, gpu: &'a mut GpuRenderer) -> Result<GpuPixels<'a>> {
         drop(self.render_gpu(gpu)?);
-        gpu.readback()
+        gpu.readback().map_err(Into::into)
     }
 
     /// Change native fonts and physical DPI, then resize VT and any running PTY.
@@ -200,7 +193,9 @@ impl Session {
             if let Some(previous) = previous {
                 return match gpu.set_font(&previous) {
                     Ok(_) => Err(error),
-                    Err(rollback) => Err(format!("{error}; restoring GPU font failed: {rollback}")),
+                    Err(rollback) => {
+                        Err(format!("{error}; restoring GPU font failed: {rollback}").into())
+                    }
                 };
             }
             return Err(error);
@@ -219,7 +214,7 @@ impl Session {
         gpu: &mut GpuRenderer,
         appearance: &GpuAppearance,
     ) -> Result<()> {
-        gpu.set_appearance(appearance)
+        gpu.set_appearance(appearance).map_err(Into::into)
     }
 
     /// Physical texture-relative candidate-window anchor. The frontend supplies
@@ -234,6 +229,7 @@ impl Session {
         self.refresh()?;
         gpu.set_preedit(&self.renderer.frame.preedit)?;
         gpu.ime_rect(&mut self.terminal, &mut self.renderer.native)
+            .map_err(Into::into)
     }
 
     /// Earliest scheduled cursor or Kitty animation wake. PTY output wakes

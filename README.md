@@ -11,6 +11,10 @@ Use a path dependency on the repository root or a Git dependency pinned to a rev
 terminal-engine = { path = "../terminal-engine", features = ["automation"] }
 ```
 
+Import `Session`, `View`, `Scheduler` and their core options from `terminal_engine`. Optional capabilities use `automation`, `recording`, `persistence` and `recognition`. Use `resources::Policy` for scheduler budgets.
+
+`terminal_engine::Result<T>` now carries `terminal_engine::Error`, not a string. Match `error.kind()` for categories such as `ErrorKind::Io`, `Rejected` or `LimitExceeded`. Use `Display` for diagnostics. Automation and persistence keep their own errors for cancellation, deadlines and recovery decisions.
+
 The default build enables `pty`, `png` and `schema`. Disable defaults to select a smaller build:
 
 | Features with `default-features = false` | Capabilities |
@@ -32,9 +36,9 @@ Enable `recording` to capture a session from its current state. The recorder kee
 
 ```rust
 # #[cfg(feature = "recording")] {
-use terminal_engine::{Playback, RecordingOptions, Session, SessionOptions};
+use terminal_engine::{recording::{Playback, Options}, Session, SessionOptions};
 let mut session = Session::replay(SessionOptions::default())?;
-session.start_recording(RecordingOptions::default())?;
+session.start_recording(Options::default())?;
 session.feed(b"first line\r\n")?;
 session.resize(100, 30, 8, 16)?;
 let recording = session.stop_recording().unwrap();
@@ -43,18 +47,18 @@ let mut playback = Playback::new(recording, SessionOptions::default())?;
 playback.seek(end)?;
 assert_eq!(playback.session().info().columns, 100);
 # }
-# Ok::<(), String>(())
+# Ok::<(), terminal_engine::Error>(())
 ```
 
-`RecordingOptions::record_input` defaults to false. Obtain consent before enabling it. Output can still contain secrets, including echoed input. Playback never sends recorded input to a process. Use `play`, `next_deadline`, `tick`, `pause` and `set_speed` to drive playback from an event loop.
+`recording::Options::record_input` defaults to false. Obtain consent before enabling it. Output can still contain secrets, including echoed input. Playback never sends recorded input to a process. Use `play`, `next_deadline`, `tick`, `pause` and `set_speed` to drive playback from an event loop.
 
 Use `to_asciicast` and `from_asciicast` for portable exchange. The portable format cannot preserve all native state, such as an unfinished escape sequence. Native snapshot extensions can include hidden history. Enable native import only for trusted recordings.
 
 ### Recovery and retention
 
-With `persistence`, capture `SessionPersistenceMetadata` with the host's Unix timestamp in milliseconds. Pass it to `SessionCheckpoint::capture`. Store the returned bytes before using that decoded checkpoint as the next incremental base.
+With `persistence`, capture `persistence::Metadata` with the host's Unix timestamp in milliseconds. Pass it to `persistence::Checkpoint::capture`. Store the returned bytes before using that decoded checkpoint as the next incremental base.
 
-Pass one session's checkpoints to `recover_session_checkpoints` in chronological order. Inspect the diagnostics before restoring the latest intact snapshot. `PersistenceRetention::plan` accounts for dependencies between checkpoints when applying age, count and size limits.
+Pass one session's checkpoints to `persistence::recover` in chronological order. Inspect the diagnostics before restoring the latest intact snapshot. `persistence::Retention::plan` accounts for dependencies between checkpoints when applying age, count and size limits.
 
 Restore only trusted snapshots. SHA-256 detects corruption but cannot authenticate the writer. The host controls storage, permissions, encryption and restart. Restoration creates a replay session, never a running process.
 
@@ -66,7 +70,7 @@ With `recognition`, use `detect_at(column, row)` on a session or view. Treat lin
 
 ### Automation sequences
 
-Use `AutomationSequence::new(&scheduler, id, timeout)` to chain `expect`, `send` and `expect` under one deadline. A failed step stops later sends. After input, unchanged visible text does not prove that the program responded. A fresh primary prompt requires a new prompt-start marker.
+Use `automation::Sequence::new(&scheduler, id, timeout)` to chain `expect`, `send` and `expect` under one deadline. A failed step stops later sends. After input, unchanged visible text does not prove that the program responded. A fresh primary prompt requires a new prompt-start marker.
 
 ### Resource budgets
 
@@ -93,7 +97,7 @@ Choose the owner of the stream:
 - `Session::attach` leaves the process with the host. Implement `HostTransport` for ordered writes and resize. Call `feed` for output, then `finish_attached` after the last bytes. Writes run synchronously; queue them without blocking the owner thread. See `tests/host.rs`.
 - `Session::replay` and `Session::restore` do not start a process or send replies. A snapshot preserves VT state, not intelligence claims, session identity, input authority or a running program. Use trusted snapshots from a compatible native build. A reviewed file-pinned restart through `Session::resume` creates a new Linux process.
 
-Each `View` starts from a native snapshot and consumes subsequent output independently. Each costs another terminal state and parser. Scrolling, search and selection stay local. Views never open new file-backed or shared-memory images. The primary session also disables these accesses and OSC clipboard access by default.
+Views that follow the live screen can share one native replica. Each view keeps independent rendering state. Scrolling, search and selection stay local and can require a separate replica. Views never open new file-backed or shared-memory images. The primary session also disables these accesses and OSC clipboard access by default.
 
 Set explicit scrollback, image and event limits for untrusted streams. By default, scrollback and images have no configured cap and the event journal uses an anonymous file. `event_retention: Some(0)` disables journal retention without disabling intelligence. Event payloads and snapshots can contain sensitive text.
 
@@ -114,12 +118,12 @@ assert_eq!(session.last_command_output()?.as_deref(), Some("done"));
 let update = session.frame_delta(&mut consumer)?;
 assert!(!update.is_reset());
 # }
-# Ok::<(), String>(())
+# Ok::<(), terminal_engine::Error>(())
 ```
 
 Keep one `FrameDeltaCursor` per consumer. `Session` and `View` return borrowed row replacements or moves, metadata, and changed placements. Apply moves against the previous frame, not against partially updated rows. Only apply a delta when `base` matches the last applied token or is `None` (full replacement). After a lost update, pass the last applied token to `resume_from` before capturing again. Conservative native invalidations can resend whole rows.
 
-With `automation`, use `AutomationWait::new` for current state or `after_input` to require fresh observations. Conditions cover visible text, quiet output, drained exit, revision changes and prompts. `poll` fits a host event loop. Recheck after notifications or the returned deadline. `run` drives the scheduler and forwards all updates to your callback. `cancellation_handle` lets another thread interrupt a blocked wait. Fresh output does not prove that a command succeeded.
+With `automation`, use `automation::Wait::new` for current state or `after_input` to require fresh observations. Conditions cover visible text, quiet output, drained exit, revision changes and prompts. `poll` fits a host event loop. Recheck after notifications or the returned deadline. `run` drives the scheduler and forwards all updates to your callback. `cancellation_handle` lets another thread interrupt a blocked wait. Fresh output does not prove that a command succeeded.
 
 ### Build and examples
 
@@ -128,9 +132,13 @@ Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0
 ```sh
 cargo run -p terminal-engine --example replay
 cargo run -p terminal-engine --example live
-cargo run -p terminal-engine --example ingest
+cargo run --release --locked -p terminal-engine --features recording,recognition,persistence,automation --example ingest
 EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features gpu-experiment --example gpu
 ```
+
+The `ingest` example measures parsing, views, frame updates, recognition and snapshots. Add `-- --timing` or `-- --memory` to run one group. Compare the same release profile, hardware and workloads. This does not measure PTY or presentation latency.
+
+Memory cases use fresh processes with 16 sessions each. Linux RSS includes allocator and shared-page effects. `accounted_bytes()` counts selected native allocations, view replicas, frame buffers and active recording storage. It is not an RSS estimate. A stopped recording belongs to the caller.
 
 The optional GPU build requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See `crates/native/libghostty-vt-sys/README.md` for build and redistribution requirements.
 

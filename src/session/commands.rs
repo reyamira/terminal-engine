@@ -151,10 +151,10 @@ impl OutputMarks {
         let Some(mark) = self.commands.iter().rev().find(|m| m.id == id) else {
             return Ok(None);
         };
-        if term.active_screen().map_err(|e| e.to_string())? == Screen::Alternate {
+        if term.active_screen()? == Screen::Alternate {
             return Ok(None);
         }
-        let Some(start) = mark.start.snapshot(term).map_err(|e| e.to_string())? else {
+        let Some(start) = mark.start.snapshot(term)? else {
             return Ok(None);
         };
         if mark.empty {
@@ -163,7 +163,7 @@ impl OutputMarks {
         let Some(end) = &mark.end else {
             return Ok(None);
         };
-        let Some(end) = end.snapshot(term).map_err(|e| e.to_string())? else {
+        let Some(end) = end.snapshot(term)? else {
             return Ok(None);
         };
         let range = term.select(start, end, false);
@@ -287,7 +287,7 @@ impl Session {
     /// Scroll to an explicit output-start marker without changing selection.
     /// Returns false for missing, evicted, pruned or inactive-screen anchors.
     pub fn scroll_to_command(&mut self, id: CommandId) -> Result<bool> {
-        if self.terminal.active_screen().map_err(|e| e.to_string())? == Screen::Alternate {
+        if self.terminal.active_screen()? == Screen::Alternate {
             return Ok(false);
         }
         let point = {
@@ -303,7 +303,7 @@ impl Session {
             else {
                 return Ok(false);
             };
-            mark.start.point(Space::Screen).map_err(|e| e.to_string())?
+            mark.start.point(Space::Screen)?
         };
         self.scroll_to_command_point(point)
     }
@@ -311,7 +311,7 @@ impl Session {
     /// Scroll to an explicit primary prompt without changing selection.
     /// Returns false when its metadata or primary-screen anchor is unavailable.
     pub fn scroll_to_prompt(&mut self, id: PromptId) -> Result<bool> {
-        if self.terminal.active_screen().map_err(|e| e.to_string())? == Screen::Alternate {
+        if self.terminal.active_screen()? == Screen::Alternate {
             return Ok(false);
         }
         let point = {
@@ -327,7 +327,7 @@ impl Session {
             else {
                 return Ok(false);
             };
-            mark.start.point(Space::Screen).map_err(|e| e.to_string())?
+            mark.start.point(Space::Screen)?
         };
         self.scroll_to_command_point(point)
     }

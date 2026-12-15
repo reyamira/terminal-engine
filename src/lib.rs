@@ -12,13 +12,14 @@
 //! let mut observer = session.view()?;
 //! assert_eq!(observer.search("finished", None)?.total_matches, 1);
 //! # }
-//! # Ok::<(), String>(())
+//! # Ok::<(), terminal_engine::Error>(())
 //! ```
 
 #[cfg(feature = "automation")]
-mod automation;
+pub mod automation;
 #[cfg(feature = "session")]
 mod delta;
+mod error;
 #[cfg(feature = "session")]
 mod images;
 #[cfg(feature = "session")]
@@ -27,13 +28,13 @@ mod intelligence;
 #[cfg(feature = "session")]
 mod model;
 #[cfg(feature = "persistence")]
-mod persistence;
+pub mod persistence;
 #[cfg(feature = "pty")]
 mod pty;
 #[cfg(feature = "recognition")]
-mod recognition;
+pub mod recognition;
 #[cfg(feature = "recording")]
-mod recording;
+pub mod recording;
 #[cfg(feature = "session")]
 mod scheduler;
 #[cfg(feature = "session")]
@@ -45,25 +46,25 @@ mod transport;
 #[cfg(feature = "session")]
 mod vt;
 
-#[cfg(feature = "automation")]
-pub use automation::*;
 #[cfg(feature = "session")]
 pub use delta::*;
+pub use error::{Error, ErrorKind};
 pub use intelligence::*;
 #[cfg(feature = "session")]
 pub use libghostty_vt::unicode;
 #[cfg(feature = "session")]
 pub use model::*;
-#[cfg(feature = "persistence")]
-pub use persistence::*;
-#[cfg(feature = "recognition")]
-pub use recognition::*;
-#[cfg(feature = "recording")]
-pub use recording::*;
 #[cfg(feature = "session")]
-pub use scheduler::*;
+pub use scheduler::{Scheduler, SchedulerConfig, SchedulerWake, SessionUpdate};
+/// Shared budgets, per-session limits and diagnostic reports.
 #[cfg(feature = "session")]
-pub use session::resources::*;
+pub mod resources {
+    pub use crate::scheduler::{
+        ResourcePolicy as Policy, SchedulerDiagnostics, ServiceStatistics,
+        SessionResourceDiagnostics,
+    };
+    pub use crate::session::resources::*;
+}
 #[cfg(feature = "session")]
 pub use session::view::View;
 #[cfg(feature = "session")]
@@ -71,7 +72,7 @@ pub use session::{Session, validate_size};
 #[cfg(feature = "session")]
 pub use transport::{HostTransport, PtySize};
 
-pub type Result<T, E = String> = std::result::Result<T, E>;
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// The local foreground group leader, not the identity of a remote or nested program.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

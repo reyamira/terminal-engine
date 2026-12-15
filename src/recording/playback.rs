@@ -1,4 +1,4 @@
-use super::{Recording, RecordingEvent};
+use super::{Event, Recording};
 use crate::{Result, Session, SessionOptions};
 use std::time::{Duration, Instant};
 
@@ -80,7 +80,9 @@ impl Playback {
     /// Account for elapsed time at the old speed before switching rates.
     pub fn set_speed(&mut self, speed: f64) -> Result<()> {
         if !speed.is_finite() || speed <= 0.0 {
-            return Err("playback speed must be finite and positive".into());
+            return Err(crate::Error::invalid(
+                "playback speed must be finite and positive",
+            ));
         }
         self.tick()?;
         self.speed = speed;
@@ -107,9 +109,7 @@ impl Playback {
             self.duration()
         } else {
             self.position
-                .saturating_add(
-                    Duration::try_from_secs_f64(seconds).map_err(|error| error.to_string())?,
-                )
+                .saturating_add(Duration::try_from_secs_f64(seconds).map_err(crate::Error::data)?)
                 .min(self.duration())
         };
         self.apply_until(target)
@@ -180,21 +180,18 @@ impl Playback {
 
 pub(super) fn apply_event(
     session: &mut Session,
-    event: &RecordingEvent,
+    event: &Event,
     exit_code: &mut Option<i32>,
 ) -> Result<()> {
     match event {
-        RecordingEvent::Output { bytes } => session.feed(bytes),
-        RecordingEvent::Resize { size } => {
+        Event::Output { bytes } => session.feed(bytes),
+        Event::Resize { size } => {
             session.resize(size.columns, size.rows, size.cell_width, size.cell_height)
         }
-        RecordingEvent::Exited { code } => {
+        Event::Exited { code } => {
             *exit_code = Some(*code);
             Ok(())
         }
-        RecordingEvent::Started
-        | RecordingEvent::Stopped
-        | RecordingEvent::Input { .. }
-        | RecordingEvent::Marker { .. } => Ok(()),
+        Event::Started | Event::Stopped | Event::Input { .. } | Event::Marker { .. } => Ok(()),
     }
 }

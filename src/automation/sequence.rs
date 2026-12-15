@@ -1,6 +1,5 @@
 use super::{
-    AutomationCancel, AutomationCondition, AutomationError, AutomationObservation, AutomationPoll,
-    AutomationWait, ConditionPoll, check_updates, run_driver,
+    Cancel, Condition, ConditionPoll, Error, Observation, Poll, Wait, check_updates, run_driver,
 };
 use crate::{Scheduler, SessionId, SessionUpdate};
 use std::{
@@ -9,7 +8,7 @@ use std::{
 };
 
 enum Step {
-    Expect(AutomationCondition),
+    Expect(Condition),
     Send(Vec<u8>),
 }
 
@@ -22,28 +21,23 @@ enum Step {
 /// including when a transport reports failure after delivering a prefix.
 ///
 /// Expectations after a send use the same freshness rules as
-/// `AutomationWait::after_input`, until the next send establishes a new boundary.
-pub struct AutomationSequence {
-    wait: AutomationWait,
+/// `Wait::after_input`, until the next send establishes a new boundary.
+pub struct Sequence {
+    wait: Wait,
     steps: VecDeque<Step>,
     expecting: bool,
-    failure: Option<AutomationError>,
+    failure: Option<Error>,
 }
 
-impl AutomationSequence {
+impl Sequence {
     /// Start the total timeout now, including time spent before the first poll.
     pub fn new(
         scheduler: &Scheduler,
         id: SessionId,
         timeout: Duration,
-    ) -> Result<Self, AutomationError> {
+    ) -> crate::Result<Self, Error> {
         Ok(Self {
-            wait: AutomationWait::new(
-                scheduler,
-                id,
-                AutomationCondition::Idle(Duration::ZERO),
-                timeout,
-            )?,
+            wait: Wait::new(scheduler, id, Condition::Idle(Duration::ZERO), timeout)?,
             steps: VecDeque::new(),
             expecting: false,
             failure: None,
@@ -51,7 +45,7 @@ impl AutomationSequence {
     }
 
     /// Append an expectation. No input or scheduler service occurs here.
-    pub fn expect(mut self, condition: AutomationCondition) -> Self {
+    pub fn expect(mut self, condition: Condition) -> Self {
         self.steps.push_back(Step::Expect(condition));
         self
     }
@@ -62,7 +56,7 @@ impl AutomationSequence {
         self
     }
 
-    pub fn cancellation_handle(&self) -> AutomationCancel {
+    pub fn cancellation_handle(&self) -> Cancel {
         self.wait.cancellation_handle()
     }
 
@@ -73,7 +67,7 @@ impl AutomationSequence {
 
     /// Advance ready steps without servicing output or waiting.
     /// Returns `Matched` only after every step completes, with a final snapshot.
-    pub fn poll(&mut self, scheduler: &mut Scheduler) -> Result<AutomationPoll, AutomationError> {
+    pub fn poll(&mut self, scheduler: &mut Scheduler) -> crate::Result<Poll, Error> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
@@ -90,7 +84,7 @@ impl AutomationSequence {
         &mut self,
         scheduler: &mut Scheduler,
         updates: &[SessionUpdate],
-    ) -> Result<AutomationPoll, AutomationError> {
+    ) -> crate::Result<Poll, Error> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
@@ -105,13 +99,13 @@ impl AutomationSequence {
         self.poll(scheduler)
     }
 
-    fn advance(&mut self, scheduler: &mut Scheduler) -> Result<AutomationPoll, AutomationError> {
+    fn advance(&mut self, scheduler: &mut Scheduler) -> crate::Result<Poll, Error> {
         loop {
             self.wait.check_status(Instant::now())?;
             if self.expecting {
                 match self.wait.evaluate_at(scheduler, Instant::now())? {
                     ConditionPoll::Pending { deadline } => {
-                        return Ok(AutomationPoll::Pending { deadline });
+                        return Ok(Poll::Pending { deadline });
                     }
                     ConditionPoll::Matched { visible_text } => {
                         self.expecting = false;
@@ -119,14 +113,14 @@ impl AutomationSequence {
                             return self
                                 .wait
                                 .observation(scheduler, visible_text)
-                                .map(AutomationPoll::Matched);
+                                .map(Poll::Matched);
                         }
                     }
                 }
             }
             match self.steps.pop_front() {
                 Some(Step::Expect(mut condition)) => {
-                    if let AutomationCondition::RevisionChanged(after) = &mut condition
+                    if let Condition::RevisionChanged(after) = &mut condition
                         && let Some(input) = &self.wait.input
                     {
                         *after = input.revision;
@@ -135,17 +129,18 @@ impl AutomationSequence {
                     self.expecting = true;
                 }
                 Some(Step::Send(bytes)) => {
-                    let capture_text = self.steps.iter().any(|step| {
-                        matches!(step, Step::Expect(AutomationCondition::VisibleText(_)))
-                    });
+                    let capture_text = self
+                        .steps
+                        .iter()
+                        .any(|step| matches!(step, Step::Expect(Condition::VisibleText(_))));
                     self.wait
                         .submit_input(scheduler, capture_text, |session| session.send(&bytes))?;
                 }
                 None => {
                     let session = scheduler
                         .session(self.wait.id)
-                        .ok_or(AutomationError::MissingSession(self.wait.id))?;
-                    return AutomationObservation::capture(session).map(AutomationPoll::Matched);
+                        .ok_or(Error::MissingSession(self.wait.id))?;
+                    return Observation::capture(session).map(Poll::Matched);
                 }
             }
         }
@@ -157,7 +152,7 @@ impl AutomationSequence {
         &mut self,
         scheduler: &mut Scheduler,
         drive: impl FnMut(&mut Scheduler, &[SessionUpdate]) -> crate::Result<()>,
-    ) -> Result<AutomationObservation, AutomationError> {
+    ) -> crate::Result<Observation, Error> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
@@ -226,40 +221,40 @@ mod tests {
     fn external_owner_runs_expect_send_expect_without_duplicate_sends() {
         let mut scheduler = Scheduler::default();
         let (id, sent) = attached(&mut scheduler, false);
-        let mut sequence = AutomationSequence::new(&scheduler, id, Duration::from_secs(1))
+        let mut sequence = Sequence::new(&scheduler, id, Duration::from_secs(1))
             .unwrap()
-            .expect(AutomationCondition::VisibleText("ready".into()))
+            .expect(Condition::VisibleText("ready".into()))
             .send(b"first\r".to_vec())
-            .expect(AutomationCondition::VisibleText("ready".into()))
+            .expect(Condition::VisibleText("ready".into()))
             .send(b"second\r".to_vec())
-            .expect(AutomationCondition::VisibleText("done".into()));
+            .expect(Condition::VisibleText("done".into()));
         let deadline = sequence.deadline();
         assert!(matches!(
             sequence.poll(&mut scheduler),
-            Ok(AutomationPoll::Pending { .. })
+            Ok(Poll::Pending { .. })
         ));
         assert!(sent.lock().unwrap().is_empty());
         feed(&mut scheduler, id, b"ready");
         let updates = scheduler.service();
         assert!(matches!(
             sequence.poll_updates(&mut scheduler, &updates),
-            Ok(AutomationPoll::Pending { .. })
+            Ok(Poll::Pending { .. })
         ));
         assert_eq!(*sent.lock().unwrap(), b"first\r");
         feed(&mut scheduler, id, b"\r\nlog");
         assert!(matches!(
             sequence.poll(&mut scheduler),
-            Ok(AutomationPoll::Pending { .. })
+            Ok(Poll::Pending { .. })
         ));
         assert_eq!(*sent.lock().unwrap(), b"first\r");
         feed(&mut scheduler, id, b"\r\nready");
         assert!(matches!(
             sequence.poll(&mut scheduler),
-            Ok(AutomationPoll::Pending { .. })
+            Ok(Poll::Pending { .. })
         ));
         assert_eq!(*sent.lock().unwrap(), b"first\rsecond\r");
         feed(&mut scheduler, id, b"\r\ndone");
-        let AutomationPoll::Matched(observation) = sequence.poll(&mut scheduler).unwrap() else {
+        let Poll::Matched(observation) = sequence.poll(&mut scheduler).unwrap() else {
             panic!("sequence did not complete");
         };
         assert!(observation.visible_text.contains("done"));
@@ -270,36 +265,33 @@ mod tests {
     fn cancellation_timeout_and_failed_send_stop_later_side_effects() {
         let mut scheduler = Scheduler::default();
         let (id, sent) = attached(&mut scheduler, false);
-        let mut cancelled = AutomationSequence::new(&scheduler, id, Duration::from_secs(1))
+        let mut cancelled = Sequence::new(&scheduler, id, Duration::from_secs(1))
             .unwrap()
             .send(b"never".to_vec());
         cancelled.cancellation_handle().cancel();
         assert!(matches!(
             cancelled.poll(&mut scheduler),
-            Err(AutomationError::Cancelled)
+            Err(Error::Cancelled)
         ));
         assert!(sent.lock().unwrap().is_empty());
-        let mut expired = AutomationSequence::new(&scheduler, id, Duration::ZERO)
+        let mut expired = Sequence::new(&scheduler, id, Duration::ZERO)
             .unwrap()
             .send(b"never".to_vec());
-        assert!(matches!(
-            expired.poll(&mut scheduler),
-            Err(AutomationError::TimedOut)
-        ));
+        assert!(matches!(expired.poll(&mut scheduler), Err(Error::TimedOut)));
         assert!(sent.lock().unwrap().is_empty());
         let (failed, _) = attached(&mut scheduler, true);
-        let mut sequence = AutomationSequence::new(&scheduler, failed, Duration::from_secs(1))
+        let mut sequence = Sequence::new(&scheduler, failed, Duration::from_secs(1))
             .unwrap()
             .send(b"fail".to_vec())
             .send(b"later".to_vec());
         assert!(matches!(
             sequence.poll(&mut scheduler),
-            Err(AutomationError::Session(_))
+            Err(Error::Session(_))
         ));
         scheduler.remove(failed);
         assert!(matches!(
             sequence.poll(&mut scheduler),
-            Err(AutomationError::Session(_))
+            Err(Error::Session(_))
         ));
     }
 
@@ -307,7 +299,7 @@ mod tests {
     fn external_service_errors_prevent_sends() {
         let mut scheduler = Scheduler::default();
         let (id, sent) = attached(&mut scheduler, false);
-        let mut sequence = AutomationSequence::new(&scheduler, id, Duration::from_secs(1))
+        let mut sequence = Sequence::new(&scheduler, id, Duration::from_secs(1))
             .unwrap()
             .send(b"never".to_vec());
         let updates = [SessionUpdate {
@@ -320,7 +312,7 @@ mod tests {
             error: Some("parser failed".into()),
         }];
         assert!(
-            matches!(sequence.poll_updates(&mut scheduler, &updates), Err(AutomationError::Session(error)) if error == "parser failed")
+            matches!(sequence.poll_updates(&mut scheduler, &updates), Err(Error::Session(error)) if error.to_string() == "parser failed")
         );
         assert!(sent.lock().unwrap().is_empty());
     }
@@ -329,11 +321,11 @@ mod tests {
     fn blocking_driver_handles_host_responses_and_cancel_wakes() {
         let mut scheduler = Scheduler::default();
         let (id, sent) = attached(&mut scheduler, false);
-        let mut sequence = AutomationSequence::new(&scheduler, id, Duration::from_secs(1))
+        let mut sequence = Sequence::new(&scheduler, id, Duration::from_secs(1))
             .unwrap()
-            .expect(AutomationCondition::VisibleText("ready".into()))
+            .expect(Condition::VisibleText("ready".into()))
             .send(b"answer\r".to_vec())
-            .expect(AutomationCondition::VisibleText("reply".into()));
+            .expect(Condition::VisibleText("reply".into()));
         let wake = scheduler.wake_handle();
         let (publish, receive) = std::sync::mpsc::channel();
         let (input_ready, wait_input) = std::sync::mpsc::channel();
@@ -363,9 +355,9 @@ mod tests {
             .unwrap();
         producer.join().unwrap();
 
-        let mut sequence = AutomationSequence::new(&scheduler, id, Duration::from_secs(1))
+        let mut sequence = Sequence::new(&scheduler, id, Duration::from_secs(1))
             .unwrap()
-            .expect(AutomationCondition::VisibleText("never".into()))
+            .expect(Condition::VisibleText("never".into()))
             .send(b"never".to_vec());
         let cancel = sequence.cancellation_handle();
         let (signal, gate) = std::sync::mpsc::channel();
@@ -381,7 +373,7 @@ mod tests {
                 }
                 Ok(())
             }),
-            Err(AutomationError::Cancelled)
+            Err(Error::Cancelled)
         ));
         producer.join().unwrap();
         assert_eq!(*sent.lock().unwrap(), b"answer\r");

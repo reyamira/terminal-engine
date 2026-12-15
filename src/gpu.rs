@@ -96,7 +96,7 @@ impl GpuProducer {
             .concurrency
             .checked_add(2)
             .ok_or("export slot representation exhausted")?;
-        let metadata = std::fs::metadata(node).map_err(|e| e.to_string())?;
+        let metadata = std::fs::metadata(node)?;
         if !metadata.file_type().is_char_device() {
             return Err("render node must be a character device".into());
         }
@@ -122,7 +122,7 @@ impl GpuProducer {
             .iter()
             .any(|word| graphics.to_ascii_lowercase().contains(word))
         {
-            return Err(format!("hardware OpenGL required: {graphics}"));
+            return Err(format!("hardware OpenGL required: {graphics}").into());
         }
         owner.renderer.set_visible(false);
         Ok(owner)
@@ -199,7 +199,7 @@ impl GpuProducer {
             .set_visible(self.pools.values().any(|p| p.visible && !p.retired));
     }
     pub fn retire(&mut self, generation: u64) -> Result<()> {
-        self.retire_storage(generation, GpuDmabufPool::close)
+        self.retire_storage(generation, |pool| pool.close().map_err(Into::into))
     }
     fn retire_storage(
         &mut self,
@@ -305,14 +305,14 @@ impl GpuProducer {
             if pool.retired {
                 continue;
             }
-            while let Some((pending, lease)) =
-                pop_ready_front(&mut pool.pending, |pending| pending.frame.try_complete())?
-            {
+            while let Some((pending, lease)) = pop_ready_front(&mut pool.pending, |pending| {
+                pending.frame.try_complete().map_err(Into::into)
+            })? {
                 ready.push(ReadyFrame {
                     generation,
                     sequence: pending.sequence,
                     revision: pending.revision,
-                    fd: lease.fd().try_clone_to_owned().map_err(|e| e.to_string())?,
+                    fd: lease.fd().try_clone_to_owned()?,
                     width: lease.width,
                     height: lease.height,
                     stride: lease.stride,
@@ -480,7 +480,8 @@ mod tests {
         assert!(before.inflight > 0);
         let error = producer
             .retire_storage(21, |_| Err("controlled close error".into()))
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert_eq!(error, "controlled close error");
         let retained = producer.pool_state(21).unwrap();
         assert!(retained.retired);
@@ -497,13 +498,7 @@ mod tests {
         );
         producer.close()?;
         let retained_fd = ready.into_iter().next().unwrap().fd;
-        assert!(
-            std::fs::File::from(retained_fd)
-                .metadata()
-                .map_err(|e| e.to_string())?
-                .len()
-                > 0
-        );
+        assert!(std::fs::File::from(retained_fd).metadata()?.len() > 0);
         Ok(())
     }
 
@@ -540,13 +535,7 @@ mod tests {
             (info.columns * info.cell_width, info.rows * info.cell_height)
         );
         assert!(frame.stride > 0);
-        assert!(
-            std::fs::File::from(frame.fd.try_clone().map_err(|e| e.to_string())?)
-                .metadata()
-                .map_err(|e| e.to_string())?
-                .len()
-                > 0
-        );
+        assert!(std::fs::File::from(frame.fd.try_clone()?).metadata()?.len() > 0);
         producer.release(generation, frame.sequence)?;
         Ok(())
     }

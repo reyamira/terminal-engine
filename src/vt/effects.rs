@@ -20,7 +20,7 @@ pub struct Effects {
     event_file: Option<BufWriter<File>>,
     retention: Option<usize>,
     sequence: u64,
-    storage_error: Option<String>,
+    storage_error: Option<crate::Error>,
     // Current-state invalidations coalesce. They never write to the mandatory event file.
     latest_change: Option<(u64, IntelligenceSource)>,
     event_read_sequence: u64,
@@ -29,12 +29,12 @@ pub struct Effects {
     pub clipboard_write: bool,
     pub clipboard_provider: Option<Box<dyn ClipboardProvider>>,
     pub cwd_changed: Option<Option<String>>,
-    pub reply_error: Option<String>,
+    pub reply_error: Option<crate::Error>,
     pub explicit_paste: bool,
     pub intelligence: Intelligence,
     pub output_marks: crate::session::commands::OutputMarks,
     #[cfg(feature = "recording")]
-    pub recording: Option<Box<crate::SessionRecorder>>,
+    pub recording: Option<Box<crate::recording::SessionRecorder>>,
     #[cfg(feature = "automation")]
     pub prompt_revision: u64,
     #[cfg(feature = "automation")]
@@ -55,9 +55,7 @@ impl Effects {
             pending_extension: Vec::new(),
             events: VecDeque::new(),
             event_file: if options.event_retention.is_none() {
-                Some(BufWriter::new(
-                    crate::session::temporary_file().map_err(|error| error.to_string())?,
-                ))
+                Some(BufWriter::new(crate::session::temporary_file()?))
             } else {
                 None
             },
@@ -128,13 +126,12 @@ impl Effects {
             data,
         };
         if let Some(file) = self.event_file.as_mut() {
-            let result = (|| {
-                file.seek(SeekFrom::End(0))
-                    .map_err(|error| error.to_string())?;
-                serde_json::to_writer(&mut *file, &event).map_err(|error| error.to_string())?;
-                file.write_all(b"\n")
-                    .and_then(|_| file.flush())
-                    .map_err(|error| error.to_string())
+            let result = (|| -> Result<()> {
+                file.seek(SeekFrom::End(0))?;
+                serde_json::to_writer(&mut *file, &event)?;
+                file.write_all(b"\n")?;
+                file.flush()?;
+                Ok(())
             })();
             if let Err(error) = result {
                 self.storage_error = Some(error);
@@ -146,7 +143,7 @@ impl Effects {
                     self.events.pop_front();
                 }
                 if let Err(error) = self.events.try_reserve(1) {
-                    self.storage_error = Some(error.to_string());
+                    self.storage_error = Some(error.into());
                     return;
                 }
                 self.events.push_back(event);
@@ -166,29 +163,24 @@ impl Effects {
             } else {
                 0
             };
-            file.seek(SeekFrom::Start(start))
-                .map_err(|error| error.to_string())?;
+            file.seek(SeekFrom::Start(start))?;
             let mut reader = BufReader::new(file.get_mut());
             for event in
                 serde_json::Deserializer::from_reader(&mut reader).into_iter::<SessionEvent>()
             {
-                let event = event.map_err(|error| error.to_string())?;
+                let event = event?;
                 if event.sequence > after {
-                    events.try_reserve(1).map_err(|error| error.to_string())?;
+                    events.try_reserve(1)?;
                     events.push(event);
                 }
             }
-            self.event_read_offset = reader
-                .stream_position()
-                .map_err(|error| error.to_string())?;
+            self.event_read_offset = reader.stream_position()?;
             self.event_read_sequence = self.sequence;
             1
         } else {
             let limit = self.retention.expect("memory-backed event retention");
             let oldest = self.sequence.saturating_sub(limit as u64).saturating_add(1);
-            events
-                .try_reserve(self.events.len())
-                .map_err(|error| error.to_string())?;
+            events.try_reserve(self.events.len())?;
             events.extend(
                 self.events
                     .iter()
@@ -202,7 +194,7 @@ impl Effects {
             .filter(|(seq, _)| *seq > after && *seq >= oldest)
         {
             let index = events.partition_point(|event| event.sequence < sequence);
-            events.try_reserve(1).map_err(|error| error.to_string())?;
+            events.try_reserve(1)?;
             events.insert(
                 index,
                 SessionEvent {
@@ -244,7 +236,7 @@ pub fn paste(
             &[ClipboardMime::new(b"text/plain;charset=utf-8")],
             |_, writer| reader(writer),
         )
-        .map_err(|error| error.to_string());
+        .map_err(crate::Error::from);
     effects.borrow_mut().explicit_paste = false;
     result?;
     match effects.borrow_mut().reply_error.take() {
@@ -273,10 +265,7 @@ pub fn write(
                 state.pending_extension = pending;
             }
         }
-        let Some(stop) = terminal
-            .vt_write_until(bytes, Boundary::OSC_END)
-            .map_err(|error| error.to_string())?
-        else {
+        let Some(stop) = terminal.vt_write_until(bytes, Boundary::OSC_END)? else {
             break;
         };
         bytes = &bytes[stop.consumed..];

@@ -118,22 +118,15 @@ impl Session {
         }
         #[cfg(feature = "png")]
         vt::png_setup()?;
-        let mut decoder = Decoder::new_buf(bytes).map_err(|e| e.to_string())?;
-        decoder
-            .set_retain_continuation(true)
-            .map_err(|e| e.to_string())?;
-        decoder
-            .set_compress_history_enabled(true)
-            .map_err(|e| e.to_string())?;
-        decoder
-            .set_kitty_image_storage_limit(options.image_storage_limit)
-            .map_err(|e| e.to_string())?;
-        let mut terminal: Terminal<'static, 'static> =
-            decoder.decode().map_err(|e| e.to_string())?;
-        let columns = u32::from(terminal.cols().map_err(|e| e.to_string())?);
-        let rows = u32::from(terminal.rows().map_err(|e| e.to_string())?);
-        let cell_width = terminal.width_px().map_err(|e| e.to_string())? / columns;
-        let cell_height = terminal.height_px().map_err(|e| e.to_string())? / rows;
+        let mut decoder = Decoder::new_buf(bytes)?;
+        decoder.set_retain_continuation(true)?;
+        decoder.set_compress_history_enabled(true)?;
+        decoder.set_kitty_image_storage_limit(options.image_storage_limit)?;
+        let mut terminal: Terminal<'static, 'static> = decoder.decode()?;
+        let columns = u32::from(terminal.cols()?);
+        let rows = u32::from(terminal.rows()?);
+        let cell_width = terminal.width_px()? / columns;
+        let cell_height = terminal.height_px()? / rows;
         validate_size(columns, rows, cell_width, cell_height)?;
         // Snapshot decoder restores only VT state, not host access policy.
         vt::configure(&mut terminal, &options)?;
@@ -184,10 +177,10 @@ impl Session {
             });
         }
         vt::callbacks(&mut terminal, &effects, outbound.clone())?;
-        let columns = terminal.cols().map_err(|e| e.to_string())?.into();
-        let rows = terminal.rows().map_err(|e| e.to_string())?.into();
-        let cwd = vt::optional_text(terminal.pwd().map_err(|e| e.to_string())?).or(cwd);
-        let search = Search::new(&terminal).map_err(|e| e.to_string())?;
+        let columns = terminal.cols()?.into();
+        let rows = terminal.rows()?.into();
+        let cwd = vt::optional_text(terminal.pwd()?).or(cwd);
+        let search = Search::new(&terminal)?;
         let mut session = Self {
             id: SessionId(uuid::Uuid::new_v4()),
             resources: Default::default(),
@@ -199,15 +192,15 @@ impl Session {
             effects,
             search,
             renderer: vt::Renderer::new()?,
-            encoder: Encoder::new().map_err(|e| e.to_string())?,
-            key_event: Event::new().map_err(|e| e.to_string())?,
+            encoder: Encoder::new()?,
+            key_event: Event::new()?,
             keyboard_options: KeyboardOptions::default(),
             cursor_defaults: CursorDefaults::default(),
-            mouse_encoder: mouse::Encoder::new().map_err(|e| e.to_string())?,
-            mouse_event: mouse::Event::new().map_err(|e| e.to_string())?,
+            mouse_encoder: mouse::Encoder::new()?,
+            mouse_event: mouse::Event::new()?,
             mouse_buttons: 0,
             encoded: Vec::with_capacity(128),
-            gesture: gesture::Gesture::new().map_err(|e| e.to_string())?,
+            gesture: gesture::Gesture::new()?,
             gesture_options: GestureOptions::default(),
             match_buffer: MatchBuffer::new(),
             clock: Instant::now(),
@@ -287,13 +280,8 @@ impl Session {
                 .borrow_mut()
                 .push("exit", json!({"exit_code":exit}));
         }
-        self.animation_due = self
-            .terminal
-            .kitty_graphics()
-            .map_err(|e| e.to_string())?
-            .tick_animation(now)
-            .map_err(|e| e.to_string())?;
-        let title = self.terminal.title().map_err(|e| e.to_string())?;
+        self.animation_due = self.terminal.kitty_graphics()?.tick_animation(now)?;
+        let title = self.terminal.title()?;
         if self.title.as_bytes() != title {
             self.title.clear();
             self.title.push_str(&String::from_utf8_lossy(title));
@@ -301,10 +289,9 @@ impl Session {
         if let Some(cwd) = self.effects.borrow_mut().cwd_changed.take() {
             self.cwd = cwd;
         }
-        let scrollbar = self.terminal.scrollbar().map_err(|e| e.to_string())?;
-        self.scrollback_rows =
-            u32::try_from(self.terminal.scrollback_rows().map_err(|e| e.to_string())?)
-                .map_err(|_| "scrollback row count exceeds native coordinate range")?;
+        let scrollbar = self.terminal.scrollbar()?;
+        self.scrollback_rows = u32::try_from(self.terminal.scrollback_rows()?)
+            .map_err(|_| "scrollback row count exceeds native coordinate range")?;
         self.viewport_offset = u32::try_from(
             scrollbar
                 .total
@@ -312,8 +299,7 @@ impl Session {
                 .saturating_sub(scrollbar.offset),
         )
         .map_err(|_| "viewport offset exceeds native coordinate range")?;
-        let alternate =
-            self.terminal.active_screen().map_err(|e| e.to_string())? == Screen::Alternate;
+        let alternate = self.terminal.active_screen()? == Screen::Alternate;
         let screen_changed = alternate != self.alternate_screen;
         self.alternate_screen = alternate;
         self.revision = self.revision.wrapping_add(1);
@@ -323,6 +309,7 @@ impl Session {
             screen_changed,
             self.revision,
             false,
+            None,
         )?;
         self.renderer.frame.revision = self.revision;
         self.force_frame = false;
@@ -511,7 +498,7 @@ impl Session {
     pub fn at_prompt(&self) -> Result<bool> {
         self.terminal
             .is_cursor_at_prompt()
-            .map_err(|e| e.to_string())
+            .map_err(crate::Error::from)
     }
 
     fn ingest(&mut self, bytes: &[u8]) -> Result<()> {
@@ -554,9 +541,7 @@ impl Session {
 
     pub fn scroll(&mut self, navigation: ScrollNavigation) -> Result<()> {
         let native = inspection::scroll_navigation(navigation)?;
-        self.terminal
-            .scroll_viewport(native)
-            .map_err(|e| e.to_string())?;
+        self.terminal.scroll_viewport(native)?;
         self.changed();
         self.refresh()?;
         Ok(())
@@ -601,26 +586,21 @@ impl Session {
     }
 
     pub fn hyperlink(&self, column: u32, row: u32) -> Result<Option<String>> {
-        let grid = self
-            .terminal
-            .grid_ref(self.point(column, row)?)
-            .map_err(|e| e.to_string())?;
+        let grid = self.terminal.grid_ref(self.point(column, row)?)?;
         let size = match grid.hyperlink_uri(&mut []) {
             Ok(0) => return Ok(None),
             Ok(size) => size,
             Err(libghostty_vt::Error::OutOfSpace { required }) => required,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error.into()),
         };
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|error| error.to_string())?;
+        bytes.try_reserve_exact(size)?;
         bytes.resize(size, 0);
-        let size = grid.hyperlink_uri(&mut bytes).map_err(|e| e.to_string())?;
+        let size = grid.hyperlink_uri(&mut bytes)?;
         bytes.truncate(size);
         String::from_utf8(bytes)
             .map(Some)
-            .map_err(|e| e.to_string())
+            .map_err(crate::Error::from)
     }
 
     pub fn read(&self, scope: &str, format: &str) -> Result<String> {
@@ -662,9 +642,7 @@ impl Session {
 
     pub fn snapshot(&mut self) -> Result<Vec<u8>> {
         let mut writer = CheckedWriter::default();
-        self.terminal
-            .encode_snapshot(&mut writer)
-            .map_err(|e| e.to_string())?;
+        self.terminal.encode_snapshot(&mut writer)?;
         Ok(writer.bytes)
     }
 }
@@ -683,11 +661,11 @@ fn dimensions(columns: u32, rows: u32) -> Result<(u16, u16)> {
     let columns = u16::try_from(columns)
         .ok()
         .filter(|value| *value != 0)
-        .ok_or("columns must be from 1 through 65535")?;
+        .ok_or_else(|| crate::Error::invalid("columns must be from 1 through 65535"))?;
     let rows = u16::try_from(rows)
         .ok()
         .filter(|value| *value != 0)
-        .ok_or("rows must be from 1 through 65535")?;
+        .ok_or_else(|| crate::Error::invalid("rows must be from 1 through 65535"))?;
     Ok((columns, rows))
 }
 
@@ -700,9 +678,9 @@ pub fn validate_size(columns: u32, rows: u32, cell_width: u32, cell_height: u32)
                 .checked_mul(metric)
                 .is_none_or(|pixels| pixels > u32::from(u16::MAX))
         {
-            return Err(
-                "cell metrics must be positive and total pixel dimensions at most 65535".into(),
-            );
+            return Err(crate::Error::invalid(
+                "cell metrics must be positive and total pixel dimensions at most 65535",
+            ));
         }
     }
     Ok(())
@@ -713,17 +691,16 @@ fn format_selection<'t>(
     selection: Option<Selection<'t>>,
     format: Format,
 ) -> Result<String> {
-    let mut formatter = Formatter::new(terminal).map_err(|e| e.to_string())?;
+    let mut formatter = Formatter::new(terminal)?;
     formatter
         .set_format(format)
         .and_then(|f| f.set_trim(true))
         .and_then(|f| f.set_unwrap(true))
-        .and_then(|f| f.set_selection(selection))
-        .map_err(|e| e.to_string())?;
+        .and_then(|f| f.set_selection(selection))?;
     let mut writer = CheckedWriter::default();
     // The writer only appends bytes. It never calls into this formatter or terminal.
-    unsafe { formatter.format_write(&mut writer) }.map_err(|e| e.to_string())?;
-    String::from_utf8(writer.bytes).map_err(|e| e.to_string())
+    unsafe { formatter.format_write(&mut writer) }?;
+    String::from_utf8(writer.bytes).map_err(crate::Error::from)
 }
 
 fn selection_match(
@@ -732,12 +709,8 @@ fn selection_match(
     rows: u32,
     index: Option<usize>,
 ) -> Result<Option<SearchMatch>> {
-    let start = terminal
-        .point_from_grid_ref(selection.start(), Space::Viewport)
-        .map_err(|e| e.to_string())?;
-    let end = terminal
-        .point_from_grid_ref(selection.end(), Space::Viewport)
-        .map_err(|e| e.to_string())?;
+    let start = terminal.point_from_grid_ref(selection.start(), Space::Viewport)?;
+    let end = terminal.point_from_grid_ref(selection.end(), Space::Viewport)?;
     match (start, end) {
         (Some(start), Some(end)) if start.y < rows && end.y < rows => Ok(Some(SearchMatch {
             start: CellPosition {

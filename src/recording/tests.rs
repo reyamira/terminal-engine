@@ -24,10 +24,11 @@ fn recorder(session: &mut Session, record_input: bool) -> SessionRecorder {
     SessionRecorder::new(
         session.snapshot().unwrap(),
         size(),
-        RecordingOptions {
+        Options {
             record_input,
             checkpoint_interval: Duration::ZERO,
         },
+        None,
     )
     .unwrap()
 }
@@ -52,7 +53,7 @@ fn input_capture_requires_explicit_permission_and_preserves_binary_bytes() {
         !recording
             .events()
             .iter()
-            .any(|event| matches!(event.kind, RecordingEvent::Input { .. }))
+            .any(|event| matches!(event.kind, Event::Input { .. }))
     );
     assert!(
         !String::from_utf8(recording.to_json().unwrap())
@@ -63,9 +64,12 @@ fn input_capture_requires_explicit_permission_and_preserves_binary_bytes() {
     let mut opted_in = recorder(&mut session, true);
     opted_in.input(b"\xff\0\r");
     let recording = Recording::from_json(&opted_in.finish().to_json().unwrap()).unwrap();
-    assert!(recording.events().iter().any(
-        |event| matches!(&event.kind, RecordingEvent::Input { bytes } if bytes == b"\xff\0\r")
-    ));
+    assert!(
+        recording
+            .events()
+            .iter()
+            .any(|event| matches!(&event.kind, Event::Input { bytes } if bytes == b"\xff\0\r"))
+    );
 }
 
 #[test]
@@ -144,7 +148,7 @@ fn asciicast_import_handles_relative_times_and_opt_in_input() {
         !recording
             .events()
             .iter()
-            .any(|event| matches!(event.kind, RecordingEvent::Input { .. }))
+            .any(|event| matches!(event.kind, Event::Input { .. }))
     );
     let recording = Recording::from_asciicast_with_options(
         v3,
@@ -157,9 +161,10 @@ fn asciicast_import_handles_relative_times_and_opt_in_input() {
     )
     .unwrap();
     assert!(
-        recording.events().iter().any(
-            |event| matches!(&event.kind, RecordingEvent::Input { bytes } if bytes == b"SECRET")
-        )
+        recording
+            .events()
+            .iter()
+            .any(|event| matches!(&event.kind, Event::Input { bytes } if bytes == b"SECRET"))
     );
     let mut playback = Playback::new(recording, options()).unwrap();
     playback.seek(Duration::MAX).unwrap();
@@ -171,11 +176,13 @@ fn asciicast_import_handles_relative_times_and_opt_in_input() {
 #[test]
 fn standard_asciicast_preserves_visible_initial_state_and_ignores_native_extension() {
     let mut session = Session::replay(options()).unwrap();
-    session.feed(b"BEFORE").unwrap();
+    session.feed(b"\x1b[31mBEFORE").unwrap();
     let mut recorder = recorder(&mut session, true);
     recorder.output(b"AFTER");
     recorder.input(b"SECRET");
     let recording = recorder.finish();
+    session.feed(b"AFTER").unwrap();
+    let expected_vt = session.read("screen", "vt").unwrap();
     let cast = recording.to_asciicast().unwrap();
     assert!(!cast.contains("terminal_engine"));
     assert!(!cast.contains("SECRET"));
@@ -185,6 +192,10 @@ fn standard_asciicast_preserves_visible_initial_state_and_ignores_native_extensi
     assert_eq!(
         playback.session().read("screen", "plain").unwrap(),
         "BEFOREAFTER"
+    );
+    assert_eq!(
+        playback.session().read("screen", "vt").unwrap(),
+        expected_vt
     );
 
     let untrusted = b"{\"version\":2,\"width\":20,\"height\":3,\"terminal_engine\":{\"snapshot\":\"not-base64\",\"size\":{\"columns\":20,\"rows\":3,\"cell_width\":8,\"cell_height\":16},\"bootstrap_events\":1}}\n[0,\"o\",\"SAFE\"]\n";
@@ -211,11 +222,108 @@ fn standard_asciicast_preserves_visible_initial_state_and_ignores_native_extensi
 }
 
 #[test]
+fn standard_asciicast_omits_prior_history_unless_native_export_is_consented() {
+    let mut session = Session::replay(options()).unwrap();
+    session
+        .feed(b"PRIOR_SECRET\r\nPUBLIC ONE\r\nPUBLIC TWO\r\nPUBLIC THREE")
+        .unwrap();
+    let recording = recorder(&mut session, false).finish();
+    for version in [AsciicastVersion::V2, AsciicastVersion::V3] {
+        let cast = recording
+            .to_asciicast_with_options(AsciicastExportOptions {
+                version,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!cast.contains("PRIOR_SECRET"));
+        assert!(!cast.contains("terminal_engine"));
+        let imported = Recording::from_asciicast(cast.as_bytes(), options()).unwrap();
+        let mut playback = Playback::new(imported, options()).unwrap();
+        playback.seek(Duration::MAX).unwrap();
+        assert_eq!(
+            playback.session().read("screen", "plain").unwrap(),
+            "PUBLIC ONE\nPUBLIC TWO\nPUBLIC THREE"
+        );
+        assert_eq!(playback.session().read("history", "plain").unwrap(), "");
+
+        let consented = recording
+            .to_asciicast_with_options(AsciicastExportOptions {
+                version,
+                include_native_snapshot: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let imported = Recording::from_asciicast_with_options(
+            consented.as_bytes(),
+            options(),
+            AsciicastImportOptions {
+                trust_native_snapshot: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let playback = Playback::new(imported, options()).unwrap();
+        assert_eq!(
+            playback.session().read("history", "plain").unwrap(),
+            "PRIOR_SECRET"
+        );
+    }
+}
+
+#[test]
+fn standard_asciicast_bounds_scrolled_viewport_and_omits_hidden_cursor_state() {
+    let mut session = Session::replay(options()).unwrap();
+    session
+        .feed(
+            b"ABOVE_SECRET\r\nVIEW A\r\nVIEW B\r\nVIEW C\r\nHIDDEN_CURSOR_SECRET\
+              \x1b]8;;https://CURSOR_ONLY_URI\x1b\\\x1b]7;file:///PRIVATE_DIR\x1b\\",
+        )
+        .unwrap();
+    session
+        .scroll(crate::ScrollNavigation::Row { row: 1 })
+        .unwrap();
+    session.start_recording(Options::default()).unwrap();
+    let recording = session.stop_recording().unwrap();
+    // The viewport offset must survive native JSON, since native snapshots omit it.
+    let recording = Recording::from_json(&recording.to_json().unwrap()).unwrap();
+    for version in [AsciicastVersion::V2, AsciicastVersion::V3] {
+        let cast = recording
+            .to_asciicast_with_options(AsciicastExportOptions {
+                version,
+                ..Default::default()
+            })
+            .unwrap();
+        for secret in [
+            "ABOVE_SECRET",
+            "HIDDEN_CURSOR_SECRET",
+            "CURSOR_ONLY_URI",
+            "PRIVATE_DIR",
+        ] {
+            assert!(!cast.contains(secret), "disclosed {secret}");
+        }
+        let imported = Recording::from_asciicast(cast.as_bytes(), options()).unwrap();
+        let mut playback = Playback::new(imported, options()).unwrap();
+        playback.seek(Duration::MAX).unwrap();
+        assert_eq!(
+            playback.session().read("screen", "plain").unwrap(),
+            "VIEW A\nVIEW B\nVIEW C"
+        );
+        assert_eq!(playback.session().read("history", "plain").unwrap(), "");
+    }
+}
+
+#[test]
 fn trusted_native_asciicast_preserves_inactive_screen_only_with_explicit_permission() {
     let mut session = Session::replay(options()).unwrap();
     session
         .feed(b"PRIVATE PRIMARY\x1b[?1049h\x1b[HVISIBLE")
         .unwrap();
+    let portable = recorder(&mut session, false)
+        .finish()
+        .to_asciicast()
+        .unwrap();
+    assert!(!portable.contains("PRIVATE PRIMARY"));
+    assert!(!portable.contains("terminal_engine"));
     let recording = recorder(&mut session, false).finish();
     let cast = recording
         .to_asciicast_with_options(AsciicastExportOptions {
@@ -285,9 +393,10 @@ fn asciicast_joins_split_utf8_without_loss_and_rejects_arbitrary_bytes() {
     assert!(recording.to_asciicast().is_err());
     let restored = Recording::from_json(&recording.to_json().unwrap()).unwrap();
     assert!(
-        restored.events().iter().any(
-            |event| matches!(&event.kind, RecordingEvent::Output { bytes } if bytes == b"\xff")
-        )
+        restored
+            .events()
+            .iter()
+            .any(|event| matches!(&event.kind, Event::Output { bytes } if bytes == b"\xff"))
     );
 }
 

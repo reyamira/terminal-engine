@@ -10,7 +10,7 @@ use std::{
     sync::Mutex,
 };
 
-type Result<T, E = String> = std::result::Result<T, E>;
+use crate::Result;
 
 #[link(name = "EGL")]
 unsafe extern "C" {
@@ -56,7 +56,7 @@ impl DisplayLease {
             *references += 1;
         } else {
             if unsafe { eglInitialize(raw, ptr::null_mut(), ptr::null_mut()) } == 0 {
-                return Err(error("cannot initialize selected EGL display"));
+                return Err(error("cannot initialize selected EGL display").into());
             }
             displays.insert(raw as usize, 1);
         }
@@ -72,7 +72,7 @@ impl DisplayLease {
             .expect("registered EGL display lease");
         if *references == 1 {
             if unsafe { eglTerminate(self.raw) } == 0 {
-                return Err(error("producer host display teardown failed"));
+                return Err(error("producer host display teardown failed").into());
             }
             displays.remove(&(self.raw as usize));
         } else {
@@ -100,10 +100,10 @@ impl Device {
         type Display = unsafe extern "C" fn(u32, *mut c_void, *const c_int) -> *mut c_void;
 
         unsafe fn function<T: Copy>(name: &str) -> Result<T> {
-            let name = CString::new(name).map_err(|error| error.to_string())?;
+            let name = CString::new(name).map_err(|e| crate::Error::invalid(e.to_string()))?;
             let pointer = unsafe { eglGetProcAddress(name.as_ptr()) };
             if pointer.is_null() {
-                return Err(format!("missing {}", name.to_string_lossy()));
+                return Err(format!("missing {}", name.to_string_lossy()).into());
             }
             // SAFETY: Each private call supplies the exact named EGL extension signature.
             Ok(unsafe { std::mem::transmute_copy(&pointer) })
@@ -113,14 +113,14 @@ impl Device {
         let query: Query = unsafe { function("eglQueryDevicesEXT")? };
         let name: Name = unsafe { function("eglQueryDeviceStringEXT")? };
         let display: Display = unsafe { function("eglGetPlatformDisplayEXT")? };
-        let requested = std::fs::canonicalize(node).map_err(|error| error.to_string())?;
+        let requested = std::fs::canonicalize(node)?;
         let mut count = 0;
         if unsafe { query(0, ptr::null_mut(), &mut count) } == 0 {
-            return Err(error("cannot enumerate EGL devices"));
+            return Err(error("cannot enumerate EGL devices").into());
         }
         let mut devices = vec![ptr::null_mut(); count as usize];
         if unsafe { query(count, devices.as_mut_ptr(), &mut count) } == 0 {
-            return Err(error("cannot read EGL devices"));
+            return Err(error("cannot read EGL devices").into());
         }
         for device in devices.into_iter().take(count as usize) {
             let path = unsafe { name(device, 0x3377) }; // EGL_DRM_RENDER_NODE_FILE_EXT
@@ -133,7 +133,7 @@ impl Device {
             }
             let raw = unsafe { display(0x313f, device, ptr::null()) }; // EGL_PLATFORM_DEVICE_EXT
             if raw.is_null() {
-                return Err(error("cannot open selected EGL device"));
+                return Err(error("cannot open selected EGL device").into());
             }
             let lease = DisplayLease::acquire(raw)?;
             let mut owner = Self {
@@ -146,25 +146,25 @@ impl Device {
                 thread_bound: PhantomData,
             };
             if unsafe { eglBindAPI(0x30a2) } == 0 {
-                return Err(error("cannot bind desktop OpenGL"));
+                return Err(error("cannot bind desktop OpenGL").into());
             }
             let attributes = [0x3040, 0x0008, 0x3033, 0x0001, 0x3038];
             let mut config = ptr::null_mut();
             if unsafe { eglChooseConfig(raw, attributes.as_ptr(), &mut config, 1, &mut count) } == 0
                 || count != 1
             {
-                return Err(error("selected device has no OpenGL EGL config"));
+                return Err(error("selected device has no OpenGL EGL config").into());
             }
             let context_attributes = [0x3098, 4, 0x30fb, 3, 0x30fd, 1, 0x3038];
             owner.handles.context = unsafe {
                 eglCreateContext(raw, config, ptr::null_mut(), context_attributes.as_ptr())
             };
             if owner.handles.context.is_null() {
-                return Err(error("cannot create selected device sharing context"));
+                return Err(error("cannot create selected device sharing context").into());
             }
             return Ok(owner);
         }
-        Err(format!("no EGL device matches {node}"))
+        Err(format!("no EGL device matches {node}").into())
     }
 
     /// Borrowed handles, valid until this host closes on its owner thread.
@@ -178,7 +178,7 @@ impl Device {
         }
         if !self.handles.context.is_null() {
             if unsafe { eglDestroyContext(self.handles.display, self.handles.context) } == 0 {
-                return Err(error("producer host context teardown failed"));
+                return Err(error("producer host context teardown failed").into());
             }
             self.handles.context = ptr::null_mut();
         }

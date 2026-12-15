@@ -48,7 +48,7 @@ pub struct SessionUpdate {
     pub bytes_consumed: usize,
     pub alive: bool,
     pub output_drained: bool,
-    pub error: Option<String>,
+    pub error: Option<crate::Error>,
 }
 
 enum Wake {
@@ -213,9 +213,11 @@ impl Scheduler {
             resources,
         };
         self.restore_entry(entry);
-        if let Err(error) = self.rebalance_resources() {
+        if let Err(error) = self.rebalance_session_resources(id) {
             self.take_entry(id);
-            let _ = self.rebalance_resources();
+            if self.config.resources.has_shared_budgets() {
+                let _ = self.rebalance_resources();
+            }
             return Err(error);
         }
         Ok(id)
@@ -251,7 +253,9 @@ impl Scheduler {
     pub fn remove(&mut self, id: SessionId) -> Option<Session> {
         let session = self.take_entry(id)?.session;
         // Existing sessions retain any native failure for their next update.
-        let _ = self.rebalance_resources();
+        if self.config.resources.has_shared_budgets() {
+            let _ = self.rebalance_resources();
+        }
         Some(session)
     }
 
@@ -349,13 +353,12 @@ impl Scheduler {
                         consumed = consumed.saturating_add(count);
                         remaining = remaining.saturating_sub(count);
                         byte_budget_yield = consumed >= self.config.bytes_per_session.get();
-                        time_budget_yield = start.elapsed() >= self.config.time_per_session;
+                        let now = Instant::now();
+                        time_budget_yield =
+                            now.duration_since(start) >= self.config.time_per_session;
                         if byte_budget_yield
                             || time_budget_yield
-                            || entry
-                                .session
-                                .next_deadline()
-                                .is_some_and(|due| due <= Instant::now())
+                            || entry.session.next_deadline().is_some_and(|due| due <= now)
                         {
                             break;
                         }
@@ -371,6 +374,7 @@ impl Scheduler {
             if let Some(due) = entry.deadline.take() {
                 self.deadlines.remove(&(due, id));
             }
+            let still_pending = entry.session.pending_output_bytes() != 0;
             if result.is_err() {
                 #[cfg(feature = "pty")]
                 {
@@ -382,14 +386,13 @@ impl Scheduler {
                 if let Some(due) = entry.deadline {
                     self.deadlines.insert((due, id));
                 }
-                if entry.session.pending_output_bytes() != 0 {
+                if still_pending {
                     entry.queued = true;
                     self.ready.push_back(id);
                 }
             }
             let revision = entry.session.revision();
             let elapsed = start.elapsed();
-            let still_pending = entry.session.pending_output_bytes() != 0;
             entry.resources.statistics.record(
                 consumed,
                 elapsed,
@@ -526,6 +529,7 @@ struct Mutation<'a> {
 impl Drop for Mutation<'_> {
     fn drop(&mut self) {
         let entry = self.scheduler.sessions.get_mut(&self.id).unwrap();
+        let current_id = entry.session.id();
         let replaced = entry.session.id() != self.id;
         let mut resource_limits_changed = replaced;
         if replaced {
@@ -548,16 +552,14 @@ impl Drop for Mutation<'_> {
                 self.scheduler.ready.push_back(self.id);
             }
             match entry.session.resource_limits() {
-                Ok(limits) if limits != entry.resources.applied => {
-                    entry.resources.requested = limits;
-                    resource_limits_changed = true;
+                Ok(limits) => {
+                    resource_limits_changed = entry.resources.capture_limits(limits);
                 }
                 Err(error) => entry.resources.error = Some(error),
-                _ => {}
             }
         }
         if resource_limits_changed {
-            let _ = self.scheduler.rebalance_resources();
+            let _ = self.scheduler.rebalance_session_resources(current_id);
         }
     }
 }

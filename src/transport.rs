@@ -69,7 +69,7 @@ impl Outbound {
             }
             Self::Replay => unreachable!(),
         }
-        .map_err(|error| error.to_string())
+        .map_err(crate::Error::from)
     }
 
     pub fn submit_reader(&self, reader: &mut impl Read) -> Result<()> {
@@ -82,7 +82,7 @@ impl Outbound {
             }
             Self::Replay => unreachable!(),
         }
-        .map_err(|error| error.to_string())
+        .map_err(crate::Error::from)
     }
 
     /// Automatic reports from retained output have no recipient after exit.

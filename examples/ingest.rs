@@ -1,52 +1,70 @@
-//! Compare direct Ghostty parsing, a session, and a session with one observer.
-//! This measures ingestion, not PTY throughput or presentation latency.
-use std::time::Instant;
-use terminal_engine::{Session, SessionOptions};
+//! Release microbenchmarks, not PTY throughput or presentation latency.
+//! Run with `cargo run --release --no-default-features --features session --example ingest`.
+//! Add `recording,recognition,persistence` to enable the optional cases.
+//! `--timing` skips memory cases; `--memory` runs only fresh-process memory cases.
+//! `--memory-case idle|loaded|view|views4|recording` runs one memory sample directly.
 
-fn main() -> Result<(), String> {
-    let options = SessionOptions {
+#[path = "ingest/memory.rs"]
+mod memory;
+#[path = "ingest/timing.rs"]
+mod timing;
+
+use terminal_engine::{Result, Session, SessionOptions};
+
+const SAMPLES: usize = 5;
+const BLOCKS: usize = 16;
+const SESSIONS: usize = 16;
+
+fn options() -> SessionOptions {
+    SessionOptions {
+        columns: 80,
+        rows: 24,
         event_retention: Some(0),
         scrollback_max_lines: Some(256),
         ..Default::default()
-    };
-    let mut session = Session::replay(options.clone())?;
-    let mut raw = libghostty_vt::Terminal::new(80, 24).map_err(|e| e.to_string())?;
-    raw.set_scrollback_max_bytes(Some(usize::MAX))
-        .map_err(|e| e.to_string())?;
-    raw.set_scrollback_max_lines(Some(256))
-        .map_err(|e| e.to_string())?;
-    let mut observed = Session::replay(options)?;
-    let view = observed.view()?;
-    let block = b"\x1b[34mcompile\x1b[0m example 1234567890\r\n".repeat(112);
-    let run =
-        |label: &str, consume: &mut dyn FnMut(&[u8]) -> Result<(), String>| -> Result<(), String> {
-            for _ in 0..4 {
-                consume(&block)?;
-            }
-            let mut samples = [0; 5];
-            for sample in &mut samples {
-                let start = Instant::now();
-                for _ in 0..16 {
-                    consume(&block)?;
-                }
-                *sample = start.elapsed().as_micros();
-            }
-            samples.sort_unstable();
-            println!(
-                "{label}: {} bytes in {} us (median of 5)",
-                block.len() * 16,
-                samples[2]
-            );
-            Ok(())
-        };
-    run("native", &mut |bytes| {
-        raw.vt_write(bytes);
-        Ok(())
-    })?;
-    run("session", &mut |bytes| session.feed(bytes))?;
-    run("session + observer", &mut |bytes| observed.feed(bytes))?;
-    let screen = session.read("screen", "plain")?;
-    assert!(screen.contains("compile example"));
-    assert_eq!(screen, view.read("screen", "plain")?);
+    }
+}
+
+fn block() -> Vec<u8> {
+    b"\x1b[34mcompile\x1b[0m example 1234567890\r\n".repeat(112)
+}
+
+fn load(session: &mut Session, bytes: &[u8]) -> Result<()> {
+    for _ in 0..BLOCKS {
+        session.feed(bytes)?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let mode = args.next();
+    if mode.as_deref() == Some("--memory-case") {
+        let case = args.next().ok_or("--memory-case requires a case name")?;
+        if args.next().is_some() {
+            return Err("unexpected argument after memory case".into());
+        }
+        return memory::sample(&case);
+    }
+    if args.next().is_some() {
+        return Err("expected only --timing, --memory, or --memory-case CASE".into());
+    }
+    if matches!(mode.as_deref(), Some("--help" | "-h")) {
+        println!("ingest [--timing | --memory | --memory-case idle|loaded|view|views4|recording]");
+        println!("Use a release build. Optional features: recording,recognition,persistence.");
+        return Ok(());
+    }
+    if !matches!(mode.as_deref(), None | Some("--timing" | "--memory")) {
+        return Err("expected --timing, --memory, or --memory-case CASE".into());
+    }
+    if cfg!(debug_assertions) {
+        eprintln!("warning: use --release for comparable measurements");
+    }
+    if mode.as_deref() != Some("--memory") {
+        timing::run()?;
+    }
+    if mode.as_deref() != Some("--timing") {
+        memory::run()?;
+    }
     Ok(())
 }

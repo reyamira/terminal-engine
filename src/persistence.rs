@@ -6,7 +6,7 @@
 //! The host owns durable writes, permissions, encryption, ordering, and restart.
 
 use crate::{Session, SessionId, SessionOptions};
-use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+use flate2::{Compression as ZlibLevel, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,11 +21,11 @@ const PREFIX_LEN: usize = 30;
 const DIGEST_LEN: usize = 32;
 
 pub type CheckpointDigest = [u8; DIGEST_LEN];
-pub type PersistenceResult<T> = Result<T, PersistenceError>;
+pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PersistenceErrorKind {
+pub enum ErrorKind {
     InvalidEnvelope,
     UnsupportedVersion,
     IncompatibleNative,
@@ -38,13 +38,13 @@ pub enum PersistenceErrorKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PersistenceError {
-    pub kind: PersistenceErrorKind,
+pub struct Error {
+    pub kind: ErrorKind,
     pub message: String,
 }
 
-impl PersistenceError {
-    fn new(kind: PersistenceErrorKind, message: impl Into<String>) -> Self {
+impl Error {
+    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -52,13 +52,13 @@ impl PersistenceError {
     }
 }
 
-impl fmt::Display for PersistenceError {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}: {}", self.kind, self.message)
     }
 }
 
-impl std::error::Error for PersistenceError {}
+impl std::error::Error for Error {}
 
 /// Exact native build identity: the native snapshot format has no ABI guarantee.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,15 +71,13 @@ pub struct SnapshotNativeCompatibility {
 }
 
 impl SnapshotNativeCompatibility {
-    pub fn current() -> PersistenceResult<Self> {
+    pub fn current() -> Result<Self> {
         Ok(Self {
             version: libghostty_vt::build_info::version_string()
                 .to_bytes()
                 .to_vec(),
             build: libghostty_vt::build_info::build_version()
-                .map_err(|e| {
-                    PersistenceError::new(PersistenceErrorKind::IncompatibleNative, e.to_string())
-                })?
+                .map_err(|e| Error::new(ErrorKind::IncompatibleNative, e.to_string()))?
                 .to_vec(),
             pointer_width: usize::BITS,
             little_endian: cfg!(target_endian = "little"),
@@ -90,7 +88,7 @@ impl SnapshotNativeCompatibility {
 
 /// Historical observations only. These fields never grant access or restart a process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionPersistenceMetadata {
+pub struct Metadata {
     pub source_session_id: SessionId,
     pub captured_at_unix_ms: u64,
     pub title: String,
@@ -101,7 +99,7 @@ pub struct SessionPersistenceMetadata {
     pub labels: BTreeMap<String, String>,
 }
 
-impl SessionPersistenceMetadata {
+impl Metadata {
     pub fn capture(session: &Session, captured_at_unix_ms: u64) -> Self {
         let info = session.info();
         Self {
@@ -118,13 +116,13 @@ impl SessionPersistenceMetadata {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CheckpointCompression {
+pub enum Compression {
     None,
     Zlib,
 }
 
 #[derive(Clone, Debug)]
-pub struct PersistenceLimits {
+pub struct Limits {
     pub max_envelope_bytes: usize,
     pub max_metadata_bytes: usize,
     pub max_snapshot_bytes: usize,
@@ -134,7 +132,7 @@ pub struct PersistenceLimits {
     pub max_recovery_bytes: u64,
 }
 
-impl Default for PersistenceLimits {
+impl Default for Limits {
     fn default() -> Self {
         Self {
             max_envelope_bytes: 64 * 1024 * 1024,
@@ -148,19 +146,19 @@ impl Default for PersistenceLimits {
 }
 
 #[derive(Clone, Debug)]
-pub struct PersistenceOptions {
-    pub compression: CheckpointCompression,
+pub struct Options {
+    pub compression: Compression,
     /// Zero produces only full snapshots. Reaching this depth starts a new full snapshot.
     pub max_incremental_depth: u32,
-    pub limits: PersistenceLimits,
+    pub limits: Limits,
 }
 
-impl Default for PersistenceOptions {
+impl Default for Options {
     fn default() -> Self {
         Self {
-            compression: CheckpointCompression::Zlib,
+            compression: Compression::Zlib,
             max_incremental_depth: 8,
-            limits: PersistenceLimits::default(),
+            limits: Limits::default(),
         }
     }
 }
@@ -181,8 +179,8 @@ enum CheckpointEncoding {
 #[serde(deny_unknown_fields)]
 struct EnvelopeMetadata {
     native: SnapshotNativeCompatibility,
-    session: SessionPersistenceMetadata,
-    compression: CheckpointCompression,
+    session: Metadata,
+    compression: Compression,
     encoding: CheckpointEncoding,
     depth: u32,
     snapshot_digest: CheckpointDigest,
@@ -202,49 +200,46 @@ pub struct CheckpointDescriptor {
 
 /// An immutable envelope ready for an atomic, durable host write.
 #[derive(Debug)]
-pub struct SessionCheckpoint {
+pub struct Checkpoint {
     bytes: Vec<u8>,
     descriptor: CheckpointDescriptor,
 }
 
-impl SessionCheckpoint {
+impl Checkpoint {
     /// Native capture may allocate before checking the serialized size limit.
     /// Pass only a successfully stored base if this checkpoint will be incremental.
     pub fn capture(
         session: &mut Session,
-        metadata: SessionPersistenceMetadata,
-        base: Option<&RecoveredSessionSnapshot>,
-        options: &PersistenceOptions,
-    ) -> PersistenceResult<Self> {
+        metadata: Metadata,
+        base: Option<&RecoveredSnapshot>,
+        options: &Options,
+    ) -> Result<Self> {
         if metadata.source_session_id != session.id() {
-            return Err(PersistenceError::new(
-                PersistenceErrorKind::InvalidEnvelope,
+            return Err(Error::new(
+                ErrorKind::InvalidEnvelope,
                 "metadata belongs to another session",
             ));
         }
         let snapshot = session
             .snapshot()
-            .map_err(|e| PersistenceError::new(PersistenceErrorKind::NativeSnapshot, e))?;
+            .map_err(|e| Error::new(ErrorKind::NativeSnapshot, e.to_string()))?;
         Self::encode(&snapshot, metadata, base, options)
     }
 
     /// Wrap a trusted native snapshot. Native validity is checked when restoring it.
     pub fn encode(
         snapshot: &[u8],
-        metadata: SessionPersistenceMetadata,
-        base: Option<&RecoveredSessionSnapshot>,
-        options: &PersistenceOptions,
-    ) -> PersistenceResult<Self> {
+        metadata: Metadata,
+        base: Option<&RecoveredSnapshot>,
+        options: &Options,
+    ) -> Result<Self> {
         check_limit(
             snapshot.len(),
             options.limits.max_snapshot_bytes,
             "snapshot",
         )?;
         if snapshot.is_empty() {
-            return Err(PersistenceError::new(
-                PersistenceErrorKind::NativeSnapshot,
-                "snapshot is empty",
-            ));
+            return Err(Error::new(ErrorKind::NativeSnapshot, "snapshot is empty"));
         }
         let native = SnapshotNativeCompatibility::current()?;
         let mut encoding = CheckpointEncoding::Full;
@@ -287,9 +282,8 @@ impl SessionCheckpoint {
             depth,
             snapshot_digest: hash(snapshot),
         };
-        let metadata = serde_json::to_vec(&header).map_err(|e| {
-            PersistenceError::new(PersistenceErrorKind::InvalidEnvelope, e.to_string())
-        })?;
+        let metadata = serde_json::to_vec(&header)
+            .map_err(|e| Error::new(ErrorKind::InvalidEnvelope, e.to_string()))?;
         check_limit(
             metadata.len(),
             options.limits.max_metadata_bytes.min(u32::MAX as usize),
@@ -309,16 +303,16 @@ impl SessionCheckpoint {
         bytes.extend_from_slice(&metadata);
         let payload_limit = options.limits.max_envelope_bytes - fixed_size;
         match options.compression {
-            CheckpointCompression::None => {
+            Compression::None => {
                 check_limit(payload.len(), payload_limit, "payload")?;
                 bytes.extend_from_slice(payload);
             }
-            CheckpointCompression::Zlib => {
+            Compression::Zlib => {
                 let mut writer = LimitedWriter {
                     bytes: &mut bytes,
                     remaining: payload_limit,
                 };
-                let mut encoder = ZlibEncoder::new(&mut writer, Compression::default());
+                let mut encoder = ZlibEncoder::new(&mut writer, ZlibLevel::default());
                 encoder.write_all(payload).map_err(compression_error)?;
                 encoder.finish().map_err(compression_error)?;
             }
@@ -344,19 +338,15 @@ impl SessionCheckpoint {
 
 /// Verified and reconstructed native bytes. Restoration always creates a new replay session.
 #[derive(Debug)]
-pub struct RecoveredSessionSnapshot {
+pub struct RecoveredSnapshot {
     snapshot: Vec<u8>,
     native: SnapshotNativeCompatibility,
-    metadata: SessionPersistenceMetadata,
+    metadata: Metadata,
     descriptor: CheckpointDescriptor,
 }
 
-impl RecoveredSessionSnapshot {
-    pub fn decode(
-        bytes: &[u8],
-        base: Option<&Self>,
-        limits: &PersistenceLimits,
-    ) -> PersistenceResult<Self> {
+impl RecoveredSnapshot {
+    pub fn decode(bytes: &[u8], base: Option<&Self>, limits: &Limits) -> Result<Self> {
         Self::decode_parsed(parse_envelope(bytes, limits)?, bytes.len(), base, limits)
     }
 
@@ -364,12 +354,12 @@ impl RecoveredSessionSnapshot {
         parsed: ParsedEnvelope<'_>,
         encoded_bytes: usize,
         base: Option<&Self>,
-        limits: &PersistenceLimits,
-    ) -> PersistenceResult<Self> {
+        limits: &Limits,
+    ) -> Result<Self> {
         let header = parsed.header;
         if header.native != SnapshotNativeCompatibility::current()? {
-            return Err(PersistenceError::new(
-                PersistenceErrorKind::IncompatibleNative,
+            return Err(Error::new(
+                ErrorKind::IncompatibleNative,
                 "native snapshot build or features differ",
             ));
         }
@@ -389,8 +379,8 @@ impl RecoveredSessionSnapshot {
                 let base = base
                     .filter(|base| base.descriptor.digest == *digest)
                     .ok_or_else(|| {
-                        PersistenceError::new(
-                            PersistenceErrorKind::MissingBase,
+                        Error::new(
+                            ErrorKind::MissingBase,
                             "required base checkpoint is unavailable",
                         )
                     })?;
@@ -418,16 +408,16 @@ impl RecoveredSessionSnapshot {
             snapshot.extend_from_slice(&base[..prefix]);
         }
         match header.compression {
-            CheckpointCompression::None => {
+            Compression::None => {
                 if parsed.payload.len() != payload_len {
-                    return Err(PersistenceError::new(
-                        PersistenceErrorKind::InvalidEnvelope,
+                    return Err(Error::new(
+                        ErrorKind::InvalidEnvelope,
                         "payload length differs",
                     ));
                 }
                 snapshot.extend_from_slice(parsed.payload);
             }
-            CheckpointCompression::Zlib => {
+            Compression::Zlib => {
                 let mut decoder = Decompress::new(true);
                 let mut chunk = [0u8; 8192];
                 let mut remaining = payload_len;
@@ -441,9 +431,7 @@ impl RecoveredSessionSnapshot {
                             &mut chunk[..available],
                             FlushDecompress::None,
                         )
-                        .map_err(|e| {
-                            PersistenceError::new(PersistenceErrorKind::Compression, e.to_string())
-                        })?;
+                        .map_err(|e| Error::new(ErrorKind::Compression, e.to_string()))?;
                     let count = (decoder.total_out() - output_offset) as usize;
                     if count > remaining {
                         return Err(limit_error("decompressed payload exceeds declared length"));
@@ -452,16 +440,16 @@ impl RecoveredSessionSnapshot {
                     remaining -= count;
                     if status == Status::StreamEnd {
                         if remaining != 0 || decoder.total_in() as usize != parsed.payload.len() {
-                            return Err(PersistenceError::new(
-                                PersistenceErrorKind::Compression,
+                            return Err(Error::new(
+                                ErrorKind::Compression,
                                 "payload length differs or trailing compressed bytes",
                             ));
                         }
                         break;
                     }
                     if count == 0 && decoder.total_in() as usize == input_offset {
-                        return Err(PersistenceError::new(
-                            PersistenceErrorKind::Compression,
+                        return Err(Error::new(
+                            ErrorKind::Compression,
                             "truncated compressed payload",
                         ));
                     }
@@ -472,8 +460,8 @@ impl RecoveredSessionSnapshot {
             snapshot.extend_from_slice(&base[base.len() - suffix..]);
         }
         if hash(&snapshot) != header.snapshot_digest {
-            return Err(PersistenceError::new(
-                PersistenceErrorKind::Integrity,
+            return Err(Error::new(
+                ErrorKind::Integrity,
                 "reconstructed snapshot checksum differs",
             ));
         }
@@ -486,7 +474,7 @@ impl RecoveredSessionSnapshot {
         })
     }
 
-    pub fn metadata(&self) -> &SessionPersistenceMetadata {
+    pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }
     pub fn descriptor(&self) -> &CheckpointDescriptor {
@@ -498,9 +486,9 @@ impl RecoveredSessionSnapshot {
 
     /// Apply current host policy. Historical metadata never restores permissions,
     /// process ownership, PID, live intelligence, or the original session identity.
-    pub fn restore(&self, options: SessionOptions) -> PersistenceResult<Session> {
+    pub fn restore(&self, options: SessionOptions) -> Result<Session> {
         Session::restore(&self.snapshot, options)
-            .map_err(|e| PersistenceError::new(PersistenceErrorKind::NativeSnapshot, e))
+            .map_err(|e| Error::new(ErrorKind::NativeSnapshot, e.to_string()))
     }
 }
 
@@ -508,12 +496,12 @@ impl RecoveredSessionSnapshot {
 pub struct RecoveryDiagnostic {
     /// Zero-based position in the host's oldest-to-newest candidate stream.
     pub candidate: usize,
-    pub error: PersistenceError,
+    pub error: Error,
 }
 
 #[derive(Debug)]
-pub struct SessionRecovery {
-    pub snapshot: Option<RecoveredSessionSnapshot>,
+pub struct Recovery {
+    pub snapshot: Option<RecoveredSnapshot>,
     pub diagnostics: Vec<RecoveryDiagnostic>,
     pub candidates_examined: usize,
 }
@@ -522,11 +510,8 @@ pub struct SessionRecovery {
 /// A rejected candidate leaves the last good base available. A later full
 /// checkpoint can recover after a broken chain. Input must be oldest to newest.
 /// Envelope recovery does not validate native content; `restore` performs that step.
-pub fn recover_session_checkpoints<'a>(
-    candidates: impl IntoIterator<Item = &'a [u8]>,
-    limits: &PersistenceLimits,
-) -> SessionRecovery {
-    let mut report = SessionRecovery {
+pub fn recover<'a>(candidates: impl IntoIterator<Item = &'a [u8]>, limits: &Limits) -> Recovery {
+    let mut report = Recovery {
         snapshot: None,
         diagnostics: Vec::new(),
         candidates_examined: 0,
@@ -551,17 +536,12 @@ pub fn recover_session_checkpoints<'a>(
             if report.snapshot.as_ref().is_some_and(|base| {
                 base.metadata.source_session_id != parsed.header.session.source_session_id
             }) {
-                return Err(PersistenceError::new(
-                    PersistenceErrorKind::InvalidEnvelope,
+                return Err(Error::new(
+                    ErrorKind::InvalidEnvelope,
                     "recovery candidate belongs to another session",
                 ));
             }
-            RecoveredSessionSnapshot::decode_parsed(
-                parsed,
-                bytes.len(),
-                report.snapshot.as_ref(),
-                limits,
-            )
+            RecoveredSnapshot::decode_parsed(parsed, bytes.len(), report.snapshot.as_ref(), limits)
         });
         match result {
             Ok(snapshot) => report.snapshot = Some(snapshot),
@@ -581,13 +561,13 @@ pub fn recover_session_checkpoints<'a>(
 
 /// Hard catalog budgets. Required bases may be older than `max_age_ms`.
 #[derive(Clone, Debug)]
-pub struct PersistenceRetention {
+pub struct Retention {
     pub max_checkpoints: usize,
     pub max_encoded_bytes: u64,
     pub max_age_ms: Option<u64>,
 }
 
-impl Default for PersistenceRetention {
+impl Default for Retention {
     fn default() -> Self {
         Self {
             max_checkpoints: 32,
@@ -598,12 +578,12 @@ impl Default for PersistenceRetention {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointRetentionPlan {
+pub struct RetentionPlan {
     pub keep: Vec<CheckpointDigest>,
     pub remove: Vec<CheckpointDigest>,
 }
 
-impl PersistenceRetention {
+impl Retention {
     /// Prefer newer recoverable checkpoints and retain their full dependency closure.
     /// If a complete chain cannot fit, skip it. This can select an empty catalog.
     /// The host applies removals only after its catalog update is durable.
@@ -611,12 +591,12 @@ impl PersistenceRetention {
         &self,
         catalog: &[CheckpointDescriptor],
         now_unix_ms: u64,
-    ) -> PersistenceResult<CheckpointRetentionPlan> {
+    ) -> Result<RetentionPlan> {
         let mut indices = BTreeMap::new();
         for (index, checkpoint) in catalog.iter().enumerate() {
             if indices.insert(checkpoint.digest, index).is_some() {
-                return Err(PersistenceError::new(
-                    PersistenceErrorKind::InvalidEnvelope,
+                return Err(Error::new(
+                    ErrorKind::InvalidEnvelope,
                     "duplicate checkpoint in retention catalog",
                 ));
             }
@@ -677,7 +657,7 @@ impl PersistenceRetention {
             used_bytes = total;
             keep.extend(additions);
         }
-        let mut plan = CheckpointRetentionPlan {
+        let mut plan = RetentionPlan {
             keep: Vec::new(),
             remove: Vec::new(),
         };
@@ -699,21 +679,18 @@ struct ParsedEnvelope<'a> {
     digest: CheckpointDigest,
 }
 
-fn parse_envelope<'a>(
-    bytes: &'a [u8],
-    limits: &PersistenceLimits,
-) -> PersistenceResult<ParsedEnvelope<'a>> {
+fn parse_envelope<'a>(bytes: &'a [u8], limits: &Limits) -> Result<ParsedEnvelope<'a>> {
     check_limit(bytes.len(), limits.max_envelope_bytes, "envelope")?;
     if bytes.len() < PREFIX_LEN + DIGEST_LEN || &bytes[..8] != MAGIC {
-        return Err(PersistenceError::new(
-            PersistenceErrorKind::InvalidEnvelope,
+        return Err(Error::new(
+            ErrorKind::InvalidEnvelope,
             "missing checkpoint header",
         ));
     }
     let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
     if version != VERSION {
-        return Err(PersistenceError::new(
-            PersistenceErrorKind::UnsupportedVersion,
+        return Err(Error::new(
+            ErrorKind::UnsupportedVersion,
             format!("unsupported envelope version {version}"),
         ));
     }
@@ -725,10 +702,7 @@ fn parse_envelope<'a>(
         .map_err(|_| limit_error("snapshot size exceeds address space"))?;
     check_limit(snapshot_len, limits.max_snapshot_bytes, "snapshot")?;
     if snapshot_len == 0 {
-        return Err(PersistenceError::new(
-            PersistenceErrorKind::InvalidEnvelope,
-            "snapshot is empty",
-        ));
+        return Err(Error::new(ErrorKind::InvalidEnvelope, "snapshot is empty"));
     }
     let payload_start = PREFIX_LEN
         .checked_add(metadata_len)
@@ -737,20 +711,20 @@ fn parse_envelope<'a>(
         .checked_add(payload_len)
         .ok_or_else(|| limit_error("payload size overflow"))?;
     if digest_start.checked_add(DIGEST_LEN) != Some(bytes.len()) {
-        return Err(PersistenceError::new(
-            PersistenceErrorKind::InvalidEnvelope,
+        return Err(Error::new(
+            ErrorKind::InvalidEnvelope,
             "truncated envelope or trailing bytes",
         ));
     }
     let digest: CheckpointDigest = bytes[digest_start..].try_into().unwrap();
     if hash(&bytes[..digest_start]) != digest {
-        return Err(PersistenceError::new(
-            PersistenceErrorKind::Integrity,
+        return Err(Error::new(
+            ErrorKind::Integrity,
             "envelope checksum differs",
         ));
     }
     let header = serde_json::from_slice(&bytes[PREFIX_LEN..payload_start])
-        .map_err(|e| PersistenceError::new(PersistenceErrorKind::InvalidEnvelope, e.to_string()))?;
+        .map_err(|e| Error::new(ErrorKind::InvalidEnvelope, e.to_string()))?;
     Ok(ParsedEnvelope {
         header,
         payload: &bytes[payload_start..digest_start],
@@ -782,21 +756,21 @@ fn descriptor(
 fn hash(bytes: &[u8]) -> CheckpointDigest {
     Sha256::digest(bytes).into()
 }
-fn limit_error(message: impl Into<String>) -> PersistenceError {
-    PersistenceError::new(PersistenceErrorKind::LimitExceeded, message)
+fn limit_error(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::LimitExceeded, message)
 }
-fn delta_error(message: impl Into<String>) -> PersistenceError {
-    PersistenceError::new(PersistenceErrorKind::InvalidDelta, message)
+fn delta_error(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidDelta, message)
 }
-fn compression_error(error: std::io::Error) -> PersistenceError {
+fn compression_error(error: std::io::Error) -> Error {
     let kind = if error.kind() == std::io::ErrorKind::OutOfMemory {
-        PersistenceErrorKind::LimitExceeded
+        ErrorKind::LimitExceeded
     } else {
-        PersistenceErrorKind::Compression
+        ErrorKind::Compression
     };
-    PersistenceError::new(kind, error.to_string())
+    Error::new(kind, error.to_string())
 }
-fn check_limit(actual: usize, limit: usize, label: &str) -> PersistenceResult<()> {
+fn check_limit(actual: usize, limit: usize, label: &str) -> Result<()> {
     if actual > limit {
         Err(limit_error(format!(
             "{label} exceeds configured byte/count limit"

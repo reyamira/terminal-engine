@@ -1,7 +1,7 @@
 //! Inspect scrollback without moving the primary viewport, then restore a screen.
 use terminal_engine::{ScrollNavigation, Session, SessionOptions};
 
-fn main() -> Result<(), String> {
+fn main() -> terminal_engine::Result<()> {
     let options = SessionOptions {
         rows: 2,
         event_retention: Some(32),

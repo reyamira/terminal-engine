@@ -7,6 +7,7 @@ pub use callbacks::callbacks;
 pub(crate) use effects::ResumeReports;
 pub use effects::{Effects, paste, write};
 pub use render::Renderer;
+pub(crate) use render::SharedRows;
 
 use crate::{
     Result,
@@ -19,15 +20,19 @@ use libghostty_vt::{
 use std::sync::LazyLock;
 
 static CONTINUATION_BASELINE: LazyLock<Result<usize>> = LazyLock::new(|| {
-    libghostty_vt::snapshot::Decoder::new_buf(&[])
-        .map_err(|error| error.to_string())?
+    libghostty_vt::snapshot::Decoder::new_buf(&[])?
         .max_continuation_bytes()
-        .map_err(|error| error.to_string())
+        .map_err(crate::Error::from)
 });
 
 #[cfg(feature = "png")]
 pub fn png_setup() -> Result<()> {
-    libghostty_vt::sys::ensure_png_decoder().map_err(|e| format!("initializing PNG decoder: {e}"))
+    libghostty_vt::sys::ensure_png_decoder().map_err(|e| {
+        crate::Error::new(
+            crate::ErrorKind::Native,
+            format!("initializing PNG decoder: {e}"),
+        )
+    })
 }
 
 pub fn configure(
@@ -35,32 +40,18 @@ pub fn configure(
     options: &SessionOptions,
 ) -> Result<()> {
     // None in our policy means unlimited, not the native byte-budget default.
-    terminal
-        .set_scrollback_max_bytes(Some(options.scrollback_max_bytes.unwrap_or(usize::MAX)))
-        .map_err(|e| e.to_string())?;
-    terminal
-        .set_scrollback_max_lines(options.scrollback_max_lines)
-        .map_err(|e| e.to_string())?;
-    terminal
-        .set_continuation_max_bytes(CONTINUATION_BASELINE.clone()?)
-        .map_err(|e| e.to_string())?;
+    terminal.set_scrollback_max_bytes(Some(options.scrollback_max_bytes.unwrap_or(usize::MAX)))?;
+    terminal.set_scrollback_max_lines(options.scrollback_max_lines)?;
+    terminal.set_continuation_max_bytes(CONTINUATION_BASELINE.clone()?)?;
     // Some(u64::MAX) selects native address-space capacity; None resets to 10 MB.
-    terminal
-        .set_kitty_image_storage_limit(Some(options.image_storage_limit))
-        .map_err(|e| e.to_string())?;
-    terminal
-        .set_kitty_image_from_file_allowed(options.image_file_access)
-        .map_err(|e| e.to_string())?;
+    terminal.set_kitty_image_storage_limit(Some(options.image_storage_limit))?;
+    terminal.set_kitty_image_from_file_allowed(options.image_file_access)?;
     let temp_dir = std::env::temp_dir();
-    terminal
-        .set_kitty_image_temp_file_dir(options.image_temp_file_access.then_some(temp_dir.as_path()))
-        .map_err(|e| e.to_string())?;
-    terminal
-        .set_kitty_image_from_shared_mem_allowed(options.image_shared_memory_access)
-        .map_err(|e| e.to_string())?;
-    terminal
-        .set_title_report_enabled(true)
-        .map_err(|e| e.to_string())?;
+    terminal.set_kitty_image_temp_file_dir(
+        options.image_temp_file_access.then_some(temp_dir.as_path()),
+    )?;
+    terminal.set_kitty_image_from_shared_mem_allowed(options.image_shared_memory_access)?;
+    terminal.set_title_report_enabled(true)?;
     Ok(())
 }
 
@@ -91,18 +82,10 @@ pub fn apply_theme(terminal: &mut Terminal<'_, '_>, theme: &Theme) -> Result<()>
     let palette = Palette(std::array::from_fn(|index| {
         unpack_rgb(theme.palette[index])
     }));
-    terminal
-        .set_default_fg_color(theme.foreground.map(unpack_rgb))
-        .map_err(|e| e.to_string())?;
-    terminal
-        .set_default_bg_color(theme.background.map(unpack_rgb))
-        .map_err(|e| e.to_string())?;
-    terminal
-        .set_default_cursor_color(theme.cursor.map(unpack_rgb))
-        .map_err(|e| e.to_string())?;
-    terminal
-        .set_default_color_palette(Some(palette))
-        .map_err(|e| e.to_string())?;
+    terminal.set_default_fg_color(theme.foreground.map(unpack_rgb))?;
+    terminal.set_default_bg_color(theme.background.map(unpack_rgb))?;
+    terminal.set_default_cursor_color(theme.cursor.map(unpack_rgb))?;
+    terminal.set_default_color_palette(Some(palette))?;
     Ok(())
 }
 
@@ -123,37 +106,21 @@ pub fn color_scheme(terminal: &Terminal<'_, '_>) -> Option<libghostty_vt::report
 
 pub fn theme_report(terminal: &Terminal<'_, '_>) -> Result<ThemeReport> {
     let defaults = Theme {
-        foreground: terminal
-            .default_fg_color()
-            .map_err(|e| e.to_string())?
-            .map(rgb),
-        background: terminal
-            .default_bg_color()
-            .map_err(|e| e.to_string())?
-            .map(rgb),
-        cursor: terminal
-            .default_cursor_color()
-            .map_err(|e| e.to_string())?
-            .map(rgb),
+        foreground: terminal.default_fg_color()?.map(rgb),
+        background: terminal.default_bg_color()?.map(rgb),
+        cursor: terminal.default_cursor_color()?.map(rgb),
         palette: terminal
-            .default_color_palette()
-            .map_err(|e| e.to_string())?
+            .default_color_palette()?
             .0
             .into_iter()
             .map(rgb)
             .collect(),
     };
     let effective = Theme {
-        foreground: terminal.fg_color().map_err(|e| e.to_string())?.map(rgb),
-        background: terminal.bg_color().map_err(|e| e.to_string())?.map(rgb),
-        cursor: terminal.cursor_color().map_err(|e| e.to_string())?.map(rgb),
-        palette: terminal
-            .color_palette()
-            .map_err(|e| e.to_string())?
-            .0
-            .into_iter()
-            .map(rgb)
-            .collect(),
+        foreground: terminal.fg_color()?.map(rgb),
+        background: terminal.bg_color()?.map(rgb),
+        cursor: terminal.cursor_color()?.map(rgb),
+        palette: terminal.color_palette()?.0.into_iter().map(rgb).collect(),
     };
     let color_scheme = color_scheme(terminal).map(|scheme| match scheme {
         libghostty_vt::report::ColorScheme::Light => "light",

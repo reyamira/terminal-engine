@@ -1,5 +1,8 @@
 use super::Session;
-use crate::{PtySize, Recording, RecordingOptions, Result, SessionRecorder};
+use crate::{
+    PtySize, Result,
+    recording::{Options, Recording, SessionRecorder},
+};
 use std::{
     fs::File,
     io::{self, Read, Seek},
@@ -8,12 +11,21 @@ use std::{
 impl Session {
     /// Start with a snapshot of the current terminal. Output may include echoed
     /// input, even when explicit input capture is disabled.
-    pub fn start_recording(&mut self, options: RecordingOptions) -> Result<()> {
+    pub fn start_recording(&mut self, options: Options) -> Result<()> {
         if self.is_recording() {
             return Err("session is already recording".into());
         }
         let size = PtySize::new(self.columns, self.rows, self.cell_width, self.cell_height)?;
-        let mut recorder = SessionRecorder::new(self.snapshot()?, size, options)?;
+        let initial_viewport_row = if self.terminal.viewport_active()? {
+            None
+        } else {
+            Some(
+                usize::try_from(self.terminal.scrollbar()?.offset)
+                    .map_err(|_| "viewport offset exceeds native range")?,
+            )
+        };
+        let mut recorder =
+            SessionRecorder::new(self.snapshot()?, size, options, initial_viewport_row)?;
         if let Some(code) = self.exit_code {
             recorder.exited(code);
         }
@@ -55,7 +67,7 @@ impl Session {
                 .as_mut()
                 .unwrap()
                 .checkpoint(snapshot),
-            Err(error) => self.recording_error(error),
+            Err(error) => self.recording_error(error.to_string()),
         }
     }
 

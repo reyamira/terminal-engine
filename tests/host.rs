@@ -45,11 +45,11 @@ impl HostTransport for Host {
 #[test]
 fn recording_distinguishes_accepted_input_from_terminal_replies() -> terminal_engine::Result<()> {
     use std::time::Duration;
-    use terminal_engine::{Playback, RecordingEvent, RecordingOptions};
+    use terminal_engine::recording::{Event, Options, Playback};
     for record_input in [false, true] {
         let host = Host::default();
         let mut session = Session::attach(SessionOptions::default(), host.clone())?;
-        session.start_recording(RecordingOptions {
+        session.start_recording(Options {
             record_input,
             checkpoint_interval: Duration::ZERO,
             ..Default::default()
@@ -57,7 +57,10 @@ fn recording_distinguishes_accepted_input_from_terminal_replies() -> terminal_en
         session.send(b"private")?;
         session.feed(b"\x1b[6n\x1b[?2004h")?;
         session.paste(b"example")?;
-        assert!(session.resize(101, 4, 10, 12).is_err());
+        assert_eq!(
+            session.resize(101, 4, 10, 12).unwrap_err().kind(),
+            terminal_engine::ErrorKind::Io(io::ErrorKind::Other)
+        );
         session.resize(25, 4, 10, 12)?;
         session.feed(b"only output")?;
         session.finish_attached(7)?;
@@ -65,7 +68,7 @@ fn recording_distinguishes_accepted_input_from_terminal_replies() -> terminal_en
         let recording = session.stop_recording().unwrap();
         let mut input = vec![];
         for event in recording.events() {
-            if let RecordingEvent::Input { bytes } = &event.kind {
+            if let Event::Input { bytes } = &event.kind {
                 input.extend_from_slice(bytes);
             }
         }
@@ -127,7 +130,10 @@ fn rejected_resize_and_snapshot_cannot_transfer_process_ownership() {
     let host = Host::default();
     let mut session = Session::attach(SessionOptions::default(), host.clone()).unwrap();
     session.resize(25, 4, 10, 12).unwrap();
-    assert!(session.resize(101, 4, 10, 12).is_err());
+    assert_eq!(
+        session.resize(101, 4, 10, 12).unwrap_err().kind(),
+        terminal_engine::ErrorKind::Io(io::ErrorKind::Other)
+    );
     assert_eq!(session.info().columns, 25);
     assert_eq!(host.sizes.borrow().last().unwrap().width, 250);
     session.feed(b"retained\x1b]133;D;7\x07").unwrap();
