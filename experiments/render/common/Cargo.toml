@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "render-common"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+terminal-engine = { path = "../../..", default-features = false, features = ["headless"] }
+tiny-skia = "0.12"

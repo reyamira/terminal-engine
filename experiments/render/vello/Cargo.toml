@@ -1,0 +1,17 @@
+[package]
+name = "render-vello"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+terminal-engine = { path = "../../..", default-features = false, features = ["headless"] }
+render-common = { path = "../common" }
+parley = "0.7.0"
+vello_cpu = "=0.5.0"
+vello_gpu = "=0.5.0"
+vello_common = "=0.5.0"
+glifo = { version = "=0.6.0", features = ["png"] }
+wgpu = "30.0.0"
+pollster = "0.4"

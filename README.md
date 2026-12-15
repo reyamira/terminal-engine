@@ -199,6 +199,23 @@ Match the renderer and terminal cell sizes for image alignment. The example
 writes `target/headless.png`. Screenshots and accessibility trees can reveal
 sensitive terminal output.
 
+For backend selection, use `rendering::Renderer::new(policy, options)` with
+`headless`. `RenderPolicy::Cpu` never opens a graphics device. Add
+`gpu-experiment` on Linux x86-64 GNU to enable native Ghostty EGL rendering.
+`Gpu` requires that backend. `Auto` tries it first and reports the reason for
+CPU fallback through `fallback_reason()`. Query `cell_size()` before creating
+a session. CPU padding and font metrics can change output dimensions after fallback.
+
+`render_rgba` and `render_png` accept a mutable session or view. For display,
+`render_texture` leases a native texture without pixel readback. It returns
+`None` when there is no new frame. CPU output cannot satisfy texture requests.
+Use one renderer per active view.
+
+The separate Linux comparison under `experiments/render` evaluates resvg,
+Ghostty, Vello, Sugarloaf and cosmic-text. Run `bash experiments/render/compare.sh`
+with the native build environment configured. It writes images and measurements
+under `target/render-comparison`. The experimental crates are not engine features.
+
 ### Commands, observations and updates
 
 Shell integration emits OSC 133 markers. `Session::command_history()` borrows up to 256 commands and 256 primary prompts. Command IDs are session-local. `last_failure()` uses only explicit nonzero exit codes. `duration()` requires both start and end markers. Replay timing measures delivery, not the original process. Use `Intelligence::apply_at` for externally timed events.

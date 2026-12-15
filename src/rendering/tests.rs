@@ -1,0 +1,180 @@
+use super::*;
+use crate::{SelectionInput, Session, SessionOptions};
+
+fn options() -> RenderOptions {
+    RenderOptions {
+        cpu: headless::RenderOptions {
+            padding: 0,
+            font_family: "DejaVu Sans Mono".into(),
+            ..Default::default()
+        },
+        #[cfg(feature = "gpu-experiment")]
+        gpu_font: crate::GpuFontOptions {
+            family: "DejaVu Sans Mono".into(),
+            points: 16.0,
+            dpi_x: 72,
+            dpi_y: 72,
+        },
+        ..Default::default()
+    }
+}
+
+fn make_session(renderer: &Renderer) -> Session {
+    let (cell_width, cell_height) = renderer.cell_size();
+    let mut session = Session::replay(SessionOptions {
+        columns: 6,
+        rows: 3,
+        cell_width,
+        cell_height,
+        shell_integration: false,
+        ..Default::default()
+    })
+    .unwrap();
+    session
+        .feed(b"\x1b[?25l\x1b[48;2;201;32;48m \x1b[0m\x1b[3;1H\x1b[48;2;25;49;200m \x1b[0m")
+        .unwrap();
+    session
+}
+
+fn pixel(image: &RgbaImage, x: u32, y: u32) -> &[u8] {
+    let start = ((y * image.width() + x) * 4) as usize;
+    &image.rgba()[start..start + 4]
+}
+
+#[test]
+fn cpu_renders_independent_view_and_rejects_texture() {
+    let mut renderer = Renderer::new(RenderPolicy::Cpu, options()).unwrap();
+    let mut session = make_session(&renderer);
+    let mut view = session.view().unwrap();
+    view.select(SelectionInput {
+        kind: "range".into(),
+        column: 2,
+        row: 0,
+        end_column: Some(2),
+        end_row: Some(0),
+        rectangle: false,
+    })
+    .unwrap();
+    let owner = renderer.render_rgba(&mut session).unwrap();
+    let observer = renderer.render_rgba(&mut view).unwrap();
+    assert_ne!(pixel(&owner, 25, 5), pixel(&observer, 25, 5));
+    assert_eq!(pixel(&owner, 5, 5), &[201, 32, 48, 255]);
+    assert_eq!(pixel(&observer, 25, 5), &[54, 79, 115, 255]);
+    let png = renderer.render_png(&mut view).unwrap();
+    let decoded = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+    assert_eq!(decoded.data(), observer.rgba());
+    assert_eq!(
+        renderer.render_texture(&mut session).err().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[cfg(not(feature = "gpu-experiment"))]
+#[test]
+fn cpu_only_auto_falls_back_but_explicit_gpu_fails() {
+    let mut renderer = Renderer::new(RenderPolicy::Auto, options()).unwrap();
+    assert_eq!(
+        renderer.fallback_reason().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+    let mut session = make_session(&renderer);
+    assert_eq!(
+        pixel(&renderer.render_rgba(&mut session).unwrap(), 5, 5),
+        &[201, 32, 48, 255]
+    );
+    assert_eq!(
+        Renderer::new(RenderPolicy::Gpu, options())
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[cfg(feature = "gpu-experiment")]
+#[test]
+fn gpu_pixels_normalize_origin_alpha_and_png() {
+    let native = [0, 32, 64, 128, 255, 0, 0, 255];
+    let image = RgbaImage::from_gpu(
+        crate::GpuPixels {
+            data: &native,
+            width: 1,
+            height: 2,
+        },
+        2,
+    )
+    .unwrap();
+    assert_eq!(image.rgba(), &[255, 0, 0, 255, 0, 64, 128, 128]);
+    let png = resvg::tiny_skia::Pixmap::decode_png(&image.png().unwrap()).unwrap();
+    assert_eq!(png.data(), &[255, 0, 0, 255, 0, 32, 64, 128]);
+    assert_eq!(
+        RgbaImage::from_gpu(
+            crate::GpuPixels {
+                data: &native,
+                width: 1,
+                height: 2
+            },
+            1
+        )
+        .err()
+        .unwrap()
+        .kind(),
+        ErrorKind::LimitExceeded
+    );
+}
+
+#[cfg(feature = "gpu-experiment")]
+#[test]
+#[ignore = "requires a real EGL/OpenGL device; run explicitly with EGL_PLATFORM=surfaceless"]
+fn native_gpu_textures_pixels_views_and_device_loss_policy() {
+    let mut renderer = Renderer::new(RenderPolicy::Auto, options()).unwrap();
+    assert_eq!(
+        renderer.backend(),
+        Backend::Gpu,
+        "{:?}",
+        renderer.fallback_reason()
+    );
+    println!(
+        "unified GPU: {}",
+        renderer.gpu().unwrap().graphics_info().unwrap()
+    );
+    let (cw, ch) = renderer.cell_size();
+    let mut session = make_session(&renderer);
+    let mut host = renderer.gpu().unwrap().create_host().unwrap();
+    let mut texture = renderer.render_texture(&mut session).unwrap().unwrap();
+    assert_ne!(texture.info().texture, 0);
+    host.present(texture.native_mut()).unwrap();
+    texture.release().unwrap();
+    assert_eq!(renderer.gpu().unwrap().stats().unwrap().readbacks, 0);
+    assert_eq!(host.diagnostic_readbacks(), 0);
+    assert!(renderer.render_texture(&mut session).unwrap().is_none());
+    let image = renderer.render_rgba(&mut session).unwrap();
+    assert_eq!((image.width(), image.height()), (6 * cw, 3 * ch));
+    assert_eq!(pixel(&image, cw / 2, ch / 2), &[201, 32, 48, 255]);
+    assert_eq!(pixel(&image, cw / 2, 2 * ch + ch / 2), &[25, 49, 200, 255]);
+    image.save_png("target/unified-gpu.png").unwrap();
+    let mut view = session.view().unwrap();
+    renderer.render_rgba(&mut view).unwrap();
+    // Reusing the renderer for a session after a view resets the native identity.
+    renderer.render_rgba(&mut session).unwrap();
+    host.close().unwrap();
+    renderer.gpu().unwrap().notify_device_loss().unwrap();
+    assert!(renderer.render_texture(&mut session).is_err());
+    assert_eq!(renderer.backend(), Backend::Gpu);
+    let fallback = renderer.render_rgba(&mut session).unwrap();
+    assert_eq!(renderer.backend(), Backend::Cpu);
+    assert!(renderer.fallback_reason().is_some());
+    assert_eq!(pixel(&fallback, 5, 5), &[201, 32, 48, 255]);
+    fallback.save_png("target/unified-cpu.png").unwrap();
+    assert_eq!(
+        renderer.render_texture(&mut view).err().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+    // Explicit GPU policy must return a loss error without changing backend.
+    let mut strict = Renderer::new(RenderPolicy::Gpu, options()).unwrap();
+    let mut session = make_session(&strict);
+    drop(strict.render_texture(&mut session).unwrap());
+    strict.gpu().unwrap().notify_device_loss().unwrap();
+    assert!(strict.render_rgba(&mut session).is_err());
+    assert_eq!(strict.backend(), Backend::Gpu);
+}

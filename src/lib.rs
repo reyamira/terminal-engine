@@ -41,6 +41,8 @@ pub mod recognition;
 pub mod recording;
 #[cfg(feature = "pty")]
 pub mod remote;
+#[cfg(feature = "headless")]
+pub mod rendering;
 #[cfg(feature = "session")]
 mod scheduler;
 #[cfg(feature = "session")]
