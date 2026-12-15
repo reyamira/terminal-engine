@@ -30,6 +30,7 @@ The default build enables `pty`, `png` and `schema`. Disable defaults to select 
 | `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |
 | `gpu-experiment` | Adds offscreen rendering to `png`. |
 | `shared-io` | Experimental Mio transport for all engine-owned PTYs. Enables `pty`. |
+| `transport-experiment` | Adds per-spawn selection of six owned-PTY backends and optional Mio stage timings. |
 
 ### Capture and playback
 
@@ -189,8 +190,8 @@ Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0
 cargo run -p terminal-engine --example replay
 cargo run -p terminal-engine --example live
 cargo run --release --locked -p terminal-engine --features recording,recognition,persistence,automation --example ingest
-cargo run --release --locked -p terminal-engine --example pty_scale -- 16
-cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- 16
+cargo run --release --locked -p terminal-engine --features transport-experiment --example pty_scale -- dedicated 32
+cargo run --release --locked -p terminal-engine --features transport-experiment --example pty_scale -- integrated 32
 EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features gpu-experiment --example gpu
 ```
 
@@ -209,11 +210,21 @@ keep one process supervisor per PTY. Wake callbacks must not block. Two
 blocked callbacks can stall every shared session. Cargo unifies features,
 so `--all-features` also selects this transport.
 
-`pty_scale` measures owned PTYs after startup. It times one-byte responses,
-then repeats with one peer sending 64 KiB per round. Bulk throughput uses
-zero bytes to minimize parsing cost. Shutdown includes terminating live
-children. CPU and Linux memory figures cover the engine process only.
-Compare repeated runs at the same session count. The idle sample lasts 100 ms.
+With `transport-experiment`, wrap synchronous spawns in
+`transport_experiment::with_backend(Backend::Integrated, || ...)`. The
+selection is thread-local and does not change existing sessions. Run each
+benchmark in a fresh process. Choose `dedicated`, `mio`, `integrated` (one
+combined worker per PTY), `shared-supervisor` (dedicated I/O), `sharded`
+(four combined poll groups) or `unified` (one combined group). Set
+`TERMINAL_ENGINE_MIO_TIMING=1` for a separate instrumented `mio` run.
+Compare uninstrumented runs for latency and throughput.
+
+`pty_scale` reports one JSON line per Linux run. It measures batched startup,
+idle CPU over 100 ms, one interactive peer, concurrent probes, one busy peer,
+half busy peers and all-peer bursts (NUL, printable and escape-heavy output).
+Each burst is 64 KiB. Exit latency starts at the individual quit request
+and ends at the scheduler's exit notification. Shutdown includes the whole
+exit batch and owner teardown. CPU and memory exclude child processes.
 
 Memory cases use fresh processes with 16 sessions each. Linux RSS includes allocator and shared-page effects. `accounted_bytes()` counts selected native allocations, view replicas, frame buffers and active recording storage. It is not an RSS estimate. A stopped recording belongs to the caller.
 

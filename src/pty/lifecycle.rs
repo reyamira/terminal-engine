@@ -19,6 +19,8 @@ use std::{
         atomic::{AtomicI32, Ordering},
     },
 };
+#[cfg(feature = "transport-experiment")]
+use std::{os::fd::BorrowedFd, time::Instant};
 
 pub(super) fn foreground_group(master: &File, pid: u32) -> Option<Pid> {
     let group = tcgetpgrp(master).ok()?;
@@ -120,6 +122,133 @@ pub(super) fn supervise(
     let termination = crate::termination::ProcessTermination::from_wait(child.wait());
     exit.store(termination.encode(), Ordering::Release);
     output.wake();
+}
+
+#[cfg(feature = "transport-experiment")]
+enum Phase {
+    Running,
+    Grace(shutdown::Shutdown),
+    Killing,
+    Reaped,
+}
+
+/// A child whose exit and bounded shutdown can share an external poll loop.
+#[cfg(feature = "transport-experiment")]
+pub(super) struct Process {
+    child: Child,
+    monitor: Option<OwnedFd>,
+    master: File,
+    shutdown: Arc<Notification>,
+    exit: Arc<AtomicI32>,
+    output: Output,
+    phase: Phase,
+}
+
+#[cfg(feature = "transport-experiment")]
+impl Process {
+    pub(super) fn new(
+        child: Child,
+        monitor: Option<OwnedFd>,
+        master: File,
+        shutdown: Arc<Notification>,
+        exit: Arc<AtomicI32>,
+        output: Output,
+    ) -> Self {
+        Self {
+            child,
+            monitor,
+            master,
+            shutdown,
+            exit,
+            output,
+            phase: Phase::Running,
+        }
+    }
+
+    pub(super) fn shutdown_fd(&self) -> BorrowedFd<'_> {
+        self.shutdown.as_fd()
+    }
+
+    pub(super) fn monitor_fd(&self) -> Option<BorrowedFd<'_>> {
+        match &self.phase {
+            Phase::Running | Phase::Killing => self.monitor.as_ref().map(AsFd::as_fd),
+            Phase::Grace(shutdown) if !shutdown.has_foreground_job() => {
+                self.monitor.as_ref().map(AsFd::as_fd)
+            }
+            // A shell may exit before its foreground job. Do not spin on its
+            // ready descriptor or reap its reserved group ID during grace.
+            Phase::Grace(_) | Phase::Reaped => None,
+        }
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        match &self.phase {
+            Phase::Grace(shutdown) => Some(shutdown.deadline()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn advance(&mut self, shutdown: bool, exited: bool) -> bool {
+        if matches!(self.phase, Phase::Reaped) {
+            return true;
+        }
+        if shutdown {
+            let _ = self.shutdown.drain();
+            // No monitor means exit_monitor already reaped and cached status.
+            // Its numeric process group is no longer reserved for us.
+            if matches!(self.phase, Phase::Running) && self.monitor.is_some() {
+                self.phase = Phase::Grace(shutdown::Shutdown::new(self.child.id(), &self.master));
+            }
+        }
+        if let Phase::Grace(shutdown) = &self.phase {
+            if (!exited || shutdown.has_foreground_job()) && Instant::now() < shutdown.deadline() {
+                return false;
+            }
+            shutdown.kill();
+            self.phase = Phase::Killing;
+        }
+        if matches!(self.phase, Phase::Running) && self.monitor.is_some() && !exited {
+            return false;
+        }
+        loop {
+            match self.child.try_wait() {
+                Ok(None) => return false,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Some(status)) => self.finish(Ok(status)),
+                Err(error) => self.finish(Err(error)),
+            }
+            return true;
+        }
+    }
+
+    fn finish(&mut self, status: io::Result<std::process::ExitStatus>) {
+        self.phase = Phase::Reaped;
+        let termination = crate::termination::ProcessTermination::from_wait(status);
+        self.exit.store(termination.encode(), Ordering::Release);
+        self.output.wake();
+    }
+}
+
+#[cfg(feature = "transport-experiment")]
+impl Drop for Process {
+    fn drop(&mut self) {
+        if matches!(self.phase, Phase::Reaped) {
+            return;
+        }
+        // Launch failures can drop this owner before a poll loop accepts it.
+        // Kill before waiting, while the unreaped child still reserves its ID.
+        if self.monitor.is_some() {
+            match &self.phase {
+                Phase::Grace(shutdown) => shutdown.kill(),
+                Phase::Running => {
+                    signal_session(self.child.id(), &self.master, Signal::SIGKILL);
+                }
+                Phase::Killing | Phase::Reaped => {}
+            }
+        }
+        let status = self.child.wait();
+        self.finish(status);
+    }
 }
 
 #[cfg(target_os = "linux")]

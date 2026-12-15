@@ -18,6 +18,7 @@ default = ["pty", "png", "schema"]
 session = ["dep:libghostty-vt", "dep:tempfile", "dep:uuid", "dep:serde_json"]
 pty = ["session", "dep:nix", "dep:rustix", "dep:libc", "dep:libproc"]
 shared-io = ["pty", "dep:mio"]
+transport-experiment = ["pty", "dep:mio"]
 png = ["session", "libghostty-vt/auto-png"]
 schema = ["dep:schemars"]
 automation = ["session", "dep:similar"]
@@ -73,4 +74,4 @@ required-features = ["gpu-experiment"]
 
 [[example]]
 name = "pty_scale"
-required-features = ["pty"]
+required-features = ["transport-experiment"]

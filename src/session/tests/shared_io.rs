@@ -24,6 +24,25 @@ impl io::Read for HeldInput {
 
 #[test]
 fn stalled_submissions_and_full_queues_do_not_block_another_pty() {
+    #[cfg(feature = "transport-experiment")]
+    {
+        use crate::transport_experiment::{Backend::*, with_backend};
+        for backend in [
+            Dedicated,
+            Mio,
+            Integrated,
+            SharedSupervisor,
+            Sharded,
+            Unified,
+        ] {
+            with_backend(backend, check_stalled_producers);
+        }
+    }
+    #[cfg(not(feature = "transport-experiment"))]
+    check_stalled_producers();
+}
+
+fn check_stalled_producers() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let mut gates = Vec::new();
@@ -120,5 +139,92 @@ fn stalled_submissions_and_full_queues_do_not_block_another_pty() {
             }
         }
         assert!(session.read("screen", "plain").unwrap().contains("end"));
+    }
+}
+
+#[cfg(feature = "transport-experiment")]
+#[test]
+fn child_exit_and_pty_eof_are_independent_even_at_capacity() {
+    use crate::transport_experiment::{Backend::*, with_backend};
+    use std::io::Write;
+    for backend in [
+        Dedicated,
+        Mio,
+        Integrated,
+        SharedSupervisor,
+        Sharded,
+        Unified,
+    ] {
+        for exit_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gate");
+            nix::unistd::mkfifo(
+                &path,
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )
+            .unwrap();
+            let mut gate = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let mut cmd = Command::new("/bin/sh");
+            let script = if exit_first {
+                // The descendant holds the slave open until the owner observes exit.
+                "trap '' HUP; read -r start; printf early; (read -r gate < \"$1\"; printf late) & exit 7"
+            } else {
+                "exec </dev/null >/dev/null 2>&1; read -r gate < \"$1\"; exit 7"
+            };
+            cmd.args(["-c", script, "sh"]).arg(path);
+            let mut session = with_backend(backend, || {
+                Session::spawn_command(SessionOptions::default(), cmd)
+            })
+            .unwrap();
+            let (tx, rx) = mpsc::channel();
+            session.set_waker(Arc::new(move || {
+                let _ = tx.send(());
+            }));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let wake = || {
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|err| panic!("{backend:?}, exit_first={exit_first}: {err}"))
+            };
+            if exit_first {
+                let mut limits = session.resource_limits().unwrap();
+                limits.output_buffer_bytes = NonZeroUsize::new(1);
+                session.set_resource_limits(limits).unwrap();
+                session.send(b"go\n").unwrap();
+                while session.is_alive() || session.pending_output_bytes() == 0 {
+                    wake();
+                }
+                assert_eq!(session.pending_output_bytes(), 1);
+                assert!(!session.output_drained());
+            } else {
+                while !session.output_drained() {
+                    wake();
+                }
+                assert!(session.is_alive());
+            }
+            gate.write_all(b"go\n").unwrap();
+            loop {
+                session.tick().unwrap();
+                if !session.is_alive() && session.output_drained() {
+                    break;
+                }
+                wake();
+            }
+            assert_eq!(
+                session.termination(),
+                Some(crate::ProcessTermination::Exited { code: 7 })
+            );
+            if exit_first {
+                assert!(
+                    session
+                        .read("screen", "plain")
+                        .unwrap()
+                        .contains("earlylate")
+                );
+            }
+        }
     }
 }

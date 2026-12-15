@@ -100,7 +100,6 @@ impl Shared {
         })
     }
 
-    #[cfg(feature = "shared-io")]
     fn try_lock(&self) -> io::Result<QueueGuard<'_>> {
         self.waiting.store(true, Ordering::Release);
         match self.queue.try_lock() {
@@ -216,10 +215,7 @@ impl Consumer {
         if self.shared.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
-        #[cfg(feature = "shared-io")]
         let mut queue = self.shared.try_lock()?;
-        #[cfg(not(feature = "shared-io"))]
-        let mut queue = self.shared.lock()?;
         if self.shared.closed.load(Ordering::Acquire) {
             return Ok(None);
         }

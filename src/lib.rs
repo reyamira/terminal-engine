@@ -45,6 +45,8 @@ mod shell;
 pub mod stream;
 #[cfg(feature = "session")]
 mod termination;
+#[cfg(feature = "transport-experiment")]
+pub mod transport_experiment;
 #[cfg(feature = "session")]
 pub use termination::ProcessTermination;
 #[cfg(feature = "session")]

@@ -18,6 +18,26 @@ use std::{
 
 #[test]
 fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {
+    #[cfg(feature = "transport-experiment")]
+    thread::scope(|scope| {
+        use crate::transport_experiment::Backend;
+        for backend in [
+            None,
+            Some(Backend::Integrated),
+            Some(Backend::SharedSupervisor),
+            Some(Backend::Sharded),
+            Some(Backend::Unified),
+        ] {
+            scope.spawn(move || assert_foreground_shutdown(backend));
+        }
+    });
+    #[cfg(not(feature = "transport-experiment"))]
+    assert_foreground_shutdown();
+}
+
+fn assert_foreground_shutdown(
+    #[cfg(feature = "transport-experiment")] backend: Option<crate::transport_experiment::Backend>,
+) {
     const TIMEOUT: Duration = Duration::from_secs(3);
     let (mut control, job_control) = UnixStream::pair().unwrap();
     control.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -42,17 +62,26 @@ fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {
                 Ok(())
             });
         }
-        let pty = Pty::command(
-            command,
-            PtySize {
-                columns: 80,
-                rows: 24,
-                width: 640,
-                height: 384,
-            },
-            &crate::TerminalIdentity::default(),
-        )
+        let spawn = || {
+            Pty::command(
+                command,
+                PtySize {
+                    columns: 80,
+                    rows: 24,
+                    width: 640,
+                    height: 384,
+                },
+                &crate::TerminalIdentity::default(),
+            )
+        };
+        #[cfg(feature = "transport-experiment")]
+        let pty = match backend {
+            Some(backend) => crate::transport_experiment::with_backend(backend, spawn),
+            None => spawn(),
+        }
         .unwrap();
+        #[cfg(not(feature = "transport-experiment"))]
+        let pty = spawn().unwrap();
         let exit = pty.exit.clone();
         started
             .send((pty.pid, pty.master.try_clone().unwrap()))

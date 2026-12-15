@@ -29,6 +29,7 @@ pub(super) fn io_loop(
                     write_offset = 0;
                 }
                 Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => {
                     writes.fail(error);
                     break;

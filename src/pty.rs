@@ -12,18 +12,42 @@ use std::{
     thread,
 };
 
+#[cfg(feature = "transport-experiment")]
+mod group;
 pub(crate) mod input;
 mod lifecycle;
 mod notification;
 mod output;
-#[cfg(feature = "shared-io")]
-mod shared;
+#[cfg(any(feature = "shared-io", feature = "transport-experiment"))]
+pub(crate) mod shared;
 mod spawn;
-#[cfg(not(feature = "shared-io"))]
+#[cfg(any(not(feature = "shared-io"), feature = "transport-experiment"))]
 mod worker;
 pub use input::Input;
 use lifecycle::foreground_group;
 use notification::Notification;
+
+enum Worker {
+    Thread(thread::JoinHandle<()>),
+    #[cfg(any(feature = "shared-io", feature = "transport-experiment"))]
+    Mio(shared::Handle),
+    #[cfg(feature = "transport-experiment")]
+    Group(group::Handle),
+}
+
+impl Worker {
+    fn join(self) {
+        match self {
+            Self::Thread(worker) => {
+                let _ = worker.join();
+            }
+            #[cfg(any(feature = "shared-io", feature = "transport-experiment"))]
+            Self::Mio(worker) => worker.join(),
+            #[cfg(feature = "transport-experiment")]
+            Self::Group(worker) => worker.join(),
+        }
+    }
+}
 
 pub struct Pty {
     pub input: Input,
@@ -32,11 +56,8 @@ pub struct Pty {
     pub stop: Arc<AtomicBool>,
     pub pid: u32,
     master: Rc<File>,
-    #[cfg(not(feature = "shared-io"))]
-    io_worker: Option<thread::JoinHandle<()>>,
-    #[cfg(feature = "shared-io")]
-    io_worker: Option<shared::Handle>,
-    supervisor: Option<thread::JoinHandle<()>>,
+    io_worker: Option<Worker>,
+    supervisor: Option<Worker>,
     shutdown: Arc<Notification>,
     _resources: Option<crate::shell::Resources>,
 }
@@ -187,10 +208,10 @@ impl Drop for Pty {
         self.input.close();
         self.shutdown.notify();
         if let Some(supervisor) = self.supervisor.take() {
-            let _ = supervisor.join();
+            supervisor.join();
         }
         if let Some(io_worker) = self.io_worker.take() {
-            let _ = io_worker.join();
+            io_worker.join();
         }
     }
 }

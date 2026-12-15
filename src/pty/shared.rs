@@ -16,6 +16,14 @@ use std::{
     thread,
 };
 
+#[cfg(feature = "transport-experiment")]
+mod timing;
+
+#[cfg(feature = "transport-experiment")]
+pub(crate) fn report_timing() {
+    timing::report();
+}
+
 const WAKE: Token = Token(0);
 const WORKERS: usize = 2;
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -205,13 +213,20 @@ fn retryable(error: &io::Error) -> bool {
 enum Command {
     Add(usize, State),
     Remove(usize, SyncSender<Option<State>>),
-    Serviced(usize, Option<(State, Option<Interest>)>),
+    Serviced {
+        id: usize,
+        result: Option<(State, Option<Interest>)>,
+        #[cfg(feature = "transport-experiment")]
+        completed_at: timing::Stamp,
+    },
 }
 
 struct Job {
     id: usize,
     state: State,
     ready: Ready,
+    #[cfg(feature = "transport-experiment")]
+    queued_at: timing::Stamp,
 }
 
 struct Node {
@@ -221,10 +236,18 @@ struct Node {
     ready: Ready,
     queued: bool,
     remove: Option<SyncSender<Option<State>>>,
+    #[cfg(feature = "transport-experiment")]
+    queued_at: timing::Stamp,
 }
 
 impl Node {
     fn registration(&mut self, registry: &Registry, id: usize, add: bool) -> io::Result<()> {
+        #[cfg(feature = "transport-experiment")]
+        let _timing = timing::Span::start(if add {
+            timing::Stage::RegistrationAdd
+        } else {
+            timing::Stage::RegistrationRemove
+        });
         let state = self.state.as_ref().unwrap();
         let input = state.writes.as_ref().unwrap().as_fd().as_raw_fd();
         let capacity = state.reads.as_fd().as_raw_fd();
@@ -287,10 +310,16 @@ fn launch() -> io::Result<Arc<Client>> {
                         id,
                         mut state,
                         ready,
+                        #[cfg(feature = "transport-experiment")]
+                        queued_at,
                     }) = job
                     else {
                         break;
                     };
+                    #[cfg(feature = "transport-experiment")]
+                    queued_at.record(timing::Stage::WorkerQueue);
+                    #[cfg(feature = "transport-experiment")]
+                    let service_timing = timing::Span::start(timing::Stage::Service);
                     let stopped = state.stop.load(Ordering::Acquire);
                     let result = if stopped {
                         None
@@ -310,7 +339,17 @@ fn launch() -> io::Result<Arc<Client>> {
                         }
                     };
                     let result = result.map(|interest| (state, interest));
-                    if client.send(Command::Serviced(id, result)).is_err() {
+                    #[cfg(feature = "transport-experiment")]
+                    drop(service_timing);
+                    if client
+                        .send(Command::Serviced {
+                            id,
+                            result,
+                            #[cfg(feature = "transport-experiment")]
+                            completed_at: timing::Stamp::now(),
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -342,6 +381,8 @@ fn dispatch(mut poll: Poll, commands: Receiver<Command>, jobs: SyncSender<Job>) 
                             ready: Ready::default(),
                             queued: true,
                             remove: None,
+                            #[cfg(feature = "transport-experiment")]
+                            queued_at: timing::Stamp::now(),
                         },
                     );
                     ready.push_back(id);
@@ -358,7 +399,16 @@ fn dispatch(mut poll: Poll, commands: Receiver<Command>, jobs: SyncSender<Job>) 
                         let _ = reply.send(None);
                     }
                 }
-                Command::Serviced(id, result) => {
+                Command::Serviced {
+                    id,
+                    result,
+                    #[cfg(feature = "transport-experiment")]
+                    completed_at,
+                } => {
+                    #[cfg(feature = "transport-experiment")]
+                    completed_at.record(timing::Stage::CompletionQueue);
+                    #[cfg(feature = "transport-experiment")]
+                    let _timing = timing::Span::start(timing::Stage::Completion);
                     active -= 1;
                     let Some(mut node) = nodes.remove(&id) else {
                         continue;
@@ -371,6 +421,10 @@ fn dispatch(mut poll: Poll, commands: Receiver<Command>, jobs: SyncSender<Job>) 
                         if let Err(error) = node.registration(poll.registry(), id, true) {
                             node.ready.error = Some(error);
                             node.queued = true;
+                            #[cfg(feature = "transport-experiment")]
+                            {
+                                node.queued_at = timing::Stamp::now();
+                            }
                             ready.push_back(id);
                         }
                         nodes.insert(id, node);
@@ -383,6 +437,10 @@ fn dispatch(mut poll: Poll, commands: Receiver<Command>, jobs: SyncSender<Job>) 
             let Some(node) = nodes.get_mut(&id) else {
                 continue;
             };
+            #[cfg(feature = "transport-experiment")]
+            std::mem::take(&mut node.queued_at).record(timing::Stage::ReadyQueue);
+            #[cfg(feature = "transport-experiment")]
+            let _timing = timing::Span::start(timing::Stage::Dispatch);
             node.queued = false;
             if node.registered {
                 if let Err(error) = node.registration(poll.registry(), id, false) {
@@ -393,6 +451,8 @@ fn dispatch(mut poll: Poll, commands: Receiver<Command>, jobs: SyncSender<Job>) 
                 id,
                 state: node.state.take().unwrap(),
                 ready: std::mem::take(&mut node.ready),
+                #[cfg(feature = "transport-experiment")]
+                queued_at: timing::Stamp::now(),
             };
             if jobs.send(job).is_err() {
                 return;
@@ -414,6 +474,8 @@ fn dispatch(mut poll: Poll, commands: Receiver<Command>, jobs: SyncSender<Job>) 
                                 error: Some(io::Error::new(error.kind(), error.to_string())),
                                 ..Ready::default()
                             },
+                            #[cfg(feature = "transport-experiment")]
+                            queued_at: timing::Stamp::now(),
                         });
                     }
                 }
@@ -443,6 +505,10 @@ fn dispatch(mut poll: Poll, commands: Receiver<Command>, jobs: SyncSender<Job>) 
             }
             if !node.queued {
                 node.queued = true;
+                #[cfg(feature = "transport-experiment")]
+                {
+                    node.queued_at = timing::Stamp::now();
+                }
                 ready.push_back(id);
             }
         }

@@ -64,29 +64,70 @@ fn wait_until(monitor: &OwnedFd, deadline: Instant) {
     }
 }
 
-pub(super) fn terminate(pid: u32, master: &File, monitor: OwnedFd) {
-    let shell = Pid::from_raw(pid as i32);
+pub(super) struct Shutdown {
+    shell: Pid,
     #[cfg(target_os = "linux")]
-    let job = foreground(master, pid);
-    // kqueue observes exit but cannot target signals. On macOS let the kernel
-    // hang up the foreground job when its controlling shell exits.
-    #[cfg(target_os = "macos")]
-    let _ = master;
-    let deadline = Instant::now() + GRACE;
-    #[cfg(target_os = "linux")]
-    if let Some(job) = &job {
-        signal_job(job, Signal::SIGHUP);
-    }
-    let _ = killpg(shell, Signal::SIGHUP);
+    job: Option<OwnedFd>,
+    deadline: Instant,
+}
 
+impl Shutdown {
+    pub(super) fn new(pid: u32, master: &File) -> Self {
+        let shell = Pid::from_raw(pid as i32);
+        #[cfg(target_os = "linux")]
+        let job = foreground(master, pid);
+        // kqueue observes exit but cannot target signals. On macOS let the
+        // kernel hang up the foreground job when its controlling shell exits.
+        #[cfg(target_os = "macos")]
+        let _ = master;
+        let deadline = Instant::now() + GRACE;
+        #[cfg(target_os = "linux")]
+        if let Some(job) = &job {
+            signal_job(job, Signal::SIGHUP);
+        }
+        let _ = killpg(shell, Signal::SIGHUP);
+        Self {
+            shell,
+            #[cfg(target_os = "linux")]
+            job,
+            deadline,
+        }
+    }
+
+    #[cfg(feature = "transport-experiment")]
+    pub(super) fn has_foreground_job(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.job.is_some()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            false
+        }
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub(super) fn kill(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(job) = &self.job {
+            signal_job(job, Signal::SIGKILL);
+        }
+        // Finish the shell's group before its owner reaps the direct child.
+        let _ = killpg(self.shell, Signal::SIGKILL);
+    }
+}
+
+pub(super) fn terminate(pid: u32, master: &File, monitor: OwnedFd) {
+    let shutdown = Shutdown::new(pid, master);
     // Both watches are armed before hangup. An early shell exit cannot cancel
     // the job's grace period, and an unresponsive job cannot extend it.
-    wait_until(&monitor, deadline);
+    wait_until(&monitor, shutdown.deadline());
     #[cfg(target_os = "linux")]
-    if let Some(job) = job {
-        wait_until(&job, deadline);
-        signal_job(&job, Signal::SIGKILL);
+    if let Some(job) = &shutdown.job {
+        wait_until(job, shutdown.deadline());
     }
-    // Complete the shell's own group before the caller reaps the direct child.
-    let _ = killpg(shell, Signal::SIGKILL);
+    shutdown.kill();
 }
