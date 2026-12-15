@@ -1,4 +1,7 @@
 use super::*;
+use crate::{GestureInput, KeyAction, KeyInput, MouseInput, PhysicalKey, Theme, input};
+use libghostty_vt::mode::Mode;
+
 fn keyboard_event(
     action: KeyAction,
     key: PhysicalKey,
