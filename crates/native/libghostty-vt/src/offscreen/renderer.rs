@@ -144,6 +144,15 @@ impl GpuRenderer {
             activity: None, orphaned_completion: None, synchronized_output: GpuSynchronizedOutput::default(), hold_epoch: None, thread_bound: PhantomData })
     }
     pub(super) fn raw(&self) -> Result<*mut c_void> { self.context.map(NonNull::as_ptr).ok_or("renderer is closed".into()) }
+    /// Attach an independent observer, retaining its context, font, and appearance.
+    /// Changing terminal identity clears old content, highlights, and composition.
+    pub fn attach(&mut self, terminal: &Terminal<'_, '_>) -> Result<()> {
+        self.raw()?;
+        if self.terminal_id == Some(terminal.id) { return Ok(()); }
+        if self.terminal_id.is_some() { self.detach()?; }
+        self.terminal_id = Some(terminal.id);
+        Ok(())
+    }
     /// Native font cell size.
     pub fn metrics(&self) -> GpuMetrics { self.metrics }
     /// Cached device limits, queried with this renderer's context current at creation.
@@ -388,16 +397,18 @@ impl GpuRenderer {
         *self = replacement;
         Ok(())
     }
-    /// Release the attachment, caches, and composition before using another terminal.
+    /// Clear the terminal attachment while retaining EGL hosts, fonts, and appearance.
+    /// All old frame content and presentation deadlines are discarded.
     pub fn detach(&mut self) -> Result<()> {
-        self.recover()?;
-        self.set_preedit("")?;
+        // SAFETY: Exclusive access excludes leases; native drops only local caches.
+        if unsafe { super::ffi::gizmo_gpu_detach(self.raw()?) } != 0 { return Err(native_error("cannot detach GPU terminal")); }
+        self.preedit.clear();
         self.terminal_id = None;
         self.synchronized_output = GpuSynchronizedOutput::default();
         self.hold_epoch = None;
-        // Detaching changes terminal identity, so discard its search overlays.
-        // SAFETY: None clears all native search data without reading a terminal.
-        if unsafe { gizmo_gpu_search(self.raw()?, std::ptr::null_mut(), std::ptr::null_mut()) } != 0 { return Err(native_error("cannot detach GPU search highlights")); }
+        self.activity = None;
+        self.blink_due = None;
+        self.blink_visible = true;
         Ok(())
     }
     /// Close explicitly. A forgotten lease is rejected, never silently reused.

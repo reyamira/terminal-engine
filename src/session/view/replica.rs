@@ -25,6 +25,8 @@ pub(super) struct Replica {
     pub(super) columns: u32,
     pub(super) rows: u32,
     pub(super) revision: u64,
+    #[cfg(feature = "gpu-experiment")]
+    pub(super) gpu_activity: u64,
     pub(super) force_frame: bool,
     pub(super) shareable: bool,
     pub(super) row_stamps: Vec<u64>,
@@ -67,6 +69,8 @@ impl Replica {
             columns,
             rows,
             revision: 1,
+            #[cfg(feature = "gpu-experiment")]
+            gpu_activity: 1,
             force_frame: true,
             shareable: true,
             row_stamps: Vec::new(),
@@ -84,6 +88,10 @@ impl Replica {
 
     pub(super) fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        #[cfg(feature = "gpu-experiment")]
+        {
+            self.gpu_activity = self.gpu_activity.wrapping_add(1);
+        }
     }
 }
 
@@ -281,6 +289,10 @@ impl View {
             replica.cursor_defaults,
         )?;
         replacement.revision = replica.revision;
+        #[cfg(feature = "gpu-experiment")]
+        {
+            replacement.gpu_activity = replica.gpu_activity;
+        }
         replacement.terminal.set_continuation_max_bytes(0)?;
         replacement.shareable = false;
         drop(replica);

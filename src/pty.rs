@@ -16,7 +16,10 @@ pub(crate) mod input;
 mod lifecycle;
 mod notification;
 mod output;
+#[cfg(feature = "shared-io")]
+mod shared;
 mod spawn;
+#[cfg(not(feature = "shared-io"))]
 mod worker;
 pub use input::Input;
 use lifecycle::foreground_group;
@@ -29,7 +32,10 @@ pub struct Pty {
     pub stop: Arc<AtomicBool>,
     pub pid: u32,
     master: Rc<File>,
+    #[cfg(not(feature = "shared-io"))]
     io_worker: Option<thread::JoinHandle<()>>,
+    #[cfg(feature = "shared-io")]
+    io_worker: Option<shared::Handle>,
     supervisor: Option<thread::JoinHandle<()>>,
     shutdown: Arc<Notification>,
     _resources: Option<crate::shell::Resources>,

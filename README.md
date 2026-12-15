@@ -29,6 +29,7 @@ The default build enables `pty`, `png` and `schema`. Disable defaults to select 
 | `recognition` | Adds content detection for text and terminal cells to `session`. |
 | `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |
 | `gpu-experiment` | Adds offscreen rendering to `png`. |
+| `shared-io` | Experimental Mio transport for all engine-owned PTYs. Enables `pty`. |
 
 ### Capture and playback
 
@@ -188,10 +189,31 @@ Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0
 cargo run -p terminal-engine --example replay
 cargo run -p terminal-engine --example live
 cargo run --release --locked -p terminal-engine --features recording,recognition,persistence,automation --example ingest
+cargo run --release --locked -p terminal-engine --example pty_scale -- 16
+cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- 16
 EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features gpu-experiment --example gpu
 ```
 
 The `ingest` example measures parsing, views, frame updates, recognition and snapshots. Add `-- --timing` or `-- --memory` to run one group. Compare the same release profile, hardware and workloads. This does not measure PTY or presentation latency.
+
+With `gpu-experiment`, keep one `GpuRenderer` per view. Call `View::render_gpu`
+for a frame lease or `capture_gpu` for readback. Continue servicing the owner
+and honor each `gpu_deadline`, even while hidden. `View::set_gpu_font` and
+`set_gpu_appearance` affect presentation only. The session owns the terminal
+grid and PTY size. Scrolling, selection and search stay local to each view.
+
+The default PTY transport dedicates one I/O thread per session. Use
+`shared-io` only when thread count matters more than latency or throughput.
+It shares a process-wide dispatcher and two service threads. Both transports
+keep one process supervisor per PTY. Wake callbacks must not block. Two
+blocked callbacks can stall every shared session. Cargo unifies features,
+so `--all-features` also selects this transport.
+
+`pty_scale` measures owned PTYs after startup. It times one-byte responses,
+then repeats with one peer sending 64 KiB per round. Bulk throughput uses
+zero bytes to minimize parsing cost. Shutdown includes terminating live
+children. CPU and Linux memory figures cover the engine process only.
+Compare repeated runs at the same session count. The idle sample lasts 100 ms.
 
 Memory cases use fresh processes with 16 sessions each. Linux RSS includes allocator and shared-page effects. `accounted_bytes()` counts selected native allocations, view replicas, frame buffers and active recording storage. It is not an RSS estimate. A stopped recording belongs to the caller.
 

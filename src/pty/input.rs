@@ -2,11 +2,15 @@ use super::Notification;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    ops::{Deref, DerefMut},
     os::{
         fd::{AsFd, BorrowedFd},
         unix::fs::FileExt,
     },
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 // Working chunk size, not a payload limit. Backlog lives in an unlinked file.
@@ -16,8 +20,6 @@ struct Queue {
     spool: File,
     read_offset: u64,
     write_offset: u64,
-    closed: bool,
-    error: Option<crate::Error>,
 }
 
 impl Queue {
@@ -48,15 +50,79 @@ impl Queue {
 
 struct Shared {
     queue: Mutex<Queue>,
+    error: Mutex<Option<crate::Error>>,
+    closed: AtomicBool,
+    waiting: AtomicBool,
     wake: Notification,
 }
 
+// Unlock before waking a consumer that could not acquire the spool. This also
+// covers failed submissions and prevents lost wakes during a streamed append.
+struct QueueGuard<'a> {
+    queue: Option<MutexGuard<'a, Queue>>,
+    shared: &'a Shared,
+}
+
+impl Deref for QueueGuard<'_> {
+    type Target = Queue;
+    fn deref(&self) -> &Queue {
+        self.queue.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for QueueGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Queue {
+        self.queue.as_mut().unwrap()
+    }
+}
+
+impl Drop for QueueGuard<'_> {
+    fn drop(&mut self) {
+        if self.shared.closed.load(Ordering::Acquire) {
+            let _ = self.queue.as_mut().unwrap().spool.set_len(0);
+        }
+        drop(self.queue.take());
+        if self.shared.waiting.swap(false, Ordering::AcqRel) {
+            self.shared.wake.notify();
+        }
+    }
+}
+
 impl Shared {
+    fn lock(&self) -> io::Result<QueueGuard<'_>> {
+        let queue = self
+            .queue
+            .lock()
+            .map_err(|_| io::Error::other("PTY is closed"))?;
+        Ok(QueueGuard {
+            queue: Some(queue),
+            shared: self,
+        })
+    }
+
+    #[cfg(feature = "shared-io")]
+    fn try_lock(&self) -> io::Result<QueueGuard<'_>> {
+        self.waiting.store(true, Ordering::Release);
+        match self.queue.try_lock() {
+            Ok(queue) => {
+                self.waiting.store(false, Ordering::Release);
+                Ok(QueueGuard {
+                    queue: Some(queue),
+                    shared: self,
+                })
+            }
+            Err(std::sync::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(std::sync::TryLockError::Poisoned(_)) => Err(io::Error::other("PTY is closed")),
+        }
+    }
+
     fn close(&self) {
-        let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
-        if !queue.closed {
-            queue.closed = true;
-            let _ = queue.spool.set_len(0);
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            // A streaming producer owns its guard until it returns. Its guard
+            // truncates the spool later; closure itself never waits for it.
+            if let Ok(queue) = self.queue.try_lock() {
+                let _ = queue.spool.set_len(0);
+            }
             self.wake.notify();
         }
     }
@@ -85,17 +151,18 @@ impl Input {
     /// Keep each submission atomic. The consumer cannot see a prefix on a
     /// reader, filesystem or notification failure.
     fn append(&self, write: impl FnOnce(&mut File) -> io::Result<u64>) -> io::Result<()> {
-        let mut queue = self
-            .shared
-            .queue
-            .lock()
-            .map_err(|_| io::Error::other("PTY is closed"))?;
-        if queue.closed {
+        let mut queue = self.shared.lock()?;
+        if self.shared.closed.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "PTY is closed"));
         }
+        // Compaction belongs to the submitting thread, not a shared I/O turn.
+        queue.reclaim_consumed()?;
         let start = queue.write_offset;
         queue.spool.seek(SeekFrom::Start(start))?;
         let result = write(&mut queue.spool).and_then(|count| {
+            if self.shared.closed.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "PTY is closed"));
+            }
             let end = start
                 .checked_add(count)
                 .ok_or_else(|| io::Error::other("PTY input offset overflow"))?;
@@ -114,12 +181,12 @@ impl Input {
     }
 
     pub(super) fn check_error(&self) -> crate::Result<()> {
-        let queue = self
+        let error = self
             .shared
-            .queue
+            .error
             .lock()
-            .map_err(|_| "PTY input queue lock failed")?;
-        match &queue.error {
+            .map_err(|_| "PTY input error lock failed")?;
+        match &*error {
             Some(error) => Err(error.clone()),
             None => Ok(()),
         }
@@ -137,25 +204,25 @@ pub(crate) struct Consumer {
 
 impl Consumer {
     pub(super) fn fail(&mut self, error: io::Error) {
-        let mut queue = self
+        *self
             .shared
-            .queue
+            .error
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        queue.error = Some(error.into());
-        queue.closed = true;
+            .unwrap_or_else(|error| error.into_inner()) = Some(error.into());
+        self.shared.close();
     }
 
     pub(crate) fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let mut queue = self
-            .shared
-            .queue
-            .lock()
-            .map_err(|_| io::Error::other("PTY is closed"))?;
-        if queue.closed {
+        if self.shared.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
-        queue.reclaim_consumed()?;
+        #[cfg(feature = "shared-io")]
+        let mut queue = self.shared.try_lock()?;
+        #[cfg(not(feature = "shared-io"))]
+        let mut queue = self.shared.lock()?;
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let available = queue.write_offset - queue.read_offset;
         if available == 0 {
             return Ok(None);
@@ -206,9 +273,10 @@ pub(crate) fn channel() -> io::Result<(Input, Consumer)> {
             spool,
             read_offset: 0,
             write_offset: 0,
-            closed: false,
-            error: None,
         }),
+        error: Mutex::new(None),
+        closed: AtomicBool::new(false),
+        waiting: AtomicBool::new(false),
         wake: Notification::new()?,
     });
     Ok((
@@ -243,7 +311,7 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         // End the first chunk in the middle of a streamed submission. The
-        // remaining tail must survive compaction and a subsequent append.
+        // remaining tail must survive a subsequent append.
         input
             .submit_reader(
                 &mut io::repeat(b'.')
@@ -256,8 +324,9 @@ mod tests {
         assert_eq!(bytes.len(), CHUNK_BYTES);
         assert!(bytes[5..].iter().all(|byte| *byte == b'.'));
         consumer.recycle(bytes);
+        input.submit(b"tail").unwrap();
         let bytes = consumer.next_chunk().unwrap().unwrap();
-        assert_eq!(&bytes, b"second");
+        assert_eq!(&bytes, b"secondtail");
         consumer.recycle(bytes);
         consumer.drain_notification().unwrap();
         {

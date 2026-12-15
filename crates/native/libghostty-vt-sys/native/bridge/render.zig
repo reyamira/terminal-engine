@@ -154,6 +154,23 @@ export fn gizmo_gpu_copy_search(self: *const producer.Context, destination: *pro
     replaceSearch(destination, if (self.gpu.search_matches) |m| m.matches else &.{}, if (self.gpu.search_selected_match) |m| m.match else null) catch |err| return egl.failure(err);
     return 0;
 }
+export fn gizmo_gpu_detach(self: *producer.Context) u32 {
+    producer.requireMutable(self) catch |err| return egl.failure(err);
+    runtime.enter(self.io.io());
+    defer runtime.leave();
+    replaceSearch(self, &.{}, null) catch |err| return egl.failure(err);
+    if (self.preedit) |p| p.deinit(alloc);
+    self.preedit = null;
+    for (self.highlights.items) |*h| h.deinit(alloc);
+    self.highlights.clearRetainingCapacity();
+    self.seen.clearRetainingCapacity();
+    self.saved.clearRetainingCapacity();
+    self.revision = null;
+    self.full_generation = null;
+    self.latest = .{};
+    self.local_dirty = true;
+    return 0;
+}
 
 export fn gizmo_terminal_mouse_motion_tracking(handle: terminal_c.Terminal, out: *bool) u32 {
     out.* = false;

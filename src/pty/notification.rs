@@ -43,7 +43,7 @@ impl Notification {
                         "PTY notification closed",
                     ));
                 }
-                Ok(_) => return Ok(()),
+                Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),

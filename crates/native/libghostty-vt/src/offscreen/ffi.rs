@@ -37,6 +37,7 @@ unsafe extern "C" {
     pub(super) fn gizmo_gpu_ime_rect(context: *mut c_void, state: crate::ffi::RenderState, out: *mut GpuImeRect, visible: *mut bool) -> u32;
     pub(super) fn gizmo_gpu_search(context: *mut c_void, terminal: crate::ffi::Terminal, search: crate::ffi::Search) -> u32;
     pub(super) fn gizmo_gpu_copy_search(context: *mut c_void, destination: *mut c_void) -> u32;
+    pub(super) fn gizmo_gpu_detach(context: *mut c_void) -> u32;
     pub(super) fn gizmo_gpu_error() -> *const c_char;
     pub(super) fn gizmo_gpu_info(context: *mut c_void) -> *const c_char;
     pub(super) fn gizmo_gpu_render(context: *mut c_void, terminal: crate::ffi::Terminal, snapshot: crate::ffi::RenderState, blink: bool, frame: *mut GpuFrameInfo) -> u32;

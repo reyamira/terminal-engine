@@ -1,8 +1,10 @@
+#[cfg(not(feature = "shared-io"))]
+use super::worker;
 use super::{
     Pty, input,
     lifecycle::{self, signal_session},
     notification::Notification,
-    output, worker,
+    output,
 };
 use nix::{
     errno::Errno,
@@ -192,10 +194,13 @@ fn spawn_command(
     let exit = Arc::new(AtomicI32::new(-1));
     let io_stop = stop.clone();
     let reads = output.clone();
-    let io_worker = match thread::Builder::new()
+    #[cfg(not(feature = "shared-io"))]
+    let io_start = thread::Builder::new()
         .name("terminal-engine-pty-io".into())
-        .spawn(move || worker::io_loop(io_master, writes, reads, io_stop))
-    {
+        .spawn(move || worker::io_loop(io_master, writes, reads, io_stop));
+    #[cfg(feature = "shared-io")]
+    let io_start = super::shared::start(io_master, writes, reads, io_stop);
+    let io_worker = match io_start {
         Ok(worker) => worker,
         Err(error) => {
             if unreaped {

@@ -274,10 +274,14 @@ impl Session {
     /// Earliest scheduled cursor or Kitty animation wake. PTY output wakes
     /// remain the engine's responsibility; this method does not poll a PTY.
     pub fn gpu_deadline(&self, gpu: &GpuRenderer) -> Option<Instant> {
-        let animation = self.next_deadline();
-        match (animation, gpu.next_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        gpu_deadline(self.next_deadline(), gpu)
+    }
+}
+
+#[cfg(feature = "gpu-experiment")]
+pub(super) fn gpu_deadline(animation: Option<Instant>, gpu: &GpuRenderer) -> Option<Instant> {
+    match (animation, gpu.next_deadline()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }

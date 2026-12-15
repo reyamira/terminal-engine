@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "gpu-experiment")]
+mod gpu;
 mod replica;
 mod review;
 
@@ -34,6 +36,9 @@ pub(crate) use replica::ViewFeed;
 /// Frames borrow view-owned storage, not the replica. Holding a frame therefore
 /// does not prevent the source from accepting output. The last state remains
 /// readable after the source is dropped; use `bind` to observe another session.
+///
+/// Under `gpu-experiment`, use one GPU renderer per view. Its font and appearance
+/// stay independent; the source remains responsible for the terminal grid size.
 pub struct View {
     id: SessionId,
     source: SessionId,
@@ -45,6 +50,7 @@ pub struct View {
     revision_offset: u64,
     renderer: vt::Renderer,
     captured_revision: Option<u64>,
+    animation_revision: Option<u64>,
     overscan: (u16, u16),
     alternate_screen: bool,
     clock: Instant,
@@ -76,6 +82,7 @@ impl View {
             revision_offset: 0,
             renderer,
             captured_revision: None,
+            animation_revision: None,
             overscan: (0, 0),
             alternate_screen,
             clock: session.clock,
@@ -254,16 +261,9 @@ impl View {
     }
 
     pub fn frame_with_options(&mut self, options: FrameOptions) -> Result<&Frame> {
+        self.advance_animation()?;
         let mut replica = self.replica.borrow_mut();
         replica.check()?;
-        let now = self.clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        let animation = self.animation_due.is_some_and(|due| now >= due);
-        if animation || self.captured_revision != Some(replica.revision) {
-            self.animation_due = replica.terminal.kitty_graphics()?.tick_animation(now)?;
-            if animation {
-                replica.changed();
-            }
-        }
         let overscan = (options.overscan_above, options.overscan_below);
         let capture_changed = self.overscan != overscan;
         if self.captured_revision != Some(replica.revision) || capture_changed {
@@ -303,6 +303,22 @@ impl View {
             self.captured_revision = Some(replica.revision);
         }
         Ok(&self.renderer.frame)
+    }
+
+    fn advance_animation(&mut self) -> Result<()> {
+        let mut replica = self.replica.borrow_mut();
+        replica.check()?;
+        let now = self.clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let animation = self.animation_due.is_some_and(|due| now >= due);
+        if animation || self.animation_revision != Some(replica.revision) {
+            self.animation_due = replica.terminal.kitty_graphics()?.tick_animation(now)?;
+            if animation {
+                // Animation is not user activity and must not restart cursor blink.
+                replica.revision = replica.revision.wrapping_add(1);
+            }
+            self.animation_revision = Some(replica.revision);
+        }
+        Ok(())
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
