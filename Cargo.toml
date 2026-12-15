@@ -114,6 +114,16 @@ path = "examples/gpu_compare/main.rs"
 required-features = ["headless", "render-gpu", "gpu-experiment", "vulkan-interop"]
 
 [[example]]
+name = "gpu_images"
+path = "examples/gpu_images/main.rs"
+required-features = ["headless", "render-gpu", "gpu-experiment", "vulkan-interop"]
+
+[[example]]
+name = "gpu_parity"
+path = "examples/gpu_parity/main.rs"
+required-features = ["headless", "render-gpu", "gpu-experiment", "vulkan-interop"]
+
+[[example]]
 name = "gpu_managed"
 path = "examples/gpu_managed/main.rs"
 required-features = ["render-gpu", "vulkan-interop"]

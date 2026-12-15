@@ -1,0 +1,220 @@
+use super::{Args, COLUMNS, ROWS, Result};
+use terminal_engine::{
+    EglDevice, GpuAppearance, GpuColor, GpuRenderer, Session,
+    dmabuf::vulkan,
+    headless::{Appearance, CellColor, RenderOptions},
+    rendering::{RenderPolicy, Renderer},
+    wgpu_renderer::GpuResources,
+};
+
+pub enum Backend {
+    Egl {
+        renderer: GpuRenderer,
+        device: EglDevice,
+        generation: u64,
+        identity: String,
+    },
+    Wgpu {
+        renderer: Renderer,
+        resources: GpuResources,
+        identity: String,
+    },
+    Cpu(Renderer),
+}
+
+pub fn options(args: &Args, appearance: Appearance) -> RenderOptions {
+    let cell = args.cell.expect("parent supplies measured metrics");
+    RenderOptions {
+        font_family: args.family.clone(),
+        font_size: args.points * 96.0 / 72.0,
+        cell_width: cell.0,
+        cell_height: cell.1,
+        baseline: args.baseline,
+        padding: 0,
+        appearance,
+        ..Default::default()
+    }
+}
+
+impl Backend {
+    pub fn new(args: &Args, name: &str) -> Result<Self> {
+        Ok(match name {
+            "egl" => {
+                let device = EglDevice::new(args.node.to_str().ok_or("DRM path is not UTF-8")?)?;
+                // SAFETY: this thread owns the EGL host until after the renderer closes.
+                let renderer =
+                    unsafe { GpuRenderer::from_egl(&args.family, args.points, device.handles())? };
+                let identity = renderer.graphics_info()?.to_string();
+                if ["llvmpipe", "softpipe", "swrast"]
+                    .iter()
+                    .any(|name| identity.to_lowercase().contains(name))
+                {
+                    return Err("EGL reference must use real GPU hardware".into());
+                }
+                Self::Egl {
+                    renderer,
+                    device,
+                    generation: 0,
+                    identity,
+                }
+            }
+            "wgpu" => pollster::block_on(async {
+                let adapter = vulkan::adapter(&args.node).await?;
+                let info = adapter.get_info();
+                let identity = format!(
+                    "{} {:?} vendor={:#x} device={:#x} driver={} {}",
+                    info.name,
+                    info.backend,
+                    info.vendor,
+                    info.device,
+                    info.driver,
+                    info.driver_info
+                );
+                let (device, queue) = adapter
+                    .request_device(&GpuResources::recommended_device_descriptor())
+                    .await?;
+                let resources = GpuResources::new(&device, &queue);
+                let renderer = Renderer::new_with_gpu(
+                    RenderPolicy::Gpu,
+                    terminal_engine::rendering::RenderOptions {
+                        cpu: options(args, Appearance::default()),
+                        ..Default::default()
+                    },
+                    &resources,
+                )?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Self::Wgpu {
+                    renderer,
+                    resources,
+                    identity,
+                })
+            })?,
+            "cpu" => Self::Cpu(Renderer::new(
+                RenderPolicy::Cpu,
+                terminal_engine::rendering::RenderOptions {
+                    cpu: options(args, Appearance::default()),
+                    ..Default::default()
+                },
+            )?),
+            _ => return Err("unknown backend".into()),
+        })
+    }
+
+    pub fn metrics(&self, args: &Args) -> Result<((u32, u32), f32)> {
+        Ok(match self {
+            Self::Egl { renderer, .. } => {
+                let m = renderer.metrics();
+                ((m.width, m.height), renderer.baseline()? as f32)
+            }
+            _ => (args.cell.ok_or("missing EGL cell size")?, args.baseline),
+        })
+    }
+
+    pub fn identity(&self) -> &str {
+        match self {
+            Self::Egl { identity, .. } | Self::Wgpu { identity, .. } => identity,
+            Self::Cpu(_) => "tiny-skia / cosmic-text",
+        }
+    }
+
+    pub fn configure(&mut self, args: &Args, appearance: Appearance) -> Result<()> {
+        let render = terminal_engine::rendering::RenderOptions {
+            cpu: options(args, appearance),
+            ..Default::default()
+        };
+        match self {
+            Self::Egl { renderer, .. } => {
+                let color = |value| match value {
+                    CellColor::Rgb(r, g, b) => GpuColor::Rgb(r, g, b),
+                    CellColor::CellForeground => GpuColor::CellForeground,
+                    CellColor::CellBackground => GpuColor::CellBackground,
+                };
+                renderer.set_appearance(&GpuAppearance {
+                    background_opacity: appearance.background_opacity,
+                    background_opacity_cells: appearance.background_opacity_cells,
+                    cursor_opacity: appearance.cursor_opacity,
+                    minimum_contrast: appearance.minimum_contrast,
+                    selection_foreground: appearance.selection_foreground.map(color),
+                    selection_background: appearance.selection_background.map(color),
+                    search_foreground: appearance.search_foreground.map(color),
+                    search_background: appearance.search_background.map(color),
+                    search_selected_foreground: appearance.search_selected_foreground.map(color),
+                    search_selected_background: appearance.search_selected_background.map(color),
+                })?;
+            }
+            Self::Wgpu {
+                renderer,
+                resources,
+                ..
+            } => *renderer = Renderer::new_with_gpu(RenderPolicy::Gpu, render, resources)?,
+            Self::Cpu(renderer) => *renderer = Renderer::new(RenderPolicy::Cpu, render)?,
+        }
+        Ok(())
+    }
+
+    pub fn capture(&mut self, session: &mut Session, cell: (u32, u32)) -> Result<Vec<u8>> {
+        match self {
+            Self::Egl {
+                renderer,
+                generation,
+                ..
+            } => {
+                if let Some(frame) = session.render_gpu(renderer)? {
+                    let next = frame.info().generation;
+                    if next <= *generation {
+                        return Err("EGL leased a stale generation".into());
+                    }
+                    *generation = next;
+                    frame.release()?;
+                }
+                let pixels = renderer.readback()?;
+                if (pixels.width, pixels.height) != (COLUMNS * cell.0, ROWS * cell.1) {
+                    return Err("EGL dimensions changed".into());
+                }
+                let mut output = Vec::with_capacity(pixels.data.len());
+                for row in pixels.data.chunks_exact(pixels.width as usize * 4).rev() {
+                    for pixel in row.chunks_exact(4) {
+                        let alpha = u32::from(pixel[3]);
+                        for &channel in &pixel[..3] {
+                            output.push(if alpha == 0 {
+                                0
+                            } else {
+                                ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
+                            });
+                        }
+                        output.push(pixel[3]);
+                    }
+                }
+                Ok(output)
+            }
+            Self::Wgpu { renderer, .. } | Self::Cpu(renderer) => {
+                let image = renderer.render_rgba(session)?;
+                if (image.width(), image.height()) != (COLUMNS * cell.0, ROWS * cell.1) {
+                    return Err("portable dimensions changed".into());
+                }
+                Ok(image.rgba().to_vec())
+            }
+        }
+    }
+
+    pub fn detach(&mut self) -> Result<()> {
+        if let Self::Egl { renderer, .. } = self {
+            renderer.detach()?;
+        }
+        Ok(())
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        if let Self::Egl {
+            renderer, device, ..
+        } = self
+        {
+            let stats = renderer.stats()?;
+            if stats.failures != 0 || stats.leases != stats.releases {
+                return Err(format!("EGL lease failure: {stats:?}").into());
+            }
+            renderer.close()?;
+            device.close()?;
+        }
+        Ok(())
+    }
+}

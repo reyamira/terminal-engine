@@ -98,6 +98,12 @@ pub(crate) fn sprite_rectangles(
     }
 }
 
+// The sprite puts half the bar left of the cell. Keep this overhang in
+// cached coordinates and restore it at paint time, except at the viewport edge.
+pub(super) fn bar_overhang(metrics: &Metrics) -> u32 {
+    metrics.cursor_thickness.div_ceil(2)
+}
+
 fn cached(codepoint: u32, metrics: &Metrics) -> Rc<[Rectangle]> {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -136,8 +142,16 @@ fn cached(codepoint: u32, metrics: &Metrics) -> Rc<[Rectangle]> {
                 // Tiny cells cannot contain two separated strokes or a wave.
                 cp = Sprite::Underline.codepoint();
             }
-            let glyph = qwertty_term_sprite::render(cp, &metrics)
+            let bar = cp == Sprite::CursorBar.codepoint();
+            if bar {
+                // The sprite canvas reserves a quarter-cell of horizontal padding.
+                metrics.cell_width = width.max(4 * bar_overhang(&metrics));
+            }
+            let mut glyph = qwertty_term_sprite::render(cp, &metrics)
                 .expect("only supported sprite codepoints reach the geometry cache");
+            if bar {
+                glyph.offset_x += bar_overhang(&metrics) as i32;
+            }
             raster_rectangles(&glyph, width, height).into()
         };
         // Keep reuse bounded when applications change cell metrics repeatedly.

@@ -114,6 +114,11 @@ impl CursorRenderState {
             });
             return Ok(());
         }
+        let x = if self.shape == Some(CursorShape::Bar) {
+            (x - super::grid::bar_overhang(&resources.grid_metrics) as f32).max(0.0)
+        } else {
+            x
+        };
         let mut error = None;
         self.rectangles(&resources.grid_metrics, width, |dx, dy, w, h, coverage| {
             if error.is_some() {

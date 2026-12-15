@@ -296,6 +296,10 @@ fn cursor_cache_respects_thickness_and_height() {
     let mut metrics = Metrics::simple(10, 24);
     metrics.cursor_thickness = 1;
     let thin = raster(&metrics);
+    assert!(
+        thin.chunks_exact(10)
+            .all(|row| row[0] == 255 && row[1..].iter().all(|&a| a == 0))
+    );
     metrics.cursor_thickness = 3;
     let thick = raster(&metrics);
     assert_ne!(thin, thick);

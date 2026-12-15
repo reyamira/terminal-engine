@@ -339,6 +339,18 @@ Use `--batch-size N` to compare other sizes on your device.
 It reads back the final targets outside the timed region. These measurements
 exclude window scheduling, display refresh and scanout.
 
+For image-heavy workloads, run
+`cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_images -- --output target/gpu-images`.
+This compares overlapping placements, sparse updates, movement and replacement
+with two generated RGBA images. The report separates terminal input from rendering
+and GPU completion. Pixel checks and readback run outside the timed region.
+
+For visual comparisons, run
+`cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_parity -- --output target/gpu-parity`.
+Compare the native EGL, WGPU and CPU PNGs and inspect `metrics.json` by region.
+The checks distinguish missing or stale content from differences in color and
+rasterization. A successful run does not mean the images are identical.
+
 To compare 64 visible terminals with one visible terminal on Linux, run
 `cargo run --release --locked --no-default-features --features render-gpu,vulkan-interop --example gpu_managed`.
 All 64 sessions receive output in both cases. The example checks restored
