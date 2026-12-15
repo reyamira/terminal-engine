@@ -173,12 +173,14 @@ impl Backend {
                 let mut output = Vec::with_capacity(pixels.data.len());
                 for row in pixels.data.chunks_exact(pixels.width as usize * 4).rev() {
                     for pixel in row.chunks_exact(4) {
-                        let alpha = u32::from(pixel[3]);
+                        // GL encodes premultiplied linear RGB in its sRGB target.
+                        // Remove alpha in linear space, not from encoded bytes.
+                        let alpha = f32::from(pixel[3]) / 255.0;
                         for &channel in &pixel[..3] {
-                            output.push(if alpha == 0 {
+                            output.push(if alpha == 0.0 {
                                 0
                             } else {
-                                ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
+                                fast_srgb8::f32_to_srgb8(fast_srgb8::srgb8_to_f32(channel) / alpha)
                             });
                         }
                         output.push(pixel[3]);

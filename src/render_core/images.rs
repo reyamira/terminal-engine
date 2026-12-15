@@ -269,26 +269,26 @@ fn backgrounds(
 }
 
 fn fill_background(target: &mut Pixmap, bg: &Background, cw: u32, ch: u32) {
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(
+    let color = [
         (bg.color >> 16) as u8,
         (bg.color >> 8) as u8,
         bg.color as u8,
-        bg.opacity,
-    );
-    paint.anti_alias = false;
-    target.fill_rect(
-        tiny_skia::Rect::from_xywh(
-            (bg.column * cw) as f32,
-            (bg.row * ch) as f32,
-            (bg.columns * cw) as f32,
-            ch as f32,
-        )
-        .unwrap(),
-        &paint,
-        tiny_skia::Transform::identity(),
-        None,
-    );
+    ];
+    let linear = color.map(fast_srgb8::srgb8_to_f32);
+    let alpha = f32::from(bg.opacity) / 255.0;
+    let stride = target.width() as usize * 4;
+    for y in bg.row * ch..(bg.row + 1) * ch {
+        let start = y as usize * stride + (bg.column * cw) as usize * 4;
+        let end = start + (bg.columns * cw) as usize * 4;
+        for pixel in target.data_mut()[start..end].chunks_exact_mut(4) {
+            if bg.opacity == 255 {
+                pixel[..3].copy_from_slice(&color);
+                pixel[3] = 255;
+            } else {
+                super::appearance::blend_pixel(pixel, linear, alpha);
+            }
+        }
+    }
 }
 
 fn composite(

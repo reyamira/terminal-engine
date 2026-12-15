@@ -1,0 +1,106 @@
+use super::{GpuRenderer, GpuResources, Result};
+use std::rc::Rc;
+
+impl GpuRenderer {
+    /// Rebuild on an application-owned replacement device, without reading GPU memory.
+    ///
+    /// The next source redraws the output. External targets and presentation receipts
+    /// belong to the old device and are discarded. Bind a new external target after
+    /// recovery. Font, cursor, search, IME, background and shader policies survive.
+    /// Failure leaves this renderer unchanged. The host owns adapter/device selection.
+    pub async fn recover(&mut self, resources: &GpuResources) -> Result<()> {
+        self.resources.ensure_unbatched()?;
+        let mut replacement = self.recovery_renderer(resources).await?;
+        replacement.take_scene_from(self);
+        *self = replacement;
+        Ok(())
+    }
+
+    pub(super) async fn recovery_renderer(&self, resources: &GpuResources) -> Result<Self> {
+        resources.ensure_unbatched()?;
+        let mut replacement = resources.renderer(self.scene.options.clone())?;
+        replacement.restore_effects_from(self).await?;
+        Ok(replacement)
+    }
+
+    pub(super) fn take_scene_from(&mut self, previous: &mut Self) {
+        std::mem::swap(&mut self.scene, &mut previous.scene);
+        self.scene.resources = self.text_group.borrow().text.clone();
+        self.invalidate();
+    }
+}
+
+impl Drop for GpuRenderer {
+    fn drop(&mut self) {
+        // A weak pool key must not retain font bytes after its final renderer.
+        // The renderer's own text-group handle is still alive during Drop.
+        if let Ok(mut shared) = self.resources.0.try_borrow_mut() {
+            shared.text_groups.retain(|(_, _, group)| {
+                group.strong_count() != 0
+                    && !(group.as_ptr() == Rc::as_ptr(&self.text_group)
+                        && group.strong_count() == 1)
+            });
+            shared.native_images.trim_caches();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Session, SessionOptions,
+        wgpu_renderer::{
+            PostprocessShader, Readback, RenderOptions, TARGET_USAGE, resources::FORMAT,
+        },
+    };
+
+    #[test]
+    fn recovery_rebuilds_shaders_and_releases_external_target() -> Result<()> {
+        let (device, queue) = super::super::tests::native_device()?;
+        let resources = GpuResources::new(&device, &queue);
+        let mut renderer = resources.renderer(RenderOptions {
+            show_cursor: false,
+            ..Default::default()
+        })?;
+        pollster::block_on(renderer.set_postprocess_shaders(&[PostprocessShader::new(
+            "fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(color.b, color.r, color.g, color.a); }",
+        )]))?;
+        let mut session = Session::replay(SessionOptions {
+            columns: 3,
+            rows: 2,
+            ..Default::default()
+        })?;
+        session.feed(b"\x1b[41m\x1b[2J\x1b[HABC")?;
+        renderer.render(&mut session)?;
+        let width = renderer.native_texture().width();
+        let height = renderer.native_texture().height();
+        renderer.set_target(super::super::tests::target(
+            &device,
+            width,
+            height,
+            FORMAT,
+            TARGET_USAGE,
+        ))?;
+        renderer.render(&mut session)?;
+        let expected = Readback::new(&device, width, height)?.read(
+            &device,
+            &queue,
+            renderer.native_texture(),
+        )?;
+        let (next_device, next_queue) = super::super::tests::native_device()?;
+        let replacement = GpuResources::new(&next_device, &next_queue);
+        device.destroy();
+        pollster::block_on(renderer.recover(&replacement))?;
+        assert_eq!(renderer.memory_usage().external_texture_bytes, 0);
+        renderer.render(&mut session)?;
+        let actual = Readback::new(&next_device, width, height)?.read(
+            &next_device,
+            &next_queue,
+            renderer.native_texture(),
+        )?;
+        assert_eq!(actual, expected);
+        assert!(resources.0.borrow().text_groups.is_empty());
+        Ok(())
+    }
+}

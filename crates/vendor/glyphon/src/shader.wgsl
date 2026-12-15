@@ -6,6 +6,7 @@ struct VertexInput {
     @location(3) color: u32,
     @location(4) content_type_with_srgb: u32,
     @location(5) depth: f32,
+    @location(6) background_luminance: f32,
 }
 
 struct VertexOutput {
@@ -13,6 +14,7 @@ struct VertexOutput {
     @location(0) color: vec4<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) content_type: u32,
+    @location(3) @interpolate(flat) background_luminance: f32,
 };
 
 struct Params {
@@ -38,6 +40,11 @@ fn srgb_to_linear(c: f32) -> f32 {
     } else {
         return pow((c + 0.055) / 1.055, 2.4);
     }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 { return c * 12.92; }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
 
 @vertex
@@ -105,7 +112,7 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
     }
 
     // Avoid a function-local struct with explicit layout in SPIR-V 1.5+.
-    return VertexOutput(position, vertex_color, vec2<f32>(uv) / vec2<f32>(dim), content_type);
+    return VertexOutput(position, vertex_color, vec2<f32>(uv) / vec2<f32>(dim), content_type, in_vert.background_luminance);
 }
 
 @fragment
@@ -115,7 +122,14 @@ fn fs_main(in_frag: VertexOutput) -> @location(0) vec4<f32> {
             return textureSampleLevel(color_atlas_texture, atlas_sampler, in_frag.uv, 0.0);
         }
         case 1u: {
-            return vec4<f32>(in_frag.color.rgb, in_frag.color.a * textureSampleLevel(mask_atlas_texture, atlas_sampler, in_frag.uv, 0.0).x);
+            var coverage = textureSampleLevel(mask_atlas_texture, atlas_sampler, in_frag.uv, 0.0).x;
+            let foreground = dot(in_frag.color.rgb * in_frag.color.a, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let background = in_frag.background_luminance;
+            if background >= 0.0 && abs(foreground - background) > 0.001 {
+                let blended = srgb_to_linear(linear_to_srgb(foreground) * coverage + linear_to_srgb(background) * (1.0 - coverage));
+                coverage = clamp((blended - background) / (foreground - background), 0.0, 1.0);
+            }
+            return vec4<f32>(in_frag.color.rgb, in_frag.color.a * coverage);
         }
         default: {
             return vec4<f32>(0.0);

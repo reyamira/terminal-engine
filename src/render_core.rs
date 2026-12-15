@@ -12,12 +12,13 @@ pub(crate) mod search;
 mod shaping;
 mod source;
 pub(crate) mod sync;
+mod text_raster;
 
 pub use appearance::{Appearance, CellColor};
 pub use background::*;
 pub use cursor::{CursorRenderState, CursorShape};
 pub use ime::ImeRect;
-pub use options::RenderOptions;
+pub use options::{EmojiPresentation, RenderOptions, ShapingBoundary, Typography};
 pub(crate) use scene::{Rectangle, Scene};
 pub(crate) use shaping::{SharedText, TextResources};
 pub use source::Source;

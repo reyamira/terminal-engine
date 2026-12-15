@@ -12,13 +12,14 @@ mod images;
 mod managed;
 mod present;
 mod readback;
+mod recovery;
 mod resources;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use crate::render_core::{
-    Appearance, CellColor, CursorRenderState, CursorShape, ImeRect, RenderOptions, Source,
-    SynchronizedOutputState, background::*,
+    Appearance, CellColor, CursorRenderState, CursorShape, EmojiPresentation, ImeRect,
+    RenderOptions, ShapingBoundary, Source, SynchronizedOutputState, Typography, background::*,
 };
 pub use batch::GpuBatch;
 pub use budget::GpuMemoryUsage;
@@ -32,7 +33,7 @@ pub use wgpu;
 use crate::render_core::{Rectangle, Scene, TextResources, rgb};
 use crate::{Error, ErrorKind, Result};
 use glyphon::{Resolution, TextArea, TextBounds, TextRenderer, Viewport};
-use resources::{FORMAT, Resources, TextGroup, Vertex, texture, validate_texture};
+use resources::{FORMAT, PAINT_FORMAT, Resources, TextGroup, Vertex, texture, validate_texture};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 fn invalid(message: &str) -> Error {
@@ -58,6 +59,8 @@ pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     texture: wgpu::Texture,
+    paint_texture: wgpu::Texture,
+    paint_binding: wgpu::BindGroup,
     view: wgpu::TextureView,
     presentation_bindings: RefCell<HashMap<wgpu::TextureFormat, wgpu::BindGroup>>,
     external_target: bool,
@@ -71,6 +74,7 @@ pub struct GpuRenderer {
     vertex_capacity: u64,
     clear_target: bool,
     previous_output: Option<wgpu::Texture>,
+    previous_output_external: bool,
     presentation_damage: damage::DamageState,
     text_epoch: u64,
 }
@@ -93,7 +97,13 @@ impl GpuRenderer {
             "terminal output",
             TARGET_USAGE,
         );
-        let view = target.create_view(&Default::default());
+        let (paint_texture, view, paint_binding) = Self::paint_target(
+            &shared.device,
+            &target,
+            false,
+            options.appearance.background_alpha(),
+            &shared.resolve,
+        );
         // Image layers are allocated only when the scene actually contains them.
         let mut viewport = Viewport::new(&shared.device, &shared.cache);
         viewport.update(&shared.queue, Resolution { width, height });
@@ -112,6 +122,8 @@ impl GpuRenderer {
             device: shared.device.clone(),
             queue: shared.queue.clone(),
             texture: target,
+            paint_texture,
+            paint_binding,
             view,
             presentation_bindings: RefCell::new(HashMap::new()),
             external_target: false,
@@ -125,6 +137,7 @@ impl GpuRenderer {
             vertex_capacity,
             clear_target: true,
             previous_output: None,
+            previous_output_external: false,
             presentation_damage: damage::DamageState::default(),
             text_epoch: 0,
         })
@@ -202,9 +215,16 @@ impl GpuRenderer {
         // this target switch. Keep that frame until we know whether to copy it.
         if !self.clear_target {
             self.previous_output = Some(self.texture.clone());
+            self.previous_output_external = self.external_target;
         }
         self.texture = target;
-        self.view = self.texture.create_view(&Default::default());
+        (self.paint_texture, self.view, self.paint_binding) = Self::paint_target(
+            &self.device,
+            &self.texture,
+            external,
+            self.scene.options.appearance.background_alpha(),
+            &self.resources.0.borrow().resolve,
+        );
         self.presentation_bindings.get_mut().clear();
         self.external_target = external;
         self.scene.invalidate();
@@ -282,6 +302,64 @@ impl GpuRenderer {
         Ok(())
     }
 
+    fn paint_target(
+        device: &wgpu::Device,
+        output: &wgpu::Texture,
+        external: bool,
+        alpha: u8,
+        resolve: &wgpu::RenderPipeline,
+    ) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
+        // Opaque output needs no alpha resolve and can paint through an sRGB view.
+        let paint = if !external && alpha == 255 {
+            output.clone()
+        } else {
+            texture(
+                device,
+                output.width(),
+                output.height(),
+                "terminal linear paint",
+                TARGET_USAGE,
+            )
+        };
+        let view = paint.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(PAINT_FORMAT),
+            ..Default::default()
+        });
+        let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terminal alpha resolve"),
+            layout: &resolve.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        (paint, view, binding)
+    }
+
+    fn resolve_paint(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.paint_texture == self.texture {
+            return;
+        }
+        let output = self.texture.create_view(&Default::default());
+        let shared = self.resources.0.borrow();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("terminal alpha resolve"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &output,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&shared.resolve);
+        pass.set_bind_group(0, &self.paint_binding, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     fn clear(&self, encoder: &mut wgpu::CommandEncoder, background: u32) {
         let color = rgb(background);
         let alpha = f64::from(self.scene.options.appearance.background_alpha()) / 255.0;
@@ -293,9 +371,9 @@ impl GpuRenderer {
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(color.r()) * alpha / 255.0,
-                        g: f64::from(color.g()) * alpha / 255.0,
-                        b: f64::from(color.b()) * alpha / 255.0,
+                        r: f64::from(fast_srgb8::srgb8_to_f32(color.r())) * alpha,
+                        g: f64::from(fast_srgb8::srgb8_to_f32(color.g())) * alpha,
+                        b: f64::from(fast_srgb8::srgb8_to_f32(color.b())) * alpha,
                         a: alpha,
                     }),
                     store: wgpu::StoreOp::Store,
@@ -380,7 +458,13 @@ impl GpuRenderer {
             && (self.texture.width() != width || self.texture.height() != height)
         {
             self.texture = texture(&self.device, width, height, "terminal output", TARGET_USAGE);
-            self.view = self.texture.create_view(&Default::default());
+            (self.paint_texture, self.view, self.paint_binding) = Self::paint_target(
+                &self.device,
+                &self.texture,
+                false,
+                self.scene.options.appearance.background_alpha(),
+                &self.resources.0.borrow().resolve,
+            );
             self.presentation_bindings.get_mut().clear();
             self.clear_target = true;
         }
@@ -396,6 +480,7 @@ impl GpuRenderer {
                 }
             } else {
                 self.clear(encoder, frame.background);
+                self.resolve_paint(encoder);
             }
             self.presentation_damage.record(
                 width,
@@ -475,6 +560,7 @@ impl GpuRenderer {
                             text.opacity,
                         ),
                         custom_glyphs: text.buffer.custom.get().unwrap(),
+                        background_luminance: text.background_luminance,
                     }),
                 swash,
                 |request| Some(rasters[request.id as usize].clone()),
@@ -579,6 +665,7 @@ impl GpuRenderer {
             pass.draw(background_end..decoration_end, 0..1);
         }
         self.encode_native_images(encoder, images::Layer::AboveText)?;
+        self.resolve_paint(encoder);
         self.encode_effects(encoder)?;
         self.presentation_damage.record(
             width,

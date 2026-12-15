@@ -23,10 +23,10 @@ transport-experiment = ["pty", "dep:mio"]
 png = ["session", "libghostty-vt/auto-png"]
 schema = ["dep:schemars"]
 accessibility = ["session", "dep:accesskit"]
-render-core = ["session", "dep:cosmic-text", "dep:tiny-skia", "dep:qwertty-term-sprite", "dep:fast-srgb8"]
+render-core = ["session", "dep:cosmic-text", "dep:swash", "dep:tiny-skia", "dep:qwertty-term-sprite", "dep:fast-srgb8"]
 headless = ["render-core"]
 render-cpu = ["headless"]
-render-gpu = ["render-core", "dep:glyphon", "dep:wgpu", "dep:bytemuck"]
+render-gpu = ["render-core", "dep:glyphon", "dep:wgpu", "dep:bytemuck", "dep:sha2"]
 automation = ["session", "dep:similar"]
 recording = ["session", "dep:asciicast-rs"]
 recognition = ["session", "dep:regex", "dep:linkify"]
@@ -37,6 +37,7 @@ vulkan-interop = ["dep:render-interop", "dep:libc"]
 [dependencies]
 accesskit = { version = "0.25.2", optional = true }
 cosmic-text = { version = "0.19", optional = true }
+swash = { version = "0.2.11", optional = true }
 fast-srgb8 = { version = "1", optional = true }
 tiny-skia = { version = "0.12", optional = true }
 qwertty-term-sprite = { version = "0.4", optional = true }

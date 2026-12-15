@@ -211,6 +211,7 @@ impl TextRenderer {
                         line_y: 0.0,
                         scale_factor: text_area.scale,
                         color,
+                        background_luminance: text_area.background_luminance,
                         metadata: glyph.metadata,
                         cache_key,
                     },
@@ -281,6 +282,7 @@ impl TextRenderer {
                             y: physical_glyph.y,
                             line_y: run.line_y,
                             color,
+                            background_luminance: text_area.background_luminance,
                             metadata: glyph.metadata,
                             cache_key: GlyphonCacheKey::Text(physical_glyph.cache_key),
                             scale_factor: text_area.scale,
@@ -430,6 +432,7 @@ struct GlyphMetadata {
     line_y: f32,
     scale_factor: f32,
     color: Color,
+    background_luminance: f32,
     metadata: usize,
     cache_key: GlyphonCacheKey,
 }
@@ -635,5 +638,6 @@ where
             } as u16,
         ],
         depth,
+        background_luminance: metadata.background_luminance,
     }))
 }

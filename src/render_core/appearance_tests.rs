@@ -275,9 +275,15 @@ fn pixel(pixels: &[u8], x: usize) -> &[u8] {
 
 fn assert_appearance_pixels(pixels: &[u8]) {
     let faint = pixel(pixels, 1);
-    assert!(faint[0].abs_diff(128) <= 1, "faint foreground: {faint:?}");
+    assert!(
+        faint[0].abs_diff(188) <= 1,
+        "linear faint foreground: {faint:?}"
+    );
     assert_eq!(faint[1], 0);
-    assert!(faint[2].abs_diff(127) <= 1, "faint background: {faint:?}");
+    assert!(
+        faint[2].abs_diff(187) <= 1,
+        "linear faint background: {faint:?}"
+    );
     assert_eq!(faint[3], 255);
     assert_eq!(pixel(pixels, 5)[3], 64, "default background opacity");
     assert_eq!(pixel(pixels, 9), [0x33, 0x66, 0x99, 255]);

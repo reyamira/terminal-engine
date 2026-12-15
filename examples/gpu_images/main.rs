@@ -151,6 +151,8 @@ struct Measurement {
     layers: usize,
     encoded_input_bytes_per_frame: [usize; 2],
     parsing: Timing,
+    encode_through_submission: Summary,
+    gpu_commands: Option<Summary>,
     render_present_gpu_complete: Timing,
     total: Timing,
     memory_after_completion: memory::Memory,
@@ -207,7 +209,7 @@ fn child(args: &Args, name: &str) -> Result<()> {
     };
     for case in workload::CASES {
         session.feed(fixture.setup(case).as_bytes())?;
-        backend.frame(&mut view)?;
+        backend.frame(&mut view, None)?;
         let updates = [fixture.update(case, 0), fixture.update(case, 1)];
         let mut references = Vec::new();
         let mut previous: Option<Vec<u8>> = None;
@@ -215,7 +217,7 @@ fn child(args: &Args, name: &str) -> Result<()> {
         // Both variants must produce correct, different output before measuring.
         for variant in 0..2 {
             session.feed(updates[variant].as_bytes())?;
-            backend.frame(&mut view)?;
+            backend.frame(&mut view, None)?;
             let rgba = backend.read()?;
             references.push(fixture.verify(
                 &rgba,
@@ -244,6 +246,7 @@ fn child(args: &Args, name: &str) -> Result<()> {
         }
         let mut parsing = Samples::default();
         let mut rendering = Samples::default();
+        let mut submissions = Vec::with_capacity(args.frames);
         let mut total = Samples::default();
         // Preflight ends at variant 1; begin with variant 0 so every frame changes.
         for index in 0..args.warmup + args.frames {
@@ -255,11 +258,12 @@ fn child(args: &Args, name: &str) -> Result<()> {
             let parse_cpu = cpu_seconds()? - cpu_start;
             let render_cpu_start = cpu_seconds()?;
             let render_start = Instant::now();
-            backend.frame(&mut view)?;
+            let submitted = backend.frame(&mut view, index.checked_sub(args.warmup))?;
             let render_wall = render_start.elapsed().as_secs_f64();
             let cpu_end = cpu_seconds()?;
             let total_wall = start.elapsed().as_secs_f64();
             if index >= args.warmup {
+                submissions.push(submitted);
                 parsing.push(parse_wall, parse_cpu);
                 rendering.push(render_wall, cpu_end - render_cpu_start);
                 total.push(total_wall, cpu_end - cpu_start);
@@ -303,6 +307,8 @@ fn child(args: &Args, name: &str) -> Result<()> {
                 .len(),
             encoded_input_bytes_per_frame: [updates[0].len(), updates[1].len()],
             parsing: parsing.finish(),
+            encode_through_submission: summary(submissions),
+            gpu_commands: backend.gpu_ms()?,
             render_present_gpu_complete: rendering.finish(),
             total: total.finish(),
             memory_after_completion: memory,

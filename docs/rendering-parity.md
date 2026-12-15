@@ -144,8 +144,8 @@ Upstream renderer support does not imply engine API support. The native bridge c
 | Background image path, position, fit, repeat, opacity | Not exposed | Trusted decoded `BackgroundImage`; fit/position/repeat/opacity | Implemented pixel-based background controls. No paths/URLs or terminal-controlled loading; cached viewport painting still executes on the CPU. [P21] |
 | Alpha-blending mode and linear correction selection | Not exposed | Fixed pipeline choices | Missing configuration parity with upstream. [U1, P4] |
 | Window colorspace, HDR/wide gamut, blur | Not exposed as engine window controls | Not exposed | Missing or host-owned; neither path proves HDR/blur support. [U1, N5, P1] |
-| Font feature strings and shaping-break policy | Not exposed | Not exposed | Missing upstream configuration parity; default ligatures are not configurable feature parity. [U1, P4] |
-| Font thickening, style enable/disable, bold color | Not exposed | Not exposed | Missing upstream controls; backend defaults differ. Portable faint opacity is separately implemented in `Appearance`. [U1, P4, P20] |
+| Font features and shaping boundaries | Not exposed | `Typography.features`, ligature controls, `ShapingBoundary::Cell` | Portable features depend on the font and shaper. This is not native configuration parity. |
+| Font thickening, style enable/disable, bold color | Not exposed | Portable weight, face, fallback, emoji and thickening controls | Color glyphs skip thickening. Bold color and upstream style policies still differ. |
 | Cursor-text color and native padding-color policy | Not exposed | `cursor_text_color`; uniform pixel padding | Cursor-text control implemented. Native padding-color policy remains absent; portable background images exclude padding. [P19, P21, U1] |
 | Vsync, refresh policy and scanout | Host-owned | Host-owned | Not established by texture render or readback timings. [N5, P1] |
 

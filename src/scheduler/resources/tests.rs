@@ -255,3 +255,54 @@ fn fair_shares_never_exceed_budget_or_host_caps() {
     );
     assert!(shares(&[], 1).is_empty());
 }
+
+#[test]
+fn pressure_events_rebalance_and_restore_requested_allowances() -> Result<()> {
+    let mut scheduler = Scheduler::new(SchedulerConfig {
+        resources: ResourcePolicy {
+            scrollback_bytes: Some(4096),
+            image_bytes: Some(1024),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let first = scheduler.insert(Session::replay(SessionOptions::default())?)?;
+    let second = scheduler.insert(Session::replay(SessionOptions::default())?)?;
+    for id in [first, second] {
+        scheduler.set_session_resource_limits(
+            id,
+            SessionResourceLimits {
+                scrollback_bytes: Some(4096),
+                image_bytes_per_screen: 1024,
+                ..scheduler.session(id).unwrap().resource_limits()?
+            },
+        )?;
+    }
+    for event in 0..128 {
+        let (pressure, scrollback, image) = if event % 2 == 0 {
+            (HostMemoryPressure::Critical, 512, 64)
+        } else {
+            (HostMemoryPressure::Normal, 2048, 256)
+        };
+        scheduler.set_memory_pressure(pressure)?;
+        for id in [first, second] {
+            let applied = scheduler.session(id).unwrap().resource_limits()?;
+            assert_eq!(applied.scrollback_bytes, Some(scrollback));
+            assert_eq!(applied.image_bytes_per_screen, image);
+        }
+        assert!(scheduler.diagnostics()?.sessions.iter().all(|session| {
+            session.requested.scrollback_bytes == Some(4096)
+                && session.requested.image_bytes_per_screen == 1024
+        }));
+    }
+    scheduler.set_resource_policy(ResourcePolicy::default())?;
+    assert_eq!(
+        scheduler
+            .session(first)
+            .unwrap()
+            .resource_limits()?
+            .scrollback_bytes,
+        Some(4096)
+    );
+    Ok(())
+}

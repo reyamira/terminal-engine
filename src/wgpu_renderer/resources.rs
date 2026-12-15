@@ -5,10 +5,11 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     rc::{Rc, Weak},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub(super) const PAINT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -21,8 +22,9 @@ pub(super) struct Resources {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub cache: Cache,
-    pub text_groups: Vec<(RenderOptions, Weak<RefCell<TextGroup>>)>,
+    pub text_groups: Vec<(RenderOptions, Vec<Arc<Vec<u8>>>, Weak<RefCell<TextGroup>>)>,
     pub rectangles: wgpu::RenderPipeline,
+    pub resolve: wgpu::RenderPipeline,
     pub native_images: super::images::ImageResources,
     pub presentation: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     pub loss: DeviceLossNotifier,
@@ -38,12 +40,12 @@ pub(super) struct TextGroup {
 
 fn same_text_options(a: &RenderOptions, b: &RenderOptions) -> bool {
     a.font_family == b.font_family
+        && a.typography == b.typography
         && a.font_size == b.font_size
         && a.cell_width == b.cell_width
         && a.cell_height == b.cell_height
         && a.baseline == b.baseline
         && a.load_system_fonts == b.load_system_fonts
-        && a.font_files == b.font_files
         && a.max_pixels == b.max_pixels
         && a.max_svg_bytes == b.max_svg_bytes
 }
@@ -73,28 +75,40 @@ impl Resources {
 
     pub fn text_group(&mut self, options: &RenderOptions) -> Result<Rc<RefCell<TextGroup>>> {
         self.text_groups
-            .retain(|(_, group)| group.strong_count() != 0);
+            .retain(|(_, _, group)| group.strong_count() != 0);
+        // Compare the actual bytes, not paths or metadata. Replacing a file at
+        // the same path must never return glyphs from its previous contents.
+        let fonts: Vec<Arc<Vec<u8>>> = options
+            .font_files
+            .iter()
+            .map(|path| std::fs::read(path).map(Arc::new))
+            .collect::<std::io::Result<_>>()?;
         if let Some(group) = self
             .text_groups
             .iter()
-            .find(|(key, _)| same_text_options(key, options))
-            .and_then(|(_, group)| group.upgrade())
+            .find(|(key, bytes, _)| same_text_options(key, options) && *bytes == fonts)
+            .and_then(|(_, _, group)| group.upgrade())
         {
             return Ok(group);
         }
         let group = Rc::new(RefCell::new(TextGroup {
-            text: Rc::new(RefCell::new(TextResources::new(options)?)),
+            text: Rc::new(RefCell::new(TextResources::new_with_fonts(
+                options,
+                fonts.clone(),
+            )?)),
             prepared_batch: None,
             atlas: TextAtlas::with_color_mode(
                 &self.device,
                 &self.queue,
                 &self.cache,
-                FORMAT,
-                glyphon::ColorMode::Web,
+                PAINT_FORMAT,
+                glyphon::ColorMode::Accurate,
             ),
         }));
-        self.text_groups
-            .push((options.clone(), Rc::downgrade(&group)));
+        let mut key = options.clone();
+        key.background_image = None;
+        key.font_files.clear();
+        self.text_groups.push((key, fonts, Rc::downgrade(&group)));
         Ok(group)
     }
 }
@@ -113,14 +127,46 @@ pub struct GpuResources(pub(super) Rc<RefCell<Resources>>);
 /// A thread-safe handle for forwarding the application's device-loss callback.
 /// All renderers sharing its resource pool observe the first loss notification.
 #[derive(Clone, Default)]
-pub struct DeviceLossNotifier(Arc<OnceLock<crate::Error>>);
+pub struct DeviceLossNotifier(Arc<DeviceLossState>);
+
+#[derive(Default)]
+struct DeviceLossState {
+    error: OnceLock<crate::Error>,
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
 
 impl DeviceLossNotifier {
     pub fn notify(&self, reason: wgpu::DeviceLostReason, message: impl Into<String>) {
-        let _ = self.0.set(crate::Error::new(
-            crate::ErrorKind::Native,
-            format!("portable GPU device lost ({reason:?}): {}", message.into()),
-        ));
+        if self
+            .0
+            .error
+            .set(crate::Error::new(
+                crate::ErrorKind::Native,
+                format!("portable GPU device lost ({reason:?}): {}", message.into()),
+            ))
+            .is_ok()
+        {
+            let wake = self
+                .0
+                .wake
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+    }
+
+    /// Wake the host event loop on loss. Registration after loss wakes it too.
+    /// Publish recovery requests before waking; callbacks must not block.
+    pub fn set_wake_callback(&self, callback: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.0.wake.lock().unwrap_or_else(|e| e.into_inner()) = callback.clone();
+        if self.0.error.get().is_some() {
+            if let Some(wake) = callback {
+                wake();
+            }
+        }
     }
 }
 
@@ -156,10 +202,11 @@ impl GpuResources {
             rectangles: pipeline(
                 device,
                 include_str!("rectangles.wgsl"),
-                FORMAT,
+                PAINT_FORMAT,
                 Some(wgpu::BlendState::ALPHA_BLENDING),
                 true,
             ),
+            resolve: pipeline(device, include_str!("resolve.wgsl"), FORMAT, None, false),
             native_images: super::images::ImageResources::new(device),
             presentation: HashMap::new(),
             loss: DeviceLossNotifier::default(),
@@ -175,7 +222,7 @@ impl GpuResources {
     /// The first reported device loss, shared by all renderers in this pool.
     /// Without callback installation or forwarding, loss cannot be observed here.
     pub fn device_loss(&self) -> Option<crate::Error> {
-        self.0.borrow().loss.0.get().cloned()
+        self.0.borrow().loss.0.error.get().cloned()
     }
 
     /// Capture this `Send + Sync` handle in the application's existing callback.
@@ -270,7 +317,7 @@ pub(super) fn texture(
         view_formats: if usage.intersects(
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         ) {
-            &[wgpu::TextureFormat::Rgba8UnormSrgb]
+            &[PAINT_FORMAT]
         } else {
             &[]
         },
@@ -297,4 +344,64 @@ pub(super) fn validate_texture(
         return Err(invalid("GPU texture lacks the required usage flags"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn loss_notification_wakes_once_and_late_registration_observes_loss() {
+        let notifier = DeviceLossNotifier::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        notifier.set_wake_callback(Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })));
+        notifier.notify(wgpu::DeviceLostReason::Unknown, "first");
+        notifier.notify(wgpu::DeviceLostReason::Destroyed, "second");
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let count = wakes.clone();
+        notifier.set_wake_callback(Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn shared_font_identity_uses_bytes_not_paths() -> Result<()> {
+        let (device, queue) = super::super::tests::native_device()?;
+        let resources = GpuResources::new(&device, &queue);
+        let seed = resources.renderer(RenderOptions::default())?;
+        let bytes = {
+            let group = seed.text_group.borrow();
+            let text = group.text.borrow();
+            let face = text.fonts.db().faces().next().unwrap();
+            text.fonts
+                .db()
+                .with_face_data(face.id, |bytes, _| bytes.to_vec())
+                .unwrap()
+        };
+        drop(seed);
+        let first_file = tempfile::NamedTempFile::new()?;
+        let second_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(first_file.path(), &bytes)?;
+        std::fs::write(second_file.path(), &bytes)?;
+        let mut options = RenderOptions {
+            load_system_fonts: false,
+            font_files: vec![first_file.path().to_owned()],
+            ..Default::default()
+        };
+        let first = resources.renderer(options.clone())?;
+        options.font_files = vec![second_file.path().to_owned()];
+        let second = resources.renderer(options.clone())?;
+        assert!(Rc::ptr_eq(&first.text_group, &second.text_group));
+        std::fs::write(second_file.path(), b"not a font")?;
+        assert!(resources.renderer(options).is_err());
+        drop(first);
+        drop(second);
+        assert!(resources.0.borrow().text_groups.is_empty());
+        Ok(())
+    }
 }

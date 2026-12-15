@@ -66,6 +66,290 @@ fn runs_keep_cell_anchors_combining_marks_and_fallback() {
 }
 
 #[test]
+fn typography_features_and_cell_boundaries_change_real_glyphs() {
+    use crate::render_core::{ShapingBoundary, Typography};
+    let options = RenderOptions {
+        font_family: "FantasqueSansM Nerd Font Mono".into(),
+        ..Default::default()
+    };
+    let anchors = [(0, 0), (1, 1), (2, 2)];
+    let ids = |run: Rc<super::ShapedRun>| {
+        run.glyphs
+            .iter()
+            .map(|glyph| (glyph.font_id, glyph.glyph_id))
+            .collect::<Vec<_>>()
+    };
+    let mut joined = TextResources::new(&options).unwrap();
+    let joined_ids = ids(joined.shape("!=", &anchors, false, false));
+    let mut features = TextResources::new(&RenderOptions {
+        typography: Typography {
+            features: vec![(*b"calt", 0)],
+            ..Default::default()
+        },
+        ..options.clone()
+    })
+    .unwrap();
+    let feature_ids = ids(features.shape("!=", &anchors, false, false));
+    assert_ne!(joined_ids, feature_ids);
+    let mut cells = TextResources::new(&RenderOptions {
+        typography: Typography {
+            shaping_boundary: ShapingBoundary::Cell,
+            ..Default::default()
+        },
+        ..options.clone()
+    })
+    .unwrap();
+    let cell_ids = ids(cells.shape("!=", &anchors, false, false));
+    assert_eq!(feature_ids, cell_ids);
+    let mut disabled = TextResources::new(&RenderOptions {
+        typography: Typography {
+            ligatures: false,
+            ..Default::default()
+        },
+        ..options
+    })
+    .unwrap();
+    assert_eq!(cell_ids, ids(disabled.shape("!=", &anchors, false, false)));
+    let combining = cells.shape("e\u{301}A", &[(0, 0), (3, 1), (4, 2)], false, false);
+    assert!(
+        combining
+            .glyphs
+            .iter()
+            .any(|glyph| glyph.start == 0 && glyph.end == 3)
+    );
+    assert_eq!(
+        combining
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.start == 3)
+            .unwrap()
+            .x,
+        10.0
+    );
+}
+
+#[test]
+fn typography_thickening_changes_outline_pixels_not_cell_geometry() {
+    use crate::render_core::Typography;
+    let mut normal = resources();
+    let mut thick = TextResources::new(&RenderOptions {
+        typography: Typography {
+            thickening: 0.75,
+            offset_x: 1.5,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let anchors = [(0, 0), (1, 1)];
+    let a = normal.shape("M", &anchors, false, false);
+    let b = thick.shape("M", &anchors, false, false);
+    assert_eq!(a.glyphs[0].glyph_id, b.glyphs[0].glyph_id);
+    assert_eq!(b.glyphs[0].x - a.glyphs[0].x, 1.5);
+    // Use the same subpixel key to isolate Swash outline thickening.
+    let key = a.glyphs[0].physical((0.0, 16.0), 1.0).cache_key;
+    let a = normal
+        .swash
+        .get_image_uncached(&mut normal.fonts, key)
+        .unwrap();
+    let b = thick
+        .swash
+        .get_image_uncached(&mut thick.fonts, key)
+        .unwrap();
+    assert_eq!(a.content, cosmic_text::SwashContent::Mask);
+    assert_eq!(b.content, cosmic_text::SwashContent::Mask);
+    assert!(
+        b.data.iter().map(|&v| u64::from(v)).sum::<u64>()
+            > a.data.iter().map(|&v| u64::from(v)).sum::<u64>()
+    );
+}
+
+#[test]
+fn typography_faces_weights_and_fallback_reach_the_shaper() {
+    use crate::render_core::Typography;
+    use cosmic_text::{Style, Weight, fontdb};
+    let options = RenderOptions {
+        typography: Typography {
+            normal_weight: 300,
+            bold_weight: 900,
+            bold_family: Some("serif".into()),
+            italic_family: Some("sans-serif".into()),
+            bold_italic_family: Some("serif".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut selected = TextResources::new(&options).unwrap();
+    for (bold, italic, family) in [
+        (false, false, fontdb::Family::Monospace),
+        (true, false, fontdb::Family::Serif),
+        (false, true, fontdb::Family::SansSerif),
+        (true, true, fontdb::Family::Serif),
+    ] {
+        let expected = selected
+            .fonts
+            .db()
+            .query(&fontdb::Query {
+                families: &[family],
+                weight: Weight(if bold { 900 } else { 300 }),
+                style: if italic { Style::Italic } else { Style::Normal },
+                ..Default::default()
+            })
+            .unwrap();
+        let run = selected.shape("M", &[(0, 0), (1, 1)], bold, italic);
+        assert_eq!(run.glyphs[0].font_id, expected);
+    }
+    let mut automatic = resources();
+    let crab = automatic.shape("🦀", &[(0, 0), (4, 2)], false, false);
+    let fallback = automatic
+        .fonts
+        .db()
+        .face(crab.glyphs[0].font_id)
+        .unwrap()
+        .families[0]
+        .0
+        .clone();
+    let options = RenderOptions {
+        typography: Typography {
+            system_fallback: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut blocked = TextResources::new(&options).unwrap();
+    assert!(
+        blocked
+            .shape("🦀", &[(0, 0), (4, 2)], false, false)
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.glyph_id == 0)
+    );
+    let mut configured = TextResources::new(&RenderOptions {
+        typography: Typography {
+            fallback_families: vec![fallback],
+            ..options.typography.clone()
+        },
+        ..options
+    })
+    .unwrap();
+    assert!(
+        configured
+            .shape("🦀", &[(0, 0), (4, 2)], false, false)
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.glyph_id != 0)
+    );
+}
+
+#[test]
+fn typography_emoji_preference_changes_real_raster_content() {
+    use crate::render_core::{EmojiPresentation, Typography};
+    let mut text = TextResources::new(&RenderOptions {
+        typography: Typography {
+            emoji_presentation: EmojiPresentation::Text,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let mut emoji = TextResources::new(&RenderOptions {
+        typography: Typography {
+            emoji_presentation: EmojiPresentation::Emoji,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let anchors = [(0, 0), (3, 1)];
+    let plain = text.shape("❤", &anchors, false, false);
+    let color = emoji.shape("❤", &anchors, false, false);
+    let a = text
+        .swash
+        .get_image_uncached(
+            &mut text.fonts,
+            plain.glyphs[0].physical((0.0, 16.0), 1.0).cache_key,
+        )
+        .unwrap();
+    let b = emoji
+        .swash
+        .get_image_uncached(
+            &mut emoji.fonts,
+            color.glyphs[0].physical((0.0, 16.0), 1.0).cache_key,
+        )
+        .unwrap();
+    assert_eq!(a.content, cosmic_text::SwashContent::Mask);
+    assert_eq!(b.content, cosmic_text::SwashContent::Color);
+    let a = text.shape("1", &[(0, 0), (1, 1)], false, false);
+    let b = emoji.shape("1", &[(0, 0), (1, 1)], false, false);
+    assert_eq!(a.glyphs[0].font_id, b.glyphs[0].font_id);
+}
+
+#[cfg(feature = "headless")]
+#[test]
+fn typography_cpu_pixels_follow_baseline_offset_and_cell_spacing() {
+    use crate::{Session, SessionOptions, headless::Renderer, render_core::Typography};
+    let mut session = Session::replay(SessionOptions {
+        columns: 2,
+        rows: 1,
+        shell_integration: false,
+        ..Default::default()
+    })
+    .unwrap();
+    session.feed(b"\x1b[40;97mMM\x1b[?25l").unwrap();
+    let options = RenderOptions {
+        cell_width: 20,
+        cell_height: 32,
+        baseline: 24.0,
+        padding: 0,
+        show_cursor: false,
+        ..Default::default()
+    };
+    let original = Renderer::new(options.clone())
+        .unwrap()
+        .render_session(&mut session)
+        .unwrap();
+    let moved = Renderer::new(RenderOptions {
+        baseline: 25.0,
+        typography: Typography {
+            offset_x: 2.0,
+            ..Default::default()
+        },
+        ..options.clone()
+    })
+    .unwrap()
+    .render_session(&mut session)
+    .unwrap();
+    let spaced = Renderer::new(RenderOptions {
+        cell_width: 26,
+        cell_height: 36,
+        ..options
+    })
+    .unwrap()
+    .render_session(&mut session)
+    .unwrap();
+    let pixel = |image: &crate::headless::Screenshot, x: u32, y: u32| {
+        let index = ((y * image.width() + x) * 4) as usize;
+        <[u8; 4]>::try_from(&image.rgba()[index..index + 4]).unwrap()
+    };
+    assert!(
+        original
+            .rgba()
+            .chunks_exact(4)
+            .any(|pixel| pixel[..3] != [0, 0, 0])
+    );
+    for cell in 0..2 {
+        for y in 0..31 {
+            for x in 0..18 {
+                let expected = pixel(&original, cell * 20 + x, y);
+                assert_eq!(pixel(&moved, cell * 20 + x + 2, y + 1), expected);
+                assert_eq!(pixel(&spaced, cell * 26 + x, y), expected);
+            }
+        }
+    }
+    assert_eq!((spaced.width(), spaced.height()), (52, 36));
+}
+
+#[test]
 fn arabic_keeps_terminal_cell_order_and_contextual_shaping() {
     let mut resources = resources();
     let run = resources.shape(

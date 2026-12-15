@@ -15,6 +15,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Host memory-pressure events. The host owns the operating-system subscription.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HostMemoryPressure {
+    #[default]
+    Normal,
+    Elevated,
+    Critical,
+}
+
+impl HostMemoryPressure {
+    pub(crate) fn scale(self, bytes: u64) -> u64 {
+        bytes
+            / match self {
+                Self::Normal => 1,
+                Self::Elevated => 2,
+                Self::Critical => 4,
+            }
+    }
+}
+
 /// Aggregate native budgets, not a hard process-memory ceiling.
 #[derive(Clone, Copy, Debug)]
 pub struct ResourcePolicy {
@@ -139,6 +159,28 @@ pub(super) fn maintain(entry: &mut Entry, policy: ResourcePolicy) -> Result<()> 
 impl Scheduler {
     pub fn resource_policy(&self) -> ResourcePolicy {
         self.config.resources
+    }
+
+    pub fn memory_pressure(&self) -> HostMemoryPressure {
+        self.memory_pressure
+    }
+
+    /// Apply a host event immediately, without a timer or background sampler.
+    /// Normal pressure restores allowances, not content already reclaimed.
+    pub fn set_memory_pressure(&mut self, pressure: HostMemoryPressure) -> Result<()> {
+        self.memory_pressure = pressure;
+        let result = self.rebalance_resources();
+        self.queue_resource_sessions();
+        result
+    }
+
+    pub(super) fn effective_resource_policy(&self) -> ResourcePolicy {
+        let mut policy = self.config.resources;
+        policy.scrollback_bytes = policy
+            .scrollback_bytes
+            .map(|n| self.memory_pressure.scale(n as u64) as usize);
+        policy.image_bytes = policy.image_bytes.map(|n| self.memory_pressure.scale(n));
+        policy
     }
 
     /// Rebalances current sessions immediately. Native reductions can discard history or images.

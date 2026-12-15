@@ -114,12 +114,15 @@ impl GpuRenderer {
         });
         let mut bindings = self.presentation_bindings.borrow_mut();
         let binding = bindings.entry(target.format()).or_insert_with(|| {
+            // Presentation consumes public sRGB-premultiplied bytes, not the
+            // sRGB paint view, which decodes linear-premultiplied scene colors.
+            let output_view = self.texture.create_view(&Default::default());
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("terminal presentation binding"),
                 layout: &pipeline.get_bind_group_layout(0),
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.view),
+                    resource: wgpu::BindingResource::TextureView(&output_view),
                 }],
             })
         });

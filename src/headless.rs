@@ -9,13 +9,15 @@
 mod tests;
 
 pub use crate::render_core::{
-    Appearance, CellColor, CursorRenderState, CursorShape, ImeRect, RenderOptions,
-    SynchronizedOutputState, background::*,
+    Appearance, CellColor, CursorRenderState, CursorShape, EmojiPresentation, ImeRect,
+    RenderOptions, ShapingBoundary, SynchronizedOutputState, Typography, background::*,
 };
-use crate::render_core::{Rectangle, Scene, SharedText, Source, TextResources, rgb};
+use crate::render_core::{
+    Rectangle, Scene, SharedText, Source, TextResources, appearance::blend_pixel, rgb,
+};
 use crate::{Error, ErrorKind, Frame, Result, Session, View};
 use std::{cell::RefCell, path::Path, rc::Rc};
-use tiny_skia::{Paint, Pixmap, Rect, Transform};
+use tiny_skia::Pixmap;
 
 /// Reusable font database and rendering configuration. No process or window is created.
 pub struct Renderer {
@@ -200,23 +202,34 @@ impl Target {
 }
 
 fn rectangles(pixmap: &mut Pixmap, rectangles: &[Rectangle], padding: u32) {
-    let padding = padding as f32;
-    let right = pixmap.width() as f32 - padding;
-    let bottom = pixmap.height() as f32 - padding;
+    let stride = pixmap.width() as usize * 4;
+    let right = pixmap.width() - padding;
+    let bottom = pixmap.height() - padding;
     for rect in rectangles {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(
+        let left = (rect.x + padding as f32).max(padding as f32);
+        let top = (rect.y + padding as f32).max(padding as f32);
+        let end_x = (rect.x + rect.width + padding as f32).min(right as f32);
+        let end_y = (rect.y + rect.height + padding as f32).min(bottom as f32);
+        let color = [
             (rect.color >> 16) as u8,
             (rect.color >> 8) as u8,
             rect.color as u8,
-            rect.opacity,
-        );
-        let x = (rect.x + padding).max(padding);
-        let y = (rect.y + padding).max(padding);
-        let width = (rect.x + padding + rect.width).min(right) - x;
-        let height = (rect.y + padding + rect.height).min(bottom) - y;
-        if let Some(bounds) = Rect::from_xywh(x, y, width, height) {
-            pixmap.fill_rect(bounds, &paint, Transform::identity(), None);
+        ];
+        let linear = color.map(fast_srgb8::srgb8_to_f32);
+        for y in top.floor() as usize..end_y.ceil() as usize {
+            let coverage_y = (end_y.min(y as f32 + 1.0) - top.max(y as f32)).max(0.0);
+            for x in left.floor() as usize..end_x.ceil() as usize {
+                let coverage_x = (end_x.min(x as f32 + 1.0) - left.max(x as f32)).max(0.0);
+                let alpha = f32::from(rect.opacity) / 255.0 * coverage_x * coverage_y;
+                let offset = y * stride + x * 4;
+                let pixel = &mut pixmap.data_mut()[offset..offset + 4];
+                if alpha == 1.0 {
+                    pixel[..3].copy_from_slice(&color);
+                    pixel[3] = 255;
+                } else {
+                    blend_pixel(pixel, linear, alpha);
+                }
+            }
         }
     }
 }
@@ -284,13 +297,23 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
         }
         let data = pixmap.data_mut();
         for text in &row.text {
+            let foreground_luminance = crate::render_core::appearance::luminance(text.color)
+                * f32::from(text.opacity)
+                / 255.0;
+            let foreground_linear = [
+                (text.color >> 16) as u8,
+                (text.color >> 8) as u8,
+                text.color as u8,
+            ]
+            .map(fast_srgb8::srgb8_to_f32);
+            let mut coverage_cache = [-1.0f32; 256];
             for glyph in &text.buffer.glyphs {
                 let physical = glyph.physical((text.x, text.y + options.baseline), 1.0);
                 swash.with_pixels(
                     fonts,
                     physical.cache_key,
                     rgb(text.color),
-                    |dx, dy, color| {
+                    |dx, dy, color, mask| {
                         let x = physical.x + dx;
                         let y = physical.y + dy;
                         if x < text.x as i32
@@ -305,18 +328,28 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
                             return;
                         }
                         let offset = (y as usize + padding) * stride + (x as usize + padding) * 4;
-                        let alpha = (u32::from(color.a()) * u32::from(text.opacity) + 127) / 255;
-                        data[offset + 3] = (alpha
-                            + (u32::from(data[offset + 3]) * (255 - alpha) + 127) / 255)
-                            as u8;
-                        for (channel, source) in
-                            [color.r(), color.g(), color.b()].into_iter().enumerate()
-                        {
-                            data[offset + channel] = ((u32::from(source) * alpha
-                                + u32::from(data[offset + channel]) * (255 - alpha)
-                                + 127)
-                                / 255) as u8;
-                        }
+                        let alpha = if mask {
+                            let coverage = &mut coverage_cache[color.a() as usize];
+                            if *coverage < 0.0 {
+                                *coverage = crate::render_core::appearance::corrected_coverage(
+                                    f32::from(color.a()) / 255.0,
+                                    foreground_luminance,
+                                    text.background_luminance,
+                                );
+                            }
+                            *coverage * f32::from(text.opacity) / 255.0
+                        } else {
+                            f32::from(color.a()) / 255.0
+                        };
+                        blend_pixel(
+                            &mut data[offset..offset + 4],
+                            if mask {
+                                foreground_linear
+                            } else {
+                                [color.r(), color.g(), color.b()].map(fast_srgb8::srgb8_to_f32)
+                            },
+                            alpha,
+                        );
                     },
                 );
             }

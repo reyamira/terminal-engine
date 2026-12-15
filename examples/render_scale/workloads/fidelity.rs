@@ -61,8 +61,8 @@ pub fn fidelity(mut renderer: impl ViewRenderer) -> Result<()> {
     let under = observe(&mut renderer, &mut view)?;
     expect(&under, 25, 76, [162, 0, 180], "filtered crop edge")?;
     expect(&under, 55, 76, [0, 0, 220], "scaled crop")?;
-    // Partial glyph coverage must blend with the image, not the cell background.
-    expect(&under, 45, 99, [128, 128, 238], "shade over image")?;
+    // Correct glyph coverage against the cell, then blend over blue in linear light.
+    expect(&under, 45, 99, [138, 138, 230], "shade over image")?;
     place(
         &mut session,
         "i=5,s=1,v=1,c=3,r=1,z=1,f=32",

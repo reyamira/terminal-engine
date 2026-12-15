@@ -1,4 +1,5 @@
 use super::{GpuBatch, GpuRenderer, GpuResources, RenderOptions, Result, Source, invalid, wgpu};
+use crate::resources::HostMemoryPressure;
 use std::{collections::HashMap, time::Instant};
 
 /// Stable identifier within one [`ManagedRenderer`].
@@ -25,6 +26,9 @@ impl ViewVisibility {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ManagedPressure {
     pub budget_bytes: u64,
+    /// Host-configured ceiling before memory-pressure reduction.
+    pub configured_budget_bytes: u64,
+    pub memory_pressure: HostMemoryPressure,
     pub retained_bytes: u64,
     pub shared_bytes: u64,
     pub total_bytes: u64,
@@ -72,6 +76,7 @@ pub struct ManagedRenderer {
     resources: GpuResources,
     entries: Vec<Entry>,
     budget_bytes: u64,
+    memory_pressure: HostMemoryPressure,
     next_id: u64,
     clock: u64,
     evictions: u64,
@@ -85,6 +90,7 @@ impl ManagedRenderer {
             resources: resources.clone(),
             entries: Vec::new(),
             budget_bytes,
+            memory_pressure: HostMemoryPressure::Normal,
             next_id: 0,
             clock: 0,
             evictions: 0,
@@ -166,7 +172,7 @@ impl ManagedRenderer {
             renderer.set_focused(visibility == ViewVisibility::VisibleFocused);
             renderer.set_cursor_visible(visibility.is_visible());
         }
-        Ok(self.evict_inactive(self.pressure()))
+        self.reclaim()
     }
 
     /// Earliest render wake among retained views, including output-hold expiry.
@@ -178,15 +184,83 @@ impl ManagedRenderer {
     }
 
     pub fn set_budget(&mut self, budget_bytes: u64) -> Result<ManagedPressure> {
+        self.resources.ensure_unbatched()?;
         self.budget_bytes = budget_bytes;
         self.trimmed_for_pressure = false;
-        Ok(self.evict_inactive(self.pressure()))
+        self.reclaim()
+    }
+
+    /// Apply the host's memory-pressure event without sampling or polling.
+    /// Visible output stays resident; inactive views and caches reclaim first.
+    pub fn set_memory_pressure(&mut self, pressure: HostMemoryPressure) -> Result<ManagedPressure> {
+        self.resources.ensure_unbatched()?;
+        if self.memory_pressure != pressure {
+            if let Some(error) = self.resources.device_loss() {
+                return Err(error);
+            }
+            self.memory_pressure = pressure;
+            self.trimmed_for_pressure = false;
+            if pressure == HostMemoryPressure::Critical {
+                for entry in &mut self.entries {
+                    if !entry.visibility.is_visible() && entry.renderer.take().is_some() {
+                        self.evictions = self.evictions.saturating_add(1);
+                    }
+                }
+            }
+            if pressure != HostMemoryPressure::Normal {
+                for entry in &mut self.entries {
+                    if let Some(renderer) = &mut entry.renderer {
+                        renderer.trim_caches()?;
+                    }
+                }
+                self.resources.trim_caches()?;
+                self.trimmed_for_pressure = true;
+            }
+        }
+        self.reclaim()
+    }
+
+    fn reclaim(&mut self) -> Result<ManagedPressure> {
+        let mut pressure = self.evict_inactive(self.pressure());
+        if pressure.over_budget_bytes != 0 && !self.trimmed_for_pressure {
+            self.resources.trim_caches()?;
+            pressure = self.pressure();
+            self.trimmed_for_pressure = pressure.over_budget_bytes != 0;
+        }
+        Ok(pressure)
+    }
+
+    /// Replace a lost device pool. View identities and visibility stay valid.
+    /// Retained views redraw from their next source; inactive views remain lazy.
+    pub async fn recover(&mut self, resources: &GpuResources) -> Result<()> {
+        self.resources.ensure_unbatched()?;
+        resources.ensure_unbatched()?;
+        if let Some(error) = resources.device_loss() {
+            return Err(error);
+        }
+        let mut replacements = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if let Some(renderer) = &entry.renderer {
+                replacements.push((index, renderer.recovery_renderer(resources).await?));
+            }
+        }
+        for (index, mut renderer) in replacements {
+            let old = self.entries[index].renderer.as_mut().unwrap();
+            renderer.take_scene_from(old);
+            self.entries[index].renderer = Some(renderer);
+        }
+        self.resources = resources.clone();
+        self.trimmed_for_pressure = false;
+        self.reclaim()?;
+        Ok(())
     }
 
     pub fn pressure(&self) -> ManagedPressure {
         let shared_bytes = self.resources.memory_usage().total_bytes();
         let mut pressure = ManagedPressure {
-            budget_bytes: self.budget_bytes,
+            budget_bytes: self.memory_pressure.scale(self.budget_bytes),
+            configured_budget_bytes: self.budget_bytes,
+            memory_pressure: self.memory_pressure,
             shared_bytes,
             evictions: self.evictions,
             ..Default::default()
@@ -273,7 +347,7 @@ impl ManagedRenderer {
         }
         let visible_count = pending.len();
         if visible_count == 0 {
-            let pressure = self.evict_inactive(self.pressure());
+            let pressure = self.reclaim()?;
             return Ok(ManagedFrame {
                 submission: None,
                 rendered_views: 0,
@@ -309,16 +383,7 @@ impl ManagedRenderer {
             }
             submission = Some(batch.submit()?);
         }
-        let mut pressure = self.evict_inactive(self.pressure());
-        // Cache trimming may rebuild atlas state. Only do it on an actual GPU
-        // frame, never as a side effect of an entirely hidden update.
-        // An oversized visible working set must not cause atlas churn every frame.
-        if pressure.over_budget_bytes != 0 && !self.trimmed_for_pressure {
-            self.resources.trim_caches()?;
-            pressure.shared_bytes = self.resources.memory_usage().total_bytes();
-            pressure.update_totals();
-            self.trimmed_for_pressure = pressure.over_budget_bytes != 0;
-        }
+        let pressure = self.reclaim()?;
         Ok(ManagedFrame {
             submission,
             rendered_views: visible_count,
@@ -333,6 +398,60 @@ mod tests {
     use super::super::Readback;
     use super::*;
     use crate::{Session, SessionOptions};
+
+    #[test]
+    fn pressure_churn_bounds_retained_resources_and_recovers_device() -> Result<()> {
+        let (device, queue) = device()?;
+        let resources = GpuResources::new(&device, &queue);
+        let options = RenderOptions {
+            show_cursor: false,
+            ..Default::default()
+        };
+        let mut managed = ManagedRenderer::new(&resources, u64::MAX);
+        let anchor = managed.insert(options.clone(), ViewVisibility::VisibleFocused);
+        let transient = managed.insert(options, ViewVisibility::VisibleUnfocused);
+        let mut first = session()?;
+        let mut second = session()?;
+        first.feed(b"stable")?;
+        managed.render([(anchor, Source::from(&mut first))])?;
+        let baseline = managed.pressure().total_bytes;
+        managed.set_budget(baseline)?;
+        for generation in 0..64 {
+            managed.set_visibility(transient, ViewVisibility::VisibleUnfocused)?;
+            second.feed(format!("\r\x1b[2K{generation:08}").as_bytes())?;
+            managed.render([(transient, Source::from(&mut second))])?;
+            assert!(std::rc::Rc::ptr_eq(
+                &managed.renderer(anchor).unwrap().text_group,
+                &managed.renderer(transient).unwrap().text_group,
+            ));
+            let pressure = managed.set_visibility(transient, ViewVisibility::Hidden)?;
+            assert_eq!(pressure.retained_views, 1);
+            assert_eq!(pressure.inactive_views, 0);
+            assert!(pressure.total_bytes <= baseline + 512 * 1024);
+            assert_eq!(resources.0.borrow().text_groups.len(), 1);
+        }
+        let expected = pixels(managed.renderer(anchor).unwrap())?;
+        resources
+            .device_loss_notifier()
+            .notify(wgpu::DeviceLostReason::Unknown, "test loss");
+        assert!(
+            managed
+                .render([(anchor, Source::from(&mut first))])
+                .is_err()
+        );
+        let (replacement_device, replacement_queue) = self::device()?;
+        device.destroy();
+        let replacement = GpuResources::new(&replacement_device, &replacement_queue);
+        pollster::block_on(managed.recover(&replacement))?;
+        managed.render([(anchor, Source::from(&mut first))])?;
+        assert_eq!(pixels(managed.renderer(anchor).unwrap())?, expected);
+        managed.set_visibility(anchor, ViewVisibility::Hidden)?;
+        let pressure = managed.set_budget(0)?;
+        assert_eq!(pressure.total_bytes, 0);
+        assert!(replacement.0.borrow().text_groups.is_empty());
+        assert!(resources.0.borrow().text_groups.is_empty());
+        Ok(())
+    }
 
     fn device() -> Result<(wgpu::Device, wgpu::Queue)> {
         pollster::block_on(async {

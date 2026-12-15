@@ -24,6 +24,7 @@ pub(crate) struct Text {
     pub width: f32,
     pub color: u32,
     pub opacity: u8,
+    pub background_luminance: f32,
 }
 #[derive(Default)]
 pub(crate) struct Row {
@@ -372,13 +373,13 @@ fn build_row(
     let mut anchors = Vec::new();
     let mut run_start = 0;
     let mut run_end = 0;
-    let mut style = (false, false, 0, 255);
+    let mut style = (false, false, 0, 255, 0.0);
     let flush = |row: &mut Row,
                  run: &mut String,
                  anchors: &mut Vec<(usize, usize)>,
                  start: usize,
                  end: usize,
-                 style: (bool, bool, u32, u8),
+                 style: (bool, bool, u32, u8, f32),
                  resources: &mut TextResources| {
         if !run.is_empty() && !run.trim().is_empty() {
             anchors.push((run.len(), end - start));
@@ -389,6 +390,7 @@ fn build_row(
                 width: (end - start) as f32 * cw,
                 color: style.2,
                 opacity: style.3,
+                background_luminance: style.4,
             });
         }
         run.clear();
@@ -404,6 +406,9 @@ fn build_row(
             search.at(column as u32, y)
         };
         let (fg, bg, fg_alpha, bg_alpha) = options.cell_colors(cell, highlight, background);
+        let bg_luminance = options
+            .appearance
+            .background_luminance(bg, bg_alpha, background);
         let width = span as f32 * cw;
         if bg_alpha != 0 {
             push_rectangle(
@@ -452,8 +457,13 @@ fn build_row(
                                 width: w as f32,
                                 height: h as f32,
                                 color,
-                                opacity: ((u16::from(coverage) * u16::from(opacity) + 127) / 255)
-                                    as u8,
+                                opacity: (super::appearance::corrected_coverage(
+                                    f32::from(coverage) / 255.0,
+                                    super::appearance::luminance(color) * f32::from(opacity)
+                                        / 255.0,
+                                    bg_luminance,
+                                ) * f32::from(opacity))
+                                .round() as u8,
                             },
                             options,
                             budget,
@@ -502,7 +512,7 @@ fn build_row(
                 )?;
             }
         }
-        let next_style = (cell.bold, cell.italic, color, opacity);
+        let next_style = (cell.bold, cell.italic, color, opacity, bg_luminance);
         if skip
             || grid
             || (!run.is_empty()
@@ -547,7 +557,31 @@ fn build_row(
             .map_or(1, |c| c.width.clamp(1, 2)) as u32;
         let x = cursor_column as f32 * cw;
         let width = span.min(columns - cursor_column) * options.cell_width;
-        cursor_state.paint(row, x, cy, width, cursor_fill, resources, options, budget)?;
+        let bg_luminance = cells.get(cursor_column as usize).map_or_else(
+            || {
+                options
+                    .appearance
+                    .background_luminance(background, 0, background)
+            },
+            |cell| {
+                let (_, bg, _, alpha) =
+                    options.cell_colors(cell, search.at(cursor_column, y), background);
+                options
+                    .appearance
+                    .background_luminance(bg, alpha, background)
+            },
+        );
+        cursor_state.paint(
+            row,
+            x,
+            cy,
+            width,
+            cursor_fill,
+            bg_luminance,
+            resources,
+            options,
+            budget,
+        )?;
     }
     Ok(())
 }

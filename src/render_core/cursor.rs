@@ -89,6 +89,7 @@ impl CursorRenderState {
         y: f32,
         width: u32,
         fill: u32,
+        background_luminance: f32,
         resources: &mut TextResources,
         options: &RenderOptions,
         budget: &mut usize,
@@ -111,6 +112,7 @@ impl CursorRenderState {
                 width: width as f32,
                 color: fill,
                 opacity,
+                background_luminance,
             });
             return Ok(());
         }
@@ -130,7 +132,12 @@ impl CursorRenderState {
                 width: w as f32,
                 height: h as f32,
                 color: fill,
-                opacity: ((u16::from(coverage) * u16::from(opacity) + 127) / 255) as u8,
+                opacity: (super::appearance::corrected_coverage(
+                    f32::from(coverage) / 255.0,
+                    super::appearance::luminance(fill) * f32::from(opacity) / 255.0,
+                    background_luminance,
+                ) * f32::from(opacity))
+                .round() as u8,
             };
             if self.is_block() {
                 if let Err(e) = options.check_bytes(*budget, size_of::<Rectangle>()) {

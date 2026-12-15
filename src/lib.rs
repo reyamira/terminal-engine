@@ -85,7 +85,7 @@ pub use scheduler::{
 #[cfg(feature = "session")]
 pub mod resources {
     pub use crate::scheduler::{
-        ResourcePolicy as Policy, SchedulerDiagnostics, ServiceStatistics,
+        HostMemoryPressure, ResourcePolicy as Policy, SchedulerDiagnostics, ServiceStatistics,
         SessionResourceDiagnostics,
     };
     pub use crate::session::resources::*;

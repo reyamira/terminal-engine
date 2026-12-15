@@ -1,6 +1,69 @@
 use crate::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 
+/// Where contextual shaping may join adjacent terminal cells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShapingBoundary {
+    /// Join cells with the same terminal style.
+    #[default]
+    Run,
+    /// Shape each cell separately, keeping its combining characters together.
+    Cell,
+}
+
+/// Preferred rendering of emoji, subject to the supplied fonts' capabilities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmojiPresentation {
+    #[default]
+    Auto,
+    Text,
+    Emoji,
+}
+
+/// Portable font selection, shaping, and raster controls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Typography {
+    /// OpenType tags and values, such as `(*b"calt", 0)` or `(*b"ss01", 1)`.
+    pub features: Vec<([u8; 4], u32)>,
+    /// Disable optional ligatures and contextual alternates, not required script shaping.
+    pub ligatures: bool,
+    pub shaping_boundary: ShapingBoundary,
+    /// Families tried in order when the selected face lacks a cell's characters.
+    pub fallback_families: Vec<String>,
+    /// Permit other loaded fonts after the configured families.
+    pub system_fallback: bool,
+    pub normal_weight: u16,
+    pub bold_weight: u16,
+    pub bold_family: Option<String>,
+    pub italic_family: Option<String>,
+    pub bold_italic_family: Option<String>,
+    /// Additional monochrome outline thickening in pixels; color glyphs stay unchanged.
+    pub thickening: f32,
+    pub emoji_presentation: EmojiPresentation,
+    /// Horizontal ink offset in pixels; cell positions and widths stay unchanged.
+    pub offset_x: f32,
+}
+
+impl Default for Typography {
+    fn default() -> Self {
+        Self {
+            features: Vec::new(),
+            ligatures: true,
+            shaping_boundary: ShapingBoundary::Run,
+            fallback_families: Vec::new(),
+            system_fallback: true,
+            normal_weight: 400,
+            bold_weight: 700,
+            bold_family: None,
+            italic_family: None,
+            bold_italic_family: None,
+            thickening: 0.0,
+            emoji_presentation: EmojiPresentation::Auto,
+            offset_x: 0.0,
+        }
+    }
+}
+
 /// Font, cell geometry, appearance, and allocation limits shared by renderers.
 #[derive(Clone, Debug)]
 pub struct RenderOptions {
@@ -14,6 +77,8 @@ pub struct RenderOptions {
     pub padding: u32,
     pub load_system_fonts: bool,
     pub font_files: Vec<PathBuf>,
+    /// Cell spacing uses `cell_width` and `cell_height`; vertical ink uses `baseline`.
+    pub typography: Typography,
     pub appearance: super::Appearance,
     pub background_image: Option<super::BackgroundImage>,
     pub cursor_color: super::CellColor,
@@ -41,6 +106,7 @@ impl Default for RenderOptions {
             padding: 24,
             load_system_fonts: true,
             font_files: Vec::new(),
+            typography: Typography::default(),
             appearance: Default::default(),
             background_image: None,
             cursor_color: super::CellColor::CellForeground,
@@ -57,6 +123,41 @@ impl Default for RenderOptions {
 impl RenderOptions {
     pub(crate) fn validate(&self) -> Result<()> {
         self.appearance.validate()?;
+        let typography = &self.typography;
+        if !(1..=1000).contains(&typography.normal_weight)
+            || !(1..=1000).contains(&typography.bold_weight)
+            || !typography.thickening.is_finite()
+            || !(0.0..=16.0).contains(&typography.thickening)
+            || !typography.offset_x.is_finite()
+            || typography.offset_x.abs() > self.cell_width as f32
+            || typography
+                .features
+                .iter()
+                .any(|(tag, _)| !tag.iter().all(|byte| (b' '..=b'~').contains(byte)))
+        {
+            return Err(Error::invalid("invalid renderer typography"));
+        }
+        let mut font_bytes = self.font_family.len();
+        for name in typography
+            .fallback_families
+            .iter()
+            .chain(typography.bold_family.iter())
+            .chain(typography.italic_family.iter())
+            .chain(typography.bold_italic_family.iter())
+        {
+            if name.trim().is_empty() {
+                return Err(Error::invalid("empty renderer font family"));
+            }
+            font_bytes = font_bytes.checked_add(name.len()).ok_or_else(limit)?;
+        }
+        self.check_bytes(
+            font_bytes,
+            typography
+                .features
+                .len()
+                .checked_mul(std::mem::size_of::<([u8; 4], u32)>())
+                .ok_or_else(limit)?,
+        )?;
         if self.cell_width == 0
             || self.cell_height == 0
             || self.cell_width > 4096

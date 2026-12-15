@@ -3,8 +3,16 @@ use crate::session::resources::SessionResourceLimits;
 use crate::{Result, SessionId};
 
 impl ManagedResources {
-    fn policy_limits(&self, policy: ResourcePolicy) -> SessionResourceLimits {
+    fn policy_limits(
+        &self,
+        policy: ResourcePolicy,
+        pressure: super::HostMemoryPressure,
+    ) -> SessionResourceLimits {
         let mut limits = self.requested;
+        limits.scrollback_bytes = limits
+            .scrollback_bytes
+            .map(|n| pressure.scale(n as u64) as usize);
+        limits.image_bytes_per_screen = pressure.scale(limits.image_bytes_per_screen);
         if !self.active {
             limits.scrollback_bytes =
                 min_optional(limits.scrollback_bytes, policy.inactive_scrollback_bytes);
@@ -29,27 +37,29 @@ impl Scheduler {
         &mut self,
         id: SessionId,
     ) -> Result<()> {
+        let policy = self.effective_resource_policy();
+        let pressure = self.memory_pressure;
         let entry = self.sessions.get_mut(&id).unwrap();
         if !entry.queued {
             entry.queued = true;
             self.ready.push_back(id);
         }
-        let policy = self.config.resources;
         if policy.has_shared_budgets() {
             return self.rebalance_resources();
         }
-        let limits = entry.resources.policy_limits(policy);
+        let limits = entry.resources.policy_limits(policy, pressure);
         let mut error = None;
         apply_limits(entry, id, limits, &mut self.ready, &mut error);
         error.map_or(Ok(()), Err)
     }
 
     pub(in crate::scheduler) fn rebalance_resources(&mut self) -> Result<()> {
-        let policy = self.config.resources;
+        let policy = self.effective_resource_policy();
+        let pressure = self.memory_pressure;
         if !policy.has_shared_budgets() {
             let mut first_error = None;
             for (&id, entry) in &mut self.sessions {
-                let limits = entry.resources.policy_limits(policy);
+                let limits = entry.resources.policy_limits(policy, pressure);
                 apply_limits(entry, id, limits, &mut self.ready, &mut first_error);
             }
             return first_error.map_or(Ok(()), Err);
@@ -57,7 +67,7 @@ impl Scheduler {
         let mut limits: Vec<_> = self
             .sessions
             .iter()
-            .map(|(&id, entry)| (id, entry.resources.policy_limits(policy)))
+            .map(|(&id, entry)| (id, entry.resources.policy_limits(policy, pressure)))
             .collect();
         if let Some(budget) = policy.scrollback_bytes {
             distribute_budget(

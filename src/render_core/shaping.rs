@@ -1,10 +1,11 @@
-use super::RenderOptions;
+use super::text_raster::TextRasterizer;
+use super::{EmojiPresentation, RenderOptions, ShapingBoundary};
 #[cfg(feature = "render-gpu")]
 use crate::ErrorKind;
 use crate::{Error, Result};
 use cosmic_text::{
-    Attrs, AttrsList, Family, FontSystem, Hinting, LayoutGlyph, ShapeLine, ShapeSpan, Shaping,
-    Style, SwashCache, Weight, Wrap, fontdb,
+    Attrs, AttrsList, Family, FeatureTag, FontFeatures, FontSystem, Hinting, LayoutGlyph,
+    ShapeLine, ShapeSpan, Shaping, Style, Weight, Wrap, fontdb,
 };
 #[cfg(feature = "render-gpu")]
 use cosmic_text::{Buffer, CacheKey, Metrics, SwashContent};
@@ -17,13 +18,29 @@ use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     rc::Rc,
+    sync::Arc,
 };
+use swash::text::Codepoint;
 
 const MAX_CACHED_RUNS: usize = 1024;
 const MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(feature = "render-gpu")]
 const MAX_CACHED_RASTERS: usize = 8192;
 
+struct FontChoice {
+    family: String,
+    font: Arc<cosmic_text::Font>,
+    weight: Weight,
+    color: bool,
+}
+
+impl FontChoice {
+    fn supports(&self, text: &str) -> bool {
+        let charmap = self.font.as_swash().charmap();
+        text.chars()
+            .all(|ch| matches!(ch, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}') || charmap.map(ch) != 0)
+    }
+}
 pub(crate) struct ShapedRun {
     pub glyphs: Vec<LayoutGlyph>,
     #[cfg(feature = "render-gpu")]
@@ -51,7 +68,7 @@ pub(crate) struct TextResources {
     pub fonts: FontSystem,
     #[cfg(feature = "render-gpu")]
     pub empty: Buffer,
-    pub swash: SwashCache,
+    pub swash: TextRasterizer,
     pub grid_metrics: qwertty_term_sprite::Metrics,
     #[cfg(feature = "render-gpu")]
     pub rasters: Vec<RasterizedCustomGlyph>,
@@ -68,22 +85,34 @@ pub(crate) struct TextResources {
     #[cfg(feature = "render-gpu")]
     raster_exhausted: bool,
     options: RenderOptions,
-    family: String,
+    faces: [Vec<FontChoice>; 4],
+    presentation_families: Vec<(String, bool)>,
     shapes: HashMap<u64, Vec<Rc<CachedRun>>>,
     recent: VecDeque<Rc<CachedRun>>,
     cached_bytes: usize,
 }
 
 impl TextResources {
+    #[cfg(any(feature = "headless", test))]
     pub fn new(options: &RenderOptions) -> Result<Self> {
+        options.validate()?;
+        let font_data = options
+            .font_files
+            .iter()
+            .map(|path| std::fs::read(path).map(Arc::new).map_err(Error::from))
+            .collect::<Result<Vec<_>>>()?;
+        Self::new_with_fonts(options, font_data)
+    }
+
+    pub fn new_with_fonts(options: &RenderOptions, font_data: Vec<Arc<Vec<u8>>>) -> Result<Self> {
         options.validate()?;
         // Construct the database explicitly: FontSystem::new always loads system fonts.
         let mut database = fontdb::Database::new();
         if options.load_system_fonts {
             database.load_system_fonts();
         }
-        for path in &options.font_files {
-            database.load_font_file(path)?;
+        for bytes in font_data {
+            database.load_font_source(fontdb::Source::Binary(bytes));
         }
         if database.faces().next().is_none() {
             return Err(Error::invalid(
@@ -131,21 +160,100 @@ impl TextResources {
         } else {
             "monospace".into()
         };
+        if !options.typography.system_fallback {
+            let allowed: Vec<_> = std::iter::once(&family)
+                .chain(options.typography.fallback_families.iter())
+                .chain(options.typography.bold_family.iter())
+                .chain(options.typography.italic_family.iter())
+                .chain(options.typography.bold_italic_family.iter())
+                .map(|name| database.family_name(&self::family(name)).to_owned())
+                .collect();
+            let removed: Vec<_> = database
+                .faces()
+                .filter(|face| !face.families.iter().any(|(name, _)| allowed.contains(name)))
+                .map(|face| face.id)
+                .collect();
+            for id in removed {
+                database.remove_face(id);
+            }
+        }
         let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), database);
         let primary = fonts
             .db()
             .query(&fontdb::Query {
                 families: &[self::family(&family)],
+                weight: Weight(options.typography.normal_weight),
                 ..Default::default()
             })
-            .and_then(|id| fonts.get_font(id, Weight::NORMAL))
+            .and_then(|id| fonts.get_font(id, Weight(options.typography.normal_weight)))
             .ok_or_else(|| Error::invalid("rendering font could not be loaded"))?;
         let grid_metrics = grid_metrics(primary.metrics(), options);
+        // Inspect source tables once; load and shape a presentation face only when needed.
+        let mut presentation_families = Vec::new();
+        if options.typography.system_fallback
+            && options.typography.emoji_presentation != EmojiPresentation::Auto
+        {
+            for face in fonts.db().faces() {
+                if let Some((name, _)) = face.families.first() {
+                    let color = fonts
+                        .db()
+                        .with_face_data(face.id, |data, index| {
+                            swash::FontRef::from_index(data, index as usize).is_some_and(|font| {
+                                font.color_palettes().next().is_some()
+                                    || font.color_strikes().next().is_some()
+                            })
+                        })
+                        .unwrap_or(false);
+                    presentation_families.push((name.clone(), color));
+                }
+            }
+            presentation_families.sort_unstable();
+            presentation_families.dedup();
+        }
+        let faces = std::array::from_fn(|index| {
+            let bold = index & 1 != 0;
+            let italic = index & 2 != 0;
+            let typography = &options.typography;
+            let primary = match (bold, italic) {
+                (true, true) => typography
+                    .bold_italic_family
+                    .as_ref()
+                    .or(typography.italic_family.as_ref())
+                    .or(typography.bold_family.as_ref()),
+                (true, false) => typography.bold_family.as_ref(),
+                (false, true) => typography.italic_family.as_ref(),
+                _ => None,
+            }
+            .unwrap_or(&family);
+            let weight = Weight(if bold {
+                typography.bold_weight
+            } else {
+                typography.normal_weight
+            });
+            let style = if italic { Style::Italic } else { Style::Normal };
+            let choices: Vec<_> = font_choice(&mut fonts, primary, weight, style)
+                .or_else(|| font_choice(&mut fonts, &family, weight, style))
+                .into_iter()
+                .chain(
+                    typography
+                        .fallback_families
+                        .iter()
+                        .filter_map(|name| font_choice(&mut fonts, name, weight, style)),
+                )
+                .collect();
+            choices
+        });
+        if faces.iter().any(Vec::is_empty) {
+            return Err(Error::invalid("renderer font faces could not be loaded"));
+        }
+        let mut retained_options = options.clone();
+        retained_options.background_image = None;
+        retained_options.font_files.clear();
         Ok(Self {
             fonts,
             #[cfg(feature = "render-gpu")]
             empty: Buffer::new_empty(Metrics::new(options.font_size, options.cell_height as f32)),
-            swash: SwashCache::new(),
+            swash: TextRasterizer::new(&options.typography),
             grid_metrics,
             #[cfg(feature = "render-gpu")]
             rasters: Vec::new(),
@@ -161,8 +269,9 @@ impl TextResources {
             has_unused_rasters: false,
             #[cfg(feature = "render-gpu")]
             raster_exhausted: false,
-            options: options.clone(),
-            family,
+            options: retained_options,
+            faces,
+            presentation_families,
             shapes: HashMap::new(),
             recent: VecDeque::new(),
             cached_bytes: 0,
@@ -189,25 +298,109 @@ impl TextResources {
         }) {
             return cached.run.clone();
         }
-        let attrs = AttrsList::new(
-            &Attrs::new()
-                .family(family(&self.family))
-                .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-                .style(if italic { Style::Italic } else { Style::Normal }),
-        );
-        // Terminal cells already have physical order. Ghostty also forces LTR
-        // shaping: paragraph bidi reordering would move text out of its cells.
-        // Use Cosmic's span shaper so joining, fallback and ligatures still run.
+        let typography = &self.options.typography;
+        let mut features = FontFeatures::new();
+        for (tag, value) in &typography.features {
+            features.set(FeatureTag::new(tag), *value);
+        }
+        if !typography.ligatures {
+            for tag in [b"liga", b"clig", b"dlig", b"calt"] {
+                features.disable(FeatureTag::new(tag));
+            }
+        }
+        let choices = &self.faces[usize::from(bold) | (usize::from(italic) << 1)];
+        let primary = &choices[0];
+        let base_attrs = Attrs::new()
+            .family(family(&primary.family))
+            .weight(primary.weight)
+            .style(if italic { Style::Italic } else { Style::Normal })
+            .font_features(features);
+        let mut attrs = AttrsList::new(&base_attrs);
+        for pair in anchors.windows(2).filter(|_| {
+            !typography.fallback_families.is_empty()
+                || typography.emoji_presentation != EmojiPresentation::Auto
+        }) {
+            let range = pair[0].0..pair[1].0;
+            let cell = &text[range.clone()];
+            let presentation = if cell.contains('\u{fe0e}') {
+                EmojiPresentation::Text
+            } else if cell.contains('\u{fe0f}') {
+                EmojiPresentation::Emoji
+            } else {
+                typography.emoji_presentation
+            };
+            let emoji = cell
+                .chars()
+                .any(|ch| ch.is_emoji() && !matches!(ch, '0'..='9' | '#' | '*'))
+                || cell.contains('\u{20e3}');
+            let preferred = if emoji && presentation != EmojiPresentation::Auto {
+                choices.iter().find(|choice| {
+                    choice.color == (presentation == EmojiPresentation::Emoji)
+                        && choice.supports(cell)
+                })
+            } else {
+                None
+            };
+            let discovered =
+                if emoji && presentation != EmojiPresentation::Auto && preferred.is_none() {
+                    self.presentation_families
+                        .iter()
+                        .filter(|(_, color)| *color == (presentation == EmojiPresentation::Emoji))
+                        .filter_map(|(name, _)| {
+                            font_choice(
+                                &mut self.fonts,
+                                name,
+                                Weight(if bold {
+                                    typography.bold_weight
+                                } else {
+                                    typography.normal_weight
+                                }),
+                                if italic { Style::Italic } else { Style::Normal },
+                            )
+                        })
+                        .find(|choice| choice.supports(cell))
+                } else {
+                    None
+                };
+            let choice = preferred
+                .or(discovered.as_ref())
+                .or_else(|| choices.iter().find(|choice| choice.supports(cell)))
+                .unwrap_or(primary);
+            if !std::ptr::eq(choice, primary) {
+                attrs.add_span(
+                    range,
+                    &base_attrs
+                        .clone()
+                        .family(family(&choice.family))
+                        .weight(choice.weight),
+                );
+            }
+        }
+        // Terminal cells already have physical order. Keep paragraph bidi off.
         let mut line = ShapeLine::new(&mut self.fonts, "", &attrs, Shaping::Advanced, 8);
-        line.spans.push(ShapeSpan::new(
-            &mut self.fonts,
-            text,
-            &attrs,
-            0..text.len(),
-            false,
-            0.into(),
-            Shaping::Advanced,
-        ));
+        if typography.shaping_boundary == ShapingBoundary::Cell {
+            for pair in anchors.windows(2) {
+                line.spans.push(ShapeSpan::new(
+                    &mut self.fonts,
+                    text,
+                    &attrs,
+                    pair[0].0..pair[1].0,
+                    false,
+                    0.into(),
+                    Shaping::Advanced,
+                ));
+            }
+        } else {
+            line.spans.push(ShapeSpan::new(
+                &mut self.fonts,
+                text,
+                &attrs,
+                0..text.len(),
+                false,
+                0.into(),
+                Shaping::Advanced,
+            ));
+        }
         let mut glyphs: Vec<_> = line
             .layout(
                 self.options.font_size,
@@ -232,7 +425,8 @@ impl TextResources {
                 .partition_point(|(byte, _)| *byte <= glyph.start)
                 .saturating_sub(1);
             glyph.x += anchors[anchor].1 as f32 * self.options.cell_width as f32
-                - cluster_left[&glyph.start];
+                - cluster_left[&glyph.start]
+                + typography.offset_x;
         }
         let bytes = text.len()
             + std::mem::size_of_val(anchors)
@@ -307,7 +501,7 @@ impl TextResources {
         self.rasters = Vec::new();
         self.raster_ids = HashMap::new();
         self.raster_bytes = 0;
-        self.swash = SwashCache::new();
+        self.swash = TextRasterizer::new(&self.options.typography);
         self.raster_epoch = self.raster_epoch.wrapping_add(1);
         self.prepared_runs = Vec::new();
         self.has_unused_rasters = false;
@@ -421,6 +615,34 @@ impl TextResources {
         self.prepared_runs.push(Rc::downgrade(run));
         Ok(())
     }
+}
+
+fn font_choice(
+    fonts: &mut FontSystem,
+    name: &str,
+    weight: Weight,
+    style: Style,
+) -> Option<FontChoice> {
+    let id = fonts.db().query(&fontdb::Query {
+        families: &[family(name)],
+        weight,
+        style,
+        ..Default::default()
+    })?;
+    let face_weight = fonts.db().face(id)?.weight;
+    let font = fonts.get_font(id, weight)?;
+    let swash = font.as_swash();
+    let variable = swash
+        .variations()
+        .find_by_tag(u32::from_be_bytes(*b"wght"))
+        .is_some();
+    let color = swash.color_palettes().next().is_some() || swash.color_strikes().next().is_some();
+    Some(FontChoice {
+        family: name.to_owned(),
+        font,
+        weight: if variable { weight } else { face_weight },
+        color,
+    })
 }
 
 fn grid_metrics(

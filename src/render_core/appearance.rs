@@ -168,6 +168,18 @@ impl Appearance {
         )
     }
 
+    pub(crate) fn background_luminance(
+        &self,
+        background: u32,
+        alpha: u8,
+        default_background: u32,
+    ) -> f32 {
+        let alpha = f32::from(alpha) / 255.0;
+        luminance(background) * alpha
+            + luminance(default_background) * f32::from(self.background_alpha()) / 255.0
+                * (1.0 - alpha)
+    }
+
     fn contrasted_color(
         &self,
         foreground: u32,
@@ -182,11 +194,7 @@ impl Appearance {
         // The native shader compares linear, premultiplied colors, before
         // antialiasing. A contrast replacement is deliberately fully opaque.
         let fg = luminance(foreground) * (f32::from(foreground_alpha) / 255.0);
-        let bg_alpha = f32::from(background_alpha) / 255.0;
-        let bg = luminance(background) * bg_alpha
-            + luminance(default_background)
-                * (f32::from(self.background_alpha()) / 255.0)
-                * (1.0 - bg_alpha);
+        let bg = self.background_luminance(background, background_alpha, default_background);
         if contrast(fg, bg) >= self.minimum_contrast {
             (foreground, foreground_alpha)
         } else if contrast(1.0, bg) > contrast(0.0, bg) {
@@ -265,7 +273,7 @@ impl RenderOptions {
     }
 }
 
-fn luminance(rgb: u32) -> f32 {
+pub(crate) fn luminance(rgb: u32) -> f32 {
     let linear = |shift: u32| fast_srgb8::srgb8_to_f32((rgb >> shift) as u8);
     0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
 }
@@ -277,6 +285,57 @@ fn contrast(a: f32, b: f32) -> f32 {
 fn no_minimum_contrast(codepoint: char) -> bool {
     matches!(codepoint as u32,
         0x2500..=0x259f | 0x1fb00..=0x1fbff | 0x1cc00..=0x1cebf | 0xe0b0..=0xe0d7)
+}
+
+/// Ghostty's linear-corrected mask preserves the perceived weight of sRGB text.
+/// Foreground and background luminance are premultiplied, before glyph coverage.
+pub(crate) fn corrected_coverage(coverage: f32, foreground: f32, background: f32) -> f32 {
+    if coverage <= 0.0 || coverage >= 1.0 || (foreground - background).abs() <= 0.001 {
+        return coverage;
+    }
+    let encode = |v: f32| {
+        if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    let blended = encode(foreground) * coverage + encode(background) * (1.0 - coverage);
+    let blended = if blended <= 0.04045 {
+        blended / 12.92
+    } else {
+        ((blended + 0.055) / 1.055).powf(2.4)
+    };
+    ((blended - background) / (foreground - background)).clamp(0.0, 1.0)
+}
+
+/// Composite straight linear RGB into standard sRGB-premultiplied bytes.
+pub(crate) fn blend_pixel(target: &mut [u8], source: [f32; 3], alpha: f32) {
+    if alpha == 0.0 {
+        return;
+    }
+    if alpha == 1.0 {
+        for channel in 0..3 {
+            target[channel] = fast_srgb8::f32_to_srgb8(source[channel]);
+        }
+        target[3] = 255;
+        return;
+    }
+    let destination_alpha = f32::from(target[3]) / 255.0;
+    let out_alpha = alpha + destination_alpha * (1.0 - alpha);
+    for channel in 0..3 {
+        let destination = if destination_alpha == 0.0 {
+            0.0
+        } else {
+            fast_srgb8::srgb8_to_f32((f32::from(target[channel]) / destination_alpha).round() as u8)
+                * destination_alpha
+        };
+        let straight = fast_srgb8::f32_to_srgb8(
+            (source[channel] * alpha + destination * (1.0 - alpha)) / out_alpha,
+        );
+        target[channel] = (f32::from(straight) * out_alpha).round() as u8;
+    }
+    target[3] = (out_alpha * 255.0).round() as u8;
 }
 
 #[cfg(test)]

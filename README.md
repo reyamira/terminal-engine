@@ -304,6 +304,19 @@ for the excess. The estimate includes shared atlases, owned textures, buffers
 and selected CPU caches, not driver residency or application-owned targets.
 Use a separate pool to isolate a manager's budget.
 
+Forward host memory notifications with `set_memory_pressure` on the scheduler
+and manager. Elevated pressure halves the budget. Critical pressure quarters
+it and evicts inactive views. Restore normal pressure when the host recovers.
+After device loss, create a replacement `GpuResources` pool and await
+`recover(&resources)`. Rebind external targets and supply visible sources again.
+
+Both portable renderers use `RenderOptions.typography`. For example,
+`options.typography.features = vec![(*b"ss01", 1)]` selects a stylistic set.
+Use `ShapingBoundary::Cell` to prevent ligatures across cell boundaries.
+Face overrides, fallback order, weights, thickening and emoji preferences
+depend on the available fonts. Set `cell_width`, `cell_height` and `baseline`
+on the render options and `offset_x` on the typography settings.
+
 See the [rendering parity audit](docs/rendering-parity.md) before replacing
 the native renderer.
 
@@ -314,6 +327,13 @@ on a Vulkan host. Use `metal` on macOS or `dx12` on Windows. The probe requires
 a hardware adapter. The portable GPU workflow builds both targets on hosted
 runners. Only a manual dispatch with `hardware=true` runs the native GPU probes
 on trusted self-hosted runners.
+
+For local compilation without linking or GPU access, run
+`scripts/check-gpu-portability.sh prepare --target aarch64-apple-darwin` once,
+then `scripts/check-gpu-portability.sh check --target aarch64-apple-darwin`.
+Use `x86_64-pc-windows-gnu` for Windows. Preparation uses a private Rust toolchain
+under the Cargo target directory. For offline checks, cache the source archive
+and set `GHOSTTY_ZIG_SYSTEM_DIR` to the populated Zig package directory.
 
 Run `cargo run --release --no-default-features --features render-cpu,render-gpu --example render_scale -- gpu scale`
 for eight active sessions, scrolling, alternate-screen updates and a 3840 × 2156
@@ -344,6 +364,9 @@ For image-heavy workloads, run
 This compares overlapping placements, sparse updates, movement and replacement
 with two generated RGBA images. The report separates terminal input from rendering
 and GPU completion. Pixel checks and readback run outside the timed region.
+`encode_through_submission` excludes the explicit completion wait. On supported
+WGPU devices, `gpu_commands` measures the encoded rendering and presentation
+interval with GPU timestamps. It excludes preceding queue uploads.
 
 For visual comparisons, run
 `cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_parity -- --output target/gpu-parity`.

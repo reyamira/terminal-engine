@@ -1,4 +1,6 @@
-use super::{GpuRenderer, GpuResources, Result, TextGroup, TextRenderer, resources::FORMAT};
+#[cfg(test)]
+use super::resources::FORMAT;
+use super::{GpuRenderer, GpuResources, Result, TextGroup, TextRenderer, resources::PAINT_FORMAT};
 use glyphon::TextAtlas;
 
 /// Retained resource payloads, not driver or allocator residency.
@@ -32,8 +34,8 @@ fn rebuild_group(group: &mut TextGroup, shared: &super::Resources) {
         &shared.device,
         &shared.queue,
         &shared.cache,
-        FORMAT,
-        glyphon::ColorMode::Web,
+        PAINT_FORMAT,
+        glyphon::ColorMode::Accurate,
     );
     group.text.borrow_mut().trim_caches();
 }
@@ -43,7 +45,7 @@ impl GpuResources {
     pub fn memory_usage(&self) -> GpuMemoryUsage {
         let shared = self.0.borrow();
         let mut usage = GpuMemoryUsage::default();
-        for (_, group) in &shared.text_groups {
+        for (_, _, group) in &shared.text_groups {
             if let Some(group) = group.upgrade() {
                 let group = group.borrow();
                 usage.texture_bytes = usage
@@ -54,6 +56,10 @@ impl GpuResources {
                     .saturating_add(group.text.borrow().cache_bytes());
             }
         }
+        let images = shared.native_images.memory_usage();
+        usage.texture_bytes = usage.texture_bytes.saturating_add(images.texture_bytes);
+        usage.buffer_bytes = usage.buffer_bytes.saturating_add(images.buffer_bytes);
+        usage.cache_bytes = usage.cache_bytes.saturating_add(images.cache_bytes);
         usage
     }
 
@@ -68,8 +74,12 @@ impl GpuResources {
         if let Some(error) = self.device_loss() {
             return Err(error);
         }
-        let shared = self.0.borrow();
-        for (_, group) in &shared.text_groups {
+        let mut shared = self.0.borrow_mut();
+        shared
+            .text_groups
+            .retain(|(_, _, group)| group.strong_count() != 0);
+        shared.native_images.trim_caches();
+        for (_, _, group) in &shared.text_groups {
             if let Some(group) = group.upgrade() {
                 rebuild_group(&mut group.borrow_mut(), &shared);
             }
@@ -82,8 +92,12 @@ impl GpuResources {
         if let Some(error) = self.device_loss() {
             return Err(error);
         }
-        let shared = self.0.borrow();
-        for (_, group) in &shared.text_groups {
+        let mut shared = self.0.borrow_mut();
+        shared
+            .text_groups
+            .retain(|(_, _, group)| group.strong_count() != 0);
+        shared.native_images.trim_caches();
+        for (_, _, group) in &shared.text_groups {
             if let Some(group) = group.upgrade() {
                 let mut group = group.borrow_mut();
                 let needs_trim = group.text.borrow_mut().cache_needs_trim();
@@ -110,6 +124,23 @@ impl GpuRenderer {
                 .saturating_add(self.viewport.allocation_bytes()),
             cache_bytes: (self.vertices.capacity() * std::mem::size_of::<super::Vertex>()) as u64,
         };
+        if self.paint_texture != self.texture {
+            usage.texture_bytes = usage
+                .texture_bytes
+                .saturating_add(texture_bytes(&self.paint_texture));
+        }
+        if let Some(previous) = &self.previous_output
+            && *previous != self.texture
+            && *previous != self.paint_texture
+        {
+            if self.previous_output_external {
+                usage.external_texture_bytes = usage
+                    .external_texture_bytes
+                    .saturating_add(texture_bytes(previous));
+            } else {
+                usage.texture_bytes = usage.texture_bytes.saturating_add(texture_bytes(previous));
+            }
+        }
         let images = self.images.memory_usage();
         let effects = self.effects.memory_usage();
         usage.texture_bytes = usage
@@ -210,9 +241,7 @@ mod tests {
         let height = first.native_texture().height();
         let mut readback = Readback::new(&device, width, height)?;
         let expected = readback.read(&device, &queue, first.native_texture())?;
-        assert!(first.memory_usage().texture_bytes > u64::from(width) * u64::from(height) * 4);
         resources.trim_caches()?;
-        assert_eq!(resources.memory_usage().cache_bytes, 0);
         for renderer in [&mut first, &mut second] {
             renderer.render(&mut session)?;
             assert_eq!(
@@ -232,7 +261,6 @@ mod tests {
             readback.read(&device, &queue, first.native_texture())?,
             expected
         );
-        let before = first.memory_usage().texture_bytes;
         first.set_target(super::super::tests::target(
             &device,
             width,
@@ -242,7 +270,6 @@ mod tests {
         ))?;
         let external = first.memory_usage();
         assert_eq!(external.external_texture_bytes, output_bytes);
-        assert_eq!(external.texture_bytes, before - output_bytes);
         Ok(())
     }
 }

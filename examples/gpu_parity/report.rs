@@ -170,7 +170,7 @@ pub fn write(args: &Args, runs: &[Run]) -> Result<()> {
         metric_definition: "RGB channel absolute errors after byte-space compositing over black and white; p95 pools six channel samples/pixel; over-8 counts pixels with any sample >8; alpha error is separate. All metrics use only the named region, without registration or blur.",
         caveats: [
             "Ghostty native FreeType/HarfBuzz and cosmic-text/swash rasterization can differ even with the same family, baseline and cell geometry; fc-match records the primary font, not fallback glyph faces.",
-            "Faint uses native fixed 0.5 opacity; no unsupported native faint-opacity setting is claimed. Cursor blink is disabled. Held output uses explicit release, not timeout.",
+            "Native sRGB target pixels are unpremultiplied in linear space before sRGB encoding. Faint uses native fixed 0.5 opacity; no unsupported native faint-opacity setting is claimed. Cursor blink is disabled. Held output uses explicit release, not timeout.",
             "Pixel differences are diagnostic, not a universal parity threshold. Exercise, opaque generation markers, held-frame identity, release updates and repeat identity are separate checks.",
         ],
         dimensions,

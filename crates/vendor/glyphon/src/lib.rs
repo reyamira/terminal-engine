@@ -60,6 +60,7 @@ pub(crate) struct GlyphToRender {
     color: u32,
     content_type_with_srgb: [u16; 2],
     depth: f32,
+    background_luminance: f32,
 }
 
 /// The screen resolution to use when rendering text.
@@ -122,6 +123,9 @@ pub struct TextArea<'a> {
     pub default_color: Color,
     /// Additional custom glyphs to render.
     pub custom_glyphs: &'a [CustomGlyph],
+    /// Premultiplied linear background luminance for text weight correction.
+    /// A negative value disables correction.
+    pub background_luminance: f32,
 }
 
 pub(crate) struct State<'a> {

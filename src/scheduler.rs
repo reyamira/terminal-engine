@@ -102,6 +102,7 @@ struct Entry {
 /// No timer runs unless native animation, inactive compression, or a caller timeout requires it.
 pub struct Scheduler {
     config: SchedulerConfig,
+    memory_pressure: resources::HostMemoryPressure,
     sessions: HashMap<SessionId, Entry>,
     ready: VecDeque<SessionId>,
     deadlines: BTreeSet<(Instant, SessionId)>,
@@ -129,6 +130,7 @@ impl Scheduler {
         };
         Self {
             config,
+            memory_pressure: resources::HostMemoryPressure::Normal,
             sessions: HashMap::new(),
             ready: VecDeque::new(),
             deadlines: BTreeSet::new(),

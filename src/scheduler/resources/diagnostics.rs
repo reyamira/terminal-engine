@@ -56,6 +56,8 @@ pub struct SessionResourceDiagnostics {
 #[derive(Debug)]
 pub struct SchedulerDiagnostics {
     pub policy: ResourcePolicy,
+    pub effective_policy: ResourcePolicy,
+    pub memory_pressure: super::HostMemoryPressure,
     pub service_calls: u64,
     /// Lifetime totals include sessions that were removed.
     pub scheduling: ServiceStatistics,
@@ -83,6 +85,8 @@ impl Scheduler {
         let mut sessions = Vec::with_capacity(self.sessions.len());
         let mut report = SchedulerDiagnostics {
             policy: self.config.resources,
+            effective_policy: self.effective_resource_policy(),
+            memory_pressure: self.memory_pressure,
             service_calls: self.service_calls,
             scheduling: self.statistics,
             ready_sessions: self.ready.len(),

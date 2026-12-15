@@ -30,6 +30,7 @@ impl PostprocessShader {
 #[derive(Default)]
 pub(crate) struct EffectsState {
     pipelines: Vec<wgpu::RenderPipeline>,
+    shaders: Vec<PostprocessShader>,
     layout: Option<wgpu::BindGroupLayout>,
     sampler: Option<wgpu::Sampler>,
     uniform: Option<wgpu::Buffer>,
@@ -68,7 +69,12 @@ impl EffectsState {
         GpuMemoryUsage {
             texture_bytes: self.memory_bytes() - buffer_bytes,
             buffer_bytes,
-            ..Default::default()
+            cache_bytes: self
+                .shaders
+                .iter()
+                .map(|s| s.source.capacity() as u64)
+                .sum(),
+            external_texture_bytes: 0,
         }
     }
 
@@ -80,6 +86,14 @@ impl EffectsState {
 }
 
 impl GpuRenderer {
+    pub(super) async fn restore_effects_from(&mut self, previous: &Self) -> Result<()> {
+        self.set_postprocess_shaders(&previous.effects.shaders)
+            .await?;
+        self.effects.time = previous.effects.time;
+        self.effects.frame = previous.effects.frame;
+        Ok(())
+    }
+
     /// Validate and replace the shader chain without modifying a working chain
     /// on failure. An empty slice disables postprocessing and releases scratch
     /// resources. Pipelines and two ping-pong textures are reused across frames.
@@ -203,6 +217,7 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
         self.effects.pipelines = pipelines;
+        self.effects.shaders = shaders.to_vec();
         self.effects.layout = Some(layout);
         self.effects.sampler = Some(sampler);
         self.effects.uniform = Some(uniform);
@@ -243,9 +258,28 @@ impl GpuRenderer {
         }
         let target = self.effects.background.as_ref().unwrap();
         if resized || self.effects.background_generation != self.scene.background_layer.generation {
+            // CPU backgrounds use sRGB-premultiplied bytes; the paint surface
+            // stores linear-premultiplied values through an sRGB view.
+            let mut upload = std::borrow::Cow::Borrowed(pixels.data());
+            if pixels.data().chunks_exact(4).any(|pixel| pixel[3] != 255) {
+                for pixel in upload.to_mut().chunks_exact_mut(4) {
+                    let alpha = f32::from(pixel[3]) / 255.0;
+                    for channel in &mut pixel[..3] {
+                        *channel = if alpha == 0.0 {
+                            0
+                        } else {
+                            fast_srgb8::f32_to_srgb8(
+                                fast_srgb8::srgb8_to_f32(
+                                    (f32::from(*channel) / alpha).round() as u8
+                                ) * alpha,
+                            )
+                        };
+                    }
+                }
+            }
             self.queue.write_texture(
                 target.as_image_copy(),
-                pixels.data(),
+                &upload,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(pixels.width() * 4),
@@ -268,7 +302,7 @@ impl GpuRenderer {
                         y: top + self.scene.options.padding,
                         z: 0,
                     },
-                    ..self.texture.as_image_copy()
+                    ..self.paint_texture.as_image_copy()
                 },
                 wgpu::Extent3d {
                     width: pixels.width(),

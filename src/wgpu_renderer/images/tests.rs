@@ -4,7 +4,7 @@ use crate::{Session, SessionOptions};
 #[cfg(feature = "headless")]
 use crate::{
     Theme,
-    wgpu_renderer::{GpuResources, Readback, tests::target},
+    wgpu_renderer::{GpuResources, Readback, resources::FORMAT, tests::target},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -67,6 +67,12 @@ fn native_textures_match_cpu_crops_layers_alpha_and_retention() -> Result<()> {
             &[240, 20, 80, 96, 0, 180, 220, 192],
         )?;
         session.feed(b"\x1b[1;6H\x1b_Ga=p,i=2,p=5,c=2,r=3,X=2,Y=1,z=2,q=2\x1b\\")?;
+        // Independent draws share a pass, but this later overlap must see their result.
+        session.feed(b"\x1b[2;2H\x1b_Ga=p,i=2,p=6,c=3,r=1,z=3,q=2\x1b\\")?;
+        // An opaque overlap can stay in that pass; the next alpha draw cannot.
+        transmit(&mut session, "a=t,f=32,i=4,s=1,v=1", &[30, 150, 210, 255])?;
+        session.feed(b"\x1b_Ga=p,i=4,p=7,c=2,r=1,z=4,q=2\x1b\\")?;
+        session.feed(b"\x1b_Ga=p,i=2,p=8,c=2,r=1,z=5,q=2\x1b\\")?;
         for transition in 0..4 {
             if transition == 1 {
                 session.feed(b"\x1b[2;1H")?;
@@ -186,5 +192,53 @@ fn native_texture_storage_rejects_aggregate_budget_overflow() -> Result<()> {
         &queue,
     )?;
     assert_eq!(images.memory_usage().texture_bytes, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan GPU"]
+fn native_image_pool_reuses_content_across_sessions_and_releases_last_owner() -> Result<()> {
+    let (device, queue) = native_device()?;
+    let shared = ImageResources::new(&device);
+    let options = RenderOptions {
+        cell_width: 4,
+        cell_height: 4,
+        baseline: 3.0,
+        ..Default::default()
+    };
+    let mut first = Images::new(&device, &shared);
+    let mut second = Images::new(&device, &shared);
+    let mut sessions = [
+        Session::replay(SessionOptions::default())?,
+        Session::replay(SessionOptions::default())?,
+    ];
+    let pixels = [40, 80, 120, 255];
+    for (session, images) in sessions.iter_mut().zip([&mut first, &mut second]) {
+        transmit(session, "a=T,f=32,i=1,s=1,v=1,c=1,r=1,C=1", &pixels)?;
+        images.update(&mut Source::Session(session), &options, &device, &queue)?;
+    }
+    assert_eq!(shared.memory_usage().texture_bytes, 4);
+    assert!(Rc::ptr_eq(
+        &first.textures[&1].image,
+        &second.textures[&1].image
+    ));
+    assert_eq!(first.memory_usage().texture_bytes, 0);
+    transmit(
+        &mut sessions[1],
+        "a=T,f=32,i=1,s=1,v=1,c=1,r=1,C=1",
+        &[41, 80, 120, 255],
+    )?;
+    second.update(
+        &mut Source::Session(&mut sessions[1]),
+        &options,
+        &device,
+        &queue,
+    )?;
+    assert_eq!(shared.memory_usage().texture_bytes, 8);
+    drop(first);
+    assert_eq!(shared.memory_usage().texture_bytes, 4);
+    drop(second);
+    assert_eq!(shared.memory_usage().texture_bytes, 0);
+    assert_eq!(shared.memory_usage().cache_bytes, 0);
     Ok(())
 }
