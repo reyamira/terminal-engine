@@ -44,6 +44,11 @@ pub fn build() {
     fs::copy(root.join("build.zig"), stage.join("build.zig")).unwrap();
     fs::copy(root.join("runtime.zig"), stage.join("src/gizmo_runtime.zig")).unwrap();
     fs::copy(root.join("bridge.zig"), stage.join("src/gizmo_gpu.zig")).unwrap();
+    let bridge = stage.join("src/gizmo_gpu");
+    fs::create_dir_all(&bridge).unwrap();
+    for name in ["device.zig", "context.zig", "render.zig", "presentation.zig", "dmabuf.zig"] {
+        fs::copy(root.join("bridge").join(name), bridge.join(name)).unwrap();
+    }
     fs::copy(root.join("dmabuf.c"), stage.join("src/gizmo_dmabuf.c")).unwrap();
     fs::copy(root.join("snapshot.zig"), stage.join("src/gizmo_snapshot.zig")).unwrap();
     replace(&stage, "src/terminal/c/terminal.zig", "    effects: Effects = .{},", "    effects: Effects = .{},\n    gpu_hold_epoch: u64 = 0,\n    gpu_hold_start: ?std.Io.Timestamp = null,\n    gpu_hold_clock_failed: bool = false,");
