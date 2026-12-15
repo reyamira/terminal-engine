@@ -1,0 +1,68 @@
+//! Package-local source acquisition; never imports an application build script.
+use std::{env, fs, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}};
+
+use sha2::{Digest, Sha256};
+
+use crate::GHOSTTY_COMMIT as COMMIT;
+const ARCHIVE_SHA256: &str = "586c5b87bff4e93322cb84e98f4144cd8c2832ced068234d7e032a53b3499cad";
+
+pub fn run(command: &mut Command) -> Vec<u8> {
+    let output = command.output().unwrap_or_else(|error| panic!("cannot run {command:?}: {error}"));
+    assert!(output.status.success(), "command failed: {command:?}\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    output.stdout
+}
+
+pub fn extract_source(out: &Path, stage: &Path) {
+    if stage.exists() { fs::remove_dir_all(stage).expect("remove previous private staging tree"); }
+    fs::create_dir_all(stage).expect("create private source staging directory");
+    if let Some(source) = env::var_os("GHOSTTY_SOURCE_DIR") {
+        let source = PathBuf::from(source).canonicalize().expect("resolve GHOSTTY_SOURCE_DIR");
+        println!("cargo:rerun-if-changed={}", source.display());
+        let top = run(Command::new("git").arg("-C").arg(&source).args(["rev-parse", "--show-toplevel"]));
+        assert_eq!(Path::new(std::str::from_utf8(&top).expect("Git root UTF-8").trim()).canonicalize().unwrap(), source,
+            "GHOSTTY_SOURCE_DIR must name the Git repository root");
+        let object = run(Command::new("git").arg("-C").arg(&source).args(["cat-file", "commit", COMMIT]));
+        let mut hash = Command::new("git").arg("-C").arg(&source).args(["hash-object", "-t", "commit", "--stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("verify Git commit object");
+        hash.stdin.take().unwrap().write_all(&object).expect("hash Git commit object");
+        let hash = hash.wait_with_output().expect("read Git object hash");
+        assert!(hash.status.success() && String::from_utf8_lossy(&hash.stdout).trim() == COMMIT,
+            "GHOSTTY_SOURCE_DIR does not contain the verified pinned commit");
+        let archive = out.join("ghostty-git.tar");
+        run(Command::new("git").arg("-C").arg(source).args(["archive", "--format=tar", "--output"]).arg(&archive).arg(COMMIT));
+        run(Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(stage));
+        fs::remove_file(archive).expect("remove temporary Git archive");
+    } else {
+        let archive = if let Some(path) = env::var_os("GHOSTTY_SOURCE_ARCHIVE") {
+            let archive = PathBuf::from(path);
+            println!("cargo:rerun-if-changed={}", archive.display());
+            archive.canonicalize().expect("resolve GHOSTTY_SOURCE_ARCHIVE")
+        } else {
+            let archive = out.join(format!("ghostty-{COMMIT}.tar.gz"));
+            if !archive.exists() {
+                let download = out.join("ghostty-download.tar.gz");
+                run(Command::new("curl").args(["--fail", "--location", "--retry", "2", "--connect-timeout", "30", "--max-time", "300"])
+                    .arg(format!("https://codeload.github.com/ghostty-org/ghostty/tar.gz/{COMMIT}"))
+                    .arg("--output").arg(&download));
+                fs::rename(download, &archive).expect("store downloaded source archive");
+            }
+            archive
+        };
+        verify_archive(&archive);
+        run(Command::new("tar").arg("-xzf").arg(archive).arg("--strip-components=1").arg("-C").arg(stage));
+    }
+}
+
+fn verify_archive(path: &Path) {
+    let mut source = fs::File::open(path)
+        .unwrap_or_else(|error| panic!("cannot open Ghostty source archive {}: {error}", path.display()));
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = source.read(&mut buffer).expect("read Ghostty source archive");
+        if count == 0 { break; }
+        digest.update(&buffer[..count]);
+    }
+    assert_eq!(format!("{:x}", digest.finalize()), ARCHIVE_SHA256,
+        "Ghostty source archive checksum mismatch: {}", path.display());
+}

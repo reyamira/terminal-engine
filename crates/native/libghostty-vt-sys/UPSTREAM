@@ -1,0 +1,67 @@
+Base: https://github.com/Uzaaft/libghostty-rs
+Revision: 4466c0f45f51f964f86d1974a50502dbec7cb0de
+Packages: crates/libghostty-vt and crates/libghostty-vt-sys, version 0.2.1
+Local package paths: crates/native/libghostty-vt and crates/native/libghostty-vt-sys.
+License: MIT OR Apache-2.0; original combined license preserved as LICENSE.
+
+Local delta:
+- Package version 0.2.1-gizmo.2 preserves the imported Gizmo derivative identity.
+  This repository keeps the packages unpublished.
+- Rust FFI declarations and target layouts were regenerated from the VT 1.1.0 headers.
+- Cargo manifests use an exact local sys dependency; upstream attribution remains here.
+- Each package includes its own LICENSE and this attribution file.
+- The offscreen feature enables the optional native build.
+- libghostty-vt/src/lib.rs exports the feature-gated offscreen module.
+- offscreen/mod.rs reexports the public API from private resource modules.
+  offscreen/ implements thread-bound renderers, exclusive texture leases,
+  shared EGL consumers, explicit external EGL hosts and diagnostic readback.
+  The binding reads the real Terminal.inner and native RenderState handles;
+  neither native terminal pointers nor Rust object layouts become public.
+  First render binds a renderer to the terminal's unique, non-pointer ID.
+- libghostty-vt-sys/build.rs dispatches offscreen to package-local native/build.rs.
+  The sys package includes all adapters and its pinned-source acquisition helper.
+- VT-only builds use the same source revision. System builds require VT >=1.1.0 and <2.0.0.
+- Local source archives use portable Rust SHA256 verification and Cargo rebuild tracking.
+  VT-only builds explicitly disable the Ghostty executable.
+
+Native source: Ghostty 58deb5fb92503433c9da25047f9e7932b0ef1a2c (VT 1.1.0).
+The experiment compiles native VT exports and renderer in one Zig module.
+The private adapter uses terminal/c/terminal.zig:zigTerminal for the C wrapper.
+It does not reproduce TerminalWrapper, Rust Terminal, or native Terminal layouts.
+
+The native build changes only its verified, private staged source tree:
+- App-global I/O becomes a scoped per-context std.Io.
+- The runtime surface and mailbox become synchronous notification state.
+- The unused renderer-thread type becomes a standalone boundary.
+- The caller owns Kitty animation ticks; GPU update does not run a second clock.
+- The native VT root imports the renderer bridge, so both share module instances.
+- Glad's context starts and resets to zero, so external EGL proc loading cannot
+  make teardown call dlclose on an uninitialized loader handle.
+- The C RenderState coordinator preserves lazy agent dirty flags and records
+  generations only for newly captured native row, cursor, color and image changes.
+- GPU updates borrow that canonical native snapshot, compare independent seen
+  generations, and restore agent dirty flags after native cell rebuilding.
+- The generic renderer skips recapturing a borrowed snapshot and indexes only
+  its viewport rows, even when an agent requests overscan.
+- Texture exports replace the private presentation readback path. Producer and
+  consumer GLsync objects replace its unconditional glFinish.
+- Explicit shared display references keep other sessions and consumers alive.
+  External EGL displays remain caller-owned; calls restore host EGL bindings.
+- EGL loader initialization is published once across threads; GL dispatch and
+  renderer I/O remain thread-local.
+Native terminal shaders, generic renderer, fonts, atlases and image passes remain
+upstream code. Source pin changes require a deliberate adapter update.
+The optional artifact is one private shared library. Zig resolves its C++ shader
+dependencies and runtime at that boundary. Cargo's per-build library lookup
+locates it for the example; no global loader setting or system install is used.
+
+The experiment additionally compiles the pinned shader translation and inspector
+type dependencies: glslang, SPIRV-Cross, Dear ImGui, Oniguruma and libxev.
+Dependency source URLs, hashes and upstream license files remain in the pinned
+Ghostty package manifests and the private build source/cache. The experiment
+also uses unchanged z2d, Unicode, stb and system-font code. The sys package
+preserves their notices under licenses/. Its native/ directory contains the
+local adaptations, not the full upstream source downloaded during a build.
+Follow the source and license terms when distributing binaries. Collect exact
+native dependency sources and complete build/runtime notices yourself.
+This repository has no binary packaging tool; crate sources alone are not a binary bundle.

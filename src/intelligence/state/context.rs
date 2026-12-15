@@ -9,8 +9,7 @@ use super::{IntelligenceSource, display_text};
 const MAX_DEPTH: usize = 32;
 const MAX_ID_BYTES: usize = 64;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionContextKind {
     Boot,
@@ -30,8 +29,7 @@ pub enum ExecutionContextKind {
 }
 
 /// A child-reported context. All fields are untrusted, including PID and host names.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExecutionContext {
     pub source: IntelligenceSource,
     /// Exact decoded protocol identity, not display-sanitized text.
@@ -49,8 +47,7 @@ pub struct ExecutionContext {
     pub session_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextExitReason {
     Success,
@@ -60,8 +57,7 @@ pub enum ContextExitReason {
 }
 
 /// Latest explicitly ended command context, without command text or OS identity handles.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ContextExit {
     pub source: IntelligenceSource,
     pub context_id: String,

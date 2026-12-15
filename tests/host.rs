@@ -1,0 +1,108 @@
+//! Boundary contracts for hosts that already own their PTY or remote transport.
+use std::{
+    cell::RefCell,
+    io::{self, Write},
+    rc::Rc,
+};
+use terminal_engine::{AgentStatus, HostTransport, PtySize, Session, SessionMode, SessionOptions};
+
+#[test]
+fn first_native_lookup_freezes_handlers_without_preventing_sessions() {
+    use libghostty_vt::sys;
+    assert_eq!(terminal_engine::unicode::codepoint_width('界'), 2);
+    assert!(sys::LOGGER.install(&sys::LogStderr).is_err());
+    let mut session = Session::replay(SessionOptions::default()).unwrap();
+    session.feed("界".as_bytes()).unwrap();
+    assert_eq!(session.frame().unwrap().lines[0].cells[0].width, 2);
+}
+
+#[derive(Clone, Default)]
+struct Host {
+    bytes: Rc<RefCell<Vec<u8>>>,
+    sizes: Rc<RefCell<Vec<PtySize>>>,
+}
+
+impl Write for Host {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.borrow_mut().write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl HostTransport for Host {
+    fn resize(&mut self, size: PtySize) -> io::Result<()> {
+        if size.columns > 100 {
+            return Err(io::Error::other("remote grid rejected"));
+        }
+        self.sizes.borrow_mut().push(size);
+        Ok(())
+    }
+}
+
+#[test]
+fn fragmented_reports_obey_terma_boundaries_and_preserve_reply_order() {
+    let host = Host::default();
+    let mut session = Session::attach(SessionOptions::default(), host.clone()).unwrap();
+    let mut observer = session.view().unwrap();
+    session.send(b"before").unwrap();
+    for byte in b"\x1b]3008;start=ui;type=app\x1b\\\x1b]26;CodeAgent=tool;Status=running\x07\x1b[6n"
+    {
+        session.feed(std::slice::from_ref(byte)).unwrap();
+    }
+    let state = session.intelligence();
+    let agent = state.agent.as_ref().unwrap();
+    assert_eq!(agent.status, Some(AgentStatus::Running));
+    assert_eq!(agent.context_id.as_deref(), Some("ui"));
+    assert!(!state.replay);
+    session
+        .feed(b"\x1b]26;Status=error\x1b[0m\x1b]3008;end=ui\x18\x1b]3008;end=ui\x1b")
+        .unwrap();
+    assert_eq!(session.intelligence(), state);
+    session.feed(b"\\\x1b[?2004h").unwrap();
+    assert!(session.intelligence().contexts.is_empty());
+    assert!(session.intelligence().agent.is_none());
+    session.paste(b"after").unwrap();
+    observer.frame().unwrap();
+    assert_eq!(
+        host.bytes.borrow().as_slice(),
+        b"before\x1b[1;1R\x1b[200~after\x1b[201~"
+    );
+}
+
+#[test]
+fn rejected_resize_and_snapshot_cannot_transfer_process_ownership() {
+    let host = Host::default();
+    let mut session = Session::attach(SessionOptions::default(), host.clone()).unwrap();
+    session.resize(25, 4, 10, 12).unwrap();
+    assert!(session.resize(101, 4, 10, 12).is_err());
+    assert_eq!(session.info().columns, 25);
+    assert_eq!(host.sizes.borrow().last().unwrap().width, 250);
+    session.feed(b"retained\x1b]133;D;7\x07").unwrap();
+    let checkpoint = session.snapshot().unwrap();
+    let mut replay = Session::restore(&checkpoint, SessionOptions::default()).unwrap();
+    assert_ne!(session.id(), replay.id());
+    assert_eq!(replay.mode(), SessionMode::Replay);
+    assert_eq!(replay.info().columns, 25);
+    assert!(replay.read("screen", "plain").unwrap().contains("retained"));
+    assert!(replay.intelligence().last_command.is_none());
+    assert!(replay.send(b"ignored").is_err());
+    replay.feed(b"\x1b[6n").unwrap();
+    assert!(replay.finish_attached(0).is_err());
+    assert_eq!(session.mode(), SessionMode::Attached);
+    assert!(!session.output_drained());
+    assert_eq!(
+        session.intelligence().last_command.unwrap().exit_code,
+        Some(7)
+    );
+    session.finish_attached(23).unwrap();
+    assert!(session.finish_attached(0).is_err());
+    assert!(session.output_drained() && !session.is_alive());
+    assert_eq!(session.intelligence().process.unwrap().exit_code, 23);
+    assert!(session.feed(b"late").is_err());
+    assert!(session.key("enter").is_err());
+    session.resize(26, 4, 10, 12).unwrap();
+    assert_eq!(host.sizes.borrow().last().unwrap().columns, 25);
+    assert!(host.bytes.borrow().is_empty());
+}

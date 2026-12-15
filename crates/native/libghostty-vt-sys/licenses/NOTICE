@@ -1,0 +1,58 @@
+Local libghostty-vt-sys native build notices
+
+Ghostty source: https://github.com/ghostty-org/ghostty
+Commit: 58deb5fb92503433c9da25047f9e7932b0ef1a2c (VT 1.1.0)
+Archive: https://codeload.github.com/ghostty-org/ghostty/tar.gz/58deb5fb92503433c9da25047f9e7932b0ef1a2c
+Archive SHA256: 586c5b87bff4e93322cb84e98f4144cd8c2832ced068234d7e032a53b3499cad
+License: MIT; see GHOSTTY-MIT. Local native adapters retain this license.
+The optional renderer modifies private staged sources only. UPSTREAM lists the changes.
+
+The package downloads pinned native dependencies instead of shipping their source trees.
+Ghostty's build.zig.zon and pkg/*/build.zig.zon retain exact source URLs and Zig hashes.
+These notices are not a complete binary distribution bundle. Preserve the exact source
+and applicable licenses when distributing binaries. scripts/package-gpu.py collects them.
+Compiler, C/C++ runtimes, system libraries, and installed fonts have separate terms.
+No font files or system library binaries ship in this crate.
+
+z2d: https://github.com/vancluever/z2d
+Commit: 8787d71bac42d9aab00428ccb37a4fd453418761
+Exact source: https://deps.files.ghostty.org/z2d-8787d71bac42d9aab00428ccb37a4fd453418761.tar.gz
+Zig hash: z2d-0.13.2-j5P_HkkVFAAtOSQPRTS7wbZLbYs7oETRn7nUKSUwDjM_
+License: MPL-2.0; see MPL-2.0 and Z2D-NOTICES.
+Linked z2d source is unchanged. Make its covered source available as MPL-2.0 requires.
+Z2D-NOTICES preserves Cairo, Pixman, tiny-skia, W3C, and upstream fixture notices.
+No test fonts ship in this crate.
+
+Fontconfig: https://gitlab.freedesktop.org/fontconfig/fontconfig
+FreeType: https://freetype.org/
+HarfBuzz: https://github.com/harfbuzz/harfbuzz
+The optional renderer dynamically links system Fontconfig, FreeType and HarfBuzz.
+See FONTCONFIG-COPYING, FREETYPE-FTL (FTL selected), and HARFBUZZ-COPYING.
+Portions of this software are copyright the FreeType Project.
+Their Ghostty Zig bindings remain part of the pinned MIT-licensed Ghostty source.
+
+uucode: https://github.com/jacobsandlund/uucode
+Commit: 1fb73433bba5d93366c57f23ff2e9d7939746500
+Exact source: https://deps.files.ghostty.org/uucode-1fb73433bba5d93366c57f23ff2e9d7939746500.tar.gz
+See UUCODE-MIT, UUCODE-UTF8, and UNICODE-3.0.
+
+Build-only C translation:
+https://deps.files.ghostty.org/translate_c-02ff0c523fb92a38939b04d0145c4a9602a74d56.tar.gz
+https://deps.files.ghostty.org/aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz
+See TRANSLATE-C-MIT, ARO-MIT, and ARO-UNICODE.
+
+stb_image and stb_image_resize: https://github.com/nothings/stb
+The exact copies remain in pinned Ghostty src/stb. MIT selected; see STB-MIT.
+
+Optional renderer dependencies:
+glslang: https://deps.files.ghostty.org/glslang-12201278a1a05c0ce0b6eb6026c65cd3e9247aa041b1c260324bf29cee559dd23ba1.tar.gz
+See GLSLANG-LICENSE.
+SPIRV-Cross: https://deps.files.ghostty.org/spirv_cross-1220fb3b5586e8be67bc3feb34cbe749cf42a60d628d2953632c2f8141302748c8da.tar.gz
+See SPIRV-CROSS-LICENSE.
+Dear ImGui: https://deps.files.ghostty.org/N-V-__8AAEbOfQBnvcFcCX2W5z7tDaN8vaNZGamEQtNOe0UI.tar.gz
+See IMGUI-LICENSE. Matching generated bindings:
+https://deps.files.ghostty.org/DearBindings_v0.17_ImGui_v1.92.5-docking.tar.gz
+Oniguruma: https://deps.files.ghostty.org/oniguruma-1220c15e72eadd0d9085a8af134904d9a0f5dfcbed5f606ad60edc60ebeccd9706bb.tar.gz
+See ONIGURUMA-COPYING.
+libxev: https://deps.files.ghostty.org/libxev-819ffa180ca20e31c7eded74e2e1aceb1eab557f.tar.gz
+See LIBXEV-LICENSE.
