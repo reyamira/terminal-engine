@@ -7,9 +7,17 @@ mod commands;
 mod lifecycle;
 #[cfg(feature = "session")]
 mod reports;
+#[cfg(feature = "session")]
+mod signals;
 
 fn shell(phase: ShellPhase, exit_code: Option<i32>) -> Event<'static> {
     Event::Shell {
+        protocol: ShellProtocol::Osc133,
+        aid: b"",
+        redraw: None,
+        click_mode: None,
+        special_key: None,
+        click_events: None,
         phase,
         exit_code,
         prompt_kind: None,
@@ -30,7 +38,7 @@ fn prompt_and_pty_exit_do_not_replace_command_completion() {
     let second = state.revision();
     assert!(second > first);
     assert!(state.apply(shell(ShellPhase::PromptStart, None)));
-    assert!(!state.apply(shell(ShellPhase::PromptStart, None)));
+    assert!(state.apply(shell(ShellPhase::PromptStart, None)));
     state.apply(Event::Exited(0));
     let snapshot = state.snapshot();
     assert_eq!(

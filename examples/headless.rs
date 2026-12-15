@@ -1,4 +1,4 @@
-//! CPU-only terminal screenshot: `cargo run --no-default-features --features headless --example headless`.
+//! CPU-only terminal screenshot: `cargo run --no-default-features --features render-cpu --example headless`.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::fmt::Write as _;
 use terminal_engine::{
@@ -50,7 +50,7 @@ fn main() -> terminal_engine::Result<()> {
     put(
         9,
         4,
-        "\x1b[38;2;74;222;128m❯\x1b[0m cargo run --features headless --example headless",
+        "\x1b[38;2;74;222;128m❯\x1b[0m cargo run --features render-cpu --example headless",
     );
     put(
         11,

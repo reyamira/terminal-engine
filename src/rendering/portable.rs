@@ -102,7 +102,7 @@ impl Renderer {
             ));
         }
         let portable = State::new(resources, self.options.cpu.clone())?;
-        #[cfg(feature = "gpu-experiment")]
+        #[cfg(feature = "native-offscreen")]
         {
             self.gpu = None;
             self.source = None;

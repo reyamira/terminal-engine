@@ -1,6 +1,7 @@
 mod callbacks;
 mod effects;
 mod render;
+mod shell;
 
 pub use callbacks::callbacks;
 #[cfg(feature = "pty")]

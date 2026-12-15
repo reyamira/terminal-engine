@@ -8,8 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Global limits for one owner turn. A transport buffer is indivisible.
-/// `None` leaves that limit unrestricted; zero bytes permits finish work only.
+pub(super) const DEFAULT_SERVICE_TIME_BUDGET: Duration = Duration::from_millis(4);
+
+/// Explicit limits for one owner turn. A transport buffer is indivisible.
+/// `None` leaves that explicit limit unrestricted; zero bytes permits finish work only.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ServiceBudget {
     pub bytes: Option<usize>,
@@ -19,7 +21,7 @@ pub struct ServiceBudget {
 /// Finite, interruptible turns for sessions that remain owned by the host.
 /// Supply sessions in a stable order for fair rotation across calls.
 /// Omit failed sessions until repaired. A configured waker is installed on each
-/// supplied session and rearmed when healthy output remains after a turn.
+/// supplied session and rearmed when healthy work remains after a turn.
 #[derive(Default)]
 pub struct SessionService {
     next: usize,
@@ -27,9 +29,19 @@ pub struct SessionService {
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     deadline: Option<Instant>,
     waker_changed: bool,
+    service_time_budget: Option<Duration>,
 }
 
 impl SessionService {
+    /// Bound service between complete session turns. The default is four milliseconds.
+    pub fn set_service_time_budget(&mut self, duration: Duration) {
+        self.service_time_budget = Some(duration);
+    }
+
+    pub fn service_time_budget(&self) -> Duration {
+        self.service_time_budget
+            .unwrap_or(DEFAULT_SERVICE_TIME_BUDGET)
+    }
     /// The callback must schedule owner-thread service without blocking.
     /// It is installed on supplied sessions at their next service turn.
     pub fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
@@ -65,7 +77,7 @@ impl SessionService {
     }
 
     /// Check interruption before each buffer, never during native parsing.
-    /// Every supplied healthy session finishes even after interruption or expiry.
+    /// Started healthy turns finish after interruption or expiry; later turns defer.
     /// Bytes arriving after the entry snapshot wait for the next owner turn.
     pub fn service_while<'a>(
         &mut self,
@@ -73,6 +85,7 @@ impl SessionService {
         budget: ServiceBudget,
         interrupted: impl FnMut() -> bool,
     ) -> Vec<SessionUpdate> {
+        let service_deadline = Instant::now().checked_add(self.service_time_budget());
         let mut targets: Vec<_> = sessions
             .into_iter()
             .map(|session| {
@@ -90,7 +103,14 @@ impl SessionService {
                 }
             })
             .collect();
-        self.next = drive(&mut targets, self.next, budget, None, interrupted);
+        self.next = drive(
+            &mut targets,
+            self.next,
+            budget,
+            service_deadline,
+            None,
+            interrupted,
+        );
         self.waker_changed = false;
         self.reported.clear();
         self.deadline = None;
@@ -100,7 +120,7 @@ impl SessionService {
             self.reported
                 .insert(target.update.id, target.update.revision);
             if target.update.error.is_none() {
-                pending |= target.session.pending_output_bytes() != 0;
+                pending |= !target.turn.serviced || target.session.pending_output_bytes() != 0;
                 self.deadline = earliest(self.deadline, target.session.next_deadline());
             }
         }
@@ -120,11 +140,16 @@ pub(super) struct Turn {
     elapsed: Duration,
     byte_yield: bool,
     time_yield: bool,
+    serviced: bool,
+    wait_turns: u64,
 }
 
 trait Targets {
     fn len(&self) -> usize;
     fn target(&mut self, index: usize) -> (&mut Session, &mut Turn, &mut SessionUpdate);
+    fn maintain(&mut self, _index: usize) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 struct HostTarget<'a> {
@@ -147,6 +172,7 @@ impl Targets for Vec<HostTarget<'_>> {
 struct ScheduledTargets<'a> {
     sessions: &'a mut HashMap<SessionId, Entry>,
     updates: &'a mut [SessionUpdate],
+    policy: resources::ResourcePolicy,
 }
 
 impl Targets for ScheduledTargets<'_> {
@@ -158,6 +184,11 @@ impl Targets for ScheduledTargets<'_> {
         let update = &mut self.updates[index];
         let entry = self.sessions.get_mut(&update.id).unwrap();
         (&mut entry.session, &mut entry.turn, update)
+    }
+
+    fn maintain(&mut self, index: usize) -> crate::Result<()> {
+        let entry = self.sessions.get_mut(&self.updates[index].id).unwrap();
+        resources::maintain(entry, self.policy)
     }
 }
 
@@ -192,6 +223,7 @@ fn drive(
     targets: &mut impl Targets,
     next: usize,
     budget: ServiceBudget,
+    service_deadline: Option<Instant>,
     limits: Option<&SchedulerConfig>,
     mut interrupted: impl FnMut() -> bool,
 ) -> usize {
@@ -199,39 +231,61 @@ fn drive(
     if count == 0 {
         return 0;
     }
-    let mut next = next % count;
-    let mut deadline = budget.deadline;
+    let first = next % count;
+    let mut next = (first + 1) % count;
+    let deadline = earliest(service_deadline, budget.deadline);
+    #[cfg(feature = "pty")]
+    let mut parsing_interrupted = false;
     for index in 0..count {
         let (session, turn, _) = targets.target(index);
-        *turn = Turn::default();
+        let wait_turns = turn.wait_turns;
+        *turn = Turn {
+            wait_turns,
+            ..Turn::default()
+        };
         #[cfg(feature = "pty")]
         {
             turn.remaining = session.begin_tick();
         }
-        deadline = earliest(deadline, session.next_deadline());
+        #[cfg(not(feature = "pty"))]
+        let _ = session;
     }
     #[cfg(feature = "pty")]
-    {
-        let mut consumed = 0usize;
-        let mut empty = 0;
-        while empty < count {
-            let byte_yield = budget.bytes.is_some_and(|bytes| consumed >= bytes);
-            let time_yield = deadline.is_some_and(|due| Instant::now() >= due);
-            if byte_yield || time_yield || interrupted() {
-                for index in 0..count {
-                    let (_, turn, _) = targets.target(index);
-                    turn.byte_yield |= byte_yield && turn.remaining != 0;
-                    turn.time_yield |= time_yield && turn.remaining != 0;
-                }
+    let mut consumed = 0usize;
+    for offset in 0..count {
+        let index = (first + offset) % count;
+        // Even an already-expired call makes finish-only progress on one session.
+        if offset != 0 && deadline.is_some_and(|due| Instant::now() >= due) {
+            next = index;
+            break;
+        }
+        let (session, turn, update) = targets.target(index);
+        turn.serviced = true;
+        turn.wait_turns = 0;
+        #[cfg(feature = "pty")]
+        while turn.remaining != 0 && update.error.is_none() {
+            let byte_yield = budget.bytes.is_some_and(|bytes| consumed >= bytes)
+                || limits
+                    .is_some_and(|limits| update.bytes_consumed >= limits.bytes_per_session.get());
+            let time_yield = deadline.is_some_and(|due| Instant::now() >= due)
+                || limits.is_some_and(|limits| turn.elapsed >= limits.time_per_session);
+            turn.byte_yield |= byte_yield;
+            turn.time_yield |= time_yield;
+            if !byte_yield && !time_yield && !parsing_interrupted {
+                parsing_interrupted = interrupted();
+            }
+            if byte_yield || time_yield || parsing_interrupted {
                 break;
             }
-            let (session, turn, update) = targets.target(next);
-            next = (next + 1) % count;
-            if turn.remaining == 0 || update.error.is_some() {
-                empty += 1;
-                continue;
+            // A due native deadline must not become a permanently expired global budget.
+            // Parse at least one buffer before finishing animation and exit work.
+            if update.bytes_consumed != 0
+                && session
+                    .next_deadline()
+                    .is_some_and(|due| Instant::now() >= due)
+            {
+                break;
             }
-            empty = 0;
             let start = Instant::now();
             match session.consume_output() {
                 Ok(0) => turn.remaining = 0,
@@ -239,27 +293,26 @@ fn drive(
                     consumed = consumed.saturating_add(bytes);
                     update.bytes_consumed = update.bytes_consumed.saturating_add(bytes);
                     turn.remaining = turn.remaining.saturating_sub(bytes);
+                    next = (index + 1) % count;
                 }
                 Err(error) => {
                     turn.remaining = 0;
                     update.error = Some(error);
+                    next = (index + 1) % count;
                 }
             }
             turn.elapsed += start.elapsed();
-            if let Some(limits) = limits {
-                turn.byte_yield = update.bytes_consumed >= limits.bytes_per_session.get();
-                turn.time_yield = turn.elapsed >= limits.time_per_session;
-                if turn.byte_yield || turn.time_yield {
-                    turn.remaining = 0;
-                }
-            }
-            deadline = earliest(deadline, session.next_deadline());
         }
-    }
-    #[cfg(not(feature = "pty"))]
-    let _ = (&mut next, deadline, limits, &mut interrupted);
-    for index in 0..count {
-        let (session, turn, update) = targets.target(index);
+        #[cfg(feature = "pty")]
+        {
+            turn.byte_yield |= budget.bytes.is_some_and(|bytes| consumed >= bytes)
+                || limits
+                    .is_some_and(|limits| update.bytes_consumed >= limits.bytes_per_session.get());
+            turn.time_yield |= deadline.is_some_and(|due| Instant::now() >= due)
+                || limits.is_some_and(|limits| turn.elapsed >= limits.time_per_session);
+        }
+        #[cfg(not(feature = "pty"))]
+        let _ = (limits, &mut interrupted);
         if update.error.is_none() {
             let start = Instant::now();
             // Snapshot exit before refresh, so a later exit owns its own wake.
@@ -267,12 +320,27 @@ fn drive(
             update.error = session.finish_tick().err();
             turn.elapsed += start.elapsed();
         }
+        let healthy = update.error.is_none();
+        if healthy {
+            let start = Instant::now();
+            let result = targets.maintain(index);
+            let (_, turn, update) = targets.target(index);
+            update.error = result.err();
+            turn.elapsed += start.elapsed();
+        }
+    }
+    for index in 0..count {
+        let (_, turn, _) = targets.target(index);
+        if !turn.serviced {
+            turn.time_yield = true;
+            turn.wait_turns = turn.wait_turns.saturating_add(1);
+        }
     }
     next
 }
 
 impl Scheduler {
-    /// Stop parsing at the host's absolute boundary, then finish healthy sessions.
+    /// Stop parsing at the host boundary; finish an already-started healthy turn.
     pub fn service_until(&mut self, deadline: Option<Instant>) -> Vec<SessionUpdate> {
         self.service_while(
             ServiceBudget {
@@ -283,8 +351,8 @@ impl Scheduler {
         )
     }
 
-    /// Rotate one buffer at a time within finite entry snapshots.
-    /// Global limits and interruption stop parsing, not healthy finish work.
+    /// Rotate finite session turns under global byte and time budgets.
+    /// Interruption stops parsing; a started healthy turn still finishes.
     /// This never waits; the configured waker rearms queued backlog afterward.
     pub fn service_while(
         &mut self,
@@ -292,12 +360,10 @@ impl Scheduler {
         interrupted: impl FnMut() -> bool,
     ) -> Vec<SessionUpdate> {
         self.service_calls = self.service_calls.saturating_add(1);
+        let service_deadline = Instant::now().checked_add(self.service_time_budget);
         self.receive_ready();
         self.queue_deadlines();
-        let budget = ServiceBudget {
-            deadline: earliest(budget.deadline, self.next_deadline()),
-            ..budget
-        };
+        // Native deadlines select ready work, not expired global parse boundaries.
         let count = self.ready.len().min(self.config.sessions_per_service.get());
         let mut updates = Vec::with_capacity(count);
         for _ in 0..count {
@@ -313,9 +379,11 @@ impl Scheduler {
             &mut ScheduledTargets {
                 sessions: &mut self.sessions,
                 updates: &mut updates,
+                policy: self.config.resources,
             },
             0,
             budget,
+            service_deadline,
             Some(&self.config),
             interrupted,
         );
@@ -324,11 +392,6 @@ impl Scheduler {
             let update = &mut updates[(next + offset) % count];
             let id = update.id;
             let entry = self.sessions.get_mut(&id).unwrap();
-            if update.error.is_none() {
-                let start = Instant::now();
-                update.error = resources::maintain(entry, self.config.resources).err();
-                entry.turn.elapsed += start.elapsed();
-            }
             if let Some(due) = entry.deadline.take() {
                 self.deadlines.remove(&(due, id));
             }
@@ -344,27 +407,35 @@ impl Scheduler {
                 if let Some(due) = entry.deadline {
                     self.deadlines.insert((due, id));
                 }
-                if still_pending {
+                if still_pending || !entry.turn.serviced {
                     entry.queued = true;
                     self.ready.push_back(id);
                 }
             }
             finish_update(&entry.session, update);
             entry.reported_revision = Some(update.revision);
-            entry.resources.statistics.record(
-                update.bytes_consumed,
-                entry.turn.elapsed,
-                entry.turn.byte_yield && still_pending,
-                entry.turn.time_yield && still_pending,
-                update.error.is_some(),
-            );
-            self.statistics.record(
-                update.bytes_consumed,
-                entry.turn.elapsed,
-                entry.turn.byte_yield && still_pending,
-                entry.turn.time_yield && still_pending,
-                update.error.is_some(),
-            );
+            if entry.turn.serviced {
+                entry.resources.statistics.record(
+                    update.bytes_consumed,
+                    entry.turn.elapsed,
+                    entry.turn.byte_yield && still_pending,
+                    entry.turn.time_yield && still_pending,
+                    update.error.is_some(),
+                );
+                self.statistics.record(
+                    update.bytes_consumed,
+                    entry.turn.elapsed,
+                    entry.turn.byte_yield && still_pending,
+                    entry.turn.time_yield && still_pending,
+                    update.error.is_some(),
+                );
+            } else {
+                entry
+                    .resources
+                    .statistics
+                    .record_deferred(entry.turn.wait_turns);
+                self.statistics.record_deferred(entry.turn.wait_turns);
+            }
         }
         // Pair the producer edge with a level check for interrupted snapshots.
         if !self.ready.is_empty() {

@@ -94,7 +94,7 @@ impl Shutdown {
         }
     }
 
-    #[cfg(feature = "transport-experiment")]
+    #[cfg(feature = "shared-io")]
     pub(super) fn has_foreground_job(&self) -> bool {
         #[cfg(target_os = "linux")]
         {

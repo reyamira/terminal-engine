@@ -22,6 +22,8 @@ pub enum BindingError {
     Closed,
     #[error("a wait is already active")]
     Busy,
+    #[error("the session request queue is full")]
+    Overloaded,
     #[error("wait cancelled")]
     Cancelled,
     #[error("wait timed out")]
@@ -45,6 +47,12 @@ pub struct Observation {
     pub alive: bool,
     pub output_drained: bool,
     pub exit_code: Option<i32>,
+    /// Structured child reports. All strings are untrusted terminal data.
+    pub intelligence_json: String,
+    pub output_revision: u64,
+    pub signal_revision: u64,
+    pub synchronized_output: bool,
+    pub synchronization_epoch: u64,
 }
 
 #[derive(uniffi::Enum)]
@@ -126,6 +134,22 @@ impl Session {
         self.request(|reply| owner::Request::Send(bytes, reply))
     }
 
+    /// Reject stale observations before submitting any input.
+    pub fn send_if_revisions(
+        &self,
+        bytes: Vec<u8>,
+        frame: Option<u64>,
+        output: Option<u64>,
+        signal: Option<u64>,
+    ) -> Result<()> {
+        let guard = terminal_engine::automation::RevisionGuard {
+            frame,
+            output,
+            signal,
+        };
+        self.request(|reply| owner::Request::SendConditional(bytes, guard, reply))
+    }
+
     pub fn observe(&self) -> Result<Observation> {
         self.request(owner::Request::Observe)
     }
@@ -180,7 +204,10 @@ impl Session {
         let (reply, result) = mpsc::sync_channel(1);
         self.owner
             .send(request(reply))
-            .map_err(|_| BindingError::Closed)?;
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => BindingError::Overloaded,
+                mpsc::TrySendError::Disconnected(_) => BindingError::Closed,
+            })?;
         result.recv().map_err(|_| BindingError::Closed)?
     }
 }

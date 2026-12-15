@@ -7,7 +7,7 @@ use libghostty_vt::{
     Terminal,
     effect::{
         ClipboardLocation, ClipboardMime, ClipboardReadError, ClipboardReplyContent,
-        ClipboardWriteError, ProgressState, SemanticPromptKind, UnknownSequence,
+        ClipboardWriteError, ProgressState, UnknownSequence,
     },
 };
 use serde_json::json;
@@ -90,70 +90,11 @@ pub fn callbacks(
         if semantic_capture == SemanticCapture::Disabled {
             return;
         }
-        let kind = match event.kind() {
-            Ok(SemanticPromptKind::PromptStart) => "prompt_start",
-            Ok(SemanticPromptKind::InputStart) => "input_start",
-            Ok(SemanticPromptKind::OutputStart) => "output_start",
-            Ok(SemanticPromptKind::CommandEnd) => "command_end",
-            _ => return,
-        };
-        let mut state = commands.borrow_mut();
-        let Some(marker @ IntelligenceEvent::Shell { phase, .. }) = native::shell(event) else {
-            return;
-        };
-        #[cfg(feature = "automation")]
-        if matches!(
-            phase,
-            crate::ShellPhase::PromptStart | crate::ShellPhase::InputStart
-        ) {
-            state.prompt_revision = state.prompt_revision.wrapping_add(1);
-            if matches!(
-                marker,
-                IntelligenceEvent::Shell {
-                    phase: crate::ShellPhase::PromptStart,
-                    prompt_kind: None | Some(crate::ShellPromptKind::Primary),
-                    ..
-                }
-            ) {
-                state.prompt_start_revision = state.prompt_start_revision.wrapping_add(1);
-            }
+        if let Some(marker) = native::shell(event) {
+            commands
+                .borrow_mut()
+                .shell(term, marker, event.command(), event.error());
         }
-        let previous = state.intelligence.revision();
-        state.apply_intelligence(marker);
-        if phase == crate::ShellPhase::PromptStart && state.intelligence.revision() != previous {
-            let prompt = state.intelligence.prompts().next_back().copied();
-            if let Some(prompt) = prompt
-                && prompt.revision == state.intelligence.revision()
-                && let Err(error) = state.output_marks.observe_prompt(term, prompt)
-            {
-                state.push(
-                    "error",
-                    json!({"error":format!("tracking prompt: {error}")}),
-                );
-            }
-        }
-        if matches!(
-            phase,
-            crate::ShellPhase::OutputStart | crate::ShellPhase::CommandEnd
-        ) && let Some(record) = state.intelligence.latest_command().copied()
-            && let Err(error) = state.output_marks.observe(term, record, phase)
-        {
-            state.push(
-                "error",
-                json!({"error":format!("tracking command output: {error}")}),
-            );
-        }
-        let mut data = json!({
-            "command_reported":!event.command().is_empty(),
-            "exit_code":event.exit_code(),
-            "error_reported":!event.error().is_empty(),
-        });
-        if semantic_capture == SemanticCapture::Full {
-            data["command"] = json!(event.command());
-            data["error"] = json!(event.error());
-        }
-        state.stream.semantic(kind, &data);
-        state.push(kind, data);
     })?;
     let programs = effects.clone();
     terminal.on_program_status(move |_, report| {
@@ -165,7 +106,7 @@ pub fn callbacks(
     // Its limit includes the OSC number and first separator.
     terminal.set_unknown_max_bytes(16 * 1024)?;
     let reports = effects.clone();
-    terminal.on_unknown_sequence(move |_, sequence| {
+    terminal.on_unknown_sequence(move |term, sequence| {
         let UnknownSequence::Osc {
             content,
             terminator,
@@ -182,8 +123,12 @@ pub fn callbacks(
         #[cfg(not(feature = "pty"))]
         let resume_report = false;
         if terminator == libghostty_vt::osc::Terminator::Bel {
-            state.extension(content);
-        } else if content.starts_with(b"3008;") || content.starts_with(b"26;") || resume_report {
+            state.extension(term, content);
+        } else if content.starts_with(b"3008;")
+            || content.starts_with(b"26;")
+            || content.starts_with(b"633;")
+            || resume_report
+        {
             state.pending_extension.extend_from_slice(content);
         }
     })?;

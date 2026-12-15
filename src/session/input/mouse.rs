@@ -24,7 +24,7 @@ impl Session {
 
     /// Whether a running application requests motion without a pressed button.
     /// Button-motion reporting remains tied to the controller's captured gesture.
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     pub fn mouse_motion_tracking(&self) -> Result<bool> {
         Ok(self.is_alive() && libghostty_vt::offscreen::mouse_motion_tracking(&self.terminal)?)
     }

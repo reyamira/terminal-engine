@@ -34,6 +34,7 @@ pub struct Effects {
     pub reply_error: Option<crate::Error>,
     pub explicit_paste: bool,
     pub intelligence: Intelligence,
+    pub(super) semantic_capture: crate::SemanticCapture,
     pub output_marks: crate::session::commands::OutputMarks,
     #[cfg(feature = "recording")]
     pub recording: Option<Box<crate::recording::SessionRecorder>>,
@@ -76,6 +77,7 @@ impl Effects {
             reply_error: None,
             explicit_paste: false,
             intelligence: Intelligence::default(),
+            semantic_capture: options.semantic_capture,
             output_marks: Default::default(),
             #[cfg(feature = "recording")]
             recording: None,
@@ -88,11 +90,13 @@ impl Effects {
         })
     }
 
-    pub(super) fn extension(&mut self, content: &[u8]) {
+    pub(super) fn extension(&mut self, term: &Terminal<'_, '_>, content: &[u8]) {
         if let Some(body) = content.strip_prefix(b"3008;") {
             self.apply_intelligence(IntelligenceEvent::Context(body));
         } else if let Some(body) = content.strip_prefix(b"26;") {
             self.apply_intelligence(IntelligenceEvent::Agent(body));
+        } else if let Some(body) = content.strip_prefix(b"633;") {
+            super::shell::osc633(self, term, body);
         } else {
             #[cfg(feature = "pty")]
             if let Some(resume) = &mut self.resume {
@@ -103,6 +107,10 @@ impl Effects {
                 }
             }
         }
+    }
+
+    pub fn event_cursor(&self) -> u64 {
+        self.sequence
     }
 
     pub fn apply_intelligence(&mut self, event: IntelligenceEvent<'_>) {
@@ -263,7 +271,7 @@ pub fn write(
             if !state.pending_extension.is_empty() {
                 let mut pending = std::mem::take(&mut state.pending_extension);
                 if *first == b'\\' {
-                    state.extension(&pending);
+                    state.extension(terminal, &pending);
                 }
                 pending.clear();
                 state.pending_extension = pending;

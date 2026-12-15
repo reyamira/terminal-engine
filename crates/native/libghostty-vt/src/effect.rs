@@ -29,6 +29,11 @@ use crate::{
     report::{ColorScheme, SizeReportSize},
 };
 
+#[cfg(feature = "osc-context")]
+mod shell_metadata;
+#[cfg(feature = "osc-context")]
+pub use shell_metadata::{SemanticPromptMetadata, PromptRedraw, PromptClickMode, PromptClickEvents};
+
 #[allow(unused, reason = "only referenced in docs")]
 use crate::{Terminal, mode::Mode};
 
@@ -798,7 +803,14 @@ handlers! {
     ) |term, func| {
         // SAFETY: The event and its strings are only valid during the
         // callback, which `SemanticPrompt`'s lifetime enforces.
-        func(term, unsafe { SemanticPrompt::from_raw(event) });
+        let report = unsafe { SemanticPrompt::from_raw(event) };
+        #[cfg(feature = "osc-context")]
+        let report = SemanticPrompt {
+            // SAFETY: The native metadata shares this callback's lifetime.
+            metadata: unsafe { SemanticPromptMetadata::read(term.inner.as_raw()) },
+            ..report
+        };
+        func(term, report);
     }
 
     /// Call the given function when the running program performs a full
@@ -1637,6 +1649,8 @@ impl ResizeWindow {
 pub struct SemanticPrompt<'t> {
     ptr: *const ffi::TerminalSemanticPrompt,
     _phan: PhantomData<&'t ()>,
+    #[cfg(feature = "osc-context")]
+    metadata: SemanticPromptMetadata<'t>,
 }
 
 impl<'t> SemanticPrompt<'t> {
@@ -1648,7 +1662,15 @@ impl<'t> SemanticPrompt<'t> {
         Self {
             ptr: raw,
             _phan: PhantomData,
+            #[cfg(feature = "osc-context")]
+            metadata: SemanticPromptMetadata::default(),
         }
+    }
+
+    /// Extra parsed OSC 133 options, without command lines or error text.
+    #[cfg(feature = "osc-context")]
+    pub fn metadata(self) -> SemanticPromptMetadata<'t> {
+        self.metadata
     }
 
     /// The raw event.

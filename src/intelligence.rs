@@ -5,6 +5,7 @@ mod agent;
 mod commands;
 mod context;
 mod event;
+mod history;
 #[cfg(feature = "session")]
 pub(crate) mod native;
 mod program;
@@ -19,6 +20,10 @@ pub use commands::{
 };
 pub use context::{ContextExit, ContextExitReason, ExecutionContext, ExecutionContextKind};
 pub use event::Event;
+pub use history::{
+    CapabilityEvidence, SIGNAL_HISTORY_LIMIT, SignalCapabilities, SignalMatch, SignalTransition,
+    SignalTransitionBatch, SignalTransitionKind,
+};
 pub use program::PROGRAM_LIMIT;
 use serde::{Deserialize, Serialize};
 pub use signals::*;
@@ -45,6 +50,10 @@ pub struct TerminalIntelligence {
     pub title: Option<TextSignal>,
     pub cwd: Option<TextSignal>,
     pub shell: Option<ShellSignal>,
+    #[serde(default)]
+    pub shell_properties: Option<ShellProperties>,
+    #[serde(default)]
+    pub capabilities: SignalCapabilities,
     /// The latest command end survives a following prompt. A full reset clears it.
     #[serde(default)]
     pub last_command: Option<CommandCompletion>,

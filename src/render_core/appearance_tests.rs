@@ -290,7 +290,7 @@ fn assert_appearance_pixels(pixels: &[u8]) {
     assert_eq!(pixel(pixels, 13), [0xaa, 0xbb, 0xcc, 255]);
 }
 
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 #[test]
 fn cpu_pixels_apply_faint_over_color_and_replace_transparent_retained_rows() -> Result<()> {
     let (options, mut frame) = render_fixture();

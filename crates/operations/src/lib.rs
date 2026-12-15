@@ -1,13 +1,53 @@
+//! Reusable terminal operation contracts and an optional standalone scheduler owner.
+//!
+//! # Embedding contract
+//!
+//! [`TerminalOperations`] accepts the host's scheduler on each call. It never
+//! starts another scheduler, services output, or waits. The host services its
+//! scheduler, dispatches application requests, polls [`PendingOperation`] with
+//! the same update batch, then waits until the earliest returned deadline.
+//! Pending work defaults to 128 retained operations; hosts can configure this limit.
+//! Drop completed work to release its slot. Cancellation wakes the scheduler.
+//! Dropping work stops future input but cannot retract input already submitted.
+//! [`Client`] supplies a bounded standalone owner for CLI and MCP consumers.
+//! Host-granted [`Permissions`] apply to typed and projected calls.
+//!
+//! # Upstream assessment
+//!
+//! Opcon 0.4 supplies immutable, compiled schema registries, independent surface
+//! projections, typed decoding, and schema-based TypeScript generation.
+//! It validates projected arguments before canonical arguments and rejects
+//! rename collisions. Its discovery metadata does not grant runtime authority.
+//! It supplies neither scheduler ownership, pending-work admission, cancellation,
+//! nor transport delivery proof; this crate must retain those runtime boundaries.
+//! Schema-based bindings avoid adding duplicate TypeScript derives to engine types.
+//! Integer bindings preserve `number | bigint`; clients need a lossless JSON codec.
+//!
+//! Terma's operation contracts separate terminal payloads from session selection
+//! and transport envelopes. This crate follows that separation through typed
+//! requests and host execution. Terma workspace, semantic-provider, named-session,
+//! recording, and attachment policies remain application responsibilities.
+//! `interact` uses native typed input and structured engine conditions rather
+//! than importing Terma's process discovery or application-specific text rules.
+//! Read-only `capture` returns native hold and parser-drain evidence, including
+//! diagnostic snapshots on timeout. Its release fail-safe never changes native state.
+//! `typescript::generate` exports projected successful payloads, not MCP envelopes.
+
 #![forbid(unsafe_code)]
 
+pub mod capture;
 pub mod contract;
 mod engine;
+pub mod host;
 pub mod mcp;
+pub mod typescript;
 
 use contract::{Failure, TerminalContract};
 use opcon::Surface;
 use std::{collections::BTreeSet, sync::Arc};
 use tokio_util::sync::CancellationToken;
+
+pub use host::{Operation, OperationPoll, PendingOperation, TerminalOperations};
 
 /// Runtime authority, independent of argument projection and tool annotations.
 #[derive(Clone, Default)]
@@ -22,17 +62,20 @@ impl Permissions {
 
     pub fn all() -> Self {
         Self {
-            control: ["spawn", "send", "resize", "terminate"]
+            control: ["spawn", "send", "interact", "resize", "terminate"]
                 .map(String::from)
                 .into(),
         }
     }
 
     pub fn allow(mut self, operation: &str) -> Result<Self, Failure> {
-        if !matches!(operation, "spawn" | "send" | "resize" | "terminate") {
+        if !matches!(
+            operation,
+            "spawn" | "send" | "interact" | "resize" | "terminate"
+        ) {
             return Err(Failure::new(
                 "invalid_permission",
-                "Expected spawn, send, resize, or terminate.",
+                "Expected spawn, send, interact, resize, or terminate.",
             ));
         }
         self.control.insert(operation.into());
@@ -40,7 +83,7 @@ impl Permissions {
     }
 
     fn authorize(&self, operation: &str) -> Result<(), Failure> {
-        if matches!(operation, "observe" | "wait") || self.control.contains(operation) {
+        if matches!(operation, "observe" | "wait" | "capture") || self.control.contains(operation) {
             Ok(())
         } else {
             Err(Failure::new(
@@ -67,6 +110,18 @@ impl Client {
         })
     }
 
+    /// Configure the maximum concurrent waits and interactions for this owner.
+    pub fn with_pending_limit(
+        permissions: Permissions,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Self, Failure> {
+        TerminalContract::try_registry().map_err(|error| Failure::from(error.clone()))?;
+        Ok(Self {
+            connection: Arc::new(engine::Connection::with_pending_limit(limit)?),
+            permissions,
+        })
+    }
+
     /// Prepare public arguments, check host authority, then dispatch on the owner thread.
     /// Cancelling or dropping this future cancels a pending wait, not its session.
     pub async fn call(
@@ -85,3 +140,6 @@ impl Client {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod host_tests;

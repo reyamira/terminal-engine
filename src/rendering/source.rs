@@ -37,7 +37,7 @@ impl RenderSource<'_> {
         }
     }
 
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     pub(super) fn id(&self) -> crate::SessionId {
         match self {
             Self::Session(session) => session.id(),
@@ -45,7 +45,7 @@ impl RenderSource<'_> {
         }
     }
 
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     pub(super) fn render_gpu<'g>(
         &mut self,
         gpu: &'g mut crate::GpuRenderer,

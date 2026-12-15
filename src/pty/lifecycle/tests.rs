@@ -18,7 +18,7 @@ use std::{
 
 #[test]
 fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {
-    #[cfg(feature = "transport-experiment")]
+    #[cfg(feature = "shared-io")]
     thread::scope(|scope| {
         use crate::transport_experiment::Backend;
         for backend in [
@@ -30,12 +30,12 @@ fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {
             scope.spawn(move || assert_foreground_shutdown(backend));
         }
     });
-    #[cfg(not(feature = "transport-experiment"))]
+    #[cfg(not(feature = "shared-io"))]
     assert_foreground_shutdown();
 }
 
 fn assert_foreground_shutdown(
-    #[cfg(feature = "transport-experiment")] backend: Option<crate::transport_experiment::Backend>,
+    #[cfg(feature = "shared-io")] backend: Option<crate::transport_experiment::Backend>,
 ) {
     const TIMEOUT: Duration = Duration::from_secs(3);
     let (mut control, job_control) = UnixStream::pair().unwrap();
@@ -73,13 +73,13 @@ fn assert_foreground_shutdown(
                 &crate::TerminalIdentity::default(),
             )
         };
-        #[cfg(feature = "transport-experiment")]
+        #[cfg(feature = "shared-io")]
         let pty = match backend {
             Some(backend) => crate::transport_experiment::with_backend(backend, spawn),
             None => spawn(),
         }
         .unwrap();
-        #[cfg(not(feature = "transport-experiment"))]
+        #[cfg(not(feature = "shared-io"))]
         let pty = spawn().unwrap();
         let exit = pty.exit.clone();
         started

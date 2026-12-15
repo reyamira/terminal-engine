@@ -442,3 +442,604 @@ fn real_pty_input_wait_returns_the_new_response() {
     let observation = wait.run(&mut scheduler, |_, _| Ok(())).unwrap();
     assert!(observation.visible_text.contains("reply:hello"));
 }
+
+#[test]
+fn structured_conditions_compose_native_geometry_modes_and_exact_reports() {
+    use super::{SignalCondition, TerminalMode};
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b[?2004h\x1b]133;C\x07\x1b]133;D;7\x07\x1b]133;A\x07",
+    );
+    let condition = Condition::All(vec![
+        Condition::Geometry {
+            columns: 80,
+            rows: 24,
+        },
+        Condition::Mode {
+            mode: TerminalMode::BracketedPaste,
+            enabled: true,
+        },
+        Condition::SignalAfter {
+            after_revision: 0,
+            signal: SignalCondition::CommandCompleted { exit_code: Some(7) },
+        },
+        Condition::Not(Box::new(Condition::Any(Vec::new()))),
+    ]);
+    let encoded = serde_json::to_string(&condition).unwrap();
+    let decoded: Condition = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, condition);
+    let wait = Wait::new(&scheduler, id, decoded, Duration::from_secs(1)).unwrap();
+    matched(&wait, &scheduler);
+}
+
+#[test]
+fn composed_text_wait_does_not_accept_pre_input_occurrences() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(&mut scheduler, id, b"ready");
+    let wait = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::All(vec![
+            Condition::VisibleText("ready".into()),
+            Condition::Geometry {
+                columns: 80,
+                rows: 24,
+            },
+        ]),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\r\nready");
+    matched(&wait, &scheduler);
+}
+
+#[test]
+fn subscriptions_preserve_transient_shell_events_and_advance_their_cursor() {
+    use super::{SignalCondition, Subscription};
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let mut subscription = Subscription::new(
+        &scheduler,
+        id,
+        Condition::SignalAfter {
+            after_revision: 0,
+            signal: SignalCondition::CommandCompleted { exit_code: Some(3) },
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(matches!(
+        subscription.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]133;C\x07\x1b]133;D;3\x07\x1b]133;A\x07",
+    );
+    assert!(matches!(
+        subscription.poll(&scheduler),
+        Ok(Poll::Matched(_))
+    ));
+    assert!(matches!(
+        subscription.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    feed(&mut scheduler, id, b"unrelated repaint");
+    assert!(matches!(
+        subscription.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    feed(&mut scheduler, id, b"\x1b]133;C\x07\x1b]133;D;3\x07");
+    assert!(matches!(
+        subscription.poll(&scheduler),
+        Ok(Poll::Matched(_))
+    ));
+}
+
+#[test]
+fn lost_signal_history_is_not_a_timeout_or_a_silent_current_state_match() {
+    use super::SignalCondition;
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    for _ in 0..260 {
+        feed(&mut scheduler, id, b"\x1b]133;A\x07");
+    }
+    let wait = Wait::new(
+        &scheduler,
+        id,
+        Condition::SignalAfter {
+            after_revision: 0,
+            signal: SignalCondition::ShellPhase(crate::ShellPhase::PromptStart),
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(matches!(
+        wait.poll(&scheduler),
+        Err(Error::SignalGap {
+            after_revision: 0,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn conditional_actions_reject_stale_domains_before_calling_the_action() {
+    use super::{RevisionGuard, conditional_action};
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let expected = RevisionGuard::capture(scheduler.session(id).unwrap());
+    feed(&mut scheduler, id, b"new output");
+    let mut called = false;
+    let result = conditional_action(&mut scheduler, id, expected, |_| {
+        called = true;
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::StaleRevision { .. })));
+    assert!(!called);
+    let signal_only = RevisionGuard {
+        signal: expected.signal,
+        ..RevisionGuard::default()
+    };
+    conditional_action(&mut scheduler, id, signal_only, |_| {
+        called = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(called);
+}
+
+#[test]
+fn capture_distinguishes_wait_timeout_native_release_and_release_fail_safe() {
+    use super::{Capture, CapturePoll, CaptureStatus, SynchronizationRelease};
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(&mut scheduler, id, b"\x1b[?2026hheld");
+    let condition = Condition::Geometry {
+        columns: 80,
+        rows: 24,
+    };
+    let mut released =
+        Capture::new(&scheduler, id, condition.clone(), Duration::from_secs(1)).unwrap();
+    assert!(matches!(
+        released.poll(&scheduler),
+        Ok(CapturePoll::Pending { .. })
+    ));
+    feed(&mut scheduler, id, b"\x1b[?2026l");
+    let CapturePoll::Complete(outcome) = released.poll(&scheduler).unwrap() else {
+        panic!("native release did not complete capture")
+    };
+    assert_eq!(outcome.status, CaptureStatus::Matched);
+    assert_eq!(outcome.evidence.release, SynchronizationRelease::Released);
+    assert!(!outcome.observation.synchronization.active);
+
+    feed(&mut scheduler, id, b"\x1b[?2026hheld again");
+    let mut fail_safe = Capture::new(&scheduler, id, condition.clone(), Duration::from_secs(1))
+        .unwrap()
+        .with_synchronization_timeout(Duration::ZERO);
+    let CapturePoll::Complete(outcome) = fail_safe.poll(&scheduler).unwrap() else {
+        panic!("release fail-safe did not complete capture")
+    };
+    assert_eq!(outcome.status, CaptureStatus::Matched);
+    assert_eq!(outcome.evidence.release, SynchronizationRelease::TimedOut);
+    assert!(outcome.observation.synchronization.active);
+    assert!(matches!(
+        fail_safe.poll(&scheduler),
+        Err(Error::AlreadyCompleted)
+    ));
+
+    let mut expired = Capture::new(&scheduler, id, condition, Duration::ZERO).unwrap();
+    let CapturePoll::Complete(outcome) = expired.poll(&scheduler).unwrap() else {
+        panic!("wait timeout did not produce evidence")
+    };
+    assert_eq!(outcome.status, CaptureStatus::TimedOut);
+    assert_eq!(outcome.evidence.release, SynchronizationRelease::Pending);
+    assert!(outcome.observation.visible_text.contains("held"));
+}
+
+#[test]
+fn negation_needs_known_signals_and_fresh_text_evidence() {
+    use super::SignalCondition;
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let missing = Wait::new(
+        &scheduler,
+        id,
+        Condition::Not(Box::new(Condition::SignalState(
+            SignalCondition::ProgramStatus {
+                id: "tool".into(),
+                state: crate::ProgramState::Working,
+                kind: None,
+                progress: None,
+            },
+        ))),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(matches!(missing.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]7501;state=blocked:kind=permission:id=tool\x07",
+    );
+    matched(&missing, &scheduler);
+
+    feed(&mut scheduler, id, b"error");
+    let absent = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::Not(Box::new(Condition::VisibleText("error".into()))),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    assert!(matches!(absent.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\r\nunrelated");
+    assert!(matches!(absent.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\x1b[2J\x1b[Hclean");
+    matched(&absent, &scheduler);
+}
+
+#[test]
+fn typed_signal_filters_observe_same_read_blocked_progress_and_context_exits() {
+    use super::SignalCondition;
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let wait = Wait::new(
+        &scheduler,
+        id,
+        Condition::All(vec![
+            Condition::SignalAfter {
+                after_revision: 0,
+                signal: SignalCondition::ProgramStatus {
+                    id: "tool".into(),
+                    state: crate::ProgramState::Blocked,
+                    kind: Some(crate::BlockedKind::Permission),
+                    progress: Some(40),
+                },
+            },
+            Condition::SignalAfter {
+                after_revision: 0,
+                signal: SignalCondition::Progress {
+                    state: crate::ProgressSignalState::Set,
+                    at_least: Some(60),
+                },
+            },
+            Condition::SignalAfter {
+                after_revision: 0,
+                signal: SignalCondition::ContextExited {
+                    id: Some("cmd".into()),
+                    reason: Some(crate::ContextExitReason::Crash),
+                },
+            },
+        ]),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    feed(&mut scheduler, id, b"\x1b]7501;state=blocked:kind=permission:progress=40:id=tool\x07\x1b]7501;state=working:id=tool\x07\x1b]9;4;1;70\x07\x1b]9;4;0\x07\x1b]3008;start=cmd;type=command\x07\x1b]3008;end=cmd;exit=crash\x07");
+    matched(&wait, &scheduler);
+    assert_eq!(
+        scheduler
+            .session(id)
+            .unwrap()
+            .activity_intelligence()
+            .programs[0]
+            .state,
+        crate::ProgramState::Working
+    );
+}
+
+#[test]
+fn explicit_transition_conditions_exclude_reports_before_submitted_input() {
+    use super::SignalCondition;
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(&mut scheduler, id, b"\x1b]133;D;0\x07");
+    let wait = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalAfter {
+            after_revision: 0,
+            signal: SignalCondition::CommandCompleted { exit_code: Some(0) },
+        },
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07",
+    );
+    matched(&wait, &scheduler);
+}
+
+#[test]
+fn cancelled_capture_returns_current_diagnostics_without_claiming_a_match() {
+    use super::{Capture, CapturePoll, CaptureStatus};
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(&mut scheduler, id, b"diagnostic evidence");
+    let mut capture = Capture::new(
+        &scheduler,
+        id,
+        Condition::VisibleText("never".into()),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    capture.cancellation_handle().cancel();
+    let CapturePoll::Complete(outcome) = capture.poll(&scheduler).unwrap() else {
+        panic!("cancelled capture did not complete")
+    };
+    assert_eq!(outcome.status, CaptureStatus::Cancelled);
+    assert_eq!(outcome.evidence.condition_matched, None);
+    assert!(
+        outcome
+            .observation
+            .visible_text
+            .contains("diagnostic evidence")
+    );
+}
+
+#[cfg(all(feature = "pty", unix))]
+#[test]
+fn interactive_capture_reports_real_input_delivery_and_native_release() {
+    use super::{Capture, CaptureStatus, SynchronizationRelease};
+    let mut scheduler = Scheduler::default();
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", "printf 'ready\\n'; IFS= read -r answer; printf '\\033[?2026hresponse:%s\\033[?2026l' \"$answer\""]);
+    let id = scheduler
+        .spawn_command(SessionOptions::default(), command)
+        .unwrap();
+    Wait::new(
+        &scheduler,
+        id,
+        Condition::VisibleText("ready".into()),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .run(&mut scheduler, |_, _| Ok(()))
+    .unwrap();
+    let mut capture = Capture::after_input(
+        &mut scheduler,
+        id,
+        Condition::VisibleText("response:hello".into()),
+        Duration::from_secs(1),
+        b"hello\n",
+    )
+    .unwrap();
+    let outcome = capture.run(&mut scheduler, |_, _| Ok(())).unwrap();
+    assert_eq!(outcome.status, CaptureStatus::Matched);
+    assert_eq!(outcome.evidence.condition_matched, Some(true));
+    assert_eq!(
+        outcome.evidence.input_delivery.unwrap().state,
+        crate::InputDeliveryState::Delivered
+    );
+    assert!(outcome.evidence.output_barrier_reached);
+    assert_eq!(outcome.evidence.release, SynchronizationRelease::Released);
+    assert!(!outcome.observation.synchronization.active);
+    assert!(outcome.observation.visible_text.contains("response:hello"));
+}
+
+#[test]
+fn composable_waits_do_not_spin_on_already_satisfied_idle_branches() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let wait = Wait::new(
+        &scheduler,
+        id,
+        Condition::All(vec![
+            Condition::Idle(Duration::ZERO),
+            Condition::VisibleText("never".into()),
+        ]),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(
+        matches!(wait.poll(&scheduler), Ok(Poll::Pending { deadline }) if deadline == wait.deadline())
+    );
+}
+
+#[test]
+fn lost_raw_events_return_a_gap_instead_of_waiting_for_an_impossible_match() {
+    let mut scheduler = Scheduler::default();
+    let id = scheduler
+        .insert(
+            Session::replay(SessionOptions {
+                event_retention: Some(0),
+                ..SessionOptions::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    feed(&mut scheduler, id, b"lost event");
+    let wait = Wait::new(
+        &scheduler,
+        id,
+        Condition::EventAfter {
+            cursor: 0,
+            kind: Some("output".into()),
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(matches!(
+        wait.poll(&scheduler),
+        Err(Error::EventGap { cursor: 0, .. })
+    ));
+}
+
+#[test]
+fn negated_prompt_can_match_a_fresh_native_transition_out_of_input() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(&mut scheduler, id, b"\x1b]133;A\x07> \x1b]133;B\x07");
+    let wait = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::Not(Box::new(Condition::Prompt)),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\r\n\x1b]133;C\x07running");
+    matched(&wait, &scheduler);
+}
+
+#[test]
+fn current_after_input_predicates_never_match_replaced_permission_prompts() {
+    use super::SignalCondition;
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let current = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::ProgramStatus {
+            id: "tool".into(),
+            state: crate::ProgramState::Blocked,
+        },
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    let detailed = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalState(SignalCondition::ProgramStatus {
+            id: "tool".into(),
+            state: crate::ProgramState::Blocked,
+            kind: Some(crate::BlockedKind::Permission),
+            progress: None,
+        }),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    let transition = Wait::new(
+        &scheduler,
+        id,
+        Condition::SignalAfter {
+            after_revision: 0,
+            signal: SignalCondition::ProgramStatus {
+                id: "tool".into(),
+                state: crate::ProgramState::Blocked,
+                kind: Some(crate::BlockedKind::Permission),
+                progress: None,
+            },
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]7501;state=blocked:kind=permission:id=tool\x07\x1b]7501;state=idle:id=tool\x07",
+    );
+    assert!(matches!(current.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(
+        detailed.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    matched(&transition, &scheduler);
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]7501;state=blocked:kind=permission:id=tool\x07",
+    );
+    matched(&current, &scheduler);
+    matched(&detailed, &scheduler);
+}
+
+#[test]
+fn shell_and_context_current_waits_exclude_same_read_replaced_states() {
+    use super::SignalCondition;
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let shell = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::ShellPhase(crate::ShellPhase::CommandEnd),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    let context = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::Context {
+            id: Some("remote".into()),
+            kind: Some(crate::ExecutionContextKind::Remote),
+        },
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    let historical = Wait::new(
+        &scheduler,
+        id,
+        Condition::All(vec![
+            Condition::SignalAfter {
+                after_revision: 0,
+                signal: SignalCondition::ShellPhase(crate::ShellPhase::CommandEnd),
+            },
+            Condition::SignalAfter {
+                after_revision: 0,
+                signal: SignalCondition::Context {
+                    id: Some("remote".into()),
+                    kind: Some(crate::ExecutionContextKind::Remote),
+                },
+            },
+        ]),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    feed(&mut scheduler, id, b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]3008;start=remote;type=remote\x07\x1b]3008;end=remote\x07");
+    assert!(matches!(shell.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(context.poll(&scheduler), Ok(Poll::Pending { .. })));
+    matched(&historical, &scheduler);
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]133;D;0\x07\x1b]3008;start=remote;type=remote\x07",
+    );
+    matched(&shell, &scheduler);
+    matched(&context, &scheduler);
+}
+
+#[test]
+fn repeated_reports_prove_current_state_freshness_after_input() {
+    use super::SignalCondition;
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let reports = b"\x1b]7501;state=blocked:kind=permission:id=tool\x07\x1b]9;4;1;70\x07";
+    feed(&mut scheduler, id, reports);
+    let wait = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::All(vec![
+            Condition::ProgramStatus {
+                id: "tool".into(),
+                state: crate::ProgramState::Blocked,
+            },
+            Condition::SignalState(SignalCondition::Progress {
+                state: crate::ProgressSignalState::Set,
+                at_least: Some(60),
+            }),
+        ]),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, reports);
+    matched(&wait, &scheduler);
+}

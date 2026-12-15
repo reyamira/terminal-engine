@@ -125,7 +125,7 @@ impl Scene {
             .or_else(|| self.cursor_policy.next_deadline())
     }
 
-    #[cfg(any(feature = "headless", test))]
+    #[cfg(any(feature = "render-cpu", test))]
     pub fn update(&mut self, mut source: Source<'_>) -> Result<()> {
         self.update_layers(&mut source, None)
     }

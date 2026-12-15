@@ -27,7 +27,7 @@ fn prompt_exit_focus_and_reset_have_separate_lifecycles() {
     );
     let revision = session.intelligence().revision;
     session.feed(b"\x1b]133;A\x07").unwrap();
-    assert_eq!(session.intelligence().revision, revision);
+    assert!(session.intelligence().revision > revision);
     session.focus(false).unwrap();
     assert_eq!(session.intelligence().programs.len(), 2);
     session.focus(true).unwrap();

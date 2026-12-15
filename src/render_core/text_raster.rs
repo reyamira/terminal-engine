@@ -1,6 +1,6 @@
 use super::Typography;
 use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, SwashCache, SwashImage};
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 use cosmic_text::{Color, SwashContent};
 use std::ops::{Deref, DerefMut};
 use swash::{
@@ -68,7 +68,7 @@ impl TextRasterizer {
             .render(&mut scaler, key.glyph_id)
     }
 
-    #[cfg(feature = "headless")]
+    #[cfg(feature = "render-cpu")]
     pub fn with_pixels(
         &mut self,
         fonts: &mut FontSystem,

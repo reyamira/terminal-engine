@@ -3,6 +3,10 @@ name = "terminal-engine-bindings"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "UniFFI bindings for terminal-engine"
+license = "MIT OR Apache-2.0"
+rust-version = "1.96"
+repository = "https://github.com/reyamira/terminal-engine"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -11,9 +15,10 @@ crate-type = ["cdylib", "rlib"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
-terminal-engine = { path = "../..", features = ["automation"] }
+terminal-engine = { path = "../..", version = "=0.1.0", features = ["automation"] }
 uniffi = { version = "0.30", default-features = false }
 thiserror = "2"
+serde_json = "1"
 
 [[bin]]
 name = "terminal-engine-bindgen"

@@ -1,7 +1,7 @@
 //! Rendering policy for sessions and independent views.
 //!
-//! `headless` provides CPU pixels and PNG. With `render-gpu`, caller-supplied
-//! wgpu resources take priority over native EGL (`gpu-experiment`).
+//! `render-cpu` provides CPU pixels and PNG. With `render-gpu`, caller-supplied
+//! wgpu resources take priority over native EGL (`native-offscreen`).
 //! Without supplied resources, `Auto` retains native GPU/CPU selection.
 //! After device loss, only pixel outputs fall back to CPU. Texture requests
 //! never substitute CPU pixels or upload a CPU screenshot.
@@ -10,7 +10,7 @@
 //! both options explicitly when comparing them. Rendering never resizes a session
 //! or its PTY. Use [`Renderer::cell_size`] to configure session cell geometry.
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 mod gpu;
 mod image;
 #[cfg(feature = "render-gpu")]
@@ -57,10 +57,10 @@ pub struct RenderOptions {
     pub cpu: headless::RenderOptions,
     /// Native font discovery and DPI. GPU textures have no outer padding;
     /// their cell geometry comes from native font measurement, not `cpu`.
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     pub gpu_font: crate::GpuFontOptions,
     /// Native GPU appearance. The terminal supplies cursor shape and visibility.
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     pub gpu_appearance: crate::GpuAppearance,
 }
 
@@ -74,21 +74,21 @@ pub struct Renderer {
     fallback_reason: Option<Error>,
     #[cfg(feature = "render-gpu")]
     portable: Option<portable::State>,
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     gpu: Option<crate::GpuRenderer>,
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     source: Option<crate::SessionId>,
 }
 
 /// A native texture lease. CPU-only builds cannot construct this type.
-/// With `gpu-experiment`, [`Texture::native_mut`] supports native GPU consumers.
+/// With `native-offscreen`, [`Texture::native_mut`] supports native GPU consumers.
 pub struct Texture<'a> {
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     frame: crate::GpuFrame<'a>,
     _borrow: std::marker::PhantomData<&'a mut ()>,
 }
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 impl<'a> Texture<'a> {
     /// Native texture metadata, valid only while this lease remains live.
     pub fn info(&self) -> crate::GpuFrameInfo {
@@ -151,9 +151,9 @@ impl Renderer {
             fallback_reason: None,
             #[cfg(feature = "render-gpu")]
             portable: None,
-            #[cfg(feature = "gpu-experiment")]
+            #[cfg(feature = "native-offscreen")]
             gpu: None,
-            #[cfg(feature = "gpu-experiment")]
+            #[cfg(feature = "native-offscreen")]
             source: None,
         }
     }
@@ -185,7 +185,7 @@ impl Renderer {
         if self.portable.is_some() {
             return Some(GpuBackend::Portable);
         }
-        #[cfg(feature = "gpu-experiment")]
+        #[cfg(feature = "native-offscreen")]
         if self.gpu.is_some() {
             return Some(GpuBackend::Native);
         }
@@ -208,7 +208,7 @@ impl Renderer {
         if let Some(portable) = &self.portable {
             return portable.renderer.cell_size();
         }
-        #[cfg(feature = "gpu-experiment")]
+        #[cfg(feature = "native-offscreen")]
         if let Some(gpu) = &self.gpu {
             let metrics = gpu.metrics();
             return (metrics.width, metrics.height);
@@ -233,7 +233,7 @@ impl Renderer {
                 Err(error) => return Err(error),
             }
         }
-        #[cfg(feature = "gpu-experiment")]
+        #[cfg(feature = "native-offscreen")]
         if self.backend == Backend::Gpu {
             let result = self.prepare_gpu(&source).and_then(|()| {
                 gpu::capture(
@@ -272,7 +272,7 @@ impl Renderer {
         if self.gpu_backend() != Some(GpuBackend::Native) {
             return Err(no_texture());
         }
-        #[cfg(feature = "gpu-experiment")]
+        #[cfg(feature = "native-offscreen")]
         {
             let mut source = source.into();
             self.prepare_gpu(&source)?;
@@ -285,7 +285,7 @@ impl Renderer {
                     })
                 });
         }
-        #[cfg(not(feature = "gpu-experiment"))]
+        #[cfg(not(feature = "native-offscreen"))]
         {
             let _ = source;
             Err(no_texture())
@@ -294,14 +294,14 @@ impl Renderer {
 
     /// Access the selected native backend for host creation and diagnostics.
     /// `None` means CPU or portable GPU is selected.
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     pub fn gpu(&self) -> Option<&crate::GpuRenderer> {
         self.gpu.as_ref()
     }
 
     /// Direct native changes affect subsequent renders. Do not close or detach
     /// this renderer manually; use `rebind_gpu` or a new policy renderer instead.
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     pub fn gpu_mut(&mut self) -> Option<&mut crate::GpuRenderer> {
         self.gpu.as_mut()
     }
@@ -324,11 +324,11 @@ impl Renderer {
         Ok(())
     }
 
-    #[cfg(not(feature = "gpu-experiment"))]
+    #[cfg(not(feature = "native-offscreen"))]
     fn initialize_gpu(&mut self) -> Result<()> {
         Err(Error::new(
             ErrorKind::Unsupported,
-            "native GPU rendering requires gpu-experiment; portable GPU requires supplied render-gpu resources",
+            "native GPU rendering requires native-offscreen; portable GPU requires supplied render-gpu resources",
         ))
     }
 }
@@ -336,11 +336,11 @@ impl Renderer {
 fn no_texture() -> Error {
     Error::new(
         ErrorKind::Unsupported,
-        "native texture output requires the selected native GPU backend and gpu-experiment feature",
+        "native texture output requires the selected native GPU backend and native-offscreen feature",
     )
 }
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 fn native_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Native, message)
 }

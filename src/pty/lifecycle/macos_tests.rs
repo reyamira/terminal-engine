@@ -68,7 +68,7 @@ fn exit_monitor_accepts_an_already_exited_child() {
     assert_eq!(child.0.wait().unwrap().code(), Some(29));
 }
 
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 #[test]
 fn mio_observes_and_rearms_a_nested_process_kqueue() {
     use mio::{Events, Interest, Poll, Token, unix::SourceFd};
@@ -127,7 +127,7 @@ fn mio_observes_and_rearms_a_nested_process_kqueue() {
 
 #[test]
 fn quiet_exit_and_hangup_escalation_complete() {
-    #[cfg(feature = "transport-experiment")]
+    #[cfg(feature = "shared-io")]
     for backend in [
         crate::transport_experiment::Backend::Dedicated,
         crate::transport_experiment::Backend::Sharded,
@@ -137,7 +137,7 @@ fn quiet_exit_and_hangup_escalation_complete() {
         });
         assert_hangup_escalation(Some(backend));
     }
-    #[cfg(not(feature = "transport-experiment"))]
+    #[cfg(not(feature = "shared-io"))]
     {
         assert_quiet_exit();
         assert_hangup_escalation();
@@ -197,7 +197,7 @@ fn assert_quiet_exit() {
 }
 
 fn assert_hangup_escalation(
-    #[cfg(feature = "transport-experiment")] backend: Option<crate::transport_experiment::Backend>,
+    #[cfg(feature = "shared-io")] backend: Option<crate::transport_experiment::Backend>,
 ) {
     let (mut control, child_control) = UnixStream::pair().unwrap();
     control.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -208,9 +208,9 @@ fn assert_hangup_escalation(
             r#"trap '' HUP; printf R >&"$CONTROL"; read -r -u "$CONTROL""#,
             child_control,
         );
-        #[cfg(feature = "transport-experiment")]
+        #[cfg(feature = "shared-io")]
         let pty = crate::transport_experiment::with_backend(backend.unwrap(), || spawn(command));
-        #[cfg(not(feature = "transport-experiment"))]
+        #[cfg(not(feature = "shared-io"))]
         let pty = spawn(command);
         let exit = pty.exit.clone();
         let _ = stopping.recv_timeout(TIMEOUT);

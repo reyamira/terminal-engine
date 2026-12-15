@@ -20,7 +20,7 @@ Override this with LIBGHOSTTY_VT_SYS_OPTIMIZE.
 Uses CARGO_TARGET_DIR (default: target/gpu-portability) for build/native caches.
 Uses GHOSTTY_SOURCE_ARCHIVE, GHOSTTY_SOURCE_DIR and GHOSTTY_ZIG_SYSTEM_DIR overrides.
 Cross checks do not link executables, run them, or prove GPU hardware support.
-The Linux-only gpu-experiment and vulkan-interop features are not portable checks.
+The Linux-only native-offscreen and vulkan-interop features are not portable checks.
 USAGE
 }
 
@@ -122,10 +122,10 @@ fi
 printf 'Compilation coverage: %s (%s). Hardware is not tested by compilation.\n' "${target:-$host}" "$command"
 # Keep the GPU-only consumer separate from the CPU+GPU rebind consumer.
 "${cargo_command[@]}" "$command" "${args[@]}" --features render-gpu
-"${cargo_command[@]}" "$command" "${args[@]}" --features headless,render-gpu
+"${cargo_command[@]}" "$command" "${args[@]}" --features render-cpu,render-gpu
 if [[ $mode == hardware ]]; then
   printf 'Running real %s hardware checks on this host.\n' "$backend"
-  "${cargo_command[@]}" run "${args[@]}" --features headless,render-gpu -- --backend "$backend"
+  "${cargo_command[@]}" run "${args[@]}" --features render-cpu,render-gpu -- --backend "$backend"
 else
   printf 'Compilation passed. No Metal/DX12 hardware check ran.\n'
 fi

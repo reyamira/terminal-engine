@@ -1,5 +1,13 @@
 use super::*;
 
+fn update(
+    contexts: &mut Vec<ExecutionContext>,
+    payload: &[u8],
+    exit: &mut Option<ContextExit>,
+) -> bool {
+    super::update(contexts, payload, exit).changed
+}
+
 #[test]
 fn returns_replace_metadata_and_close_descendants() {
     let mut contexts = Vec::new();

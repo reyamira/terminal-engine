@@ -235,7 +235,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "headless")]
+    #[cfg(feature = "render-cpu")]
     #[test]
     fn sync_cpu_retains_pixels_first_frame_and_native_resize_release() -> Result<()> {
         let mut session = session()?;

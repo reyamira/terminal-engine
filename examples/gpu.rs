@@ -1,7 +1,7 @@
 //! Headless EGL texture presentation and explicit consumer readback.
 //!
 //! Native Linux x86_64 GNU only, with EGL/OpenGL 4.3+ and installed fonts:
-//! `EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features gpu-experiment --example gpu`
+//! `EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features native-offscreen --example gpu`
 //! Add `LIBGL_ALWAYS_SOFTWARE=1` to select Mesa software rendering.
 use terminal_engine::{GpuRenderer, Session, SessionOptions};
 

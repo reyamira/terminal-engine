@@ -1,8 +1,6 @@
 use super::driver::{check_updates, run_driver};
-use super::{
-    Cancel, Condition, ConditionPoll, Error, InputBoundary, Observation, Poll, Wait, text,
-};
-use crate::{Scheduler, Session, SessionId, SessionMode, SessionUpdate};
+use super::{Cancel, Condition, ConditionPoll, Error, InputBoundary, Observation, Poll, Wait};
+use crate::{Scheduler, Session, SessionId, SessionUpdate};
 use std::{
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
@@ -52,7 +50,7 @@ impl Wait {
         input: impl FnOnce(&mut Session) -> crate::Result<()>,
     ) -> crate::Result<Self, Error> {
         let mut wait = Self::new(scheduler, id, condition, timeout)?;
-        let capture_text = matches!(wait.condition, Condition::VisibleText(_));
+        let capture_text = wait.condition.needs_text();
         wait.submit_input(scheduler, capture_text, input)?;
         Ok(wait)
     }
@@ -68,6 +66,8 @@ impl Wait {
             .session(self.id)
             .ok_or(Error::MissingSession(self.id))?;
         let prompt_revision = session.prompt_start_revision();
+        let signal_revision = session.activity_revisions().1;
+        let event_cursor = session.event_cursor();
         let visible_text = capture_text
             .then(|| session.read("viewport", "plain"))
             .transpose()
@@ -86,11 +86,11 @@ impl Wait {
             started,
             prompt_revision,
             revision,
+            signal_revision,
+            event_cursor,
             visible_text,
         });
-        if let Condition::RevisionChanged(after) = &mut self.condition {
-            *after = revision;
-        }
+        self.condition.rebase_frame_revision(revision);
         Ok(())
     }
 
@@ -124,6 +124,10 @@ impl Wait {
         self.deadline
     }
 
+    pub fn session_id(&self) -> SessionId {
+        self.id
+    }
+
     /// Evaluate without waiting, parsing pending output, or consuming updates.
     /// Service the scheduler first, then poll after host requests have been applied.
     /// Cancellation and the timeout take precedence over a matching condition.
@@ -153,7 +157,7 @@ impl Wait {
             .session(self.id)
             .ok_or(Error::MissingSession(self.id))?;
         let observation = match visible_text {
-            Some(text) => Observation::with_text(session, text),
+            Some(text) => Observation::with_text(session, text)?,
             None => Observation::capture(session)?,
         };
         self.check_status(Instant::now())?;
@@ -171,59 +175,9 @@ impl Wait {
             .ok_or(Error::MissingSession(self.id))?;
         let mut next = self.deadline;
         let mut visible_text = None;
-        let matched = match &self.condition {
-            Condition::VisibleText(needle) => {
-                let fresh = self.input.as_ref().is_none_or(|input| {
-                    session
-                        .last_output_at()
-                        .is_some_and(|last| last >= input.started)
-                });
-                if fresh {
-                    let text = session.read("viewport", "plain").map_err(Error::Session)?;
-                    let matched = match self
-                        .input
-                        .as_ref()
-                        .and_then(|input| input.visible_text.as_deref())
-                    {
-                        Some(before) => text::contains_fresh(before, &text, needle, self.deadline),
-                        None => text.contains(needle),
-                    };
-                    visible_text = Some(text);
-                    matched
-                } else {
-                    false
-                }
-            }
-            Condition::Idle(quiet) => {
-                let mut last = session.last_output_at().unwrap_or(self.started);
-                if let Some(input) = &self.input {
-                    last = last.max(input.started);
-                }
-                if session.pending_output_bytes() != 0 {
-                    false
-                } else if let Some(due) = last.checked_add(*quiet) {
-                    next = next.min(due);
-                    now >= due
-                } else {
-                    // An idle duration beyond the clock range cannot be reached
-                    // before this wait's already-validated timeout.
-                    false
-                }
-            }
-            Condition::Exited => {
-                session.mode() != SessionMode::Replay
-                    && !session.is_alive()
-                    && session.output_drained()
-            }
-            Condition::RevisionChanged(after) => session.revision() != *after,
-            Condition::Prompt => {
-                let fresh = self
-                    .input
-                    .as_ref()
-                    .is_none_or(|input| session.prompt_start_revision() != input.prompt_revision);
-                fresh && session.at_prompt().map_err(Error::Session)?
-            }
-        };
+        let matched = self
+            .condition
+            .evaluate(self, session, now, &mut next, &mut visible_text)?;
         if matched {
             Ok(ConditionPoll::Matched { visible_text })
         } else {

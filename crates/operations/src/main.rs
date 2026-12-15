@@ -57,11 +57,11 @@ fn session_commands() -> Vec<Command> {
 fn command(cli: &Cli) -> Command {
     Command::new("terminal-engine-operations")
         .about("CLI, persistent local host, and stdio MCP front ends for the terminal engine")
-        .after_help("Local sessions end with this process. serve keeps sessions after clients disconnect.\nUse serve --socket /absolute/private-dir/host.sock, then connect --socket PATH batch or repl.\nConnected batch adds list, attach {\"session\":\"UUID\"}, detach, claim, and release tools.\nSpawn attaches but does not claim input. Claim input before send, resize, or terminate.\nFor one call, use connect --socket PATH --attach UUID --input send --text TEXT.\nControl operations require host --allow or --allow-control. EOF ends local sessions, not hosted sessions.")
+        .after_help("Local sessions end with this process. serve keeps sessions after clients disconnect.\nUse serve --socket /absolute/private-dir/host.sock, then connect --socket PATH batch or repl.\nConnected batch adds list, attach {\"session\":\"UUID\"}, detach, claim, and release tools.\nSpawn attaches but does not claim input. Claim input before send, interact, resize, or terminate.\nFor one call, use connect --socket PATH --attach UUID --input send --text TEXT.\nControl operations require host --allow or --allow-control. EOF ends local sessions, not hosted sessions.")
         .arg(Arg::new("allow-control").long("allow-control").global(true).action(ArgAction::SetTrue)
-            .help("Grant spawn, send, resize, and terminate authority"))
+            .help("Grant spawn, send, interact, resize, and terminate authority"))
         .arg(Arg::new("allow").long("allow").global(true).action(ArgAction::Append)
-            .value_parser(["spawn", "send", "resize", "terminate"])
+            .value_parser(["spawn", "send", "interact", "resize", "terminate"])
             .help("Grant one control operation; repeat to grant more"))
         .subcommand_required(true)
         .subcommands(cli.commands())
@@ -80,6 +80,8 @@ fn command(cli: &Cli) -> Command {
             .subcommand(Command::new("batch").about("Exchange CLI-projected JSON lines with the host"))
             .subcommand(Command::new("repl").about("Run terminal and list, attach, detach, claim, release commands")))
         .subcommand(Command::new("schema").about("Print independent projected tool definitions")
+            .arg(Arg::new("surface").long("surface").value_parser(["cli", "mcp", "rust"]).default_value("mcp")))
+        .subcommand(Command::new("typescript").about("Print projected TypeScript argument and result bindings")
             .arg(Arg::new("surface").long("surface").value_parser(["cli", "mcp", "rust"]).default_value("mcp")))
 }
 
@@ -210,13 +212,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::new(TerminalContract::try_registry()?)?;
     let matches = command(&cli).get_matches();
     let (mode, options) = matches.subcommand().expect("required subcommand");
-    if mode == "schema" {
+    if matches!(mode, "schema" | "typescript") {
         let surface = match options.get_one::<String>("surface").map(String::as_str) {
             Some("cli") => Surface::Cli,
             Some("rust") => Surface::Rust,
             _ => Surface::Mcp,
         };
-        println!("{}", TerminalContract::registry().tools(surface));
+        if mode == "typescript" {
+            print!(
+                "{}",
+                terminal_engine_operations::typescript::generate(surface)?
+            );
+        } else {
+            println!("{}", TerminalContract::registry().tools(surface));
+        }
         return Ok(());
     }
     if mode == "mcp" {

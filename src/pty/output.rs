@@ -1,9 +1,13 @@
 use super::Notification;
+use crate::session::transport::{Account, Kind, TransportBudget, TransportLimits, Wake};
 use std::{
     collections::VecDeque,
     io::{self, Read},
     os::fd::{AsFd, BorrowedFd},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -34,11 +38,13 @@ struct Queue {
     waker: Option<Waker>,
     wake_pending: bool,
     delivery: Option<u64>,
+    account: Account,
 }
 
 impl Queue {
     fn update_pressure(&mut self) {
-        let full = !self.closed && self.bytes >= self.target;
+        let full = !self.closed
+            && (self.bytes >= self.target || self.account.available(Kind::Output) == 0);
         match (full, self.full_since) {
             (true, None) => {
                 self.backpressure_events = self.backpressure_events.saturating_add(1);
@@ -57,6 +63,8 @@ impl Queue {
 struct Shared {
     queue: Mutex<Queue>,
     capacity: Notification,
+    capacity_wake: Mutex<Option<Wake>>,
+    applied: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -64,7 +72,7 @@ pub(super) struct Output(Arc<Shared>);
 
 impl Output {
     pub(super) fn new() -> io::Result<Self> {
-        Ok(Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 ready: VecDeque::new(),
                 spare: Vec::new(),
@@ -81,9 +89,21 @@ impl Output {
                 waker: None,
                 wake_pending: false,
                 delivery: None,
+                account: Account::default(),
             }),
             capacity: Notification::new()?,
-        })))
+            capacity_wake: Mutex::new(None),
+            applied: AtomicU64::new(0),
+        });
+        let weak = Arc::downgrade(&shared);
+        let wake: Wake = Arc::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.capacity.notify();
+            }
+        });
+        shared.queue.lock().unwrap().account.local.register(&wake);
+        *shared.capacity_wake.lock().unwrap() = Some(wake);
+        Ok(Self(shared))
     }
 
     pub(super) fn set_waker(&self, waker: Waker) {
@@ -98,6 +118,53 @@ impl Output {
         if ready {
             waker();
         }
+    }
+
+    pub(super) fn set_transport_limits(&self, limits: TransportLimits) {
+        let budget = self.0.queue.lock().unwrap().account.local.clone();
+        budget.set_limits(limits);
+        self.0.capacity.notify();
+    }
+
+    pub(super) fn set_budget(
+        &self,
+        budget: TransportBudget,
+    ) -> io::Result<Option<TransportBudget>> {
+        let mut queue = self.0.queue.lock().unwrap();
+        if queue
+            .account
+            .aggregate
+            .as_ref()
+            .is_some_and(|old| old.same_account(&budget))
+        {
+            return Ok(None);
+        }
+        if !budget.reserve(Kind::Output, queue.bytes as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "aggregate output admission capacity exceeded",
+            ));
+        }
+        let old = queue.account.aggregate.replace(budget.clone());
+        if let Some(old) = &old {
+            old.release(Kind::Output, queue.bytes as u64);
+        }
+        if let Some(wake) = &*self.0.capacity_wake.lock().unwrap() {
+            budget.register(wake);
+        }
+        drop(queue);
+        self.0.capacity.notify();
+        Ok(old)
+    }
+
+    pub(super) fn received_bytes(&self) -> u64 {
+        self.0.queue.lock().unwrap().received_bytes
+    }
+    pub(super) fn applied_bytes(&self) -> u64 {
+        self.0.applied.load(Ordering::Acquire)
+    }
+    pub(super) fn applied(&self, bytes: usize) {
+        self.0.applied.fetch_add(bytes as u64, Ordering::Release);
     }
 
     pub(super) fn take_delivery(&self, enabled: bool) -> u64 {
@@ -201,7 +268,8 @@ impl Output {
     }
 
     pub(super) fn stats(&self) -> crate::session::resources::OutputBufferStats {
-        let queue = self.0.queue.lock().unwrap();
+        let mut queue = self.0.queue.lock().unwrap();
+        queue.update_pressure();
         let allocated_buffer_bytes =
             queue
                 .ready
@@ -232,6 +300,7 @@ impl Output {
         let chunk = queue.ready.pop_front()?;
         let was_full = queue.bytes >= queue.target;
         queue.bytes -= chunk.used;
+        queue.account.release(Kind::Output, chunk.used as u64);
         queue.update_pressure();
         if queue.ready.is_empty() {
             queue.sealed = true;
@@ -239,6 +308,9 @@ impl Output {
         if was_full && queue.bytes < queue.target {
             self.0.capacity.notify();
         }
+        let wake = queue.account.wakes();
+        drop(queue);
+        wake();
         Some(chunk)
     }
 
@@ -256,17 +328,23 @@ impl Output {
     }
     pub(super) fn can_read(&self) -> bool {
         let queue = self.0.queue.lock().unwrap();
-        !queue.closed && queue.bytes < queue.target
+        !queue.closed && queue.bytes < queue.target && queue.account.available(Kind::Output) != 0
     }
 
     /// Read directly into the reusable queue tail. The descriptor must be
     /// nonblocking: the owner never waits behind a blocking OS read.
     pub(super) fn read(&self, reader: &mut impl Read) -> io::Result<Option<usize>> {
         let mut queue = self.0.queue.lock().unwrap();
-        if queue.closed || queue.bytes >= queue.target {
+        if queue.closed || queue.bytes >= queue.target || queue.account.available(Kind::Output) == 0
+        {
             return Ok(None);
         }
-        let allowed = queue.target - queue.bytes;
+        let allowed = (queue.target - queue.bytes)
+            .min(CHUNK_BYTES)
+            .min(queue.account.available(Kind::Output).min(usize::MAX as u64) as usize);
+        if !queue.account.reserve(Kind::Output, allowed as u64) {
+            return Ok(None);
+        }
         let new = queue.sealed
             || queue
                 .ready
@@ -292,7 +370,6 @@ impl Output {
                 queue.produced = queue.produced.saturating_add(*count);
                 queue.bytes += *count;
                 queue.received_bytes = queue.received_bytes.saturating_add(*count as u64);
-                queue.update_pressure();
                 empty.then(|| queue.waker.clone()).flatten()
             }
             _ => {
@@ -304,7 +381,14 @@ impl Output {
                 None
             }
         };
+        let read = result.as_ref().copied().unwrap_or(0);
+        queue.account.release(Kind::Output, (allowed - read) as u64);
+        queue.update_pressure();
+        let capacity_wake = queue.account.wakes();
         drop(queue);
+        if read < allowed {
+            capacity_wake();
+        }
         // Publish data before notifying; never enter a host callback under the
         // queue lock. Consuming and rearming use this same lock.
         if let Some(waker) = waker {
@@ -324,6 +408,14 @@ impl Output {
 
     pub(super) fn drain_notification(&self) -> io::Result<()> {
         self.0.capacity.drain()
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let queue = self.queue.get_mut().unwrap();
+        queue.account.release(Kind::Output, queue.bytes as u64);
+        queue.account.wakes()();
     }
 }
 
@@ -365,5 +457,72 @@ mod tests {
         output.set_max_bytes(NonZeroUsize::new(8));
         assert!(!output.stats().backpressured);
         assert_eq!(output.stats().target_bytes, 8);
+    }
+
+    #[test]
+    fn aggregate_output_capacity_rearms_other_queues_and_releases_on_drop() {
+        let budget = TransportBudget::new(TransportLimits {
+            output_bytes: Some(3),
+            ..Default::default()
+        });
+        let first = Output::new().unwrap();
+        let second = Output::new().unwrap();
+        first.set_budget(budget.clone()).unwrap();
+        second.set_budget(budget.clone()).unwrap();
+        first.drain_notification().unwrap();
+        second.drain_notification().unwrap();
+        assert_eq!(first.read(&mut &b"abcd"[..]).unwrap(), Some(3));
+        assert_eq!(second.read(&mut &b"x"[..]).unwrap(), None);
+        assert!(second.stats().backpressured);
+        let chunk = first.take().unwrap();
+        assert_eq!(budget.diagnostics().output_bytes, 0);
+        assert_eq!(
+            poll(
+                &mut [PollFd::new(second.as_fd(), PollFlags::POLLIN)],
+                PollTimeout::ZERO
+            )
+            .unwrap(),
+            1
+        );
+        assert!(!second.stats().backpressured);
+        assert_eq!(second.read(&mut &b"xy"[..]).unwrap(), Some(2));
+        assert!(!second.stats().backpressured);
+        assert_eq!(budget.diagnostics().output_bytes, 2);
+        first.recycle(chunk);
+        drop(second);
+        assert_eq!(budget.diagnostics().output_bytes, 0);
+    }
+
+    #[test]
+    fn lowered_output_admission_keeps_bytes_and_zero_limit_waits_for_a_wake() {
+        let output = Output::new().unwrap();
+        output.read(&mut &b"abc"[..]).unwrap();
+        output.set_transport_limits(TransportLimits {
+            output_bytes: Some(0),
+            ..Default::default()
+        });
+        assert!(!output.can_read());
+        assert_eq!(output.received_bytes(), 3);
+        assert_eq!(output.applied_bytes(), 0);
+        let chunk = output.take().unwrap();
+        assert_eq!(&chunk.bytes[..chunk.used], b"abc");
+        assert_eq!(output.applied_bytes(), 0);
+        output.applied(chunk.used);
+        assert_eq!(output.applied_bytes(), 3);
+        output.drain_notification().unwrap();
+        output.set_transport_limits(TransportLimits {
+            output_bytes: Some(2),
+            ..Default::default()
+        });
+        assert!(output.can_read());
+        assert_eq!(
+            poll(
+                &mut [PollFd::new(output.as_fd(), PollFlags::POLLIN)],
+                PollTimeout::ZERO
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(output.read(&mut &b"xyz"[..]).unwrap(), Some(2));
     }
 }

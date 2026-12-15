@@ -111,6 +111,7 @@ pub struct Scheduler {
     host_ready: bool,
     statistics: ServiceStatistics,
     service_calls: u64,
+    service_time_budget: Duration,
 }
 
 impl Default for Scheduler {
@@ -139,7 +140,17 @@ impl Scheduler {
             host_ready: false,
             statistics: ServiceStatistics::default(),
             service_calls: 0,
+            service_time_budget: service::DEFAULT_SERVICE_TIME_BUDGET,
         }
+    }
+    /// Limit each service call between complete session turns.
+    /// Parsing a buffer and finishing an already-started turn remain indivisible.
+    pub fn set_service_time_budget(&mut self, duration: Duration) {
+        self.service_time_budget = duration;
+    }
+
+    pub fn service_time_budget(&self) -> Duration {
+        self.service_time_budget
     }
     pub fn wake_handle(&self) -> SchedulerWake {
         self.host.clone()
@@ -248,8 +259,8 @@ impl Scheduler {
         self.deadlines.first().map(|&(due, _)| due)
     }
 
-    /// Service each selected session with finite output snapshots and fair buffer turns.
-    /// Errors belong to their session; they do not stop service of other sessions.
+    /// Service finite output snapshots, rotating the first unfinished session.
+    /// A started turn finishes even after expiry. Errors remain session-local.
     pub fn service(&mut self) -> Vec<SessionUpdate> {
         self.service_while(ServiceBudget::default(), || false)
     }

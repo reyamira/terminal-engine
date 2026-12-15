@@ -18,7 +18,7 @@ export WGPU_VALIDATION=1
 unset DISPLAY WAYLAND_DISPLAY
 
 # Native Ghostty EGL export to a Vulkan compositor.
-cargo run --release --locked --no-default-features --features gpu-experiment,render-gpu,vulkan-interop \
+cargo run --release --locked --no-default-features --features native-offscreen,render-gpu,vulkan-interop \
   --example vulkan_ghostty -- /dev/dri/renderD128 40 8 4
 
 # Separate WGPU devices in the same process.

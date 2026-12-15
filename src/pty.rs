@@ -12,7 +12,7 @@ use std::{
     thread,
 };
 
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 mod group;
 pub(crate) mod input;
 mod io;
@@ -27,7 +27,7 @@ use notification::Notification;
 
 enum Worker {
     Thread(thread::JoinHandle<()>),
-    #[cfg(feature = "transport-experiment")]
+    #[cfg(feature = "shared-io")]
     Group(group::Handle),
 }
 
@@ -37,7 +37,7 @@ impl Worker {
             Self::Thread(worker) => {
                 let _ = worker.join();
             }
-            #[cfg(feature = "transport-experiment")]
+            #[cfg(feature = "shared-io")]
             Self::Group(worker) => worker.join(),
         }
     }
@@ -149,6 +149,7 @@ impl Pty {
         self.input.check_error()
     }
     pub(super) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.input.set_waker(waker.clone());
         self.output.set_waker(waker);
     }
     pub(super) fn begin_output(&self) -> usize {
@@ -180,6 +181,40 @@ impl Pty {
     }
     pub(super) fn wake(&self) {
         self.output.wake();
+    }
+
+    pub(crate) fn set_transport_limits(&self, limits: crate::TransportLimits) {
+        self.input.set_limits(limits);
+        self.output.set_transport_limits(limits);
+    }
+
+    pub(crate) fn set_transport_budget(&self, budget: crate::TransportBudget) -> IoResult<()> {
+        let old = self
+            .input
+            .set_budget_with(budget.clone(), || self.output.set_budget(budget))?;
+        if let Some(old) = old {
+            old.notify();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transport_diagnostics(&self) -> crate::TransportDiagnostics {
+        let mut diagnostics = self.input.diagnostics();
+        diagnostics.usage.output_bytes = self.output.bytes() as u64;
+        diagnostics.received_output_bytes = self.output.received_bytes();
+        diagnostics.applied_output_bytes = self.output.applied_bytes();
+        diagnostics
+    }
+
+    pub(crate) fn received_output_bytes(&self) -> u64 {
+        self.output.received_bytes()
+    }
+
+    pub(crate) fn applied_output_bytes(&self) -> u64 {
+        self.output.applied_bytes()
+    }
+    pub(crate) fn applied_output(&self, bytes: usize) {
+        self.output.applied(bytes);
     }
 
     pub fn resize(&self, columns: u16, rows: u16, width: u16, height: u16) -> IoResult<()> {

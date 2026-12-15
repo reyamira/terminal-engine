@@ -62,7 +62,7 @@ Batch, damage, managed visibility, and resource accounting complement these disp
 | Cross-device/process output | Bounded native DMA-BUF snapshots/leases | Separate Linux Vulkan export pool, not ordinary texture export | Implemented, backend-specific; negotiate format and explicit fences. A WGPU texture clone is same-device only. [N6, X1] |
 | Texture lifetime | Lease excludes render/resize/close/reuse | WGPU handles can be cloned; submission ordering controls reuse | Partial equivalence; a cloned retained output is not an immutable frame snapshot. [N5, P1, X1] |
 | Native platform | Linux x86-64 GNU, EGL desktop OpenGL 4.3 | WGPU abstraction; caller selects backend | Native restriction implemented; portable OS/backend success unverified. [N1, N5, V2] |
-| Native toolchain | Private pinned Ghostty renderer build | Portable renderer still uses the native Ghostty VT through `render-core`/`session` | Implemented dependency distinction; `render-gpu` does not mean a pure-Rust terminal or automatic WebAssembly support. [P13] |
+| Native toolchain | Private pinned Ghostty renderer build | Portable renderer still uses the native Ghostty VT through `session` | Implemented dependency distinction; `render-gpu` does not mean a pure-Rust terminal or automatic WebAssembly support. [P13] |
 | GUI services | No complete application/window frontend | No complete application/window frontend | Missing from both renderer APIs; host owns surface loss, scaling, clipping, focus, clipboard, accessibility registration, and OS IME. [N2, N5, P1, P14] |
 
 ### Alpha and color contracts
@@ -107,7 +107,7 @@ These are separate contracts. Opaque fixtures cannot prove transparent compositi
 | Composition commit/cancel | Implemented, shared | Keyboard commit, `commit_text`, send, paste, Escape, and focus loss use session input rules. Rendering must not duplicate these writes. [P14] |
 | Physical keys and keyboard protocols | Implemented, shared | Native encoder receives actions, modifiers, consumed modifiers, unshifted codepoint, UTF-8, and composing state. [P14] |
 | Mouse, focus reports, bracketed paste | Implemented, shared | Session encoders derive active terminal protocols. Host maps physical coordinates and chooses pointer reports versus selection. [P14] |
-| Native motion-tracking query | Partial public feature gating | `mouse_motion_tracking()` currently requires `gpu-experiment`, although portable hosts also need pointer policy. [P14] |
+| Native motion-tracking query | Partial public feature gating | `mouse_motion_tracking()` currently requires `native-offscreen`, although portable hosts also need pointer policy. [P14] |
 | Selection gestures and autoscroll | Implemented, shared | Native click/drag/release supports configurable word/line behavior and Alt rectangles. Host schedules autoscroll ticks. [P14] |
 | Hyperlink lookup and pointer shape | Metadata available; hover paint missing | Engine exposes hyperlink lookup and frame mouse shape. Neither bridge exposes upstream renderer link-hover state. [P3, P14, U1] |
 | Independent views | Implemented | Source binding changes invalidate portable scenes. Native view rendering clears composition and copies observer-local search. [P2, N4] |
@@ -206,7 +206,7 @@ GPU image checks are explicitly ignored hardware tests. A normal test run does n
 
 Existing scene, shaping, texture-consumer, presentation-format, and retained-output checks cover additional subsets. They do not establish complete native parity. [V1]
 
-`gpu_portability` provides a bounded hardware smoke with explicit Vulkan, Metal, or DX12 selection. With `headless`, it also checks device replacement. [V2]
+`gpu_portability` provides a bounded hardware smoke with explicit Vulkan, Metal, or DX12 selection. With `render-cpu`, it also checks device replacement. [V2]
 
 `gpu_compare` provides matched-source fixtures and separate readback/direct measurement paths. Its hidden cursor fixture does not establish cursor, composition, or search parity. [V3]
 
@@ -215,10 +215,10 @@ For focused checks, use the repository's pinned offline environment and exact te
 These commands are proposed checks, not results from this audit:
 
 ```sh
-cargo test --release --offline --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --lib render_core::scene::tests::
-cargo test --release --offline --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --lib wgpu_renderer::tests::
-cargo run --release --offline --no-default-features --features headless,render-gpu --example gpu_portability -- --backend vulkan
-cargo test --release --offline --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --lib wgpu_renderer::images::tests:: -- --ignored
+cargo test --release --offline --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --lib render_core::scene::tests::
+cargo test --release --offline --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --lib wgpu_renderer::tests::
+cargo run --release --offline --no-default-features --features render-cpu,render-gpu --example gpu_portability -- --backend vulkan
+cargo test --release --offline --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --lib wgpu_renderer::images::tests:: -- --ignored
 ```
 
 On supported hosts, replace `vulkan` with `metal` or `dx12` for the hardware smoke. Use each host's required native toolchain and fonts.
@@ -254,7 +254,7 @@ Repository links refer to the inspected worktree. Symbol names are stable eviden
 - **P10:** [`rendering.rs`](../src/rendering.rs), selection/fallback and texture policy; [`rendering/portable.rs`](../src/rendering/portable.rs), capture, rebind and portable leases.
 - **P11:** [`wgpu_renderer/readback.rs`](../src/wgpu_renderer/readback.rs), explicit reusable blocking staging/readback.
 - **P12:** [`rendering/image.rs`](../src/rendering/image.rs), origin/channel/alpha normalization and PNG output.
-- **P13:** [`Cargo.toml`](../Cargo.toml), `render-core`, `render-gpu`, `gpu-experiment`, and native dependency graph.
+- **P13:** [`Cargo.toml`](../Cargo.toml), `session`, `render-cpu`, `render-gpu`, `native-offscreen`, and native dependency graph.
 - **P14:** [`session/input.rs`](../src/session/input.rs), composition/paste/focus; [`input/keyboard.rs`](../src/session/input/keyboard.rs), composing and commit encoding; [`input/mouse.rs`](../src/session/input/mouse.rs), protocol/motion queries; [`input/gesture.rs`](../src/session/input/gesture.rs), native selection gestures; [`session/view.rs`](../src/session/view.rs), observer state; [`README.md`](../README.md), host/security/accessibility contracts.
 - **U1:** Pinned upstream [`renderer/generic.zig`](https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/src/renderer/generic.zig), `DerivedConfig`, `animationWake`, selected-cell precedence, faint alpha, underline ordering, links and preedit.
 - **U2:** Pinned upstream [`renderer/cursor.zig`](https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/src/renderer/cursor.zig), cursor priority, password lock, focus, blink and preedit.

@@ -1,7 +1,7 @@
 //! Gizmo-style split panes and shared observers over real, isolated PTYs.
 //! Consumer evidence: rune-terminal/src/desktop/panes.rs and rune_adapter.rs;
 //! engine/backend/src/host.rs (layout, paste, copy, search, and attachment changes).
-#![cfg(feature = "transport-experiment")]
+#![cfg(feature = "shared-io")]
 
 use std::{
     process::Command,
@@ -253,7 +253,7 @@ fn gizmo_split_panes_keep_history_copy_search_and_input_independent() -> Result<
     Ok(())
 }
 
-#[cfg(all(feature = "gpu-experiment", target_os = "linux"))]
+#[cfg(all(feature = "native-offscreen", target_os = "linux"))]
 mod gpu {
     use super::*;
     use std::hash::{DefaultHasher, Hasher};

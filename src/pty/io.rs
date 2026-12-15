@@ -25,7 +25,7 @@ impl Default for Ready {
     }
 }
 
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 impl Ready {
     pub(super) fn any(self) -> bool {
         self.input || self.capacity || !self.master.is_empty() || self.failed
@@ -113,6 +113,7 @@ impl State {
                         ));
                     }
                     Ok(count) => {
+                        self.writes.delivered(count);
                         self.reads.delivered(count);
                         self.offset += count;
                         if self.offset == bytes.len() {

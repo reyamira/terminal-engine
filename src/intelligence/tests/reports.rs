@@ -199,7 +199,7 @@ fn eviction_uses_last_update_even_when_a_report_is_identical() {
     }
     let revision = session.intelligence().revision;
     report(&mut session, "state=working:id=p0");
-    assert_eq!(session.intelligence().revision, revision);
+    assert!(session.intelligence().revision > revision);
     report(&mut session, "state=error:id=new");
     let state = session.intelligence();
     assert_eq!(state.programs.len(), PROGRAM_LIMIT);

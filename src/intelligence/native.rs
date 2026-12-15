@@ -1,8 +1,12 @@
 //! Translate Ghostty reports into borrowed events before updating session state.
-use super::{BlockedKind, Event, ProgramState, ProgressSignalState, ShellPhase, ShellPromptKind};
+use super::{
+    BlockedKind, Event, ProgramState, ProgressSignalState, ShellClickEvents, ShellClickMode,
+    ShellPhase, ShellPromptKind, ShellProtocol, ShellRedraw,
+};
 use libghostty_vt::effect::{
     ProgramStatus, ProgramStatusKind, ProgramStatusState, ProgressReport, ProgressState,
-    PromptKind, SemanticPrompt, SemanticPromptKind,
+    PromptClickEvents, PromptClickMode, PromptKind, PromptRedraw, SemanticPrompt,
+    SemanticPromptKind,
 };
 
 pub(crate) fn shell(event: SemanticPrompt<'_>) -> Option<Event<'_>> {
@@ -25,6 +29,24 @@ pub(crate) fn shell(event: SemanticPrompt<'_>) -> Option<Event<'_>> {
         None
     };
     Some(Event::Shell {
+        protocol: ShellProtocol::Osc133,
+        aid: event.metadata().aid,
+        redraw: event.metadata().redraw.map(|value| match value {
+            PromptRedraw::Full => ShellRedraw::Full,
+            PromptRedraw::None => ShellRedraw::None,
+            PromptRedraw::LastLine => ShellRedraw::LastLine,
+        }),
+        click_mode: event.metadata().click_mode.map(|value| match value {
+            PromptClickMode::Line => ShellClickMode::Line,
+            PromptClickMode::Multiple => ShellClickMode::Multiple,
+            PromptClickMode::ConservativeVertical => ShellClickMode::ConservativeVertical,
+            PromptClickMode::SmartVertical => ShellClickMode::SmartVertical,
+        }),
+        special_key: event.metadata().special_key,
+        click_events: event.metadata().click_events.map(|value| match value {
+            PromptClickEvents::Absolute => ShellClickEvents::Absolute,
+            PromptClickEvents::Relative => ShellClickEvents::Relative,
+        }),
         phase,
         prompt_kind,
         command_reported: !event.command().is_empty(),

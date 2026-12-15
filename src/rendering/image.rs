@@ -1,4 +1,4 @@
-#[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
+#[cfg(any(feature = "native-offscreen", feature = "render-gpu"))]
 use crate::ErrorKind;
 use crate::{Error, Result, headless};
 use std::path::Path;
@@ -11,7 +11,7 @@ pub struct RgbaImage {
 
 enum Pixels {
     Cpu(headless::Screenshot),
-    #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
+    #[cfg(any(feature = "native-offscreen", feature = "render-gpu"))]
     Gpu {
         width: u32,
         height: u32,
@@ -41,7 +41,7 @@ impl RgbaImage {
     pub fn width(&self) -> u32 {
         match &self.pixels {
             Pixels::Cpu(image) => image.width(),
-            #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
+            #[cfg(any(feature = "native-offscreen", feature = "render-gpu"))]
             Pixels::Gpu { width, .. } => *width,
         }
     }
@@ -49,7 +49,7 @@ impl RgbaImage {
     pub fn height(&self) -> u32 {
         match &self.pixels {
             Pixels::Cpu(image) => image.height(),
-            #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
+            #[cfg(any(feature = "native-offscreen", feature = "render-gpu"))]
             Pixels::Gpu { height, .. } => *height,
         }
     }
@@ -57,7 +57,7 @@ impl RgbaImage {
     pub fn rgba(&self) -> &[u8] {
         match &self.pixels {
             Pixels::Cpu(image) => image.rgba(),
-            #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
+            #[cfg(any(feature = "native-offscreen", feature = "render-gpu"))]
             Pixels::Gpu { data, .. } => data,
         }
     }
@@ -65,7 +65,7 @@ impl RgbaImage {
     pub fn png(&self) -> Result<Vec<u8>> {
         match &self.pixels {
             Pixels::Cpu(image) => image.png(),
-            #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
+            #[cfg(any(feature = "native-offscreen", feature = "render-gpu"))]
             Pixels::Gpu {
                 width,
                 height,
@@ -88,7 +88,7 @@ impl RgbaImage {
         std::fs::write(path, self.png()?).map_err(Error::from)
     }
 
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     pub(super) fn from_gpu(pixels: crate::GpuPixels<'_>, max_pixels: u64) -> Result<Self> {
         let count = u64::from(pixels.width) * u64::from(pixels.height);
         let len = count

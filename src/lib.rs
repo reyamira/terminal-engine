@@ -22,7 +22,7 @@ pub mod automation;
 #[cfg(feature = "session")]
 mod delta;
 mod error;
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 pub mod headless;
 #[cfg(feature = "session")]
 mod images;
@@ -41,9 +41,9 @@ pub mod recognition;
 pub mod recording;
 #[cfg(feature = "pty")]
 pub mod remote;
-#[cfg(feature = "render-core")]
+#[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
 mod render_core;
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 pub mod rendering;
 #[cfg(feature = "session")]
 mod scheduler;
@@ -55,7 +55,7 @@ mod shell;
 pub mod stream;
 #[cfg(feature = "session")]
 mod termination;
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 pub mod transport_experiment;
 #[cfg(feature = "session")]
 pub use termination::ProcessTermination;
@@ -90,6 +90,8 @@ pub mod resources {
     };
     pub use crate::session::resources::*;
 }
+#[cfg(feature = "session")]
+pub use session::transport::*;
 #[cfg(feature = "session")]
 pub use session::view::{
     ReviewCell, ReviewPoint, ReviewRow, ReviewSearch, ReviewSearchProgress, ReviewSelection,
@@ -126,7 +128,7 @@ pub struct ResumeProgram {
     pub cwd: std::path::PathBuf,
 }
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 pub use libghostty_vt::offscreen::{
     GpuAppearance, GpuColor, GpuDeviceState, GpuDmabuf, GpuDmabufLease, GpuDmabufPool,
     GpuDmabufStats, GpuEglContext, GpuFontOptions, GpuFrame, GpuFrameInfo, GpuHost, GpuImeRect,
@@ -134,9 +136,9 @@ pub use libghostty_vt::offscreen::{
     GpuStats, GpuSynchronizedOutput,
 };
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 mod egl;
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 pub mod gpu;
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 pub use egl::Device as EglDevice;

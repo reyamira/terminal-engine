@@ -489,7 +489,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "headless")]
+    #[cfg(feature = "render-cpu")]
     #[test]
     fn hardware_background_matches_cpu_and_reuses_uploaded_base() -> Result<()> {
         let (device, queue) = super::super::tests::native_device()?;

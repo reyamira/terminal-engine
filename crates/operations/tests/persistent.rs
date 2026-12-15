@@ -209,6 +209,17 @@ fn multiple_readers_explicit_handoff_disconnect_and_shutdown() {
     second.denied("claim", json!({}), "input_owned");
     second.denied("resize", json!({"columns":90,"rows":30}), "input_required");
     second.denied("terminate", json!({}), "input_required");
+    let captured = second.call("capture", json!({"condition":{"kind":"structured","condition":{"geometry":{"columns":80,"rows":24}}},"timeout_ms":2000}));
+    assert_eq!(captured["status"], "matched");
+    assert_eq!(captured["snapshot"]["session"]["id"], id);
+    assert_eq!(captured["evidence"]["condition_matched"], true);
+    assert_eq!(captured["evidence"]["output_barrier_reached"], true);
+    assert_eq!(captured["evidence"]["input_delivery"], Value::Null);
+    second.denied(
+        "capture",
+        json!({"session":"another-session","condition":{"kind":"prompt"}}),
+        "not_attached",
+    );
     waiting.send(
         "wait",
         json!({"condition":{"kind":"visible_text","text":"never-matches"},"timeout_ms":60000}),

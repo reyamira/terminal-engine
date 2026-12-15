@@ -203,6 +203,11 @@ fn mcp_stdio_runs_operations_and_cancels_wait() {
     );
     let spawned = process.tool(3, "spawn", json!({"program":"/bin/sh","args":["-c","read value; printf 'mcp:%s\\n' \"$value\"; read hold"]}));
     let id = spawned["session"]["id"].clone();
+    let captured = process.tool(90, "capture", json!({"id":id,"condition":{"kind":"structured","condition":{"geometry":{"columns":80,"rows":24}}},"timeout_ms":2000}));
+    assert_eq!(captured["status"], "matched");
+    assert_eq!(captured["snapshot"]["session"]["id"], id);
+    assert_eq!(captured["evidence"]["condition_matched"], true);
+    assert_eq!(captured["evidence"]["input_delivery"], Value::Null);
     process.send(
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait","arguments":{
             "id":id,"condition":{"kind":"visible_text","text":"never-produced"},"timeout_ms":30_000

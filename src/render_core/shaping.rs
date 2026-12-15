@@ -93,7 +93,7 @@ pub(crate) struct TextResources {
 }
 
 impl TextResources {
-    #[cfg(any(feature = "headless", test))]
+    #[cfg(any(feature = "render-cpu", test))]
     pub fn new(options: &RenderOptions) -> Result<Self> {
         options.validate()?;
         let font_data = options

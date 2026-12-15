@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{ShellPhase, ShellPromptKind, ShellSignal};
+use super::{ShellPhase, ShellPromptKind, ShellProtocol, ShellSignal};
 
 pub const COMMAND_HISTORY_LIMIT: usize = 256;
 pub const PROMPT_HISTORY_LIMIT: usize = 256;
@@ -30,6 +30,8 @@ pub enum CommandBoundary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandRecord {
     pub id: CommandId,
+    /// Protocol that supplied the first boundary for this command.
+    pub protocol: ShellProtocol,
     pub prompt_id: Option<PromptId>,
     /// Revision of the latest observation affecting this record.
     pub revision: u64,
@@ -65,6 +67,7 @@ impl CommandRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptRecord {
     pub id: PromptId,
+    pub protocol: ShellProtocol,
     pub revision: u64,
     pub at: Instant,
     pub kind: Option<ShellPromptKind>,
@@ -180,6 +183,7 @@ impl CommandHistory {
                 }
                 self.prompts.push_back(PromptRecord {
                     id,
+                    protocol: signal.protocol,
                     revision,
                     at,
                     kind: signal.prompt_kind,
@@ -188,12 +192,12 @@ impl CommandHistory {
                 true
             }
             ShellPhase::OutputStart if self.active.is_none() => {
-                self.push_command(Some(at), revision);
+                self.push_command(Some(at), revision, signal.protocol);
                 true
             }
             ShellPhase::CommandEnd => {
                 if self.active.is_none() {
-                    self.push_command(None, revision);
+                    self.push_command(None, revision, signal.protocol);
                 }
                 self.close(CommandBoundary::CommandEnd, signal.exit_code, revision, at)
             }
@@ -215,7 +219,12 @@ impl CommandHistory {
         changed
     }
 
-    fn push_command(&mut self, started_at: Option<Instant>, revision: u64) {
+    fn push_command(
+        &mut self,
+        started_at: Option<Instant>,
+        revision: u64,
+        protocol: ShellProtocol,
+    ) {
         self.next_command = self
             .next_command
             .checked_add(1)
@@ -226,6 +235,7 @@ impl CommandHistory {
         }
         self.commands.push_back(CommandRecord {
             id,
+            protocol,
             prompt_id: self.pending_prompt.take(),
             revision,
             started_at,
@@ -269,6 +279,12 @@ mod tests {
     fn signal(phase: ShellPhase, exit_code: Option<i32>) -> ShellSignal {
         ShellSignal {
             source: IntelligenceSource::ShellIntegration,
+            protocol: super::super::ShellProtocol::Osc133,
+            aid: None,
+            redraw: None,
+            click_mode: None,
+            special_key: None,
+            click_events: None,
             phase,
             prompt_kind: None,
             command_reported: false,

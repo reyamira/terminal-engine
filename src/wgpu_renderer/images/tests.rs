@@ -1,7 +1,7 @@
 use super::*;
 use crate::wgpu_renderer::tests::native_device;
 use crate::{Session, SessionOptions};
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 use crate::{
     Theme,
     wgpu_renderer::{GpuResources, Readback, resources::FORMAT, tests::target},
@@ -14,7 +14,7 @@ fn transmit(session: &mut Session, parameters: &str, pixels: &[u8]) -> Result<()
 
 #[test]
 #[ignore = "requires a physical Vulkan GPU"]
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 fn native_textures_match_cpu_crops_layers_alpha_and_retention() -> Result<()> {
     let (device, queue) = native_device()?;
     let resources = GpuResources::new(&device, &queue);

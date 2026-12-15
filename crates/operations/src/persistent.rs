@@ -133,7 +133,7 @@ impl Host {
                 *attached = Some(id);
                 return Ok(snapshot);
             }
-            "observe" | "wait" | "send" | "resize" | "terminate" => {}
+            "observe" | "capture" | "wait" | "send" | "interact" | "resize" | "terminate" => {}
             _ => {
                 return Err(failure(
                     "invalid_tool",
@@ -160,14 +160,16 @@ impl Host {
             .sessions
             .get(id)
             .ok_or_else(|| failure("missing_session", "The attached session was terminated."))?;
-        if matches!(tool.as_str(), "send" | "resize" | "terminate") && *owner != Some(connection) {
+        if matches!(tool.as_str(), "send" | "interact" | "resize" | "terminate")
+            && *owner != Some(connection)
+        {
             return Err(failure(
                 "input_required",
-                "Claim input before send, resize, or terminate.",
+                "Claim input before send, interact, resize, or terminate.",
             ));
         }
-        if tool == "wait" {
-            // Waits never hold the lease/mutation lock. Disconnect cancellation wakes the engine wait.
+        if matches!(tool.as_str(), "wait" | "interact" | "capture") {
+            // Pending work never holds the lease/mutation lock. Disconnect cancels future input.
             drop(state);
             return self
                 .client

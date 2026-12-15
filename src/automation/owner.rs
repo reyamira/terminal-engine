@@ -6,9 +6,14 @@
 use crate::{Scheduler, SchedulerWake, SessionUpdate};
 use std::{
     fmt, io,
-    sync::{Mutex, mpsc},
+    num::NonZeroUsize,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle, ThreadId},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Host state constructed and destroyed on the scheduler thread; it need not be `Send`.
@@ -52,15 +57,61 @@ impl<E: std::error::Error + 'static> std::error::Error for StartError<E> {
     }
 }
 
-enum Message<R> {
-    Request(R),
-    Shutdown,
+/// Admission and dispatch limits for one scheduler owner.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnerConfig {
+    pub mailbox_capacity: NonZeroUsize,
+    pub requests_per_turn: NonZeroUsize,
+    /// Checked between requests; an already-started request is indivisible.
+    pub request_time: Duration,
+}
+
+impl Default for OwnerConfig {
+    fn default() -> Self {
+        Self {
+            mailbox_capacity: NonZeroUsize::new(256).unwrap(),
+            requests_per_turn: NonZeroUsize::new(64).unwrap(),
+            request_time: Duration::from_millis(2),
+        }
+    }
+}
+
+/// Concurrent lifetime counters. A snapshot can race with admission and dispatch.
+#[derive(Clone, Copy, Debug)]
+pub struct MailboxStatistics {
+    pub capacity: usize,
+    pub admitted: u64,
+    pub dispatched: u64,
+    pub rejected_full: u64,
+    pub rejected_stopped: u64,
+    pub running: bool,
+    /// Approximate admitted backlog; zero after shutdown starts.
+    pub queued_requests: u64,
+}
+
+#[derive(Default)]
+struct State {
+    stopping: AtomicBool,
+    admitted: AtomicU64,
+    dispatched: AtomicU64,
+    rejected_full: AtomicU64,
+    rejected_stopped: AtomicU64,
+}
+
+struct WorkerState(Arc<State>);
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        self.0.stopping.store(true, Ordering::Release);
+    }
 }
 
 /// Thread-safe mailbox and lifetime owner for one scheduler thread.
 /// Drop requests shutdown and joins, except when dropped inside an owner callback.
 pub struct Owner<R: Send + 'static> {
-    sender: mpsc::Sender<Message<R>>,
+    sender: mpsc::SyncSender<R>,
+    state: Arc<State>,
+    capacity: usize,
     wake: SchedulerWake,
     thread: ThreadId,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -75,19 +126,36 @@ impl<R: Send + 'static> Owner<R> {
         H: Handler<Request = R>,
         E: Send + 'static,
     {
-        let (sender, receiver) = mpsc::channel();
+        Self::spawn_with_config(name, OwnerConfig::default(), initialize)
+    }
+
+    pub fn spawn_with_config<H, E>(
+        name: &str,
+        config: OwnerConfig,
+        initialize: impl FnOnce() -> Result<H, E> + Send + 'static,
+    ) -> Result<Self, StartError<E>>
+    where
+        H: Handler<Request = R>,
+        E: Send + 'static,
+    {
+        let (sender, receiver) = mpsc::sync_channel(config.mailbox_capacity.get());
+        let state = Arc::new(State::default());
+        let worker_state = state.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name(name.into())
-            .spawn(move || match initialize() {
-                Ok(mut handler) => {
-                    if ready.send(Ok(handler.scheduler().wake_handle())).is_ok() {
-                        run(&mut handler, receiver);
-                        handler.stopped();
+            .spawn(move || {
+                let _lifetime = WorkerState(worker_state.clone());
+                match initialize() {
+                    Ok(mut handler) => {
+                        if ready.send(Ok(handler.scheduler().wake_handle())).is_ok() {
+                            run(&mut handler, receiver, &worker_state, config);
+                            handler.stopped();
+                        }
                     }
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error));
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
                 }
             })
             .map_err(StartError::Thread)?;
@@ -95,6 +163,8 @@ impl<R: Send + 'static> Owner<R> {
         match started.recv() {
             Ok(Ok(wake)) => Ok(Self {
                 sender,
+                state,
+                capacity: config.mailbox_capacity.get(),
                 wake,
                 thread,
                 worker: Mutex::new(Some(worker)),
@@ -122,16 +192,52 @@ impl<R: Send + 'static> Owner<R> {
         self.wake.clone()
     }
 
-    /// Publish the request before waking, so coalesced notifications cannot lose it.
-    pub fn send(&self, request: R) -> Result<(), mpsc::SendError<R>> {
-        self.sender
-            .send(Message::Request(request))
-            .map_err(|error| match error.0 {
-                Message::Request(request) => mpsc::SendError(request),
-                Message::Shutdown => unreachable!(),
-            })?;
-        self.wake.wake();
-        Ok(())
+    /// Admit without waiting. Full and stopped mailboxes return the original request.
+    /// Publish before waking, so coalesced notifications cannot lose the request.
+    pub fn send(&self, request: R) -> Result<(), mpsc::TrySendError<R>> {
+        if self.state.stopping.load(Ordering::Acquire) {
+            self.state.rejected_stopped.fetch_add(1, Ordering::Relaxed);
+            return Err(mpsc::TrySendError::Disconnected(request));
+        }
+        match self.sender.try_send(request) {
+            Ok(()) => {
+                self.state.admitted.fetch_add(1, Ordering::Relaxed);
+                self.wake.wake();
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Full(request)) => {
+                if self.state.stopping.load(Ordering::Acquire) {
+                    self.state.rejected_stopped.fetch_add(1, Ordering::Relaxed);
+                    Err(mpsc::TrySendError::Disconnected(request))
+                } else {
+                    self.state.rejected_full.fetch_add(1, Ordering::Relaxed);
+                    Err(mpsc::TrySendError::Full(request))
+                }
+            }
+            Err(error) => {
+                self.state.rejected_stopped.fetch_add(1, Ordering::Relaxed);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn statistics(&self) -> MailboxStatistics {
+        let admitted = self.state.admitted.load(Ordering::Relaxed);
+        let dispatched = self.state.dispatched.load(Ordering::Relaxed);
+        let running = !self.state.stopping.load(Ordering::Acquire);
+        MailboxStatistics {
+            capacity: self.capacity,
+            admitted,
+            dispatched,
+            rejected_full: self.state.rejected_full.load(Ordering::Relaxed),
+            rejected_stopped: self.state.rejected_stopped.load(Ordering::Relaxed),
+            running,
+            queued_requests: if running {
+                admitted.saturating_sub(dispatched)
+            } else {
+                0
+            },
+        }
     }
 
     /// Return after scheduler and child transport teardown. Owner callbacks cannot join.
@@ -150,7 +256,7 @@ impl<R: Send + 'static> Owner<R> {
     }
 
     fn stop(&self) {
-        let _ = self.sender.send(Message::Shutdown);
+        self.state.stopping.store(true, Ordering::Release);
         self.wake.wake();
     }
 }
@@ -161,24 +267,54 @@ impl<R: Send + 'static> Drop for Owner<R> {
     }
 }
 
-fn run<H: Handler>(handler: &mut H, receiver: mpsc::Receiver<Message<H::Request>>) {
-    loop {
-        let updates = handler.scheduler().service();
-        // A busy mailbox must not starve terminal output or wait deadlines.
+fn run<H: Handler>(
+    handler: &mut H,
+    receiver: mpsc::Receiver<H::Request>,
+    state: &State,
+    config: OwnerConfig,
+) {
+    let mut deadline = None;
+    while !state.stopping.load(Ordering::Acquire) {
+        let updates = handler.scheduler().service_while(
+            crate::ServiceBudget {
+                bytes: None,
+                deadline,
+            },
+            || state.stopping.load(Ordering::Acquire),
+        );
+        let started = Instant::now();
         let mut drained = false;
-        for _ in 0..64 {
+        for index in 0..config.requests_per_turn.get() {
+            if state.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            if deadline.is_some_and(|due| Instant::now() >= due) {
+                break;
+            }
+            if index != 0 && started.elapsed() >= config.request_time {
+                break;
+            }
             match receiver.try_recv() {
-                Ok(Message::Request(request)) => handler.request(request),
-                Ok(Message::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return,
+                Ok(request) => {
+                    state.dispatched.fetch_add(1, Ordering::Relaxed);
+                    handler.request(request);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return,
                 Err(mpsc::TryRecvError::Empty) => {
                     drained = true;
                     break;
                 }
             }
         }
-        let deadline = handler.poll(&updates);
-        if drained {
+        if state.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        deadline = handler.poll(&updates);
+        if drained && !state.stopping.load(Ordering::Acquire) {
             handler.scheduler().wait_until(deadline);
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

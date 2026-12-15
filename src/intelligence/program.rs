@@ -11,7 +11,7 @@ fn valid_name(name: &[u8]) -> bool {
 }
 
 // Reject malformed keys instead of sanitizing two distinct identities into one.
-fn program_id(bytes: &[u8]) -> Option<&str> {
+pub(super) fn program_id(bytes: &[u8]) -> Option<&str> {
     if bytes.len() > 128 {
         return None;
     }
@@ -38,7 +38,8 @@ impl Intelligence {
                     .id
                     .strip_prefix(id)
                     .is_some_and(|rest| rest.starts_with('/')))
-        })
+        });
+        true
     }
 
     pub(super) fn program(&mut self, event: Event<'_>) -> bool {
@@ -71,22 +72,18 @@ impl Intelligence {
             title: display_text(title),
             message: display_text(message),
         };
-        let changed = if let Some(index) = self
+        if let Some(index) = self
             .state
             .programs
             .iter()
             .position(|item| item.id == record.id)
         {
-            let previous = self.state.programs.remove(index);
-            previous != record
-        } else {
-            if self.state.programs.len() == PROGRAM_LIMIT {
-                self.state.programs.remove(0);
-            }
-            true
-        };
+            self.state.programs.remove(index);
+        } else if self.state.programs.len() == PROGRAM_LIMIT {
+            self.state.programs.remove(0);
+        }
         self.state.programs.push(record);
-        changed
+        true
     }
 
     pub(super) fn retain_programs(

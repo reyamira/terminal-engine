@@ -1,9 +1,16 @@
 [package]
-name = "render-interop"
+name = "terminal-engine-render-interop"
 version = "0.1.0"
 edition = "2024"
 publish = false
 description = "Linux Vulkan DMA-BUF transport for WGPU"
+license = "MIT OR Apache-2.0"
+rust-version = "1.96"
+repository = "https://github.com/reyamira/terminal-engine"
+include = ["Cargo.toml", "src/**", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+
+[lib]
+name = "render_interop"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"] }

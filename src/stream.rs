@@ -118,7 +118,7 @@ impl Capture {
         self.error.take().map_or(Ok(()), Err)
     }
 
-    fn fail(&mut self, error: io::Error) {
+    pub(crate) fn fail(&mut self, error: io::Error) {
         self.sink = None;
         self.error = Some(Error::new(
             crate::ErrorKind::Io(error.kind()),
@@ -165,6 +165,11 @@ impl Capture {
         if self.options.input && !bytes.is_empty() {
             self.emit(Data::Input(origin, bytes), None);
         }
+    }
+
+    #[cfg(feature = "pty")]
+    pub(crate) fn records_input(&self) -> bool {
+        self.options.input && self.active()
     }
 
     pub(crate) fn batch(&mut self, origin: InputOrigin, batch: &mut File) {

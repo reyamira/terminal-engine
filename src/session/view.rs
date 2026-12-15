@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 mod gpu;
 mod replica;
 mod review;
@@ -37,7 +37,7 @@ pub(crate) use replica::ViewFeed;
 /// does not prevent the source from accepting output. The last state remains
 /// readable after the source is dropped; use `bind` to observe another session.
 ///
-/// Under `gpu-experiment`, use one GPU renderer per view. Its font and appearance
+/// Under `native-offscreen`, use one GPU renderer per view. Its font and appearance
 /// stay independent; the source remains responsible for the terminal grid size.
 pub struct View {
     id: SessionId,
@@ -99,12 +99,12 @@ impl View {
         self.source
     }
 
-    #[cfg(feature = "render-core")]
+    #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
     pub(crate) fn cursor_activity(&self) -> u64 {
         self.replica.borrow().gpu_activity
     }
 
-    #[cfg(feature = "render-core")]
+    #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
     pub(crate) fn render_sync_metadata(
         &mut self,
     ) -> Result<crate::render_core::sync::SyncMetadata> {
@@ -113,7 +113,7 @@ impl View {
         crate::render_core::sync::SyncMetadata::native(&replica.terminal)
     }
 
-    #[cfg(feature = "render-core")]
+    #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
     pub(crate) fn release_render_sync(&mut self) -> Result<()> {
         let mut replica = self.replica.borrow_mut();
         replica.check()?;

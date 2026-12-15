@@ -5,7 +5,7 @@ Local package paths: crates/native/libghostty-vt and crates/native/libghostty-vt
 License: MIT OR Apache-2.0; original combined license preserved as LICENSE.
 
 Local delta:
-- Package version 0.2.1-gizmo.2 preserves the imported Gizmo derivative identity.
+- Local packages use terminal-engine-vt and terminal-engine-vt-sys version 0.1.0.
   This repository keeps the packages unpublished.
 - Rust FFI declarations and target layouts were regenerated from the VT 1.1.0 headers.
 - Cargo manifests use an exact local sys dependency; upstream attribution remains here.

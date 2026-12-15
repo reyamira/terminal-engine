@@ -153,9 +153,12 @@ impl Scheduler {
 
     pub(super) fn queue_deadlines(&mut self) {
         let now = Instant::now();
-        while let Some(&(due, id)) = self.deadlines.first() {
+        for _ in 0..256 {
+            let Some(&(due, id)) = self.deadlines.first() else {
+                return;
+            };
             if due > now {
-                break;
+                return;
             }
             self.deadlines.pop_first();
             let entry = self.sessions.get_mut(&id).unwrap();

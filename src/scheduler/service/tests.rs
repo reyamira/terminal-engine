@@ -131,3 +131,120 @@ fn expired_deadline_and_zero_bytes_still_finish_exit() {
     service.service([&mut session]);
     assert_eq!(session.pending_output_bytes(), 0);
 }
+
+#[cfg(feature = "pty")]
+#[test]
+fn zero_global_time_finishes_rotating_sessions_without_parsing() {
+    let mut scheduler = Scheduler::default();
+    scheduler.set_service_time_budget(Duration::ZERO);
+    let ids: Vec<_> = ["first", "second", "third"]
+        .into_iter()
+        .map(|marker| scheduler.insert(finished_session(marker)).unwrap())
+        .collect();
+    let pending: Vec<_> = ids
+        .iter()
+        .map(|id| scheduler.session(*id).unwrap().pending_output_bytes())
+        .collect();
+    for (turn, &id) in ids.iter().enumerate() {
+        let updates = scheduler.service();
+        assert!(updates.iter().all(|update| update.bytes_consumed == 0));
+        assert_eq!(scheduler.session(id).unwrap().info().exit_code, Some(7));
+        assert_eq!(scheduler.service_statistics().turns, (turn + 1) as u64);
+    }
+    for (&id, bytes) in ids.iter().zip(pending) {
+        assert_eq!(scheduler.session(id).unwrap().pending_output_bytes(), bytes);
+    }
+    let statistics = scheduler.service_statistics();
+    assert_eq!(statistics.deferred_turns, 6);
+    assert_eq!(statistics.maximum_ready_wait_turns, 2);
+    scheduler.set_service_time_budget(Duration::from_secs(1));
+    for _ in 0..ids.len() {
+        scheduler.service();
+    }
+    assert!(
+        ids.iter()
+            .all(|id| scheduler.session(*id).unwrap().pending_output_bytes() == 0)
+    );
+}
+
+#[cfg(feature = "pty")]
+#[test]
+fn host_expired_budget_rotates_finish_work_and_rearms_deferred_sessions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut first = finished_session("first");
+    let mut second = finished_session("second");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let notify = wakes.clone();
+    let mut service = SessionService::default();
+    service.set_waker(Arc::new(move || {
+        notify.fetch_add(1, Ordering::Relaxed);
+    }));
+    let expired = Some(Instant::now());
+    for _ in 0..2 {
+        let updates = service.service_until([&mut first, &mut second], expired);
+        assert!(updates.iter().all(|update| update.bytes_consumed == 0));
+    }
+    assert_eq!(first.info().exit_code, Some(7));
+    assert_eq!(second.info().exit_code, Some(7));
+    assert!(wakes.load(Ordering::Relaxed) >= 2);
+    assert!(first.pending_output_bytes() > 0 && second.pending_output_bytes() > 0);
+}
+
+#[cfg(feature = "pty")]
+#[test]
+fn byte_limited_backlog_makes_round_robin_progress_until_drained() {
+    let mut scheduler = Scheduler::default();
+    scheduler.set_service_time_budget(Duration::from_secs(1));
+    let marker = "x".repeat(96_000);
+    let ids: Vec<_> = (0..3)
+        .map(|_| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args([
+                "-c",
+                "printf '\\033[?25l%s' \"$1\"; exit 7",
+                "test",
+                &marker,
+            ]);
+            let mut session = Session::spawn_command(SessionOptions::default(), command).unwrap();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            session.set_waker(Arc::new(move || {
+                let _ = sender.send(());
+            }));
+            let limit = Instant::now() + Duration::from_secs(2);
+            while session.pending_output_bytes() == 0 {
+                receiver
+                    .recv_timeout(limit.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+            scheduler.insert(session).unwrap()
+        })
+        .collect();
+    let mut progress = [0usize; 3];
+    let budget = ServiceBudget {
+        bytes: Some(1),
+        deadline: None,
+    };
+    for turn in 0..64 {
+        let updates = scheduler.service_while(budget, || false);
+        if updates.is_empty() {
+            assert!(scheduler.wait(Some(Duration::from_secs(2))));
+            continue;
+        }
+        for update in updates {
+            assert!(update.error.is_none());
+            let index = ids.iter().position(|id| *id == update.id).unwrap();
+            progress[index] += update.bytes_consumed;
+        }
+        if turn == 2 {
+            assert!(progress.iter().all(|bytes| *bytes > 0));
+        }
+        if ids
+            .iter()
+            .all(|id| scheduler.session(*id).unwrap().output_drained())
+        {
+            break;
+        }
+    }
+    assert_eq!(progress, [marker.len() + b"\x1b[?25l".len(); 3]);
+    assert!(scheduler.service_statistics().byte_budget_yields > 0);
+}

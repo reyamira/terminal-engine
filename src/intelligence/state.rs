@@ -12,6 +12,7 @@ pub struct Intelligence {
     // resolved only when reading, so ancestor changes cannot become stale.
     pub(super) state: TerminalIntelligence,
     commands: CommandHistory,
+    signals: super::history::SignalHistory,
 }
 
 impl Intelligence {
@@ -22,6 +23,27 @@ impl Intelligence {
 
     pub fn command_history(&self) -> &CommandHistory {
         &self.commands
+    }
+
+    pub fn signal_transitions(&self, after: u64) -> super::SignalTransitionBatch {
+        self.signals.after(after, self.state.revision)
+    }
+
+    pub fn signal_transition_matches(
+        &self,
+        after: u64,
+        predicate: impl FnMut(&super::SignalTransition) -> bool,
+    ) -> super::SignalMatch {
+        self.signals.matches(after, self.state.revision, predicate)
+    }
+
+    /// Inspect explicit current reports without copying or resolving inherited names.
+    pub fn signal_matches(&self, predicate: impl FnOnce(&TerminalIntelligence) -> bool) -> bool {
+        predicate(&self.state)
+    }
+
+    pub fn shell_signal(&self) -> Option<&ShellSignal> {
+        self.state.shell.as_ref()
     }
 
     pub fn commands(&self) -> impl DoubleEndedIterator<Item = &CommandRecord> + ExactSizeIterator {
@@ -64,8 +86,8 @@ impl Intelligence {
         self.commands.next_prompt(id)
     }
 
-    /// Apply one event and return whether the visible state changed. Each explicit
-    /// command end is a distinct observation, even if the exit code repeats.
+    /// Apply one observation and report a signal revision change. Accepted shell,
+    /// program, progress and reset reports remain observable when their fields repeat.
     pub fn apply(&mut self, event: Event<'_>) -> bool {
         self.apply_with_clock(event, Instant::now)
     }
@@ -77,10 +99,17 @@ impl Intelligence {
     }
 
     fn apply_with_clock(&mut self, event: Event<'_>, now: impl FnOnce() -> Instant) -> bool {
+        let mut context_exit_reported = false;
         let changed = match event {
             Event::Program { .. } => self.program(event),
             Event::ClearProgram(id) => self.clear_program(id),
             Event::Shell {
+                protocol,
+                aid,
+                redraw,
+                click_mode,
+                special_key,
+                click_events,
                 phase,
                 prompt_kind,
                 command_reported,
@@ -88,7 +117,13 @@ impl Intelligence {
                 exit_code,
             } => self.shell(
                 ShellSignal {
-                    source: IntelligenceSource::ShellIntegration,
+                    source: event.source(),
+                    protocol,
+                    aid: (!aid.is_empty()).then(|| display_text(aid)),
+                    redraw,
+                    click_mode,
+                    special_key,
+                    click_events,
                     phase,
                     prompt_kind,
                     command_reported,
@@ -97,6 +132,7 @@ impl Intelligence {
                 },
                 now(),
             ),
+            Event::ShellProperty { name, value } => self.shell_property(name, value),
             Event::Progress { state, progress } => self.progress(Some(ProgressSignal {
                 source: IntelligenceSource::Progress,
                 state,
@@ -109,15 +145,81 @@ impl Intelligence {
             Event::Cwd(bytes) => set_text(&mut self.state.cwd, IntelligenceSource::Cwd, bytes),
             Event::Bell => self.bell(),
             Event::Notification { title, body } => self.notification(title, body),
-            Event::Context(body) => body.len() <= 16 * 1024 && self.context(body),
+            Event::Context(body) => {
+                body.len() <= 16 * 1024 && self.context(body, &mut context_exit_reported)
+            }
             Event::Agent(body) => body.len() <= 16 * 1024 && self.agent(body),
             Event::Reset => self.reset(),
             Event::Acknowledge => self.acknowledge(),
             Event::Exited(code) => self.exited(code, now()),
         };
-        if changed {
+        let observed = self.observe_capability(event, changed);
+        if changed || observed {
             self.state.revision = self.state.revision.saturating_add(1);
+            self.signals.push(event, &self.state, context_exit_reported);
         }
+        changed || observed
+    }
+
+    fn observe_capability(&mut self, event: Event<'_>, changed: bool) -> bool {
+        use super::CapabilityEvidence as Evidence;
+        let capabilities = &mut self.state.capabilities;
+        let slot = match event {
+            Event::Shell {
+                protocol: ShellProtocol::Osc133,
+                ..
+            } => &mut capabilities.osc133,
+            Event::Shell {
+                protocol: ShellProtocol::Osc633,
+                ..
+            } => &mut capabilities.osc633,
+            Event::ShellProperty { .. } if changed => &mut capabilities.osc633,
+            Event::Program { .. } | Event::ClearProgram(_) if changed => {
+                &mut capabilities.program_status
+            }
+            Event::Progress { .. } | Event::ClearProgress => &mut capabilities.progress,
+            Event::Context(_) if changed => &mut capabilities.execution_context,
+            Event::Agent(_) if changed => &mut capabilities.agent_metadata,
+            _ => return false,
+        };
+        let observed = *slot != Evidence::Observed;
+        *slot = Evidence::Observed;
+        observed
+    }
+
+    fn shell_property(&mut self, name: &[u8], value: &[u8]) -> bool {
+        let boolean = match name {
+            b"Cwd" => None,
+            b"IsWindows" | b"HasRichCommandDetection" => Some(match value {
+                b"True" => true,
+                b"False" => false,
+                _ => return false,
+            }),
+            _ => return false,
+        };
+        let properties = self
+            .state
+            .shell_properties
+            .get_or_insert_with(Default::default);
+        if name == b"Cwd" {
+            let text = display_text(value);
+            let changed = properties.cwd.as_ref() != Some(&text);
+            if changed {
+                properties.cwd = Some(text);
+            }
+            return set_text(
+                &mut self.state.cwd,
+                IntelligenceSource::VsCodeShellIntegration,
+                value,
+            ) || changed;
+        }
+        let slot = if name == b"IsWindows" {
+            &mut properties.is_windows
+        } else {
+            &mut properties.rich_command_detection
+        };
+        let changed = *slot != boolean;
+        *slot = boolean;
         changed
     }
 
@@ -151,9 +253,11 @@ impl Intelligence {
         state
     }
 
-    fn context(&mut self, payload: &[u8]) -> bool {
+    fn context(&mut self, payload: &[u8], exit_reported: &mut bool) -> bool {
         let state = &mut self.state;
-        if !context::update(&mut state.contexts, payload, &mut state.context_exit) {
+        let update = context::update(&mut state.contexts, payload, &mut state.context_exit);
+        *exit_reported = update.exit_reported;
+        if !update.changed {
             return false;
         }
         // Starting a nested tool does not end its parent agent. Closing the
@@ -201,9 +305,8 @@ impl Intelligence {
 
     fn shell(&mut self, next: ShellSignal, at: Instant) -> bool {
         let repeated = self.state.shell.as_ref() == Some(&next);
-        let history =
-            self.commands
-                .shell(&next, repeated, self.state.revision.saturating_add(1), at);
+        self.commands
+            .shell(&next, repeated, self.state.revision.saturating_add(1), at);
         let boundary = matches!(next.phase, ShellPhase::PromptStart | ShellPhase::CommandEnd);
         let completed = next.phase == ShellPhase::CommandEnd;
         if completed {
@@ -212,25 +315,23 @@ impl Intelligence {
                 exit_code: next.exit_code,
             });
         }
-        let changed = completed || !repeated || history;
+        // Every native boundary is an observation, including prompt redraws.
         self.state.shell = Some(next);
         if !boundary {
-            return changed;
+            return true;
         }
-        let programs = self.clear_active_programs();
+        self.clear_active_programs();
         // A nested shell's prompt or command end cannot retire its parent agent.
         let active = self.state.contexts.last().map(|context| &context.id);
-        let agent = self
-            .state
+        self.state
             .agent
             .take_if(|agent| agent.context_id.as_ref() == active);
-        changed || programs || agent.is_some()
+        true
     }
 
     fn progress(&mut self, next: Option<ProgressSignal>) -> bool {
-        let changed = self.state.progress != next;
         self.state.progress = next;
-        changed
+        true
     }
 
     fn bell(&mut self) -> bool {
@@ -292,25 +393,16 @@ impl Intelligence {
     }
 
     fn reset(&mut self) -> bool {
-        let history = self.commands.reset();
-        let changed = !self.state.programs.is_empty()
-            || self.state.title.is_some()
-            || self.state.cwd.is_some()
-            || self.state.shell.is_some()
-            || self.state.last_command.is_some()
-            || self.state.progress.is_some()
-            || self.state.bell.is_some()
-            || self.state.notification.is_some()
-            || self.state.agent.is_some()
-            || history;
+        self.commands.reset();
         self.state = TerminalIntelligence {
             revision: self.state.revision,
+            capabilities: std::mem::take(&mut self.state.capabilities),
             process: self.state.process.take(),
             // UAPI contexts survive ordinary terminal resets, including RIS.
             contexts: std::mem::take(&mut self.state.contexts),
             context_exit: self.state.context_exit.take(),
             ..TerminalIntelligence::default()
         };
-        changed
+        true
     }
 }

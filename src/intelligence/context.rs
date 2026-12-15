@@ -70,6 +70,12 @@ pub struct ContextExit {
     pub signal: Option<String>,
 }
 
+#[derive(Default)]
+pub(super) struct ContextUpdate {
+    pub changed: bool,
+    pub exit_reported: bool,
+}
+
 /// Accepted starts clear the previous exit, including updates and returns to ancestors.
 /// Ignored input and depth overflow leave both state slots unchanged. Matching ends
 /// close the entire subtree; only an explicitly ended command reports an exit.
@@ -79,29 +85,30 @@ pub(super) fn update(
     contexts: &mut Vec<ExecutionContext>,
     payload: &[u8],
     last_exit: &mut Option<ContextExit>,
-) -> bool {
+) -> ContextUpdate {
     let mut fields = payload.split(|byte| *byte == b';');
     let Some((action, encoded_id)) = fields.next().and_then(split_field) else {
-        return false;
+        return ContextUpdate::default();
     };
     if action != b"start" && action != b"end" {
-        return false;
+        return ContextUpdate::default();
     }
     let Some(id) = decode(encoded_id).filter(|id| {
         !id.is_empty()
             && id.len() <= MAX_ID_BYTES
             && id.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
     }) else {
-        return false;
+        return ContextUpdate::default();
     };
     let position = contexts
         .iter()
         .position(|context| context.id == id.as_ref());
     if action == b"end" {
         let Some(position) = position else {
-            return false;
+            return ContextUpdate::default();
         };
-        if contexts[position].kind == Some(ExecutionContextKind::Command) {
+        let exit_reported = contexts[position].kind == Some(ExecutionContextKind::Command);
+        if exit_reported {
             let mut exit = ContextExit {
                 source: IntelligenceSource::ExecutionContext,
                 context_id: id.into_owned(),
@@ -145,10 +152,13 @@ pub(super) fn update(
             *last_exit = Some(exit);
         }
         contexts.truncate(position);
-        return true;
+        return ContextUpdate {
+            changed: true,
+            exit_reported,
+        };
     }
     if position.is_none() && contexts.len() >= MAX_DEPTH {
-        return false;
+        return ContextUpdate::default();
     }
     let mut context = ExecutionContext {
         source: IntelligenceSource::ExecutionContext,
@@ -214,10 +224,16 @@ pub(super) fn update(
         let changed = had_exit || position + 1 != contexts.len() || contexts[position] != context;
         contexts.truncate(position + 1);
         contexts[position] = context;
-        changed
+        ContextUpdate {
+            changed,
+            exit_reported: false,
+        }
     } else {
         contexts.push(context);
-        true
+        ContextUpdate {
+            changed: true,
+            exit_reported: false,
+        }
     }
 }
 

@@ -1,12 +1,16 @@
 [package]
-name = "glyphon"
+name = "terminal-engine-glyphon"
 description = "Fast, simple 2D text rendering for wgpu"
-version = "0.12.0"
+version = "0.1.0"
 edition = "2021"
 homepage = "https://github.com/grovesNL/glyphon.git"
-repository = "https://github.com/grovesNL/glyphon"
+repository = "https://github.com/reyamira/terminal-engine"
 license = "MIT OR Apache-2.0 OR Zlib"
 publish = false
+include = ["Cargo.toml", "src/**", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-ZLIB"]
+
+[lib]
+name = "glyphon"
 
 # Library sources: grovesNL/glyphon 7f43114dd17bfe15916127d4132ae3b981f3d5b3.
 # src/shader.wgsl returns VertexOutput directly until a release avoids invalid

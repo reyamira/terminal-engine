@@ -12,7 +12,7 @@ fn command_timing_uses_explicit_markers_and_preserves_repeated_ends() {
     assert!(state.active_command().is_none());
     state.apply_at(shell(ShellPhase::OutputStart, None), start);
     let id = state.active_command().unwrap().id;
-    assert!(!state.apply_at(shell(ShellPhase::OutputStart, None), end));
+    assert!(state.apply_at(shell(ShellPhase::OutputStart, None), end));
     assert_eq!(state.active_command().unwrap().started_at, Some(start));
     state.apply_at(shell(ShellPhase::CommandEnd, Some(7)), end);
     let command = *state.command(id).unwrap();
@@ -75,7 +75,7 @@ fn command_history_is_bounded_navigable_and_reset_does_not_reuse_ids() {
     let at = Instant::now();
     for index in 0..=COMMAND_HISTORY_LIMIT.max(PROMPT_HISTORY_LIMIT) {
         state.apply_at(shell(ShellPhase::PromptStart, None), at);
-        assert!(!state.apply_at(shell(ShellPhase::PromptStart, None), at));
+        assert!(state.apply_at(shell(ShellPhase::PromptStart, None), at));
         state.apply_at(shell(ShellPhase::OutputStart, None), at);
         state.apply_at(
             shell(ShellPhase::CommandEnd, Some(if index == 0 { 8 } else { 0 })),
@@ -107,7 +107,7 @@ fn command_history_is_bounded_navigable_and_reset_does_not_reuse_ids() {
     assert_eq!(state.commands().len(), 0);
     assert_eq!(state.prompts().len(), 0);
     assert!(state.latest_command().is_none() && state.active_command().is_none());
-    assert!(!state.apply_at(Event::Reset, at));
+    assert!(state.apply_at(Event::Reset, at));
     state.apply_at(shell(ShellPhase::PromptStart, None), at);
     state.apply_at(shell(ShellPhase::OutputStart, None), at);
     assert!(state.latest_command().unwrap().id > latest);

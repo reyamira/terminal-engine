@@ -1,6 +1,6 @@
 //! Retained GPU rendering on an application-owned wgpu device and queue.
 //!
-//! Enable `render-gpu` without `headless` for a GPU-only build. Rendering never
+//! Enable `render-gpu` without `render-cpu` for a GPU-only build. Rendering never
 //! reads GPU memory. Use [`Readback`] explicitly when CPU pixels are required.
 //! All textures, encoders and queues passed here must belong to the same device.
 

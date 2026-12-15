@@ -3,6 +3,8 @@ mod capture;
 pub(crate) mod commands;
 mod continuation;
 pub use continuation::CheckpointContinuation;
+#[cfg(feature = "automation")]
+mod automation;
 mod input;
 mod inspection;
 mod launch;
@@ -11,6 +13,7 @@ mod render;
 pub(crate) mod resources;
 mod selection;
 mod stream;
+pub(crate) mod transport;
 pub(crate) mod view;
 use crate::Event as IntelligenceEvent;
 #[cfg(feature = "pty")]
@@ -90,7 +93,11 @@ pub struct Session {
     output_revision: u64,
     #[cfg(feature = "automation")]
     last_output: Option<Instant>,
-    #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
+    #[cfg(any(
+        feature = "native-offscreen",
+        feature = "render-cpu",
+        feature = "render-gpu"
+    ))]
     pub(crate) gpu_activity: u64,
     title: String,
     cwd: Option<String>,
@@ -107,7 +114,7 @@ impl Session {
         self.id
     }
 
-    #[cfg(feature = "render-core")]
+    #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
     pub(crate) fn render_sync_metadata(
         &mut self,
     ) -> Result<crate::render_core::sync::SyncMetadata> {
@@ -115,7 +122,7 @@ impl Session {
         crate::render_core::sync::SyncMetadata::native(&self.terminal)
     }
 
-    #[cfg(feature = "render-core")]
+    #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
     pub(crate) fn release_render_sync(&mut self) -> Result<()> {
         self.terminal
             .set_mode(libghostty_vt::mode::Mode::SYNC_OUTPUT, false)?;
@@ -191,7 +198,11 @@ impl Session {
         self.pending = true;
         // Kitty animation ticks change the frame revision, not input/output
         // activity. They must not keep postponing cursor blink deadlines.
-        #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
+        #[cfg(any(
+            feature = "native-offscreen",
+            feature = "render-cpu",
+            feature = "render-gpu"
+        ))]
         {
             self.gpu_activity = self.gpu_activity.wrapping_add(1);
         }
@@ -330,6 +341,31 @@ impl Session {
         snapshot
     }
 
+    /// Bounded structured observations, independent of event-journal retention.
+    pub fn signal_transitions(&self, after: u64) -> crate::SignalTransitionBatch {
+        self.effects.borrow().intelligence.signal_transitions(after)
+    }
+
+    /// Inspect retained transitions without copying their data.
+    pub fn signal_transition_matches(
+        &self,
+        after: u64,
+        predicate: impl FnMut(&crate::SignalTransition) -> bool,
+    ) -> crate::SignalMatch {
+        self.effects
+            .borrow()
+            .intelligence
+            .signal_transition_matches(after, predicate)
+    }
+
+    /// Inspect explicit reports without inheritance resolution or an OS process query.
+    pub fn signal_matches(
+        &self,
+        predicate: impl FnOnce(&crate::TerminalIntelligence) -> bool,
+    ) -> bool {
+        self.effects.borrow().intelligence.signal_matches(predicate)
+    }
+
     /// Current signals only. Restoring a VT snapshot never restores these reports.
     pub fn intelligence(&self) -> crate::TerminalIntelligence {
         let snapshot = self.activity_intelligence();
@@ -363,6 +399,16 @@ impl Session {
 
     /// True when native shell integration places the cursor at a prompt or its input.
     pub fn at_prompt(&self) -> Result<bool> {
+        if let Some(shell) = self.effects.borrow().intelligence.shell_signal()
+            && shell.protocol == crate::ShellProtocol::Osc633
+        {
+            return Ok(matches!(
+                shell.phase,
+                crate::ShellPhase::PromptStart
+                    | crate::ShellPhase::InputStart
+                    | crate::ShellPhase::CommandLine
+            ));
+        }
         self.terminal
             .is_cursor_at_prompt()
             .map_err(crate::Error::from)
@@ -370,6 +416,11 @@ impl Session {
 
     pub fn events(&self, after: u64) -> Result<EventBatch> {
         self.effects.borrow_mut().events(after)
+    }
+
+    /// Latest journal cursor without allocating or reading retained events.
+    pub fn event_cursor(&self) -> u64 {
+        self.effects.borrow().event_cursor()
     }
 
     pub fn set_clipboard_provider(&mut self, provider: Box<dyn crate::ClipboardProvider>) {

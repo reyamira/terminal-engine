@@ -1,9 +1,9 @@
 # libghostty-vt-sys local derivative
 
 This package preserves Uzaaft's raw Ghostty VT bindings under MIT OR Apache-2.0.
-Version `0.2.1-gizmo.2` retains the imported derivative identity. This repository does not publish the package.
+Package `terminal-engine-vt-sys` 0.1.0 uses a separate identity from upstream. This repository does not publish the package.
 See `UPSTREAM` and `LICENSE` for attribution.
-Use the matching `libghostty-vt` package for the safe public API.
+Use the matching `terminal-engine-vt` package for the safe public API.
 
 The default build retains upstream static VT linking without GPU dependencies.
 The optional `offscreen` feature builds the pinned VT and renderer in one Zig module.
@@ -26,11 +26,11 @@ No CPU mapping or pixel readback occurs in that export.
 GBM and graphics drivers remain system dependencies; preserve their applicable notices if redistributing them.
 Do not combine these bindings with an unrelated system VT library when `offscreen` is enabled.
 Native source: Ghostty `58deb5fb92503433c9da25047f9e7932b0ef1a2c` (VT 1.1.0).
-The offscreen archive SHA256 is `586c5b87bff4e93322cb84e98f4144cd8c2832ced068234d7e032a53b3499cad`.
+The source archive SHA256 is `586c5b87bff4e93322cb84e98f4144cd8c2832ced068234d7e032a53b3499cad`.
 The optional `osc-context` feature routes OSC 3008 to the bounded unknown-sequence callback on terminals with capture enabled.
 The standalone OSC parser retains upstream behavior. Both `offscreen` and `osc-context` use private copies of the same pinned sources.
-`GHOSTTY_SOURCE_DIR` supplies the immutable pinned Git object for these features.
-Without either feature, VT-only retains upstream direct-source behavior.
+`GHOSTTY_SOURCE_DIR` supplies the immutable pinned Git object for all source builds.
+Every source build uses a private copy of the verified pinned sources.
 
 `GHOSTTY_SOURCE_ARCHIVE` selects a local copy of the pinned GitHub source tarball for any vendored build.
 Its SHA256 must match the value above. A different archive format, including a fresh `git archive`, will not match.

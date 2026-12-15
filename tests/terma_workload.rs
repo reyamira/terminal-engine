@@ -1,4 +1,4 @@
-#![cfg(all(unix, feature = "transport-experiment"))]
+#![cfg(all(unix, feature = "shared-io"))]
 
 use std::{
     process::Command,

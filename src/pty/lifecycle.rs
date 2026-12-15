@@ -21,7 +21,7 @@ use std::{
         atomic::{AtomicI32, Ordering},
     },
 };
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 use std::{os::fd::BorrowedFd, time::Instant};
 
 pub(super) fn foreground_group(master: &File, pid: u32) -> Option<Pid> {
@@ -129,7 +129,7 @@ pub(super) fn supervise(
     output.wake();
 }
 
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 enum Phase {
     Running,
     Grace(shutdown::Shutdown),
@@ -138,7 +138,7 @@ enum Phase {
 }
 
 /// A child whose exit and bounded shutdown can share an external poll loop.
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 pub(super) struct Process {
     child: Child,
     monitor: Option<OwnedFd>,
@@ -149,7 +149,7 @@ pub(super) struct Process {
     phase: Phase,
 }
 
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 impl Process {
     pub(super) fn new(
         child: Child,
@@ -234,7 +234,7 @@ impl Process {
     }
 }
 
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 impl Drop for Process {
     fn drop(&mut self) {
         if matches!(self.phase, Phase::Reaped) {

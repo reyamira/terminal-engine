@@ -55,7 +55,7 @@ fn supplied_gpu_presents_views_and_recovers_from_real_device_loss() {
     assert_eq!(renderer.backend(), Backend::Gpu);
     assert_eq!(renderer.gpu_backend(), Some(GpuBackend::Portable));
     assert!(renderer.fallback_reason().is_none());
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     assert!(renderer.gpu().is_none());
     let mut session = make_session(&renderer);
     assert_eq!(

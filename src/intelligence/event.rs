@@ -1,5 +1,6 @@
 use super::{
-    BlockedKind, IntelligenceSource, ProgramState, ProgressSignalState, ShellPhase, ShellPromptKind,
+    BlockedKind, IntelligenceSource, ProgramState, ProgressSignalState, ShellClickEvents,
+    ShellClickMode, ShellPhase, ShellPromptKind, ShellProtocol, ShellRedraw,
 };
 
 /// A single observation in stream order. Slices are borrowed only during `apply`.
@@ -20,11 +21,22 @@ pub enum Event<'a> {
     ClearProgram(&'a [u8]),
     /// Shell integration marker. Do not pass command lines or error text.
     Shell {
+        protocol: ShellProtocol,
+        aid: &'a [u8],
+        redraw: Option<ShellRedraw>,
+        click_mode: Option<ShellClickMode>,
+        special_key: Option<bool>,
+        click_events: Option<ShellClickEvents>,
         phase: ShellPhase,
         prompt_kind: Option<ShellPromptKind>,
         command_reported: bool,
         error_reported: bool,
         exit_code: Option<i32>,
+    },
+    /// A known OSC 633 property; values are decoded before application.
+    ShellProperty {
+        name: &'a [u8],
+        value: &'a [u8],
     },
     /// OSC 9;4, independent of per-program progress.
     Progress {
@@ -57,6 +69,11 @@ impl Event<'_> {
         use IntelligenceSource as Source;
         match self {
             Self::Program { .. } | Self::ClearProgram(_) => Source::ProgramStatus,
+            Self::Shell {
+                protocol: ShellProtocol::Osc633,
+                ..
+            }
+            | Self::ShellProperty { .. } => Source::VsCodeShellIntegration,
             Self::Shell { .. } => Source::ShellIntegration,
             Self::Progress { .. } | Self::ClearProgress => Source::Progress,
             Self::Title(_) => Source::Title,

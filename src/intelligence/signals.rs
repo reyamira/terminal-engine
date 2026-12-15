@@ -11,6 +11,7 @@ pub enum IntelligenceSource {
     Title,
     Cwd,
     ShellIntegration,
+    VsCodeShellIntegration,
     Progress,
     Bell,
     DesktopNotification,
@@ -72,6 +73,8 @@ pub enum ShellPhase {
     InputStart,
     OutputStart,
     CommandEnd,
+    /// OSC 633 E reports presence only; it does not start command output.
+    CommandLine,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,11 +87,61 @@ pub enum ShellPromptKind {
     Secondary,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ShellProtocol {
+    Osc133,
+    Osc633,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ShellRedraw {
+    Full,
+    None,
+    LastLine,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ShellClickMode {
+    Line,
+    Multiple,
+    ConservativeVertical,
+    SmartVertical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ShellClickEvents {
+    Absolute,
+    Relative,
+}
+
+/// OSC 633 properties remain child reports, not host configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ShellProperties {
+    pub cwd: Option<String>,
+    pub is_windows: Option<bool>,
+    pub rich_command_detection: Option<bool>,
+}
+
 /// Latest native shell event. Missing or repeated steps are valid.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ShellSignal {
     pub source: IntelligenceSource,
+    pub protocol: ShellProtocol,
+    pub aid: Option<String>,
+    pub redraw: Option<ShellRedraw>,
+    pub click_mode: Option<ShellClickMode>,
+    pub special_key: Option<bool>,
+    pub click_events: Option<ShellClickEvents>,
     pub phase: ShellPhase,
     pub prompt_kind: Option<ShellPromptKind>,
     /// Presence only: command lines and shell error text can contain secrets.

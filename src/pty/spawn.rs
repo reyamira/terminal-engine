@@ -5,7 +5,7 @@ use super::{
     notification::Notification,
     output,
 };
-#[cfg(feature = "transport-experiment")]
+#[cfg(feature = "shared-io")]
 use crate::transport_experiment::{self, Backend};
 use nix::{
     errno::Errno,
@@ -205,9 +205,9 @@ fn spawn_command(
         supervisor: None,
         _resources: resources,
     };
-    #[cfg(feature = "transport-experiment")]
+    #[cfg(feature = "shared-io")]
     let backend = transport_experiment::current();
-    #[cfg(feature = "transport-experiment")]
+    #[cfg(feature = "shared-io")]
     if backend != Backend::Dedicated && (monitor.is_some() || !unreaped) {
         let process = lifecycle::Process::new(
             child,

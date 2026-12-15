@@ -25,7 +25,11 @@ pub(super) struct Replica {
     pub(super) columns: u32,
     pub(super) rows: u32,
     pub(super) revision: u64,
-    #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
+    #[cfg(any(
+        feature = "native-offscreen",
+        feature = "render-cpu",
+        feature = "render-gpu"
+    ))]
     pub(super) gpu_activity: u64,
     pub(super) force_frame: bool,
     pub(super) shareable: bool,
@@ -35,7 +39,7 @@ pub(super) struct Replica {
 }
 
 impl View {
-    #[cfg(feature = "render-core")]
+    #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
     pub(crate) fn with_render_search<T>(
         &mut self,
         read: impl FnOnce(&Terminal<'_, '_>, &mut Search<'_>, &mut MatchBuffer) -> Result<T>,
@@ -87,7 +91,11 @@ impl Replica {
             columns,
             rows,
             revision: 1,
-            #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
+            #[cfg(any(
+                feature = "native-offscreen",
+                feature = "render-cpu",
+                feature = "render-gpu"
+            ))]
             gpu_activity: 1,
             force_frame: true,
             shareable: true,
@@ -106,7 +114,11 @@ impl Replica {
 
     pub(super) fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
+        #[cfg(any(
+            feature = "native-offscreen",
+            feature = "render-cpu",
+            feature = "render-gpu"
+        ))]
         {
             self.gpu_activity = self.gpu_activity.wrapping_add(1);
         }
@@ -307,7 +319,11 @@ impl View {
             replica.cursor_defaults,
         )?;
         replacement.revision = replica.revision;
-        #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
+        #[cfg(any(
+            feature = "native-offscreen",
+            feature = "render-cpu",
+            feature = "render-gpu"
+        ))]
         {
             replacement.gpu_activity = replica.gpu_activity;
         }

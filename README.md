@@ -25,16 +25,56 @@ The default build enables `shared-io` (including `pty`), `png` and `schema`. Dis
 | `pty` | Adds local process ownership and shell integration to `session`. Uses dedicated workers without `shared-io`. |
 | `png` | Adds automatic PNG decoding to `session`. |
 | `accessibility` | Adds screen-reader text and semantic navigation to `session`. |
-| `render-cpu` or `headless` | CPU screenshots with cosmic-text and tiny-skia. No WGPU or display required. |
+| `render-cpu` | CPU screenshots with cosmic-text and tiny-skia. No WGPU or display required. |
 | `render-gpu` | Portable glyphon rendering on a WGPU 30 device and queue supplied by the caller. |
 | `vulkan-interop` | Linux Vulkan DMA-BUF import and export with explicit fences. No terminal session or Zig required. |
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
 | `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |
 | `recognition` | Adds content detection for text and terminal cells to `session`. |
 | `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |
-| `gpu-experiment` | Adds native Ghostty EGL texture and DMA-BUF output to `png` on Linux x86-64 GNU. |
-| `shared-io` | Selects adaptive kernel-backed sharding for owned PTYs. Enables `transport-experiment`. |
-| `transport-experiment` | Adds scoped transport and shard selection. Enables `pty`. |
+| `native-offscreen` | Adds native Ghostty EGL texture and DMA-BUF output to `png` on Linux x86-64 GNU. |
+| `shared-io` | Selects adaptive kernel-backed sharding for owned PTYs. Enables `pty`. |
+
+### Source distribution and release policy
+
+All local packages use version `0.1.0` and keep `publish = false`.
+The native packages use the distinct names `terminal-engine-vt` and
+`terminal-engine-vt-sys`. The patched renderer uses `terminal-engine-glyphon`;
+the optional Linux transport uses `terminal-engine-render-interop`.
+Exact dependency versions prevent accidental substitution with upstream packages.
+Rust import names stay unchanged. Consumers need no workspace `[patch]`.
+
+Create a complete source workspace with `bash scripts/package-source.sh`.
+The archive includes all local dependencies, licenses and the Cargo lockfile.
+To include native source inputs, set `GHOSTTY_SOURCE_ARCHIVE` and
+`GHOSTTY_ZIG_SYSTEM_DIR`, then add `--native-inputs`.
+The archive preserves the Zig package sources and their license notices.
+It does not include Rust dependency sources, Zig, system libraries or fonts.
+Use `cargo vendor --locked` separately when Rust dependencies must be offline.
+
+After extraction, use the included native inputs with:
+
+```sh
+export GHOSTTY_SOURCE_ARCHIVE="$PWD/native-inputs/ghostty.tar.gz"
+export GHOSTTY_ZIG_SYSTEM_DIR="$PWD/native-inputs/deps"
+bash scripts/check-external-consumer.sh --source "$PWD"
+```
+
+This command builds a separate locked consumer with CPU, GPU, automation and
+Linux interop support. It does not use root patches or run GPU hardware.
+Use `--features ""` for pure Rust or `--features pty` for dedicated PTYs.
+Use `--features shared-io` to check shared PTY transport.
+Cargo must already have the required Rust dependencies.
+
+Before a registry release, review package names, licenses and native source notices.
+Bump the local packages together and update every exact local dependency.
+Use a minor version bump for incompatible changes before version `1.0`.
+Remove publication guards only after that review.
+The dependency order is sys, patched glyphon and interop first, then VT,
+then the engine, and finally optional bindings and operations packages.
+Run `cargo publish --dry-run -p PACKAGE` only after its dependencies exist in the registry.
+No package is published by the source or consumer commands.
+
 
 ### Capture and playback
 
@@ -194,9 +234,9 @@ change. Keep one `AccessKitTree` per observer. Forward its updates to the
 host's platform adapter and translate selection requests with `selection_action`.
 The host owns window focus and platform accessibility registration.
 
-With `render-cpu`, reuse `headless::Renderer` across captures. The existing
-`headless` feature also enables this API. `render_session`, `render_view` and
-`render_frame` return an owned screenshot with RGBA pixels and PNG export.
+With `render-cpu`, reuse `headless::Renderer` across captures.
+`render_session`, `render_view` and `render_frame` return an owned screenshot
+with RGBA pixels and PNG export.
 For repeated frames, keep one `renderer.target()` per view. A target retains
 its pixels and shares font and glyph resources with the other targets.
 Supply font files through `RenderOptions` for machines without system fonts.
@@ -207,14 +247,14 @@ sensitive terminal output.
 ### Choosing a presentation path
 
 With `render-cpu`, use `rendering::Renderer::new(policy, options)` for CPU
-screenshots or native EGL. Add `gpu-experiment` on Linux x86-64 GNU for EGL.
+screenshots or native EGL. Add `native-offscreen` on Linux x86-64 GNU for EGL.
 Without a supplied device, `Auto` tries native EGL before CPU.
 
 Enable both `render-cpu` and `render-gpu` to use an application's WGPU device
 with automatic CPU fallback. Supply one resource pool per device:
 
 ```rust,no_run
-# #[cfg(all(feature = "headless", feature = "render-gpu"))]
+# #[cfg(all(feature = "render-cpu", feature = "render-gpu"))]
 # fn capture(resources: &terminal_engine::wgpu_renderer::GpuResources,
 #            view: &mut terminal_engine::View) -> terminal_engine::Result<()> {
 use terminal_engine::rendering::{Renderer, RenderPolicy};
@@ -244,7 +284,7 @@ If the device fails, a texture request returns an error. Use a pixel request
 for CPU fallback or bind a new device.
 
 With `render-gpu`, the application owns adapter selection, presentation and
-device recovery. This path does not require `gpu-experiment` or `render-cpu`.
+device recovery. This path does not require `native-offscreen` or `render-cpu`.
 Use the `wgpu_renderer::wgpu` re-export for version-compatible types. Create
 one `GpuResources` per device and one renderer per independently updated view.
 The engine does not request a second device or read pixels back for display.
@@ -322,7 +362,7 @@ the native renderer.
 
 ### Rendering checks
 
-Run `cargo run --release --locked --no-default-features --features headless,render-gpu --example gpu_portability -- --backend vulkan`
+Run `cargo run --release --locked --no-default-features --features render-cpu,render-gpu --example gpu_portability -- --backend vulkan`
 on a Vulkan host. Use `metal` on macOS or `dx12` on Windows. The probe requires
 a hardware adapter. The portable GPU workflow builds both targets on hosted
 runners. Only a manual dispatch with `hardware=true` runs the native GPU probes
@@ -345,7 +385,7 @@ Draw time ends at submission. Total time includes RGBA readback. Linux DRM
 memory counters, when available, are separate from process RSS.
 
 For a matched comparison on Linux, run
-`cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_compare -- --frames 41 --warmup 5 --drm-node /dev/dri/renderD128 --output target/gpu-compare`.
+`cargo run --release --locked --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_compare -- --frames 41 --warmup 5 --drm-node /dev/dri/renderD128 --output target/gpu-compare`.
 The harness uses separate processes on one GPU. It measures from terminal input
 through CPU-owned RGBA readback, not presentation. It saves PNG pairs, raw samples,
 process CPU time and per-client DRM memory snapshots. VRAM samples are not peaks.
@@ -360,7 +400,7 @@ It reads back the final targets outside the timed region. These measurements
 exclude window scheduling, display refresh and scanout.
 
 For image-heavy workloads, run
-`cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_images -- --output target/gpu-images`.
+`cargo run --release --locked --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_images -- --output target/gpu-images`.
 This compares overlapping placements, sparse updates, movement and replacement
 with two generated RGBA images. The report separates terminal input from rendering
 and GPU completion. Pixel checks and readback run outside the timed region.
@@ -369,7 +409,7 @@ WGPU devices, `gpu_commands` measures the encoded rendering and presentation
 interval with GPU timestamps. It excludes preceding queue uploads.
 
 For visual comparisons, run
-`cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_parity -- --output target/gpu-parity`.
+`cargo run --release --locked --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_parity -- --output target/gpu-parity`.
 Compare the native EGL, WGPU and CPU PNGs and inspect `metrics.json` by region.
 The checks distinguish missing or stale content from differences in color and
 rasterization. A successful run does not mean the images are identical.
@@ -380,13 +420,13 @@ All 64 sessions receive output in both cases. The example checks restored
 pixels outside the timed region. Set `-- --budget-bytes N` to vary retention.
 
 To check repeated resizing, view destruction, device replacement and pool pressure, run
-`cargo run --release --locked --no-default-features --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_stability`.
+`cargo run --release --locked --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_stability`.
 Add `-- --extended` for 100 batches. The JSONL report records file descriptors,
 resident memory and DRM allocations after each batch. Use `-- --help` to adjust
 the duration, workload or resource limits.
 
 For the native EGL and DMA-BUF interoperability probe, run
-`EGL_PLATFORM=surfaceless cargo run --no-default-features --features headless,gpu-experiment --example render_interop`
+`EGL_PLATFORM=surfaceless cargo run --no-default-features --features render-cpu,native-offscreen --example render_interop`
 on a supported Linux GPU. A native texture lease is not a portable DMA-BUF.
 
 ### Linux Vulkan transport
@@ -434,7 +474,7 @@ redraw the entire target. Pass an empty shader slice to disable them.
 
 ### Shader compatibility
 
-The engine uses the glyphon 0.12 library sources in `crates/vendor/glyphon`.
+The engine uses `terminal-engine-glyphon` 0.1.0, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
 The vertex shader constructs its output directly to avoid invalid SPIR-V layout
 decorations on Vulkan 1.3. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
 
@@ -443,6 +483,13 @@ decorations on Vulkan 1.3. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issue
 Shell integration emits OSC 133 markers. `Session::command_history()` borrows up to 256 commands and 256 primary prompts. Command IDs are session-local. `last_failure()` uses only explicit nonzero exit codes. `duration()` requires both start and end markers. Replay timing measures delivery, not the original process. Use `Intelligence::apply_at` for externally timed events.
 
 `command_output(id)` reads the current primary grid between explicit output-start and command-end markers. It does not copy output into history. Rewrites can change the text. Missing markers, pruned cells and the alternate screen can make output unavailable. Use `ScrollNavigation::Prompt { delta }` for viewport navigation. By default shell journal entries report `command_reported` and `error_reported` instead of command lines or error text. Set `semantic_capture` to `SemanticCapture::Full` only with consent to retain sensitive command and error data.
+
+Sessions also normalize VS Code OSC 633 shell reports. Treat terminal reports
+as claims, not proof of process identity, authorization or successful delivery.
+`activity_intelligence()` reports current state. `signal_transitions(after)`
+reports retained changes, including intermediate states within one parser turn.
+Save the signal cursor separately from frame revisions and `events()` cursors.
+If retention leaves a gap, obtain a fresh baseline. Never infer a missing event.
 
 Use `automation::Sequence::send_paced` to space literal bytes, or `delay` between
 `keyboard` and `mouse` actions. `with_budget` bounds work per poll. When a poll
@@ -467,16 +514,58 @@ Keep one `FrameDeltaCursor` per consumer. `Session` and `View` return borrowed r
 
 With `automation`, use `automation::Wait::new` for current state or `after_input` to require fresh observations. Conditions cover visible text, quiet output, drained exit, revision changes and prompts. `poll` fits a host event loop. Recheck after notifications or the returned deadline. `run` drives the scheduler and forwards all updates to your callback. `cancellation_handle` lets another thread interrupt a blocked wait. Fresh output does not prove that a command succeeded.
 
+Use `Condition::ProgramStatus` for current state and `Condition::SignalAfter`
+for a report after a known signal revision. A reported completion can precede
+another status in the same read. Combine conditions with `All` or `Any`.
+`Idle` measures output inactivity, not application readiness. `Exited` requires
+both process exit and final drainage. No condition silently falls back to text.
+
+`automation::Subscription` evaluates waits from scheduler updates and deadlines.
+Use `automation::Capture` to coordinate an observation with synchronized output.
+Treat a safety timeout separately from a program releasing its display hold.
+
+`Scheduler::set_service_time_budget` limits new work between turns. It cannot
+preempt a running parser or callback. The automation owner accepts 256 queued
+requests by default. Configure `Owner::spawn_with_config` for a different limit.
+Check `Owner::statistics` for pressure. A full mailbox is not a stopped owner.
+
+For owned PTYs, set `TransportLimits` with `Session::set_transport_limits`.
+Input, spool and output byte ceilings are optional. Zero stops new admission.
+Share a `TransportBudget` across sessions with `set_transport_budget` for
+aggregate limits. Inspect `transport_diagnostics` before changing the limits.
+
+Use `Session::capture_output_barrier` and `output_barrier_reached` for already
+received output, not future application responses. For an owned PTY,
+`send_with_receipt` and `input_delivery` track writes, not child consumption.
+An attached transport cannot provide that evidence. Never retry uncertain input.
+
+An accessibility tree describes terminal text and selection. A cooperating
+application must supply its own control identities, actions and focus. A missing
+provider is not an empty control tree. Never infer buttons from terminal text.
+
 ### Optional interface experiments
 
 The workspace includes two independent experiments. Neither changes the
 dependencies of applications that use only `terminal-engine`.
 
 `terminal-engine-operations` shares `spawn`, `observe`, `send`, `wait`,
-`resize` and `terminate` between Rust, a CLI and a stdio MCP server. Use
-`terminal_engine_operations::Client` from Rust. Inspect the public arguments
-with `schema --surface cli` or `schema --surface mcp`. The CLI uses `executable`
-and `session`; MCP uses `program` and `id`.
+`interact`, `capture`, `resize` and `terminate` between Rust, a CLI and a stdio MCP server.
+Use `Client` for a standalone owner. If the host already owns a `Scheduler`,
+use `TerminalOperations` with that scheduler. Service sessions, dispatch requests,
+and pass the same update batch to pending operations. Drop finished operations
+to release their slots. The default limit is 128 pending operations.
+
+Signal revisions count observations. Repeated program and progress reports can
+advance them without changing the displayed state.
+
+`capture` accepts a wait condition and returns status, snapshot and evidence.
+It cannot send input. Check the condition and release evidence before using
+a snapshot: a safety timeout is not an explicit release by the application.
+
+Inspect projected arguments with `schema --surface cli` or `schema --surface mcp`.
+Generate bindings with `typescript --surface cli` or `typescript --surface mcp`.
+Use a lossless JSON codec for 64-bit revisions. The CLI uses `executable`
+and `session`; MCP uses `program` and `id`. Exposure does not grant authority.
 
 ```sh
 cargo run -p terminal-engine-operations -- --allow spawn batch <<'EOF'
@@ -531,16 +620,16 @@ Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0
 ```sh
 cargo run -p terminal-engine --example replay
 cargo run -p terminal-engine --example live
-cargo run -p terminal-engine --no-default-features --features headless --example headless
+cargo run -p terminal-engine --no-default-features --features render-cpu --example headless
 cargo run --release --locked -p terminal-engine --features recording,recognition,persistence,automation --example ingest
-cargo run --release --locked -p terminal-engine --features transport-experiment --example pty_scale -- dedicated 32
-cargo run --release --locked -p terminal-engine --features transport-experiment --example pty_scale -- integrated 32
-EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features gpu-experiment --example gpu
+cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- dedicated 32
+cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- integrated 32
+EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features native-offscreen --example gpu
 ```
 
 The `ingest` example measures parsing, views, frame updates, recognition and snapshots. Add `-- --timing` or `-- --memory` to run one group. Compare the same release profile, hardware and workloads. This does not measure PTY or presentation latency.
 
-With `gpu-experiment`, keep one `GpuRenderer` per view. Call `View::render_gpu`
+With `native-offscreen`, keep one `GpuRenderer` per view. Call `View::render_gpu`
 for a frame lease or `capture_gpu` for readback. Continue servicing the owner
 and honor each `gpu_deadline`, even while hidden. `View::set_gpu_font` and
 `set_gpu_appearance` affect presentation only. The session owns the terminal
@@ -556,7 +645,7 @@ dependencies. If another dependency enables `shared-io`, use
 `transport_experiment::with_backend(Backend::Dedicated, || ...)` around
 the spawn to select dedicated workers for that session.
 
-With `transport-experiment`, wrap synchronous spawns in
+With `shared-io`, wrap synchronous spawns in
 `transport_experiment::with_backend(Backend::Integrated, || ...)`. Selection
 is thread-local and does not move existing sessions. `integrated` combines
 supervision and I/O on one thread per PTY. Compare `sharded` (persistent
@@ -579,7 +668,7 @@ exit batch and owner teardown. CPU and memory exclude child processes.
 
 Memory cases use fresh processes with 16 sessions each. Linux RSS includes allocator and shared-page effects. `accounted_bytes()` counts selected native allocations, view replicas, frame buffers and active recording storage. It is not an RSS estimate. A stopped recording belongs to the caller.
 
-The `gpu-experiment` feature requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See `crates/native/libghostty-vt-sys/README.md` for build and redistribution requirements.
+The `native-offscreen` feature requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See `crates/native/libghostty-vt-sys/README.md` for build and redistribution requirements.
 
 The unpublished engine adapts Gizmo's terminal core and native bindings. Keep the original `UPSTREAM`, `LICENSE`, native notices, and `resources/ghostty/NOTICE.txt` with their sources. The license below applies to the standalone intelligence package, not every bundled component.
 
@@ -600,6 +689,9 @@ for (phase, exit_code) in [
     (ShellPhase::PromptStart, None),
 ] {
     session.apply(Event::Shell {
+        protocol: terminal_engine::ShellProtocol::Osc133,
+        aid: b"", redraw: None, click_mode: None,
+        special_key: None, click_events: None,
         phase, exit_code, prompt_kind: None,
         command_reported: false, error_reported: false,
     });

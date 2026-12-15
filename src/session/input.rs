@@ -6,17 +6,65 @@ mod mouse;
 use super::Session;
 use crate::{Event as IntelligenceEvent, Result, vt};
 use libghostty_vt::{mode::Mode, terminal::ScrollViewport};
+#[cfg(feature = "pty")]
+use std::io::{self, Read};
 
 impl Session {
     pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
         self.outbound.submit(bytes)?;
+        self.observe_raw_input(bytes);
+        self.finish_raw_input(!bytes.is_empty())?;
+        Ok(())
+    }
+
+    pub(super) fn observe_raw_input(&self, bytes: &[u8]) {
         self.effects
             .borrow_mut()
             .stream
             .input(crate::stream::InputOrigin::Raw, bytes);
         #[cfg(feature = "recording")]
         self.record_input(bytes);
-        if !bytes.is_empty() {
+    }
+
+    #[cfg(feature = "pty")]
+    pub(super) fn observe_raw_reader(&self, reader: &mut dyn Read) {
+        #[cfg(feature = "recording")]
+        let recording = self
+            .effects
+            .borrow()
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.records_input());
+        #[cfg(not(feature = "recording"))]
+        let recording = false;
+        if !recording && !self.effects.borrow().stream.records_input() {
+            return;
+        }
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            if !recording && !self.effects.borrow().stream.records_input() {
+                return;
+            }
+            match reader.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(count) => self.observe_raw_input(&buffer[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    #[cfg(feature = "recording")]
+                    if recording {
+                        self.recording_error(error.to_string());
+                    }
+                    if self.effects.borrow().stream.records_input() {
+                        self.effects.borrow_mut().stream.fail(error);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish_raw_input(&mut self, nonempty: bool) -> Result<()> {
+        if nonempty {
             self.clear_preedit();
         }
         self.terminal.scroll_viewport(ScrollViewport::Bottom)?;

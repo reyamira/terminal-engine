@@ -11,7 +11,7 @@ fn options() -> RenderOptions {
             font_family: "DejaVu Sans Mono".into(),
             ..Default::default()
         },
-        #[cfg(feature = "gpu-experiment")]
+        #[cfg(feature = "native-offscreen")]
         gpu_font: crate::GpuFontOptions {
             family: "DejaVu Sans Mono".into(),
             points: 16.0,
@@ -72,7 +72,7 @@ fn cpu_renders_independent_view_and_rejects_texture() {
     );
 }
 
-#[cfg(not(feature = "gpu-experiment"))]
+#[cfg(not(feature = "native-offscreen"))]
 #[test]
 fn cpu_only_auto_falls_back_but_explicit_gpu_fails() {
     let mut renderer = Renderer::new(RenderPolicy::Auto, options()).unwrap();
@@ -94,7 +94,7 @@ fn cpu_only_auto_falls_back_but_explicit_gpu_fails() {
     );
 }
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 #[test]
 fn gpu_pixels_normalize_origin_alpha_and_png() {
     let native = [0, 32, 64, 128, 255, 0, 0, 255];
@@ -126,7 +126,7 @@ fn gpu_pixels_normalize_origin_alpha_and_png() {
     );
 }
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 #[test]
 #[ignore = "requires a real EGL/OpenGL device; run explicitly with EGL_PLATFORM=surfaceless"]
 fn native_gpu_textures_pixels_views_and_device_loss_policy() {

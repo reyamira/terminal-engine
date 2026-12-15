@@ -1,6 +1,6 @@
 # Reusable Ghostty VT and optional GPU rendering
 
-This is the local `0.2.1-gizmo.2` derivative of Uzaaft's `libghostty-vt` safe Rust bindings.
+This is `terminal-engine-vt` 0.1.0, derived from Uzaaft's `libghostty-vt` 0.2.1 safe Rust bindings.
 It retains the upstream API and MIT OR Apache-2.0 license.
 See `UPSTREAM` for the exact Rust revision and local changes.
 Ghostty native code is pinned to `58deb5fb92503433c9da25047f9e7932b0ef1a2c` (VT 1.1.0).
@@ -8,8 +8,8 @@ This derivative is not an official Ghostty release. No package has been publishe
 
 ## Packages and dependencies
 
-- `libghostty-vt` provides `Terminal`, `RenderState`, input encoders, effects, selection, search, snapshots, and Kitty APIs.
-- `libghostty-vt-sys` owns FFI, native builds, and all optional renderer adapters.
+- `terminal-engine-vt` provides `Terminal`, `RenderState`, input encoders, effects, selection, search, snapshots, and Kitty APIs.
+- `terminal-engine-vt-sys` owns FFI, native builds, and all optional renderer adapters.
 - This repository's `terminal_engine` crate owns PTYs, session policy, and shell integration.
 - Neither native package depends on a frontend or on another project checkout.
 
@@ -17,7 +17,7 @@ For a repository checkout, depend directly on the safe package:
 
 ```toml
 [dependencies]
-libghostty-vt = { path = "/path/to/crates/native/libghostty-vt", version = "=0.2.1-gizmo.2", default-features = false, features = ["kitty-graphics", "png"] }
+libghostty-vt = { package = "terminal-engine-vt", path = "/path/to/crates/native/libghostty-vt", version = "=0.1.0", default-features = false, features = ["kitty-graphics", "png"] }
 ```
 
 Add `offscreen` to enable GPU rendering. No consumer root `[patch]` is required.
@@ -40,7 +40,7 @@ Install a PNG decoder through `sys::PNG_DECODER` before terminal use when decodi
 The `png` feature provides `sys::RustPngDecoder`; it does not install the decoder automatically.
 
 ```sh
-cargo run --release -p libghostty-vt --no-default-features --example vt
+cargo run --release -p terminal-engine-vt --no-default-features --example vt
 ```
 
 VT-only uses the upstream static native build and does not compile the GPU stack.
@@ -75,7 +75,7 @@ Runtime needs compatible glibc, EGL/GL loaders, GBM, an OpenGL driver, system fo
 Hardware and software drivers can both satisfy the API. `graphics_info()` reports the actual identity.
 
 ```sh
-cargo run --release -p libghostty-vt --features offscreen --example texture
+cargo run --release -p terminal-engine-vt --features offscreen --example texture
 ```
 
 This example creates a public `Terminal` and `RenderState`, then presents a leased texture into a shared surfaceless `GpuHost`.
@@ -116,7 +116,7 @@ GBM supplies the exact linear ARGB8888 layout that upstream texture export does 
 The engine's `gpu` example demonstrates public `Session` rendering and consumer readback without a window or frontend.
 
 ```sh
-EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features gpu-experiment --example gpu
+EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features native-offscreen --example gpu
 ```
 
 The engine example uses process-free `Session::replay` and `Session::feed`, then presents a leased texture into a shared EGL context.

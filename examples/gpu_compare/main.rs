@@ -1,5 +1,5 @@
 //! Isolated EGL versus Vulkan/WGPU readback or GPU-only presentation comparison.
-//! cargo run --release --features headless,render-gpu,gpu-experiment,vulkan-interop --example gpu_compare -- --frames 21 --output target/gpu-compare
+//! cargo run --release --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_compare -- --frames 21 --output target/gpu-compare
 mod backend;
 mod direct;
 mod egl_present;

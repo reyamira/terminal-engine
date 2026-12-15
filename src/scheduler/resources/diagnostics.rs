@@ -14,9 +14,18 @@ pub struct ServiceStatistics {
     pub byte_budget_yields: u64,
     pub time_budget_yields: u64,
     pub errors: u64,
+    /// Selected ready sessions deferred by the global time budget.
+    pub deferred_turns: u64,
+    /// Longest consecutive selection deferral before a ready session was serviced.
+    pub maximum_ready_wait_turns: u64,
 }
 
 impl ServiceStatistics {
+    pub(in crate::scheduler) fn record_deferred(&mut self, wait_turns: u64) {
+        self.deferred_turns = self.deferred_turns.saturating_add(1);
+        self.maximum_ready_wait_turns = self.maximum_ready_wait_turns.max(wait_turns);
+    }
+
     pub(in crate::scheduler) fn record(
         &mut self,
         bytes: usize,

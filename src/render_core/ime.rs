@@ -219,7 +219,7 @@ impl Scene {
     }
 }
 
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 impl crate::headless::Target {
     /// Return the candidate-window anchor from the most recently captured source.
     /// Hidden terminal cursors still provide anchors. Off-screen cursors do not.
@@ -416,7 +416,7 @@ mod tests {
         assert!(!scene.ime.active());
     }
 
-    #[cfg(feature = "headless")]
+    #[cfg(feature = "render-cpu")]
     #[test]
     fn ime_cpu_retained_output_matches_fresh_after_move_and_cancel() {
         let renderer = crate::headless::Renderer::new(options()).unwrap();

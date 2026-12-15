@@ -16,10 +16,13 @@ mod renderer;
 mod staging;
 #[path = "build/terminal.rs"]
 mod terminal;
+#[path = "build/shell.rs"]
+mod shell;
 
 pub fn stage_source(out: &Path, stage: &Path) {
     pinned_source::extract_source(out, stage);
     if cfg!(feature = "osc-context") {
+        shell::adapt(stage);
         terminal::enable_context(stage);
     }
 }

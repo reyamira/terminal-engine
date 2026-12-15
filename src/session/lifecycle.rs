@@ -132,7 +132,11 @@ impl Session {
             output_revision: 0,
             #[cfg(feature = "automation")]
             last_output: None,
-            #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
+            #[cfg(any(
+                feature = "native-offscreen",
+                feature = "render-cpu",
+                feature = "render-gpu"
+            ))]
             gpu_activity: 1,
             scrollback_rows: 0,
             viewport_offset: 0,
@@ -191,6 +195,7 @@ impl Session {
         let used = chunk.used;
         self.pty.as_ref().unwrap().recycle_output(chunk);
         result?;
+        self.pty.as_ref().unwrap().applied_output(used);
         Ok(used)
     }
 

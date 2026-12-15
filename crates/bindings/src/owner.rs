@@ -10,7 +10,7 @@ use std::{
 use terminal_engine::{
     Scheduler, SessionId, SessionOptions, SessionUpdate,
     automation::{
-        self, Condition, Poll, Wait,
+        self, Condition, Poll, RevisionGuard, Subscription,
         owner::{Handler, Owner, StartError},
     },
     stream,
@@ -18,6 +18,7 @@ use terminal_engine::{
 
 pub(super) enum Request {
     Send(Vec<u8>, Reply<()>),
+    SendConditional(Vec<u8>, RevisionGuard, Reply<()>),
     Observe(Reply<Observation>),
     Resize(u32, u32, Reply<()>),
     WaitText(String, u32, Reply<Arc<WaitOperation>>),
@@ -26,19 +27,22 @@ pub(super) enum Request {
 }
 
 struct Pending {
-    wait: Wait,
+    wait: Subscription,
     result: Reply<Observation>,
 }
 
 fn observation(scheduler: &Scheduler, id: SessionId) -> Result<Observation> {
     let session = scheduler.session(id).ok_or(BindingError::Closed)?;
     automation::Observation::capture(session)
-        .map(convert_observation)
         .map_err(wait_error)
+        .and_then(|value| convert_observation(value, session.activity_revisions()))
 }
 
-fn convert_observation(value: automation::Observation) -> Observation {
-    Observation {
+fn convert_observation(
+    value: automation::Observation,
+    revisions: (u64, u64),
+) -> Result<Observation> {
+    Ok(Observation {
         text: value.visible_text,
         revision: value.session.revision,
         columns: value.session.columns,
@@ -46,7 +50,12 @@ fn convert_observation(value: automation::Observation) -> Observation {
         alive: value.session.alive,
         output_drained: value.output_drained,
         exit_code: value.session.exit_code,
-    }
+        intelligence_json: serde_json::to_string(&value.intelligence).map_err(engine)?,
+        output_revision: revisions.0,
+        signal_revision: revisions.1,
+        synchronized_output: value.synchronization.active,
+        synchronization_epoch: value.synchronization.epoch,
+    })
 }
 
 fn start_wait(
@@ -59,7 +68,7 @@ fn start_wait(
     if pending.is_some() {
         return Err(BindingError::Busy);
     }
-    let wait = Wait::new(
+    let wait = Subscription::new(
         scheduler,
         id,
         condition,
@@ -177,6 +186,13 @@ impl Handler for BindingOwner {
                     .map_err(engine);
                 let _ = reply.send(result);
             }
+            Request::SendConditional(bytes, guard, reply) => {
+                let result = automation::conditional_action(scheduler, id, guard, |session| {
+                    session.send(&bytes)
+                })
+                .map_err(wait_error);
+                let _ = reply.send(result);
+            }
             Request::Observe(reply) => {
                 let _ = reply.send(observation(scheduler, id));
             }
@@ -210,9 +226,15 @@ impl Handler for BindingOwner {
 
     fn poll(&mut self, updates: &[SessionUpdate]) -> Option<Instant> {
         let mut deadline = None;
-        if let Some(active) = &self.pending {
+        if let Some(active) = &mut self.pending {
             let result = match active.wait.poll_updates(&self.scheduler, updates) {
-                Ok(Poll::Matched(value)) => Some(Ok(convert_observation(value))),
+                Ok(Poll::Matched(value)) => Some(convert_observation(
+                    value,
+                    self.scheduler
+                        .session(self.id)
+                        .unwrap()
+                        .activity_revisions(),
+                )),
                 Ok(Poll::Pending { deadline: due }) => {
                     deadline = Some(due);
                     None

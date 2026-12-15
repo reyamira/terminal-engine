@@ -66,27 +66,34 @@ impl Outbound {
     pub fn submit(&self, bytes: &[u8]) -> Result<()> {
         match self.live()? {
             #[cfg(feature = "pty")]
-            Self::Owned(input, _) => input.submit(bytes),
+            Self::Owned(input, _) => input
+                .submit(bytes)
+                .map_err(crate::session::transport::input_error),
             Self::Attached { host, .. } => {
                 let mut writer = host.borrow_mut();
-                writer.write_all(bytes).and_then(|()| writer.flush())
+                writer
+                    .write_all(bytes)
+                    .and_then(|()| writer.flush())
+                    .map_err(crate::Error::from)
             }
             Self::Replay => unreachable!(),
         }
-        .map_err(crate::Error::from)
     }
 
     pub fn submit_reader(&self, reader: &mut impl Read) -> Result<()> {
         match self.live()? {
             #[cfg(feature = "pty")]
-            Self::Owned(input, _) => input.submit_reader(reader),
+            Self::Owned(input, _) => input
+                .submit_reader(reader)
+                .map_err(crate::session::transport::input_error),
             Self::Attached { host, .. } => {
                 let mut writer = host.borrow_mut();
-                io::copy(reader, &mut *writer).and_then(|_| writer.flush())
+                io::copy(reader, &mut *writer)
+                    .and_then(|_| writer.flush())
+                    .map_err(crate::Error::from)
             }
             Self::Replay => unreachable!(),
         }
-        .map_err(crate::Error::from)
     }
 
     /// Automatic reports from retained output have no recipient after exit.

@@ -2,11 +2,15 @@
 name = "terminal-engine-operations"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+description = "Reusable host-executed terminal operation contracts with CLI and MCP adapters"
+repository = "https://github.com/reyamira/terminal-engine"
 publish = false
 
 [dependencies]
-terminal-engine = { path = "../..", features = ["automation"] }
-opcon = { version = "=0.4.0", features = ["clap"] }
+terminal-engine = { path = "../..", version = "=0.1.0", features = ["automation", "schema"] }
+opcon = { version = "=0.4.0", features = ["clap", "typescript"] }
 rmcp = { version = "3.14", features = ["transport-io"] }
 clap = "4.5"
 schemars = "=1.2.3"

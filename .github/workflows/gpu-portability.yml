@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/gpu-portability.yml'
       - 'scripts/check-gpu-portability.sh'
+      - 'scripts/check-external-consumer.sh'
+      - 'scripts/package-source.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'
@@ -18,6 +20,8 @@ on:
     paths:
       - '.github/workflows/gpu-portability.yml'
       - 'scripts/check-gpu-portability.sh'
+      - 'scripts/check-external-consumer.sh'
+      - 'scripts/package-source.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'
@@ -41,6 +45,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  source:
+    name: Independent source consumer
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - name: Fetch locked Rust dependencies
+        run: cargo fetch --locked
+      - name: Package all local dependencies
+        run: bash scripts/package-source.sh
+      - name: Build an independent pure Rust consumer
+        run: |
+          mkdir -p target/source-check
+          tar -xzf target/packages/terminal-engine-source.tar.gz -C target/source-check
+          bash scripts/check-external-consumer.sh --source target/source-check/terminal-engine --features ""
+
   compile:
     name: ${{ matrix.backend }} / native compilation only
     # Hosted runners prove compilation and linking, not GPU hardware support.

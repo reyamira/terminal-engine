@@ -79,7 +79,7 @@ impl Session {
         }
     }
 
-    fn recording_error(&self, error: String) {
+    pub(super) fn recording_error(&self, error: String) {
         self.effects
             .borrow_mut()
             .push("recording_error", serde_json::json!({"error":error}));

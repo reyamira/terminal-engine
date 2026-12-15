@@ -284,7 +284,7 @@ fn typography_emoji_preference_changes_real_raster_content() {
     assert_eq!(a.glyphs[0].font_id, b.glyphs[0].font_id);
 }
 
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 #[test]
 fn typography_cpu_pixels_follow_baseline_offset_and_cell_spacing() {
     use crate::{Session, SessionOptions, headless::Renderer, render_core::Typography};

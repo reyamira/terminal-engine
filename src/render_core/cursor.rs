@@ -300,7 +300,7 @@ macro_rules! cursor_controls {
     };
 }
 
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 cursor_controls!(crate::headless::Target);
 #[cfg(feature = "render-gpu")]
 cursor_controls!(crate::wgpu_renderer::GpuRenderer);

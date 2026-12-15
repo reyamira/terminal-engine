@@ -1,8 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/native/libghostty-vt", "crates/native/libghostty-vt-sys", "crates/native/render-interop", "crates/bindings", "crates/operations"]
+members = ["crates/native/libghostty-vt", "crates/native/libghostty-vt-sys", "crates/native/render-interop", "crates/vendor/glyphon", "crates/bindings", "crates/operations"]
 default-members = ["."]
-exclude = ["crates/vendor/glyphon"]
 
 [package]
 name = "terminal-engine"
@@ -10,6 +9,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
+license = "MIT OR Apache-2.0"
 description = "Ghostty terminal sessions, process transport, independent views and terminal intelligence"
 repository = "https://github.com/reyamira/terminal-engine"
 include = ["Cargo.toml", "build.rs", "src/**", "tests/**", "examples/**", "resources/**", "resources/ghostty/shell-integration/zsh/.zshenv", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
@@ -18,20 +18,17 @@ include = ["Cargo.toml", "build.rs", "src/**", "tests/**", "examples/**", "resou
 default = ["shared-io", "png", "schema"]
 session = ["dep:libghostty-vt", "dep:tempfile", "dep:uuid", "dep:serde_json"]
 pty = ["session", "dep:nix", "dep:rustix", "dep:libc", "dep:libproc"]
-shared-io = ["transport-experiment"]
-transport-experiment = ["pty", "dep:mio"]
+shared-io = ["pty", "dep:mio"]
 png = ["session", "libghostty-vt/auto-png"]
 schema = ["dep:schemars"]
 accessibility = ["session", "dep:accesskit"]
-render-core = ["session", "dep:cosmic-text", "dep:swash", "dep:tiny-skia", "dep:qwertty-term-sprite", "dep:fast-srgb8"]
-headless = ["render-core"]
-render-cpu = ["headless"]
-render-gpu = ["render-core", "dep:glyphon", "dep:wgpu", "dep:bytemuck", "dep:sha2"]
+render-cpu = ["session", "dep:cosmic-text", "dep:swash", "dep:tiny-skia", "dep:qwertty-term-sprite", "dep:fast-srgb8"]
+render-gpu = ["session", "dep:cosmic-text", "dep:swash", "dep:tiny-skia", "dep:qwertty-term-sprite", "dep:fast-srgb8", "dep:glyphon", "dep:wgpu", "dep:bytemuck", "dep:sha2"]
 automation = ["session", "dep:similar"]
 recording = ["session", "dep:asciicast-rs"]
 recognition = ["session", "dep:regex", "dep:linkify"]
 persistence = ["session", "dep:flate2", "dep:sha2"]
-gpu-experiment = ["png", "dep:libc", "libghostty-vt/offscreen"]
+native-offscreen = ["png", "dep:libc", "libghostty-vt/offscreen"]
 vulkan-interop = ["dep:render-interop", "dep:libc"]
 
 [dependencies]
@@ -42,7 +39,7 @@ fast-srgb8 = { version = "1", optional = true }
 tiny-skia = { version = "0.12", optional = true }
 qwertty-term-sprite = { version = "0.4", optional = true }
 # Use a direct path so downstream workspaces get the shader fix too.
-glyphon = { path = "crates/vendor/glyphon", version = "=0.12.0", optional = true }
+glyphon = { package = "terminal-engine-glyphon", path = "crates/vendor/glyphon", version = "=0.1.0", optional = true }
 wgpu = { version = "30", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
 similar = { version = "2", optional = true }
@@ -52,7 +49,7 @@ flate2 = { version = "1", optional = true }
 linkify = { version = "0.12", optional = true }
 regex = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
-libghostty-vt = { path = "crates/native/libghostty-vt", version = "=0.2.1-gizmo.2", optional = true, default-features = false, features = ["kitty-graphics", "osc-context"] }
+libghostty-vt = { package = "terminal-engine-vt", path = "crates/native/libghostty-vt", version = "=0.1.0", optional = true, default-features = false, features = ["kitty-graphics", "osc-context"] }
 nix = { version = "0.30.1", optional = true, features = ["term", "process", "signal", "event", "fs", "poll", "user"] }
 rustix = { version = "1.1.6", optional = true, features = ["process", "termios"] }
 mio = { version = "1.2.5", optional = true, features = ["os-poll", "os-ext"] }
@@ -72,7 +69,7 @@ glow = "0.17"
 khronos-egl = { version = "6", features = ["dynamic"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-render-interop = { path = "crates/native/render-interop", optional = true }
+render-interop = { package = "terminal-engine-render-interop", path = "crates/native/render-interop", version = "=0.1.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = { version = "0.14", optional = true }
@@ -95,34 +92,34 @@ required-features = ["session"]
 
 [[example]]
 name = "headless"
-required-features = ["headless"]
+required-features = ["render-cpu"]
 
 [[example]]
 name = "render_scale"
-required-features = ["headless"]
+required-features = ["render-cpu"]
 
 [[example]]
 name = "gpu"
-required-features = ["gpu-experiment"]
+required-features = ["native-offscreen"]
 
 [[example]]
 name = "render_interop"
-required-features = ["headless", "gpu-experiment"]
+required-features = ["render-cpu", "native-offscreen"]
 
 [[example]]
 name = "gpu_compare"
 path = "examples/gpu_compare/main.rs"
-required-features = ["headless", "render-gpu", "gpu-experiment", "vulkan-interop"]
+required-features = ["render-cpu", "render-gpu", "native-offscreen", "vulkan-interop"]
 
 [[example]]
 name = "gpu_images"
 path = "examples/gpu_images/main.rs"
-required-features = ["headless", "render-gpu", "gpu-experiment", "vulkan-interop"]
+required-features = ["render-cpu", "render-gpu", "native-offscreen", "vulkan-interop"]
 
 [[example]]
 name = "gpu_parity"
 path = "examples/gpu_parity/main.rs"
-required-features = ["headless", "render-gpu", "gpu-experiment", "vulkan-interop"]
+required-features = ["render-cpu", "render-gpu", "native-offscreen", "vulkan-interop"]
 
 [[example]]
 name = "gpu_managed"
@@ -137,12 +134,12 @@ required-features = ["render-gpu"]
 [[example]]
 name = "gpu_stability"
 path = "examples/gpu_stability/main.rs"
-required-features = ["headless", "render-gpu", "gpu-experiment", "vulkan-interop"]
+required-features = ["render-cpu", "render-gpu", "native-offscreen", "vulkan-interop"]
 
 [[example]]
 name = "vulkan_ghostty"
 path = "examples/vulkan/ghostty.rs"
-required-features = ["render-gpu", "gpu-experiment", "vulkan-interop"]
+required-features = ["render-gpu", "native-offscreen", "vulkan-interop"]
 
 [[example]]
 name = "vulkan_export"
@@ -156,4 +153,4 @@ required-features = ["render-gpu", "vulkan-interop"]
 
 [[example]]
 name = "pty_scale"
-required-features = ["transport-experiment"]
+required-features = ["shared-io"]

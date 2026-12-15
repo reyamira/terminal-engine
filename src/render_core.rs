@@ -28,7 +28,7 @@ pub(crate) fn rgb(color: u32) -> cosmic_text::Color {
     cosmic_text::Color::rgb((color >> 16) as u8, (color >> 8) as u8, color as u8)
 }
 
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 pub(crate) fn straight_alpha(pixels: &mut [u8]) {
     for pixel in pixels.chunks_exact_mut(4) {
         let alpha = u32::from(pixel[3]);

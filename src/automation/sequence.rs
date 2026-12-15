@@ -1,4 +1,5 @@
 use super::driver::{check_updates, run_driver};
+use super::subscription::EvaluationKey;
 use super::{Cancel, Condition, ConditionPoll, Error, Observation, Poll, Wait};
 use crate::{KeyInput, MouseInput, Scheduler, SessionId, SessionUpdate};
 use std::{
@@ -62,6 +63,7 @@ pub struct Sequence {
     expecting: bool,
     failure: Option<Error>,
     budget: SequenceBudget,
+    expectation_key: Option<(EvaluationKey, Instant)>,
 }
 
 impl Sequence {
@@ -77,6 +79,7 @@ impl Sequence {
             expecting: false,
             failure: None,
             budget: SequenceBudget::default(),
+            expectation_key: None,
         })
     }
 
@@ -88,7 +91,7 @@ impl Sequence {
 
     /// Append an expectation. No input or scheduler service occurs here.
     pub fn expect(mut self, condition: Condition) -> Self {
-        if matches!(condition, Condition::VisibleText(_))
+        if condition.needs_text()
             && let Some(Step::Input { capture_text, .. }) = self
                 .steps
                 .iter_mut()
@@ -216,12 +219,21 @@ impl Sequence {
                 return Ok(Poll::Pending { deadline: now });
             }
             if self.expecting {
+                let key = EvaluationKey::capture(scheduler.session(self.wait.id).unwrap());
+                if let Some((previous, deadline)) = self.expectation_key
+                    && previous == key
+                    && now < deadline
+                {
+                    return Ok(Poll::Pending { deadline });
+                }
                 match self.wait.evaluate_at(scheduler, now)? {
                     ConditionPoll::Pending { deadline } => {
+                        self.expectation_key = Some((key, deadline));
                         return Ok(Poll::Pending { deadline });
                     }
                     ConditionPoll::Matched { visible_text } => {
                         self.expecting = false;
+                        self.expectation_key = None;
                         actions += 1;
                         if self.steps.is_empty() {
                             return self
@@ -236,10 +248,8 @@ impl Sequence {
             let mut complete = true;
             match self.steps.front_mut().unwrap() {
                 Step::Expect(condition) => {
-                    if let Condition::RevisionChanged(after) = condition
-                        && let Some(input) = &self.wait.input
-                    {
-                        *after = input.revision;
+                    if let Some(input) = &self.wait.input {
+                        condition.rebase_frame_revision(input.revision);
                     }
                     // Move the condition without cloning a potentially large needle.
                     let Step::Expect(condition) = self.steps.pop_front().unwrap() else {
@@ -247,6 +257,7 @@ impl Sequence {
                     };
                     self.wait.condition = condition;
                     self.expecting = true;
+                    self.expectation_key = None;
                     continue;
                 }
                 Step::Delay { duration, due } => {

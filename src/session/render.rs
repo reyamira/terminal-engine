@@ -6,12 +6,12 @@ use crate::{
     vt,
 };
 use libghostty_vt::mode::Mode;
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 use libghostty_vt::offscreen::{
     GpuAppearance, GpuFontOptions, GpuFrame, GpuImeRect, GpuMetrics, GpuPixels, GpuRenderer,
 };
 use std::io;
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 use std::time::Instant;
 
 impl Session {
@@ -169,7 +169,7 @@ impl Session {
         images::with_resource(&self.terminal, id, visitor)
     }
 
-    #[cfg(feature = "render-core")]
+    #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
     pub(crate) fn with_render_search<T>(
         &mut self,
         read: impl FnOnce(
@@ -182,7 +182,7 @@ impl Session {
     }
 }
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 impl Session {
     /// Render the same native terminal. The lease borrows only the renderer.
     /// Call tick independently, including while consumers are paused or hidden.
@@ -290,7 +290,7 @@ impl Session {
     }
 }
 
-#[cfg(feature = "gpu-experiment")]
+#[cfg(feature = "native-offscreen")]
 pub(super) fn gpu_deadline(animation: Option<Instant>, gpu: &GpuRenderer) -> Option<Instant> {
     match (animation, gpu.next_deadline()) {
         (Some(a), Some(b)) => Some(a.min(b)),

@@ -18,7 +18,7 @@ fn backend() -> Result<(wgpu::Backend, wgpu::Backends)> {
             .ok_or("--backend requires vulkan, metal or dx12")?,
         Some("--help" | "-h") => {
             println!(
-                "gpu_portability [--backend vulkan|metal|dx12]\nRequires a hardware GPU. Enable headless,render-gpu to also check fresh-device policy rebinding. The smoke has a 60-second deadline."
+                "gpu_portability [--backend vulkan|metal|dx12]\nRequires a hardware GPU. Enable render-cpu,render-gpu to also check fresh-device policy rebinding. The smoke has a 60-second deadline."
             );
             std::process::exit(0);
         }
@@ -58,7 +58,7 @@ fn target(
     })
 }
 
-#[cfg(feature = "headless")]
+#[cfg(feature = "render-cpu")]
 fn rebind(
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
@@ -227,7 +227,7 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
     }
     drop(renderer);
     drop(readback);
-    #[cfg(feature = "headless")]
+    #[cfg(feature = "render-cpu")]
     rebind(
         &adapter,
         &device,
@@ -247,7 +247,7 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
             "readback": true,
             "target_rebind": true,
             "presentation_formats": 4,
-            "fresh_device_rebind": cfg!(feature = "headless"),
+            "fresh_device_rebind": cfg!(feature = "render-cpu"),
         })
     );
     Ok(())

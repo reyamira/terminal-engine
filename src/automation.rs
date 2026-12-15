@@ -5,17 +5,28 @@
 //! `run` supplies a blocking driver for callers that do not have an event loop.
 #![forbid(unsafe_code)]
 
+mod actions;
+mod capture;
+mod conditions;
 mod driver;
 #[cfg(feature = "pty")]
 pub mod execute;
 pub mod owner;
 mod sequence;
+mod subscription;
 mod text;
 mod wait;
 
+pub use actions::{RevisionGuard, conditional_action};
+pub use capture::{
+    Capture, CaptureEvidence, CaptureOutcome, CapturePoll, CaptureStatus, SynchronizationRelease,
+    SynchronizationState,
+};
+pub use conditions::{SignalCondition, TerminalMode};
 #[cfg(feature = "pty")]
 pub use execute::{Execute, ExecuteOptions, ExecutionOutput, ExecutionStatus, execute};
 pub use sequence::{Sequence, SequenceBudget};
+pub use subscription::Subscription;
 
 use crate::{SchedulerWake, Session, SessionId, SessionInfo, TerminalIntelligence};
 use std::{
@@ -24,8 +35,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Conditions inspect native VT state, not raw escape sequences or event retention.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Conditions inspect native state and explicit reports, never inferred screen content.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum Condition {
     /// A literal substring of the current viewport's plain text.
     VisibleText(String),
@@ -39,6 +52,50 @@ pub enum Condition {
     RevisionChanged(u64),
     /// Ghostty reports that the terminal is at a shell prompt.
     Prompt,
+    All(Vec<Condition>),
+    Any(Vec<Condition>),
+    Not(Box<Condition>),
+    SignalRevisionChanged(u64),
+    ShellPhase(crate::ShellPhase),
+    CommandCompleted {
+        after_revision: u64,
+        exit_code: Option<i32>,
+    },
+    ProgramStatus {
+        id: String,
+        state: crate::ProgramState,
+    },
+    Context {
+        id: Option<String>,
+        kind: Option<crate::ExecutionContextKind>,
+    },
+    Mode {
+        mode: TerminalMode,
+        enabled: bool,
+    },
+    Geometry {
+        columns: u32,
+        rows: u32,
+    },
+    /// The native hold is inactive, not merely past a presentation fail-safe.
+    SynchronizedOutputReleased,
+    /// Current-state predicate with a signal-revision freshness gate.
+    Fresh {
+        after_revision: u64,
+        condition: Box<Condition>,
+    },
+    /// An exact, retained signal transition. Lost history returns `SignalGap`.
+    SignalAfter {
+        after_revision: u64,
+        signal: SignalCondition,
+    },
+    /// Current reported state. Missing evidence remains unknown under negation.
+    SignalState(SignalCondition),
+    /// A retained session event. Lost history returns `EventGap`.
+    EventAfter {
+        cursor: u64,
+        kind: Option<String>,
+    },
 }
 
 /// A fresh snapshot captured only when a condition matches, or on explicit request.
@@ -50,6 +107,7 @@ pub struct Observation {
     pub intelligence: TerminalIntelligence,
     pub last_output_at: Option<Instant>,
     pub output_drained: bool,
+    pub synchronization: SynchronizationState,
 }
 
 impl Observation {
@@ -57,17 +115,18 @@ impl Observation {
     /// The owner must service pending output first when a drained snapshot is needed.
     pub fn capture(session: &Session) -> crate::Result<Self, Error> {
         let visible_text = session.read("viewport", "plain").map_err(Error::Session)?;
-        Ok(Self::with_text(session, visible_text))
+        Self::with_text(session, visible_text)
     }
 
-    fn with_text(session: &Session, visible_text: String) -> Self {
-        Self {
+    fn with_text(session: &Session, visible_text: String) -> crate::Result<Self, Error> {
+        Ok(Self {
             session: session.info(),
             visible_text,
             intelligence: session.intelligence(),
             last_output_at: session.last_output_at(),
             output_drained: session.output_drained(),
-        }
+            synchronization: session.synchronized_output().map_err(Error::Session)?,
+        })
     }
 }
 
@@ -94,12 +153,25 @@ pub enum Error {
     MissingSession(SessionId),
     Cancelled,
     TimedOut,
+    AlreadyCompleted,
     DeadlineOverflow,
     /// An encoded keyboard or mouse action cannot fit in one poll's byte budget.
     InputExceedsBudget {
         limit: usize,
     },
     Session(crate::Error),
+    StaleRevision {
+        expected: RevisionGuard,
+        actual: RevisionGuard,
+    },
+    SignalGap {
+        after_revision: u64,
+        oldest_revision: u64,
+    },
+    EventGap {
+        cursor: u64,
+        oldest_sequence: u64,
+    },
     Driver(crate::Error),
 }
 
@@ -109,12 +181,30 @@ impl fmt::Display for Error {
             Self::MissingSession(id) => write!(f, "session {id} is not scheduled"),
             Self::Cancelled => f.write_str("automation wait cancelled"),
             Self::TimedOut => f.write_str("automation wait timed out"),
+            Self::AlreadyCompleted => f.write_str("automation capture already completed"),
             Self::DeadlineOverflow => f.write_str("automation timeout exceeds the clock range"),
             Self::InputExceedsBudget { limit } => {
                 write!(f, "automation input exceeds the {limit}-byte poll budget")
             }
             Self::Session(error) => write!(f, "automation session error: {error}"),
             Self::Driver(error) => write!(f, "automation driver error: {error}"),
+            Self::StaleRevision { .. } => {
+                f.write_str("automation action rejected a stale revision")
+            }
+            Self::SignalGap {
+                after_revision,
+                oldest_revision,
+            } => write!(
+                f,
+                "signal history gap after {after_revision}; oldest is {oldest_revision}"
+            ),
+            Self::EventGap {
+                cursor,
+                oldest_sequence,
+            } => write!(
+                f,
+                "event history gap after {cursor}; oldest is {oldest_sequence}"
+            ),
         }
     }
 }
@@ -132,6 +222,8 @@ struct InputBoundary {
     started: Instant,
     prompt_revision: u64,
     revision: u64,
+    signal_revision: u64,
+    event_cursor: u64,
     visible_text: Option<String>,
 }
 

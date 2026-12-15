@@ -38,7 +38,7 @@ fn mouse_motion_follows_native_cell_and_pixel_protocols() {
     })
     .unwrap();
     session.feed(b"\x1b[?1003h\x1b[?1006h").unwrap();
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     assert!(libghostty_vt::offscreen::mouse_motion_tracking(&session.terminal).unwrap());
     assert_eq!(
         encoded_mouse(&mut session, "move", "none", 0, 0.1),
@@ -73,7 +73,7 @@ fn mouse_motion_follows_native_cell_and_pixel_protocols() {
     );
     // Mode bits can retain ANY_MOUSE when a later button-mode request takes effect.
     session.feed(b"\x1b[?1003h\x1b[?1002h\x1b[?1006h").unwrap();
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     assert!(!libghostty_vt::offscreen::mouse_motion_tracking(&session.terminal).unwrap());
     assert!(encoded_mouse(&mut session, "move", "none", 0, 0.1).is_empty());
     assert_eq!(
@@ -89,7 +89,7 @@ fn mouse_motion_follows_native_cell_and_pixel_protocols() {
         b"\x1b[<0;2;1m"
     );
     session.feed(b"\x1b[?1003h").unwrap();
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(feature = "native-offscreen")]
     assert!(libghostty_vt::offscreen::mouse_motion_tracking(&session.terminal).unwrap());
     assert_eq!(
         encoded_mouse(&mut session, "move", "none", 0, 0.1),
