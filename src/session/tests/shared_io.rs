@@ -24,22 +24,10 @@ impl io::Read for HeldInput {
 
 #[test]
 fn stalled_submissions_and_full_queues_do_not_block_another_pty() {
-    #[cfg(feature = "transport-experiment")]
-    {
-        use crate::transport_experiment::{Backend::*, with_backend};
-        for backend in [
-            Dedicated,
-            Mio,
-            Integrated,
-            SharedSupervisor,
-            Sharded,
-            Unified,
-        ] {
-            with_backend(backend, check_stalled_producers);
-        }
+    use crate::transport_experiment::{Backend::*, with_backend};
+    for backend in [Dedicated, Integrated, PollSharded, Sharded] {
+        with_backend(backend, check_stalled_producers);
     }
-    #[cfg(not(feature = "transport-experiment"))]
-    check_stalled_producers();
 }
 
 fn check_stalled_producers() {
@@ -123,6 +111,14 @@ fn check_stalled_producers() {
             .unwrap();
     }
     assert_eq!(peer.info().exit_code, Some(0));
+    // Closing a full session must not wait for its stalled input producer.
+    drop(blocked.pop().unwrap());
+    let (release, closed) = producers.pop().unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        closed.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
     for (resume, producer) in producers {
         resume.send(()).unwrap();
         producer.join().unwrap().unwrap();
@@ -142,19 +138,11 @@ fn check_stalled_producers() {
     }
 }
 
-#[cfg(feature = "transport-experiment")]
 #[test]
 fn child_exit_and_pty_eof_are_independent_even_at_capacity() {
     use crate::transport_experiment::{Backend::*, with_backend};
     use std::io::Write;
-    for backend in [
-        Dedicated,
-        Mio,
-        Integrated,
-        SharedSupervisor,
-        Sharded,
-        Unified,
-    ] {
+    for backend in [Dedicated, Integrated, PollSharded, Sharded] {
         for exit_first in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("gate");

@@ -1,7 +1,7 @@
-//! Real PTY transport comparison: `pty_scale <backend> <count>`.
+//! Real PTY transport comparison: `pty_scale <backend> <count> [shards]`.
 //! One flat numeric JSON record; CPU and resources exclude child processes.
-//! Backend IDs: dedicated=0, mio=1, integrated=2, shared-supervisor=3,
-//! sharded=4, unified=5. Keep 64 KiB bursts, 12 probe rounds, four NUL
+//! Backend IDs: dedicated=0, integrated=2, poll-sharded=4, sharded=6.
+//! Keep 64 KiB bursts, 12 probe rounds, four NUL
 //! throughput rounds, and a 100 ms idle window comparable to the old benchmark.
 #[path = "pty_scale/metrics.rs"]
 mod metrics;
@@ -23,17 +23,10 @@ use workload::{Pending, Request};
 fn backend(name: &str) -> Result<(Backend, u32)> {
     Ok(match name {
         "dedicated" => (Backend::Dedicated, 0),
-        "mio" => (Backend::Mio, 1),
         "integrated" => (Backend::Integrated, 2),
-        "shared-supervisor" => (Backend::SharedSupervisor, 3),
-        "sharded" => (Backend::Sharded, 4),
-        "unified" => (Backend::Unified, 5),
-        _ => {
-            return Err(
-                "unknown backend: dedicated, mio, integrated, shared-supervisor, sharded, unified"
-                    .into(),
-            );
-        }
+        "poll-sharded" => (Backend::PollSharded, 4),
+        "sharded" => (Backend::Sharded, 6),
+        _ => return Err("expected dedicated, integrated, poll-sharded or sharded".into()),
     })
 }
 
@@ -229,10 +222,27 @@ fn main() -> Result<()> {
         .ok_or("missing session count")?
         .parse::<usize>()
         .map_err(|_| "invalid session count")?;
-    if count == 0 || args.next().is_some() {
-        return Err("usage: pty_scale <backend> <positive count>".into());
+    let limit = args
+        .next()
+        .map(|n| n.parse::<usize>().map_err(|_| "invalid shard count"))
+        .transpose()?;
+    if count == 0
+        || args.next().is_some()
+        || limit.is_some_and(|n| {
+            !(1..=64).contains(&n) || !matches!(backend, Backend::Sharded | Backend::PollSharded)
+        })
+    {
+        return Err(
+            "usage: pty_scale <backend> <positive count> [shards: 1..64 for sharded backends]"
+                .into(),
+        );
     }
-    let result = benchmark(backend, backend_id, count);
-    transport_experiment::report_timing();
-    result?.print()
+    let run = || benchmark(backend, backend_id, count);
+    let mut result = match limit {
+        Some(n) => transport_experiment::with_shard_limit(n, run),
+        None => run(),
+    }?;
+    result.number("shard_limit", limit.unwrap_or(0) as f64);
+    result.number("cpus", std::thread::available_parallelism()?.get() as f64);
+    result.print()
 }

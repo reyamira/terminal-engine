@@ -122,7 +122,6 @@ impl Shared {
             if let Ok(queue) = self.queue.try_lock() {
                 let _ = queue.spool.set_len(0);
             }
-            self.wake.notify();
         }
     }
 }
@@ -193,6 +192,8 @@ impl Input {
 
     pub(super) fn close(&self) {
         self.shared.close();
+        // Shutdown still needs a wake if the PTY already rejected writes.
+        self.shared.wake.notify();
     }
 }
 
@@ -202,6 +203,10 @@ pub(crate) struct Consumer {
 }
 
 impl Consumer {
+    pub(super) fn close(&self) {
+        self.shared.close();
+    }
+
     pub(super) fn fail(&mut self, error: io::Error) {
         *self
             .shared

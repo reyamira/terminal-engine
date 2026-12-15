@@ -29,8 +29,8 @@ The default build enables `pty`, `png` and `schema`. Disable defaults to select 
 | `recognition` | Adds content detection for text and terminal cells to `session`. |
 | `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |
 | `gpu-experiment` | Adds offscreen rendering to `png`. |
-| `shared-io` | Experimental Mio transport for all engine-owned PTYs. Enables `pty`. |
-| `transport-experiment` | Adds per-spawn selection of six owned-PTY backends and optional Mio stage timings. |
+| `shared-io` | Selects adaptive kernel-backed sharding for owned PTYs. Enables `transport-experiment`. |
+| `transport-experiment` | Adds scoped transport and shard selection. Enables `pty`. |
 
 ### Capture and playback
 
@@ -203,21 +203,25 @@ and honor each `gpu_deadline`, even while hidden. `View::set_gpu_font` and
 `set_gpu_appearance` affect presentation only. The session owns the terminal
 grid and PTY size. Scrolling, selection and search stay local to each view.
 
-The default PTY transport dedicates one I/O thread per session. Use
-`shared-io` only when thread count matters more than latency or throughput.
-It shares a process-wide dispatcher and two service threads. Both transports
-keep one process supervisor per PTY. Wake callbacks must not block. Two
-blocked callbacks can stall every shared session. Cargo unifies features,
-so `--all-features` also selects this transport.
+The default transport uses a dedicated I/O thread and supervisor per PTY.
+`shared-io` selects experimental direct Mio readiness instead. Each shard
+handles both I/O and process supervision. Wake callbacks must not block:
+one blocked callback stalls the whole shard. Cargo unifies features, so
+`--all-features` also selects this transport.
 
 With `transport-experiment`, wrap synchronous spawns in
-`transport_experiment::with_backend(Backend::Integrated, || ...)`. The
-selection is thread-local and does not change existing sessions. Run each
-benchmark in a fresh process. Choose `dedicated`, `mio`, `integrated` (one
-combined worker per PTY), `shared-supervisor` (dedicated I/O), `sharded`
-(four combined poll groups) or `unified` (one combined group). Set
-`TERMINAL_ENGINE_MIO_TIMING=1` for a separate instrumented `mio` run.
-Compare uninstrumented runs for latency and throughput.
+`transport_experiment::with_backend(Backend::Integrated, || ...)`. Selection
+is thread-local and does not move existing sessions. `integrated` combines
+supervision and I/O on one thread per PTY. Compare `sharded` (persistent
+kernel registration) against `poll-sharded` (descriptor scanning) in fresh
+processes. Both grow the shard limit by one per 16 active PTYs, capped
+at available parallelism or four, whichever is smaller. Workers start on demand.
+Use `with_shard_limit` to override placement for new sessions (1–64).
+
+For example, run `pty_scale sharded 128 4` with four shards or omit the last
+argument for adaptive placement. A limit of one runs a unified reactor.
+The old `mio` dispatcher, `shared-supervisor` and separate `unified` options
+are no longer available. The benchmark records zero for an unspecified limit.
 
 `pty_scale` reports one JSON line per Linux run. It measures batched startup,
 idle CPU over 100 ms, one interactive peer, concurrent probes, one busy peer,

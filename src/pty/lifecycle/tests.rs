@@ -24,9 +24,8 @@ fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {
         for backend in [
             None,
             Some(Backend::Integrated),
-            Some(Backend::SharedSupervisor),
+            Some(Backend::PollSharded),
             Some(Backend::Sharded),
-            Some(Backend::Unified),
         ] {
             scope.spawn(move || assert_foreground_shutdown(backend));
         }

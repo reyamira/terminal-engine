@@ -208,10 +208,7 @@ fn spawn_command(
     #[cfg(feature = "transport-experiment")]
     let backend = transport_experiment::current();
     #[cfg(feature = "transport-experiment")]
-    if matches!(
-        backend,
-        Backend::Integrated | Backend::Sharded | Backend::Unified
-    ) {
+    if backend != Backend::Dedicated {
         let process = lifecycle::Process::new(
             child,
             monitor,
@@ -221,32 +218,15 @@ fn spawn_command(
             pty.output.clone(),
         );
         let io = (io_master, writes, pty.output.clone());
-        pty.io_worker = Some(Worker::Group(super::group::start(
-            process,
-            Some(io),
-            backend,
-        )?));
+        pty.io_worker = Some(Worker::Group(super::group::start(process, io, backend)?));
         return Ok(pty);
     }
     let io_stop = pty.stop.clone();
     let reads = pty.output.clone();
-    #[cfg(any(not(feature = "shared-io"), feature = "transport-experiment"))]
-    let dedicated = |master, writes, reads, stop| {
-        thread::Builder::new()
-            .name("terminal-engine-pty-io".into())
-            .spawn(move || super::worker::io_loop(master, writes, reads, stop))
-            .map(Worker::Thread)
-    };
-    #[cfg(feature = "transport-experiment")]
-    let io_start = if backend == Backend::Mio {
-        super::shared::start(io_master, writes, reads, io_stop).map(Worker::Mio)
-    } else {
-        dedicated(io_master, writes, reads, io_stop)
-    };
-    #[cfg(all(not(feature = "transport-experiment"), feature = "shared-io"))]
-    let io_start = super::shared::start(io_master, writes, reads, io_stop).map(Worker::Mio);
-    #[cfg(not(any(feature = "transport-experiment", feature = "shared-io")))]
-    let io_start = dedicated(io_master, writes, reads, io_stop);
+    let io_start = thread::Builder::new()
+        .name("terminal-engine-pty-io".into())
+        .spawn(move || super::worker::io_loop(io_master, writes, reads, io_stop))
+        .map(Worker::Thread);
     pty.io_worker = Some(match io_start {
         Ok(worker) => worker,
         Err(error) => {
@@ -260,19 +240,6 @@ fn spawn_command(
     let child_exit = pty.exit.clone();
     let child_shutdown = pty.shutdown.clone();
     let child_output = pty.output.clone();
-    #[cfg(feature = "transport-experiment")]
-    if backend == Backend::SharedSupervisor {
-        let process = lifecycle::Process::new(
-            child,
-            monitor,
-            monitor_master,
-            child_shutdown,
-            child_exit,
-            child_output,
-        );
-        pty.supervisor = Some(Worker::Group(super::group::start(process, None, backend)?));
-        return Ok(pty);
-    }
     let supervisor = thread::Builder::new()
         .name("terminal-engine-pty-supervisor".into())
         .spawn(move || {
@@ -286,7 +253,7 @@ fn spawn_command(
             );
         });
     pty.supervisor = Some(match supervisor {
-        Ok(worker) => Worker::Thread(worker),
+        Ok(worker) => worker,
         Err(error) => {
             pty.stop.store(true, Ordering::Release);
             pty.input.close();

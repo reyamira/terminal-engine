@@ -1,7 +1,7 @@
 use crate::ForegroundProcess;
 use std::{
     fs::File,
-    io,
+    io::Result as IoResult,
     path::Path,
     process::Command,
     rc::Rc,
@@ -15,13 +15,11 @@ use std::{
 #[cfg(feature = "transport-experiment")]
 mod group;
 pub(crate) mod input;
+mod io;
 mod lifecycle;
 mod notification;
 mod output;
-#[cfg(any(feature = "shared-io", feature = "transport-experiment"))]
-pub(crate) mod shared;
 mod spawn;
-#[cfg(any(not(feature = "shared-io"), feature = "transport-experiment"))]
 mod worker;
 pub use input::Input;
 use lifecycle::foreground_group;
@@ -29,8 +27,6 @@ use notification::Notification;
 
 enum Worker {
     Thread(thread::JoinHandle<()>),
-    #[cfg(any(feature = "shared-io", feature = "transport-experiment"))]
-    Mio(shared::Handle),
     #[cfg(feature = "transport-experiment")]
     Group(group::Handle),
 }
@@ -41,8 +37,6 @@ impl Worker {
             Self::Thread(worker) => {
                 let _ = worker.join();
             }
-            #[cfg(any(feature = "shared-io", feature = "transport-experiment"))]
-            Self::Mio(worker) => worker.join(),
             #[cfg(feature = "transport-experiment")]
             Self::Group(worker) => worker.join(),
         }
@@ -57,7 +51,7 @@ pub struct Pty {
     pub pid: u32,
     master: Rc<File>,
     io_worker: Option<Worker>,
-    supervisor: Option<Worker>,
+    supervisor: Option<thread::JoinHandle<()>>,
     shutdown: Arc<Notification>,
     _resources: Option<crate::shell::Resources>,
 }
@@ -88,7 +82,7 @@ impl Pty {
         shell_integration: bool,
         token: Option<&str>,
         identity: &crate::TerminalIdentity,
-    ) -> io::Result<Self> {
+    ) -> IoResult<Self> {
         spawn::spawn(shell, cwd, size, shell_integration, token, identity)
     }
 
@@ -97,7 +91,7 @@ impl Pty {
         command: Command,
         size: crate::PtySize,
         identity: &crate::TerminalIdentity,
-    ) -> io::Result<Self> {
+    ) -> IoResult<Self> {
         spawn::command(command, size, identity)
     }
 
@@ -107,7 +101,7 @@ impl Pty {
         size: crate::PtySize,
         token: Option<&str>,
         identity: &crate::TerminalIdentity,
-    ) -> io::Result<Self> {
+    ) -> IoResult<Self> {
         spawn::resume(program, size, token, identity)
     }
 
@@ -117,7 +111,7 @@ impl Pty {
         _size: crate::PtySize,
         _token: Option<&str>,
         identity: &crate::TerminalIdentity,
-    ) -> io::Result<Self> {
+    ) -> IoResult<Self> {
         spawn::resume(_program, _size, _token, identity)
     }
 
@@ -188,7 +182,7 @@ impl Pty {
         self.output.wake();
     }
 
-    pub fn resize(&self, columns: u16, rows: u16, width: u16, height: u16) -> io::Result<()> {
+    pub fn resize(&self, columns: u16, rows: u16, width: u16, height: u16) -> IoResult<()> {
         rustix::termios::tcsetwinsize(
             self.master.as_ref(),
             rustix::termios::Winsize {
@@ -208,7 +202,7 @@ impl Drop for Pty {
         self.input.close();
         self.shutdown.notify();
         if let Some(supervisor) = self.supervisor.take() {
-            supervisor.join();
+            let _ = supervisor.join();
         }
         if let Some(io_worker) = self.io_worker.take() {
             io_worker.join();
