@@ -10,3 +10,4 @@ publish = false
 base64 = "0.22"
 terminal-engine = { path = "../../..", default-features = false, features = ["headless"] }
 tiny-skia = "0.12"
+qwertty-term-sprite = "0.4"

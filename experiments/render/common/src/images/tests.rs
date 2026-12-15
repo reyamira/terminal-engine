@@ -1,0 +1,194 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use terminal_engine::{SelectionInput, Session, SessionOptions, Theme};
+
+fn session() -> Session {
+    let mut session = Session::replay(SessionOptions {
+        columns: 4,
+        rows: 3,
+        cell_width: 4,
+        cell_height: 4,
+        shell_integration: false,
+        ..Default::default()
+    })
+    .unwrap();
+    session
+        .set_theme(&Theme {
+            background: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    session
+}
+
+fn transmit(session: &mut Session, parameters: &str, pixels: &[u8]) {
+    session
+        .feed(format!("\x1b_G{parameters},q=2;{}\x1b\\", STANDARD.encode(pixels)).as_bytes())
+        .unwrap();
+}
+
+fn pixel(pixmap: &Option<Pixmap>, x: u32, y: u32) -> [u8; 4] {
+    let pixmap = pixmap.as_ref().unwrap();
+    let index = (y as usize * pixmap.width() as usize + x as usize) * 4;
+    pixmap.data()[index..index + 4].try_into().unwrap()
+}
+
+#[test]
+fn native_rgb_crop_offsets_and_viewport_clipping() {
+    let mut session = session();
+    transmit(
+        &mut session,
+        "a=t,f=24,i=7,s=3,v=2",
+        &[
+            255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 0, 255, 255, 255, 0, 255,
+        ],
+    );
+    session
+        .feed(b"\x1b[1;2H\x1b_Ga=p,i=7,x=1,y=0,w=2,h=2,X=1,Y=2,z=-1,q=2\x1b\\")
+        .unwrap();
+    let mut view = session.view().unwrap();
+    let mut layers = Layers::default();
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    let p = &view.frame().unwrap().placements[0];
+    assert_eq!((p.column, p.row, p.offset_x, p.offset_y), (1, 0, 1, 2));
+    assert_eq!(
+        (p.source_x, p.source_y, p.source_width, p.source_height),
+        (1, 0, 2, 2)
+    );
+    assert_eq!(pixel(&layers.under, 5, 2), [0, 255, 0, 255]);
+    assert_eq!(pixel(&layers.under, 6, 2), [0, 0, 255, 255]);
+    assert_eq!(pixel(&layers.under, 5, 3), [0, 255, 255, 255]);
+    assert_eq!(pixel(&layers.under, 4, 2), [0, 0, 0, 255]);
+    // A negative viewport row keeps the lower half of the original source mapping.
+    session
+        .feed(b"\x1b[1;1H\x1b_Ga=p,i=7,p=2,c=1,r=2,z=-1,q=2\x1b\\\x1b[3;1H\n")
+        .unwrap();
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    assert!(view.frame().unwrap().placements.iter().any(|p| p.row < 0));
+    assert_eq!(pixel(&layers.under, 0, 0), [255, 255, 0, 255]);
+}
+
+#[test]
+fn layers_preserve_background_selection_alpha_and_z_order() {
+    let mut session = session();
+    session
+        .feed(b"\x1b[1;1H\x1b[48;2;0;255;0m \x1b[0m")
+        .unwrap();
+    session.feed(b"\x1b[1;1H").unwrap();
+    transmit(
+        &mut session,
+        "a=T,f=24,i=1,s=1,v=1,c=4,r=1,z=-1073741825",
+        &[255, 0, 0],
+    );
+    session.feed(b"\x1b[1;3H").unwrap();
+    transmit(
+        &mut session,
+        "a=T,f=32,i=2,s=1,v=1,c=1,r=1,z=-1",
+        &[0, 0, 255, 128],
+    );
+    session.feed(b"\x1b[1;4H").unwrap();
+    transmit(
+        &mut session,
+        "a=T,f=32,i=4,s=1,v=1,c=1,r=1,z=2",
+        &[0, 255, 0, 128],
+    );
+    session.feed(b"\x1b[1;4H").unwrap();
+    transmit(
+        &mut session,
+        "a=T,f=32,i=3,s=1,v=1,c=1,r=1,z=1",
+        &[255, 0, 0, 128],
+    );
+    let mut view = session.view().unwrap();
+    view.select(SelectionInput {
+        kind: "range".into(),
+        column: 1,
+        row: 0,
+        end_column: Some(1),
+        end_row: Some(0),
+        rectangle: false,
+    })
+    .unwrap();
+    let mut layers = Layers::default();
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    assert_eq!(pixel(&layers.under, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel(&layers.under, 4, 0), [0x36, 0x4f, 0x73, 255]);
+    assert_eq!(pixel(&layers.under, 8, 0), [127, 0, 128, 255]);
+    assert_eq!(pixel(&layers.under, 12, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&layers.over, 12, 0), [64, 128, 0, 192]);
+    assert_eq!(pixel(&layers.over, 0, 0), [0, 0, 0, 0]);
+    let allocation = layers.under.as_ref().unwrap().data().as_ptr();
+    assert!(!layers.update(&mut view, 4, 4).unwrap());
+    session.feed(b"\x1b[3;1Htext").unwrap();
+    assert!(!layers.update(&mut view, 4, 4).unwrap());
+    assert_eq!(layers.under.as_ref().unwrap().data().as_ptr(), allocation);
+    view.clear_selection().unwrap();
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    assert_eq!(pixel(&layers.under, 4, 0), [255, 0, 0, 255]);
+}
+
+#[test]
+fn image_replacement_deletion_and_view_rebinding_invalidate_layers() {
+    let mut session = session();
+    transmit(&mut session, "a=T,f=32,i=9,s=1,v=1,z=-1", &[255, 0, 0, 255]);
+    let mut view = session.view().unwrap();
+    let mut layers = Layers::default();
+    layers.update(&mut view, 4, 4).unwrap();
+    let old_storage = view.frame().unwrap().image_storage_generation;
+    transmit(&mut session, "a=t,f=32,i=9,s=1,v=1", &[0, 0, 255, 255]);
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    assert_ne!(view.frame().unwrap().image_storage_generation, old_storage);
+    assert!(layers.under.is_none() && layers.over.is_none());
+    session
+        .feed(b"\x1b[1;1H\x1b_Ga=p,i=9,z=-1,q=2\x1b\\")
+        .unwrap();
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    assert_eq!(pixel(&layers.under, 0, 0), [0, 0, 255, 255]);
+    session.feed(b"\x1b_Ga=d,d=A,q=2\x1b\\").unwrap();
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    assert!(layers.under.is_none() && layers.over.is_none());
+    assert!(!layers.update(&mut view, 4, 4).unwrap());
+    let mut other = self::session();
+    transmit(&mut other, "a=T,f=24,i=9,s=1,v=1,z=-1", &[0, 255, 0]);
+    view.bind(&other).unwrap();
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    assert_eq!(pixel(&layers.under, 0, 0), [0, 255, 0, 255]);
+}
+
+#[test]
+fn failed_layer_allocation_does_not_publish_cache_identity() {
+    let mut session = session();
+    transmit(&mut session, "a=T,f=32,i=1,s=1,v=1,z=1", &[255, 0, 0, 255]);
+    let mut view = session.view().unwrap();
+    let mut layers = Layers::default();
+    layers.update(&mut view, 4, 4).unwrap();
+    session.feed(b"\x1b[1;1H").unwrap();
+    transmit(&mut session, "a=T,f=32,i=2,s=1,v=1,z=2", &[0, 0, 255, 255]);
+    // tiny-skia rejects dimensions above i32::MAX without allocating.
+    assert!(layers.update(&mut view, 0x2000_0000, 4).is_err());
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    assert_eq!(pixel(&layers.under, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(pixel(&layers.over, 0, 0), [0, 0, 255, 255]);
+}
+
+#[test]
+fn actual_animation_deadline_updates_native_generation_and_pixels() {
+    let mut session = session();
+    session
+        .feed(
+            b"\x1b_Ga=T,f=32,i=1,s=1,v=1,z=-1,q=2;/wAA/w==\x1b\\\
+        \x1b_Ga=f,f=32,i=1,s=1,v=1,z=60,q=2;AAD//w==\x1b\\\
+        \x1b_Ga=a,i=1,r=1,z=25,q=2\x1b\\\
+        \x1b_Ga=a,i=1,s=3,q=2\x1b\\",
+        )
+        .unwrap();
+    let mut view = session.view().unwrap();
+    let mut layers = Layers::default();
+    layers.update(&mut view, 4, 4).unwrap();
+    let generation = view.frame().unwrap().placements[0].generation;
+    assert_eq!(pixel(&layers.under, 0, 0), [255, 0, 0, 255]);
+    let deadline = view.next_deadline().expect("native animation deadline");
+    std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    assert!(layers.update(&mut view, 4, 4).unwrap());
+    assert_ne!(view.frame().unwrap().placements[0].generation, generation);
+    assert_eq!(pixel(&layers.under, 0, 0), [0, 0, 255, 255]);
+}

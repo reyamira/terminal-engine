@@ -1,6 +1,12 @@
-use render_common::{Result, measure};
-use render_sugarloaf::SugarloafRenderer;
+use render_common::{Result, finalist};
+use render_sugarloaf::SharedResources;
 
 fn main() -> Result<()> {
-    measure(|gpu| SugarloafRenderer::new(gpu, 800, 528))
+    let mut resources = None;
+    finalist(move |gpu, width, height| {
+        if resources.is_none() {
+            resources = Some(SharedResources::new()?);
+        }
+        resources.as_ref().unwrap().renderer(gpu, width, height)
+    })
 }

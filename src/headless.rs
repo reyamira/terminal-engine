@@ -181,9 +181,7 @@ impl Renderer {
     pub fn render_view(&self, view: &mut View) -> Result<Screenshot> {
         let scene = svg::scene(view.frame()?, &self.options)?;
         self.finish(scene, |id| {
-            view.with_terminal(|terminal| {
-                crate::images::with_resource(terminal, id, |image| self.image(image))?
-            })
+            view.with_image(id, |image| self.image(image))?
         })
     }
 

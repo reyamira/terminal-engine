@@ -56,7 +56,9 @@ fn main() {
             entry.read_to_string(&mut source).unwrap();
             let source = source.replace("use crate::context::webgpu::WgpuContext;\n", "")
                 .replace("pub fn new(ctx: &WgpuContext<'_>, cols: u32, rows: u32) -> Self {\n        let device = ctx.device.clone();\n        let queue = ctx.queue.clone();", "pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, cols: u32, rows: u32) -> Self {")
-                .replace("ctx.format", "format");
+                .replace("ctx.format", "format")
+                .replace("        self.queue\n            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));", "        self.prepare(uniforms);")
+                .replace("    pub fn render_bg(\n", "    pub fn prepare(&self, uniforms: &GridUniforms) {\n        self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));\n    }\n\n    pub fn render_bg(\n");
             assert!(!source.contains("WgpuContext"));
             fs::write(destination, source).unwrap();
         } else {

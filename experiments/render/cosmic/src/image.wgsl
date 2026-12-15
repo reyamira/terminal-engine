@@ -10,5 +10,6 @@ struct VertexOutput {
 }
 
 @fragment fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return textureLoad(image, min(vec2<i32>(input.uv * 2.0), vec2<i32>(1)), 0);
+    let size = vec2<i32>(textureDimensions(image));
+    return textureLoad(image, clamp(vec2<i32>(input.uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1)), 0);
 }

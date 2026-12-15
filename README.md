@@ -216,6 +216,24 @@ Ghostty, Vello, Sugarloaf and cosmic-text. Run `bash experiments/render/compare.
 with the native build environment configured. It writes images and measurements
 under `target/render-comparison`. The experimental crates are not engine features.
 
+Run `bash experiments/render/compare.sh --scale` for the cosmic-text and
+Sugarloaf finalists. Install FantasqueSansM Nerd Font Mono for comparable
+ligatures. Font fallback depends on the installed fonts. The harness checks
+CPU and Vulkan output, including layered
+Kitty images, then measures eight active sessions, scrolling, alternate-screen
+updates and a 3840 × 2156 repaint. Each renderer owns a separate target.
+The harness checks retained output against a fresh render. Batch time includes
+all active panes. Draw time ends at submission; total time includes RGBA readback.
+Linux DRM memory counters, when available, are separate from process RSS.
+
+For the native EGL and DMA-BUF interoperability probe, run
+`EGL_PLATFORM=surfaceless cargo run --no-default-features --features headless,gpu-experiment --example render_interop`
+on a supported Linux GPU. A native texture lease is not a portable DMA-BUF.
+For import into a separate Vulkan device, use
+`cargo run --release --locked --manifest-path experiments/render/interop/Cargo.toml -- /dev/dri/renderD128 80 24 32`.
+Choose the same render node for producer and consumer. Both probes use
+Ghostty's export pool. They do not export ordinary WGPU textures.
+
 ### Commands, observations and updates
 
 Shell integration emits OSC 133 markers. `Session::command_history()` borrows up to 256 commands and 256 primary prompts. Command IDs are session-local. `last_failure()` uses only explicit nonzero exit codes. `duration()` requires both start and end markers. Replay timing measures delivery, not the original process. Use `Intelligence::apply_at` for externally timed events.

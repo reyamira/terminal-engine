@@ -99,7 +99,7 @@ impl View {
         self.source
     }
 
-    #[cfg(any(feature = "accessibility", feature = "headless"))]
+    #[cfg(feature = "accessibility")]
     pub(crate) fn with_terminal<R>(
         &self,
         visitor: impl FnOnce(&libghostty_vt::Terminal<'_, '_>) -> Result<R>,
@@ -285,6 +285,19 @@ impl View {
                     .map_err(crate::Error::from)
             },
         )
+    }
+
+    /// Borrow native Kitty pixels from this observer's active screen.
+    /// Call `frame` first to advance animation and obtain current placement generations.
+    /// The visitor cannot retain pixels beyond the native graphics borrow.
+    pub fn with_image<R>(
+        &self,
+        id: u32,
+        visitor: impl FnOnce(crate::ImageResource<'_>) -> R,
+    ) -> Result<R> {
+        let replica = self.replica.borrow();
+        replica.check()?;
+        crate::images::with_resource(&replica.terminal, id, visitor)
     }
 
     pub fn frame(&mut self) -> Result<&Frame> {

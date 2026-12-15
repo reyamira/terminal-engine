@@ -2,6 +2,11 @@
 use std::{fmt::Write, time::Instant};
 use terminal_engine::{Frame, SelectionInput, Session, SessionOptions, Theme, View};
 
+pub mod grid;
+pub mod images;
+mod workloads;
+pub use tiny_skia;
+
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 528;
@@ -57,6 +62,9 @@ fn fixture((cell_width, cell_height): (u32, u32)) -> Result<(Session, View)> {
     screen.push_str(
         "\x1b[7;4Hcafé  e\u{301}   Ελληνικά   日本語   한글   🦀   \u{e0b0}   \u{f120}   end",
     );
+    screen.push_str(
+        "\x1b[8;4H\x1b[4:2mdouble\x1b[0m   \x1b[4:3mcurly\x1b[0m   \x1b[4:4mdotted\x1b[0m   \x1b[4:5mdashed\x1b[0m   ffi != =>   سلام",
+    );
     screen.push_str("\x1b[9;4H┌─────────────────────────────┐  \x1b[48;2;125;211;252m      \x1b[48;2;167;139;250m      \x1b[48;2;74;222;128m      \x1b[48;2;251;191;36m      \x1b[0m\x1b[10;4H│ terminal view  /  80 × 24   │\x1b[11;4H└─────────────────────────────┘");
     screen.push_str("\x1b[13;4HSelection belongs to this view only.");
     for row in 15..=20 {
@@ -101,9 +109,53 @@ fn memory(label: &str) {
             println!("{label} {line}");
         }
     }
+    // One DRM client can have several duplicated fds. These driver counters
+    // are separate from process RSS; never add them to host memory.
+    let Ok(entries) = std::fs::read_dir("/proc/self/fdinfo") else {
+        return;
+    };
+    let mut clients = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let Ok(info) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let field = |key| {
+            info.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .map(str::trim)
+        };
+        let (Some(device), Some(id)) = (field("drm-pdev:"), field("drm-client-id:")) else {
+            continue;
+        };
+        if clients.insert((device.to_owned(), id.to_owned())) {
+            for key in ["drm-memory-vram:", "drm-resident-vram:", "drm-memory-gtt:"] {
+                if let Some(value) = field(key) {
+                    println!("{label} {device} client={id} {key} {value}");
+                }
+            }
+        }
+    }
+}
+
+/// Finalists reuse a resource pool across independent renderers. Each call
+/// requests the physical target size, not the character grid dimensions.
+pub fn finalist<R: ViewRenderer>(mut make: impl FnMut(bool, u32, u32) -> Result<R>) -> Result<()> {
+    let (gpu, output) = arguments()?;
+    if output == "scale" {
+        return workloads::scale(gpu, make);
+    }
+    if output == "fidelity" {
+        return workloads::fidelity(make(gpu, WIDTH, HEIGHT)?);
+    }
+    benchmark(gpu, output, || make(gpu, WIDTH, HEIGHT))
 }
 
 pub fn measure<R: ViewRenderer>(make: impl Fn(bool) -> Result<R>) -> Result<()> {
+    let (gpu, output) = arguments()?;
+    benchmark(gpu, output, || make(gpu))
+}
+
+fn arguments() -> Result<(bool, String)> {
     let mut args = std::env::args().skip(1);
     let gpu = match args.next().as_deref() {
         Some("gpu") => true,
@@ -111,11 +163,19 @@ pub fn measure<R: ViewRenderer>(make: impl Fn(bool) -> Result<R>) -> Result<()> 
         _ => return Err("expected cpu|gpu output.png".into()),
     };
     let output = args.next().ok_or("missing output path")?;
+    Ok((gpu, output))
+}
+
+fn benchmark<R: ViewRenderer>(
+    gpu: bool,
+    output: String,
+    mut make: impl FnMut() -> Result<R>,
+) -> Result<()> {
     let start = Instant::now();
-    let mut renderer = make(gpu)?;
+    let mut renderer = make()?;
     let init = elapsed(start);
     let (cw, ch) = renderer.cell_size();
-    println!("cell={cw}x{ch}");
+    println!("gpu={gpu} cell={cw}x{ch}");
     let (mut session, mut view) = fixture((cw, ch))?;
     let start = Instant::now();
     renderer.draw_view(&mut view)?;
@@ -206,7 +266,7 @@ pub fn measure<R: ViewRenderer>(make: impl Fn(bool) -> Result<R>) -> Result<()> 
     memory("single");
     let mut peers = Vec::new();
     for _ in 0..3 {
-        let mut peer = make(gpu)?;
+        let mut peer = make()?;
         let (session, mut view) = fixture((cw, ch))?;
         peer.draw_view(&mut view)?;
         if peer.read()?.as_slice() != bitmap.data() {

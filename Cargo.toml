@@ -81,5 +81,9 @@ name = "gpu"
 required-features = ["gpu-experiment"]
 
 [[example]]
+name = "render_interop"
+required-features = ["headless", "gpu-experiment"]
+
+[[example]]
 name = "pty_scale"
 required-features = ["transport-experiment"]
