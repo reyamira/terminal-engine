@@ -369,6 +369,34 @@ Use the same physical GPU and a trusted peer. The
 [interop guide](crates/native/render-interop/README.md) covers ownership, queue
 serialization and the `vulkan_process`, `vulkan_export` and `vulkan_ghostty` examples.
 
+### Portable display behavior
+
+Use `headless::Target` or `wgpu_renderer::GpuRenderer` for retained updates.
+Both draw the session's preedit text without sending it to the PTY. After a
+render, use `ime_rect()` for the candidate window. Coordinates include padding
+and use physical pixels from the top left. The host owns OS text input.
+Live sessions and independent views use their own search matches. Selection
+takes precedence. Detached frames have no live search index or image storage.
+
+Report focus with `set_focused` and visibility with `set_cursor_visible`.
+On terminal activity or `next_deadline()`, render again. DEC mode 2026 holds
+the previous image until release or a one-second timeout. A first held frame
+has a blank background. Rendering does not stop VT input or frame capture.
+For managed views, supply active hold sources even when hidden at expiry.
+
+Set `RenderOptions::appearance` for opacity, contrast, faint text and
+cell-relative highlight colors. Screenshots and `RgbaImage` use straight alpha.
+Native WGPU textures and raw `Readback` use premultiplied sRGB code values.
+Kitty placement compositing runs on the GPU for WGPU, including scaled crops.
+`RenderOptions::background_image` takes host-provided RGBA pixels for either
+backend. The background covers the viewport, not the surrounding padding.
+
+Only use trusted application code with `GpuRenderer::set_postprocess_shaders`.
+Never pass WGSL from terminal output. Each `PostprocessShader` defines
+`fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32>`. Supply time
+with `set_postprocess_time` and schedule frames in the host. Active effects
+redraw the entire target. Pass an empty shader slice to disable them.
+
 ### Shader compatibility
 
 The engine uses the glyphon 0.12 library sources in `crates/vendor/glyphon`.

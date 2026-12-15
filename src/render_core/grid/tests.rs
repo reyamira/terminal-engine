@@ -276,3 +276,31 @@ fn tiny_cells_and_unsupported_text_keep_the_callback_contract() {
         |_, _, _, _, _, _| panic!("zero height")
     ));
 }
+
+#[test]
+fn cursor_cache_respects_thickness_and_height() {
+    use super::sprite_rectangles;
+    use qwertty_term_sprite::Sprite;
+
+    let raster = |metrics: &Metrics| {
+        let mut pixels = vec![0u8; (metrics.cell_width * metrics.cell_height) as usize];
+        sprite_rectangles(Sprite::CursorBar, metrics, |x, y, w, h, alpha| {
+            for row in y..y + h {
+                for column in x..x + w {
+                    pixels[(row * metrics.cell_width + column) as usize] = alpha;
+                }
+            }
+        });
+        pixels
+    };
+    let mut metrics = Metrics::simple(10, 24);
+    metrics.cursor_thickness = 1;
+    let thin = raster(&metrics);
+    metrics.cursor_thickness = 3;
+    let thick = raster(&metrics);
+    assert_ne!(thin, thick);
+    metrics.cursor_height = 12;
+    let short = raster(&metrics);
+    assert_ne!(thick, short);
+    assert_eq!(short, raster(&metrics));
+}

@@ -42,8 +42,12 @@ use std::{
 };
 
 pub(crate) fn temporary_file() -> io::Result<std::fs::File> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let file = tempfile::tempfile()?;
+    // Unix exposes a link count. On Windows tempfile opens with exclusive
+    // sharing and delete-on-close instead of unlinking an open file.
+    #[cfg(unix)]
     if file.metadata()?.nlink() != 0 {
         return Err(io::Error::other("terminal spool file is not anonymous"));
     }
@@ -86,8 +90,8 @@ pub struct Session {
     output_revision: u64,
     #[cfg(feature = "automation")]
     last_output: Option<Instant>,
-    #[cfg(feature = "gpu-experiment")]
-    gpu_activity: u64,
+    #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
+    pub(crate) gpu_activity: u64,
     title: String,
     cwd: Option<String>,
     scrollback_rows: u32,
@@ -101,6 +105,24 @@ pub struct Session {
 impl Session {
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    #[cfg(feature = "render-core")]
+    pub(crate) fn render_sync_metadata(
+        &mut self,
+    ) -> Result<crate::render_core::sync::SyncMetadata> {
+        self.refresh()?;
+        crate::render_core::sync::SyncMetadata::native(&self.terminal)
+    }
+
+    #[cfg(feature = "render-core")]
+    pub(crate) fn release_render_sync(&mut self) -> Result<()> {
+        self.terminal
+            .set_mode(libghostty_vt::mode::Mode::SYNC_OUTPUT, false)?;
+        self.force_frame = true;
+        self.changed();
+        self.refresh()?;
+        Ok(())
     }
 
     #[cfg(feature = "accessibility")]
@@ -169,7 +191,7 @@ impl Session {
         self.pending = true;
         // Kitty animation ticks change the frame revision, not input/output
         // activity. They must not keep postponing cursor blink deadlines.
-        #[cfg(feature = "gpu-experiment")]
+        #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
         {
             self.gpu_activity = self.gpu_activity.wrapping_add(1);
         }

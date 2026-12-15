@@ -168,6 +168,18 @@ impl Session {
     ) -> Result<R> {
         images::with_resource(&self.terminal, id, visitor)
     }
+
+    #[cfg(feature = "render-core")]
+    pub(crate) fn with_render_search<T>(
+        &mut self,
+        read: impl FnOnce(
+            &libghostty_vt::Terminal<'_, '_>,
+            &mut libghostty_vt::search::Search<'_>,
+            &mut libghostty_vt::search::MatchBuffer,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        read(&self.terminal, &mut self.search, &mut self.match_buffer)
+    }
 }
 
 #[cfg(feature = "gpu-experiment")]

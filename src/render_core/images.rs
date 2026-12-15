@@ -1,5 +1,5 @@
 //! Borrow native Kitty pixels and composite viewport-sized image layers.
-use super::{RenderOptions, Source};
+use super::{RenderOptions, Source, ime::ImeState, search::SearchHighlights};
 use crate::{Error, ErrorKind, Frame, FrameIdentity, ImagePlacement, ImageResource, Result};
 use tiny_skia::{Color, Pixmap};
 
@@ -11,9 +11,10 @@ struct Background {
     row: u32,
     columns: u32,
     color: u32,
+    opacity: u8,
 }
 
-/// Viewport layers; backends add padding. `under` is opaque sRGB.
+/// Viewport layers; backends add padding. `under` uses premultiplied sRGB code values.
 /// `over` stores sRGB-encoded premultiplied-linear RGB and linear alpha.
 /// Its bytes are not tiny-skia premultiplied code values; only read its data.
 #[derive(Default)]
@@ -35,14 +36,37 @@ pub(crate) struct Layers {
     order: Vec<usize>,
     backgrounds: Vec<Background>,
     scratch: Vec<Background>,
+    base_generation: u64,
+    base_present: bool,
+    background_opacity: u8,
 }
 
 impl Layers {
     /// Capture before text rendering; blend `over` after text. Reuse unchanged pixels.
+    #[cfg(test)]
     pub(crate) fn update(
         &mut self,
         source: &mut Source<'_>,
         options: &RenderOptions,
+    ) -> Result<bool> {
+        self.update_with_context(
+            source,
+            options,
+            None,
+            0,
+            &SearchHighlights::default(),
+            &ImeState::default(),
+        )
+    }
+
+    pub(crate) fn update_with_context(
+        &mut self,
+        source: &mut Source<'_>,
+        options: &RenderOptions,
+        base: Option<&Pixmap>,
+        base_generation: u64,
+        search: &SearchHighlights,
+        ime: &ImeState,
     ) -> Result<bool> {
         let binding = source.identity();
         let has_resources = !matches!(source, Source::Frame(_));
@@ -52,21 +76,8 @@ impl Layers {
         let (cell_width, cell_height) = (options.cell_width, options.cell_height);
         let size = (frame.columns * cell_width, frame.rows * cell_height);
         let same_source = binding.is_some() && self.binding == binding;
-        if same_source
-            && self.revision == Some(frame.revision)
-            && self.cell_size == (cell_width, cell_height)
-            && self.size == size
-            && self.storage == frame.image_storage_generation
-            && self.screen == frame.image_screen
-            && self.placements_generation == frame.image_placements_generation
-            && self.selection_background == options.selection_background
-            && self.image_limit == options.max_pixels
-            && self.byte_limit == options.max_svg_bytes
-        {
-            return Ok(false);
-        }
         let revision = frame.revision;
-        if frame.placements.is_empty() {
+        if frame.placements.is_empty() && base.is_none() {
             let changed = self.under.take().is_some() | self.over.take().is_some();
             self.placements.clear();
             self.order.clear();
@@ -83,7 +94,7 @@ impl Layers {
             self.byte_limit = options.max_svg_bytes;
             return Ok(changed);
         }
-        if !has_resources {
+        if !has_resources && !frame.placements.is_empty() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "frame image rendering requires a session or view",
@@ -100,7 +111,12 @@ impl Layers {
                 ));
             }
         }
-        backgrounds(frame, options.selection_background, &mut self.scratch);
+        if base.is_some_and(|base| (base.width(), base.height()) != size) {
+            return Err(Error::data(
+                "terminal background image dimensions do not match viewport",
+            ));
+        }
+        backgrounds(frame, options, search, ime, &mut self.scratch);
         let images_changed = !same_source
             || self.size != size
             || self.cell_size != (cell_width, cell_height)
@@ -108,7 +124,10 @@ impl Layers {
             || self.storage != frame.image_storage_generation
             || self.image_limit != options.max_pixels
             || self.byte_limit != options.max_svg_bytes
-            || self.placements != frame.placements;
+            || self.placements != frame.placements
+            || self.base_present != base.is_some()
+            || self.base_generation != base_generation
+            || self.background_opacity != options.appearance.background_alpha();
         let backgrounds_changed =
             self.background != frame.background || self.backgrounds != self.scratch;
         if !images_changed && !backgrounds_changed {
@@ -123,7 +142,7 @@ impl Layers {
             self.placements.clone_from(&frame.placements);
             self.order.clear();
             self.order.extend(0..self.placements.len());
-            self.order.sort_unstable_by_key(|&i| {
+            self.order.sort_by_key(|&i| {
                 let p = &self.placements[i];
                 (p.z, p.image_id)
             });
@@ -134,12 +153,16 @@ impl Layers {
         self.placements_generation = frame.image_placements_generation;
         std::mem::swap(&mut self.backgrounds, &mut self.scratch);
         let under = pixmap(&mut self.under, size)?;
-        under.fill(Color::from_rgba8(
-            (self.background >> 16) as u8,
-            (self.background >> 8) as u8,
-            self.background as u8,
-            255,
-        ));
+        if let Some(base) = base {
+            under.data_mut().copy_from_slice(base.data());
+        } else {
+            under.fill(Color::from_rgba8(
+                (self.background >> 16) as u8,
+                (self.background >> 8) as u8,
+                self.background as u8,
+                options.appearance.background_alpha(),
+            ));
+        }
         if self.placements.iter().any(|p| p.layer == "above_text") {
             let over = pixmap(&mut self.over, size)?;
             if images_changed {
@@ -178,6 +201,9 @@ impl Layers {
         self.cell_size = (cell_width, cell_height);
         self.size = size;
         self.selection_background = options.selection_background;
+        self.base_present = base.is_some();
+        self.base_generation = base_generation;
+        self.background_opacity = options.appearance.background_alpha();
         Ok(true)
     }
 }
@@ -197,33 +223,45 @@ fn pixmap(target: &mut Option<Pixmap>, (width, height): (u32, u32)) -> Result<&m
     Ok(target.as_mut().unwrap())
 }
 
-fn backgrounds(frame: &Frame, selection_background: u32, output: &mut Vec<Background>) {
+fn backgrounds(
+    frame: &Frame,
+    options: &RenderOptions,
+    search: &SearchHighlights,
+    ime: &ImeState,
+    output: &mut Vec<Background>,
+) {
     output.clear();
-    for row in &frame.lines {
-        if row.viewport_y < 0 || row.viewport_y as u32 >= frame.rows {
-            continue;
-        }
-        for (column, cell) in row.cells.iter().take(frame.columns as usize).enumerate() {
-            let color = if cell.selected {
-                selection_background
+    for y in 0..frame.rows {
+        let cells = frame
+            .lines
+            .get(y as usize)
+            .filter(|row| row.viewport_y == y as i32)
+            .or_else(|| frame.lines.iter().find(|row| row.viewport_y == y as i32))
+            .map_or(&[][..], |row| row.cells.as_slice());
+        for (column, cell) in ime.cells(cells, frame.columns, y) {
+            let highlight = if ime.covers(column as u32, y) {
+                None
             } else {
-                cell.bg
+                search.at(column as u32, y)
             };
-            if color == frame.background && !cell.selected {
+            let (_, color, _, opacity) = options.cell_colors(cell, highlight, frame.background);
+            if opacity == 0 {
                 continue;
             }
             if let Some(last) = output.last_mut()
-                && last.row == row.viewport_y as u32
+                && last.row == y
                 && last.column + last.columns == column as u32
                 && last.color == color
+                && last.opacity == opacity
             {
                 last.columns += 1;
             } else {
                 output.push(Background {
                     column: column as u32,
-                    row: row.viewport_y as u32,
+                    row: y,
                     columns: 1,
                     color,
+                    opacity,
                 });
             }
         }
@@ -231,20 +269,26 @@ fn backgrounds(frame: &Frame, selection_background: u32, output: &mut Vec<Backgr
 }
 
 fn fill_background(target: &mut Pixmap, bg: &Background, cw: u32, ch: u32) {
-    let stride = target.width() as usize * 4;
-    let color = [
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(
         (bg.color >> 16) as u8,
         (bg.color >> 8) as u8,
         bg.color as u8,
-        255,
-    ];
-    for y in bg.row * ch..(bg.row + 1) * ch {
-        let start = y as usize * stride + (bg.column * cw) as usize * 4;
-        let end = start + (bg.columns * cw) as usize * 4;
-        for pixel in target.data_mut()[start..end].chunks_exact_mut(4) {
-            pixel.copy_from_slice(&color);
-        }
-    }
+        bg.opacity,
+    );
+    paint.anti_alias = false;
+    target.fill_rect(
+        tiny_skia::Rect::from_xywh(
+            (bg.column * cw) as f32,
+            (bg.row * ch) as f32,
+            (bg.columns * cw) as f32,
+            ch as f32,
+        )
+        .unwrap(),
+        &paint,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 fn composite(
@@ -255,33 +299,7 @@ fn composite(
     ch: u32,
     options: &RenderOptions,
 ) -> Result<()> {
-    let channels = match image.format {
-        "rgb" => 3,
-        "rgba" => 4,
-        _ => {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "unsupported terminal image format",
-            ));
-        }
-    };
-    let pixels = u64::from(image.width) * u64::from(image.height);
-    if image.width == 0 || image.height == 0 {
-        return Err(Error::data("terminal image dimensions must be nonzero"));
-    }
-    if pixels > options.max_pixels {
-        return Err(Error::new(
-            ErrorKind::LimitExceeded,
-            "terminal image exceeds pixel limit",
-        ));
-    }
-    let expected = pixels
-        .checked_mul(channels as u64)
-        .and_then(|n| usize::try_from(n).ok());
-    if expected != Some(image.pixels.len()) {
-        return Err(Error::data("invalid terminal image pixel length"));
-    }
-    options.check_bytes(0, image.pixels.len())?;
+    let channels = validate_image(image, options)?;
     if p.width == 0 || p.height == 0 || p.source_width == 0 || p.source_height == 0 {
         return Ok(());
     }
@@ -296,7 +314,8 @@ fn composite(
         .saturating_add(i64::from(p.height))
         .clamp(0, i64::from(target.height()));
     let stride = target.width() as usize * 4;
-    let sampler = sampling::Sampler::new(image.pixels, image.width, image.height, channels);
+    let sampler = sampling::Sampler::new(image.pixels, image.width, image.height, channels)
+        .with_code_target(p.layer != "above_text");
     let unscaled = p.source_width == p.width && p.source_height == p.height;
     let data = target.data_mut();
     for y in y0..y1 {
@@ -317,6 +336,39 @@ fn composite(
         }
     }
     Ok(())
+}
+
+/// Validate borrowed source bytes before either backend reads or uploads them.
+pub(crate) fn validate_image(image: &ImageResource<'_>, options: &RenderOptions) -> Result<usize> {
+    let channels = match image.format {
+        "rgb" => 3,
+        "rgba" => 4,
+        _ => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "unsupported terminal image format",
+            ));
+        }
+    };
+    let pixels = u64::from(image.width) * u64::from(image.height);
+    if image.width == 0 || image.height == 0 {
+        return Err(Error::data("terminal image dimensions must be nonzero"));
+    }
+    if pixels > options.max_pixels {
+        return Err(Error::new(
+            ErrorKind::LimitExceeded,
+            "terminal image exceeds pixel limit",
+        ));
+    }
+    if pixels
+        .checked_mul(channels as u64)
+        .and_then(|n| usize::try_from(n).ok())
+        != Some(image.pixels.len())
+    {
+        return Err(Error::data("invalid terminal image pixel length"));
+    }
+    options.check_bytes(0, image.pixels.len())?;
+    Ok(channels)
 }
 
 #[cfg(test)]

@@ -1,3 +1,7 @@
+use super::{
+    CursorRenderState, background::BackgroundLayer, cursor::CursorPolicy, ime::ImeState,
+    search::SearchHighlights, sync::SynchronizedOutput,
+};
 use super::{RenderOptions, SharedText, Source, TextResources, images::Layers};
 use crate::{
     Cursor, Error, ErrorKind, Frame, FrameCell, FrameDeltaCursor, FrameIdentity, FrameRowDelta,
@@ -19,6 +23,7 @@ pub(crate) struct Text {
     pub y: f32,
     pub width: f32,
     pub color: u32,
+    pub opacity: u8,
 }
 #[derive(Default)]
 pub(crate) struct Row {
@@ -54,6 +59,11 @@ pub(crate) struct Scene {
     pub dirty: Vec<usize>,
     pub background: u32,
     pub layers: Layers,
+    pub(crate) background_layer: BackgroundLayer,
+    pub(crate) cursor_policy: CursorPolicy,
+    pub(crate) ime: ImeState,
+    pub(crate) sync: SynchronizedOutput,
+    search: SearchHighlights,
     pub layers_changed: bool,
     cursor: Option<CursorState>,
     delta: FrameDeltaCursor,
@@ -74,6 +84,11 @@ impl Scene {
             dirty: Vec::new(),
             background: 0,
             layers: Layers::default(),
+            background_layer: Default::default(),
+            cursor_policy: Default::default(),
+            ime: Default::default(),
+            sync: Default::default(),
+            search: Default::default(),
             layers_changed: false,
             cursor: None,
             delta: FrameDeltaCursor::default(),
@@ -91,15 +106,42 @@ impl Scene {
         self.checked_input = None;
     }
 
+    pub fn hold(&mut self, source: &mut Source<'_>) -> Result<bool> {
+        if self.sync.update(source)? {
+            self.dirty.clear();
+            self.layers_changed = false;
+            return Ok(true);
+        }
+        if self.sync.take_released() {
+            self.invalidate();
+        }
+        Ok(false)
+    }
+
+    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.sync
+            .next_deadline()
+            .or_else(|| self.cursor_policy.next_deadline())
+    }
+
+    #[cfg(any(feature = "headless", test))]
     pub fn update(&mut self, mut source: Source<'_>) -> Result<()> {
-        let result = self.capture(&mut source);
+        self.update_layers(&mut source, None)
+    }
+
+    pub fn update_layers(
+        &mut self,
+        source: &mut Source<'_>,
+        gpu_changed: Option<bool>,
+    ) -> Result<()> {
+        let result = self.capture(source, gpu_changed);
         if result.is_err() {
             self.invalidate();
         }
         result
     }
 
-    fn capture(&mut self, source: &mut Source<'_>) -> Result<()> {
+    fn capture(&mut self, source: &mut Source<'_>, gpu_changed: Option<bool>) -> Result<()> {
         let identity = source.identity();
         let detached = identity.is_none();
         let (width, height, mut budget) = {
@@ -125,12 +167,44 @@ impl Scene {
         let resized = self.width != width || self.height != height;
         self.width = width;
         self.height = height;
-        self.layers_changed = self.layers.update(source, &self.options)?;
-        let count;
+        let search_changed = self.search.update(source)?;
+        let activity = source.cursor_activity();
+        let frame = source.frame()?;
+        let count = frame.rows as usize;
+        self.dirty_rows.resize(count, false);
+        self.dirty_rows.fill(false);
+        self.ime
+            .update(frame, &mut self.dirty_rows, &self.options)?;
+        let padding = self.options.padding * 2;
+        self.background_layer.update(
+            self.options.background_image.as_ref(),
+            width - padding,
+            height - padding,
+            frame.background,
+            self.options.appearance.background_opacity as f32,
+            &self.options,
+        )?;
+        let cursor_changed = self.cursor_policy.update(
+            &frame.cursor,
+            self.ime.active(),
+            activity,
+            std::time::Instant::now(),
+            self.options.show_cursor
+                && frame.cursor.row < frame.rows
+                && frame.cursor.column < frame.columns,
+        );
+        self.layers_changed = match gpu_changed {
+            Some(changed) => changed,
+            None => self.layers.update_with_context(
+                source,
+                &self.options,
+                self.background_layer.pixels.as_ref(),
+                self.background_layer.generation,
+                &self.search,
+                &self.ime,
+            )?,
+        };
         if let Some(delta) = source.delta(&mut self.delta)? {
-            count = delta.metadata.rows as usize;
-            self.dirty_rows.resize(count, false);
-            self.dirty_rows.fill(false);
             let dirty = &mut self.dirty_rows;
             if !self.initialized
                 || resized
@@ -141,7 +215,8 @@ impl Scene {
                 dirty.fill(true);
             }
             let cursor = CursorState::from(delta.metadata.cursor);
-            if self.options.show_cursor && self.cursor.as_ref() != Some(&cursor) {
+            if self.options.show_cursor && (cursor_changed || self.cursor.as_ref() != Some(&cursor))
+            {
                 if let Some(previous) = &self.cursor {
                     if let Some(row) = dirty.get_mut(previous.1 as usize) {
                         *row = true;
@@ -166,11 +241,12 @@ impl Scene {
             self.cursor = Some(cursor);
         } else {
             let frame = source.frame()?;
-            count = frame.rows as usize;
-            self.dirty_rows.resize(count, true);
             self.dirty_rows.fill(true);
             self.background = frame.background;
             self.cursor = Some(CursorState::from(&frame.cursor));
+        }
+        if search_changed {
+            self.search.mark_dirty(&mut self.dirty_rows);
         }
         self.rows.resize_with(count, Row::default);
         self.rows.truncate(count);
@@ -191,24 +267,26 @@ impl Scene {
                 row.decorations.clear();
                 row.text.clear();
                 row.cursor = None;
-                if let Some(line) = frame
+                let cells = frame
                     .lines
                     .get(y)
                     .filter(|line| line.viewport_y == y as i32)
                     .or_else(|| frame.lines.iter().find(|line| line.viewport_y == y as i32))
-                {
-                    build_row(
-                        row,
-                        &line.cells,
-                        frame.columns,
-                        y as u32,
-                        frame.background,
-                        &frame.cursor,
-                        &mut resources,
-                        &self.options,
-                        &mut budget,
-                    )?;
-                }
+                    .map_or(&[][..], |line| line.cells.as_slice());
+                build_row(
+                    row,
+                    cells,
+                    frame.columns,
+                    y as u32,
+                    frame.background,
+                    &frame.cursor,
+                    self.cursor_policy.render_state(),
+                    &self.ime,
+                    &self.search,
+                    &mut resources,
+                    &self.options,
+                    &mut budget,
+                )?;
             }
         }
         self.initialized = true;
@@ -244,10 +322,11 @@ fn check_frame(frame: &Frame, options: &RenderOptions) -> Result<usize> {
             )?;
         }
     }
+    super::ime::check_preedit(&frame.preedit, options, &mut bytes)?;
     Ok(bytes)
 }
 
-fn push_rectangle(
+pub(crate) fn push_rectangle(
     target: &mut Vec<Rectangle>,
     rectangle: Rectangle,
     options: &RenderOptions,
@@ -267,6 +346,9 @@ fn build_row(
     y: u32,
     background: u32,
     cursor: &Cursor,
+    cursor_state: CursorRenderState,
+    ime: &ImeState,
+    search: &SearchHighlights,
     resources: &mut TextResources,
     options: &RenderOptions,
     budget: &mut usize,
@@ -275,20 +357,28 @@ fn build_row(
     let ch = options.cell_height as f32;
     let cy = y as f32 * ch;
     let cursor_column = cursor.column.saturating_sub(u32::from(cursor.wide_tail));
-    let cursor_here =
-        options.show_cursor && cursor.visible && cursor.row == y && cursor_column < columns;
-    let block = cursor_here && !matches!(cursor.style, "bar" | "underline" | "hollow");
+    let cursor_here = options.show_cursor
+        && cursor_state.shape.is_some()
+        && cursor.row == y
+        && cursor_column < columns;
+    let block = cursor_here && cursor_state.is_block();
+    let (cursor_fill, cursor_text) = cursor_state.colors(
+        cursor,
+        cells.get(cursor_column as usize),
+        background,
+        options,
+    );
     let mut run = String::new();
     let mut anchors = Vec::new();
     let mut run_start = 0;
     let mut run_end = 0;
-    let mut style = (false, false, 0);
+    let mut style = (false, false, 0, 255);
     let flush = |row: &mut Row,
                  run: &mut String,
                  anchors: &mut Vec<(usize, usize)>,
                  start: usize,
                  end: usize,
-                 style: (bool, bool, u32),
+                 style: (bool, bool, u32, u8),
                  resources: &mut TextResources| {
         if !run.is_empty() && !run.trim().is_empty() {
             anchors.push((run.len(), end - start));
@@ -298,16 +388,24 @@ fn build_row(
                 y: cy,
                 width: (end - start) as f32 * cw,
                 color: style.2,
+                opacity: style.3,
             });
         }
         run.clear();
         anchors.clear();
     };
-    for (column, cell) in cells.iter().take(columns as usize).enumerate() {
+    for (column, cell) in ime.cells(cells, columns, y) {
         let x = column as f32 * cw;
         let span = u32::from(cell.width).min(columns - column as u32);
+        let span = ime.clip_span(column as u32, span, y);
+        let highlight = if ime.covers(column as u32, y) {
+            None
+        } else {
+            search.at(column as u32, y)
+        };
+        let (fg, bg, fg_alpha, bg_alpha) = options.cell_colors(cell, highlight, background);
         let width = span as f32 * cw;
-        if cell.selected || cell.bg != background {
+        if bg_alpha != 0 {
             push_rectangle(
                 &mut row.backgrounds,
                 Rectangle {
@@ -315,12 +413,8 @@ fn build_row(
                     y: cy,
                     width: cw,
                     height: ch,
-                    color: if cell.selected {
-                        options.selection_background
-                    } else {
-                        cell.bg
-                    },
-                    opacity: 255,
+                    color: bg,
+                    opacity: bg_alpha,
                 },
                 options,
                 budget,
@@ -329,12 +423,10 @@ fn build_row(
         if cell.width == 0 {
             continue;
         }
-        let color = if block && column as u32 == cursor_column {
-            cell.bg
-        } else if cell.selected {
-            options.selection_foreground
+        let (color, opacity) = if block && column as u32 == cursor_column {
+            (cursor_text, 255)
         } else {
-            cell.fg
+            (fg, fg_alpha)
         };
         let skip = cell.image_placeholder || cell.invisible;
         let mut geometry_error = None;
@@ -345,7 +437,12 @@ fn build_row(
                 &cell.text,
                 cell.underline,
                 &grid_metrics,
-                |dx, dy, w, h, underline, opacity| {
+                |dx, dy, w, h, underline, coverage| {
+                    let (color, opacity) = if underline {
+                        options.decoration_color(cell, highlight, background, cell.underline_color)
+                    } else {
+                        (color, opacity)
+                    };
                     if geometry_error.is_none() {
                         geometry_error = push_rectangle(
                             &mut row.decorations,
@@ -354,12 +451,9 @@ fn build_row(
                                 y: cy + dy as f32,
                                 width: w as f32,
                                 height: h as f32,
-                                color: if underline {
-                                    cell.underline_color.unwrap_or(color)
-                                } else {
-                                    color
-                                },
-                                opacity,
+                                color,
+                                opacity: ((u16::from(coverage) * u16::from(opacity) + 127) / 255)
+                                    as u8,
                             },
                             options,
                             budget,
@@ -372,6 +466,11 @@ fn build_row(
             return Err(error);
         }
         if !skip {
+            let (color, opacity) = if cell.strikethrough || cell.overline {
+                options.decoration_color(cell, highlight, background, None)
+            } else {
+                (color, opacity)
+            };
             if cell.strikethrough {
                 push_rectangle(
                     &mut row.decorations,
@@ -381,7 +480,7 @@ fn build_row(
                         width,
                         height: grid_metrics.strikethrough_thickness as f32,
                         color,
-                        opacity: 255,
+                        opacity,
                     },
                     options,
                     budget,
@@ -396,15 +495,19 @@ fn build_row(
                         width,
                         height: grid_metrics.overline_thickness as f32,
                         color,
-                        opacity: 255,
+                        opacity,
                     },
                     options,
                     budget,
                 )?;
             }
         }
-        let next_style = (cell.bold, cell.italic, color);
-        if skip || grid || (!run.is_empty() && (next_style != style || column != run_end)) {
+        let next_style = (cell.bold, cell.italic, color, opacity);
+        if skip
+            || grid
+            || (!run.is_empty()
+                && (next_style != style || column != run_end || ime.break_run(column as u32, y)))
+        {
             flush(
                 row,
                 &mut run,
@@ -443,46 +546,8 @@ fn build_row(
             .get(cursor_column as usize)
             .map_or(1, |c| c.width.clamp(1, 2)) as u32;
         let x = cursor_column as f32 * cw;
-        let width = span.min(columns - cursor_column) as f32 * cw;
-        let color = cursor.color.unwrap_or(0xe0e6f0);
-        let mut rect = |dx, dy, w, h| {
-            push_rectangle(
-                &mut row.decorations,
-                Rectangle {
-                    x: x + dx,
-                    y: cy + dy,
-                    width: w,
-                    height: h,
-                    color,
-                    opacity: 255,
-                },
-                options,
-                budget,
-            )
-        };
-        match cursor.style {
-            "bar" => rect(0.0, 0.0, 2.0f32.min(width), ch)?,
-            "underline" => {
-                let h = 2.0f32.min(ch);
-                rect(0.0, ch - h, width, h)?;
-            }
-            "hollow" => {
-                rect(0.0, 0.0, width, 1.0)?;
-                rect(0.0, ch - 1.0, width, 1.0)?;
-                rect(0.0, 0.0, 1.0, ch)?;
-                rect(width - 1.0, 0.0, 1.0, ch)?;
-            }
-            _ => {
-                row.cursor = Some(Rectangle {
-                    x,
-                    y: cy,
-                    width,
-                    height: ch,
-                    color,
-                    opacity: 255,
-                })
-            }
-        }
+        let width = span.min(columns - cursor_column) * options.cell_width;
+        cursor_state.paint(row, x, cy, width, cursor_fill, resources, options, budget)?;
     }
     Ok(())
 }

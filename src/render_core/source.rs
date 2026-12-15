@@ -11,6 +11,14 @@ pub enum Source<'a> {
 }
 
 impl Source<'_> {
+    pub(crate) fn cursor_activity(&self) -> u64 {
+        match self {
+            Self::Session(session) => session.gpu_activity,
+            Self::View(view) => view.cursor_activity(),
+            Self::Frame(frame) => frame.revision,
+        }
+    }
+
     pub fn frame(&mut self) -> Result<&Frame> {
         match self {
             Self::Session(session) => session.frame(),
@@ -42,6 +50,39 @@ impl Source<'_> {
                 source: view.source_id(),
             }),
             Self::Frame(_) => None,
+        }
+    }
+
+    pub(crate) fn with_search<T>(
+        &mut self,
+        read: impl FnOnce(
+            &libghostty_vt::Terminal<'_, '_>,
+            &mut libghostty_vt::search::Search<'_>,
+            &mut libghostty_vt::search::MatchBuffer,
+        ) -> Result<T>,
+    ) -> Result<Option<T>> {
+        match self {
+            Self::Session(session) => session.with_render_search(read).map(Some),
+            Self::View(view) => view.with_render_search(read).map(Some),
+            Self::Frame(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn synchronized_output(&mut self) -> Result<super::sync::SyncMetadata> {
+        match self {
+            Self::Session(session) => session.render_sync_metadata(),
+            Self::View(view) => view.render_sync_metadata(),
+            Self::Frame(frame) => Ok(super::sync::SyncMetadata::detached(
+                frame.synchronized_output,
+            )),
+        }
+    }
+
+    pub(crate) fn release_synchronized_output(&mut self) -> Result<()> {
+        match self {
+            Self::Session(session) => session.release_render_sync(),
+            Self::View(view) => view.release_render_sync(),
+            Self::Frame(_) => Ok(()),
         }
     }
 

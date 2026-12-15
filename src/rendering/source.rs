@@ -21,12 +21,12 @@ impl<'a> From<&'a mut View> for RenderSource<'a> {
 }
 
 impl RenderSource<'_> {
-    pub(super) fn render_cpu(&mut self, renderer: &headless::Renderer) -> Result<RgbaImage> {
-        let screenshot = match self {
-            Self::Session(session) => renderer.render_session(session)?,
-            Self::View(view) => renderer.render_view(view)?,
+    pub(super) fn render_cpu(&mut self, target: &mut headless::Target) -> Result<RgbaImage> {
+        match self {
+            Self::Session(session) => target.render_session(session)?,
+            Self::View(view) => target.render_view(view)?,
         };
-        Ok(RgbaImage::from_cpu(screenshot))
+        Ok(RgbaImage::from_cpu(target.snapshot()))
     }
 
     #[cfg(feature = "render-gpu")]

@@ -108,6 +108,7 @@ impl Renderer {
             self.source = None;
         }
         self.portable = Some(portable);
+        self.cpu = None;
         self.backend = Backend::Gpu;
         self.fallback_reason = None;
         Ok(())

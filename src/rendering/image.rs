@@ -27,7 +27,8 @@ impl RgbaImage {
     }
 
     #[cfg(feature = "render-gpu")]
-    pub(super) fn from_portable(width: u32, height: u32, data: Vec<u8>) -> Self {
+    pub(super) fn from_portable(width: u32, height: u32, mut data: Vec<u8>) -> Self {
+        crate::render_core::straight_alpha(&mut data);
         Self {
             pixels: Pixels::Gpu {
                 width,

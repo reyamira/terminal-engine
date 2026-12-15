@@ -154,6 +154,7 @@ impl Renderer {
         self.frame.overscan_below = captured.below;
         let colors = snapshot.colors()?;
         self.frame.background = rgb(colors.background);
+        self.frame.foreground = rgb(colors.foreground);
         // Native dirty flags accumulate until a frame client consumes the rows.
         if capture.is_some() {
             let dirty_state = snapshot.dirty()?;
@@ -251,6 +252,8 @@ impl Renderer {
                     if style.inverse {
                         std::mem::swap(&mut fg, &mut bg);
                     }
+                    target.pre_faint_foreground = (style.faint || style.invisible).then(|| rgb(fg));
+                    target.background_explicit = !matches!(style.bg_color, StyleColor::None);
                     if style.faint {
                         fg = Rgb {
                             r: fg.r / 2,

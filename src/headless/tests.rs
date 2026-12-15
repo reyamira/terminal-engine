@@ -66,7 +66,7 @@ fn native_colors_selection_cursor_and_png_round_trip() {
     session.feed(b"\x1b[2;2H\x1b[2 q\x1b[?25h").unwrap();
     assert_eq!(
         pixel(&renderer.render_session(&mut session).unwrap(), 15, 25),
-        &[224, 230, 240, 255]
+        &[255, 255, 255, 255]
     );
 }
 

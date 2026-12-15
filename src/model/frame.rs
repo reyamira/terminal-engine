@@ -11,6 +11,8 @@ pub struct Frame {
     pub columns: u32,
     pub rows: u32,
     pub revision: u64,
+    /// Current terminal default foreground, before cell styling.
+    pub foreground: u32,
     pub background: u32,
     pub cursor: Cursor,
     pub synchronized_output: bool,
@@ -69,6 +71,13 @@ pub struct FrameCell {
     pub width: u8,
     pub fg: u32,
     pub bg: u32,
+    /// Post-inverse foreground before faint and invisible display conversion.
+    /// Renderers use this value with foreground alpha. Other consumers can
+    /// continue to use the final display RGB in `fg`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_faint_foreground: Option<u32>,
+    /// True when SGR supplies a background, including one equal to the default.
+    pub background_explicit: bool,
     pub bold: bool,
     pub italic: bool,
     pub underline: &'static str,

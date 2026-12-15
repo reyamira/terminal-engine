@@ -1,5 +1,5 @@
 use super::{GpuBatch, GpuRenderer, GpuResources, RenderOptions, Result, Source, invalid, wgpu};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 /// Stable identifier within one [`ManagedRenderer`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -63,7 +63,7 @@ struct Entry {
 ///
 /// The caller continues feeding/polling every Session, including suspended views.
 /// This type never owns, pauses, or polls sessions. Inactive sources are not read.
-/// Focus affects scheduling only; the caller owns terminal focus reporting.
+/// Focus controls cursor rendering; the caller owns terminal focus reporting.
 /// Visible renderers remain resident even when they exceed the budget. Pressure
 /// reports that excess instead of repeatedly evicting an actively displayed view.
 /// The budget includes estimated CPU cache bytes, not only GPU textures/buffers.
@@ -157,11 +157,24 @@ impl ManagedRenderer {
         if visibility.is_visible() && !entry.visibility.is_visible() {
             // The session may have changed or resized while no frames were read.
             if let Some(renderer) = &mut entry.renderer {
-                renderer.invalidate();
+                // Rebuild rows on resume, but keep the last pixels during a hold.
+                renderer.scene.invalidate();
             }
         }
         entry.visibility = visibility;
+        if let Some(renderer) = &mut entry.renderer {
+            renderer.set_focused(visibility == ViewVisibility::VisibleFocused);
+            renderer.set_cursor_visible(visibility.is_visible());
+        }
         Ok(self.evict_inactive(self.pressure()))
+    }
+
+    /// Earliest render wake among retained views, including output-hold expiry.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.renderer.as_ref()?.next_deadline())
+            .min()
     }
 
     pub fn set_budget(&mut self, budget_bytes: u64) -> Result<ManagedPressure> {
@@ -228,6 +241,8 @@ impl ManagedRenderer {
     /// directly for a single all-or-nothing submission.
     ///
     /// Inactive inputs do not capture frames, upload resources, or encode commands.
+    /// Supply retained hidden sources at their output-hold deadlines so the mode
+    /// can expire without a draw.
     /// Visible sources must occur at most once. Every identifier must be registered.
     /// A view restored after eviction receives a fresh full render of its latest source.
     pub fn render<'s>(
@@ -237,13 +252,22 @@ impl ManagedRenderer {
         // Keyed inputs let callers use sessions in any order while the batch holds
         // disjoint renderer borrows until submission.
         let mut pending = HashMap::new();
-        for (id, source) in sources {
+        for (id, mut source) in sources {
             let index = self
                 .entries
                 .binary_search_by_key(&id, |entry| entry.id)
                 .map_err(|_| invalid("unknown managed view"))?;
-            let entry = &self.entries[index];
-            if entry.visibility.is_visible() && pending.insert(id, source).is_some() {
+            let entry = &mut self.entries[index];
+            if !entry.visibility.is_visible() {
+                if let Some(renderer) = &mut entry.renderer
+                    && renderer.synchronized_output().active
+                    && renderer.scene.sync.same_source(&source)
+                {
+                    renderer.scene.hold(&mut source)?;
+                }
+                continue;
+            }
+            if pending.insert(id, source).is_some() {
                 return Err(invalid("duplicate managed view input"));
             }
         }
@@ -264,7 +288,10 @@ impl ManagedRenderer {
                 && pending.contains_key(&entry.id)
                 && entry.renderer.is_none()
             {
-                entry.renderer = Some(self.resources.renderer(entry.options.clone())?);
+                let mut renderer = self.resources.renderer(entry.options.clone())?;
+                renderer.set_focused(entry.visibility == ViewVisibility::VisibleFocused);
+                renderer.set_cursor_visible(entry.visibility.is_visible());
+                entry.renderer = Some(renderer);
                 restored_views += 1;
             }
         }
@@ -454,6 +481,7 @@ mod tests {
             1
         );
         let mut reference = resources.renderer(RenderOptions::default())?;
+        reference.set_focused(false);
         reference.render(&mut sessions[1])?;
         assert_eq!(
             pixels(managed.renderer(ids[1]).unwrap())?,

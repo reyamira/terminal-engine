@@ -70,7 +70,7 @@ pub struct Renderer {
     policy: RenderPolicy,
     options: RenderOptions,
     backend: Backend,
-    cpu: Option<headless::Renderer>,
+    cpu: Option<headless::Target>,
     fallback_reason: Option<Error>,
     #[cfg(feature = "render-gpu")]
     portable: Option<portable::State>,
@@ -253,7 +253,7 @@ impl Renderer {
                 Err(error) => return Err(error),
             }
         }
-        source.render_cpu(self.cpu.as_ref().expect("selected CPU"))
+        source.render_cpu(self.cpu.as_mut().expect("selected CPU"))
     }
 
     /// Render and encode PNG without writing a file.
@@ -308,15 +308,17 @@ impl Renderer {
 
     fn initialize_cpu(&mut self) -> Result<()> {
         if self.cpu.is_none() {
-            self.cpu = Some(headless::Renderer::new(self.options.cpu.clone()).map_err(
-                |error| match &self.fallback_reason {
-                    Some(gpu) => Error::new(
-                        error.kind(),
-                        format!("CPU fallback failed: {error}; GPU: {gpu}"),
-                    ),
-                    None => error,
-                },
-            )?);
+            self.cpu = Some(
+                headless::Renderer::new(self.options.cpu.clone())
+                    .map_err(|error| match &self.fallback_reason {
+                        Some(gpu) => Error::new(
+                            error.kind(),
+                            format!("CPU fallback failed: {error}; GPU: {gpu}"),
+                        ),
+                        None => error,
+                    })?
+                    .target(),
+            );
         }
         self.backend = Backend::Cpu;
         Ok(())

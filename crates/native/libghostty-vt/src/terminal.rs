@@ -58,6 +58,15 @@ pub struct Terminal<'alloc: 'cb, 'cb> {
     pub(crate) id: u64,
 }
 
+/// Native render-hold transitions, timed when the VT parser processes them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderHold {
+    /// Changes on each new hold, including holds separated within one write.
+    pub epoch: u64,
+    /// Monotonic start time; absent after a parser reset, resize, or release.
+    pub started: Option<std::time::Instant>,
+}
+
 impl<'alloc: 'cb, 'cb> Terminal<'alloc, 'cb> {
     /// Create a new terminal instance.
     ///
@@ -98,14 +107,35 @@ impl<'alloc: 'cb, 'cb> Terminal<'alloc, 'cb> {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let inner = Object::new(raw)?;
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Self {
+        let mut terminal = Self {
             inner,
             // The VTable keeps a copy of the id so the callback trampolines,
             // which only get the raw handle and the VTable, can give the
             // views they build the same id as this terminal.
             vtable: Box::into_raw(Box::new(VTable::new(id))),
             id,
-        })
+        };
+        terminal.on_render_hold(|_, _| {})?;
+        Ok(terminal)
+    }
+
+    /// Read parser-owned hold timing without stopping input or capture.
+    /// Read `Mode::SYNC_OUTPUT` separately for the current mode value.
+    pub fn render_hold(&self) -> RenderHold {
+        // SAFETY: The terminal owns this live VTable and access is thread-bound.
+        unsafe { (*self.vtable).render_hold }
+    }
+
+    pub(crate) fn record_render_hold(&self, held: bool) {
+        // SAFETY: This touches only the timing field, not the callback closure
+        // borrowed by the effect trampoline. Calls are synchronous and serialized.
+        let hold = unsafe { &mut (*self.vtable).render_hold };
+        if held {
+            hold.epoch = hold.epoch.wrapping_add(1);
+            hold.started = Some(std::time::Instant::now());
+        } else {
+            hold.started = None;
+        }
     }
 
     /// Write VT-encoded data to the terminal for processing.

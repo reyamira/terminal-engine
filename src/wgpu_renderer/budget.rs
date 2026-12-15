@@ -110,40 +110,34 @@ impl GpuRenderer {
                 .saturating_add(self.viewport.allocation_bytes()),
             cache_bytes: (self.vertices.capacity() * std::mem::size_of::<super::Vertex>()) as u64,
         };
-        if let Some(under) = &self.under {
-            usage.texture_bytes = usage.texture_bytes.saturating_add(texture_bytes(under));
-        }
-        if let Some(over) = &self.over {
-            usage.texture_bytes = usage
-                .texture_bytes
-                .saturating_add(texture_bytes(&over.texture));
-            if let Some(intermediate) = &over.intermediate {
-                usage.texture_bytes = usage
-                    .texture_bytes
-                    .saturating_add(texture_bytes(&intermediate.texture));
-            }
-        }
-        for layer in [&self.scene.layers.under, &self.scene.layers.over]
-            .into_iter()
-            .flatten()
-        {
-            usage.cache_bytes = usage.cache_bytes.saturating_add(layer.data().len() as u64);
-        }
+        let images = self.images.memory_usage();
+        let effects = self.effects.memory_usage();
+        usage.texture_bytes = usage
+            .texture_bytes
+            .saturating_add(images.texture_bytes)
+            .saturating_add(effects.texture_bytes);
+        usage.buffer_bytes = usage
+            .buffer_bytes
+            .saturating_add(images.buffer_bytes)
+            .saturating_add(effects.buffer_bytes);
+        usage.cache_bytes = usage
+            .cache_bytes
+            .saturating_add(images.cache_bytes)
+            .saturating_add(effects.cache_bytes);
         usage
     }
 
     /// Release image and geometry caches while preserving the output texture.
     ///
-    /// Submit previous commands first. The next update rebuilds image layers
-    /// from its source; trimming never changes the native image retention policy.
+    /// Submit previous commands first. The next update rebuilds native image
+    /// textures; trimming never changes the native image retention policy.
     pub fn trim_caches(&mut self) -> Result<()> {
         self.resources.ensure_unbatched()?;
         if let Some(error) = self.device_loss() {
             return Err(error);
         }
-        self.under = None;
-        self.over = None;
-        self.scene.layers = Default::default();
+        self.images.trim(&self.device);
+        self.effects.trim_caches();
         self.vertices = Vec::new();
         self.vertex_capacity = 256;
         self.vertex_buffer = Self::vertex_buffer(&self.device, self.vertex_capacity);

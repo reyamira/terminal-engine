@@ -37,6 +37,7 @@ pub struct FrameDeltaMetadata<'a> {
     pub columns: u32,
     pub rows: u32,
     pub revision: u64,
+    pub foreground: u32,
     pub background: u32,
     pub cursor: &'a Cursor,
     pub synchronized_output: bool,

@@ -5,6 +5,7 @@ pub(super) struct Sampler<'a> {
     width: usize,
     height: usize,
     channels: usize,
+    code_target: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -43,7 +44,13 @@ impl<'a> Sampler<'a> {
             width: width as usize,
             height: height as usize,
             channels,
+            code_target: false,
         }
+    }
+
+    pub(super) fn with_code_target(mut self, enabled: bool) -> Self {
+        self.code_target = enabled;
+        self
     }
 
     pub(super) fn x(&self, position: i64, source: u32, extent: u32, destination: u32) -> Axis {
@@ -64,6 +71,12 @@ impl<'a> Sampler<'a> {
         if alpha == 255 {
             target[..3].copy_from_slice(&self.pixels[offset..offset + 3]);
             target[3] = 255;
+        } else if alpha != 0 && self.code_target && target[3] != 255 {
+            blend_code(
+                self.pixels[offset..offset + 3].try_into().unwrap(),
+                alpha as f32 / 255.0,
+                target,
+            );
         } else if alpha != 0 {
             let opacity = alpha as f32 / 255.0;
             for channel in 0..3 {
@@ -97,6 +110,15 @@ impl<'a> Sampler<'a> {
         if alpha == 0.0 {
             return;
         }
+        if self.code_target && target[3] != 255 {
+            let linear = std::array::from_fn(|channel| {
+                interpolate(
+                    offsets.map(|offset| fast_srgb8::srgb8_to_f32(self.pixels[offset + channel])),
+                )
+            });
+            blend_linear_code(linear, alpha, target);
+            return;
+        }
         // tiny-skia filters premultiplied code values and decodes after sampling.
         // Neither operation matches an sRGBA GPU texture, so sample borrowed bytes here.
         for channel in 0..3 {
@@ -111,4 +133,37 @@ impl<'a> Sampler<'a> {
             .round()
             .clamp(0.0, 255.0) as u8;
     }
+}
+
+pub(super) fn blend_code(source: [u8; 3], alpha: f32, target: &mut [u8]) {
+    blend_linear_code(source.map(fast_srgb8::srgb8_to_f32), alpha, target);
+}
+
+fn blend_linear_code(source: [f32; 3], alpha: f32, target: &mut [u8]) {
+    let destination_alpha = f32::from(target[3]) / 255.0;
+    let output_alpha = alpha + destination_alpha * (1.0 - alpha);
+    if output_alpha == 0.0 {
+        return;
+    }
+    for channel in 0..3 {
+        let straight = if target[3] == 0 {
+            0.0
+        } else {
+            f32::from(target[channel]) / (255.0 * destination_alpha)
+        };
+        let destination = if straight <= 0.04045 {
+            straight / 12.92
+        } else {
+            ((straight + 0.055) / 1.055).powf(2.4)
+        };
+        let linear = (source[channel] * alpha + destination * destination_alpha * (1.0 - alpha))
+            / output_alpha;
+        let encoded = if linear <= 0.0031308 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        target[channel] = (encoded * 255.0 * output_alpha).round().clamp(0.0, 255.0) as u8;
+    }
+    target[3] = (255.0 * output_alpha).round() as u8;
 }

@@ -25,13 +25,31 @@ pub(super) struct Replica {
     pub(super) columns: u32,
     pub(super) rows: u32,
     pub(super) revision: u64,
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
     pub(super) gpu_activity: u64,
     pub(super) force_frame: bool,
     pub(super) shareable: bool,
     pub(super) row_stamps: Vec<u64>,
     cursor_defaults: CursorDefaults,
     error: Option<crate::Error>,
+}
+
+impl View {
+    #[cfg(feature = "render-core")]
+    pub(crate) fn with_render_search<T>(
+        &mut self,
+        read: impl FnOnce(&Terminal<'_, '_>, &mut Search<'_>, &mut MatchBuffer) -> Result<T>,
+    ) -> Result<T> {
+        let mut replica = self.replica.borrow_mut();
+        replica.check()?;
+        let Replica {
+            terminal,
+            search,
+            matches,
+            ..
+        } = &mut *replica;
+        read(terminal, search, matches)
+    }
 }
 
 impl Replica {
@@ -69,7 +87,7 @@ impl Replica {
             columns,
             rows,
             revision: 1,
-            #[cfg(feature = "gpu-experiment")]
+            #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
             gpu_activity: 1,
             force_frame: true,
             shareable: true,
@@ -88,7 +106,7 @@ impl Replica {
 
     pub(super) fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        #[cfg(feature = "gpu-experiment")]
+        #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
         {
             self.gpu_activity = self.gpu_activity.wrapping_add(1);
         }
@@ -289,7 +307,7 @@ impl View {
             replica.cursor_defaults,
         )?;
         replacement.revision = replica.revision;
-        #[cfg(feature = "gpu-experiment")]
+        #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
         {
             replacement.gpu_activity = replica.gpu_activity;
         }

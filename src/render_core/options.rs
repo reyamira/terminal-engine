@@ -14,6 +14,10 @@ pub struct RenderOptions {
     pub padding: u32,
     pub load_system_fonts: bool,
     pub font_files: Vec<PathBuf>,
+    pub appearance: super::Appearance,
+    pub background_image: Option<super::BackgroundImage>,
+    pub cursor_color: super::CellColor,
+    pub cursor_text_color: super::CellColor,
     pub selection_background: u32,
     pub selection_foreground: u32,
     pub show_cursor: bool,
@@ -37,6 +41,10 @@ impl Default for RenderOptions {
             padding: 24,
             load_system_fonts: true,
             font_files: Vec::new(),
+            appearance: Default::default(),
+            background_image: None,
+            cursor_color: super::CellColor::CellForeground,
+            cursor_text_color: super::CellColor::CellBackground,
             selection_background: 0x364f73,
             selection_foreground: 0xf4f7ff,
             show_cursor: true,
@@ -48,6 +56,7 @@ impl Default for RenderOptions {
 
 impl RenderOptions {
     pub(crate) fn validate(&self) -> Result<()> {
+        self.appearance.validate()?;
         if self.cell_width == 0
             || self.cell_height == 0
             || self.cell_width > 4096

@@ -17,7 +17,7 @@ struct Rectangle {
 
 #[derive(Default)]
 struct Cache {
-    glyphs: HashMap<(u32, [u32; 6]), Rc<[Rectangle]>>,
+    glyphs: HashMap<(u32, [i64; 12]), Rc<[Rectangle]>>,
     bytes: usize,
 }
 
@@ -78,6 +78,26 @@ pub fn rectangles(
     codepoint.is_some()
 }
 
+/// Emit one native-style cursor or decoration sprite through the shared cache.
+pub(crate) fn sprite_rectangles(
+    sprite: Sprite,
+    metrics: &Metrics,
+    mut emit: impl FnMut(u32, u32, u32, u32, u8),
+) {
+    if metrics.cell_width == 0 || metrics.cell_height == 0 {
+        return;
+    }
+    for rectangle in cached(sprite.codepoint(), metrics).iter() {
+        emit(
+            rectangle.x,
+            rectangle.y,
+            rectangle.width,
+            rectangle.height,
+            rectangle.coverage,
+        );
+    }
+}
+
 fn cached(codepoint: u32, metrics: &Metrics) -> Rc<[Rectangle]> {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -85,12 +105,18 @@ fn cached(codepoint: u32, metrics: &Metrics) -> Rc<[Rectangle]> {
         let key = (
             codepoint,
             [
-                width,
-                height,
-                metrics.cell_baseline,
-                metrics.underline_position,
-                metrics.underline_thickness,
-                metrics.box_thickness,
+                i64::from(width),
+                i64::from(height),
+                i64::from(metrics.cell_baseline),
+                i64::from(metrics.underline_position),
+                i64::from(metrics.underline_thickness),
+                i64::from(metrics.strikethrough_position),
+                i64::from(metrics.strikethrough_thickness),
+                i64::from(metrics.overline_position),
+                i64::from(metrics.overline_thickness),
+                i64::from(metrics.box_thickness),
+                i64::from(metrics.cursor_thickness),
+                i64::from(metrics.cursor_height),
             ],
         );
         if let Some(rectangles) = cache.glyphs.get(&key) {

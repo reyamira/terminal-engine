@@ -99,6 +99,33 @@ impl View {
         self.source
     }
 
+    #[cfg(feature = "render-core")]
+    pub(crate) fn cursor_activity(&self) -> u64 {
+        self.replica.borrow().gpu_activity
+    }
+
+    #[cfg(feature = "render-core")]
+    pub(crate) fn render_sync_metadata(
+        &mut self,
+    ) -> Result<crate::render_core::sync::SyncMetadata> {
+        let replica = self.replica.borrow();
+        replica.check()?;
+        crate::render_core::sync::SyncMetadata::native(&replica.terminal)
+    }
+
+    #[cfg(feature = "render-core")]
+    pub(crate) fn release_render_sync(&mut self) -> Result<()> {
+        let mut replica = self.replica.borrow_mut();
+        replica.check()?;
+        replica
+            .terminal
+            .set_mode(libghostty_vt::mode::Mode::SYNC_OUTPUT, false)?;
+        replica.force_frame = true;
+        replica.changed();
+        self.captured_revision = None;
+        Ok(())
+    }
+
     #[cfg(feature = "accessibility")]
     pub(crate) fn with_terminal<R>(
         &self,

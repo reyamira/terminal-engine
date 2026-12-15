@@ -108,6 +108,7 @@ impl FrameDeltaCursor {
                 columns: frame.columns,
                 rows: frame.rows,
                 revision: frame.revision,
+                foreground: frame.foreground,
                 background: frame.background,
                 cursor: &frame.cursor,
                 synchronized_output: frame.synchronized_output,

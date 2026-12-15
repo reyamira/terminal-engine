@@ -7,17 +7,23 @@
 mod batch;
 mod budget;
 mod damage;
+mod effects;
+mod images;
 mod managed;
 mod present;
 mod readback;
 mod resources;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-pub use crate::render_core::{RenderOptions, Source};
+pub use crate::render_core::{
+    Appearance, CellColor, CursorRenderState, CursorShape, ImeRect, RenderOptions, Source,
+    SynchronizedOutputState, background::*,
+};
 pub use batch::GpuBatch;
 pub use budget::GpuMemoryUsage;
 pub use damage::{PresentationDamageStats, PresentationReceipt, PresentationTarget};
+pub use effects::PostprocessShader;
 pub use managed::*;
 pub use readback::Readback;
 pub use resources::{DeviceLossNotifier, GpuResources};
@@ -53,31 +59,20 @@ pub struct GpuRenderer {
     queue: wgpu::Queue,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    image_view: Option<wgpu::TextureView>,
     presentation_bindings: RefCell<HashMap<wgpu::TextureFormat, wgpu::BindGroup>>,
     external_target: bool,
-    under: Option<wgpu::Texture>,
-    over: Option<ImageLayer>,
-    scene: Scene,
+    images: images::Images,
+    effects: effects::EffectsState,
+    pub(crate) scene: Scene,
     viewport: Viewport,
     text_renderer: TextRenderer,
     vertices: Vec<Vertex>,
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: u64,
     clear_target: bool,
+    previous_output: Option<wgpu::Texture>,
     presentation_damage: damage::DamageState,
     text_epoch: u64,
-}
-
-struct ImageLayer {
-    texture: wgpu::Texture,
-    intermediate: Option<ImageTarget>,
-    binding: wgpu::BindGroup,
-}
-
-struct ImageTarget {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
 }
 
 impl GpuRenderer {
@@ -118,11 +113,10 @@ impl GpuRenderer {
             queue: shared.queue.clone(),
             texture: target,
             view,
-            image_view: None,
             presentation_bindings: RefCell::new(HashMap::new()),
             external_target: false,
-            under: None,
-            over: None,
+            images: images::Images::new(&shared.device, &shared.native_images),
+            effects: Default::default(),
             scene: Scene::new(text, options),
             viewport,
             text_renderer,
@@ -130,6 +124,7 @@ impl GpuRenderer {
             vertex_buffer,
             vertex_capacity,
             clear_target: true,
+            previous_output: None,
             presentation_damage: damage::DamageState::default(),
             text_epoch: 0,
         })
@@ -181,12 +176,7 @@ impl GpuRenderer {
         if target.format() != FORMAT {
             return Err(invalid("native GPU target format must be Rgba8Unorm"));
         }
-        self.view = target.create_view(&Default::default());
-        self.image_view = None;
-        self.texture = target;
-        self.presentation_bindings.get_mut().clear();
-        self.external_target = true;
-        self.invalidate();
+        self.replace_output(target, true);
         Ok(())
     }
 
@@ -200,13 +190,25 @@ impl GpuRenderer {
         }
         let width = self.texture.width();
         let height = self.texture.height();
-        self.texture = texture(&self.device, width, height, "terminal output", TARGET_USAGE);
-        self.view = self.texture.create_view(&Default::default());
-        self.image_view = None;
-        self.presentation_bindings.get_mut().clear();
-        self.external_target = false;
-        self.invalidate();
+        self.replace_output(
+            texture(&self.device, width, height, "terminal output", TARGET_USAGE),
+            false,
+        );
         Ok(())
+    }
+
+    fn replace_output(&mut self, target: wgpu::Texture, external: bool) {
+        // The source can enter synchronized output between the last draw and
+        // this target switch. Keep that frame until we know whether to copy it.
+        if !self.clear_target {
+            self.previous_output = Some(self.texture.clone());
+        }
+        self.texture = target;
+        self.view = self.texture.create_view(&Default::default());
+        self.presentation_bindings.get_mut().clear();
+        self.external_target = external;
+        self.scene.invalidate();
+        self.clear_target = true;
     }
 
     /// Force the next update to repaint every row and padding pixel.
@@ -215,7 +217,17 @@ impl GpuRenderer {
     /// after another producer modifies the output texture.
     pub fn invalidate(&mut self) {
         self.scene.invalidate();
+        self.previous_output = None;
         self.clear_target = true;
+    }
+
+    /// Earliest host wake-up for a blinking cursor or synchronized output release.
+    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.scene.next_deadline()
+    }
+
+    pub fn synchronized_output(&self) -> SynchronizedOutputState {
+        self.scene.sync.state()
     }
 
     /// Update and submit terminal commands without a GPU wait or readback.
@@ -270,38 +282,43 @@ impl GpuRenderer {
         Ok(())
     }
 
-    fn over_layer(shared: &Resources, width: u32, height: u32) -> ImageLayer {
-        let texture = texture(
-            &shared.device,
-            width,
-            height,
-            "terminal above-text layers",
-            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let binding = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terminal above-text binding"),
-            layout: &shared.image.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&texture.create_view(
-                        &wgpu::TextureViewDescriptor {
-                            format: Some(FORMAT.add_srgb_suffix()),
-                            ..Default::default()
-                        },
-                    )),
+    fn clear(&self, encoder: &mut wgpu::CommandEncoder, background: u32) {
+        let color = rgb(background);
+        let alpha = f64::from(self.scene.options.appearance.background_alpha()) / 255.0;
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("terminal clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(color.r()) * alpha / 255.0,
+                        g: f64::from(color.g()) * alpha / 255.0,
+                        b: f64::from(color.b()) * alpha / 255.0,
+                        a: alpha,
+                    }),
+                    store: wgpu::StoreOp::Store,
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&shared.image_sampler),
-                },
-            ],
+            })],
+            ..Default::default()
         });
-        ImageLayer {
-            texture,
-            intermediate: None,
-            binding,
-        }
+    }
+
+    fn row_pass<'a>(&self, encoder: &'a mut wgpu::CommandEncoder) -> wgpu::RenderPass<'a> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("terminal retained rows"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        })
     }
 
     fn vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
@@ -344,57 +361,66 @@ impl GpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
         let mut source = source;
+        if !self.scene.sync.same_source(&source) {
+            self.invalidate();
+        }
+        let held = self.scene.hold(&mut source)?;
+        if held && !self.clear_target {
+            return Ok(());
+        }
         let frame = source.frame()?;
         let (width, height) = self.scene.options.dimensions(frame.columns, frame.rows)?;
         Self::check_dimensions(&self.device, width, height)?;
         if self.external_target {
             validate_texture(&self.texture, width, height, TARGET_USAGE)?;
         }
-        self.prepare_cache_budget()?;
-        self.scene.update(source)?;
         let padding = self.scene.options.padding;
         let viewport_width = width - padding * 2;
-        let viewport_height = height - padding * 2;
         if !self.external_target
             && (self.texture.width() != width || self.texture.height() != height)
         {
             self.texture = texture(&self.device, width, height, "terminal output", TARGET_USAGE);
             self.view = self.texture.create_view(&Default::default());
-            self.image_view = None;
             self.presentation_bindings.get_mut().clear();
             self.clear_target = true;
         }
+        let previous = self.previous_output.take();
+        if held {
+            if let Some(previous) = previous.filter(|old| old.size() == self.texture.size()) {
+                if previous != self.texture {
+                    encoder.copy_texture_to_texture(
+                        previous.as_image_copy(),
+                        self.texture.as_image_copy(),
+                        previous.size(),
+                    );
+                }
+            } else {
+                self.clear(encoder, frame.background);
+            }
+            self.presentation_damage.record(
+                width,
+                height,
+                padding,
+                self.scene.options.cell_height,
+                &[],
+                true,
+            );
+            self.clear_target = false;
+            return Ok(());
+        }
+        self.prepare_cache_budget()?;
+        let changed =
+            self.images
+                .update(&mut source, &self.scene.options, &self.device, &self.queue)?;
+        self.scene.update_layers(&mut source, Some(changed))?;
         let mut shared = self.resources.0.borrow_mut();
-        let mut layers_resized = false;
-        if self.scene.layers.under.is_some() {
-            if self.under.as_ref().is_none_or(|layer| {
-                layer.width() != viewport_width || layer.height() != viewport_height
-            }) {
-                self.under = Some(texture(
-                    &shared.device,
-                    viewport_width,
-                    viewport_height,
-                    "terminal below-text layers",
-                    wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-                ));
-                layers_resized = true;
-            }
-        } else {
-            self.under = None;
-        }
-        if self.scene.layers.over.is_some() {
-            if self.over.as_ref().is_none_or(|layer| {
-                layer.texture.width() != viewport_width || layer.texture.height() != viewport_height
-            }) {
-                self.over = Some(Self::over_layer(&shared, viewport_width, viewport_height));
-                layers_resized = true;
-            }
-        } else {
-            self.over = None;
-        }
         self.viewport
             .update(&shared.queue, Resolution { width, height });
-        if self.clear_target {
+        if self.clear_target
+            || self.effects.active()
+            || (!self.scene.dirty.is_empty()
+                && self.scene.options.appearance.background_alpha() != 255)
+        {
             self.scene.dirty.clear();
             self.scene.dirty.extend(0..self.scene.rows.len());
         }
@@ -403,13 +429,7 @@ impl GpuRenderer {
         }
         let mut group = self.text_group.borrow_mut();
         shared.prepare_atlas(&mut group);
-        let Resources {
-            device,
-            queue,
-            rectangles,
-            image,
-            ..
-        } = &mut *shared;
+        let Resources { device, queue, .. } = &mut *shared;
         let atlas = &mut group.atlas;
         let mut text_resources = self.scene.resources.borrow_mut();
         for &y in &self.scene.dirty {
@@ -448,7 +468,12 @@ impl GpuRenderer {
                             right: (text.x + text.width + pad) as i32,
                             bottom: (text.y + cell_height as f32 + pad) as i32,
                         },
-                        default_color: rgb(text.color),
+                        default_color: cosmic_text::Color::rgba(
+                            (text.color >> 16) as u8,
+                            (text.color >> 8) as u8,
+                            text.color as u8,
+                            text.opacity,
+                        ),
                         custom_glyphs: text.buffer.custom.get().unwrap(),
                     }),
                 swash,
@@ -456,9 +481,9 @@ impl GpuRenderer {
             )
             .map_err(gpu_error)?;
         self.vertices.clear();
-        for &y in &self.scene.dirty {
-            let row = &self.scene.rows[y];
-            if self.scene.layers.under.is_none() {
+        let full = self.scene.dirty.len() == self.scene.rows.len();
+        if !full && self.scene.background_layer.pixels.is_none() {
+            for &y in &self.scene.dirty {
                 Self::append_rectangle(
                     &mut self.vertices,
                     &Rectangle {
@@ -473,10 +498,18 @@ impl GpuRenderer {
                     height,
                     pad,
                 );
-                for rect in &row.backgrounds {
-                    Self::append_rectangle(&mut self.vertices, rect, width, height, pad);
-                }
             }
+        }
+        let base_end = self.vertices.len() as u32;
+        for &y in &self.scene.dirty {
+            let row = &self.scene.rows[y];
+            for rect in &row.backgrounds {
+                Self::append_rectangle(&mut self.vertices, rect, width, height, pad);
+            }
+        }
+        let cells_end = self.vertices.len() as u32;
+        for &y in &self.scene.dirty {
+            let row = &self.scene.rows[y];
             if let Some(cursor) = &row.cursor {
                 Self::append_rectangle(&mut self.vertices, cursor, width, height, pad);
             }
@@ -488,24 +521,6 @@ impl GpuRenderer {
             }
         }
         let decoration_end = self.vertices.len() as u32;
-        if self.scene.layers.over.is_some() {
-            for uv in [
-                [0.0, 0.0],
-                [0.0, 1.0],
-                [1.0, 0.0],
-                [1.0, 0.0],
-                [0.0, 1.0],
-                [1.0, 1.0],
-            ] {
-                self.vertices.push(Vertex {
-                    position: [
-                        (pad + uv[0] * viewport_width as f32) / width as f32 * 2.0 - 1.0,
-                        1.0 - (pad + uv[1] * viewport_height as f32) / height as f32 * 2.0,
-                    ],
-                    color: [(uv[0] * 255.0) as u8, (uv[1] * 255.0) as u8, 0, 255],
-                });
-            }
-        }
         let bytes = bytemuck::cast_slice(&self.vertices);
         if bytes.len() as u64 > device.limits().max_buffer_size {
             return Err(Error::new(
@@ -522,91 +537,40 @@ impl GpuRenderer {
         if !bytes.is_empty() {
             queue.write_buffer(&self.vertex_buffer, 0, bytes);
         }
-        // New layer textures must be uploaded even when only the target changed.
-        if self.scene.layers_changed || self.clear_target || layers_resized {
-            for (pixmap, target) in [
-                (&self.scene.layers.under, self.under.as_ref()),
-                (
-                    &self.scene.layers.over,
-                    self.over.as_ref().map(|layer| &layer.texture),
-                ),
-            ] {
-                if let (Some(pixmap), Some(target)) = (pixmap, target) {
-                    queue.write_texture(
-                        target.as_image_copy(),
-                        pixmap.data(),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(viewport_width * 4),
-                            rows_per_image: Some(viewport_height),
-                        },
-                        target.size(),
-                    );
+        drop(text_resources);
+        drop(group);
+        drop(shared);
+        if full {
+            self.clear(encoder, self.scene.background);
+        }
+        self.encode_background(encoder)?;
+        // Only split the ordinary text pass when an image interrupts paint order.
+        let mut start = 0;
+        for (layer, end) in [
+            (images::Layer::BelowBackground, base_end),
+            (images::Layer::BelowText, cells_end),
+        ] {
+            if self.images.has_layer(layer) {
+                if start < end {
+                    let shared = self.resources.0.borrow();
+                    let mut pass = self.row_pass(encoder);
+                    pass.set_pipeline(&shared.rectangles);
+                    pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                    pass.draw(start..end, 0..1);
                 }
-            }
-        }
-        if self.clear_target || self.scene.dirty.len() == self.scene.rows.len() {
-            let color = rgb(self.scene.background);
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terminal clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: color.r() as f64 / 255.0,
-                            g: color.g() as f64 / 255.0,
-                            b: color.b() as f64 / 255.0,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-        }
-        if let Some(under) = &self.under {
-            for &y in &self.scene.dirty {
-                let top = y as u32 * cell_height;
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        origin: wgpu::Origin3d { x: 0, y: top, z: 0 },
-                        ..under.as_image_copy()
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        origin: wgpu::Origin3d {
-                            x: padding,
-                            y: top + padding,
-                            z: 0,
-                        },
-                        ..self.texture.as_image_copy()
-                    },
-                    wgpu::Extent3d {
-                        width: viewport_width,
-                        height: cell_height,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                self.encode_native_images(encoder, layer)?;
+                start = end;
             }
         }
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terminal retained rows"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
+            let shared = self.resources.0.borrow();
+            let group = self.text_group.borrow();
+            let rectangles = &shared.rectangles;
+            let atlas = &group.atlas;
+            let mut pass = self.row_pass(encoder);
             pass.set_pipeline(rectangles);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.draw(0..background_end, 0..1);
+            pass.draw(start..background_end, 0..1);
             self.text_renderer
                 .render(atlas, &self.viewport, &mut pass)
                 .map_err(gpu_error)?;
@@ -614,100 +578,8 @@ impl GpuRenderer {
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.draw(background_end..decoration_end, 0..1);
         }
-        if let Some(over) = &mut self.over {
-            // Internal targets support an sRGB view, so fixed-function blending
-            // decodes the destination and blends the premultiplied source linearly.
-            // External textures need not declare compatible views. Only that path
-            // uses a reusable intermediate and copies the repainted rows.
-            if self.external_target {
-                if over.intermediate.as_ref().is_none_or(|target| {
-                    target.texture.width() != width || target.texture.height() != height
-                }) {
-                    let texture = texture(
-                        device,
-                        width,
-                        height,
-                        "terminal external image composition",
-                        wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::COPY_SRC
-                            | wgpu::TextureUsages::COPY_DST,
-                    );
-                    let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                        format: Some(FORMAT.add_srgb_suffix()),
-                        ..Default::default()
-                    });
-                    over.intermediate = Some(ImageTarget { texture, view });
-                }
-            } else {
-                over.intermediate = None;
-            }
-            let copy_rows = |encoder: &mut wgpu::CommandEncoder,
-                             source: &wgpu::Texture,
-                             destination: &wgpu::Texture| {
-                for &y in &self.scene.dirty {
-                    let origin = wgpu::Origin3d {
-                        x: padding,
-                        y: padding + y as u32 * cell_height,
-                        z: 0,
-                    };
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            origin,
-                            ..source.as_image_copy()
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            origin,
-                            ..destination.as_image_copy()
-                        },
-                        wgpu::Extent3d {
-                            width: viewport_width,
-                            height: cell_height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-            };
-            let view = if let Some(intermediate) = &over.intermediate {
-                copy_rows(encoder, &self.texture, &intermediate.texture);
-                &intermediate.view
-            } else {
-                self.image_view.get_or_insert_with(|| {
-                    self.texture.create_view(&wgpu::TextureViewDescriptor {
-                        format: Some(FORMAT.add_srgb_suffix()),
-                        ..Default::default()
-                    })
-                })
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terminal above-text images"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(image);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_bind_group(0, &over.binding, &[]);
-            for &y in &self.scene.dirty {
-                pass.set_scissor_rect(
-                    padding,
-                    padding + y as u32 * cell_height,
-                    viewport_width,
-                    cell_height,
-                );
-                pass.draw(decoration_end..self.vertices.len() as u32, 0..1);
-            }
-            drop(pass);
-            if let Some(intermediate) = &over.intermediate {
-                copy_rows(encoder, &intermediate.texture, &self.texture);
-            }
-        }
+        self.encode_native_images(encoder, images::Layer::AboveText)?;
+        self.encode_effects(encoder)?;
         self.presentation_damage.record(
             width,
             height,

@@ -132,7 +132,7 @@ impl Session {
             output_revision: 0,
             #[cfg(feature = "automation")]
             last_output: None,
-            #[cfg(feature = "gpu-experiment")]
+            #[cfg(any(feature = "gpu-experiment", feature = "render-core"))]
             gpu_activity: 1,
             scrollback_rows: 0,
             viewport_offset: 0,

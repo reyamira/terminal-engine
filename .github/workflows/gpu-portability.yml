@@ -52,7 +52,7 @@ jobs:
       matrix:
         include:
           - backend: metal
-            hosted_runner: macos-14
+            hosted_runner: macos-15
             hardware_runner: '["self-hosted", "macOS", "gpu"]'
           - backend: dx12
             hosted_runner: windows-2025

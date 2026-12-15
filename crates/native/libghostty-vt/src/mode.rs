@@ -44,6 +44,7 @@ impl Terminal<'_, '_> {
     /// This does not change the value restored by a full terminal reset (RIS).
     pub fn set_mode(&mut self, mode: Mode, value: bool) -> Result<&mut Self> {
         crate::sys::GATE.freeze();
+        let hold_changed = mode == Mode::SYNC_OUTPUT && self.mode(mode)? != value;
 
         let mode = ffi::TerminalModeConfig {
             mode: mode.into(),
@@ -57,6 +58,9 @@ impl Terminal<'_, '_> {
             )
         };
         from_result(result)?;
+        if hold_changed {
+            self.record_render_hold(value);
+        }
         Ok(self)
     }
 

@@ -200,6 +200,7 @@ macro_rules! handlers {
             // The `Terminal::id` of the terminal owning this VTable, for the
             // callback views. See the trampoline above.
             id: u64,
+            pub(crate) render_hold: crate::terminal::RenderHold,
             enquiry_response: String,
             xtversion_response: String,
             $($name: Option<::std::boxed::Box<dyn $fnty<'alloc, 'cb>>>),*
@@ -215,6 +216,7 @@ macro_rules! handlers {
             pub(crate) fn new(id: u64) -> Self {
                 Self {
                     id,
+                    render_hold: crate::terminal::RenderHold::default(),
                     enquiry_response: String::new(),
                     xtversion_response: String::new(),
                     $($name: None),*
@@ -356,6 +358,7 @@ handlers! {
         from = TerminalRenderHoldFn(held: bool),
         to = RenderHoldFn(bool),
     ) |term, func| {
+        term.record_render_hold(held);
         func(term, held);
     }
 

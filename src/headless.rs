@@ -3,12 +3,15 @@
 //! Text uses system or caller-supplied fonts and renders without a display server
 //! or GPU. Set the session's cell size to the renderer's cell size when images
 //! must align exactly. Font files make output reproducible across machines.
-//! Blink is captured in its visible phase.
+//! Retained targets expose cursor and synchronized-output deadlines.
 
 #[cfg(test)]
 mod tests;
 
-pub use crate::render_core::RenderOptions;
+pub use crate::render_core::{
+    Appearance, CellColor, CursorRenderState, CursorShape, ImeRect, RenderOptions,
+    SynchronizedOutputState, background::*,
+};
 use crate::render_core::{Rectangle, Scene, SharedText, Source, TextResources, rgb};
 use crate::{Error, ErrorKind, Frame, Result, Session, View};
 use std::{cell::RefCell, path::Path, rc::Rc};
@@ -20,9 +23,11 @@ pub struct Renderer {
     resources: SharedText,
 }
 
-/// An opaque, sRGB screenshot. All alpha bytes are 255, so RGBA is straight RGBA8.
+/// An sRGB screenshot. `rgba()` returns straight alpha; drawing uses premultiplied pixels.
 pub struct Screenshot {
-    pixels: Pixmap,
+    pixels: std::sync::Arc<Pixmap>,
+    straight: std::sync::OnceLock<Vec<u8>>,
+    translucent: bool,
 }
 
 impl Screenshot {
@@ -33,7 +38,14 @@ impl Screenshot {
         self.pixels.height()
     }
     pub fn rgba(&self) -> &[u8] {
-        self.pixels.data()
+        if !self.translucent {
+            return self.pixels.data();
+        }
+        self.straight.get_or_init(|| {
+            let mut data = self.pixels.data().to_vec();
+            crate::render_core::straight_alpha(&mut data);
+            data
+        })
     }
     pub fn png(&self) -> Result<Vec<u8>> {
         self.pixels.encode_png().map_err(Error::data)
@@ -87,11 +99,20 @@ impl Renderer {
 /// Rendering updates the bitmap in place. Reading its RGBA bytes does not copy them.
 /// The target keeps its resources alive after the renderer is dropped.
 pub struct Target {
-    scene: Scene,
+    pub(crate) scene: Scene,
     screenshot: Option<Screenshot>,
 }
 
 impl Target {
+    /// Earliest host wake-up for cursor blinking or synchronized output release.
+    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.scene.next_deadline()
+    }
+
+    pub fn synchronized_output(&self) -> SynchronizedOutputState {
+        self.scene.sync.state()
+    }
+
     /// Force a full redraw on the next render, for example after switching views.
     pub fn invalidate(&mut self) {
         self.scene.invalidate();
@@ -120,9 +141,33 @@ impl Target {
         self.render(Source::Frame(frame))
     }
 
-    fn render(&mut self, source: Source<'_>) -> Result<&Screenshot> {
+    pub(crate) fn snapshot(&self) -> Screenshot {
+        let current = self.screenshot.as_ref().expect("just rendered");
+        Screenshot {
+            pixels: current.pixels.clone(),
+            straight: Default::default(),
+            translucent: current.translucent,
+        }
+    }
+
+    fn render(&mut self, mut source: Source<'_>) -> Result<&Screenshot> {
+        if !self.scene.sync.same_source(&source) {
+            self.screenshot = None;
+            self.scene.invalidate();
+        }
+        let held = self.scene.hold(&mut source)?;
+        if held && self.screenshot.is_some() {
+            return Ok(self.screenshot.as_ref().unwrap());
+        }
         let previous_background = self.scene.background;
-        if let Err(error) = self.scene.update(source) {
+        if held {
+            // A new held source has no committed rows. Never reuse another session's paint.
+            self.scene.rows.clear();
+            let frame = source.frame()?;
+            (self.scene.width, self.scene.height) =
+                self.scene.options.dimensions(frame.columns, frame.rows)?;
+            self.scene.background = frame.background;
+        } else if let Err(error) = self.scene.update(source) {
             self.scene.invalidate();
             return Err(error);
         }
@@ -134,11 +179,22 @@ impl Target {
                 self.scene.invalidate();
                 Error::new(ErrorKind::LimitExceeded, "cannot allocate screenshot")
             })?;
-            self.screenshot = Some(Screenshot { pixels });
+            self.screenshot = Some(Screenshot {
+                pixels: std::sync::Arc::new(pixels),
+                straight: Default::default(),
+                translucent: self.scene.options.appearance.background_alpha() < 255,
+            });
         }
         let screenshot = self.screenshot.as_mut().unwrap();
         let repaint = resized || previous_background != self.scene.background;
-        rasterize(&self.scene, &mut screenshot.pixels, repaint);
+        if repaint || !self.scene.dirty.is_empty() {
+            screenshot.straight.take();
+            rasterize(
+                &self.scene,
+                std::sync::Arc::make_mut(&mut screenshot.pixels),
+                repaint,
+            );
+        }
         Ok(screenshot)
     }
 }
@@ -177,7 +233,16 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
     let stride = width * 4;
     let layer_stride = viewport_width * 4;
     let background = rgb(scene.background);
-    let background = [background.r(), background.g(), background.b(), 255];
+    let alpha = options.appearance.background_alpha();
+    let background =
+        tiny_skia::ColorU8::from_rgba(background.r(), background.g(), background.b(), alpha)
+            .premultiply();
+    let background = [
+        background.red(),
+        background.green(),
+        background.blue(),
+        alpha,
+    ];
     if repaint {
         for pixel in pixmap.data_mut().chunks_exact_mut(4) {
             pixel.copy_from_slice(&background);
@@ -197,7 +262,12 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
         for y in top..bottom {
             let start = (y + padding) * stride + padding * 4;
             let target = &mut pixmap.data_mut()[start..start + layer_stride];
-            if let Some(under) = &scene.layers.under {
+            if let Some(under) = scene
+                .layers
+                .under
+                .as_ref()
+                .or(scene.background_layer.pixels.as_ref())
+            {
                 target.copy_from_slice(&under.data()[y * layer_stride..(y + 1) * layer_stride]);
             } else {
                 for pixel in target.chunks_exact_mut(4) {
@@ -235,7 +305,10 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
                             return;
                         }
                         let offset = (y as usize + padding) * stride + (x as usize + padding) * 4;
-                        let alpha = u32::from(color.a());
+                        let alpha = (u32::from(color.a()) * u32::from(text.opacity) + 127) / 255;
+                        data[offset + 3] = (alpha
+                            + (u32::from(data[offset + 3]) * (255 - alpha) + 127) / 255)
+                            as u8;
                         for (channel, source) in
                             [color.r(), color.g(), color.b()].into_iter().enumerate()
                         {
@@ -260,12 +333,22 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
                     if alpha == 0.0 {
                         continue;
                     }
+                    let dst_alpha = f32::from(target[3]) / 255.0;
+                    let out_alpha = alpha + dst_alpha * (1.0 - alpha);
                     for channel in 0..3 {
-                        let source = fast_srgb8::srgb8_to_f32(source[channel]);
-                        let destination = fast_srgb8::srgb8_to_f32(target[channel]);
-                        target[channel] =
-                            fast_srgb8::f32_to_srgb8(source + destination * (1.0 - alpha));
+                        let src = fast_srgb8::srgb8_to_f32(source[channel]);
+                        let dst = if dst_alpha == 0.0 {
+                            0.0
+                        } else {
+                            fast_srgb8::srgb8_to_f32(
+                                (f32::from(target[channel]) / dst_alpha).round() as u8,
+                            ) * dst_alpha
+                        };
+                        let straight =
+                            fast_srgb8::f32_to_srgb8((src + dst * (1.0 - alpha)) / out_alpha);
+                        target[channel] = (f32::from(straight) * out_alpha).round() as u8;
                     }
+                    target[3] = (out_alpha * 255.0).round() as u8;
                 }
             }
         }
