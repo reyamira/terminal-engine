@@ -1,0 +1,110 @@
+use super::{Event, RecordedEvent, Recording, Size};
+use crate::{PtySize, Result, validate_size};
+use std::time::Duration;
+
+impl Size {
+    pub(super) fn from_pty(size: PtySize) -> Result<Self> {
+        let columns = u32::from(size.columns);
+        let rows = u32::from(size.rows);
+        if columns == 0
+            || rows == 0
+            || u32::from(size.width) % columns != 0
+            || u32::from(size.height) % rows != 0
+        {
+            return Err(crate::Error::data(
+                "recording size must have positive whole-cell dimensions",
+            ));
+        }
+        let size = Self {
+            columns,
+            rows,
+            cell_width: u32::from(size.width) / columns,
+            cell_height: u32::from(size.height) / rows,
+        };
+        size.validate()?;
+        Ok(size)
+    }
+
+    pub(super) fn validate(self) -> Result<()> {
+        validate_size(self.columns, self.rows, self.cell_width, self.cell_height)
+    }
+}
+
+impl Recording {
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.version != 1 {
+            return Err(crate::Error::data("unsupported native recording version"));
+        }
+        self.size.validate()?;
+        if !matches!(
+            self.events.first(),
+            Some(RecordedEvent {
+                at: Duration::ZERO,
+                kind: Event::Started
+            })
+        ) {
+            return Err(crate::Error::data("recording must start at time zero"));
+        }
+        if !matches!(
+            self.events.last().map(|event| &event.kind),
+            Some(Event::Stopped)
+        ) {
+            return Err(crate::Error::data("recording must end with a stop event"));
+        }
+        let mut previous = Duration::ZERO;
+        for (index, event) in self.events.iter().enumerate() {
+            if event.at < previous {
+                return Err(crate::Error::data(
+                    "recording event times must be monotonic",
+                ));
+            }
+            match &event.kind {
+                Event::Resize { size } => size.validate()?,
+                Event::Started if index != 0 => {
+                    return Err(crate::Error::data("duplicate recording start"));
+                }
+                Event::Stopped if index + 1 != self.events.len() => {
+                    return Err(crate::Error::data("events follow recording stop"));
+                }
+                _ => {}
+            }
+            previous = event.at;
+        }
+        let Some(first) = self.checkpoints.first() else {
+            return Err(crate::Error::data(
+                "recording requires an initial native checkpoint",
+            ));
+        };
+        if first.at != Duration::ZERO || first.event_index != 1 || first.exit_code.is_some() {
+            return Err(crate::Error::data("invalid initial recording checkpoint"));
+        }
+        let mut previous_index = 1;
+        let mut previous_time = Duration::ZERO;
+        let mut exit_code = None;
+        let mut scanned = 0;
+        for checkpoint in &self.checkpoints {
+            if checkpoint.snapshot.is_empty()
+                || checkpoint.event_index < previous_index
+                || checkpoint.event_index > self.events.len()
+                || checkpoint.at < previous_time
+                || checkpoint.at != self.events[checkpoint.event_index - 1].at
+            {
+                return Err(crate::Error::data("invalid recording checkpoint boundary"));
+            }
+            for event in &self.events[scanned..checkpoint.event_index] {
+                if let Event::Exited { code } = event.kind {
+                    exit_code = Some(code);
+                }
+            }
+            if checkpoint.exit_code != exit_code {
+                return Err(crate::Error::data(
+                    "recording checkpoint exit status does not match events",
+                ));
+            }
+            scanned = checkpoint.event_index;
+            previous_index = checkpoint.event_index;
+            previous_time = checkpoint.at;
+        }
+        Ok(())
+    }
+}

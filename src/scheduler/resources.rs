@@ -1,7 +1,13 @@
+mod budget;
+mod diagnostics;
+
+pub use diagnostics::{SchedulerDiagnostics, ServiceStatistics, SessionResourceDiagnostics};
+
+#[cfg(test)]
+use budget::distribute_budget;
+
 use super::{Entry, Scheduler};
-use crate::session::resources::{
-    ScrollbackCompression, SessionMemoryUsage, SessionResourceLimits, SessionThroughput,
-};
+use crate::session::resources::{ScrollbackCompression, SessionResourceLimits};
 use crate::{Result, Session, SessionId};
 use libghostty_vt::terminal::CompressionActivity;
 use std::{
@@ -48,75 +54,6 @@ impl Default for ResourcePolicy {
     }
 }
 
-/// Owner-thread service counters. Durations include parsing, refresh and native idle maintenance.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ServiceStatistics {
-    pub turns: u64,
-    pub bytes_consumed: u64,
-    pub service_duration: Duration,
-    pub maximum_turn_duration: Duration,
-    /// A selected session still had output after reaching the corresponding service budget.
-    pub byte_budget_yields: u64,
-    pub time_budget_yields: u64,
-    pub errors: u64,
-}
-
-impl ServiceStatistics {
-    pub(super) fn record(
-        &mut self,
-        bytes: usize,
-        duration: Duration,
-        byte_yield: bool,
-        time_yield: bool,
-        error: bool,
-    ) {
-        self.turns = self.turns.saturating_add(1);
-        self.bytes_consumed = self.bytes_consumed.saturating_add(bytes as u64);
-        self.service_duration = self.service_duration.saturating_add(duration);
-        self.maximum_turn_duration = self.maximum_turn_duration.max(duration);
-        self.byte_budget_yields = self
-            .byte_budget_yields
-            .saturating_add(u64::from(byte_yield));
-        self.time_budget_yields = self
-            .time_budget_yields
-            .saturating_add(u64::from(time_yield));
-        self.errors = self.errors.saturating_add(u64::from(error));
-    }
-}
-
-#[derive(Debug)]
-pub struct SessionResourceDiagnostics {
-    pub id: SessionId,
-    pub active: bool,
-    /// Host limits before shared and inactive restrictions.
-    pub requested: SessionResourceLimits,
-    pub applied: SessionResourceLimits,
-    pub memory: SessionMemoryUsage,
-    pub throughput: SessionThroughput,
-    pub scheduling: ServiceStatistics,
-    pub compression_pending: bool,
-    pub resource_error: Option<crate::Error>,
-}
-
-#[derive(Debug)]
-pub struct SchedulerDiagnostics {
-    pub policy: ResourcePolicy,
-    pub service_calls: u64,
-    /// Lifetime totals include sessions that were removed.
-    pub scheduling: ServiceStatistics,
-    pub ready_sessions: usize,
-    pub active_sessions: usize,
-    pub inactive_sessions: usize,
-    /// Measured native pages and decoded images, including view replicas; excludes other allocations.
-    pub native_page_resident_bytes: u64,
-    pub native_image_bytes: u64,
-    /// Partial native and Rust capacity accounting; not total memory or RSS.
-    pub accounted_bytes: u64,
-    pub queued_output_bytes: usize,
-    pub backpressured_sessions: usize,
-    pub sessions: Vec<SessionResourceDiagnostics>,
-}
-
 pub(super) struct ManagedResources {
     pub(super) requested: SessionResourceLimits,
     pub(super) applied: SessionResourceLimits,
@@ -160,26 +97,6 @@ impl ManagedResources {
         }
         self.applied = limits;
         changed
-    }
-
-    fn policy_limits(&self, policy: ResourcePolicy) -> SessionResourceLimits {
-        let mut limits = self.requested;
-        if !self.active {
-            limits.scrollback_bytes =
-                min_optional(limits.scrollback_bytes, policy.inactive_scrollback_bytes);
-            limits.image_bytes_per_screen = limits
-                .image_bytes_per_screen
-                .min(policy.inactive_image_bytes_per_screen.unwrap_or(u64::MAX));
-        }
-        limits.output_buffer_bytes = if self.output_buffer_supported {
-            match (limits.output_buffer_bytes, policy.output_buffer_bytes) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
-        } else {
-            None
-        };
-        limits
     }
 }
 
@@ -267,188 +184,12 @@ impl Scheduler {
         result.map(|()| true)
     }
 
-    /// Cheap lifetime service counters, without walking native memory pages.
-    pub fn service_statistics(&self) -> ServiceStatistics {
-        self.statistics
-    }
-
-    /// On-demand memory walk. This never feeds, renders or decompresses terminal state.
-    pub fn diagnostics(&self) -> Result<SchedulerDiagnostics> {
-        let mut sessions = Vec::with_capacity(self.sessions.len());
-        let mut report = SchedulerDiagnostics {
-            policy: self.config.resources,
-            service_calls: self.service_calls,
-            scheduling: self.statistics,
-            ready_sessions: self.ready.len(),
-            active_sessions: 0,
-            inactive_sessions: 0,
-            native_page_resident_bytes: 0,
-            native_image_bytes: 0,
-            accounted_bytes: 0,
-            queued_output_bytes: 0,
-            backpressured_sessions: 0,
-            sessions: Vec::new(),
-        };
-        for (&id, entry) in &self.sessions {
-            let memory = entry.session.memory_usage()?;
-            report.native_page_resident_bytes = report
-                .native_page_resident_bytes
-                .saturating_add(memory.native_page_resident_bytes());
-            report.native_image_bytes = report
-                .native_image_bytes
-                .saturating_add(memory.native_image_bytes());
-            report.accounted_bytes = report
-                .accounted_bytes
-                .saturating_add(memory.accounted_bytes());
-            if let Some(output) = memory.output {
-                report.queued_output_bytes = report
-                    .queued_output_bytes
-                    .saturating_add(output.queued_bytes);
-                report.backpressured_sessions += usize::from(output.backpressured);
-            }
-            if entry.resources.active {
-                report.active_sessions += 1
-            } else {
-                report.inactive_sessions += 1
-            }
-            sessions.push(SessionResourceDiagnostics {
-                id,
-                active: entry.resources.active,
-                requested: entry.resources.requested,
-                applied: entry.session.resource_limits()?,
-                memory,
-                throughput: entry.session.throughput(),
-                scheduling: entry.resources.statistics,
-                compression_pending: entry.resources.due.is_some(),
-                resource_error: entry.resources.error.clone(),
-            });
-        }
-        sessions.sort_unstable_by_key(|session| session.id);
-        report.sessions = sessions;
-        Ok(report)
-    }
-
     pub(super) fn queue_resource_sessions(&mut self) {
         for (&id, entry) in &mut self.sessions {
             if !entry.queued {
                 entry.queued = true;
                 self.ready.push_back(id);
             }
-        }
-    }
-
-    pub(super) fn rebalance_session_resources(&mut self, id: SessionId) -> Result<()> {
-        let entry = self.sessions.get_mut(&id).unwrap();
-        if !entry.queued {
-            entry.queued = true;
-            self.ready.push_back(id);
-        }
-        let policy = self.config.resources;
-        if policy.has_shared_budgets() {
-            return self.rebalance_resources();
-        }
-        let limits = entry.resources.policy_limits(policy);
-        let mut error = None;
-        apply_limits(entry, id, limits, &mut self.ready, &mut error);
-        error.map_or(Ok(()), Err)
-    }
-
-    pub(super) fn rebalance_resources(&mut self) -> Result<()> {
-        let policy = self.config.resources;
-        if !policy.has_shared_budgets() {
-            let mut first_error = None;
-            for (&id, entry) in &mut self.sessions {
-                let limits = entry.resources.policy_limits(policy);
-                apply_limits(entry, id, limits, &mut self.ready, &mut first_error);
-            }
-            return first_error.map_or(Ok(()), Err);
-        }
-        let mut limits: Vec<_> = self
-            .sessions
-            .iter()
-            .map(|(&id, entry)| (id, entry.resources.policy_limits(policy)))
-            .collect();
-        if let Some(budget) = policy.scrollback_bytes {
-            distribute_budget(
-                &mut limits,
-                budget as u64,
-                |limits| limits.scrollback_bytes.unwrap_or(usize::MAX) as u64,
-                |limits, share| limits.scrollback_bytes = Some(share as usize),
-            );
-        }
-        if let Some(budget) = policy.image_bytes {
-            distribute_budget(
-                &mut limits,
-                budget / 2,
-                |limits| limits.image_bytes_per_screen,
-                |limits, share| limits.image_bytes_per_screen = share,
-            );
-        }
-        let mut first_error = None;
-        for (id, limits) in limits {
-            let entry = self.sessions.get_mut(&id).unwrap();
-            apply_limits(entry, id, limits, &mut self.ready, &mut first_error);
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-}
-
-fn apply_limits(
-    entry: &mut Entry,
-    id: SessionId,
-    limits: SessionResourceLimits,
-    ready: &mut std::collections::VecDeque<SessionId>,
-    first_error: &mut Option<crate::Error>,
-) {
-    if entry.resources.applied == limits && entry.resources.error.is_none() {
-        return;
-    }
-    match entry.session.set_resource_limits(limits) {
-        Ok(()) => {
-            entry.resources.applied = limits;
-            entry.resources.error = None;
-        }
-        Err(error) => {
-            first_error.get_or_insert_with(|| error.clone());
-            entry.resources.error = Some(error);
-        }
-    }
-    if !entry.queued {
-        entry.queued = true;
-        ready.push_back(id);
-    }
-}
-
-fn min_optional(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
-
-// Max-min fair allocation respects smaller host allowances and redistributes unused capacity.
-fn distribute_budget(
-    limits: &mut [(SessionId, SessionResourceLimits)],
-    budget: u64,
-    cap: impl Fn(&SessionResourceLimits) -> u64,
-    assign: impl Fn(&mut SessionResourceLimits, u64),
-) {
-    // Session identity breaks ties so remainder allocation survives HashMap reordering.
-    limits.sort_unstable_by_key(|(id, limits)| (cap(limits), *id));
-    let mut remaining = budget;
-    for position in 0..limits.len() {
-        let count = (limits.len() - position) as u64;
-        let share = remaining / count;
-        let ceiling = cap(&limits[position].1);
-        if ceiling <= share {
-            assign(&mut limits[position].1, ceiling);
-            remaining -= ceiling;
-        } else {
-            let remainder = remaining % count;
-            for (offset, (_, limits)) in limits[position..].iter_mut().enumerate() {
-                assign(limits, share + u64::from((offset as u64) < remainder));
-            }
-            break;
         }
     }
 }
