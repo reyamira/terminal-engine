@@ -25,12 +25,13 @@ The default build enables `shared-io` (including `pty`), `png` and `schema`. Dis
 | `pty` | Adds local process ownership and shell integration to `session`. Uses dedicated workers without `shared-io`. |
 | `png` | Adds automatic PNG decoding to `session`. |
 | `accessibility` | Adds screen-reader text and semantic navigation to `session`. |
-| `headless` | Renders terminal screenshots on the CPU without a display server or GPU. |
+| `render-cpu` or `headless` | CPU screenshots with cosmic-text and tiny-skia. No WGPU or display required. |
+| `render-gpu` | Portable glyphon rendering on a WGPU 30 device and queue supplied by the caller. |
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
 | `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |
 | `recognition` | Adds content detection for text and terminal cells to `session`. |
 | `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |
-| `gpu-experiment` | Adds offscreen rendering to `png`. |
+| `gpu-experiment` | Adds native Ghostty EGL texture and DMA-BUF output to `png` on Linux x86-64 GNU. |
 | `shared-io` | Selects adaptive kernel-backed sharding for owned PTYs. Enables `transport-experiment`. |
 | `transport-experiment` | Adds scoped transport and shard selection. Enables `pty`. |
 
@@ -192,15 +193,20 @@ change. Keep one `AccessKitTree` per observer. Forward its updates to the
 host's platform adapter and translate selection requests with `selection_action`.
 The host owns window focus and platform accessibility registration.
 
-With `headless`, reuse `headless::Renderer` across captures. `render_session`
-and `render_view` return a screenshot with RGBA pixels and PNG export.
+With `render-cpu`, reuse `headless::Renderer` across captures. The existing
+`headless` feature also enables this API. `render_session`, `render_view` and
+`render_frame` return an owned screenshot with RGBA pixels and PNG export.
+For repeated frames, keep one `renderer.target()` per view. A target retains
+its pixels and shares font and glyph resources with the other targets.
 Supply font files through `RenderOptions` for machines without system fonts.
 Match the renderer and terminal cell sizes for image alignment. The example
 writes `target/headless.png`. Screenshots and accessibility trees can reveal
 sensitive terminal output.
 
-For backend selection, use `rendering::Renderer::new(policy, options)` with
-`headless`. `RenderPolicy::Cpu` never opens a graphics device. Add
+### Choosing a presentation path
+
+For CPU screenshots and native EGL, use `rendering::Renderer::new(policy, options)`
+with `render-cpu`. `RenderPolicy::Cpu` never opens a graphics device. Add
 `gpu-experiment` on Linux x86-64 GNU to enable native Ghostty EGL rendering.
 `Gpu` requires that backend. `Auto` tries it first and reports the reason for
 CPU fallback through `fallback_reason()`. Query `cell_size()` before creating
@@ -211,28 +217,58 @@ a session. CPU padding and font metrics can change output dimensions after fallb
 `None` when there is no new frame. CPU output cannot satisfy texture requests.
 Use one renderer per active view.
 
-The separate Linux comparison under `experiments/render` evaluates resvg,
-Ghostty, Vello, Sugarloaf and cosmic-text. Run `bash experiments/render/compare.sh`
-with the native build environment configured. It writes images and measurements
-under `target/render-comparison`. The experimental crates are not engine features.
+With `render-gpu`, the application owns adapter selection, presentation and
+device recovery. This path does not require `gpu-experiment` or `render-cpu`.
+Use the `wgpu_renderer::wgpu` re-export for version-compatible types. Create
+one `GpuResources` per device and one renderer per independently updated view.
+The engine does not request a second device or read pixels back for display.
 
-Run `bash experiments/render/compare.sh --scale` for the cosmic-text and
-Sugarloaf finalists. Install FantasqueSansM Nerd Font Mono for comparable
-ligatures. Font fallback depends on the installed fonts. The harness checks
-CPU and Vulkan output, including layered
-Kitty images, then measures eight active sessions, scrolling, alternate-screen
-updates and a 3840 × 2156 repaint. Each renderer owns a separate target.
-The harness checks retained output against a fresh render. Batch time includes
-all active panes. Draw time ends at submission; total time includes RGBA readback.
-Linux DRM memory counters, when available, are separate from process RSS.
+```rust,no_run
+# #[cfg(feature = "render-gpu")]
+# fn draw(device: &terminal_engine::wgpu_renderer::wgpu::Device,
+#         queue: &terminal_engine::wgpu_renderer::wgpu::Queue,
+#         view: &mut terminal_engine::View) -> terminal_engine::Result<()> {
+use terminal_engine::wgpu_renderer::{GpuResources, RenderOptions};
+let resources = GpuResources::new(device, queue);
+let mut renderer = resources.renderer(RenderOptions::default())?;
+renderer.render(view)?;
+let texture = renderer.native_texture();
+# Ok(())
+# }
+```
+
+For an application-owned target, use `set_target` with a matching texture.
+Use `encode_present` to copy the rendered content to a presentation texture.
+Use `Readback` only when the host needs pixels in CPU memory.
+
+### Rendering checks
+
+Run `cargo run --release --no-default-features --features render-cpu,render-gpu --example render_scale -- gpu scale`
+for eight active sessions, scrolling, alternate-screen updates and a 3840 × 2156
+repaint. Replace `gpu` with `cpu` for software rendering. Replace `scale` with
+`fidelity` for block and Kitty image checks, or a PNG path for the small benchmark.
+Install FantasqueSansM Nerd Font Mono for comparable ligatures. The harness checks
+retained output against a fresh render. Batch time includes all active panes.
+Draw time ends at submission. Total time includes RGBA readback. Linux DRM
+memory counters, when available, are separate from process RSS.
 
 For the native EGL and DMA-BUF interoperability probe, run
 `EGL_PLATFORM=surfaceless cargo run --no-default-features --features headless,gpu-experiment --example render_interop`
 on a supported Linux GPU. A native texture lease is not a portable DMA-BUF.
 For import into a separate Vulkan device, use
 `cargo run --release --locked --manifest-path experiments/render/interop/Cargo.toml -- /dev/dri/renderD128 80 24 32`.
-Choose the same render node for producer and consumer. Both probes use
-Ghostty's export pool. They do not export ordinary WGPU textures.
+Choose the same render node for producer and consumer. Both commands use
+Ghostty's export pool.
+
+To test glyphon output instead, run
+`cargo run --release --locked --manifest-path experiments/render/interop/Cargo.toml --bin native-export -- /dev/dri/renderD128 80 24 8`.
+This Linux probe converts RGBA to BGRA and copies to a dedicated exportable
+linear Vulkan image. It imports the DMA-BUF on another logical device.
+It waits for completion on the CPU before reuse. It does not provide asynchronous
+cross-process fence transport or export arbitrary WGPU textures.
+
+Vulkan validation on Vulkan 1.3 devices can report `VUID-StandaloneSpirv-None-10684`
+when WGPU compiles glyphon's vertex shader. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
 
 ### Commands, observations and updates
 
@@ -375,7 +411,7 @@ exit batch and owner teardown. CPU and memory exclude child processes.
 
 Memory cases use fresh processes with 16 sessions each. Linux RSS includes allocator and shared-page effects. `accounted_bytes()` counts selected native allocations, view replicas, frame buffers and active recording storage. It is not an RSS estimate. A stopped recording belongs to the caller.
 
-The optional GPU build requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See `crates/native/libghostty-vt-sys/README.md` for build and redistribution requirements.
+The `gpu-experiment` feature requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See `crates/native/libghostty-vt-sys/README.md` for build and redistribution requirements.
 
 The unpublished engine adapts Gizmo's terminal core and native bindings. Keep the original `UPSTREAM`, `LICENSE`, native notices, and `resources/ghostty/NOTICE.txt` with their sources. The license below applies to the standalone intelligence package, not every bundled component.
 

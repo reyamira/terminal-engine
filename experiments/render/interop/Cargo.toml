@@ -5,9 +5,14 @@ name = "render-interop"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "render-interop"
+
+[[bin]]
+name = "native-export"
+path = "src/native_export.rs"
 
 [dependencies]
-terminal-engine = { path = "../../..", default-features = false, features = ["gpu-experiment", "headless"] }
+terminal-engine = { path = "../../..", default-features = false, features = ["gpu-experiment", "render-gpu"] }
 wgpu = "30.0.2"
 ash = "0.38"
 pollster = "0.4"

@@ -61,7 +61,7 @@ fn cpu_renders_independent_view_and_rejects_texture() {
     assert_eq!(pixel(&owner, 5, 5), &[201, 32, 48, 255]);
     assert_eq!(pixel(&observer, 25, 5), &[54, 79, 115, 255]);
     let png = renderer.render_png(&mut view).unwrap();
-    let decoded = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+    let decoded = tiny_skia::Pixmap::decode_png(&png).unwrap();
     assert_eq!(decoded.data(), observer.rgba());
     assert_eq!(
         renderer.render_texture(&mut session).err().unwrap().kind(),
@@ -105,7 +105,7 @@ fn gpu_pixels_normalize_origin_alpha_and_png() {
     )
     .unwrap();
     assert_eq!(image.rgba(), &[255, 0, 0, 255, 0, 64, 128, 128]);
-    let png = resvg::tiny_skia::Pixmap::decode_png(&image.png().unwrap()).unwrap();
+    let png = tiny_skia::Pixmap::decode_png(&image.png().unwrap()).unwrap();
     assert_eq!(png.data(), &[255, 0, 0, 255, 0, 32, 64, 128]);
     assert_eq!(
         RgbaImage::from_gpu(

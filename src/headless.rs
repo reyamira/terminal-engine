@@ -1,70 +1,28 @@
 //! Portable CPU screenshots of native sessions and independent views.
 //!
-//! `resvg` shapes text with system or caller-supplied fonts and rasterizes without
-//! a display server or GPU. Set the session's cell size to the renderer's cell
-//! size when images must align exactly. Font files make output reproducible on
-//! machines with different installed fonts. Blink is captured in its visible phase.
+//! Text uses system or caller-supplied fonts and renders without a display server
+//! or GPU. Set the session's cell size to the renderer's cell size when images
+//! must align exactly. Font files make output reproducible across machines.
+//! Blink is captured in its visible phase.
 
-mod svg;
 #[cfg(test)]
 mod tests;
 
-use crate::{Error, ErrorKind, Frame, ImageResource, Result, Session, View};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use resvg::{tiny_skia, usvg};
-use std::path::{Path, PathBuf};
-
-/// Font, cell geometry, appearance, and allocation limits for a CPU renderer.
-#[derive(Clone, Debug)]
-pub struct RenderOptions {
-    pub font_family: String,
-    /// Font size in output pixels, not points.
-    pub font_size: f32,
-    pub cell_width: u32,
-    pub cell_height: u32,
-    /// Text baseline measured down from the cell's top edge.
-    pub baseline: f32,
-    pub padding: u32,
-    pub load_system_fonts: bool,
-    pub font_files: Vec<PathBuf>,
-    pub selection_background: u32,
-    pub selection_foreground: u32,
-    pub show_cursor: bool,
-    /// Limits both the output bitmap and each decoded image resource.
-    pub max_pixels: u64,
-    /// Bounds generated SVG, including embedded image data.
-    pub max_svg_bytes: usize,
-}
-
-impl Default for RenderOptions {
-    fn default() -> Self {
-        Self {
-            font_family: "monospace".into(),
-            font_size: 16.0,
-            cell_width: 10,
-            cell_height: 22,
-            baseline: 16.0,
-            padding: 24,
-            load_system_fonts: true,
-            font_files: Vec::new(),
-            selection_background: 0x364f73,
-            selection_foreground: 0xf4f7ff,
-            show_cursor: true,
-            max_pixels: 16_777_216,
-            max_svg_bytes: 32 * 1024 * 1024,
-        }
-    }
-}
+pub use crate::render_core::RenderOptions;
+use crate::render_core::{Rectangle, Scene, SharedText, Source, TextResources, rgb};
+use crate::{Error, ErrorKind, Frame, Result, Session, View};
+use std::{cell::RefCell, path::Path, rc::Rc};
+use tiny_skia::{Paint, Pixmap, Rect, Transform};
 
 /// Reusable font database and rendering configuration. No process or window is created.
 pub struct Renderer {
     options: RenderOptions,
-    fonts: usvg::FontdbResolver,
+    resources: SharedText,
 }
 
 /// An opaque, sRGB screenshot. All alpha bytes are 255, so RGBA is straight RGBA8.
 pub struct Screenshot {
-    pixels: tiny_skia::Pixmap,
+    pixels: Pixmap,
 }
 
 impl Screenshot {
@@ -87,195 +45,225 @@ impl Screenshot {
 
 impl Renderer {
     pub fn new(options: RenderOptions) -> Result<Self> {
-        if options.cell_width == 0
-            || options.cell_height == 0
-            || options.cell_width > 4096
-            || options.cell_height > 4096
-            || !options.font_size.is_finite()
-            || options.font_size <= 0.0
-            || options.font_size > 4096.0
-            || !options.baseline.is_finite()
-            || options.baseline < 0.0
-            || options.baseline > options.cell_height as f32
-            || options.font_family.trim().is_empty()
-            || options.max_pixels == 0
-            || options.max_svg_bytes == 0
-        {
-            return Err(Error::invalid("invalid headless font, geometry, or limits"));
-        }
-        svg::check_bytes(
-            0,
-            options
-                .font_family
-                .len()
-                .checked_mul(6)
-                .ok_or_else(svg::limit)?,
-            &options,
-        )?;
-        let mut fonts = usvg::fontdb::Database::new();
-        if options.load_system_fonts {
-            fonts.load_system_fonts();
-        }
-        for path in &options.font_files {
-            fonts.load_font_file(path)?;
-        }
-        if fonts.faces().next().is_none() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "headless rendering needs a system font or a supplied font file",
-            ));
-        }
-        // Font files do not configure generic families. Resolve those even when
-        // the caller disables system fonts or requests an unavailable family.
-        use usvg::fontdb::{Family, Query};
-        if fonts
-            .query(&Query {
-                families: &[Family::Monospace],
-                ..Default::default()
-            })
-            .is_none()
-        {
-            let family = fonts
-                .faces()
-                .find(|face| face.monospaced)
-                .or_else(|| fonts.faces().next())
-                .and_then(|face| face.families.first())
-                .map(|family| family.0.clone());
-            if let Some(family) = family {
-                fonts.set_monospace_family(family);
-            }
-        }
-        if fonts
-            .query(&Query {
-                families: &[Family::Serif],
-                ..Default::default()
-            })
-            .is_none()
-        {
-            let family = fonts
-                .faces()
-                .next()
-                .and_then(|face| face.families.first())
-                .map(|family| family.0.clone());
-            if let Some(family) = family {
-                fonts.set_serif_family(family);
-            }
-        }
-        Ok(Self {
-            options,
-            fonts: usvg::FontdbResolver::new(move || fonts),
-        })
+        let resources = Rc::new(RefCell::new(TextResources::new(&options)?));
+        Ok(Self { options, resources })
     }
 
     pub fn options(&self) -> &RenderOptions {
         &self.options
     }
 
+    /// Create an incremental target sharing this renderer's font and glyph caches.
+    /// Each target must track one session or view; invalidate it before switching sources.
+    pub fn target(&self) -> Target {
+        Target {
+            scene: Scene::new(self.resources.clone(), self.options.clone()),
+            screenshot: None,
+        }
+    }
+
     pub fn render_session(&self, session: &mut Session) -> Result<Screenshot> {
-        let scene = svg::scene(session.frame()?, &self.options)?;
-        self.finish(scene, |id| {
-            session.with_image(id, |image| self.image(image))?
-        })
+        let mut target = self.target();
+        target.render_session(session)?;
+        Ok(target.screenshot.unwrap())
     }
 
     pub fn render_view(&self, view: &mut View) -> Result<Screenshot> {
-        let scene = svg::scene(view.frame()?, &self.options)?;
-        self.finish(scene, |id| {
-            view.with_image(id, |image| self.image(image))?
-        })
+        let mut target = self.target();
+        target.render_view(view)?;
+        Ok(target.screenshot.unwrap())
     }
 
     /// Render a captured frame without image resources. Image placements require
     /// `render_session` or `render_view` so the native image remains alive.
     pub fn render_frame(&self, frame: &Frame) -> Result<Screenshot> {
+        let mut target = self.target();
+        target.render_frame(frame)?;
+        Ok(target.screenshot.unwrap())
+    }
+}
+
+/// A reusable CPU bitmap and incremental scene, with renderer-owned shared caches.
+/// Rendering updates the bitmap in place. Reading its RGBA bytes does not copy them.
+/// The target keeps its resources alive after the renderer is dropped.
+pub struct Target {
+    scene: Scene,
+    screenshot: Option<Screenshot>,
+}
+
+impl Target {
+    /// Force a full redraw on the next render, for example after switching views.
+    pub fn invalidate(&mut self) {
+        self.scene.invalidate();
+    }
+
+    /// Return the most recently rendered bitmap, if a render has completed.
+    pub fn screenshot(&self) -> Option<&Screenshot> {
+        self.screenshot.as_ref()
+    }
+
+    pub fn render_session(&mut self, session: &mut Session) -> Result<&Screenshot> {
+        self.render(Source::Session(session))
+    }
+
+    pub fn render_view(&mut self, view: &mut View) -> Result<&Screenshot> {
+        self.render(Source::View(view))
+    }
+
+    /// Render a captured frame. Native image placements require a session or view.
+    pub fn render_frame(&mut self, frame: &Frame) -> Result<&Screenshot> {
         if !frame.placements.is_empty() {
             return Err(Error::invalid(
                 "use render_session or render_view for image placements",
             ));
         }
-        self.finish(svg::scene(frame, &self.options)?, |_| unreachable!())
+        self.render(Source::Frame(frame))
     }
 
-    fn finish(
-        &self,
-        mut scene: svg::Scene,
-        mut image: impl FnMut(u32) -> Result<String>,
-    ) -> Result<Screenshot> {
-        scene.images.sort_unstable();
-        scene.images.dedup();
-        scene.document.push_str("<defs>");
-        for id in scene.images {
-            let resource = image(id)?;
-            svg::check_bytes(scene.document.len(), resource.len(), &self.options)?;
-            scene.document.push_str(&resource);
+    fn render(&mut self, source: Source<'_>) -> Result<&Screenshot> {
+        let previous_background = self.scene.background;
+        if let Err(error) = self.scene.update(source) {
+            self.scene.invalidate();
+            return Err(error);
         }
-        scene.document.push_str("</defs></svg>");
-        svg::check_bytes(scene.document.len(), 0, &self.options)?;
-        let mut options = usvg::Options::default();
-        options.font_family = self.options.font_family.clone();
-        options.font_size = self.options.font_size;
-        let resolvers = usvg::Resolvers {
-            font: &self.fonts,
-            ..Default::default()
-        };
-        let tree =
-            usvg::Tree::from_str(&scene.document, &options, &resolvers).map_err(Error::data)?;
-        let mut pixels = tiny_skia::Pixmap::new(scene.width, scene.height)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded, "cannot allocate screenshot"))?;
-        resvg::render(
-            &tree,
-            tiny_skia::Transform::identity(),
-            &mut pixels.as_mut(),
+        let resized = self.screenshot.as_ref().is_none_or(|screenshot| {
+            screenshot.width() != self.scene.width || screenshot.height() != self.scene.height
+        });
+        if resized {
+            let pixels = Pixmap::new(self.scene.width, self.scene.height).ok_or_else(|| {
+                self.scene.invalidate();
+                Error::new(ErrorKind::LimitExceeded, "cannot allocate screenshot")
+            })?;
+            self.screenshot = Some(Screenshot { pixels });
+        }
+        let screenshot = self.screenshot.as_mut().unwrap();
+        let repaint = resized || previous_background != self.scene.background;
+        rasterize(&self.scene, &mut screenshot.pixels, repaint);
+        Ok(screenshot)
+    }
+}
+
+fn rectangles(pixmap: &mut Pixmap, rectangles: &[Rectangle], padding: u32) {
+    let padding = padding as f32;
+    let right = pixmap.width() as f32 - padding;
+    let bottom = pixmap.height() as f32 - padding;
+    for rect in rectangles {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(
+            (rect.color >> 16) as u8,
+            (rect.color >> 8) as u8,
+            rect.color as u8,
+            255,
         );
-        Ok(Screenshot { pixels })
+        let x = (rect.x + padding).max(padding);
+        let y = (rect.y + padding).max(padding);
+        let width = (rect.x + padding + rect.width).min(right) - x;
+        let height = (rect.y + padding + rect.height).min(bottom) - y;
+        if let Some(bounds) = Rect::from_xywh(x, y, width, height) {
+            pixmap.fill_rect(bounds, &paint, Transform::identity(), None);
+        }
     }
+}
 
-    fn image(&self, image: ImageResource<'_>) -> Result<String> {
-        svg::check_pixels(image.width, image.height, &self.options)?;
-        let channels = match image.format {
-            "rgb" => 3,
-            "rgba" => 4,
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "unsupported headless image format",
-                ));
+fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
+    if !repaint && scene.dirty.is_empty() {
+        return;
+    }
+    let options = &scene.options;
+    let padding = options.padding as usize;
+    let width = pixmap.width() as usize;
+    let viewport_width = width - padding * 2;
+    let viewport_height = pixmap.height() as usize - padding * 2;
+    let stride = width * 4;
+    let layer_stride = viewport_width * 4;
+    let background = rgb(scene.background);
+    let background = [background.r(), background.g(), background.b(), 255];
+    if repaint {
+        for pixel in pixmap.data_mut().chunks_exact_mut(4) {
+            pixel.copy_from_slice(&background);
+        }
+    }
+    let mut shared = scene.resources.borrow_mut();
+    let TextResources { fonts, swash, .. } = &mut *shared;
+    let count = if repaint {
+        scene.rows.len()
+    } else {
+        scene.dirty.len()
+    };
+    for index in 0..count {
+        let row_index = if repaint { index } else { scene.dirty[index] };
+        let top = (row_index * options.cell_height as usize).min(viewport_height);
+        let bottom = (top + options.cell_height as usize).min(viewport_height);
+        for y in top..bottom {
+            let start = (y + padding) * stride + padding * 4;
+            let target = &mut pixmap.data_mut()[start..start + layer_stride];
+            if let Some(under) = &scene.layers.under {
+                target.copy_from_slice(&under.data()[y * layer_stride..(y + 1) * layer_stride]);
+            } else {
+                for pixel in target.chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&background);
+                }
             }
-        };
-        let expected = u64::from(image.width) * u64::from(image.height) * channels;
-        if usize::try_from(expected).ok() != Some(image.pixels.len()) {
-            return Err(Error::data("invalid headless image length"));
         }
-        let mut pixmap = tiny_skia::Pixmap::new(image.width, image.height).ok_or_else(|| {
-            Error::new(ErrorKind::LimitExceeded, "cannot allocate terminal image")
-        })?;
-        for (src, dst) in image
-            .pixels
-            .chunks_exact(channels as usize)
-            .zip(pixmap.pixels_mut())
-        {
-            *dst = tiny_skia::ColorU8::from_rgba(
-                src[0],
-                src[1],
-                src[2],
-                if channels == 4 { src[3] } else { 255 },
-            )
-            .premultiply();
+        let row = &scene.rows[row_index];
+        if scene.layers.under.is_none() {
+            rectangles(pixmap, &row.backgrounds, options.padding);
         }
-        let png = pixmap.encode_png().map_err(Error::data)?;
-        let encoded_len = png
-            .len()
-            .checked_add(2)
-            .and_then(|n| n.checked_div(3))
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(svg::limit)?;
-        svg::check_bytes(encoded_len, 256, &self.options)?;
-        Ok(format!(
-            "<image id=\"image{}\" width=\"{}\" height=\"{}\" href=\"data:image/png;base64,{}\"/>",
-            image.id,
-            image.width,
-            image.height,
-            STANDARD.encode(png)
-        ))
+        if let Some(cursor) = &row.cursor {
+            rectangles(pixmap, std::slice::from_ref(cursor), options.padding);
+        }
+        let data = pixmap.data_mut();
+        for text in &row.text {
+            for glyph in &text.buffer.glyphs {
+                let physical = glyph.physical((text.x, text.y + options.baseline), 1.0);
+                swash.with_pixels(
+                    fonts,
+                    physical.cache_key,
+                    rgb(text.color),
+                    |dx, dy, color| {
+                        let x = physical.x + dx;
+                        let y = physical.y + dy;
+                        if x < text.x as i32
+                            || x >= (text.x + text.width) as i32
+                            || y < text.y as i32
+                            || y >= (text.y + options.cell_height as f32) as i32
+                            || x < 0
+                            || x >= viewport_width as i32
+                            || y < 0
+                            || y >= viewport_height as i32
+                        {
+                            return;
+                        }
+                        let offset = (y as usize + padding) * stride + (x as usize + padding) * 4;
+                        let alpha = u32::from(color.a());
+                        for (channel, source) in
+                            [color.r(), color.g(), color.b()].into_iter().enumerate()
+                        {
+                            data[offset + channel] = ((u32::from(source) * alpha
+                                + u32::from(data[offset + channel]) * (255 - alpha)
+                                + 127)
+                                / 255) as u8;
+                        }
+                    },
+                );
+            }
+        }
+        rectangles(pixmap, &row.decorations, options.padding);
+        if let Some(over) = &scene.layers.over {
+            for y in top..bottom {
+                let start = (y + padding) * stride + padding * 4;
+                for (target, source) in pixmap.data_mut()[start..start + layer_stride]
+                    .chunks_exact_mut(4)
+                    .zip(over.data()[y * layer_stride..(y + 1) * layer_stride].chunks_exact(4))
+                {
+                    let alpha = u32::from(source[3]);
+                    for channel in 0..3 {
+                        target[channel] = (u32::from(source[channel])
+                            + (u32::from(target[channel]) * (255 - alpha) + 127) / 255)
+                            .min(255) as u8;
+                    }
+                }
+            }
+        }
     }
 }

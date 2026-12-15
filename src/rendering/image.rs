@@ -60,14 +60,12 @@ impl RgbaImage {
                 data,
             } => {
                 // tiny-skia's encoder expects premultiplied pixels, unlike rgba().
-                let mut pixmap =
-                    resvg::tiny_skia::Pixmap::new(*width, *height).ok_or_else(|| {
-                        Error::new(ErrorKind::LimitExceeded, "cannot allocate PNG pixels")
-                    })?;
+                let mut pixmap = tiny_skia::Pixmap::new(*width, *height).ok_or_else(|| {
+                    Error::new(ErrorKind::LimitExceeded, "cannot allocate PNG pixels")
+                })?;
                 for (rgba, pixel) in data.chunks_exact(4).zip(pixmap.pixels_mut()) {
-                    *pixel =
-                        resvg::tiny_skia::ColorU8::from_rgba(rgba[0], rgba[1], rgba[2], rgba[3])
-                            .premultiply();
+                    *pixel = tiny_skia::ColorU8::from_rgba(rgba[0], rgba[1], rgba[2], rgba[3])
+                        .premultiply();
                 }
                 pixmap.encode_png().map_err(Error::data)
             }

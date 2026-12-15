@@ -41,6 +41,8 @@ pub mod recognition;
 pub mod recording;
 #[cfg(feature = "pty")]
 pub mod remote;
+#[cfg(feature = "render-core")]
+mod render_core;
 #[cfg(feature = "headless")]
 pub mod rendering;
 #[cfg(feature = "session")]
@@ -61,6 +63,8 @@ pub use termination::ProcessTermination;
 mod transport;
 #[cfg(feature = "session")]
 mod vt;
+#[cfg(feature = "render-gpu")]
+pub mod wgpu_renderer;
 
 #[cfg(feature = "session")]
 pub use delta::*;

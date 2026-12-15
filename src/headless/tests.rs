@@ -1,14 +1,13 @@
 use super::*;
 use crate::{SelectionInput, SessionOptions, Theme};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 fn renderer() -> Renderer {
-    Renderer {
-        options: RenderOptions {
-            padding: 2,
-            ..Default::default()
-        },
-        fonts: usvg::FontdbResolver::default(),
-    }
+    Renderer::new(RenderOptions {
+        padding: 2,
+        ..Default::default()
+    })
+    .unwrap()
 }
 
 fn session() -> Session {
@@ -82,11 +81,14 @@ fn native_unicode_widths_preserve_cell_geometry() {
     assert_eq!(frame.lines[0].cells[0].width, 2);
     assert_eq!(frame.lines[0].cells[1].width, 0);
     assert_eq!(frame.lines[0].cells[2].text, "e\u{301}");
+    let frame_image = renderer.render_frame(&frame).unwrap();
     let image = renderer.render_session(&mut session).unwrap();
     for x in [5, 15, 25] {
-        assert_eq!(pixel(&image, x, 5), &[9, 80, 160, 255]);
+        // Sample the cell edge, not a glyph pixel.
+        assert_eq!(pixel(&image, x, 23), &[9, 80, 160, 255]);
     }
     assert_eq!(pixel(&image, 35, 5), &[16, 32, 48, 255]);
+    assert_eq!(image.rgba(), frame_image.rgba());
 }
 
 #[test]
@@ -130,35 +132,23 @@ fn kitty_placements_survive_independent_view_and_crop() {
         source_width: 1,
         source_height: 1,
     });
-    let scene = svg::scene(&frame, renderer.options()).unwrap();
-    let crop = renderer
-        .finish(scene, |id| {
-            renderer.image(ImageResource {
-                id,
-                width: 2,
-                height: 1,
-                format: "rgba",
-                pixels: &[255, 0, 0, 255, 0, 255, 0, 255],
-                generation: 0,
-            })
-        })
+    assert!(renderer.render_frame(&frame).is_err());
+    let mut cropped_session = self::session();
+    cropped_session
+        .feed(
+            format!("\x1b_Ga=T,f=32,s=2,v=1,c=1,r=1,x=1,y=0,w=1,h=1;{pixels}\x1b\\\x1b[?25l")
+                .as_bytes(),
+        )
         .unwrap();
+    let crop = renderer.render_session(&mut cropped_session).unwrap();
     let cropped = pixel(&crop, 7, 12);
     assert!(cropped[1] > 240 && cropped[0] < 15, "{cropped:?}");
-    frame.background = 0x102030;
-    frame.placements[0].source_x = 0;
-    let translucent = renderer
-        .finish(svg::scene(&frame, renderer.options()).unwrap(), |id| {
-            renderer.image(ImageResource {
-                id,
-                width: 1,
-                height: 1,
-                format: "rgba",
-                pixels: &[255, 0, 0, 128],
-                generation: 0,
-            })
-        })
+    let mut translucent_session = self::session();
+    let pixels = STANDARD.encode([255, 0, 0, 128]);
+    translucent_session
+        .feed(format!("\x1b_Ga=T,f=32,s=1,v=1,c=1,r=1;{pixels}\x1b\\\x1b[?25l").as_bytes())
         .unwrap();
+    let translucent = renderer.render_session(&mut translucent_session).unwrap();
     let blended = pixel(&translucent, 7, 12);
     assert!(
         blended[0].abs_diff(136) <= 1
@@ -225,5 +215,51 @@ fn invalid_geometry_and_allocation_limits_fail_before_rendering() {
             .unwrap()
             .kind(),
         ErrorKind::LimitExceeded
+    );
+}
+
+#[test]
+fn incremental_targets_preserve_independent_views_and_redraw_padding() {
+    let renderer = renderer();
+    let mut session = session();
+    session.feed(b"first\r\nsecond\x1b[?25l").unwrap();
+    let mut view = session.view().unwrap();
+    let mut selected = renderer.target();
+    let mut live = renderer.target();
+    selected.render_view(&mut view).unwrap();
+    live.render_session(&mut session).unwrap();
+    view.select(SelectionInput {
+        kind: "range".into(),
+        column: 0,
+        row: 0,
+        end_column: Some(2),
+        end_row: Some(0),
+        rectangle: false,
+    })
+    .unwrap();
+    assert_eq!(
+        selected.render_view(&mut view).unwrap().rgba(),
+        renderer.render_view(&mut view).unwrap().rgba()
+    );
+    session.feed(b"\x1b[1;1Hnew\x1b[2;3H\x1b[?25h").unwrap();
+    assert_eq!(
+        live.render_session(&mut session).unwrap().rgba(),
+        renderer.render_session(&mut session).unwrap().rgba()
+    );
+    session
+        .set_theme(&Theme {
+            background: Some(0x284868),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        live.render_session(&mut session).unwrap().rgba(),
+        renderer.render_session(&mut session).unwrap().rgba()
+    );
+    assert_eq!(pixel(live.screenshot().unwrap(), 0, 0), &[40, 72, 104, 255]);
+    selected.invalidate();
+    assert_eq!(
+        selected.render_session(&mut session).unwrap().rgba(),
+        live.screenshot().unwrap().rgba()
     );
 }

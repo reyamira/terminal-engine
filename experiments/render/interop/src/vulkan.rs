@@ -4,10 +4,13 @@
 //! Same-device Texture clones are usable by another compositor, but cannot cross
 //! devices or processes. External export needs explicitly exportable allocation,
 //! format/modifier negotiation, queue ownership and producer/consumer completion.
-//! This probe exercises the supported single-plane DMA-BUF importer only.
+//! The native export probe uses this importer on an independent logical device.
 use super::Result;
 use ash::vk;
-use std::{os::unix::fs::MetadataExt, path::Path};
+use std::{
+    os::{fd::BorrowedFd, unix::fs::MetadataExt},
+    path::Path,
+};
 use terminal_engine::GpuDmabufLease;
 use wgpu::hal::api::Vulkan;
 
@@ -15,6 +18,7 @@ pub async fn device(node: &Path) -> Result<(wgpu::Device, wgpu::Queue)> {
     let expected = std::fs::metadata(node)?.rdev();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
+        flags: wgpu::InstanceFlags::default().with_env(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     for adapter in instance.enumerate_adapters(wgpu::Backends::VULKAN).await {
@@ -66,14 +70,37 @@ pub fn import(
     device: &wgpu::Device,
     frame: &GpuDmabufLease,
 ) -> Result<(wgpu::Texture, vk::ExternalMemoryFeatureFlags)> {
-    if frame.fourcc != u32::from_le_bytes(*b"AR24") || frame.modifier != 0 {
+    import_fd(
+        device,
+        frame.fd(),
+        frame.width,
+        frame.height,
+        frame.stride,
+        frame.offset,
+        frame.fourcc,
+        frame.modifier,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn import_fd(
+    device: &wgpu::Device,
+    fd: BorrowedFd<'_>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    fourcc: u32,
+    modifier_value: u64,
+) -> Result<(wgpu::Texture, vk::ExternalMemoryFeatureFlags)> {
+    if fourcc != u32::from_le_bytes(*b"AR24") || modifier_value != 0 {
         return Err("expected single-plane linear ARGB8888".into());
     }
     let desc = wgpu::TextureDescriptor {
         label: Some("terminal exported DMA-BUF"),
         size: wgpu::Extent3d {
-            width: frame.width,
-            height: frame.height,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -98,7 +125,7 @@ pub fn import(
     };
     let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan device")?;
     let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-        .drm_format_modifier(frame.modifier)
+        .drm_format_modifier(modifier_value)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -120,8 +147,8 @@ pub fn import(
                 &mut props,
             )
     }?;
-    if frame.width > props.image_format_properties.max_extent.width
-        || frame.height > props.image_format_properties.max_extent.height
+    if width > props.image_format_properties.max_extent.width
+        || height > props.image_format_properties.max_extent.height
         || !external_props
             .external_memory_properties
             .external_memory_features
@@ -133,11 +160,11 @@ pub fn import(
     // the original storage lease remains retained by the caller until release completes.
     let raw = unsafe {
         hal.texture_from_dmabuf_fd(
-            frame.fd().try_clone_to_owned()?,
+            fd.try_clone_to_owned()?,
             &hal_desc,
-            frame.modifier,
-            u64::from(frame.stride),
-            u64::from(frame.offset),
+            modifier_value,
+            u64::from(stride),
+            u64::from(offset),
         )
     }?;
     drop(hal);
@@ -155,11 +182,31 @@ pub fn ownership(
     texture: &wgpu::Texture,
     acquire: bool,
 ) -> Result<wgpu::SubmissionIndex> {
+    ownership_impl(device, queue, texture, acquire, true)
+}
+
+pub fn ownership_external(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    acquire: bool,
+) -> Result<wgpu::SubmissionIndex> {
+    ownership_impl(device, queue, texture, acquire, false)
+}
+
+fn ownership_impl(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    acquire: bool,
+    allow_foreign: bool,
+) -> Result<wgpu::SubmissionIndex> {
     let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan device")?;
     let texture_hal = unsafe { texture.as_hal::<Vulkan>() }.ok_or("missing imported texture")?;
-    let foreign = hal
-        .enabled_device_extensions()
-        .contains(&ash::ext::queue_family_foreign::NAME);
+    let foreign = allow_foreign
+        && hal
+            .enabled_device_extensions()
+            .contains(&ash::ext::queue_family_foreign::NAME);
     let external = if foreign {
         vk::QUEUE_FAMILY_FOREIGN_EXT
     } else {

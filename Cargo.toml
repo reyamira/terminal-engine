@@ -22,7 +22,10 @@ transport-experiment = ["pty", "dep:mio"]
 png = ["session", "libghostty-vt/auto-png"]
 schema = ["dep:schemars"]
 accessibility = ["session", "dep:accesskit"]
-headless = ["session", "dep:resvg"]
+render-core = ["session", "dep:cosmic-text", "dep:tiny-skia", "dep:qwertty-term-sprite"]
+headless = ["render-core"]
+render-cpu = ["headless"]
+render-gpu = ["render-core", "dep:glyphon", "dep:wgpu", "dep:bytemuck"]
 automation = ["session", "dep:similar"]
 recording = ["session", "dep:asciicast-rs"]
 recognition = ["session", "dep:regex", "dep:linkify"]
@@ -31,7 +34,12 @@ gpu-experiment = ["png", "dep:libc", "libghostty-vt/offscreen"]
 
 [dependencies]
 accesskit = { version = "0.25.2", optional = true }
-resvg = { version = "0.51.0", optional = true }
+cosmic-text = { version = "0.19", optional = true }
+tiny-skia = { version = "0.12", optional = true }
+qwertty-term-sprite = { version = "0.4", optional = true }
+glyphon = { version = "0.12", optional = true }
+wgpu = { version = "30", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
 similar = { version = "2", optional = true }
 asciicast-rs = { version = "0.4.4", optional = true, default-features = false }
 base64 = "0.22.1"
@@ -51,6 +59,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
+pollster = "0.4"
 serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -74,6 +83,10 @@ required-features = ["session"]
 
 [[example]]
 name = "headless"
+required-features = ["headless"]
+
+[[example]]
+name = "render_scale"
 required-features = ["headless"]
 
 [[example]]

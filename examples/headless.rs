@@ -95,7 +95,7 @@ fn main() -> terminal_engine::Result<()> {
     put(
         25,
         4,
-        "\x1b[38;2;100;116;139m92 × 26 cells    16 px type    resvg / CPU    target/headless.png",
+        "\x1b[38;2;100;116;139m92 × 26 cells    16 px type    cosmic-text / CPU    target/headless.png",
     );
     // A small, raw-RGBA Kitty graphic exercises placement and alpha composition.
     let mut pixels = Vec::new();
