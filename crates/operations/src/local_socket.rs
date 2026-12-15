@@ -1,0 +1,219 @@
+use nix::unistd::geteuid;
+use std::{
+    fs::{self, DirBuilder},
+    io,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    },
+    path::{Component, Path, PathBuf},
+};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
+
+const MAX_FRAME: usize = 1024 * 1024;
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+fn directory(path: &Path, create: bool) -> io::Result<()> {
+    if !path.is_absolute()
+        || path
+            .as_os_str()
+            .as_bytes()
+            .split(|byte| *byte == b'/')
+            .any(|part| part == b"." || part == b"..")
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(invalid(
+            "Use an absolute socket path without . or .. components.",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("The socket needs a private parent directory."))?;
+    let mut current = PathBuf::new();
+    for component in parent.components() {
+        current.push(component.as_os_str());
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && create && current == parent =>
+            {
+                DirBuilder::new().mode(0o700).create(&current)?;
+                fs::symlink_metadata(&current)?
+            }
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(invalid(
+                "Socket paths must not contain symlinks or non-directories.",
+            ));
+        }
+        if metadata.uid() != 0 && metadata.uid() != geteuid().as_raw() {
+            return Err(invalid(
+                "Socket directories must belong to this user or root.",
+            ));
+        }
+        if current == parent
+            && (metadata.uid() != geteuid().as_raw() || metadata.mode() & 0o777 != 0o700)
+        {
+            return Err(invalid(
+                "The socket directory must belong to this user and have mode 0700.",
+            ));
+        }
+        // A writable ancestor without the sticky bit permits other users to replace the private directory.
+        if current != parent && metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 {
+            return Err(invalid(
+                "Socket ancestors must not be writable by other users without the sticky bit.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub struct SocketGuard {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl SocketGuard {
+    pub fn bind(path: &Path) -> io::Result<(UnixListener, Self)> {
+        directory(path, true)?;
+        // bind never removes or replaces an existing file, socket, or symlink.
+        let listener = UnixListener::bind(path)?;
+        let metadata = fs::symlink_metadata(path)?;
+        let guard = Self {
+            path: path.into(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok((listener, guard))
+    }
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        if let Ok(metadata) = fs::symlink_metadata(&self.path) {
+            if metadata.file_type().is_socket()
+                && metadata.dev() == self.device
+                && metadata.ino() == self.inode
+            {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+pub async fn connect(path: &Path) -> io::Result<UnixStream> {
+    directory(path, false)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket()
+        || metadata.uid() != geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(invalid("Expected a user-owned private Unix socket."));
+    }
+    let stream = UnixStream::connect(path).await?;
+    check_peer(&stream)?;
+    Ok(stream)
+}
+
+pub fn check_peer(stream: &UnixStream) -> io::Result<()> {
+    if stream.peer_cred()?.uid() != geteuid().as_raw() {
+        return Err(invalid("The socket peer belongs to another user."));
+    }
+    Ok(())
+}
+
+pub async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return if frame.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Incomplete JSON line.",
+                ))
+            };
+        }
+        let length = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(available.len());
+        if frame.len() + length > MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSON lines must not exceed 1 MiB.",
+            ));
+        }
+        frame.extend_from_slice(&available[..length]);
+        reader.consume(length);
+        if frame.last() == Some(&b'\n') {
+            return Ok(Some(frame));
+        }
+    }
+}
+
+pub struct Remote {
+    stream: BufReader<UnixStream>,
+}
+
+impl Remote {
+    pub async fn new(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            stream: BufReader::new(connect(path).await?),
+        })
+    }
+
+    pub async fn call(
+        &mut self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, terminal_engine_operations::contract::Failure> {
+        let result = self.exchange(tool, arguments).await;
+        result.unwrap_or_else(|error| {
+            Err(terminal_engine_operations::contract::Failure {
+                code: "connection".into(),
+                message: error.to_string(),
+            })
+        })
+    }
+
+    async fn exchange(
+        &mut self,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> io::Result<Result<serde_json::Value, terminal_engine_operations::contract::Failure>> {
+        let mut frame =
+            serde_json::to_vec(&serde_json::json!({"tool":tool,"arguments":arguments}))?;
+        frame.push(b'\n');
+        if frame.len() > MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "JSON lines must not exceed 1 MiB.",
+            ));
+        }
+        self.stream.get_mut().write_all(&frame).await?;
+        let frame = read_frame(&mut self.stream).await?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "The host disconnected.")
+        })?;
+        let value: serde_json::Value = serde_json::from_slice(&frame)?;
+        if value["ok"] == true {
+            Ok(Ok(value["result"].clone()))
+        } else {
+            Ok(Err(serde_json::from_value(value["error"].clone())?))
+        }
+    }
+}

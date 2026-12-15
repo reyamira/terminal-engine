@@ -4,10 +4,10 @@ mod owner;
 
 use std::{
     sync::{Arc, Mutex, mpsc},
-    thread::{self, JoinHandle, ThreadId},
+    thread::{self, ThreadId},
     time::Instant,
 };
-use terminal_engine::{SchedulerWake, automation::Cancel};
+use terminal_engine::automation::{Cancel, owner::Owner};
 
 uniffi::setup_scaffolding!();
 
@@ -103,10 +103,7 @@ impl Drop for WaitOperation {
 
 #[derive(uniffi::Object)]
 pub struct Session {
-    requests: mpsc::Sender<owner::Request>,
-    wake: SchedulerWake,
-    owner: ThreadId,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    owner: Owner<owner::Request>,
 }
 
 #[uniffi::export]
@@ -120,29 +117,9 @@ impl Session {
         rows: u32,
         listener: Option<Box<dyn EventListener>>,
     ) -> Result<Arc<Self>> {
-        let (requests, receiver) = mpsc::channel();
-        let (ready, started) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
-            .name("terminal-binding-owner".into())
-            .spawn(move || owner::run(program, arguments, columns, rows, listener, receiver, ready))
-            .map_err(engine)?;
-        let owner = worker.thread().id();
-        match started.recv() {
-            Ok(Ok(wake)) => Ok(Arc::new(Self {
-                requests,
-                wake,
-                owner,
-                worker: Mutex::new(Some(worker)),
-            })),
-            Ok(Err(error)) => {
-                let _ = worker.join();
-                Err(error)
-            }
-            Err(error) => {
-                let _ = worker.join();
-                Err(engine(error))
-            }
-        }
+        Ok(Arc::new(Self {
+            owner: owner::start(program, arguments, columns, rows, listener)?,
+        }))
     }
 
     pub fn send(&self, bytes: Vec<u8>) -> Result<()> {
@@ -186,41 +163,24 @@ impl Session {
 
     /// Join the owner after it drops the scheduler and owned child transport.
     pub fn close(&self) -> Result<()> {
-        if thread::current().id() == self.owner {
+        if self.owner.is_current() {
             return Err(BindingError::ReentrantCall);
         }
-        let mut worker = self.worker.lock().unwrap();
-        if let Some(worker) = worker.take() {
-            let _ = self.request(owner::Request::Close);
-            worker.join().map_err(|_| engine("owner thread panicked"))?;
-        }
-        Ok(())
+        self.owner
+            .shutdown()
+            .map_err(|_| engine("owner thread panicked"))
     }
 }
 
 impl Session {
     fn request<T>(&self, request: impl FnOnce(Reply<T>) -> owner::Request) -> Result<T> {
-        if thread::current().id() == self.owner {
+        if self.owner.is_current() {
             return Err(BindingError::ReentrantCall);
         }
         let (reply, result) = mpsc::sync_channel(1);
-        self.requests
+        self.owner
             .send(request(reply))
             .map_err(|_| BindingError::Closed)?;
-        self.wake.wake();
         result.recv().map_err(|_| BindingError::Closed)?
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // Drop cannot report errors. Explicit close() joins and reports a panic.
-        if thread::current().id() != self.owner {
-            let _ = self.close();
-        } else {
-            let (reply, _) = mpsc::sync_channel(1);
-            let _ = self.requests.send(owner::Request::Close(reply));
-            self.wake.wake();
-        }
     }
 }

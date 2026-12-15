@@ -35,6 +35,8 @@ mod pty;
 pub mod recognition;
 #[cfg(feature = "recording")]
 pub mod recording;
+#[cfg(feature = "pty")]
+pub mod remote;
 #[cfg(feature = "session")]
 mod scheduler;
 #[cfg(feature = "session")]

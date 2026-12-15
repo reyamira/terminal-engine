@@ -8,8 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 use terminal_engine::{
-    Scheduler, SchedulerWake, SessionId, SessionOptions,
-    automation::{self, Condition, Poll, Wait},
+    Scheduler, SessionId, SessionOptions, SessionUpdate,
+    automation::{
+        self, Condition, Poll, Wait,
+        owner::{Handler, Owner, StartError},
+    },
     stream,
 };
 
@@ -20,7 +23,6 @@ pub(super) enum Request {
     WaitText(String, u32, Reply<Arc<WaitOperation>>),
     WaitExit(u32, Reply<Arc<WaitOperation>>),
     Revision(Reply<u64>),
-    Close(Reply<()>),
 }
 
 struct Pending {
@@ -82,18 +84,16 @@ fn wait_error(error: automation::Error) -> BindingError {
     }
 }
 
-pub(super) fn run(
+pub(super) fn start(
     program: String,
     arguments: Vec<String>,
     columns: u32,
     rows: u32,
     listener: Option<Box<dyn EventListener>>,
-    requests: mpsc::Receiver<Request>,
-    ready: Reply<SchedulerWake>,
-) {
-    // Construct and destroy all !Send terminal state on this thread.
-    let mut scheduler = Scheduler::default();
-    let launched = (|| {
+) -> Result<Owner<Request>> {
+    Owner::spawn("terminal-binding-owner", move || {
+        // Construct and destroy all !Send terminal state on this thread.
+        let mut scheduler = Scheduler::default();
         let mut command = Command::new(program);
         command.args(arguments);
         let id = scheduler
@@ -136,76 +136,82 @@ pub(super) fn run(
                 .1
                 .map_err(engine)?;
         }
-        Ok(id)
-    })();
-    let id = match launched {
-        Ok(id) => id,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
-    if ready.send(Ok(scheduler.wake_handle())).is_err() {
-        return;
+        Ok(BindingOwner {
+            scheduler,
+            id,
+            pending: None,
+        })
+    })
+    .map_err(|error| match error {
+        StartError::Initialize(error) => error,
+        other => engine(other),
+    })
+}
+
+struct BindingOwner {
+    scheduler: Scheduler,
+    id: SessionId,
+    pending: Option<Pending>,
+}
+
+impl Handler for BindingOwner {
+    type Request = Request;
+
+    fn scheduler(&mut self) -> &mut Scheduler {
+        &mut self.scheduler
     }
-    let mut pending: Option<Pending> = None;
-    let mut close = None;
-    loop {
-        // Requests are published before wake; drain them before waiting again.
-        loop {
-            match requests.try_recv() {
-                Ok(Request::Send(bytes, reply)) => {
-                    let result = scheduler
-                        .with_session(id, |session| session.send(&bytes))
-                        .unwrap()
-                        .1
-                        .map_err(engine);
-                    let _ = reply.send(result);
-                }
-                Ok(Request::Observe(reply)) => {
-                    let _ = reply.send(observation(&scheduler, id));
-                }
-                Ok(Request::Resize(columns, rows, reply)) => {
-                    let result = scheduler
-                        .with_session(id, |session| session.resize(columns, rows, 10, 20))
-                        .unwrap()
-                        .1
-                        .map_err(engine);
-                    let _ = reply.send(result);
-                }
-                Ok(Request::WaitText(text, timeout, reply)) => {
-                    let result = start_wait(
-                        &scheduler,
-                        id,
-                        &mut pending,
-                        Condition::VisibleText(text),
-                        timeout,
-                    );
-                    let _ = reply.send(result);
-                }
-                Ok(Request::WaitExit(timeout, reply)) => {
-                    let result =
-                        start_wait(&scheduler, id, &mut pending, Condition::Exited, timeout);
-                    let _ = reply.send(result);
-                }
-                Ok(Request::Revision(reply)) => {
-                    let _ = reply.send(Ok(scheduler.session(id).unwrap().revision()));
-                }
-                Ok(Request::Close(reply)) => {
-                    close = Some(reply);
-                    break;
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return,
+
+    fn request(&mut self, request: Request) {
+        let Self {
+            scheduler,
+            id,
+            pending,
+        } = self;
+        let id = *id;
+        match request {
+            Request::Send(bytes, reply) => {
+                let result = scheduler
+                    .with_session(id, |session| session.send(&bytes))
+                    .unwrap()
+                    .1
+                    .map_err(engine);
+                let _ = reply.send(result);
+            }
+            Request::Observe(reply) => {
+                let _ = reply.send(observation(scheduler, id));
+            }
+            Request::Resize(columns, rows, reply) => {
+                let result = scheduler
+                    .with_session(id, |session| session.resize(columns, rows, 10, 20))
+                    .unwrap()
+                    .1
+                    .map_err(engine);
+                let _ = reply.send(result);
+            }
+            Request::WaitText(text, timeout, reply) => {
+                let result = start_wait(
+                    scheduler,
+                    id,
+                    pending,
+                    Condition::VisibleText(text),
+                    timeout,
+                );
+                let _ = reply.send(result);
+            }
+            Request::WaitExit(timeout, reply) => {
+                let result = start_wait(scheduler, id, pending, Condition::Exited, timeout);
+                let _ = reply.send(result);
+            }
+            Request::Revision(reply) => {
+                let _ = reply.send(Ok(scheduler.session(id).unwrap().revision()));
             }
         }
-        if close.is_some() {
-            break;
-        }
-        let updates = scheduler.service();
+    }
+
+    fn poll(&mut self, updates: &[SessionUpdate]) -> Option<Instant> {
         let mut deadline = None;
-        if let Some(active) = &pending {
-            let result = match active.wait.poll_updates(&scheduler, &updates) {
+        if let Some(active) = &self.pending {
+            let result = match active.wait.poll_updates(&self.scheduler, updates) {
                 Ok(Poll::Matched(value)) => Some(Ok(convert_observation(value))),
                 Ok(Poll::Pending { deadline: due }) => {
                     deadline = Some(due);
@@ -214,17 +220,15 @@ pub(super) fn run(
                 Err(error) => Some(Err(wait_error(error))),
             };
             if let Some(result) = result {
-                let _ = pending.take().unwrap().result.send(result);
+                let _ = self.pending.take().unwrap().result.send(result);
             }
         }
-        scheduler.wait(deadline.map(|due| due.saturating_duration_since(Instant::now())));
+        deadline
     }
-    if let Some(pending) = pending {
-        let _ = pending.result.send(Err(BindingError::Closed));
-    }
-    // Reply only after transport teardown has terminated/reaped the owned child.
-    drop(scheduler);
-    if let Some(reply) = close {
-        let _ = reply.send(Ok(()));
+
+    fn stopped(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            let _ = pending.result.send(Err(BindingError::Closed));
+        }
     }
 }

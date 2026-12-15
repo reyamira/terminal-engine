@@ -12,6 +12,10 @@ clap = "4.5"
 schemars = "=1.2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "signal", "net"] }
 tokio-util = "0.7"
 shlex = "1"
+nix = { version = "0.30", features = ["user", "signal", "process"] }
+
+[dev-dependencies]
+tempfile = "3"

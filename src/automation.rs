@@ -1,4 +1,4 @@
-//! Event-driven waits on the scheduler's owner thread.
+//! Event-driven waits and bounded command execution on scheduler owner threads.
 //!
 //! `poll` only inspects current state. Hosts can keep their own event loop,
 //! service sessions, and poll after each notification or returned deadline.
@@ -6,10 +6,15 @@
 #![forbid(unsafe_code)]
 
 mod driver;
+#[cfg(feature = "pty")]
+pub mod execute;
+pub mod owner;
 mod sequence;
 mod text;
 mod wait;
 
+#[cfg(feature = "pty")]
+pub use execute::{Execute, ExecuteOptions, ExecutionOutput, ExecutionStatus, execute};
 pub use sequence::{Sequence, SequenceBudget};
 
 use crate::{SchedulerWake, Session, SessionId, SessionInfo, TerminalIntelligence};

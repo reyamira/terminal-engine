@@ -1,28 +1,23 @@
 use crate::contract::{self, Failure, Snapshot, TerminalContract, TerminalRequest, TerminalSync};
-use std::{
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
+use std::time::{Duration, Instant};
+use terminal_engine::{
+    Scheduler, SchedulerWake, SessionId, SessionOptions, SessionUpdate,
+    automation::{
+        self,
+        owner::{Handler, Owner},
+    },
 };
-use terminal_engine::{Scheduler, SchedulerWake, SessionId, SessionOptions, automation};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Connection {
-    sender: mpsc::Sender<Message>,
-    wake: SchedulerWake,
-    worker: Option<thread::JoinHandle<()>>,
+    owner: Owner<Call>,
 }
 
 struct Call {
     request: TerminalRequest,
     cancellation: CancellationToken,
     reply: oneshot::Sender<Result<serde_json::Value, Failure>>,
-}
-
-enum Message {
-    Call(Call),
-    Shutdown,
 }
 
 struct CancelOnDrop {
@@ -41,28 +36,15 @@ impl Drop for CancelOnDrop {
 
 impl Connection {
     pub(crate) fn new() -> Result<Self, Failure> {
-        let (sender, receiver) = mpsc::channel();
-        let (ready, started) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
-            .name("terminal-operations".into())
-            .spawn(move || {
-                let mut engine = Engine {
-                    scheduler: Scheduler::default(),
-                    latest: None,
-                };
-                if ready.send(engine.scheduler.wake_handle()).is_ok() {
-                    engine.run(receiver);
-                }
+        let owner = Owner::spawn("terminal-operations", || {
+            Ok::<_, Failure>(Engine {
+                scheduler: Scheduler::default(),
+                latest: None,
+                pending: Vec::new(),
             })
-            .map_err(|error| Failure::new("engine_start", error))?;
-        let wake = started
-            .recv()
-            .map_err(|error| Failure::new("engine_start", error))?;
-        Ok(Self {
-            sender,
-            wake,
-            worker: Some(worker),
         })
+        .map_err(|error| Failure::new("engine_start", error))?;
+        Ok(Self { owner })
     }
 
     pub(crate) async fn call(
@@ -73,18 +55,17 @@ impl Connection {
         let token = cancellation.child_token();
         let mut guard = CancelOnDrop {
             token: token.clone(),
-            wake: self.wake.clone(),
+            wake: self.owner.wake_handle(),
             armed: true,
         };
         let (reply, response) = oneshot::channel();
-        self.sender
-            .send(Message::Call(Call {
+        self.owner
+            .send(Call {
                 request,
                 cancellation: token.clone(),
                 reply,
-            }))
+            })
             .map_err(|_| Failure::new("engine_stopped", "The session owner has stopped."))?;
-        self.wake.wake();
         tokio::select! {
             biased;
             _ = token.cancelled() => Err(Failure::new("cancelled", "The operation was cancelled.")),
@@ -92,16 +73,6 @@ impl Connection {
                 guard.armed = false;
                 result.map_err(|_| Failure::new("engine_stopped", "The session owner has stopped."))?
             }
-        }
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        let _ = self.sender.send(Message::Shutdown);
-        self.wake.wake();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
         }
     }
 }
@@ -115,6 +86,7 @@ struct Pending {
 struct Engine {
     scheduler: Scheduler,
     latest: Option<SessionId>,
+    pending: Vec<Pending>,
 }
 
 fn engine_error(error: impl ToString) -> Failure {
@@ -191,68 +163,65 @@ impl Engine {
         )
         .map_err(wait_error)
     }
+}
 
-    fn run(&mut self, receiver: mpsc::Receiver<Message>) {
-        let mut pending: Vec<Pending> = Vec::new();
-        loop {
-            let updates = self.scheduler.service();
-            loop {
-                match receiver.try_recv() {
-                    Ok(Message::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return,
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Ok(Message::Call(call)) => {
-                        if call.cancellation.is_cancelled() || call.reply.is_closed() {
-                            let _ = call.reply.send(Err(Failure::new(
-                                "cancelled",
-                                "The operation was cancelled.",
-                            )));
-                            continue;
-                        }
-                        match call.request {
-                            TerminalRequest::Wait { request } => match self.begin_wait(request) {
-                                Ok(wait) => pending.push(Pending {
-                                    wait,
-                                    cancellation: call.cancellation,
-                                    reply: call.reply,
-                                }),
-                                Err(error) => {
-                                    let _ = call.reply.send(Err(error));
-                                }
-                            },
-                            request => {
-                                let result = TerminalContract::into_result(
-                                    TerminalContract::dispatch_sync(self, request),
-                                )
-                                .map(Into::into);
-                                let _ = call.reply.send(result);
-                            }
-                        }
-                    }
-                }
-            }
-            let mut deadline: Option<Instant> = None;
-            let mut index = 0;
-            while index < pending.len() {
-                let item = &pending[index];
-                if item.cancellation.is_cancelled() || item.reply.is_closed() {
-                    item.wait.cancellation_handle().cancel();
-                }
-                let result = match item.wait.poll_updates(&self.scheduler, &updates) {
-                    Ok(automation::Poll::Pending { deadline: due }) => {
-                        deadline = Some(deadline.map_or(due, |current| current.min(due)));
-                        index += 1;
-                        continue;
-                    }
-                    Ok(automation::Poll::Matched(observation)) => snapshot(observation)
-                        .and_then(|value| serde_json::to_value(value).map_err(engine_error)),
-                    Err(error) => Err(wait_error(error)),
-                };
-                let item = pending.swap_remove(index);
-                let _ = item.reply.send(result);
-            }
-            self.scheduler
-                .wait(deadline.map(|due| due.saturating_duration_since(Instant::now())));
+impl Handler for Engine {
+    type Request = Call;
+
+    fn scheduler(&mut self) -> &mut Scheduler {
+        &mut self.scheduler
+    }
+
+    fn request(&mut self, call: Call) {
+        if call.cancellation.is_cancelled() || call.reply.is_closed() {
+            let _ = call.reply.send(Err(Failure::new(
+                "cancelled",
+                "The operation was cancelled.",
+            )));
+            return;
         }
+        match call.request {
+            TerminalRequest::Wait { request } => match self.begin_wait(request) {
+                Ok(wait) => self.pending.push(Pending {
+                    wait,
+                    cancellation: call.cancellation,
+                    reply: call.reply,
+                }),
+                Err(error) => {
+                    let _ = call.reply.send(Err(error));
+                }
+            },
+            request => {
+                let result =
+                    TerminalContract::into_result(TerminalContract::dispatch_sync(self, request))
+                        .map(Into::into);
+                let _ = call.reply.send(result);
+            }
+        }
+    }
+
+    fn poll(&mut self, updates: &[SessionUpdate]) -> Option<Instant> {
+        let mut deadline: Option<Instant> = None;
+        let mut index = 0;
+        while index < self.pending.len() {
+            let item = &self.pending[index];
+            if item.cancellation.is_cancelled() || item.reply.is_closed() {
+                item.wait.cancellation_handle().cancel();
+            }
+            let result = match item.wait.poll_updates(&self.scheduler, updates) {
+                Ok(automation::Poll::Pending { deadline: due }) => {
+                    deadline = Some(deadline.map_or(due, |current| current.min(due)));
+                    index += 1;
+                    continue;
+                }
+                Ok(automation::Poll::Matched(observation)) => snapshot(observation)
+                    .and_then(|value| serde_json::to_value(value).map_err(engine_error)),
+                Err(error) => Err(wait_error(error)),
+            };
+            let item = self.pending.swap_remove(index);
+            let _ = item.reply.send(result);
+        }
+        deadline
     }
 }
 

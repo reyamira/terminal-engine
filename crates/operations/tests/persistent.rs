@@ -1,0 +1,369 @@
+#![cfg(unix)]
+
+use nix::{
+    errno::Errno,
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::Shutdown,
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
+
+const DEADLINE: Duration = Duration::from_secs(3);
+
+struct Process {
+    child: Option<Child>,
+    input: Option<ChildStdin>,
+    output: mpsc::Receiver<Value>,
+}
+
+impl Process {
+    fn start(arguments: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_terminal-engine-operations"))
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, output) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let value = serde_json::from_str(&line).expect("JSON-only process output");
+                if sender.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child: Some(child),
+            input,
+            output,
+        }
+    }
+
+    fn read(&self) -> Value {
+        self.output
+            .recv_timeout(DEADLINE)
+            .expect("bounded process response")
+    }
+
+    fn line(&mut self, line: impl std::fmt::Display) {
+        writeln!(self.input.as_mut().unwrap(), "{line}").unwrap();
+        self.input.as_mut().unwrap().flush().unwrap();
+    }
+
+    fn finish(&mut self, signal: bool) {
+        drop(self.input.take());
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let pid = Pid::from_raw(child.id() as i32);
+        if signal {
+            kill(pid, Signal::SIGTERM).unwrap();
+        }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(child.wait());
+        });
+        match receiver.recv_timeout(DEADLINE) {
+            Ok(result) => assert!(result.unwrap().success()),
+            Err(error) => {
+                let _ = kill(pid, Signal::SIGKILL);
+                let _ = receiver.recv_timeout(DEADLINE);
+                panic!("process did not stop: {error}");
+            }
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM);
+            // Teardown normally uses finish(), which checks the shutdown deadline and exit status.
+            let _ = child.wait();
+        }
+    }
+}
+
+struct Host {
+    process: Process,
+    socket: PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+impl Host {
+    fn start(permissions: &[&str]) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = directory.path().canonicalize().unwrap().join("host.sock");
+        let mut arguments = permissions.to_vec();
+        arguments.extend(["serve", "--socket", socket.to_str().unwrap()]);
+        let process = Process::start(&arguments);
+        assert_eq!(process.read()["ready"], true);
+        assert_eq!(
+            fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        Self {
+            process,
+            socket,
+            _directory: directory,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.process.finish(true);
+        assert!(!self.socket.exists(), "shutdown must remove its socket");
+    }
+}
+
+struct Connection(BufReader<UnixStream>);
+
+impl Connection {
+    fn new(path: &Path) -> Self {
+        let stream = UnixStream::connect(path).unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        stream.set_write_timeout(Some(DEADLINE)).unwrap();
+        Self(BufReader::new(stream))
+    }
+
+    fn send(&mut self, tool: &str, arguments: Value) {
+        writeln!(
+            self.0.get_mut(),
+            "{}",
+            json!({"tool":tool,"arguments":arguments})
+        )
+        .unwrap();
+    }
+
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        assert!(self.0.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        self.send(tool, arguments);
+        let value = self.read();
+        assert_eq!(value["ok"], true, "{value}");
+        value["result"].clone()
+    }
+
+    fn denied(&mut self, tool: &str, arguments: Value, code: &str) {
+        self.send(tool, arguments);
+        let value = self.read();
+        assert_eq!(value["ok"], false, "{value}");
+        assert_eq!(value["error"]["code"], code, "{value}");
+    }
+
+    fn disconnect(mut self) {
+        self.0.get_mut().shutdown(Shutdown::Write).unwrap();
+        let mut rest = Vec::new();
+        self.0.read_to_end(&mut rest).unwrap();
+        // Host EOF follows lease release, including cancellation of an in-flight wait.
+    }
+}
+
+fn child_gone(snapshot: &Value) {
+    let pid = Pid::from_raw(snapshot["session"]["pid"].as_i64().unwrap() as i32);
+    assert_eq!(
+        kill(pid, None),
+        Err(Errno::ESRCH),
+        "the host must reap its child"
+    );
+}
+
+#[test]
+fn multiple_readers_explicit_handoff_disconnect_and_shutdown() {
+    let mut host = Host::start(&["--allow-control"]);
+    let mut first = Connection::new(&host.socket);
+    let spawned = first.call("spawn", json!({"executable":"/bin/sh","args":["-c","read value; printf 'shared:%s\\n' \"$value\"; read hold"]}));
+    let id = spawned["session"]["id"].clone();
+    assert!(id.as_str().unwrap().len() > 20);
+    first.denied("send", json!({"text":"blocked\n"}), "input_required");
+    first.call("claim", json!({}));
+    let mut second = Connection::new(&host.socket);
+    let mut waiting = Connection::new(&host.socket);
+    for reader in [&mut second, &mut waiting] {
+        assert_eq!(
+            reader.call("attach", json!({"session":id}))["session"]["id"],
+            id
+        );
+    }
+    second.denied("claim", json!({}), "input_owned");
+    second.denied("resize", json!({"columns":90,"rows":30}), "input_required");
+    second.denied("terminate", json!({}), "input_required");
+    waiting.send(
+        "wait",
+        json!({"condition":{"kind":"visible_text","text":"never-matches"},"timeout_ms":60000}),
+    );
+    second.send(
+        "wait",
+        json!({"condition":{"kind":"visible_text","text":"shared:ready"},"timeout_ms":2000}),
+    );
+    first.call("send", json!({"text":"ready\n"}));
+    let matched = second.read();
+    assert_eq!(matched["ok"], true, "{matched}");
+    assert!(
+        matched["result"]["visible_text"]
+            .as_str()
+            .unwrap()
+            .contains("shared:ready")
+    );
+    first.call("release", json!({}));
+    second.call("claim", json!({}));
+    first.denied("send", json!({"text":"blocked\n"}), "input_required");
+    assert_eq!(
+        second.call("resize", json!({"columns":91,"rows":31}))["session"]["columns"],
+        91
+    );
+    waiting.disconnect();
+    second.disconnect();
+    // A disconnected owner releases its lease without terminating the session.
+    first.call("claim", json!({}));
+    first.call("detach", json!({}));
+    first.denied("observe", json!({}), "not_attached");
+    first.disconnect();
+    let mut reconnected = Connection::new(&host.socket);
+    let listed = reconnected.call("list", json!({}));
+    assert_eq!(listed["sessions"][0]["session"]["id"], id);
+    assert_eq!(listed["sessions"][0]["input_owned"], false);
+    assert_eq!(
+        reconnected.call("attach", json!({"session":id}))["session"]["rows"],
+        31
+    );
+    host.stop();
+    child_gone(&spawned);
+    let mut remaining = String::new();
+    assert_eq!(reconnected.0.read_line(&mut remaining).unwrap(), 0);
+}
+
+#[test]
+fn host_permissions_apply_after_a_client_claims_input() {
+    let mut host = Host::start(&["--allow", "spawn"]);
+    let mut connection = Connection::new(&host.socket);
+    let spawned = connection.call(
+        "spawn",
+        json!({"executable":"/bin/sh","args":["-c","read hold"]}),
+    );
+    connection.call("claim", json!({}));
+    for (tool, arguments) in [
+        ("send", json!({"text":"no\n"})),
+        ("resize", json!({"columns":90,"rows":30})),
+        ("terminate", json!({})),
+    ] {
+        connection.denied(tool, arguments, "permission_denied");
+    }
+    connection.call("observe", json!({}));
+    host.stop();
+    child_gone(&spawned);
+    let mut read_only = Host::start(&[]);
+    Connection::new(&read_only.socket).denied(
+        "spawn",
+        json!({"executable":"/bin/sh"}),
+        "permission_denied",
+    );
+    read_only.stop();
+}
+
+#[test]
+fn cli_connection_modes_preserve_sessions_and_use_cli_projection() {
+    let mut host = Host::start(&["--allow-control"]);
+    let path = host.socket.to_str().unwrap();
+    let mut batch = Process::start(&["connect", "--socket", path, "batch"]);
+    batch.line(
+        json!({"tool":"spawn","arguments":{"executable":"/bin/sh","args":["-c","read hold"]}}),
+    );
+    let spawned = batch.read();
+    assert_eq!(spawned["ok"], true, "{spawned}");
+    let id = spawned["result"]["session"]["id"].as_str().unwrap();
+    batch.finish(false);
+    let mut repl = Process::start(&["connect", "--socket", path, "repl"]);
+    repl.line(format!("attach --session {id}"));
+    assert_eq!(repl.read()["result"]["session"]["id"], id);
+    repl.line("claim");
+    assert_eq!(repl.read()["result"]["input_owner"], true);
+    repl.line("release");
+    assert_eq!(repl.read()["result"]["input_owner"], false);
+    repl.line("quit");
+    repl.finish(false);
+    let mut one = Process::start(&[
+        "connect",
+        "--socket",
+        path,
+        "--attach",
+        id,
+        "--input",
+        "resize",
+        "--columns",
+        "94",
+        "--rows",
+        "34",
+    ]);
+    assert_eq!(one.read()["result"]["session"]["columns"], 94);
+    one.finish(false);
+    let mut cleanup = Connection::new(&host.socket);
+    cleanup.call("attach", json!({"session":id}));
+    cleanup.call("claim", json!({}));
+    cleanup.call("terminate", json!({}));
+    assert_eq!(cleanup.call("list", json!({}))["sessions"], json!([]));
+    child_gone(&spawned["result"]);
+    host.stop();
+}
+
+#[test]
+fn socket_paths_are_private_and_never_overwrite_existing_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().canonicalize().unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let existing = directory.join("existing");
+    fs::write(&existing, "preserve").unwrap();
+    let alias = directory.join("alias");
+    symlink(&directory, &alias).unwrap();
+    let public = directory.join("public");
+    fs::create_dir(&public).unwrap();
+    fs::set_permissions(&public, fs::Permissions::from_mode(0o755)).unwrap();
+    for path in [
+        existing.clone(),
+        alias.join("host.sock"),
+        public.join("host.sock"),
+        PathBuf::from("relative.sock"),
+    ] {
+        let status = Command::new(env!("CARGO_BIN_EXE_terminal-engine-operations"))
+            .args(["serve", "--socket", path.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "must reject {}", path.display());
+    }
+    assert_eq!(fs::read_to_string(existing).unwrap(), "preserve");
+    assert!(!directory.join("host.sock").exists());
+    let mut host = Host::start(&[]);
+    let status = Command::new(env!("CARGO_BIN_EXE_terminal-engine-operations"))
+        .args(["serve", "--socket", host.socket.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    Connection::new(&host.socket).call("list", json!({}));
+    host.stop();
+}

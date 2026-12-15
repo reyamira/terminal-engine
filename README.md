@@ -101,6 +101,33 @@ With `recognition`, use `detect_at(column, row)` on a session or view. Treat lin
 
 Use `automation::Sequence::new(&scheduler, id, timeout)` to chain `expect`, `send` and `expect` under one deadline. A failed step stops later sends. After input, unchanged visible text does not prove that the program responded. A fresh primary prompt requires a new prompt-start marker.
 
+### Run one command
+
+With `pty` and `automation`, pass a `std::process::Command` to
+`automation::execute(command, Default::default())`. Each call owns a new PTY.
+It does not type into an existing shell. The result includes termination
+status, elapsed time, raw merged terminal output and a truncation flag.
+Defaults limit capture to 1 MiB and execution to 30 seconds. Output can
+contain terminal escape sequences and sensitive text.
+
+For cancellation, call `automation::Execute::start`, share the cancellation
+handle with the cancelling thread, then call `run` on the owner thread.
+
+### Remote and container terminals
+
+With `pty`, use `remote::Ssh` for OpenSSH or `remote::Container` for Docker
+and Podman. Use `spawn` for an interactive session or pass the adapter's
+`command()?` result to structured execution. Install the selected client
+separately. OpenSSH ignores SSH configuration files and requires a trusted
+host key and noninteractive login. Remote commands require POSIX shell quoting.
+Container clients inherit their configured runtime and connection settings.
+Resize delivery is asynchronous. Wait for the remote program to report its
+new size before relying on the change.
+
+The engine owns the local client process. Its exit status can indicate a
+connection failure. Closing the local PTY does not guarantee that a remote
+process stopped. Do not retry a command solely because a connection failed.
+
 ### Resource budgets
 
 Set `SchedulerConfig.resources` to share scrollback and decoded-image budgets across sessions. Image budgets cover both screens. Ghostty prunes whole scrollback pages, so these limits do not cap total process memory.
@@ -211,6 +238,33 @@ the real PTY example in `crates/bindings/python/proof.py`. Close sessions
 explicitly. Only one wait can be pending per session. Output callbacks run on
 the owner thread and may contain sensitive data. Do not block or call back
 into the session from a callback.
+
+### Keep sessions alive across client disconnects
+
+Start a local host in one terminal. Use a private directory owned by your
+user (mode `0700`). The host can create the final directory.
+
+```sh
+cargo build -p terminal-engine-operations
+target/debug/terminal-engine-operations --allow-control serve --socket "$HOME/.terminal-engine/host.sock"
+```
+
+In each client terminal, run:
+
+```sh
+target/debug/terminal-engine-operations connect --socket "$HOME/.terminal-engine/host.sock" repl
+```
+
+In the first client, enter `spawn --executable /bin/sh`, then `claim`.
+In the second, use `list`, `attach --session UUID` and `observe`. Replace
+`UUID` with the session ID. Only the input owner can send, resize or terminate.
+To transfer control, enter `release` in the first client and `claim` in the
+second. Detaching, switching sessions or disconnecting releases ownership.
+
+The socket trusts clients under your user account. All clients share the
+host's operation grants. A lease prevents competing input, not access to
+terminal contents. Stopping the host closes its sessions. A host restart
+does not restore running processes.
 
 ### Build and examples
 

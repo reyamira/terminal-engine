@@ -1,3 +1,6 @@
+mod local_socket;
+mod persistent;
+
 use clap::{Arg, ArgAction, Command};
 use opcon::{
     Surface,
@@ -13,10 +16,48 @@ use terminal_engine_operations::{
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
+enum Target {
+    Local(Client),
+    Remote(local_socket::Remote),
+}
+
+impl Target {
+    async fn call(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> Result<Value, Failure> {
+        match self {
+            Self::Local(client) => {
+                client
+                    .call(Surface::Cli, tool, arguments, cancellation)
+                    .await
+            }
+            Self::Remote(remote) => tokio::select! {
+                _ = cancellation.cancelled() => Err(Failure { code: "cancelled".into(), message: "The operation was cancelled.".into() }),
+                result = remote.call(tool, arguments) => result,
+            },
+        }
+    }
+}
+
+fn session_commands() -> Vec<Command> {
+    vec![
+        Command::new("list").about("List persistent sessions and input ownership"),
+        Command::new("attach")
+            .about("Attach a session without claiming input")
+            .arg(Arg::new("session").long("session").required(true)),
+        Command::new("detach").about("Detach and release input"),
+        Command::new("claim").about("Claim exclusive input for the attached session"),
+        Command::new("release").about("Release input for the attached session"),
+    ]
+}
+
 fn command(cli: &Cli) -> Command {
     Command::new("terminal-engine-operations")
-        .about("Optional CLI and stdio MCP front ends for the terminal engine")
-        .after_help("Sessions live only in this process. Use batch or repl for multiple operations. Omit --session (MCP: id) to use the latest session.\nBatch reads JSON lines: {\"tool\":\"spawn\",\"arguments\":{\"executable\":\"/bin/sh\"}}\nThen: {\"tool\":\"send\",\"arguments\":{\"text\":\"printf ready\\n\"}}\nControl operations are denied unless granted with --allow or --allow-control. EOF closes every session.")
+        .about("CLI, persistent local host, and stdio MCP front ends for the terminal engine")
+        .after_help("Local sessions end with this process. serve keeps sessions after clients disconnect.\nUse serve --socket /absolute/private-dir/host.sock, then connect --socket PATH batch or repl.\nConnected batch adds list, attach {\"session\":\"UUID\"}, detach, claim, and release tools.\nSpawn attaches but does not claim input. Claim input before send, resize, or terminate.\nFor one call, use connect --socket PATH --attach UUID --input send --text TEXT.\nControl operations require host --allow or --allow-control. EOF ends local sessions, not hosted sessions.")
         .arg(Arg::new("allow-control").long("allow-control").global(true).action(ArgAction::SetTrue)
             .help("Grant spawn, send, resize, and terminate authority"))
         .arg(Arg::new("allow").long("allow").global(true).action(ArgAction::Append)
@@ -27,6 +68,17 @@ fn command(cli: &Cli) -> Command {
         .subcommand(Command::new("batch").about("Run CLI-projected JSON-line calls in one persistent session owner"))
         .subcommand(Command::new("repl").about("Run generated CLI commands, one shell-quoted line at a time; quit exits"))
         .subcommand(Command::new("mcp").about("Serve MCP JSON-RPC over stdin/stdout"))
+        .subcommand(Command::new("serve").about("Host persistent sessions on a private local Unix socket")
+            .arg(Arg::new("socket").long("socket").required(true).value_name("ABSOLUTE_PATH")))
+        .subcommand(Command::new("connect").about("Connect to a persistent local host")
+            .arg(Arg::new("socket").long("socket").required(true).value_name("ABSOLUTE_PATH"))
+            .arg(Arg::new("attach").long("attach").value_name("UUID"))
+            .arg(Arg::new("input").long("input").action(ArgAction::SetTrue).requires("attach")
+                .help("Explicitly claim input for this connection"))
+            .subcommand_required(true)
+            .subcommands(cli.commands())
+            .subcommand(Command::new("batch").about("Exchange CLI-projected JSON lines with the host"))
+            .subcommand(Command::new("repl").about("Run terminal and list, attach, detach, claim, release commands")))
         .subcommand(Command::new("schema").about("Print independent projected tool definitions")
             .arg(Arg::new("surface").long("surface").value_parser(["cli", "mcp", "rust"]).default_value("mcp")))
 }
@@ -85,7 +137,7 @@ fn empty_arguments() -> Value {
 }
 
 async fn lines(
-    client: &Client,
+    client: &mut Target,
     cli: &Cli,
     repl: bool,
     cancellation: CancellationToken,
@@ -107,11 +159,24 @@ async fn lines(
         }
         let call: Result<(String, Value), Box<dyn std::error::Error>> = if repl {
             match shlex::split(&line) {
-                Some(arguments) => match Command::new("terminal")
-                    .subcommands(cli.commands())
-                    .try_get_matches_from(std::iter::once("terminal".into()).chain(arguments))
-                {
-                    Ok(matches) => invocation(cli, &matches),
+                Some(arguments) => match {
+                    let mut command = Command::new("terminal").subcommands(cli.commands());
+                    if matches!(client, Target::Remote(_)) {
+                        command = command.subcommands(session_commands());
+                    }
+                    command
+                        .try_get_matches_from(std::iter::once("terminal".into()).chain(arguments))
+                } {
+                    Ok(matches) => match matches.subcommand() {
+                        Some(("attach", options)) => Ok((
+                            "attach".into(),
+                            json!({"session":options.get_one::<String>("session")}),
+                        )),
+                        Some((tool @ ("list" | "detach" | "claim" | "release"), _)) => {
+                            Ok((tool.into(), empty_arguments()))
+                        }
+                        _ => invocation(cli, &matches),
+                    },
                     Err(error) => {
                         eprint!("{error}");
                         continue;
@@ -125,11 +190,9 @@ async fn lines(
                 .map_err(Into::into)
         };
         match call {
-            Ok((tool, arguments)) => output(
-                client
-                    .call(Surface::Cli, &tool, arguments, cancellation.clone())
-                    .await,
-            ),
+            Ok((tool, arguments)) => {
+                output(client.call(&tool, arguments, cancellation.clone()).await)
+            }
             Err(error) => output(Err(Failure {
                 code: "invalid_input".into(),
                 message: error.to_string(),
@@ -156,32 +219,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", TerminalContract::registry().tools(surface));
         return Ok(());
     }
-    let client = Client::new(permissions(&matches)?)?;
     if mode == "mcp" {
-        return Server::new(client)?.serve_stdio().await;
+        return Server::new(Client::new(permissions(&matches)?)?)?
+            .serve_stdio()
+            .await;
     }
     let cancellation = CancellationToken::new();
     let stop = cancellation.clone();
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let signal = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            stop.cancel();
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
         }
+        stop.cancel();
     });
-    let result = if matches!(mode, "batch" | "repl") {
-        lines(&client, &cli, mode == "repl", cancellation).await
-    } else {
-        let (tool, arguments) = invocation(&cli, &matches)?;
-        let result = client
-            .call(Surface::Cli, &tool, arguments, cancellation)
+    let result = async {
+        if mode == "serve" {
+            let path = options
+                .get_one::<String>("socket")
+                .expect("required socket");
+            return persistent::serve(
+                Client::new(permissions(&matches)?)?,
+                path.as_ref(),
+                cancellation,
+            )
             .await;
-        let failed = result.is_err();
-        output(result);
-        if failed {
-            Err("The operation failed.".into())
-        } else {
-            Ok(())
         }
-    };
+        let (mut target, mode) = if mode == "connect" {
+            let path = options
+                .get_one::<String>("socket")
+                .expect("required socket");
+            let mut remote = local_socket::Remote::new(path.as_ref()).await?;
+            if let Some(id) = options.get_one::<String>("attach") {
+                remote.call("attach", json!({"session":id})).await?;
+                if options.get_flag("input") {
+                    remote.call("claim", empty_arguments()).await?;
+                }
+            }
+            let (mode, _) = options.subcommand().expect("required connection mode");
+            (Target::Remote(remote), mode)
+        } else {
+            (Target::Local(Client::new(permissions(&matches)?)?), mode)
+        };
+        let result = if matches!(mode, "batch" | "repl") {
+            lines(&mut target, &cli, mode == "repl", cancellation.clone()).await
+        } else {
+            let parent = if matches.subcommand_name() == Some("connect") {
+                matches
+                    .subcommand_matches("connect")
+                    .expect("connect options")
+            } else {
+                &matches
+            };
+            let (tool, arguments) = invocation(&cli, parent)?;
+            let result = target.call(&tool, arguments, cancellation.clone()).await;
+            let failed = result.is_err();
+            output(result);
+            if failed {
+                Err("The operation failed.".into())
+            } else {
+                Ok(())
+            }
+        };
+        if matches!(target, Target::Remote(_)) && !cancellation.is_cancelled() {
+            target
+                .call("detach", empty_arguments(), cancellation)
+                .await?;
+        }
+        result
+    }
+    .await;
     signal.abort();
     result
 }
