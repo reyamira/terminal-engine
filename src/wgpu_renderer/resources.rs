@@ -1,7 +1,12 @@
 use super::{Result, invalid};
 use crate::render_core::{RenderOptions, SharedText, TextResources};
 use glyphon::{Cache, TextAtlas};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+};
 
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -20,6 +25,7 @@ pub(super) struct Resources {
     pub rectangles: wgpu::RenderPipeline,
     pub image: wgpu::RenderPipeline,
     pub presentation: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pub loss: DeviceLossNotifier,
 }
 
 pub(super) struct TextGroup {
@@ -67,8 +73,26 @@ impl Resources {
 ///
 /// The application creates and owns the device and queue. Their cloned handles
 /// remain alive until the last resource pool or renderer is dropped.
+///
+/// Construction preserves the application's device-loss callback. Either opt in
+/// with [`Self::install_device_lost_callback`] or forward the application's
+/// callback through [`Self::device_loss_notifier`] to enable loss recovery.
 #[derive(Clone)]
 pub struct GpuResources(pub(super) Rc<RefCell<Resources>>);
+
+/// A thread-safe handle for forwarding the application's device-loss callback.
+/// All renderers sharing its resource pool observe the first loss notification.
+#[derive(Clone, Default)]
+pub struct DeviceLossNotifier(Arc<OnceLock<crate::Error>>);
+
+impl DeviceLossNotifier {
+    pub fn notify(&self, reason: wgpu::DeviceLostReason, message: impl Into<String>) {
+        let _ = self.0.set(crate::Error::new(
+            crate::ErrorKind::Native,
+            format!("portable GPU device lost ({reason:?}): {}", message.into()),
+        ));
+    }
+}
 
 impl GpuResources {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
@@ -87,11 +111,39 @@ impl GpuResources {
                 true,
             ),
             presentation: HashMap::new(),
+            loss: DeviceLossNotifier::default(),
         })))
     }
 
     pub fn renderer(&self, options: super::RenderOptions) -> Result<super::GpuRenderer> {
         super::GpuRenderer::new(self, options)
+    }
+
+    /// The first reported device loss, shared by all renderers in this pool.
+    /// Without callback installation or forwarding, loss cannot be observed here.
+    pub fn device_loss(&self) -> Option<crate::Error> {
+        self.0.borrow().loss.0.get().cloned()
+    }
+
+    /// Capture this `Send + Sync` handle in the application's existing callback.
+    /// Notify every resource pool that uses the affected device.
+    pub fn device_loss_notifier(&self) -> DeviceLossNotifier {
+        self.0.borrow().loss.clone()
+    }
+
+    /// Install wgpu's single device-loss callback, replacing any previous callback.
+    ///
+    /// Use once per device, then clone this pool for all renderers. Applications
+    /// with an existing callback must forward to `device_loss_notifier` instead.
+    /// Drive the device's event loop/polling as required by the wgpu backend.
+    pub fn install_device_lost_callback(&self) {
+        let shared = self.0.borrow();
+        let notifier = shared.loss.clone();
+        shared
+            .device
+            .set_device_lost_callback(move |reason, message| {
+                notifier.notify(reason, message);
+            });
     }
 }
 

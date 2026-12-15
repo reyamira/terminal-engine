@@ -11,10 +11,18 @@ use std::{
     os::{fd::BorrowedFd, unix::fs::MetadataExt},
     path::Path,
 };
-use terminal_engine::GpuDmabufLease;
 use wgpu::hal::api::Vulkan;
 
 pub async fn device(node: &Path) -> Result<(wgpu::Device, wgpu::Queue)> {
+    device_impl(node, false).await
+}
+
+/// Creates a Vulkan device with sync_file import/export enabled through WGPU HAL.
+pub async fn explicit_sync_device(node: &Path) -> Result<(wgpu::Device, wgpu::Queue)> {
+    device_impl(node, true).await
+}
+
+async fn device_impl(node: &Path, explicit_sync: bool) -> Result<(wgpu::Device, wgpu::Queue)> {
     let expected = std::fs::metadata(node)?.rdev();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
@@ -55,35 +63,68 @@ pub async fn device(node: &Path) -> Result<(wgpu::Device, wgpu::Queue)> {
             "vulkan_adapter={info:?} render_node={} dev_t={expected}",
             node.display()
         );
-        return Ok(adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("real terminal DMA-BUF consumer"),
-                required_features: feature,
-                ..Default::default()
-            })
-            .await?);
+        let descriptor = wgpu::DeviceDescriptor {
+            label: Some("explicit-sync Vulkan DMA-BUF device"),
+            required_features: feature,
+            ..Default::default()
+        };
+        if !explicit_sync {
+            return Ok(adapter.request_device(&descriptor).await?);
+        }
+        let opened = {
+            let hal = unsafe { adapter.as_hal::<Vulkan>() }.ok_or("missing Vulkan adapter")?;
+            let extension = ash::khr::external_semaphore_fd::NAME;
+            if !hal
+                .physical_device_capabilities()
+                .supports_extension(extension)
+            {
+                return Err("matching adapter lacks VK_KHR_external_semaphore_fd".into());
+            }
+            let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+            let mut properties = vk::ExternalSemaphoreProperties::default();
+            unsafe {
+                hal.shared_instance()
+                    .raw_instance()
+                    .get_physical_device_external_semaphore_properties(
+                        hal.raw_physical_device(),
+                        &info,
+                        &mut properties,
+                    );
+            }
+            if !properties.external_semaphore_features.contains(
+                vk::ExternalSemaphoreFeatureFlags::IMPORTABLE
+                    | vk::ExternalSemaphoreFeatureFlags::EXPORTABLE,
+            ) {
+                return Err("matching adapter cannot import/export sync_file semaphores".into());
+            }
+            // Add the extension before vkCreateDevice, retaining all HAL features.
+            unsafe {
+                hal.open_with_callback(
+                    feature,
+                    &descriptor.required_limits,
+                    &descriptor.memory_hints,
+                    Some(Box::new(move |args| {
+                        if !args.extensions.contains(&extension) {
+                            args.extensions.push(extension);
+                        }
+                    })),
+                )
+            }?
+        };
+        return Ok(unsafe { adapter.create_device_from_hal::<Vulkan>(opened, &descriptor) }?);
     }
     Err(format!("no hardware Vulkan adapter matches {}", node.display()).into())
 }
 
-pub fn import(
-    device: &wgpu::Device,
-    frame: &GpuDmabufLease,
-) -> Result<(wgpu::Texture, vk::ExternalMemoryFeatureFlags)> {
-    import_fd(
-        device,
-        frame.fd(),
-        frame.width,
-        frame.height,
-        frame.stride,
-        frame.offset,
-        frame.fourcc,
-        frame.modifier,
-    )
-}
-
+/// Imports storage only; this does not wait for producer work or acquire ownership.
+///
+/// # Safety
+/// `fd` and its metadata must describe valid single-plane AR24 storage compatible
+/// with this physical device. Retain producer storage until consumer release
+/// completion. Gate all GPU reads on the producer fence and ownership acquire.
 #[allow(clippy::too_many_arguments)]
-pub fn import_fd(
+pub unsafe fn import_fd(
     device: &wgpu::Device,
     fd: BorrowedFd<'_>,
     width: u32,
@@ -156,8 +197,8 @@ pub fn import_fd(
     {
         return Err("driver cannot import this external format and extent".into());
     }
-    // The producer fence has completed. This dedicated import owns a duplicate FD;
-    // the original storage lease remains retained by the caller until release completes.
+    // Import owns a duplicate FD. The caller retains storage and establishes
+    // producer synchronization before any consumer GPU use.
     let raw = unsafe {
         hal.texture_from_dmabuf_fd(
             fd.try_clone_to_owned()?,
@@ -176,31 +217,45 @@ pub fn import_fd(
     ))
 }
 
-pub fn ownership(
+/// # Safety
+/// All handles must share a device. The texture must be an external import in
+/// GENERAL layout for acquire, or shader-read-only layout for release. Match the
+/// producer's external queue family and fence every cross-device ownership handoff.
+pub unsafe fn ownership(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     acquire: bool,
 ) -> Result<wgpu::SubmissionIndex> {
-    ownership_impl(device, queue, texture, acquire, true)
+    Ok(queue.submit([ownership_command(device, texture, acquire, true)?]))
 }
 
-pub fn ownership_external(
+/// Uses QUEUE_FAMILY_EXTERNAL rather than QUEUE_FAMILY_FOREIGN_EXT.
+///
+/// # Safety
+/// The same requirements as `ownership` apply.
+pub unsafe fn ownership_external(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     acquire: bool,
 ) -> Result<wgpu::SubmissionIndex> {
-    ownership_impl(device, queue, texture, acquire, false)
+    Ok(queue.submit([ownership_command(device, texture, acquire, false)?]))
 }
 
-fn ownership_impl(
+pub(crate) fn release_command(
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Result<wgpu::CommandBuffer> {
+    ownership_command(device, texture, false, false)
+}
+
+fn ownership_command(
+    device: &wgpu::Device,
     texture: &wgpu::Texture,
     acquire: bool,
     allow_foreign: bool,
-) -> Result<wgpu::SubmissionIndex> {
+) -> Result<wgpu::CommandBuffer> {
     let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan device")?;
     let texture_hal = unsafe { texture.as_hal::<Vulkan>() }.ok_or("missing imported texture")?;
     let foreign = allow_foreign
@@ -299,5 +354,5 @@ fn ownership_impl(
     }
     drop(texture_hal);
     drop(hal);
-    Ok(queue.submit([encoder.finish()]))
+    Ok(encoder.finish())
 }

@@ -1,10 +1,10 @@
 //! Rendering policy for sessions and independent views.
 //!
-//! `headless` alone provides CPU pixels and PNG. `gpu-experiment` additionally
-//! enables native EGL textures and GPU readback. No GPU dependency is required
-//! by CPU callers. `Auto` tries GPU initialization, then uses CPU if unavailable.
-//! After device loss or a poisoned renderer, only pixel outputs fall back to CPU.
-//! Texture requests never substitute CPU pixels or upload a CPU screenshot.
+//! `headless` provides CPU pixels and PNG. With `render-gpu`, caller-supplied
+//! wgpu resources take priority over native EGL (`gpu-experiment`).
+//! Without supplied resources, `Auto` retains native GPU/CPU selection.
+//! After device loss, only pixel outputs fall back to CPU. Texture requests
+//! never substitute CPU pixels or upload a CPU screenshot.
 //!
 //! CPU and native GPU fonts have different metrics and rasterization. Configure
 //! both options explicitly when comparing them. Rendering never resizes a session
@@ -13,12 +13,16 @@
 #[cfg(feature = "gpu-experiment")]
 mod gpu;
 mod image;
+#[cfg(feature = "render-gpu")]
+mod portable;
 mod source;
 #[cfg(test)]
 mod tests;
 
 use crate::{Error, ErrorKind, Result, headless};
 pub use image::RgbaImage;
+#[cfg(feature = "render-gpu")]
+pub use portable::PortableTexture;
 pub use source::RenderSource;
 
 /// Requested backend. `Gpu` never silently uses CPU.
@@ -37,12 +41,19 @@ pub enum Backend {
     Gpu,
 }
 
+/// The selected GPU implementation, if [`Renderer::backend`] is [`Backend::Gpu`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuBackend {
+    Native,
+    Portable,
+}
+
 /// Backend-specific settings, without silently ignoring unsupported CPU options.
 #[derive(Clone, Debug, Default)]
 pub struct RenderOptions {
-    /// CPU font files, geometry, padding, appearance, and allocation limits.
+    /// CPU and portable GPU fonts, geometry, padding, appearance, and limits.
     /// These settings also apply after an automatic CPU fallback.
-    /// `cpu.max_pixels` also bounds the owned GPU readback output.
+    /// `cpu.max_pixels` also bounds native GPU readback output.
     pub cpu: headless::RenderOptions,
     /// Native font discovery and DPI. GPU textures have no outer padding;
     /// their cell geometry comes from native font measurement, not `cpu`.
@@ -54,13 +65,15 @@ pub struct RenderOptions {
 }
 
 /// A reusable, owner-thread renderer. GPU leases borrow this renderer exclusively.
-/// After automatic fallback, this renderer stays on CPU; create another to retry GPU.
+/// After automatic fallback, call `rebind_gpu` with fresh portable resources to retry.
 pub struct Renderer {
     policy: RenderPolicy,
     options: RenderOptions,
     backend: Backend,
     cpu: Option<headless::Renderer>,
     fallback_reason: Option<Error>,
+    #[cfg(feature = "render-gpu")]
+    portable: Option<portable::State>,
     #[cfg(feature = "gpu-experiment")]
     gpu: Option<crate::GpuRenderer>,
     #[cfg(feature = "gpu-experiment")]
@@ -102,28 +115,61 @@ impl<'a> Texture<'a> {
 
 impl Renderer {
     pub fn new(policy: RenderPolicy, options: RenderOptions) -> Result<Self> {
-        let mut renderer = Self {
+        let mut renderer = Self::uninitialized(policy, options);
+        let result = if policy == RenderPolicy::Cpu {
+            Ok(())
+        } else {
+            renderer.initialize_gpu()
+        };
+        renderer.finish_initialization(result)
+    }
+
+    /// Prefer the caller's portable device over native EGL.
+    /// `Cpu` ignores these resources. `Gpu` returns initialization/loss errors.
+    /// Device loss must be tracked or forwarded through `GpuResources`.
+    #[cfg(feature = "render-gpu")]
+    pub fn new_with_gpu(
+        policy: RenderPolicy,
+        options: RenderOptions,
+        resources: &crate::wgpu_renderer::GpuResources,
+    ) -> Result<Self> {
+        let mut renderer = Self::uninitialized(policy, options);
+        let result = if policy == RenderPolicy::Cpu {
+            Ok(())
+        } else {
+            renderer.rebind_gpu(resources)
+        };
+        renderer.finish_initialization(result)
+    }
+
+    fn uninitialized(policy: RenderPolicy, options: RenderOptions) -> Self {
+        Self {
             policy,
             options,
             backend: Backend::Cpu,
             cpu: None,
             fallback_reason: None,
+            #[cfg(feature = "render-gpu")]
+            portable: None,
             #[cfg(feature = "gpu-experiment")]
             gpu: None,
             #[cfg(feature = "gpu-experiment")]
             source: None,
-        };
-        if policy != RenderPolicy::Cpu {
-            match renderer.initialize_gpu() {
-                Ok(()) => return Ok(renderer),
-                Err(error) if policy == RenderPolicy::Auto => {
-                    renderer.fallback_reason = Some(error);
-                }
-                Err(error) => return Err(error),
-            }
         }
-        renderer.initialize_cpu()?;
-        Ok(renderer)
+    }
+
+    fn finish_initialization(mut self, result: Result<()>) -> Result<Self> {
+        match result {
+            Ok(()) => {}
+            Err(error) if self.policy == RenderPolicy::Auto => {
+                self.fallback_reason = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+        if self.backend == Backend::Cpu {
+            self.initialize_cpu()?;
+        }
+        Ok(self)
     }
 
     pub fn policy(&self) -> RenderPolicy {
@@ -132,6 +178,18 @@ impl Renderer {
 
     pub fn backend(&self) -> Backend {
         self.backend
+    }
+
+    pub fn gpu_backend(&self) -> Option<GpuBackend> {
+        #[cfg(feature = "render-gpu")]
+        if self.portable.is_some() {
+            return Some(GpuBackend::Portable);
+        }
+        #[cfg(feature = "gpu-experiment")]
+        if self.gpu.is_some() {
+            return Some(GpuBackend::Native);
+        }
+        None
     }
 
     pub fn options(&self) -> &RenderOptions {
@@ -146,6 +204,10 @@ impl Renderer {
     /// Selected backend's physical cell dimensions. CPU may add outer padding.
     /// An automatic fallback can change these dimensions to the CPU settings.
     pub fn cell_size(&self) -> (u32, u32) {
+        #[cfg(feature = "render-gpu")]
+        if let Some(portable) = &self.portable {
+            return portable.renderer.cell_size();
+        }
         #[cfg(feature = "gpu-experiment")]
         if let Some(gpu) = &self.gpu {
             let metrics = gpu.metrics();
@@ -159,6 +221,18 @@ impl Renderer {
     /// not terminal errors, invalid geometry, or a missing synchronized first frame.
     pub fn render_rgba<'s>(&mut self, source: impl Into<RenderSource<'s>>) -> Result<RgbaImage> {
         let mut source = source.into();
+        #[cfg(feature = "render-gpu")]
+        if let Some(portable) = &mut self.portable {
+            match portable.capture(&mut source) {
+                Ok(image) => return Ok(image),
+                Err(error) if self.policy == RenderPolicy::Auto && portable.failed() => {
+                    self.fallback_reason = Some(error);
+                    self.initialize_cpu()?;
+                    self.portable = None;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         #[cfg(feature = "gpu-experiment")]
         if self.backend == Backend::Gpu {
             let result = self.prepare_gpu(&source).and_then(|()| {
@@ -195,7 +269,7 @@ impl Renderer {
         &'a mut self,
         source: impl Into<RenderSource<'s>>,
     ) -> Result<Option<Texture<'a>>> {
-        if self.backend != Backend::Gpu {
+        if self.gpu_backend() != Some(GpuBackend::Native) {
             return Err(no_texture());
         }
         #[cfg(feature = "gpu-experiment")]
@@ -218,15 +292,15 @@ impl Renderer {
         }
     }
 
-    /// Access the selected native backend for host creation, diagnostics,
-    /// deadlines, and device-loss notification. `None` means CPU is selected.
+    /// Access the selected native backend for host creation and diagnostics.
+    /// `None` means CPU or portable GPU is selected.
     #[cfg(feature = "gpu-experiment")]
     pub fn gpu(&self) -> Option<&crate::GpuRenderer> {
         self.gpu.as_ref()
     }
 
     /// Direct native changes affect subsequent renders. Do not close or detach
-    /// this renderer manually; create a new policy renderer to change backends.
+    /// this renderer manually; use `rebind_gpu` or a new policy renderer instead.
     #[cfg(feature = "gpu-experiment")]
     pub fn gpu_mut(&mut self) -> Option<&mut crate::GpuRenderer> {
         self.gpu.as_mut()
@@ -252,7 +326,7 @@ impl Renderer {
     fn initialize_gpu(&mut self) -> Result<()> {
         Err(Error::new(
             ErrorKind::Unsupported,
-            "GPU rendering requires the gpu-experiment feature",
+            "native GPU rendering requires gpu-experiment; portable GPU requires supplied render-gpu resources",
         ))
     }
 }
@@ -260,7 +334,7 @@ impl Renderer {
 fn no_texture() -> Error {
     Error::new(
         ErrorKind::Unsupported,
-        "native textures require the selected GPU backend and gpu-experiment feature",
+        "native texture output requires the selected native GPU backend and gpu-experiment feature",
     )
 }
 

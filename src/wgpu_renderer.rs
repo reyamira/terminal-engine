@@ -11,7 +11,7 @@ mod tests;
 
 pub use crate::render_core::{RenderOptions, Source};
 pub use readback::Readback;
-pub use resources::GpuResources;
+pub use resources::{DeviceLossNotifier, GpuResources};
 pub use wgpu;
 
 use crate::render_core::{Rectangle, Scene, TextResources, rgb};
@@ -60,6 +60,9 @@ pub struct GpuRenderer {
 
 impl GpuRenderer {
     pub fn new(resources: &GpuResources, options: RenderOptions) -> Result<Self> {
+        if let Some(error) = resources.device_loss() {
+            return Err(error);
+        }
         let (width, height) = options.dimensions(1, 1)?;
         let mut shared = resources.0.borrow_mut();
         Self::check_dimensions(&shared.device, width, height)?;
@@ -131,6 +134,11 @@ impl GpuRenderer {
         )
     }
 
+    /// The resource pool's reported device loss, if tracking is enabled.
+    pub fn device_loss(&self) -> Option<Error> {
+        self.resources.device_loss()
+    }
+
     /// Bind an application-owned output texture without copying or reading it.
     ///
     /// The texture must be Rgba8Unorm, single-sample, two-dimensional, with
@@ -139,6 +147,9 @@ impl GpuRenderer {
     /// returns an error before rendering; this renderer never resizes this texture.
     /// Use [`Self::encode_present`] for BGRA or sRGB surface textures instead.
     pub fn set_target(&mut self, target: wgpu::Texture) -> Result<()> {
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
         Self::check_dimensions(&self.device, target.width(), target.height())?;
         self.scene
             .options
@@ -157,6 +168,9 @@ impl GpuRenderer {
 
     /// Return to an automatically resized, renderer-owned texture.
     pub fn use_internal_target(&mut self) -> Result<()> {
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
         if !self.external_target {
             return Ok(());
         }
@@ -181,6 +195,9 @@ impl GpuRenderer {
 
     /// Update and submit terminal commands without a GPU wait or readback.
     pub fn render<'a>(&mut self, source: impl Into<Source<'a>>) -> Result<wgpu::SubmissionIndex> {
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -202,7 +219,14 @@ impl GpuRenderer {
         source: impl Into<Source<'a>>,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
         let result = self.encode_inner(source.into(), encoder);
+        let result = result.and_then(|()| match self.device_loss() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        });
         if result.is_err() {
             self.invalidate();
         }
@@ -566,6 +590,9 @@ impl GpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::Texture,
     ) -> Result<()> {
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
         validate_texture(
             target,
             self.texture.width(),

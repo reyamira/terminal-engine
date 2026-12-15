@@ -1,6 +1,9 @@
 use super::*;
 use crate::{SelectionInput, Session, SessionOptions};
 
+#[cfg(feature = "render-gpu")]
+mod portable;
+
 fn options() -> RenderOptions {
     RenderOptions {
         cpu: headless::RenderOptions {

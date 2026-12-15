@@ -1,10 +1,6 @@
-use super::Result;
-
 pub struct Sample {
     pipeline: wgpu::RenderPipeline,
     target: wgpu::Texture,
-    buffer: wgpu::Buffer,
-    stride: u32,
 }
 impl Sample {
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
@@ -64,20 +60,10 @@ impl Sample {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let stride = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("diagnostic consumer pixels"),
-            size: u64::from(stride) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        Self {
-            pipeline,
-            target,
-            buffer,
-            stride,
-        }
+        Self { pipeline, target }
+    }
+    pub fn target(&self) -> &wgpu::Texture {
+        &self.target
     }
     pub fn submit(
         &self,
@@ -118,43 +104,5 @@ impl Sample {
             pass.draw(0..3, 0..1);
         }
         queue.submit([encoder.finish()])
-    }
-    pub fn readback(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Vec<u8>> {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("diagnostic GPU readback"),
-        });
-        encoder.copy_texture_to_buffer(
-            self.target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.stride),
-                    rows_per_image: Some(self.target.height()),
-                },
-            },
-            self.target.size(),
-        );
-        let submission = queue.submit([encoder.finish()]);
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        self.buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send(result);
-            });
-        device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(std::time::Duration::from_secs(5)),
-        })?;
-        receiver.recv()??;
-        let mapped = self.buffer.slice(..).get_mapped_range()?;
-        let row_bytes = self.target.width() as usize * 4;
-        let mut pixels = Vec::with_capacity(row_bytes * self.target.height() as usize);
-        for row in mapped.chunks_exact(self.stride as usize) {
-            pixels.extend_from_slice(&row[..row_bytes]);
-        }
-        drop(mapped);
-        self.buffer.unmap();
-        Ok(pixels)
     }
 }

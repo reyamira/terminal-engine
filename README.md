@@ -205,17 +205,42 @@ sensitive terminal output.
 
 ### Choosing a presentation path
 
-For CPU screenshots and native EGL, use `rendering::Renderer::new(policy, options)`
-with `render-cpu`. `RenderPolicy::Cpu` never opens a graphics device. Add
-`gpu-experiment` on Linux x86-64 GNU to enable native Ghostty EGL rendering.
-`Gpu` requires that backend. `Auto` tries it first and reports the reason for
-CPU fallback through `fallback_reason()`. Query `cell_size()` before creating
-a session. CPU padding and font metrics can change output dimensions after fallback.
+With `render-cpu`, use `rendering::Renderer::new(policy, options)` for CPU
+screenshots or native EGL. Add `gpu-experiment` on Linux x86-64 GNU for EGL.
+Without a supplied device, `Auto` tries native EGL before CPU.
 
-`render_rgba` and `render_png` accept a mutable session or view. For display,
-`render_texture` leases a native texture without pixel readback. It returns
-`None` when there is no new frame. CPU output cannot satisfy texture requests.
-Use one renderer per active view.
+Enable both `render-cpu` and `render-gpu` to use an application's WGPU device
+with automatic CPU fallback. Supply one resource pool per device:
+
+```rust,no_run
+# #[cfg(all(feature = "headless", feature = "render-gpu"))]
+# fn capture(resources: &terminal_engine::wgpu_renderer::GpuResources,
+#            view: &mut terminal_engine::View) -> terminal_engine::Result<()> {
+use terminal_engine::rendering::{Renderer, RenderPolicy};
+let mut renderer = Renderer::new_with_gpu(RenderPolicy::Auto, Default::default(), resources)?;
+let pixels = renderer.render_rgba(view)?;
+# Ok(())
+# }
+```
+
+`Cpu` never uses the device. `Gpu` returns errors instead of switching to CPU.
+With `Auto`, inspect `fallback_reason()` after a failed GPU initialization or
+device loss. Call `rebind_gpu` with fresh resources to resume GPU rendering.
+Query `gpu_backend()` to distinguish portable WGPU from native EGL.
+
+`GpuResources::new` leaves the application's device-loss callback intact.
+If the application already handles device loss, capture `resources.device_loss_notifier()`
+and call `notifier.notify(reason, message)` in that callback. Otherwise, call
+`resources.install_device_lost_callback()` once per device. Keep driving WGPU
+events so the callback runs.
+
+Keep one renderer per active view. Query `cell_size()` before creating a session.
+CPU and WGPU share geometry; native EGL can use different font metrics.
+`render_rgba` and `render_png` accept a mutable session or view.
+`render_texture` leases a native EGL texture. `render_portable_texture` gives
+access to the WGPU texture and `encode_present` without reading pixels back.
+If the device fails, a texture request returns an error. Use a pixel request
+for CPU fallback or bind a new device.
 
 With `render-gpu`, the application owns adapter selection, presentation and
 device recovery. This path does not require `gpu-experiment` or `render-cpu`.
@@ -262,13 +287,15 @@ Ghostty's export pool.
 
 To test glyphon output instead, run
 `cargo run --release --locked --manifest-path experiments/render/interop/Cargo.toml --bin native-export -- /dev/dri/renderD128 80 24 8`.
-This Linux probe converts RGBA to BGRA and copies to a dedicated exportable
-linear Vulkan image. It imports the DMA-BUF on another logical device.
-It waits for completion on the CPU before reuse. It does not provide asynchronous
-cross-process fence transport or export arbitrary WGPU textures.
+This Linux probe converts RGBA to BGRA and copies into a pool of exportable
+linear Vulkan images. Another logical device imports each DMA-BUF.
+The devices exchange `sync_file` fences for acquisition and release.
+See the [interop guide](experiments/render/interop/README.md) for requirements
+and limits. Ordinary WGPU textures are not directly exportable.
 
-Vulkan validation on Vulkan 1.3 devices can report `VUID-StandaloneSpirv-None-10684`
-when WGPU compiles glyphon's vertex shader. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
+The engine uses the glyphon 0.12 library sources in `crates/vendor/glyphon`.
+The vertex shader constructs its output directly to avoid invalid SPIR-V layout
+decorations on Vulkan 1.3. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
 
 ### Commands, observations and updates
 

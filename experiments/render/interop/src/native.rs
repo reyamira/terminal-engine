@@ -1,38 +1,67 @@
-//! Linux-only Vulkan allocation boundary. No production unsafe export API is added.
-//! WGPU owns the logical device and queue; this module owns only image/memory/FD.
-use super::Result;
+//! Pooled Vulkan export with explicit sync_file transport in both directions.
+//!
+//! No method waits for GPU completion. Call `reclaim` after a completion FD becomes
+//! readable, or before publishing new work. Dropped, unfinished leases quarantine
+//! their slot. Pool destruction waits for retained local devices, only at shutdown.
+use crate::{Result, sync_file::SyncFile, vulkan};
 use ash::vk;
 use std::{
     os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use wgpu::hal::api::Vulkan;
 
-pub fn wait(device: &wgpu::Device, submission: wgpu::SubmissionIndex) -> Result<()> {
-    device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
-        timeout: Some(Duration::from_secs(5)),
-    })?;
-    Ok(())
-}
-
-pub struct Allocation {
-    device: wgpu::Device,
-    raw: ash::Device,
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    fd: Option<OwnedFd>,
+/// Single-plane DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR storage metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameInfo {
     pub width: u32,
     pub height: u32,
     pub stride: u32,
     pub offset: u32,
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub revision: u64,
+    pub slot: usize,
+}
+
+/// Transferable descriptors. The storage lease must remain alive until release.
+/// Transport both FDs with SCM_RIGHTS; dropping descriptors does not release storage.
+#[derive(Debug)]
+pub struct FrameDescriptor {
+    pub info: FrameInfo,
+    pub dmabuf: OwnedFd,
+    pub acquire: SyncFile,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoolStats {
+    pub slots: usize,
+    pub available: usize,
+    pub leased: usize,
+    pub pending: usize,
+    pub quarantined: usize,
+    pub published: u64,
+    pub completed: u64,
+    pub reuses: u64,
+}
+
+struct Allocation {
+    _device: wgpu::Device, // Keep vkDevice alive through this allocation's destructor.
+    raw: ash::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    fd: Option<OwnedFd>,
+    signal: vk::Semaphore,
+    wait: vk::Semaphore,
+    info: FrameInfo,
     initialized: bool,
-    busy: bool,
-    pub completed: u32,
 }
 
 impl Allocation {
-    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Result<Self> {
+    fn new(device: &wgpu::Device, width: u32, height: u32, slot: usize) -> Result<Self> {
         let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan producer")?;
         let instance = hal.shared_instance().raw_instance();
         let physical = hal.raw_physical_device();
@@ -40,6 +69,7 @@ impl Allocation {
             ash::khr::external_memory_fd::NAME,
             ash::ext::external_memory_dma_buf::NAME,
             ash::ext::image_drm_format_modifier::NAME,
+            ash::khr::external_semaphore_fd::NAME,
         ] {
             if !hal.enabled_device_extensions().contains(&extension) {
                 return Err(format!("WGPU device did not enable {extension:?}").into());
@@ -67,17 +97,18 @@ impl Allocation {
             instance.get_physical_device_image_format_properties2(physical, &info, &mut properties)
         }?;
         let max_extent = properties.image_format_properties.max_extent;
-        let features = external_properties
+        if !external_properties
             .external_memory_properties
-            .external_memory_features;
-        if !features.contains(
-            vk::ExternalMemoryFeatureFlags::EXPORTABLE | vk::ExternalMemoryFeatureFlags::IMPORTABLE,
-        ) || width > max_extent.width
+            .external_memory_features
+            .contains(
+                vk::ExternalMemoryFeatureFlags::EXPORTABLE
+                    | vk::ExternalMemoryFeatureFlags::IMPORTABLE,
+            )
+            || width > max_extent.width
             || height > max_extent.height
         {
             return Err("linear BGRA8 DMA-BUF export/import is unsupported at this extent".into());
         }
-        println!("native_external_features={features:?} modifier=LINEAR dedicated=true");
         let modifiers = [0u64];
         let mut modifier_list =
             vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
@@ -101,20 +132,25 @@ impl Allocation {
             .push_next(&mut external_create);
         let raw = hal.raw_device().clone();
         let image = unsafe { raw.create_image(&image_info, None) }?;
-        // Construct the guard before fallible allocation steps, so partial setup is freed.
         let mut allocation = Self {
-            device: device.clone(),
+            _device: device.clone(),
             raw,
             image,
             memory: vk::DeviceMemory::null(),
             fd: None,
-            width,
-            height,
-            stride: 0,
-            offset: 0,
+            signal: vk::Semaphore::null(),
+            wait: vk::Semaphore::null(),
             initialized: false,
-            busy: false,
-            completed: 0,
+            info: FrameInfo {
+                width,
+                height,
+                stride: 0,
+                offset: 0,
+                fourcc: u32::from_le_bytes(*b"AR24"),
+                modifier: 0,
+                revision: 0,
+                slot,
+            },
         };
         let requirements = unsafe { allocation.raw.get_image_memory_requirements(image) };
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
@@ -146,8 +182,8 @@ impl Allocation {
                     .aspect_mask(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
             )
         };
-        allocation.stride = layout.row_pitch.try_into()?;
-        allocation.offset = layout.offset.try_into()?;
+        allocation.info.stride = layout.row_pitch.try_into()?;
+        allocation.info.offset = layout.offset.try_into()?;
         let fd_api = ash::khr::external_memory_fd::Device::new(instance, &allocation.raw);
         let fd = unsafe {
             fd_api.get_memory_fd(
@@ -157,71 +193,312 @@ impl Allocation {
             )
         }?;
         allocation.fd = Some(unsafe { OwnedFd::from_raw_fd(fd) });
-        println!(
-            "native_allocation_bytes={} stride={} offset={}",
-            requirements.size, allocation.stride, allocation.offset
-        );
+        allocation.signal = semaphore(&allocation.raw, true)?;
+        allocation.wait = semaphore(&allocation.raw, false)?;
         Ok(allocation)
     }
+}
 
-    pub fn reusable(&self) -> bool {
-        !self.busy
+fn semaphore(raw: &ash::Device, exportable: bool) -> Result<vk::Semaphore> {
+    let mut export = vk::ExportSemaphoreCreateInfo::default()
+        .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+    let mut info = vk::SemaphoreCreateInfo::default();
+    if exportable {
+        info = info.push_next(&mut export);
+    }
+    Ok(unsafe { raw.create_semaphore(&info, None) }?)
+}
+
+// The containing pool waits once before any native handles are destroyed.
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        unsafe {
+            self.raw.destroy_semaphore(self.signal, None);
+            self.raw.destroy_semaphore(self.wait, None);
+            self.raw.destroy_image(self.image, None);
+            if self.memory != vk::DeviceMemory::null() {
+                self.raw.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+struct ConsumerResources {
+    device: wgpu::Device,
+    raw: ash::Device,
+    texture: wgpu::Texture,
+    wait: vk::Semaphore,
+    signal: vk::Semaphore,
+    completed: Arc<AtomicBool>,
+}
+impl Drop for ConsumerResources {
+    fn drop(&mut self) {
+        // Before submission, after WGPU observes batch completion, or at idle shutdown.
+        self.texture.destroy();
+        unsafe {
+            self.raw.destroy_semaphore(self.wait, None);
+            self.raw.destroy_semaphore(self.signal, None);
+        }
+    }
+}
+
+enum State {
+    Available(Option<SyncFile>),
+    Leased,
+    Pending {
+        fence: SyncFile,
+        consumer: Option<ConsumerResources>,
+    },
+    Quarantined(Option<ConsumerResources>),
+}
+struct Slot {
+    allocation: Option<Allocation>,
+    state: State,
+    source: Option<wgpu::Texture>,
+    uses: u64,
+}
+struct Inner {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    width: u32,
+    height: u32,
+    slots: Vec<Slot>,
+    retired: Vec<ConsumerResources>,
+    published: u64,
+    completed: u64,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Shutdown only. Never used for publish, import, release, or reclamation.
+        unsafe {
+            if let Some(hal) = self.device.as_hal::<Vulkan>() {
+                let _ = hal.raw_device().device_wait_idle();
+            }
+            for slot in &self.slots {
+                let consumer = match &slot.state {
+                    State::Pending { consumer, .. } | State::Quarantined(consumer) => {
+                        consumer.as_ref()
+                    }
+                    _ => None,
+                };
+                if let Some(consumer) = consumer {
+                    let _ = consumer.raw.device_wait_idle();
+                }
+            }
+            for consumer in &self.retired {
+                let _ = consumer.raw.device_wait_idle();
+            }
+        }
+    }
+}
+
+// Move a reserved allocation out of the mutex before calling WGPU. Submissions can
+// drive callbacks that drop other leases. Errors return the allocation quarantined.
+struct Publication {
+    inner: Arc<Mutex<Inner>>,
+    index: usize,
+    allocation: Option<Allocation>,
+}
+impl Drop for Publication {
+    fn drop(&mut self) {
+        if let Some(allocation) = self.allocation.take() {
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            inner.slots[self.index].allocation = Some(allocation);
+        }
+    }
+}
+
+/// Fixed-size, bounded native storage. Owned leases retain the pool through `Arc`.
+///
+/// This is a Vulkan-only API, not portable WGPU texture export. It supports linear
+/// AR24 on the same physical device, with dedicated memory and explicit ownership.
+/// The caller serializes host queue submissions during each method (see `new`).
+pub struct ExportPool {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl ExportPool {
+    /// # Safety
+    /// `queue` must belong to `device`. Serialize all queue submissions during
+    /// publish/acquire/release, including submissions from user callbacks: HAL
+    /// semaphore staging applies to the next WGPU submission. Do not destroy
+    /// either WGPU device while this pool or its leases exist.
+    pub unsafe fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        slots: usize,
+    ) -> Result<Self> {
+        if width == 0 || height == 0 || slots == 0 {
+            return Err("export extent and slot count must be positive".into());
+        }
+        let mut allocations = Vec::with_capacity(slots);
+        for index in 0..slots {
+            allocations.push(Slot {
+                allocation: Some(Allocation::new(device, width, height, index)?),
+                state: State::Available(None),
+                source: None,
+                uses: 0,
+            });
+        }
+        Ok(Self {
+            inner: Arc::new(Mutex::new(Inner {
+                device: device.clone(),
+                queue: queue.clone(),
+                width,
+                height,
+                slots: allocations,
+                retired: Vec::new(),
+                published: 0,
+                completed: 0,
+            })),
+        })
     }
 
-    pub fn publish<'a>(
-        &'a mut self,
-        queue: &wgpu::Queue,
+    /// Reclaims only successfully signalled consumer fences. Never waits.
+    pub fn reclaim(&mut self) -> Result<usize> {
+        let mut inner = self.inner.lock().map_err(|_| "export pool lock poisoned")?;
+        reclaim(&mut inner)
+    }
+    /// Duplicates pending release FDs for registration with the caller's event loop.
+    pub fn completion_fds(&self) -> Result<Vec<OwnedFd>> {
+        let inner = self.inner.lock().map_err(|_| "export pool lock poisoned")?;
+        inner
+            .slots
+            .iter()
+            .filter_map(|slot| match &slot.state {
+                State::Pending { fence, .. } => fence.fd(),
+                _ => None,
+            })
+            .map(|fd| Ok(fd.try_clone_to_owned()?))
+            .collect()
+    }
+    pub fn stats(&self) -> Result<PoolStats> {
+        let inner = self.inner.lock().map_err(|_| "export pool lock poisoned")?;
+        let mut stats = PoolStats {
+            slots: inner.slots.len(),
+            published: inner.published,
+            completed: inner.completed,
+            reuses: inner
+                .slots
+                .iter()
+                .map(|slot| slot.uses.saturating_sub(1))
+                .sum(),
+            ..Default::default()
+        };
+        for slot in &inner.slots {
+            match slot.state {
+                State::Available(_) => stats.available += 1,
+                State::Leased => stats.leased += 1,
+                State::Pending { .. } => stats.pending += 1,
+                State::Quarantined(_) => stats.quarantined += 1,
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Copies a BGRA8 COPY_SRC texture to a free slot. `None` means backpressure.
+    /// The returned acquire fence can be unsignalled; consumers must wait on the GPU.
+    ///
+    /// # Safety
+    /// `source` must belong to the producer device and remain intact until its
+    /// lease completes. The queue serialization contract from `new` applies.
+    pub unsafe fn try_publish(
+        &mut self,
         source: &wgpu::Texture,
-    ) -> Result<Lease<'a>> {
-        if self.busy {
-            return Err("export allocation is leased; reuse denied".into());
-        }
-        if source.format() != wgpu::TextureFormat::Bgra8Unorm
-            || source.width() != self.width
-            || source.height() != self.height
-        {
-            return Err("export source must match BGRA8 extent".into());
-        }
-        let hal = unsafe { self.device.as_hal::<Vulkan>() }.ok_or("missing Vulkan producer")?;
+        revision: u64,
+    ) -> Result<Option<ExportLease>> {
+        let (mut publication, release, device, queue, width, height) = {
+            let mut inner = self.inner.lock().map_err(|_| "export pool lock poisoned")?;
+            if source.format() != wgpu::TextureFormat::Bgra8Unorm
+                || source.width() != inner.width
+                || source.height() != inner.height
+                || source.depth_or_array_layers() != 1
+                || source.sample_count() != 1
+                || source.dimension() != wgpu::TextureDimension::D2
+                || !source.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            {
+                return Err(
+                    "export source must be single-sample BGRA8 COPY_SRC with the pool extent"
+                        .into(),
+                );
+            }
+            reclaim(&mut inner)?;
+            let Some(index) = inner
+                .slots
+                .iter()
+                .position(|slot| matches!(slot.state, State::Available(_)))
+            else {
+                return Ok(None);
+            };
+            let slot = &mut inner.slots[index];
+            let State::Available(release) =
+                std::mem::replace(&mut slot.state, State::Quarantined(None))
+            else {
+                unreachable!()
+            };
+            slot.source = Some(source.clone());
+            let allocation = slot.allocation.take();
+            (
+                Publication {
+                    inner: self.inner.clone(),
+                    index,
+                    allocation,
+                },
+                release,
+                inner.device.clone(),
+                inner.queue.clone(),
+                inner.width,
+                inner.height,
+            )
+        };
+        let allocation = publication
+            .allocation
+            .as_mut()
+            .expect("reserved allocation");
+        let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan producer")?;
         let source_hal = unsafe { source.as_hal::<Vulkan>() }.ok_or("missing Vulkan source")?;
+        let api = ash::khr::external_semaphore_fd::Device::new(
+            hal.shared_instance().raw_instance(),
+            &allocation.raw,
+        );
         let family = hal.queue_family_index();
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .level_count(1)
             .layer_count(1);
         let acquire = vk::ImageMemoryBarrier::default()
-            .image(self.image)
+            .image(allocation.image)
             .subresource_range(range)
-            .old_layout(if self.initialized {
+            .old_layout(if allocation.initialized {
                 vk::ImageLayout::GENERAL
             } else {
                 vk::ImageLayout::UNDEFINED
             })
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .src_queue_family_index(if self.initialized {
+            .src_queue_family_index(if allocation.initialized {
                 vk::QUEUE_FAMILY_EXTERNAL
             } else {
                 vk::QUEUE_FAMILY_IGNORED
             })
-            .dst_queue_family_index(if self.initialized {
+            .dst_queue_family_index(if allocation.initialized {
                 family
             } else {
                 vk::QUEUE_FAMILY_IGNORED
             })
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-        let release = vk::ImageMemoryBarrier::default()
-            .image(self.image)
+        let release_barrier = vk::ImageMemoryBarrier::default()
+            .image(allocation.image)
             .subresource_range(range)
             .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .new_layout(vk::ImageLayout::GENERAL)
             .src_queue_family_index(family)
             .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-        let mut transition = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("prepare WGPU export source"),
-            });
+        let mut transition = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("prepare export COPY_SRC"),
+        });
         transition.transition_resources(
             std::iter::empty(),
             std::iter::once(wgpu::TextureTransition {
@@ -230,20 +507,16 @@ impl Allocation {
                 state: wgpu::TextureUses::COPY_SRC,
             }),
         );
-        queue.submit([transition.finish()]);
-        // WGPU 30 forbids tracked and raw encoding in the same encoder.
-        // Queue order preserves this tracked COPY_SRC transition for the raw copy.
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("copy glyphon to exportable native image"),
-            });
+        // WGPU 30 forbids tracked and raw work in one encoder. One submission orders both.
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("copy and release DMA-BUF"),
+        });
         let mut encoded = false;
         unsafe {
             encoder.as_hal_mut::<Vulkan, _, _>(|encoder| {
                 if let Some(encoder) = encoder {
                     let command = encoder.raw_handle();
-                    self.raw.cmd_pipeline_barrier(
+                    allocation.raw.cmd_pipeline_barrier(
                         command,
                         vk::PipelineStageFlags::TOP_OF_PIPE,
                         vk::PipelineStageFlags::TRANSFER,
@@ -259,26 +532,26 @@ impl Allocation {
                         .src_subresource(layers)
                         .dst_subresource(layers)
                         .extent(vk::Extent3D {
-                            width: self.width,
-                            height: self.height,
+                            width,
+                            height,
                             depth: 1,
                         });
-                    self.raw.cmd_copy_image(
+                    allocation.raw.cmd_copy_image(
                         command,
                         source_hal.raw_handle(),
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        self.image,
+                        allocation.image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         &[region],
                     );
-                    self.raw.cmd_pipeline_barrier(
+                    allocation.raw.cmd_pipeline_barrier(
                         command,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
-                        &[release],
+                        &[release_barrier],
                     );
                     encoded = true;
                 }
@@ -289,64 +562,323 @@ impl Allocation {
         }
         drop(source_hal);
         drop(hal);
-        self.busy = true;
-        let submission = queue.submit([encoder.finish()]);
-        // A completed WGPU fence is the producer-ready event. No implicit DMA-BUF sync is assumed.
-        wait(&self.device, submission)?;
-        self.initialized = true;
-        Ok(Lease { allocation: self })
+        let dmabuf = allocation
+            .fd
+            .as_ref()
+            .ok_or("missing DMA-BUF")?
+            .try_clone()?;
+        if let Some(release) = release {
+            unsafe { release.import(&api, allocation.wait) }?;
+        }
+        {
+            let queue_hal = unsafe { queue.as_hal::<Vulkan>() }.ok_or("missing Vulkan queue")?;
+            if allocation.initialized {
+                queue_hal.add_wait_semaphore(
+                    allocation.wait,
+                    None,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+            }
+            queue_hal.add_signal_semaphore(allocation.signal, None);
+        }
+        queue.submit([transition.finish(), encoder.finish()]);
+        allocation.initialized = true;
+        let ready = unsafe { SyncFile::export(&api, allocation.signal) }?;
+        allocation.info.revision = revision;
+        let info = allocation.info;
+        let index = publication.index;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let slot = &mut inner.slots[index];
+            slot.allocation = publication.allocation.take();
+            slot.uses += 1;
+            slot.state = State::Leased;
+            inner.published += 1;
+        }
+        Ok(Some(ExportLease {
+            inner: self.inner.clone(),
+            index,
+            descriptor: Some(FrameDescriptor {
+                info,
+                dmabuf,
+                acquire: ready,
+            }),
+            released: false,
+        }))
     }
 }
 
-pub struct Lease<'a> {
-    allocation: &'a mut Allocation,
+fn reclaim(inner: &mut Inner) -> Result<usize> {
+    // A sync_file signal permits storage reuse, but the semaphore object itself
+    // stays retained until WGPU observes the entire native submission complete.
+    inner
+        .retired
+        .retain(|consumer| !consumer.completed.load(Ordering::Acquire));
+    let mut count = 0;
+    for slot in &mut inner.slots {
+        let signalled = match &slot.state {
+            State::Pending { fence, .. } => fence.is_signalled(),
+            _ => continue,
+        };
+        match signalled {
+            Ok(false) => continue,
+            Err(error) => {
+                if let State::Pending { consumer, .. } =
+                    std::mem::replace(&mut slot.state, State::Quarantined(None))
+                {
+                    slot.state = State::Quarantined(consumer);
+                }
+                return Err(error);
+            }
+            Ok(true) => {}
+        }
+        if let State::Pending { fence, consumer } =
+            std::mem::replace(&mut slot.state, State::Quarantined(None))
+        {
+            if let Some(consumer) = consumer {
+                if consumer.completed.load(Ordering::Acquire) {
+                    drop(consumer);
+                } else {
+                    inner.retired.push(consumer);
+                }
+            }
+            slot.source = None;
+            slot.state = State::Available(Some(fence));
+            inner.completed += 1;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
-impl Lease<'_> {
-    pub fn import(&self, device: &wgpu::Device) -> Result<wgpu::Texture> {
-        let allocation = &self.allocation;
-        let fd: BorrowedFd<'_> = allocation.fd.as_ref().ok_or("missing export fd")?.as_fd();
-        Ok(super::vulkan::import_fd(
-            device,
-            fd,
-            allocation.width,
-            allocation.height,
-            allocation.stride,
-            allocation.offset,
-            u32::from_le_bytes(*b"AR24"),
-            0,
-        )?
-        .0)
+
+/// Exclusive storage lease. Dropping without release quarantines the slot.
+/// The pool and producer source remain alive until release completion or shutdown.
+pub struct ExportLease {
+    inner: Arc<Mutex<Inner>>,
+    index: usize,
+    descriptor: Option<FrameDescriptor>,
+    released: bool,
+}
+impl ExportLease {
+    pub fn info(&self) -> FrameInfo {
+        self.descriptor.as_ref().expect("active lease").info
     }
-    pub fn reusable(&self) -> bool {
-        self.allocation.reusable()
+    pub fn dmabuf_fd(&self) -> BorrowedFd<'_> {
+        self.descriptor
+            .as_ref()
+            .expect("active lease")
+            .dmabuf
+            .as_fd()
     }
-    pub fn release(
-        self,
-        consumer: &wgpu::Device,
+    pub fn acquire_fence(&self) -> &SyncFile {
+        &self.descriptor.as_ref().expect("active lease").acquire
+    }
+    /// Returns independent owned descriptors suitable for transport to another process.
+    pub fn descriptor(&self) -> Result<FrameDescriptor> {
+        let descriptor = self.descriptor.as_ref().ok_or("lease already imported")?;
+        Ok(FrameDescriptor {
+            info: descriptor.info,
+            dmabuf: descriptor.dmabuf.try_clone()?,
+            acquire: descriptor.acquire.try_clone()?,
+        })
+    }
+    /// Returns after submitting the acquire. No CPU producer wait is performed.
+    ///
+    /// # Safety
+    /// `queue` must belong to `device`; the host must serialize queue submissions
+    /// during this method and `ImportedLease::release`. Both devices must refer to
+    /// the same physical device. No external consumer may use this lease as well.
+    /// Keep the imported texture intact through release. Never use a cloned
+    /// imported texture after release or submit consumer work from a callback
+    /// during acquire/release.
+    pub unsafe fn acquire(
+        mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
-        texture: wgpu::Texture,
-    ) -> Result<()> {
-        let release = super::vulkan::ownership_external(consumer, queue, &texture, false)?;
-        wait(consumer, release)?;
-        // Drop the consumer's imported memory and FD before permitting storage reuse.
-        texture.destroy();
-        drop(texture);
-        consumer.poll(wgpu::PollType::Poll)?;
-        self.allocation.busy = false;
-        self.allocation.completed += 1;
+    ) -> Result<ImportedLease> {
+        let descriptor = self.descriptor.take().ok_or("lease already imported")?;
+        let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan consumer")?;
+        if !hal
+            .enabled_device_extensions()
+            .contains(&ash::khr::external_semaphore_fd::NAME)
+        {
+            return Err("consumer lacks external semaphore FD extension".into());
+        }
+        {
+            let inner = self.inner.lock().map_err(|_| "export pool lock poisoned")?;
+            let producer =
+                unsafe { inner.device.as_hal::<Vulkan>() }.ok_or("missing Vulkan producer")?;
+            // Physical handles come from different instances; compare stable device UUIDs.
+            let uuid = |hal: &wgpu::hal::vulkan::Device| {
+                let mut id = vk::PhysicalDeviceIDProperties::default();
+                let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+                unsafe {
+                    hal.shared_instance()
+                        .raw_instance()
+                        .get_physical_device_properties2(hal.raw_physical_device(), &mut props)
+                };
+                id.device_uuid
+            };
+            if uuid(&producer) != uuid(&hal) {
+                return Err("cross-physical-device import is unsupported".into());
+            }
+        }
+        let info = descriptor.info;
+        let texture = unsafe {
+            vulkan::import_fd(
+                device,
+                descriptor.dmabuf.as_fd(),
+                info.width,
+                info.height,
+                info.stride,
+                info.offset,
+                info.fourcc,
+                info.modifier,
+            )
+        }?
+        .0;
+        let raw = hal.raw_device().clone();
+        let wait = semaphore(&raw, false)?;
+        // Keep the wait semaphore guarded if the second allocation fails.
+        let signal = match semaphore(&raw, true) {
+            Ok(signal) => signal,
+            Err(error) => {
+                unsafe { raw.destroy_semaphore(wait, None) };
+                return Err(error);
+            }
+        };
+        let resources = ConsumerResources {
+            device: device.clone(),
+            raw,
+            texture,
+            wait,
+            signal,
+            completed: Arc::new(AtomicBool::new(false)),
+        };
+        let api = ash::khr::external_semaphore_fd::Device::new(
+            hal.shared_instance().raw_instance(),
+            &resources.raw,
+        );
+        unsafe { descriptor.acquire.import(&api, resources.wait) }?;
+        drop(hal);
+        {
+            let queue_hal =
+                unsafe { queue.as_hal::<Vulkan>() }.ok_or("missing Vulkan consumer queue")?;
+            queue_hal.add_wait_semaphore(
+                resources.wait,
+                None,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+            );
+        }
+        // From this point retain resources even if encoding or submission fails.
+        let imported = ImportedLease {
+            lease: Some(self),
+            queue: queue.clone(),
+            resources: Some(resources),
+            info,
+        };
+        unsafe { vulkan::ownership_external(device, queue, imported.texture(), true) }?;
+        // The descriptor's duplicate DMA-BUF FD closes here; Vulkan owns its own import.
+        Ok(imported)
+    }
+    /// Records the external consumer's completion fence without waiting.
+    ///
+    /// # Safety
+    /// All consumers must have submitted their final use and released the image to
+    /// QUEUE_FAMILY_EXTERNAL in GENERAL layout before signalling this fence. No
+    /// consumer may access storage after the fence signals. The acquire fence must
+    /// have gated all consumer work. This includes duplicated/transferred descriptors.
+    pub unsafe fn release_after(mut self, fence: SyncFile) -> Result<()> {
+        self.finish(fence, None)
+    }
+    fn finish(&mut self, fence: SyncFile, consumer: Option<ConsumerResources>) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let slot = &mut inner.slots[self.index];
+        slot.state = State::Pending { fence, consumer };
+        self.released = true;
         Ok(())
     }
 }
-// Dropping a lease without release leaves the slot busy: failures cannot silently permit reuse.
-impl Drop for Allocation {
+impl Drop for ExportLease {
     fn drop(&mut self) {
-        // Probe-only cleanup: callers finish both devices before freeing exported storage.
-        unsafe {
-            let _ = self.raw.device_wait_idle();
-            self.raw.destroy_image(self.image, None);
-            if self.memory != vk::DeviceMemory::null() {
-                self.raw.free_memory(self.memory, None);
+        if !self.released {
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if matches!(inner.slots[self.index].state, State::Leased) {
+                inner.slots[self.index].state = State::Quarantined(None);
             }
+        }
+    }
+}
+
+/// Imported read-only texture. Keep it alive through all submitted consumer work.
+/// Do not explicitly destroy the texture or destroy either device. Submit all
+/// sampling/copy work before `release`; do not use cloned textures after release.
+pub struct ImportedLease {
+    lease: Option<ExportLease>,
+    queue: wgpu::Queue,
+    resources: Option<ConsumerResources>,
+    info: FrameInfo,
+}
+impl ImportedLease {
+    pub fn info(&self) -> FrameInfo {
+        self.info
+    }
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.resources.as_ref().expect("active import").texture
+    }
+    /// Submits ownership release and exports a consumer sync_file. Storage stays
+    /// unavailable until that fence signals and the pool reclaims it.
+    pub fn release(mut self) -> Result<SyncFile> {
+        let resources = self.resources.as_ref().ok_or("import already released")?;
+        let hal =
+            unsafe { resources.device.as_hal::<Vulkan>() }.ok_or("missing Vulkan consumer")?;
+        let api = ash::khr::external_semaphore_fd::Device::new(
+            hal.shared_instance().raw_instance(),
+            &resources.raw,
+        );
+        drop(hal);
+        // Normalize WGPU's tracked layout before the raw ownership release.
+        let mut transition =
+            resources
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("prepare consumer release"),
+                });
+        transition.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: &resources.texture,
+                selector: None,
+                state: wgpu::TextureUses::RESOURCE,
+            }),
+        );
+        let ownership = vulkan::release_command(&resources.device, &resources.texture)?;
+        {
+            let queue_hal =
+                unsafe { self.queue.as_hal::<Vulkan>() }.ok_or("missing Vulkan consumer queue")?;
+            queue_hal.add_signal_semaphore(resources.signal, None);
+        }
+        self.queue.submit([transition.finish(), ownership]);
+        let completed = resources.completed.clone();
+        self.queue
+            .on_submitted_work_done(move || completed.store(true, Ordering::Release));
+        let fence = unsafe { SyncFile::export(&api, resources.signal) }?;
+        let returned = fence.try_clone()?;
+        self.lease
+            .as_mut()
+            .ok_or("missing storage lease")?
+            .finish(fence, self.resources.take())?;
+        Ok(returned)
+    }
+}
+impl Drop for ImportedLease {
+    fn drop(&mut self) {
+        if let (Some(lease), Some(resources)) = (&mut self.lease, self.resources.take()) {
+            let mut inner = lease
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            inner.slots[lease.index].state = State::Quarantined(Some(resources));
         }
     }
 }

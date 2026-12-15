@@ -2,7 +2,7 @@
 //! No normal WGPU texture export is implemented or implied by this probe.
 //! Arguments: render-node columns rows iterations. All dimensions are terminal cells.
 mod sample;
-mod vulkan;
+use render_interop::{Result, vulkan};
 
 use std::{
     os::fd::AsRawFd,
@@ -11,9 +11,8 @@ use std::{
 };
 use terminal_engine::{
     EglDevice, GpuDmabufLease, GpuDmabufPool, GpuPendingDmabuf, GpuRenderer, Session,
-    SessionOptions,
+    SessionOptions, wgpu_renderer::Readback,
 };
-type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 fn ready(pending: &mut GpuPendingDmabuf) -> Result<GpuDmabufLease> {
     let mut fd = libc::pollfd {
@@ -88,6 +87,7 @@ fn main() -> Result<()> {
     session.feed(b"\x1b[?25l\x1b[44;97mGPU export/import composition\x1b[0m\r\n\x1b[41m RED \x1b[42m GREEN \x1b[44m BLUE \x1b[0m\r\nUnicode: \xce\xbb \xe4\xb8\xad\r\n")?;
     let mut pool = GpuDmabufPool::new(&gpu, &node, 1, u64::MAX)?;
     let sample = sample::Sample::new(&device, columns * metrics.width, rows * metrics.height);
+    let mut readback = Readback::new(&device, columns * metrics.width, rows * metrics.height)?;
     let mut totals = [0.0; 7];
     let mut previous = Vec::new();
     for revision in 0..iterations {
@@ -111,7 +111,18 @@ fn main() -> Result<()> {
         let lease = ready(&mut pending)?;
         totals[1] += start.elapsed().as_secs_f64();
         let start = Instant::now();
-        let (texture, external_features) = vulkan::import(&device, &lease)?;
+        let (texture, external_features) = unsafe {
+            vulkan::import_fd(
+                &device,
+                lease.fd(),
+                lease.width,
+                lease.height,
+                lease.stride,
+                lease.offset,
+                lease.fourcc,
+                lease.modifier,
+            )
+        }?;
         totals[2] += start.elapsed().as_secs_f64();
         if revision == 0 {
             println!(
@@ -119,13 +130,16 @@ fn main() -> Result<()> {
             );
         }
         let start = Instant::now();
-        vulkan::ownership(&device, &queue, &texture, true)?;
+        unsafe { vulkan::ownership(&device, &queue, &texture, true) }?;
         totals[3] += start.elapsed().as_secs_f64();
         let start = Instant::now();
         sample.submit(&device, &queue, &texture);
         totals[4] += start.elapsed().as_secs_f64();
         let start = Instant::now();
-        let actual = sample.readback(&device, &queue)?;
+        let mut actual = readback.read(&device, &queue, sample.target())?;
+        for rgba in actual.chunks_exact_mut(4) {
+            rgba.swap(0, 2);
+        }
         totals[5] += start.elapsed().as_secs_f64();
         equivalent(gpu.readback()?.data, &actual, lease.width, lease.height)?;
         if revision > 0 && previous == actual {
@@ -133,7 +147,7 @@ fn main() -> Result<()> {
         }
         previous = actual;
         let start = Instant::now();
-        let release = vulkan::ownership(&device, &queue, &texture, false)?;
+        let release = unsafe { vulkan::ownership(&device, &queue, &texture, false) }?;
         device.poll(wgpu::PollType::Wait {
             submission_index: Some(release),
             timeout: Some(Duration::from_secs(5)),

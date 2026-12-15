@@ -29,6 +29,14 @@ impl RenderSource<'_> {
         Ok(RgbaImage::from_cpu(screenshot))
     }
 
+    #[cfg(feature = "render-gpu")]
+    pub(super) fn portable(&mut self) -> crate::wgpu_renderer::Source<'_> {
+        match self {
+            Self::Session(session) => crate::wgpu_renderer::Source::Session(session),
+            Self::View(view) => crate::wgpu_renderer::Source::View(view),
+        }
+    }
+
     #[cfg(feature = "gpu-experiment")]
     pub(super) fn id(&self) -> crate::SessionId {
         match self {

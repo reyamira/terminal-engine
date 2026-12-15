@@ -1,4 +1,4 @@
-#[cfg(feature = "gpu-experiment")]
+#[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
 use crate::ErrorKind;
 use crate::{Error, Result, headless};
 use std::path::Path;
@@ -11,7 +11,7 @@ pub struct RgbaImage {
 
 enum Pixels {
     Cpu(headless::Screenshot),
-    #[cfg(feature = "gpu-experiment")]
+    #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
     Gpu {
         width: u32,
         height: u32,
@@ -26,10 +26,21 @@ impl RgbaImage {
         }
     }
 
+    #[cfg(feature = "render-gpu")]
+    pub(super) fn from_portable(width: u32, height: u32, data: Vec<u8>) -> Self {
+        Self {
+            pixels: Pixels::Gpu {
+                width,
+                height,
+                data,
+            },
+        }
+    }
+
     pub fn width(&self) -> u32 {
         match &self.pixels {
             Pixels::Cpu(image) => image.width(),
-            #[cfg(feature = "gpu-experiment")]
+            #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
             Pixels::Gpu { width, .. } => *width,
         }
     }
@@ -37,7 +48,7 @@ impl RgbaImage {
     pub fn height(&self) -> u32 {
         match &self.pixels {
             Pixels::Cpu(image) => image.height(),
-            #[cfg(feature = "gpu-experiment")]
+            #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
             Pixels::Gpu { height, .. } => *height,
         }
     }
@@ -45,7 +56,7 @@ impl RgbaImage {
     pub fn rgba(&self) -> &[u8] {
         match &self.pixels {
             Pixels::Cpu(image) => image.rgba(),
-            #[cfg(feature = "gpu-experiment")]
+            #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
             Pixels::Gpu { data, .. } => data,
         }
     }
@@ -53,7 +64,7 @@ impl RgbaImage {
     pub fn png(&self) -> Result<Vec<u8>> {
         match &self.pixels {
             Pixels::Cpu(image) => image.png(),
-            #[cfg(feature = "gpu-experiment")]
+            #[cfg(any(feature = "gpu-experiment", feature = "render-gpu"))]
             Pixels::Gpu {
                 width,
                 height,

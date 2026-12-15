@@ -7,12 +7,22 @@ edition = "2024"
 publish = false
 default-run = "render-interop"
 
+[features]
+default = ["probes"]
+probes = ["dep:terminal-engine"]
+
+[[bin]]
+name = "render-interop"
+path = "src/main.rs"
+required-features = ["probes"]
+
 [[bin]]
 name = "native-export"
 path = "src/native_export.rs"
+required-features = ["probes"]
 
 [dependencies]
-terminal-engine = { path = "../../..", default-features = false, features = ["gpu-experiment", "render-gpu"] }
+terminal-engine = { path = "../../..", optional = true, default-features = false, features = ["gpu-experiment", "render-gpu"] }
 wgpu = "30.0.2"
 ash = "0.38"
 pollster = "0.4"
