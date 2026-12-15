@@ -272,6 +272,18 @@ impl Reactor {
             self.nodes.remove(&id);
         } else {
             entry.arm(self.poll.registry(), id, touches_io)?;
+            // XNU can enqueue NOTE_EXIT before waitpid can reap. The inner
+            // kqueue remains readable, but the outer EV_CLEAR edge was consumed.
+            #[cfg(target_os = "macos")]
+            if ready.exited
+                && let Some(fd) = entry.registered[EXIT]
+            {
+                self.poll.registry().reregister(
+                    &mut SourceFd(&fd),
+                    Token(id * SOURCES + EXIT),
+                    Interest::READABLE,
+                )?;
+            }
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ use std::time::Duration;
 #[cfg(feature = "pty")]
 fn ended_session() -> Session {
     let mut session = Session::spawn(SessionOptions {
-        shell: Some("/bin/true".into()),
+        shell: Some("/usr/bin/true".into()),
         shell_integration: false,
         columns: 20,
         rows: 3,

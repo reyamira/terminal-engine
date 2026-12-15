@@ -188,9 +188,9 @@ fn spawn_command(
             return Err(error);
         }
     };
-    // A failed kqueue registration can already have reaped a short-lived
-    // child. Never use its numeric group ID during startup rollback.
-    let unreaped = monitor.is_some();
+    // Darwin's late registration leaves the exiting child for the
+    // dedicated supervisor. A cached status must never be signalled.
+    let unreaped = monitor.is_some() || child.try_wait()?.is_none();
     let stop = Arc::new(AtomicBool::new(false));
     let exit = Arc::new(AtomicI32::new(-1));
     let mut pty = Pty {
@@ -208,7 +208,7 @@ fn spawn_command(
     #[cfg(feature = "transport-experiment")]
     let backend = transport_experiment::current();
     #[cfg(feature = "transport-experiment")]
-    if backend != Backend::Dedicated {
+    if backend != Backend::Dedicated && (monitor.is_some() || !unreaped) {
         let process = lifecycle::Process::new(
             child,
             monitor,

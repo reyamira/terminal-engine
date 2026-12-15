@@ -1,3 +1,5 @@
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests;
 mod shutdown;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -45,8 +47,11 @@ pub(super) fn exit_monitor(child: &mut Child) -> io::Result<Option<OwnedFd>> {
     let pid = Pid::from_raw(child.id() as i32);
     match watch_pid(pid) {
         Ok(monitor) => Ok(Some(monitor)),
-        // A short-lived child can exit before kqueue registration. try_wait
-        // reaps it and caches its status for the supervisor's wait call.
+        // XNU hides the PID before ttywait drains the slave. Only a
+        // supervisor running alongside the reader can safely wait here.
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        #[cfg(target_os = "linux")]
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) && child.try_wait()?.is_some() => {
             Ok(None)
         }

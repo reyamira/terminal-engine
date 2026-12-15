@@ -99,7 +99,7 @@ impl State {
         if ready.master.contains(PollFlags::POLLNVAL) {
             return Err(io::Error::other("PTY descriptor is invalid"));
         }
-        // One write, one read and one spool chunk bound each session's turn.
+        // One write and one spool chunk per turn.
         if ready
             .master
             .intersects(PollFlags::POLLOUT | PollFlags::POLLHUP | PollFlags::POLLERR)
@@ -135,12 +135,17 @@ impl State {
             .master
             .intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
         {
-            match self.reads.read(&mut self.master) {
-                Ok(Some(0)) => return Ok(false),
-                Ok(_) => {}
-                Err(error) if retryable(&error) => {}
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(false),
-                Err(error) => return Err(error),
+            // Amortize readiness and rearming across a burst without letting
+            // a continuously readable PTY monopolize its shard.
+            for _ in 0..4 {
+                match self.reads.read(&mut self.master) {
+                    Ok(Some(0)) => return Ok(false),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(error) if retryable(&error) => break,
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(false),
+                    Err(error) => return Err(error),
+                }
             }
         }
         if self.input_ready && self.pending.is_none() {

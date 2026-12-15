@@ -34,6 +34,7 @@ fn check_stalled_producers() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let mut gates = Vec::new();
+    let mut readers = Vec::new();
     let shell = |script: &str| {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script]);
@@ -48,13 +49,9 @@ fn check_stalled_producers() {
             nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         )
         .unwrap();
-        gates.push(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap(),
-        );
+        let (reader, writer) = gate_pair(&path);
+        readers.push(reader);
+        gates.push(writer);
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
@@ -138,6 +135,22 @@ fn check_stalled_producers() {
     }
 }
 
+// Opening both FIFO directions together can block on Darwin.
+fn gate_pair(path: &std::path::Path) -> (std::fs::File, std::fs::File) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap();
+    (reader, writer)
+}
+
 #[test]
 fn child_exit_and_pty_eof_are_independent_even_at_capacity() {
     use crate::transport_experiment::{Backend::*, with_backend};
@@ -151,17 +164,33 @@ fn child_exit_and_pty_eof_are_independent_even_at_capacity() {
                 nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
             )
             .unwrap();
-            let mut gate = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
+            let (_reader, mut gate) = gate_pair(&path);
             let mut cmd = Command::new("/bin/sh");
-            let script = if exit_first {
+            let darwin_exit = cfg!(target_os = "macos") && exit_first;
+            let script = if darwin_exit {
+                // XNU drains and revokes the slave on leader exit. Fill the
+                // user queue exactly, leaving nothing in the kernel queue.
+                "read -r start < \"$1\"; printf x; exit 7"
+            } else if exit_first {
                 // The descendant holds the slave open until the owner observes exit.
                 "trap '' HUP; read -r start; printf early; (read -r gate < \"$1\"; printf late) & exit 7"
+            } else if cfg!(target_os = "macos") {
+                // Closing stdio alone does not reliably detach a Darwin
+                // controlling terminal. Revoke this child's own slave, as
+                // XNU does on leader exit, then keep the leader alive.
+                r#"exec /usr/bin/python3 -c '
+import ctypes, os, signal, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+with open(sys.argv[1]) as gate:
+    if ctypes.CDLL(None).revoke(os.ttyname(0).encode()) != 0:
+        sys.exit(1)
+    gate.readline()
+sys.exit(7)
+' "$1""#
             } else {
-                "exec </dev/null >/dev/null 2>&1; read -r gate < \"$1\"; exit 7"
+                // Replace the shell so saved descriptors for its internal
+                // redirections cannot keep the slave open while we wait.
+                "exec /bin/sh -c 'read -r gate; exit 7' < \"$1\" >/dev/null 2>&1"
             };
             cmd.args(["-c", script, "sh"]).arg(path);
             let mut session = with_backend(backend, || {
@@ -181,7 +210,11 @@ fn child_exit_and_pty_eof_are_independent_even_at_capacity() {
                 let mut limits = session.resource_limits().unwrap();
                 limits.output_buffer_bytes = NonZeroUsize::new(1);
                 session.set_resource_limits(limits).unwrap();
-                session.send(b"go\n").unwrap();
+                if darwin_exit {
+                    gate.write_all(b"go\n").unwrap();
+                } else {
+                    session.send(b"go\n").unwrap();
+                }
                 while session.is_alive() || session.pending_output_bytes() == 0 {
                     wake();
                 }
@@ -193,7 +226,9 @@ fn child_exit_and_pty_eof_are_independent_even_at_capacity() {
                 }
                 assert!(session.is_alive());
             }
-            gate.write_all(b"go\n").unwrap();
+            if !darwin_exit {
+                gate.write_all(b"go\n").unwrap();
+            }
             loop {
                 session.tick().unwrap();
                 if !session.is_alive() && session.output_drained() {
@@ -210,7 +245,7 @@ fn child_exit_and_pty_eof_are_independent_even_at_capacity() {
                     session
                         .read("screen", "plain")
                         .unwrap()
-                        .contains("earlylate")
+                        .contains(if darwin_exit { "x" } else { "earlylate" })
                 );
             }
         }
