@@ -1,3 +1,7 @@
+mod shutdown;
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
+
 use super::{Notification, output::Output};
 use nix::{
     errno::Errno,
@@ -14,7 +18,6 @@ use std::{
         Arc,
         atomic::{AtomicI32, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 pub(super) fn foreground_group(master: &File, pid: u32) -> Option<Pid> {
@@ -26,23 +29,38 @@ pub(super) fn foreground_group(master: &File, pid: u32) -> Option<Pid> {
 }
 
 pub(super) fn signal_session(pid: u32, master: &File, signal: Signal) {
-    if let Some(group) = foreground_group(master, pid).filter(|group| group.as_raw() != pid as i32)
-    {
-        let _ = killpg(group, signal);
+    #[cfg(target_os = "linux")]
+    if let Some(job) = shutdown::foreground(master, pid) {
+        shutdown::signal_job(&job, signal);
     }
+    #[cfg(target_os = "macos")]
+    let _ = master;
     let _ = killpg(Pid::from_raw(pid as i32), signal);
 }
 
 /// An owned, readiness-driven exit source, independent of PTY output capacity.
-#[cfg(target_os = "linux")]
 pub(super) fn exit_monitor(child: &mut Child) -> io::Result<Option<OwnedFd>> {
+    let pid = Pid::from_raw(child.id() as i32);
+    match watch_pid(pid) {
+        Ok(monitor) => Ok(Some(monitor)),
+        // A short-lived child can exit before kqueue registration. try_wait
+        // reaps it and caches its status for the supervisor's wait call.
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) && child.try_wait()?.is_some() => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_pid(pid: Pid) -> io::Result<OwnedFd> {
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
-    let pid = Pid::from_raw(child.id() as i32).expect("child has a positive process ID");
-    Ok(Some(pidfd_open(pid, PidfdFlags::empty())?))
+    let pid = Pid::from_raw(pid.as_raw()).expect("positive process ID");
+    Ok(pidfd_open(pid, PidfdFlags::empty())?)
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn exit_monitor(child: &mut Child) -> io::Result<Option<OwnedFd>> {
+fn watch_pid(pid: Pid) -> io::Result<OwnedFd> {
     use nix::{
         fcntl::{FcntlArg, FdFlag, fcntl},
         sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue},
@@ -50,7 +68,7 @@ pub(super) fn exit_monitor(child: &mut Child) -> io::Result<Option<OwnedFd>> {
     let queue = Kqueue::new()?;
     fcntl(&queue, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     let event = KEvent::new(
-        child.id() as usize,
+        pid.as_raw() as usize,
         EventFilter::EVFILT_PROC,
         EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
         FilterFlag::NOTE_EXIT,
@@ -59,11 +77,8 @@ pub(super) fn exit_monitor(child: &mut Child) -> io::Result<Option<OwnedFd>> {
     );
     loop {
         match queue.kevent(&[event], &mut [], None) {
-            Ok(_) => return Ok(Some(queue.into())),
+            Ok(_) => return Ok(queue.into()),
             Err(Errno::EINTR) => continue,
-            // A very short-lived child can exit before registration. try_wait
-            // reaps it and caches its status for the supervisor's wait call.
-            Err(Errno::ESRCH) if child.try_wait()?.is_some() => return Ok(None),
             Err(error) => return Err(error.into()),
         }
     }
@@ -79,46 +94,27 @@ pub(super) fn supervise(
 ) {
     let pid = child.id();
     if let Some(monitor) = monitor {
-        let mut closing: Option<Instant> = None;
+        let mut fds = [
+            PollFd::new(monitor.as_fd(), PollFlags::POLLIN),
+            PollFd::new(shutdown.as_fd(), PollFlags::POLLIN),
+        ];
         loop {
-            let mut fds = [
-                PollFd::new(monitor.as_fd(), PollFlags::POLLIN),
-                PollFd::new(shutdown.as_fd(), PollFlags::POLLIN),
-            ];
-            // Shutdown has one grace deadline, not an interval or exit poll.
-            let timeout = closing.map_or(PollTimeout::NONE, |due| {
-                PollTimeout::try_from(
-                    due.saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .saturating_add(1)
-                        .min(i32::MAX as u128) as i32,
-                )
-                .unwrap()
-            });
-            let count = if closing.is_some() { 1 } else { 2 };
-            let result = poll(&mut fds[..count], timeout);
-            if matches!(result, Err(Errno::EINTR)) {
-                continue;
+            match poll(&mut fds, PollTimeout::NONE) {
+                Err(Errno::EINTR) => continue,
+                Ok(_)
+                    if fds[1]
+                        .revents()
+                        .is_some_and(|flags| flags.contains(PollFlags::POLLIN)) =>
+                {
+                    shutdown::terminate(pid, &master, monitor);
+                }
+                Ok(_)
+                    if fds[0].revents().is_some_and(|flags| {
+                        flags.intersects(PollFlags::POLLIN | PollFlags::POLLHUP)
+                    }) => {}
+                _ => signal_session(pid, &master, Signal::SIGKILL),
             }
-            if fds[0]
-                .revents()
-                .is_some_and(|events| events.intersects(PollFlags::POLLIN | PollFlags::POLLHUP))
-            {
-                break;
-            }
-            if result.is_err()
-                || closing.is_some()
-                || fds[0].revents().is_none_or(|events| {
-                    events.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL)
-                })
-            {
-                signal_session(pid, &master, Signal::SIGKILL);
-                break;
-            }
-            if fds[1].revents().is_none_or(|events| !events.is_empty()) {
-                signal_session(pid, &master, Signal::SIGHUP);
-                closing = Some(Instant::now() + Duration::from_millis(500));
-            }
+            break;
         }
     }
     use std::os::unix::process::ExitStatusExt;

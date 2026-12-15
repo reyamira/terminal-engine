@@ -201,11 +201,16 @@ impl Pty {
         let monitor = match lifecycle::exit_monitor(&mut child) {
             Ok(monitor) => monitor,
             Err(error) => {
-                signal_session(pid, &monitor_master, Signal::SIGKILL);
-                let _ = child.wait();
+                if matches!(child.try_wait(), Ok(None)) {
+                    signal_session(pid, &monitor_master, Signal::SIGKILL);
+                    let _ = child.wait();
+                }
                 return Err(error);
             }
         };
+        // A failed kqueue registration can already have reaped a short-lived
+        // child. Never use its numeric group ID during startup rollback.
+        let unreaped = monitor.is_some();
         let stop = Arc::new(AtomicBool::new(false));
         let exit = Arc::new(AtomicI32::new(-1));
         let io_stop = stop.clone();
@@ -216,8 +221,10 @@ impl Pty {
         {
             Ok(worker) => worker,
             Err(error) => {
-                signal_session(pid, &monitor_master, Signal::SIGKILL);
-                let _ = child.wait();
+                if unreaped {
+                    signal_session(pid, &monitor_master, Signal::SIGKILL);
+                    let _ = child.wait();
+                }
                 return Err(error);
             }
         };
@@ -241,6 +248,10 @@ impl Pty {
             Err(error) => {
                 stop.store(true, Ordering::Release);
                 input.close();
+                if !unreaped {
+                    let _ = io_worker.join();
+                    return Err(error);
+                }
                 signal_session(pid, &master, Signal::SIGKILL);
                 let _ = io_worker.join();
                 // Failed thread creation drops its closure and Child without reaping.
