@@ -15,6 +15,10 @@ pub(super) struct Snapshot {
     vram_bytes: u64,
     gtt_bytes: u64,
     drm_clients: usize,
+    #[cfg(target_env = "gnu")]
+    malloc_in_use_bytes: u64,
+    #[cfg(target_env = "gnu")]
+    malloc_free_bytes: u64,
 }
 
 impl Snapshot {
@@ -36,7 +40,11 @@ impl Snapshot {
         let mut sample = Self {
             fds: fs::read_dir("/proc/self/fd")?.count(),
             rss_bytes: memory.rss_kib * 1024,
-            vram_bytes: memory.drm_vram_kib * 1024,
+            vram_bytes: 0,
+            #[cfg(target_env = "gnu")]
+            malloc_in_use_bytes: (malloc.uordblks as u64).saturating_add(malloc.hblkhd as u64),
+            #[cfg(target_env = "gnu")]
+            malloc_free_bytes: malloc.fordblks as u64,
             ..Default::default()
         };
         for client in &memory.drm_clients {
@@ -62,6 +70,11 @@ impl Snapshot {
         self.vram_bytes = self.vram_bytes.max(sample.vram_bytes);
         self.gtt_bytes = self.gtt_bytes.max(sample.gtt_bytes);
         self.drm_clients = self.drm_clients.max(sample.drm_clients);
+        #[cfg(target_env = "gnu")]
+        {
+            self.malloc_in_use_bytes = self.malloc_in_use_bytes.max(sample.malloc_in_use_bytes);
+            self.malloc_free_bytes = self.malloc_free_bytes.max(sample.malloc_free_bytes);
+        }
     }
 }
 
