@@ -393,7 +393,7 @@ pub struct FrameCell {
     pub image_placeholder: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImagePlacement {
     pub generation: u64,
     pub image_id: u32,

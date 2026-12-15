@@ -24,6 +24,8 @@ use std::{
 impl Session {
     pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
         self.outbound.submit(bytes)?;
+        #[cfg(feature = "recording")]
+        self.record_input(bytes);
         if !bytes.is_empty() {
             self.clear_preedit();
         }
@@ -142,6 +144,8 @@ impl Session {
         // Legacy releases and modifier-only events can legitimately produce no bytes.
         if has_output {
             self.outbound.submit(&self.encoded)?;
+            #[cfg(feature = "recording")]
+            self.record_input(&self.encoded);
         }
         self.finish_keyboard(
             pressed && (cancel || (committed_text && has_output)),
@@ -170,6 +174,8 @@ impl Session {
         batch.rewind().map_err(|error| error.to_string())?;
         if has_output {
             self.outbound.submit_reader(&mut batch)?;
+            #[cfg(feature = "recording")]
+            self.record_batch(&mut batch);
         }
         self.finish_keyboard(clear_preedit, has_output)
     }
@@ -288,6 +294,8 @@ impl Session {
         self.encode_mouse()?;
         if !self.encoded.is_empty() {
             self.outbound.submit(&self.encoded)?;
+            #[cfg(feature = "recording")]
+            self.record_input(&self.encoded);
         }
         self.mouse_buttons = buttons;
         Ok(())
@@ -308,6 +316,8 @@ impl Session {
         }
         batch.rewind().map_err(|error| error.to_string())?;
         self.outbound.submit_reader(&mut batch)?;
+        #[cfg(feature = "recording")]
+        self.record_batch(&mut batch);
         self.mouse_buttons = buttons;
         Ok(())
     }

@@ -95,6 +95,31 @@ impl CommandHistory {
         self.commands.iter().find(|command| command.id == id)
     }
 
+    /// Strict predecessor, including when `id` itself was evicted.
+    pub fn previous_command(&self, id: CommandId) -> Option<&CommandRecord> {
+        self.commands.iter().rev().find(|command| command.id < id)
+    }
+
+    /// Strict successor, including when `id` itself was evicted.
+    pub fn next_command(&self, id: CommandId) -> Option<&CommandRecord> {
+        self.commands.iter().find(|command| command.id > id)
+    }
+
+    /// Previous explicit nonzero exit, excluding `id` and unknown outcomes.
+    pub fn previous_failure(&self, id: CommandId) -> Option<&CommandRecord> {
+        self.commands
+            .iter()
+            .rev()
+            .find(|command| command.id < id && command.failed())
+    }
+
+    /// Next explicit nonzero exit, excluding `id` and unknown outcomes.
+    pub fn next_failure(&self, id: CommandId) -> Option<&CommandRecord> {
+        self.commands
+            .iter()
+            .find(|command| command.id > id && command.failed())
+    }
+
     pub fn latest_command(&self) -> Option<&CommandRecord> {
         self.commands.back()
     }
@@ -233,5 +258,64 @@ impl CommandHistory {
         command.boundary = Some(boundary);
         command.exit_code = exit_code;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::IntelligenceSource;
+
+    fn signal(phase: ShellPhase, exit_code: Option<i32>) -> ShellSignal {
+        ShellSignal {
+            source: IntelligenceSource::ShellIntegration,
+            phase,
+            prompt_kind: None,
+            command_reported: false,
+            error_reported: false,
+            exit_code,
+        }
+    }
+
+    #[test]
+    fn navigation_skips_unknown_outcomes_and_survives_evicted_cursors() {
+        let mut history = CommandHistory::default();
+        let at = Instant::now();
+        for code in [Some(3), None, Some(0), Some(-1)] {
+            history.shell(&signal(ShellPhase::OutputStart, None), false, 1, at);
+            history.shell(&signal(ShellPhase::CommandEnd, code), false, 2, at);
+        }
+        history.shell(&signal(ShellPhase::OutputStart, None), false, 3, at);
+        history.exited(4, at);
+        history.shell(&signal(ShellPhase::OutputStart, None), false, 5, at);
+        history.shell(&signal(ShellPhase::PromptStart, None), false, 6, at);
+        history.shell(&signal(ShellPhase::OutputStart, None), false, 7, at);
+        assert_eq!(
+            history.previous_command(CommandId(4)).unwrap().id,
+            CommandId(3)
+        );
+        assert_eq!(history.next_command(CommandId(4)).unwrap().id, CommandId(5));
+        assert_eq!(
+            history.previous_failure(CommandId(4)).unwrap().id,
+            CommandId(1)
+        );
+        assert_eq!(history.next_failure(CommandId(1)).unwrap().id, CommandId(4));
+        assert_eq!(
+            history.previous_failure(CommandId(8)).unwrap().id,
+            CommandId(4)
+        );
+        assert!(history.previous_command(CommandId(1)).is_none());
+        assert!(history.next_command(CommandId(7)).is_none());
+        assert!(history.next_failure(CommandId(4)).is_none());
+
+        for _ in 0..COMMAND_HISTORY_LIMIT {
+            history.shell(&signal(ShellPhase::CommandEnd, Some(0)), false, 8, at);
+        }
+        let oldest = history.commands().next().unwrap().id;
+        assert!(history.command(CommandId(1)).is_none());
+        assert_eq!(history.next_command(CommandId(1)).unwrap().id, oldest);
+        assert!(history.previous_command(oldest).is_none());
+        assert!(history.previous_failure(CommandId(u64::MAX)).is_none());
+        assert!(history.next_failure(CommandId(0)).is_none());
     }
 }

@@ -19,11 +19,20 @@ session = ["dep:libghostty-vt", "dep:tempfile", "dep:uuid", "dep:serde_json"]
 pty = ["session", "dep:nix", "dep:rustix", "dep:libc", "dep:libproc"]
 png = ["session", "libghostty-vt/auto-png"]
 schema = ["dep:schemars"]
-automation = ["session"]
+automation = ["session", "dep:similar"]
+recording = ["session", "dep:asciicast-rs"]
+recognition = ["session", "dep:regex", "dep:linkify"]
+persistence = ["session", "dep:flate2", "dep:sha2"]
 gpu-experiment = ["png", "dep:libc", "libghostty-vt/offscreen"]
 
 [dependencies]
+similar = { version = "2", optional = true }
+asciicast-rs = { version = "0.4.4", optional = true, default-features = false }
 base64 = "0.22.1"
+flate2 = { version = "1", optional = true }
+linkify = { version = "0.12", optional = true }
+regex = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
 libghostty-vt = { path = "crates/native/libghostty-vt", version = "=0.2.1-gizmo.2", optional = true, default-features = false, features = ["kitty-graphics", "osc-context"] }
 nix = { version = "0.30.1", optional = true, features = ["term", "process", "signal", "event", "fs", "poll", "user"] }
 rustix = { version = "1.1.6", optional = true, features = ["process", "termios"] }

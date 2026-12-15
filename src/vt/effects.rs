@@ -33,8 +33,12 @@ pub struct Effects {
     pub explicit_paste: bool,
     pub intelligence: Intelligence,
     pub output_marks: crate::session::commands::OutputMarks,
+    #[cfg(feature = "recording")]
+    pub recording: Option<Box<crate::SessionRecorder>>,
     #[cfg(feature = "automation")]
     pub prompt_revision: u64,
+    #[cfg(feature = "automation")]
+    pub prompt_start_revision: u64,
     #[cfg(feature = "pty")]
     pub resume: Option<ResumeReports>,
 }
@@ -71,8 +75,12 @@ impl Effects {
             explicit_paste: false,
             intelligence: Intelligence::default(),
             output_marks: Default::default(),
+            #[cfg(feature = "recording")]
+            recording: None,
             #[cfg(feature = "automation")]
             prompt_revision: 0,
+            #[cfg(feature = "automation")]
+            prompt_start_revision: 0,
             #[cfg(feature = "pty")]
             resume: None,
         })

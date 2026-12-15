@@ -26,8 +26,14 @@ mod input;
 mod intelligence;
 #[cfg(feature = "session")]
 mod model;
+#[cfg(feature = "persistence")]
+mod persistence;
 #[cfg(feature = "pty")]
 mod pty;
+#[cfg(feature = "recognition")]
+mod recognition;
+#[cfg(feature = "recording")]
+mod recording;
 #[cfg(feature = "session")]
 mod scheduler;
 #[cfg(feature = "session")]
@@ -48,8 +54,16 @@ pub use intelligence::*;
 pub use libghostty_vt::unicode;
 #[cfg(feature = "session")]
 pub use model::*;
+#[cfg(feature = "persistence")]
+pub use persistence::*;
+#[cfg(feature = "recognition")]
+pub use recognition::*;
+#[cfg(feature = "recording")]
+pub use recording::*;
 #[cfg(feature = "session")]
-pub use scheduler::{Scheduler, SchedulerConfig, SchedulerWake, SessionUpdate};
+pub use scheduler::*;
+#[cfg(feature = "session")]
+pub use session::resources::*;
 #[cfg(feature = "session")]
 pub use session::view::View;
 #[cfg(feature = "session")]

@@ -21,7 +21,62 @@ The default build enables `pty`, `png` and `schema`. Disable defaults to select 
 | `pty` | Adds local process ownership and shell integration to `session`. |
 | `png` | Adds automatic PNG decoding to `session`. |
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
+| `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |
+| `recognition` | Adds content detection for text and terminal cells to `session`. |
+| `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |
 | `gpu-experiment` | Adds offscreen rendering to `png`. |
+
+### Capture and playback
+
+Enable `recording` to capture a session from its current state. The recorder keeps the timeline and seek checkpoints in memory. Stop capture before the recording exceeds your storage budget.
+
+```rust
+# #[cfg(feature = "recording")] {
+use terminal_engine::{Playback, RecordingOptions, Session, SessionOptions};
+let mut session = Session::replay(SessionOptions::default())?;
+session.start_recording(RecordingOptions::default())?;
+session.feed(b"first line\r\n")?;
+session.resize(100, 30, 8, 16)?;
+let recording = session.stop_recording().unwrap();
+let end = recording.duration();
+let mut playback = Playback::new(recording, SessionOptions::default())?;
+playback.seek(end)?;
+assert_eq!(playback.session().info().columns, 100);
+# }
+# Ok::<(), String>(())
+```
+
+`RecordingOptions::record_input` defaults to false. Obtain consent before enabling it. Output can still contain secrets, including echoed input. Playback never sends recorded input to a process. Use `play`, `next_deadline`, `tick`, `pause` and `set_speed` to drive playback from an event loop.
+
+Use `to_asciicast` and `from_asciicast` for portable exchange. The portable format cannot preserve all native state, such as an unfinished escape sequence. Native snapshot extensions can include hidden history. Enable native import only for trusted recordings.
+
+### Recovery and retention
+
+With `persistence`, capture `SessionPersistenceMetadata` with the host's Unix timestamp in milliseconds. Pass it to `SessionCheckpoint::capture`. Store the returned bytes before using that decoded checkpoint as the next incremental base.
+
+Pass one session's checkpoints to `recover_session_checkpoints` in chronological order. Inspect the diagnostics before restoring the latest intact snapshot. `PersistenceRetention::plan` accounts for dependencies between checkpoints when applying age, count and size limits.
+
+Restore only trusted snapshots. SHA-256 detects corruption but cannot authenticate the writer. The host controls storage, permissions, encryption and restart. Restoration creates a replay session, never a running process.
+
+### Finding commands and content
+
+`search_commands` searches retained command output for a case-sensitive literal. Use `previous_command`, `next_command`, `previous_failure` and `next_failure` to navigate history. `scroll_to_command` and `scroll_to_prompt` need retained grid positions. A history record can outlive its cells.
+
+With `recognition`, use `detect_at(column, row)` on a session or view. Treat links, paths, source locations, diagnostics, stack traces, Git references and network addresses as untrusted text. The engine never opens a detected target.
+
+### Automation sequences
+
+Use `AutomationSequence::new(&scheduler, id, timeout)` to chain `expect`, `send` and `expect` under one deadline. A failed step stops later sends. After input, unchanged visible text does not prove that the program responded. A fresh primary prompt requires a new prompt-start marker.
+
+### Resource budgets
+
+Set `SchedulerConfig.resources` to share scrollback and decoded-image budgets across sessions. Image budgets cover both screens. Ghostty prunes whole scrollback pages, so these limits do not cap total process memory.
+
+Use `set_session_active(id, false)` for background sessions. They still receive output. Reduced budgets can permanently discard history and images. `idle_compression_after` controls when native compression starts.
+
+Use `service_statistics()` for counters and `diagnostics()` for detailed memory, throughput and queue information. Memory totals cover the reported allocations, not the entire process. For scheduled sessions, change individual allowances with `set_session_resource_limits`.
+
+### Embedding
 
 For example, a tool that only processes shell events needs no native toolchain:
 

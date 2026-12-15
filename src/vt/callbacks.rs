@@ -33,6 +33,13 @@ pub fn callbacks(
             } else {
                 input.report(bytes)
             };
+            #[cfg(feature = "recording")]
+            if explicit_paste
+                && result.is_ok()
+                && let Some(recorder) = &mut replies.borrow_mut().recording
+            {
+                recorder.input(bytes);
+            }
             if let Err(error) = result {
                 let mut state = replies.borrow_mut();
                 state.reply_error = Some(error.clone());
@@ -92,8 +99,32 @@ pub fn callbacks(
                 crate::ShellPhase::PromptStart | crate::ShellPhase::InputStart
             ) {
                 state.prompt_revision = state.prompt_revision.wrapping_add(1);
+                if matches!(
+                    marker,
+                    IntelligenceEvent::Shell {
+                        phase: crate::ShellPhase::PromptStart,
+                        prompt_kind: None | Some(crate::ShellPromptKind::Primary),
+                        ..
+                    }
+                ) {
+                    state.prompt_start_revision = state.prompt_start_revision.wrapping_add(1);
+                }
             }
+            let previous = state.intelligence.revision();
             state.apply_intelligence(marker);
+            if phase == crate::ShellPhase::PromptStart && state.intelligence.revision() != previous
+            {
+                let prompt = state.intelligence.prompts().next_back().copied();
+                if let Some(prompt) = prompt
+                    && prompt.revision == state.intelligence.revision()
+                    && let Err(error) = state.output_marks.observe_prompt(term, prompt)
+                {
+                    state.push(
+                        "error",
+                        json!({"error":format!("tracking prompt: {error}")}),
+                    );
+                }
+            }
             if matches!(
                 phase,
                 crate::ShellPhase::OutputStart | crate::ShellPhase::CommandEnd

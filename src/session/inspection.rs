@@ -226,3 +226,10 @@ pub(super) fn apply_cursor_defaults(
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[cfg(feature = "recognition")]
+impl super::Session {
+    pub(crate) fn recognition_context(&self, first: u32, last: u32) -> Result<(String, String)> {
+        crate::recognition::line_context(&self.terminal, self.columns, self.rows, first, last)
+    }
+}

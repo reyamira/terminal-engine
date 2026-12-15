@@ -1,3 +1,6 @@
+mod resources;
+pub use resources::*;
+
 #[cfg(any(feature = "pty", test))]
 use crate::SessionOptions;
 use crate::{Result, Session, SessionId};
@@ -20,6 +23,7 @@ pub struct SchedulerConfig {
     pub bytes_per_session: NonZeroUsize,
     pub time_per_session: Duration,
     pub sessions_per_service: NonZeroUsize,
+    pub resources: ResourcePolicy,
 }
 
 impl Default for SchedulerConfig {
@@ -28,6 +32,7 @@ impl Default for SchedulerConfig {
             bytes_per_session: NonZeroUsize::new(256 * 1024).unwrap(),
             time_per_session: Duration::from_millis(2),
             sessions_per_service: NonZeroUsize::new(64).unwrap(),
+            resources: ResourcePolicy::default(),
         }
     }
 }
@@ -108,13 +113,14 @@ struct Entry {
     suspended: bool,
     reported_revision: Option<u64>,
     deadline: Option<Instant>,
+    resources: resources::ManagedResources,
 }
 
 /// Owns all sessions on its calling thread. Only notification handles cross threads.
 ///
 /// Call `service` after `wait`, and process host requests before waiting again.
 /// Finished sessions stay available for inspection until explicitly removed.
-/// No timer runs unless a session animation or a caller timeout requires it.
+/// No timer runs unless native animation, inactive compression, or a caller timeout requires it.
 pub struct Scheduler {
     config: SchedulerConfig,
     sessions: HashMap<SessionId, Entry>,
@@ -123,6 +129,8 @@ pub struct Scheduler {
     receiver: Receiver<Wake>,
     host: SchedulerWake,
     host_ready: bool,
+    statistics: ServiceStatistics,
+    service_calls: u64,
 }
 
 impl Default for Scheduler {
@@ -147,6 +155,8 @@ impl Scheduler {
             receiver,
             host,
             host_ready: false,
+            statistics: ServiceStatistics::default(),
+            service_calls: 0,
         }
     }
     pub fn wake_handle(&self) -> SchedulerWake {
@@ -184,6 +194,7 @@ impl Scheduler {
         if self.sessions.contains_key(&id) {
             return Err("session is already scheduled".into());
         }
+        let resources = resources::ManagedResources::new(&session)?;
         #[cfg(feature = "pty")]
         let wake = self.session_wake(id);
         #[cfg(feature = "pty")]
@@ -199,8 +210,14 @@ impl Scheduler {
             suspended: false,
             deadline: None,
             reported_revision: None,
+            resources,
         };
         self.restore_entry(entry);
+        if let Err(error) = self.rebalance_resources() {
+            self.take_entry(id);
+            let _ = self.rebalance_resources();
+            return Err(error);
+        }
         Ok(id)
     }
 
@@ -230,19 +247,22 @@ impl Scheduler {
         Some((session.id(), result))
     }
 
-    /// Detach notifications and return ownership, without discarding buffered output.
+    /// Detach notifications and return ownership with the currently applied resource limits.
     pub fn remove(&mut self, id: SessionId) -> Option<Session> {
-        self.take_entry(id).map(|entry| entry.session)
+        let session = self.take_entry(id)?.session;
+        // Existing sessions retain any native failure for their next update.
+        let _ = self.rebalance_resources();
+        Some(session)
     }
 
-    /// Earliest native animation deadline. Host mutations requeue their session,
+    /// Earliest native animation or inactive compression deadline. Host mutations requeue their session,
     /// so callers must service ready work before relying on this deadline alone.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.deadlines.first().map(|&(due, _)| due)
     }
 
-    /// Wait for PTY readiness, host requests, or an animation deadline.
-    /// `None` waits indefinitely when no animation is scheduled. Returns false
+    /// Wait for PTY readiness, host requests, animation, or inactive compression.
+    /// `None` waits indefinitely when no native work is scheduled. Returns false
     /// only when the caller's timeout expires without work. This does not parse.
     pub fn wait(&mut self, timeout: Option<Duration>) -> bool {
         let limit = timeout.and_then(|duration| Instant::now().checked_add(duration));
@@ -289,6 +309,7 @@ impl Scheduler {
     /// Service each selected session once, then put unfinished output at the tail.
     /// Errors belong to their session; they do not stop service of other sessions.
     pub fn service(&mut self) -> Vec<SessionUpdate> {
+        self.service_calls = self.service_calls.saturating_add(1);
         self.receive_ready();
         self.queue_deadlines();
         let turns = self.ready.len().min(self.config.sessions_per_service.get());
@@ -303,6 +324,13 @@ impl Scheduler {
             entry.wake.pending.store(false, Ordering::Release);
             let before = entry.reported_revision;
             #[cfg(feature = "pty")]
+            let mut byte_budget_yield = false;
+            #[cfg(not(feature = "pty"))]
+            let byte_budget_yield = false;
+            #[cfg(feature = "pty")]
+            let mut time_budget_yield = false;
+            #[cfg(not(feature = "pty"))]
+            let time_budget_yield = false;
             let start = Instant::now();
             #[cfg(feature = "pty")]
             let mut consumed = 0usize;
@@ -320,8 +348,10 @@ impl Scheduler {
                         }
                         consumed = consumed.saturating_add(count);
                         remaining = remaining.saturating_sub(count);
-                        if consumed >= self.config.bytes_per_session.get()
-                            || start.elapsed() >= self.config.time_per_session
+                        byte_budget_yield = consumed >= self.config.bytes_per_session.get();
+                        time_budget_yield = start.elapsed() >= self.config.time_per_session;
+                        if byte_budget_yield
+                            || time_budget_yield
                             || entry
                                 .session
                                 .next_deadline()
@@ -335,6 +365,7 @@ impl Scheduler {
                 // An exit after this snapshot owns a later transport wake.
                 alive = entry.session.is_alive();
                 entry.session.finish_tick()?;
+                resources::maintain(entry, self.config.resources)?;
                 Ok(())
             })();
             if let Some(due) = entry.deadline.take() {
@@ -347,7 +378,7 @@ impl Scheduler {
                     entry.wake.pending.store(true, Ordering::Release);
                 }
             } else {
-                entry.deadline = entry.session.next_deadline();
+                entry.deadline = resources::entry_deadline(entry);
                 if let Some(due) = entry.deadline {
                     self.deadlines.insert((due, id));
                 }
@@ -357,6 +388,22 @@ impl Scheduler {
                 }
             }
             let revision = entry.session.revision();
+            let elapsed = start.elapsed();
+            let still_pending = entry.session.pending_output_bytes() != 0;
+            entry.resources.statistics.record(
+                consumed,
+                elapsed,
+                byte_budget_yield && still_pending,
+                time_budget_yield && still_pending,
+                result.is_err(),
+            );
+            self.statistics.record(
+                consumed,
+                elapsed,
+                byte_budget_yield && still_pending,
+                time_budget_yield && still_pending,
+                result.is_err(),
+            );
             entry.reported_revision = Some(revision);
             updates.push(SessionUpdate {
                 id,
@@ -479,7 +526,13 @@ struct Mutation<'a> {
 impl Drop for Mutation<'_> {
     fn drop(&mut self) {
         let entry = self.scheduler.sessions.get_mut(&self.id).unwrap();
-        if entry.session.id() != self.id {
+        let replaced = entry.session.id() != self.id;
+        let mut resource_limits_changed = replaced;
+        if replaced {
+            match resources::ManagedResources::new(&entry.session) {
+                Ok(resources) => entry.resources = resources,
+                Err(error) => entry.resources.error = Some(error),
+            }
             let entry = self.scheduler.take_entry(self.id).unwrap();
             self.scheduler.restore_entry(entry);
         } else {
@@ -494,6 +547,17 @@ impl Drop for Mutation<'_> {
                 entry.queued = true;
                 self.scheduler.ready.push_back(self.id);
             }
+            match entry.session.resource_limits() {
+                Ok(limits) if limits != entry.resources.applied => {
+                    entry.resources.requested = limits;
+                    resource_limits_changed = true;
+                }
+                Err(error) => entry.resources.error = Some(error),
+                _ => {}
+            }
+        }
+        if resource_limits_changed {
+            let _ = self.scheduler.rebalance_resources();
         }
     }
 }

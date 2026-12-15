@@ -1,0 +1,306 @@
+use super::*;
+use crate::{Session, SessionMode, SessionOptions};
+
+fn options() -> SessionOptions {
+    SessionOptions {
+        columns: 20,
+        rows: 3,
+        cell_width: 8,
+        cell_height: 16,
+        ..SessionOptions::default()
+    }
+}
+
+fn size() -> PtySize {
+    PtySize {
+        columns: 20,
+        rows: 3,
+        width: 160,
+        height: 48,
+    }
+}
+
+fn recorder(session: &mut Session, record_input: bool) -> SessionRecorder {
+    SessionRecorder::new(
+        session.snapshot().unwrap(),
+        size(),
+        RecordingOptions {
+            record_input,
+            checkpoint_interval: Duration::ZERO,
+        },
+    )
+    .unwrap()
+}
+
+fn fixed_times(recording: &mut Recording) {
+    for (index, event) in recording.events.iter_mut().enumerate() {
+        event.at = Duration::from_secs(index as u64);
+    }
+    for checkpoint in &mut recording.checkpoints {
+        checkpoint.at = recording.events[checkpoint.event_index - 1].at;
+    }
+}
+
+#[test]
+fn input_capture_requires_explicit_permission_and_preserves_binary_bytes() {
+    let mut session = Session::replay(options()).unwrap();
+    let mut private = recorder(&mut session, false);
+    private.input(b"password\r");
+    private.output(b"visible");
+    let recording = private.finish();
+    assert!(
+        !recording
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, RecordingEvent::Input { .. }))
+    );
+    assert!(
+        !String::from_utf8(recording.to_json().unwrap())
+            .unwrap()
+            .contains("password")
+    );
+
+    let mut opted_in = recorder(&mut session, true);
+    opted_in.input(b"\xff\0\r");
+    let recording = Recording::from_json(&opted_in.finish().to_json().unwrap()).unwrap();
+    assert!(recording.events().iter().any(
+        |event| matches!(&event.kind, RecordingEvent::Input { bytes } if bytes == b"\xff\0\r")
+    ));
+}
+
+#[test]
+fn playback_seeks_across_native_parser_checkpoint_resize_input_and_exit() {
+    let mut session = Session::replay(options()).unwrap();
+    let mut recorder = recorder(&mut session, true);
+    session.feed(b"\x1b[3").unwrap();
+    recorder.output(b"\x1b[3");
+    recorder.checkpoint(session.snapshot().unwrap());
+    session.feed(b"1mRED").unwrap();
+    recorder.output(b"1mRED");
+    session.resize(12, 4, 8, 16).unwrap();
+    recorder.resize(PtySize {
+        columns: 12,
+        rows: 4,
+        width: 96,
+        height: 64,
+    });
+    recorder.input(b"DO NOT REPLAY INPUT");
+    recorder.exited(7);
+    let mut recording = recorder.finish();
+    fixed_times(&mut recording);
+    let mut playback = Playback::new(recording, options()).unwrap();
+    playback.seek(Duration::from_secs(2)).unwrap();
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "RED");
+    assert_eq!(playback.session().mode(), SessionMode::Replay);
+    assert!(!playback.session().is_alive());
+    playback.seek(Duration::from_secs(5)).unwrap();
+    assert_eq!(playback.session().info().columns, 12);
+    assert_eq!(playback.session().info().rows, 4);
+    assert_eq!(playback.exit_code(), Some(7));
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "RED");
+    playback.seek(Duration::ZERO).unwrap();
+    assert_eq!(playback.session().info().columns, 20);
+    assert_eq!(playback.exit_code(), None);
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "");
+}
+
+#[test]
+fn playback_speed_and_position_use_explicit_elapsed_time_without_sleeping() {
+    let recording = Recording::from_asciicast(
+        b"{\"version\":2,\"width\":20,\"height\":3,\"duration\":4}\n[1,\"o\",\"A\"]\n[3,\"o\",\"B\"]\n", options(),
+    ).unwrap();
+    let mut playback = Playback::new(recording, options()).unwrap();
+    for speed in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(playback.set_speed(speed).is_err());
+    }
+    playback.set_speed(2.0).unwrap();
+    playback.play();
+    assert!(playback.next_deadline().is_some());
+    playback.advance(Duration::from_millis(500)).unwrap();
+    assert_eq!(playback.position(), Duration::from_secs(1));
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "A");
+    playback.advance(Duration::from_secs(1)).unwrap();
+    assert_eq!(playback.position(), Duration::from_secs(3));
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "AB");
+    playback.advance(Duration::MAX).unwrap();
+    assert_eq!(playback.position(), Duration::from_secs(4));
+    assert!(playback.is_finished());
+    assert!(!playback.is_playing());
+    assert!(playback.next_deadline().is_none());
+    playback.seek(Duration::ZERO).unwrap();
+    playback.advance(Duration::from_secs(4)).unwrap();
+    assert_eq!(playback.position(), Duration::ZERO);
+}
+
+#[test]
+fn asciicast_import_handles_relative_times_and_opt_in_input() {
+    let v1 = br#"{"version":1,"width":20,"height":3,"stdout":[[0.25,"A"],[0.5,"B"]]}"#;
+    let recording = Recording::from_asciicast(v1, options()).unwrap();
+    assert_eq!(recording.duration(), Duration::from_millis(750));
+    let v3 = b"{\"version\":3,\"term\":{\"cols\":20,\"rows\":3}}\n[0.25,\"o\",\"A\"]\n[0.5,\"i\",\"SECRET\"]\n[0.25,\"r\",\"10x4\"]\n[0.5,\"x\",\"4\"]\n";
+    let recording = Recording::from_asciicast(v3, options()).unwrap();
+    assert_eq!(recording.duration(), Duration::from_millis(1500));
+    assert!(
+        !recording
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, RecordingEvent::Input { .. }))
+    );
+    let recording = Recording::from_asciicast_with_options(
+        v3,
+        options(),
+        AsciicastImportOptions {
+            record_input: true,
+            checkpoint_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        recording.events().iter().any(
+            |event| matches!(&event.kind, RecordingEvent::Input { bytes } if bytes == b"SECRET")
+        )
+    );
+    let mut playback = Playback::new(recording, options()).unwrap();
+    playback.seek(Duration::MAX).unwrap();
+    assert_eq!(playback.session().info().columns, 10);
+    assert_eq!(playback.exit_code(), Some(4));
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "A");
+}
+
+#[test]
+fn standard_asciicast_preserves_visible_initial_state_and_ignores_native_extension() {
+    let mut session = Session::replay(options()).unwrap();
+    session.feed(b"BEFORE").unwrap();
+    let mut recorder = recorder(&mut session, true);
+    recorder.output(b"AFTER");
+    recorder.input(b"SECRET");
+    let recording = recorder.finish();
+    let cast = recording.to_asciicast().unwrap();
+    assert!(!cast.contains("terminal_engine"));
+    assert!(!cast.contains("SECRET"));
+    let imported = Recording::from_asciicast(cast.as_bytes(), options()).unwrap();
+    let mut playback = Playback::new(imported, options()).unwrap();
+    playback.seek(Duration::MAX).unwrap();
+    assert_eq!(
+        playback.session().read("screen", "plain").unwrap(),
+        "BEFOREAFTER"
+    );
+
+    let untrusted = b"{\"version\":2,\"width\":20,\"height\":3,\"terminal_engine\":{\"snapshot\":\"not-base64\",\"size\":{\"columns\":20,\"rows\":3,\"cell_width\":8,\"cell_height\":16},\"bootstrap_events\":1}}\n[0,\"o\",\"SAFE\"]\n";
+    let imported = Recording::from_asciicast(untrusted, options()).unwrap();
+    assert_eq!(
+        Playback::new(imported, options())
+            .unwrap()
+            .session()
+            .read("screen", "plain")
+            .unwrap(),
+        "SAFE"
+    );
+    assert!(
+        Recording::from_asciicast_with_options(
+            untrusted,
+            options(),
+            AsciicastImportOptions {
+                trust_native_snapshot: true,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn trusted_native_asciicast_preserves_inactive_screen_only_with_explicit_permission() {
+    let mut session = Session::replay(options()).unwrap();
+    session
+        .feed(b"PRIVATE PRIMARY\x1b[?1049h\x1b[HVISIBLE")
+        .unwrap();
+    let recording = recorder(&mut session, false).finish();
+    let cast = recording
+        .to_asciicast_with_options(AsciicastExportOptions {
+            version: AsciicastVersion::V3,
+            include_native_snapshot: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let imported = Recording::from_asciicast_with_options(
+        cast.as_bytes(),
+        options(),
+        AsciicastImportOptions {
+            trust_native_snapshot: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut playback = Playback::new(imported, options()).unwrap();
+    assert_eq!(
+        playback.session().read("screen", "plain").unwrap(),
+        "VISIBLE"
+    );
+    playback.session_mut().feed(b"\x1b[?1049l").unwrap();
+    assert_eq!(
+        playback.session().read("screen", "plain").unwrap(),
+        "PRIVATE PRIMARY"
+    );
+    let standard = Recording::from_asciicast(cast.as_bytes(), options()).unwrap();
+    let mut playback = Playback::new(standard, options()).unwrap();
+    playback.seek(Duration::MAX).unwrap();
+    assert_eq!(
+        playback.session().read("screen", "plain").unwrap().trim(),
+        "VISIBLE"
+    );
+    playback.session_mut().feed(b"\x1b[?1049l").unwrap();
+    assert!(
+        !playback
+            .session()
+            .read("screen", "plain")
+            .unwrap()
+            .contains("PRIVATE PRIMARY")
+    );
+}
+
+#[test]
+fn asciicast_joins_split_utf8_without_loss_and_rejects_arbitrary_bytes() {
+    let mut session = Session::replay(options()).unwrap();
+    let mut recorder = recorder(&mut session, false);
+    recorder.output(b"\xf0\x9f");
+    recorder.output(b"\x98\x80!");
+    let recording = recorder.finish();
+    for version in [AsciicastVersion::V2, AsciicastVersion::V3] {
+        let cast = recording
+            .to_asciicast_with_options(AsciicastExportOptions {
+                version,
+                ..Default::default()
+            })
+            .unwrap();
+        let imported = Recording::from_asciicast(cast.as_bytes(), options()).unwrap();
+        let mut playback = Playback::new(imported, options()).unwrap();
+        playback.seek(Duration::MAX).unwrap();
+        assert_eq!(playback.session().read("screen", "plain").unwrap(), "😀!");
+    }
+    let mut recorder = self::recorder(&mut session, false);
+    recorder.output(b"\xff");
+    let recording = recorder.finish();
+    assert!(recording.to_asciicast().is_err());
+    let restored = Recording::from_json(&recording.to_json().unwrap()).unwrap();
+    assert!(
+        restored.events().iter().any(
+            |event| matches!(&event.kind, RecordingEvent::Output { bytes } if bytes == b"\xff")
+        )
+    );
+}
+
+#[test]
+fn malformed_timelines_and_checkpoint_boundaries_return_errors() {
+    let regressing =
+        b"{\"version\":2,\"width\":20,\"height\":3}\n[2,\"o\",\"A\"]\n[1,\"o\",\"B\"]\n";
+    assert!(Recording::from_asciicast(regressing, options()).is_err());
+    let zero_geometry = b"{\"version\":2,\"width\":0,\"height\":3}\n";
+    assert!(Recording::from_asciicast(zero_geometry, options()).is_err());
+    let mut session = Session::replay(options()).unwrap();
+    let recording = recorder(&mut session, false).finish();
+    let mut value = serde_json::to_value(&recording).unwrap();
+    value["checkpoints"][0]["event_index"] = 0.into();
+    assert!(Recording::from_json(&serde_json::to_vec(&value).unwrap()).is_err());
+}

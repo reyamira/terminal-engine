@@ -319,6 +319,44 @@ impl View {
         inspection::selection_text(&replica.terminal)
     }
 
+    /// Native OSC 8 URI at a zero-based cell in this observer's viewport.
+    pub fn hyperlink(&self, column: u32, row: u32) -> Result<Option<String>> {
+        let replica = self.replica.borrow();
+        replica.check()?;
+        let point = inspection::point(replica.columns, replica.rows, column, row)?;
+        let grid = replica
+            .terminal
+            .grid_ref(point)
+            .map_err(|e| e.to_string())?;
+        let size = match grid.hyperlink_uri(&mut []) {
+            Ok(0) => return Ok(None),
+            Ok(size) => size,
+            Err(libghostty_vt::Error::OutOfSpace { required }) => required,
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|e| e.to_string())?;
+        bytes.resize(size, 0);
+        let size = grid.hyperlink_uri(&mut bytes).map_err(|e| e.to_string())?;
+        bytes.truncate(size);
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(feature = "recognition")]
+    pub(crate) fn recognition_context(&self, first: u32, last: u32) -> Result<(String, String)> {
+        let replica = self.replica.borrow();
+        replica.check()?;
+        crate::recognition::line_context(
+            &replica.terminal,
+            replica.columns,
+            replica.rows,
+            first,
+            last,
+        )
+    }
+
     /// Native literal search, including scrollback. Navigation wraps around.
     pub fn search(&mut self, query: &str, direction: Option<&str>) -> Result<SearchResult> {
         let mut replica = self.replica.borrow_mut();

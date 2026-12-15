@@ -1,8 +1,11 @@
+#[cfg(feature = "recording")]
+mod capture;
 pub(crate) mod commands;
 mod input;
 mod inspection;
 mod launch;
 mod render;
+pub(crate) mod resources;
 pub(crate) mod view;
 use crate::Event as IntelligenceEvent;
 #[cfg(feature = "pty")]
@@ -51,6 +54,7 @@ pub(crate) fn temporary_file() -> io::Result<std::fs::File> {
 /// Replayed VT state never impersonates a running process.
 pub struct Session {
     id: SessionId,
+    resources: resources::ResourceCounters,
     views: view::ViewFeed,
     outbound: Rc<Outbound>,
     terminal: Terminal<'static, 'static>,
@@ -186,6 +190,7 @@ impl Session {
         let search = Search::new(&terminal).map_err(|e| e.to_string())?;
         let mut session = Self {
             id: SessionId(uuid::Uuid::new_v4()),
+            resources: Default::default(),
             views: Default::default(),
             outbound,
             terminal,
@@ -272,6 +277,12 @@ impl Session {
         }
         if exit_changed {
             self.exit_code = exit;
+            #[cfg(feature = "recording")]
+            if let Some(code) = exit
+                && let Some(recorder) = &mut self.effects.borrow_mut().recording
+            {
+                recorder.exited(code);
+            }
             self.effects
                 .borrow_mut()
                 .push("exit", json!({"exit_code":exit}));
@@ -484,7 +495,13 @@ impl Session {
         self.last_output
     }
 
-    /// Counts explicit prompt and input markers, even when their fields repeat.
+    /// Counts explicit primary prompt starts, even when their fields repeat.
+    #[cfg(feature = "automation")]
+    pub(crate) fn prompt_start_revision(&self) -> u64 {
+        self.effects.borrow().prompt_start_revision
+    }
+
+    /// Counts both prompt starts and transitions to shell input.
     #[cfg(feature = "automation")]
     pub fn prompt_revision(&self) -> u64 {
         self.effects.borrow().prompt_revision
@@ -498,7 +515,11 @@ impl Session {
     }
 
     fn ingest(&mut self, bytes: &[u8]) -> Result<()> {
+        let started = Instant::now();
         vt::write(&mut self.terminal, &self.effects, bytes)?;
+        self.resources.record_ingest(bytes.len(), started.elapsed());
+        #[cfg(feature = "recording")]
+        self.record_change(|recorder| recorder.output(bytes));
         #[cfg(feature = "automation")]
         {
             self.last_output = Some(Instant::now());

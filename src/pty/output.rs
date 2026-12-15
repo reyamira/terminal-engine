@@ -6,6 +6,7 @@ use std::{
         unix::net::UnixStream,
     },
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 // A working buffer size, not an output or queue limit.
@@ -90,11 +91,34 @@ struct Queue {
     spare: Vec<Vec<u8>>,
     bytes: usize,
     target: usize,
+    max_bytes: Option<usize>,
+    received_bytes: u64,
+    backpressure_events: u64,
+    backpressure_duration: Duration,
+    full_since: Option<Instant>,
     produced: usize,
     sealed: bool,
     closed: bool,
     waker: Option<Waker>,
     wake_pending: bool,
+}
+
+impl Queue {
+    fn update_pressure(&mut self) {
+        let full = !self.closed && self.bytes >= self.target;
+        match (full, self.full_since) {
+            (true, None) => {
+                self.backpressure_events = self.backpressure_events.saturating_add(1);
+                self.full_since = Some(Instant::now());
+            }
+            (false, Some(start)) => {
+                self.backpressure_duration =
+                    self.backpressure_duration.saturating_add(start.elapsed());
+                self.full_since = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 struct Shared {
@@ -113,6 +137,11 @@ impl Output {
                 spare: Vec::new(),
                 bytes: 0,
                 target: CHUNK_BYTES,
+                max_bytes: None,
+                received_bytes: 0,
+                backpressure_events: 0,
+                backpressure_duration: Duration::ZERO,
+                full_since: None,
                 produced: 0,
                 sealed: true,
                 closed: false,
@@ -166,6 +195,10 @@ impl Output {
             } else {
                 queue.target -= (queue.target - desired) / 4;
             }
+            if let Some(max) = queue.max_bytes {
+                queue.target = queue.target.min(max);
+            }
+            queue.update_pressure();
             if was_full && queue.bytes < queue.target {
                 self.0.capacity.notify();
             }
@@ -187,11 +220,68 @@ impl Output {
         self.0.queue.lock().unwrap().bytes
     }
 
+    pub(super) fn max_bytes(&self) -> Option<std::num::NonZeroUsize> {
+        self.0
+            .queue
+            .lock()
+            .unwrap()
+            .max_bytes
+            .and_then(std::num::NonZeroUsize::new)
+    }
+
+    pub(super) fn set_max_bytes(&self, max: Option<std::num::NonZeroUsize>) {
+        let mut queue = self.0.queue.lock().unwrap();
+        let was_full = queue.bytes >= queue.target;
+        queue.max_bytes = max.map(std::num::NonZeroUsize::get);
+        queue.target = queue
+            .target
+            .max(CHUNK_BYTES)
+            .min(queue.max_bytes.unwrap_or(usize::MAX));
+        queue.update_pressure();
+        if was_full && queue.bytes < queue.target {
+            self.0.capacity.notify();
+        }
+        // Do not retain an old high-water allocation after lowering the cap.
+        let retained = queue.target / CHUNK_BYTES + 1;
+        queue.spare.truncate(retained);
+    }
+
+    pub(super) fn stats(&self) -> crate::session::resources::OutputBufferStats {
+        let queue = self.0.queue.lock().unwrap();
+        let allocated_buffer_bytes = queue
+            .ready
+            .iter()
+            .fold(0usize, |sum, chunk| {
+                sum.saturating_add(chunk.bytes.capacity())
+            })
+            .saturating_add(
+                queue
+                    .spare
+                    .iter()
+                    .fold(0usize, |sum, bytes| sum.saturating_add(bytes.capacity())),
+            );
+        crate::session::resources::OutputBufferStats {
+            queued_bytes: queue.bytes,
+            target_bytes: queue.target,
+            max_bytes: queue.max_bytes,
+            allocated_buffer_bytes,
+            received_bytes: queue.received_bytes,
+            backpressured: queue.full_since.is_some(),
+            backpressure_events: queue.backpressure_events,
+            backpressure_duration: queue.backpressure_duration.saturating_add(
+                queue
+                    .full_since
+                    .map_or(Duration::ZERO, |start| start.elapsed()),
+            ),
+        }
+    }
+
     pub(super) fn take(&self) -> Option<(Vec<u8>, usize)> {
         let mut queue = self.0.queue.lock().unwrap();
         let chunk = queue.ready.pop_front()?;
         let was_full = queue.bytes >= queue.target;
         queue.bytes -= chunk.used;
+        queue.update_pressure();
         if queue.ready.is_empty() {
             queue.sealed = true;
         }
@@ -239,6 +329,8 @@ impl Output {
                 let empty = queue.bytes == 0;
                 queue.produced = queue.produced.saturating_add(*count);
                 queue.bytes += *count;
+                queue.received_bytes = queue.received_bytes.saturating_add(*count as u64);
+                queue.update_pressure();
                 empty.then(|| queue.waker.clone()).flatten()
             }
             _ => {
@@ -263,6 +355,7 @@ impl Output {
         {
             let mut queue = self.0.queue.lock().unwrap();
             queue.closed = true;
+            queue.update_pressure();
         }
         self.wake();
     }
@@ -281,5 +374,34 @@ impl AsRawFd for Output {
 impl AsFd for Output {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.capacity.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn capped_output_rearms_and_reports_real_backpressure() {
+        let output = Output::new().unwrap();
+        output.set_max_bytes(NonZeroUsize::new(3));
+        let mut input = &b"abcdef"[..];
+        assert_eq!(output.read(&mut input).unwrap(), Some(3));
+        assert_eq!(output.read(&mut input).unwrap(), None);
+        let stats = output.stats();
+        assert_eq!(stats.queued_bytes, 3);
+        assert_eq!(stats.received_bytes, 3);
+        assert!(stats.backpressured);
+        assert_eq!(stats.backpressure_events, 1);
+        let (buffer, used) = output.take().unwrap();
+        assert_eq!(&buffer[..used], b"abc");
+        output.recycle(buffer);
+        assert!(!output.stats().backpressured);
+        assert_eq!(output.read(&mut input).unwrap(), Some(3));
+        assert_eq!(output.stats().backpressure_events, 2);
+        output.set_max_bytes(NonZeroUsize::new(8));
+        assert!(!output.stats().backpressured);
+        assert_eq!(output.stats().target_bytes, 8);
     }
 }

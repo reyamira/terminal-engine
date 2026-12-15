@@ -41,6 +41,57 @@ impl HostTransport for Host {
     }
 }
 
+#[cfg(feature = "recording")]
+#[test]
+fn recording_distinguishes_accepted_input_from_terminal_replies() -> terminal_engine::Result<()> {
+    use std::time::Duration;
+    use terminal_engine::{Playback, RecordingEvent, RecordingOptions};
+    for record_input in [false, true] {
+        let host = Host::default();
+        let mut session = Session::attach(SessionOptions::default(), host.clone())?;
+        session.start_recording(RecordingOptions {
+            record_input,
+            checkpoint_interval: Duration::ZERO,
+            ..Default::default()
+        })?;
+        session.send(b"private")?;
+        session.feed(b"\x1b[6n\x1b[?2004h")?;
+        session.paste(b"example")?;
+        assert!(session.resize(101, 4, 10, 12).is_err());
+        session.resize(25, 4, 10, 12)?;
+        session.feed(b"only output")?;
+        session.finish_attached(7)?;
+        assert!(session.send(b"undelivered").is_err());
+        let recording = session.stop_recording().unwrap();
+        let mut input = vec![];
+        for event in recording.events() {
+            if let RecordingEvent::Input { bytes } = &event.kind {
+                input.extend_from_slice(bytes);
+            }
+        }
+        let expected: &[u8] = if record_input {
+            b"private\x1b[200~example\x1b[201~"
+        } else {
+            b""
+        };
+        assert_eq!(input, expected);
+        let duration = recording.duration();
+        let mut playback = Playback::new(recording, SessionOptions::default())?;
+        playback.seek(duration)?;
+        assert_eq!(playback.exit_code(), Some(7));
+        assert_eq!(playback.session().info().columns, 25);
+        assert_eq!(
+            playback.session().read("screen", "plain")?.trim(),
+            "only output"
+        );
+        assert_eq!(
+            host.bytes.borrow().as_slice(),
+            b"private\x1b[1;1R\x1b[200~example\x1b[201~"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn fragmented_reports_obey_terma_boundaries_and_preserve_reply_order() {
     let host = Host::default();

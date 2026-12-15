@@ -307,6 +307,15 @@ impl Pty {
     pub(super) fn output_bytes(&self) -> usize {
         self.output.bytes()
     }
+    pub(super) fn output_stats(&self) -> crate::session::resources::OutputBufferStats {
+        self.output.stats()
+    }
+    pub(super) fn set_output_max_bytes(&self, max: Option<std::num::NonZeroUsize>) {
+        self.output.set_max_bytes(max);
+    }
+    pub(super) fn output_max_bytes(&self) -> Option<std::num::NonZeroUsize> {
+        self.output.max_bytes()
+    }
     pub(super) fn take_output(&self) -> Option<(Vec<u8>, usize)> {
         self.output.take()
     }

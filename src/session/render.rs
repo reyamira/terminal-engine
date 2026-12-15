@@ -72,6 +72,8 @@ impl Session {
         self.cell_width = cell_width;
         self.cell_height = cell_height;
         self.views.resize(columns, rows, cell_width, cell_height);
+        #[cfg(feature = "recording")]
+        self.record_change(|recorder| recorder.resize(size));
         self.force_frame = true;
         self.changed();
         self.refresh()?;

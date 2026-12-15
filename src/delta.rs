@@ -60,6 +60,8 @@ pub enum FrameRowDelta<'a> {
     /// Move an unchanged row from the previous frame. Update its `viewport_y`
     /// and set `index` to `Some(to_y)` inside the viewport, or `None` outside.
     Reuse { from_y: i32, to_y: i32 },
+    // Insertions and deletions need no separate operations: replacements and
+    // moves fill the new capture, and rows outside that capture are discarded.
 }
 
 /// A serializable frame update. No frame, cell text, or image pixels are cloned.
@@ -89,6 +91,7 @@ struct RowStamp {
     revision: u64,
     wrapped: bool,
     cells: usize,
+    selection: Option<(usize, usize)>,
     seen: u64,
 }
 
@@ -102,7 +105,7 @@ struct CaptureShape {
 }
 
 /// A separate instance belongs to each consumer, even when consumers share a
-/// Session or View. Storage is O(captured rows); it never retains cell contents.
+/// Session or View. Storage is O(captured rows + placements), without cell contents.
 ///
 /// Capturing advances this baseline. If delivery fails, call `reset` before the
 /// next capture. For a remote consumer, call `resume_from` with its last applied
@@ -117,6 +120,8 @@ pub struct FrameDeltaCursor {
     revision: u64,
     image_generations: (u64, u64),
     rows: HashMap<RowId, RowStamp>,
+    // Projected geometry can change independently of the image resource.
+    placements: Vec<ImagePlacement>,
 }
 
 impl Default for FrameDeltaCursor {
@@ -130,6 +135,7 @@ impl Default for FrameDeltaCursor {
             revision: 0,
             image_generations: (0, 0),
             rows: HashMap::new(),
+            placements: Vec::new(),
         }
     }
 }
@@ -149,6 +155,7 @@ impl FrameDeltaCursor {
         self.identity = None;
         self.shape = None;
         self.rows.clear();
+        self.placements.clear();
     }
 
     /// Validate a consumer's last applied token. Returns false after resetting
@@ -190,12 +197,23 @@ impl FrameDeltaCursor {
         let mut rows = Vec::new();
         for row in frame.lines.iter().chain(&frame.overscan_lines) {
             let previous = row.id.and_then(|id| self.rows.get(&id)).copied();
+            // The native renderer exposes one contiguous selection range per row.
+            // Selection is display state and need not change the native row.
+            let selection = row
+                .cells
+                .iter()
+                .position(|cell| cell.selected)
+                .map(|start| {
+                    let end = row.cells.iter().rposition(|cell| cell.selected).unwrap();
+                    (start, end)
+                });
             // RowId denotes identity, not content. Native dirty flags are
             // conservative (including scrolling); revisions must also match.
             let unchanged = previous.is_some_and(|stamp| {
                 stamp.revision == row.revision
                     && stamp.wrapped == row.wrapped
                     && stamp.cells == row.cells.len()
+                    && stamp.selection == selection
             });
             if unchanged {
                 let from_y = previous.unwrap().viewport_y;
@@ -219,6 +237,7 @@ impl FrameDeltaCursor {
                         revision: row.revision,
                         wrapped: row.wrapped,
                         cells: row.cells.len(),
+                        selection,
                         seen: self.sequence,
                     },
                 );
@@ -229,8 +248,13 @@ impl FrameDeltaCursor {
             frame.image_storage_generation,
             frame.image_placements_generation,
         );
-        let placements = (base.is_none() || self.image_generations != image_generations)
-            .then_some(frame.placements.as_slice());
+        let placements_changed = base.is_none()
+            || self.image_generations != image_generations
+            || self.placements != frame.placements;
+        let placements = placements_changed.then_some(frame.placements.as_slice());
+        if placements_changed {
+            self.placements.clone_from(&frame.placements);
+        }
         self.token = Some(token);
         self.identity = Some(identity);
         self.shape = Some(shape);
@@ -297,7 +321,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ScrollNavigation, SessionOptions};
+    use crate::{ScrollNavigation, SelectionInput, SessionOptions};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
@@ -451,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn reuses_rows_against_the_previous_frame_simultaneously() {
+    fn reconstructs_reused_rows_selection_and_cursor_at_the_same_revision() {
         let mut session = session(2, 2);
         let identity = FrameIdentity::Session { id: session.id() };
         let source = session.frame().unwrap();
@@ -466,6 +490,7 @@ mod tests {
                     viewport_y: row.viewport_y,
                     id: row.id,
                     revision: row.revision,
+                    cells: vec![crate::model::FrameCell::default()],
                     ..FrameRow::default()
                 })
                 .collect(),
@@ -489,8 +514,54 @@ mod tests {
         );
         apply(&mut reconstructed, delta);
         assert_eq!(
-            reconstructed.unwrap(),
-            serde_json::to_value(&frame).unwrap()
+            reconstructed.as_ref().unwrap(),
+            &serde_json::to_value(&frame).unwrap()
+        );
+
+        let revision = frame.revision;
+        frame.lines[0].cells[0].selected = true;
+        let delta = cursor.capture(identity, &frame);
+        assert_eq!(delta.rows.len(), 1);
+        assert!(matches!(
+            delta.rows[0],
+            FrameRowDelta::Replace {
+                previous_y: Some(0),
+                ..
+            }
+        ));
+        apply(&mut reconstructed, delta);
+        assert_eq!(
+            reconstructed.as_ref().unwrap(),
+            &serde_json::to_value(&frame).unwrap()
+        );
+
+        frame.cursor = Cursor {
+            column: 1,
+            row: 1,
+            visible: true,
+            style: "bar",
+            blink: true,
+            color: Some(0x123456),
+            password_input: true,
+            wide_tail: true,
+        };
+        let delta = cursor.capture(identity, &frame);
+        assert!(delta.rows.is_empty());
+        assert!(delta.placements.is_none());
+        apply(&mut reconstructed, delta);
+        assert_eq!(
+            reconstructed.as_ref().unwrap(),
+            &serde_json::to_value(&frame).unwrap()
+        );
+
+        frame.lines[0].cells[0].selected = false;
+        let delta = cursor.capture(identity, &frame);
+        assert_eq!(delta.rows.len(), 1);
+        apply(&mut reconstructed, delta);
+        assert_eq!(frame.revision, revision);
+        assert_eq!(
+            reconstructed.as_ref().unwrap(),
+            &serde_json::to_value(&frame).unwrap()
         );
     }
 
@@ -611,7 +682,30 @@ mod tests {
         });
         frame.image_placements_generation += 1;
         apply(&mut reconstructed, cursor.capture(identity, &frame));
+        // Viewport projection can change independently of storage generations.
+        frame.placements[0].row = -1;
+        frame.placements[0].height = 2;
+        frame.placements[0].source_y = 1;
+        let delta = cursor.capture(identity, &frame);
+        assert!(delta.placements.is_some());
+        apply(&mut reconstructed, delta);
+        assert_eq!(
+            reconstructed.as_ref().unwrap(),
+            &serde_json::to_value(&frame).unwrap()
+        );
+        assert!(cursor.capture(identity, &frame).placements.is_none());
+        frame.placements[0].generation += 1;
+        let delta = cursor.capture(identity, &frame);
+        assert!(delta.placements.is_some());
+        apply(&mut reconstructed, delta);
         frame.placements.clear();
+        let delta = cursor.capture(identity, &frame);
+        assert!(
+            delta
+                .placements
+                .is_some_and(|placements| placements.is_empty())
+        );
+        apply(&mut reconstructed, delta);
         frame.image_storage_generation += 1;
         let delta = cursor.capture(identity, &frame);
         assert!(
@@ -624,5 +718,119 @@ mod tests {
             reconstructed.unwrap(),
             serde_json::to_value(&frame).unwrap()
         );
+    }
+
+    #[test]
+    fn selection_ranges_rectangles_and_clearing_reconstruct() {
+        let mut session = session(8, 3);
+        session.feed(b"abcdef\r\nghijkl\r\nmnopqr").unwrap();
+        let mut cursor = FrameDeltaCursor::new();
+        let mut reconstructed = None;
+        apply(
+            &mut reconstructed,
+            session.frame_delta(&mut cursor).unwrap(),
+        );
+        for (column, row, end_column, end_row, rectangle) in
+            [(1, 0, 3, 1, false), (2, 0, 4, 2, true), (4, 1, 5, 1, false)]
+        {
+            session
+                .select(SelectionInput {
+                    kind: "range".into(),
+                    column,
+                    row,
+                    end_column: Some(end_column),
+                    end_row: Some(end_row),
+                    rectangle,
+                })
+                .unwrap();
+            let delta = session.frame_delta(&mut cursor).unwrap();
+            assert!(!delta.is_reset());
+            apply(&mut reconstructed, delta);
+            assert_session_frame(&mut session, &reconstructed);
+        }
+        session.clear_selection().unwrap();
+        apply(
+            &mut reconstructed,
+            session.frame_delta(&mut cursor).unwrap(),
+        );
+        assert_session_frame(&mut session, &reconstructed);
+        assert!(
+            session
+                .frame()
+                .unwrap()
+                .lines
+                .iter()
+                .flat_map(|row| &row.cells)
+                .all(|cell| !cell.selected)
+        );
+    }
+
+    #[test]
+    fn inserted_deleted_and_scrolled_rows_reconstruct() {
+        let mut session = session(8, 4);
+        session.feed(b"one\r\ntwo\r\nthree\r\nfour").unwrap();
+        let mut cursor = FrameDeltaCursor::new();
+        let mut reconstructed = None;
+        apply(
+            &mut reconstructed,
+            session.frame_delta(&mut cursor).unwrap(),
+        );
+        for bytes in [
+            b"\x1b[2;1H\x1b[L".as_slice(),
+            b"\x1b[2;1H\x1b[M",
+            b"\x1b[1S",
+            b"\x1b[1T",
+            b"\x1b[2;3r\x1b[2;1H\x1b[L",
+            b"\x1b[2;1H\x1b[M\x1b[r",
+            b"\x1b[4;1H\r\nfive\r\nsix",
+        ] {
+            session.feed(bytes).unwrap();
+            let delta = session.frame_delta(&mut cursor).unwrap();
+            assert!(!delta.is_reset());
+            apply(&mut reconstructed, delta);
+            assert_session_frame(&mut session, &reconstructed);
+        }
+        for navigation in [
+            ScrollNavigation::Top,
+            ScrollNavigation::Delta { delta: 1 },
+            ScrollNavigation::Bottom,
+        ] {
+            session.scroll(navigation).unwrap();
+            let delta = session.frame_delta(&mut cursor).unwrap();
+            assert!(!delta.is_reset());
+            apply(&mut reconstructed, delta);
+            assert_session_frame(&mut session, &reconstructed);
+        }
+    }
+
+    #[test]
+    fn revision_rewind_and_sequence_rollover_reset_delivery_identity() {
+        let owner = session(1, 1);
+        let identity = FrameIdentity::Session { id: owner.id() };
+        let mut frame = Frame {
+            revision: 2,
+            ..Frame::default()
+        };
+        let mut cursor = FrameDeltaCursor::new();
+        let mut reconstructed = None;
+        apply(&mut reconstructed, cursor.capture(identity, &frame));
+        frame.revision = 1;
+        let delta = cursor.capture(identity, &frame);
+        assert!(delta.is_reset());
+        apply(&mut reconstructed, delta);
+
+        let old_token = cursor.token().unwrap();
+        cursor.sequence = u64::MAX;
+        let delta = cursor.capture(identity, &frame);
+        assert!(delta.is_reset());
+        assert_eq!(delta.token.sequence, 1);
+        assert_ne!(delta.token.observer, old_token.observer);
+        apply(&mut reconstructed, delta);
+        assert_eq!(
+            reconstructed.as_ref().unwrap(),
+            &serde_json::to_value(&frame).unwrap()
+        );
+        assert!(!cursor.resume_from(Some(old_token)));
+        assert!(cursor.capture(identity, &frame).is_reset());
     }
 }
