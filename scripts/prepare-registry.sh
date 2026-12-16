@@ -74,6 +74,12 @@ artifacts = []
 generation = hashlib.sha256()
 for package in packages:
     name, version = package['name'], package['version']
+    if not all(package.get(field) for field in ('description', 'repository', 'license', 'rust_version')):
+        raise SystemExit(f'{name}: missing release metadata')
+    for dep in package['dependencies']:
+        if dep.get('path') and dep['kind'] != 'dev':
+            if dep['name'] not in names or dep['req'] != '=' + version:
+                raise SystemExit(f"{name}: expected a publishable sibling pinned to ={version}: {dep['name']}")
     filename = f'{name}-{version}.crate'
     archive = packaged / filename
     digest = hashlib.sha256()
@@ -140,10 +146,14 @@ terminal-engine-operations = {{ version = "={versions['terminal-engine-operation
 [features]
 registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop"]
 ''')
-(consumer / 'src' / 'main.rs').write_text('''use terminal_engine_operations as _;
-fn main() {
-    let _ = terminal_engine::Intelligence::default();
-    let _ = terminal_engine::Session::replay(terminal_engine::SessionOptions::default());
+(consumer / 'src' / 'main.rs').write_text('''use terminal_engine::{Session, SessionOptions};
+use terminal_engine_operations::{Permissions, TerminalOperations};
+fn main() -> terminal_engine::Result<()> {
+    let _host = TerminalOperations::new(Permissions::read_only());
+    let mut session = Session::replay(SessionOptions::default())?;
+    session.feed(b"registry-ready")?;
+    assert!(session.read("viewport", "plain")?.contains("registry-ready"));
+    Ok(())
 }
 ''')
 # Seed dependency versions; Cargo adjusts only source identities and the consumer entry.
@@ -152,7 +162,8 @@ PY
 if [[ $consumer == true ]]; then
   cd "$output/consumer"
   cargo metadata --offline --all-features --format-version 1 > "$output/consumer-metadata.json"
-  cargo check --offline --locked --release
+  cargo run --offline --locked --release
+  cargo check --offline --locked --release --all-features
 fi
 printf 'Prepared local registry: %s\n' "$output"
 printf 'Archive checksums: %s/SHA256SUMS\n' "$output"

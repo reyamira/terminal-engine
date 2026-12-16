@@ -100,6 +100,34 @@ struct Entry {
 /// Call `service` after `wait`, and process host requests before waiting again.
 /// Finished sessions stay available for inspection until explicitly removed.
 /// No timer runs unless native animation, inactive compression, or a caller timeout requires it.
+///
+/// Use [`SessionService`] instead when the host must retain direct session ownership.
+/// Never move sessions into notification callbacks. Send host requests through a
+/// channel, then wake the owner after publishing each request.
+///
+/// ```
+/// use std::sync::mpsc;
+/// use terminal_engine::{Scheduler, Session, SessionOptions};
+///
+/// let mut scheduler = Scheduler::default();
+/// let id = scheduler.insert(Session::replay(SessionOptions::default())?)?;
+/// let wake = scheduler.wake_handle();
+/// let (sender, receiver) = mpsc::channel();
+/// let producer = std::thread::spawn(move || {
+///     sender.send(b"worker output".to_vec()).unwrap();
+///     wake.wake(); // Publish first; notifications can coalesce.
+/// });
+/// producer.join().unwrap();
+///
+/// scheduler.wait(None); // Wait does not parse output or dispatch host requests.
+/// for bytes in receiver.try_iter() {
+///     scheduler.with_session(id, |session| session.feed(&bytes)).unwrap().1?;
+/// }
+/// let updates = scheduler.service();
+/// assert!(updates.iter().any(|update| update.id == id));
+/// // Forward this same batch to pending automation before waiting again.
+/// # Ok::<(), terminal_engine::Error>(())
+/// ```
 pub struct Scheduler {
     config: SchedulerConfig,
     memory_pressure: resources::HostMemoryPressure,

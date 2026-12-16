@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Record and compare pty_scale JSONL results. No builds or CI hooks.
+
+Build pty_scale in release mode with shared-io first. Use the same build profile,
+features, host, CPU settings and idle system for both captures. Example:
+  python3 scripts/pty-perf.py record --binary target/graphics/release/examples/pty_scale --output before.jsonl
+  python3 scripts/pty-perf.py record --binary target/graphics/release/examples/pty_scale --output after.jsonl
+  python3 scripts/pty-perf.py compare before.jsonl after.jsonl
+
+Existing flat pty_scale JSONL files also work. Their host/build compatibility is
+not recorded; the operator must check it. Do not mix raw and captured records.
+Compare uses per-case medians, relative and absolute floors, and a MAD noise
+margin. These are review signals, not proof of statistical significance. Rerun
+flagged cases before acting. Exit codes: 0 no regressions, 1 regressions, 2 invalid
+or incomparable input. Nothing runs automatically in CI.
+"""
+
+import argparse
+import json
+import math
+import platform
+import statistics
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+
+LATENCY_PREFIXES = ("startup", "single", "parallel_probe", "mixed", "half_busy", "nul", "printable", "escape", "exit")
+METRICS = {
+    **{f"{prefix}_{percentile}_us": "latency" for prefix in LATENCY_PREFIXES for percentile in ("p50", "p95", "p99")},
+    **{f"{prefix}_mib_s": "throughput" for prefix in ("nul", "printable", "escape")},
+    **{f"{prefix}_{kind}_kib": "memory" for prefix in ("idle", "active") for kind in ("rss", "vm")},
+}
+IDENTITY = ("schema_version", "backend", "sessions", "shard_limit", "cpus", "burst_bytes", "mixed_busy_peers")
+
+
+def case_key(record):
+    # Work amounts and sample counts must match, not just the backend/session pair.
+    fields = set(IDENTITY) | {key for key in record if key.endswith(("_rounds", "_bytes", "_samples"))}
+    context = json.dumps(record.get("_perf_context"), sort_keys=True)
+    return context, tuple(sorted((key, record[key]) for key in fields))
+
+
+def validate(record, source):
+    if not isinstance(record, dict):
+        raise ValueError(f"{source}: expected a JSON object")
+    missing = (set(IDENTITY) | set(METRICS)) - record.keys()
+    if missing:
+        raise ValueError(f"{source}: missing fields: {', '.join(sorted(missing))}")
+    for key, value in record.items():
+        if key == "_perf_context":
+            if not isinstance(value, dict):
+                raise ValueError(f"{source}: invalid capture context")
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{source}: {key} must be a finite nonnegative number")
+    if record["schema_version"] != 1:
+        raise ValueError(f"{source}: unsupported schema_version {record['schema_version']}")
+    if record["backend"] not in (0, 6) or record["sessions"] < 1 or record["cpus"] < 1:
+        raise ValueError(f"{source}: invalid backend, sessions or CPU count")
+    return record
+
+
+def read_cases(path):
+    cases = defaultdict(list)
+    with open(path, encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if line.strip():
+                source = f"{path}:{line_number}"
+                record = validate(json.loads(line), source)
+                cases[case_key(record)].append(record)
+    if not cases:
+        raise ValueError(f"{path}: no benchmark records")
+    return cases
+
+
+def describe(key):
+    context, fields = key
+    fields = dict(fields)
+    backend = "dedicated" if fields["backend"] == 0 else "sharded"
+    host = json.loads(context)
+    host = f", host={host.get('host', '?')}" if host else ", unrecorded host"
+    return f"{backend}, sessions={fields['sessions']:g}, shards={fields['shard_limit']:g}, cpus={fields['cpus']:g}{host}"
+
+
+def capture(args):
+    binary = str(Path(args.binary).resolve(strict=True))
+    context = {
+        "host": platform.node(),
+        "system": platform.system(),
+        "release": platform.release(),
+        "machine": platform.machine(),
+    }
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        for line in cpuinfo.read_text().splitlines():
+            if line.startswith("model name"):
+                context["cpu"] = line.split(":", 1)[1].strip()
+                break
+    # Exclusive creation protects an existing baseline from accidental replacement.
+    with open(args.output, "x", encoding="utf-8") as output:
+        for backend in args.backend or ("dedicated", "sharded"):
+            for count in args.sessions:
+                command = [binary, backend, str(count)]
+                if backend == "sharded" and args.shards:
+                    command.append(str(args.shards))
+                for run in range(args.warmups + args.runs):
+                    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=args.timeout)
+                    record = validate(json.loads(result.stdout), "pty_scale stdout")
+                    expected_backend = 0 if backend == "dedicated" else 6
+                    expected_shards = args.shards if backend == "sharded" else 0
+                    if (record["backend"], record["sessions"], record["shard_limit"]) != (expected_backend, count, expected_shards):
+                        raise ValueError("pty_scale returned a different case from the requested case")
+                    if run >= args.warmups:
+                        record["_perf_context"] = context
+                        output.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+                        output.flush()
+                print(f"Recorded {args.runs} runs: {backend}, sessions={count}", file=sys.stderr)
+    return 0
+
+
+def median_and_noise(records, metric):
+    values = [record[metric] for record in records]
+    median = statistics.median(values)
+    # Scaled median absolute deviation resists a single scheduler outlier.
+    noise = 1.4826 * statistics.median(abs(value - median) for value in values)
+    return median, noise
+
+
+def compare(args):
+    baseline, candidate = read_cases(args.baseline), read_cases(args.candidate)
+    matching = baseline.keys() & candidate.keys()
+    missing = baseline.keys() - candidate.keys()
+    added = candidate.keys() - baseline.keys()
+    for name, cases in (("Baseline-only", missing), ("Candidate-only", added)):
+        for key in sorted(cases):
+            print(f"{name}: {describe(key)}")
+    if not matching:
+        raise ValueError("no matching cases (check workload, schema, CPU count and capture context)")
+    # Do not report success if part of the requested comparison was omitted.
+    if (missing or added) and not args.allow_unmatched:
+        raise ValueError("unmatched cases; use --allow-unmatched to compare only the intersection")
+    for key in matching:
+        if min(len(baseline[key]), len(candidate[key])) < args.min_runs:
+            raise ValueError(f"{describe(key)}: need at least {args.min_runs} runs in each input")
+    regressions = 0
+    for key in sorted(matching):
+        before, after = baseline[key], candidate[key]
+        print(f"Case: {describe(key)}; runs={len(before)}/{len(after)}")
+        case_regressions = 0
+        for metric, kind in METRICS.items():
+            old, old_noise = median_and_noise(before, metric)
+            new, new_noise = median_and_noise(after, metric)
+            delta = old - new if kind == "throughput" else new - old
+            floor = getattr(args, f"{kind}_floor")
+            relative = old * getattr(args, f"{kind}_percent") / 100
+            margin = max(floor, relative, args.noise_multiplier * max(old_noise, new_noise))
+            regressed = delta > margin
+            if regressed or args.details:
+                change = f"{delta / old * 100:+.1f}%" if old else "n/a (zero baseline)"
+                status = "REGRESSION" if regressed else "ok"
+                print(f"  {status}: {metric}: {old:.3f} -> {new:.3f}; worse={change}, delta={delta:.3f}, gate={margin:.3f}")
+            case_regressions += regressed
+        regressions += case_regressions
+        if not case_regressions:
+            print("  No regressions above the relative, absolute and noise gates.")
+    print(f"Compared {len(matching)} matching cases; {regressions} metric regressions.")
+    return int(bool(regressions))
+
+
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
+def nonnegative(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be finite and nonnegative")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    record = commands.add_parser("record", help="run an existing release pty_scale binary; never build")
+    record.add_argument("--binary", required=True)
+    record.add_argument("--output", required=True, help="new JSONL file; must not exist")
+    record.add_argument("--backend", action="append", choices=("dedicated", "sharded"), help="repeat to select backends; default: both")
+    record.add_argument("--sessions", nargs="+", type=positive_int, default=[1, 16])
+    record.add_argument("--shards", type=int, choices=range(65), default=0, metavar="0..64", help="sharded limit; zero means adaptive")
+    record.add_argument("--runs", type=positive_int, default=5)
+    record.add_argument("--warmups", type=int, choices=range(101), default=1, metavar="0..100")
+    record.add_argument("--timeout", type=positive_int, default=30, help="seconds per benchmark process")
+    record.set_defaults(action=capture)
+    check = commands.add_parser("compare", help="compare matching cases from two JSONL captures")
+    check.add_argument("baseline")
+    check.add_argument("candidate")
+    check.add_argument("--min-runs", type=positive_int, default=3)
+    check.add_argument("--allow-unmatched", action="store_true")
+    check.add_argument("--details", action="store_true", help="also show metrics below the regression gates")
+    for kind, percent, floor, unit in (("latency", 15, 100, "microseconds"), ("throughput", 15, 1, "MiB/s"), ("memory", 10, 1024, "KiB")):
+        check.add_argument(f"--{kind}-percent", type=nonnegative, default=percent, help=f"relative regression gate (default: {percent}%%)")
+        check.add_argument(f"--{kind}-floor", type=nonnegative, default=floor, help=f"absolute regression gate in {unit} (default: {floor})")
+    check.add_argument("--noise-multiplier", type=nonnegative, default=3, help="scaled MAD gate multiplier (default: 3)")
+    check.set_defaults(action=compare)
+    args = parser.parse_args()
+    try:
+        return args.action(args)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            print(error.stderr, file=sys.stderr, end="")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

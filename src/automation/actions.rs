@@ -3,6 +3,30 @@ use crate::{Scheduler, Session, SessionId};
 use serde::{Deserialize, Serialize};
 
 /// Omitted domains are unconstrained. Revisions are equality tokens, not ordering claims.
+///
+/// Capture a guard from the session that supplied the observation. Check it with
+/// [`conditional_action`] on the same owner thread before submitting input.
+/// A guard detects changed observations; it does not grant permission to act.
+///
+/// ```
+/// # #[cfg(feature = "automation")] {
+/// use terminal_engine::{Scheduler, Session, SessionOptions};
+/// use terminal_engine::automation::{conditional_action, Error, RevisionGuard};
+///
+/// let mut scheduler = Scheduler::default();
+/// let id = scheduler.insert(Session::replay(SessionOptions::default())?)?;
+/// let guard = RevisionGuard::capture(scheduler.session(id).unwrap());
+/// scheduler.with_session(id, |session| session.feed(b"new output")).unwrap().1?;
+/// let mut called = false;
+/// let result = conditional_action(&mut scheduler, id, guard, |_session| {
+///     called = true;
+///     Ok(())
+/// });
+/// assert!(matches!(result, Err(Error::StaleRevision { .. })));
+/// assert!(!called);
+/// # }
+/// # Ok::<(), terminal_engine::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -13,6 +37,8 @@ pub struct RevisionGuard {
 }
 
 impl RevisionGuard {
+    /// Capture all three revision domains from the current applied session state.
+    /// Received output can still be pending; [`conditional_action`] checks that boundary separately.
     pub fn capture(session: &Session) -> Self {
         let (output, signal) = session.activity_revisions();
         Self {
@@ -34,6 +60,21 @@ impl RevisionGuard {
 /// The caller must not retry input after an uncertain delivery failure.
 /// Received but unapplied output rejects the action with `PendingOutput`,
 /// even when every supplied revision still matches.
+///
+/// ```no_run
+/// use terminal_engine::{InputReceipt, Scheduler, SessionId};
+/// use terminal_engine::automation::{conditional_action, Error, RevisionGuard};
+///
+/// fn submit_reviewed_input(
+///     scheduler: &mut Scheduler,
+///     id: SessionId,
+///     reviewed: RevisionGuard,
+///     bytes: &[u8],
+/// ) -> Result<Option<InputReceipt>, Error> {
+///     // The host must authorize the action separately.
+///     conditional_action(scheduler, id, reviewed, |session| session.send_tracked(bytes))
+/// }
+/// ```
 pub fn conditional_action<T>(
     scheduler: &mut Scheduler,
     id: SessionId,

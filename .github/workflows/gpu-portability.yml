@@ -6,6 +6,10 @@ on:
       - '.github/workflows/gpu-portability.yml'
       - 'scripts/check-gpu-portability.sh'
       - 'scripts/check-external-consumer.sh'
+      - 'scripts/check-licenses.py'
+      - 'scripts/license-inventory.json'
+      - 'LICENSE*'
+      - 'resources/ghostty/**'
       - 'scripts/package-source.sh'
       - 'scripts/prepare-registry.sh'
       - 'scripts/fixtures/external-consumer/**'
@@ -26,6 +30,10 @@ on:
       - '.github/workflows/gpu-portability.yml'
       - 'scripts/check-gpu-portability.sh'
       - 'scripts/check-external-consumer.sh'
+      - 'scripts/check-licenses.py'
+      - 'scripts/license-inventory.json'
+      - 'LICENSE*'
+      - 'resources/ghostty/**'
       - 'scripts/package-source.sh'
       - 'scripts/prepare-registry.sh'
       - 'scripts/fixtures/external-consumer/**'
@@ -64,6 +72,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
       - name: Fetch locked Rust dependencies
         run: cargo fetch --locked
+      - name: Check locked dependency licenses
+        run: python3 scripts/check-licenses.py
       - name: Rehearse registry packaging without publishing
         run: bash scripts/prepare-registry.sh --package-only
       - name: Package all local dependencies
@@ -83,6 +93,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - backend: vulkan
+            runner: ubuntu-latest
           - backend: metal
             runner: macos-15
           - backend: dx12
@@ -117,7 +129,7 @@ jobs:
         run: bash scripts/check-gpu-portability.sh build
       - name: Report compilation coverage
         if: always()
-        run: echo 'Compilation job only. See its build result. Metal/DX12 hardware was not verified.' >> "$GITHUB_STEP_SUMMARY"
+        run: echo 'Compilation job only. See its build result. No GPU hardware was verified.' >> "$GITHUB_STEP_SUMMARY"
 
   hardware:
     name: ${{ matrix.backend }} / real hardware smoke

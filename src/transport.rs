@@ -29,6 +29,45 @@ pub struct PtySize {
 /// Writes include both user input and terminal replies, in order. Queue writes
 /// without waiting for the terminal to consume further output. A failed write
 /// can have delivered a prefix, so callers must not blindly retry input.
+///
+/// The host reads output and calls [`crate::Session::feed`] on the session owner
+/// thread. The engine does not read from this transport or run a host event loop.
+/// Implement `Write` as queue admission, not as a wait for the remote program.
+///
+/// ```
+/// use std::{io::{self, Write}, sync::mpsc};
+/// use terminal_engine::{HostTransport, PtySize, Session, SessionOptions};
+///
+/// enum Request {
+///     Write(Vec<u8>),
+///     Resize(PtySize),
+/// }
+/// struct QueuedTransport(mpsc::Sender<Request>);
+/// impl Write for QueuedTransport {
+///     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+///         self.0.send(Request::Write(bytes.to_vec()))
+///             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+///         Ok(bytes.len())
+///     }
+///     fn flush(&mut self) -> io::Result<()> { Ok(()) }
+/// }
+/// impl HostTransport for QueuedTransport {
+///     fn resize(&mut self, size: PtySize) -> io::Result<()> {
+///         self.0.send(Request::Resize(size))
+///             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+///     }
+/// }
+///
+/// let (outbound, requests) = mpsc::channel();
+/// let mut session = Session::attach(SessionOptions::default(), QueuedTransport(outbound))?;
+/// // The host forwards queued requests to its transport worker.
+/// // The host feeds inbound bytes on this owner thread.
+/// session.feed(b"ready\r\n")?;
+/// assert!(session.send_tracked(b"help\r")?.is_none());
+/// // `None` means this host transport has no engine delivery accounting.
+/// # drop(requests);
+/// # Ok::<(), terminal_engine::Error>(())
+/// ```
 pub trait HostTransport: Write {
     fn resize(&mut self, size: PtySize) -> io::Result<()>;
 }

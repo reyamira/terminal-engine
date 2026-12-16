@@ -22,6 +22,27 @@ pub struct ServiceBudget {
 /// Supply sessions in a stable order for fair rotation across calls.
 /// Omit failed sessions until repaired. A configured waker is installed on each
 /// supplied session and rearmed when healthy work remains after a turn.
+///
+/// Install a waker before servicing live PTYs. Route its notification to the host
+/// event loop; service again on that thread and arm [`Self::next_deadline`].
+/// Supply idle sessions too, but exclude failed sessions until the host repairs them.
+///
+/// ```
+/// use std::sync::{Arc, mpsc};
+/// use terminal_engine::{Session, SessionOptions, SessionService};
+///
+/// let (sender, notifications) = mpsc::channel();
+/// let mut service = SessionService::default();
+/// service.set_waker(Arc::new(move || { let _ = sender.send(()); }));
+/// let mut sessions = vec![Session::replay(SessionOptions::default())?];
+/// sessions[0].feed(b"host-owned session")?;
+/// let updates = service.service(sessions.iter_mut());
+/// assert_eq!(updates[0].id, sessions[0].id());
+/// let next_timer = service.next_deadline();
+/// // Register `notifications` and `next_timer` with the host event loop.
+/// # drop((notifications, next_timer));
+/// # Ok::<(), terminal_engine::Error>(())
+/// ```
 #[derive(Default)]
 pub struct SessionService {
     next: usize,

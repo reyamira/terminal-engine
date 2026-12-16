@@ -1,0 +1,50 @@
+Dependency license review scope
+
+The scripts/license-inventory.json inventory records every Cargo.lock package,
+including optional, development, workspace, and non-host target dependencies.
+It records declared license expressions, registry checksums, and local notice
+hashes. It is not a determination of license compatibility or legal advice.
+Run python3 scripts/check-licenses.py with cached Cargo sources. This uses
+cargo metadata --offline --locked --all-features and does not compile code.
+Review candidate changes with python3 scripts/check-licenses.py --inventory.
+Do not replace the inventory without reviewing new versions and terms.
+
+Exceptions and distribution requirements
+
+The root package's MIT OR Apache-2.0 declaration does not relicense bundled
+resources. GPL-3.0-or-later Bash and Zsh programs retain their separate terms;
+see resources/ghostty/NOTICE.txt and the accompanying complete license texts.
+The source package includes these resources. A binary embedding them must
+preserve their notices and meet the applicable source distribution requirements.
+
+UniFFI 0.30.0 crates use MPL-2.0. Native z2d also uses MPL-2.0.
+Preserve covered source and modifications as required when distributing them.
+Cargo metadata does not describe native Zig packages or system libraries.
+The native licenses/NOTICE lists those inputs, source pins, and license texts.
+The Unicode-3.0 portions of unicode-ident, unicode-normalization, yoke and
+zerofrom have notice requirements in addition to any alternative code license.
+Some dependencies offer GPL or LGPL alternatives (self_cell and r-efi).
+Their recorded expressions also offer permissive alternatives; an alternative
+is not an additional mandatory license. Select terms deliberately for release.
+The vendored glyphon derivative retains MIT, Apache-2.0 and Zlib texts and an
+UPSTREAM record. It is not an official upstream glyphon release.
+
+Release boundaries
+
+scripts/package-source.sh includes local source and notices, but not registry
+crate source. Its --native-inputs mode preserves the pinned Ghostty archive and
+the provided Zig dependency tree, including their source notices. It does not
+prove that every supplied dependency directory is used or approved. Preserve
+registry source and licenses separately when release obligations require them.
+Compiler runtimes, dynamically linked libraries, installed fonts and drivers
+need a release-specific review. They are not covered by the Cargo inventory.
+The inventory detects input changes; it does not collect complete third-party
+license texts from registry sources into a binary distribution.
+
+Maintenance and security limits
+
+An unchanged checksum or license expression does not prove maintenance or
+security. No RustSec advisory database or cargo-audit/cargo-deny was available
+for this review. No vulnerability-free or current-upstream claim is made.
+Review advisories for Cargo.lock and native pinned revisions before release,
+using a current advisory database and the actual released feature/target set.

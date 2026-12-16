@@ -8,6 +8,10 @@ pub use budget::{TransportBudget, TransportLimits, TransportUsage};
 use std::io::Read;
 
 /// A session-local admitted byte range, not an authorization capability.
+///
+/// The half-open range `start..end` identifies admitted bytes in one owned PTY.
+/// Keep the receipt and query [`Session::input_delivery`] instead of resending.
+/// Receipts are not acknowledgements from the program and must not grant authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InputReceipt {
@@ -16,12 +20,16 @@ pub struct InputReceipt {
     pub end: u64,
 }
 
+/// State of the bytes covered by one receipt, not the state of the command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum InputDeliveryState {
+    /// Some admitted bytes have not yet reached the OS.
     Pending,
+    /// The OS accepted every byte in this receipt.
     Delivered,
+    /// Input closed before all bytes reached the OS. A prefix may have arrived.
     Closed,
 }
 
@@ -34,6 +42,8 @@ pub struct InputDelivery {
     pub state: InputDeliveryState,
 }
 
+/// A session-local boundary for output already received from its transport.
+/// Reaching it proves parser progress, not that a command has completed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputBarrier {
     pub session_id: SessionId,
@@ -123,6 +133,30 @@ impl Session {
 
     /// A successful receipt proves queue admission only. Never retry closed input.
     /// Post-admission display or capture errors remain available through `finish_tick`.
+    ///
+    /// This requires an owned PTY. For host-attached transports, use
+    /// [`Session::send_tracked`] and maintain delivery evidence in the host.
+    ///
+    /// ```no_run
+    /// use terminal_engine::{InputDeliveryState, InputReceipt, Result, Session};
+    ///
+    /// fn submit(session: &mut Session) -> Result<InputReceipt> {
+    ///     session.send_with_receipt(b"status\r")
+    /// }
+    ///
+    /// // Call after a transport notification; retain the receipt while pending.
+    /// fn inspect(session: &Session, receipt: InputReceipt) -> Result<bool> {
+    ///     let delivery = session.input_delivery(receipt)?;
+    ///     match delivery.state {
+    ///         InputDeliveryState::Pending => Ok(false),
+    ///         InputDeliveryState::Delivered => Ok(true),
+    ///         InputDeliveryState::Closed => {
+    ///             // Do not resend: delivery.delivered_bytes may be nonzero.
+    ///             Err("input closed before full delivery".into())
+    ///         }
+    ///     }
+    /// }
+    /// ```
     pub fn send_with_receipt(&mut self, bytes: &[u8]) -> Result<InputReceipt> {
         #[cfg(feature = "pty")]
         if self.pty.is_some() {
@@ -165,6 +199,9 @@ impl Session {
         }
     }
 
+    /// Read current delivery evidence without waiting or servicing output.
+    /// Reject receipts from another session, reversed ranges, and unadmitted ranges.
+    /// `Delivered` does not prove execution; observe an application-specific completion condition.
     pub fn input_delivery(&self, receipt: InputReceipt) -> Result<InputDelivery> {
         if receipt.session_id != self.id || receipt.end < receipt.start {
             return Err(crate::Error::invalid(

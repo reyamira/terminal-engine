@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Compare offline, all-feature Cargo licensing and local notices with a reviewed inventory.
+
+No build, downloads, SPDX compatibility decision, or vulnerability audit occurs.
+Use --inventory to emit a candidate inventory; review changes before replacing
+scripts/license-inventory.json. Requires Python 3.11+ and cached Cargo sources.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parent.parent
+BASELINE = ROOT / "scripts/license-inventory.json"
+
+
+def inventory():
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--offline", "--locked", "--all-features",
+         "--format-version", "1"], cwd=ROOT, text=True))
+    packages = {(p["name"], p["version"], p.get("source")): p
+                for p in metadata["packages"]}
+    locked = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
+    rows = []
+    for entry in locked:
+        key = (entry["name"], entry["version"], entry.get("source"))
+        package = packages.pop(key, None)
+        if package is None:
+            raise ValueError(f"Locked package absent from all-feature metadata: {key}")
+        if not package.get("license"):
+            raise ValueError(f"Missing license expression; review license_file: {key}")
+        if package.get("license_file"):
+            license_file = Path(package["license_file"])
+            if not license_file.is_absolute():
+                license_file = Path(package["manifest_path"]).parent / license_file
+            if not license_file.is_file():
+                raise ValueError(f"Missing declared license file: {key}")
+        rows.append([*key, entry.get("checksum"), package["license"]])
+    if packages:
+        raise ValueError("Metadata contains packages absent from Cargo.lock")
+    # These sources are outside Cargo's registry licensing metadata.
+    paths = set(ROOT.glob("LICENSE*"))
+    for directory in ("crates", "resources/ghostty"):
+        for path in (ROOT / directory).rglob("*"):
+            if path.is_file() and (path.name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))
+                                   or "licenses" in path.parts):
+                paths.add(path)
+    paths.add(ROOT / "crates/native/libghostty-vt-sys/native/inputs.rs")
+    notices = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+               for path in sorted(paths)}
+    return {"schema": 1,
+            "package_columns": ["name", "version", "source", "checksum", "license"],
+            "packages": sorted(rows, key=lambda row: (row[0], row[1], row[2] or "")),
+            "notice_sha256": notices}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inventory", action="store_true",
+                        help="emit current inventory instead of comparing it")
+    args = parser.parse_args()
+    try:
+        current = inventory()
+        if args.inventory:
+            print(json.dumps(current, indent=2))
+        elif current != json.loads(BASELINE.read_text()):
+            print("License inventory changed. Review --inventory against "
+                  "scripts/license-inventory.json; do not approve automatically.", file=sys.stderr)
+            return 1
+        else:
+            print(f"License inventory matches: {len(current['packages'])} locked packages; "
+                  f"{len(current['notice_sha256'])} local notice/input files.")
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"License inventory failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -75,6 +75,13 @@ Use `--acceptance gizmo --gpu required` to require GPU coverage.
 Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
 archives offline. Omit `--package-only` to build an independent consumer from
 the local registry with the native inputs above. Neither command uploads crates.
+The full rehearsal runs a replay session and checks the GPU and interop
+dependencies. It does not verify registry ownership or publish permissions.
+
+Run `python3 scripts/check-licenses.py` with Python 3.11+ and cached Cargo
+sources. Review changes with `--inventory`. A matching inventory detects
+drift, not license compatibility. See `resources/ghostty/NOTICE-dependencies.txt`
+before redistributing binaries.
 
 Before a registry release, review package names, licenses and native source notices.
 Bump the local packages together and update every exact local dependency.
@@ -654,9 +661,27 @@ host's operation grants. A lease prevents competing input, not access to
 terminal contents. Stopping the host closes its sessions. A host restart
 does not restore running processes.
 
+### Check PTY performance on Linux
+
+Record each revision on the same machine with the same settings.
+Use a new output file for each run.
+
+```sh
+cargo build --locked --release --example pty_scale
+python3 scripts/pty-perf.py record --binary "${CARGO_TARGET_DIR:-target}/release/examples/pty_scale" --output before.jsonl
+# After rebuilding the candidate:
+python3 scripts/pty-perf.py record --binary "${CARGO_TARGET_DIR:-target}/release/examples/pty_scale" --output after.jsonl
+python3 scripts/pty-perf.py compare before.jsonl after.jsonl
+```
+
+Comparison returns 1 for a regression and 2 for invalid or incomparable data.
+Use this on demand, not as a timing gate on shared runners.
+
 ### Build and examples
 
 Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.1, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
+Set `ZIG_GLOBAL_CACHE_DIR` to an absolute path to reuse Zig's cache across
+workspaces. Keep this cache separate from the pinned release inputs.
 
 ```sh
 cargo run -p terminal-engine --example replay

@@ -11,7 +11,13 @@ rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 description = "Ghostty terminal sessions, process transport, independent views and terminal intelligence"
 repository = "https://github.com/reyamira/terminal-engine"
+keywords = ["terminal", "pty", "ghostty", "automation", "emulator"]
+categories = ["command-line-interface", "api-bindings"]
 include = ["Cargo.toml", "build.rs", "src/**", "tests/**", "examples/**", "resources/**", "resources/ghostty/shell-integration/zsh/.zshenv", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 default = ["shared-io", "png", "schema"]

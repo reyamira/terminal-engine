@@ -87,6 +87,7 @@ fn main() {
         "GHOSTTY_SOURCE_ARCHIVE",
         "GHOSTTY_ZIG_SYSTEM_DIR",
         "ZIG",
+        "ZIG_GLOBAL_CACHE_DIR",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -170,7 +171,7 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
         include_dir.display()
     );
     let zig_cache_dir = out_dir.join("zig-cache");
-    let zig_global_cache_dir = out_dir.join("zig-global-cache");
+    let zig_global_cache_dir = offscreen::global_cache_dir(&out_dir, "zig-global-cache");
 
     let optimize = zig_optimize_mode();
     let cpu = env::var("LIBGHOSTTY_VT_SYS_CPU").unwrap_or_else(|_| "baseline".to_owned());
@@ -237,13 +238,9 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
     // The immutable source archive has no Git metadata for Zig's version probe.
     build.args(["-Dversion-string=1.4.1-dev", "-Dlib-version-string=1.1.0"]);
 
-    // Package managers can provide Ghostty's Zig package cache ahead of time
-    // and ask Zig to resolve packages from that immutable store path instead
-    // of fetching during this Cargo build script. Those sandboxes usually
-    // have no writable home either, so the global cache goes under OUT_DIR.
-    // Zig 0.17 removed `--global-cache-dir`; the global cache can only be
-    // redirected through the environment now (as ghostty's own
-    // nix/build-support/update-mirror.nu does).
+    // Keep the sandbox-safe OUT_DIR default, but allow Zig's standard global
+    // cache override to share package downloads and compiler artifacts between
+    // Cargo builds. Zig 0.17 configures this cache through the environment.
     build.env("ZIG_GLOBAL_CACHE_DIR", &zig_global_cache_dir);
     if let Ok(dir) = env::var("GHOSTTY_ZIG_SYSTEM_DIR") {
         assert!(
@@ -256,10 +253,7 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
             "GHOSTTY_ZIG_SYSTEM_DIR does not exist: {}",
             zig_system_dir.display()
         );
-        build
-            .arg("--system")
-            .arg(&zig_system_dir)
-            .env("ZIG_GLOBAL_CACHE_DIR", &zig_global_cache_dir);
+        build.arg("--system").arg(&zig_system_dir);
     }
 
     // Pass -Dtarget only for non-iOS cross targets; native builds let zig

@@ -12,6 +12,43 @@
 //! With `standalone`, `Client` supplies a bounded scheduler owner.
 //! Host-granted [`Permissions`] apply to typed and projected calls.
 //!
+//! # Driving pending work
+//!
+//! Keep scheduler service and pending-operation polling on the owner thread.
+//! Dispatch queued host requests before service. Pass one update batch to all
+//! pending operations, then wait until the earliest pending deadline.
+//! A deadline at or before the current time means resume now, not sleep.
+//! With multiple operations, include every returned deadline and the host's timers.
+//!
+//! This helper drives one operation when no other host work needs dispatch.
+//! An application event loop should perform these same steps for its full pending set.
+//!
+//! ```no_run
+//! use std::time::Instant;
+//! use serde_json::Value;
+//! use terminal_engine::Scheduler;
+//! use terminal_engine_operations::{OperationPoll, PendingOperation, contract::Failure};
+//!
+//! fn finish(
+//!     scheduler: &mut Scheduler,
+//!     mut operation: PendingOperation,
+//! ) -> Result<Value, Failure> {
+//!     loop {
+//!         let updates = scheduler.service();
+//!         match operation.poll_updates(scheduler, &updates)? {
+//!             OperationPoll::Complete(value) => return Ok(value),
+//!             OperationPoll::Pending { deadline } => {
+//!                 scheduler.wait(Some(deadline.saturating_duration_since(Instant::now())));
+//!             }
+//!         }
+//!     }
+//! } // Returning or failing drops the operation and releases its admission slot.
+//! ```
+//!
+//! Cancellation stops future work, not bytes already submitted to a transport.
+//! Interaction receipts prove admission; query delivery separately before reporting
+//! OS acceptance. Neither a receipt nor terminal output proves program execution.
+//!
 //! # Upstream assessment
 //!
 //! Opcon 0.4 supplies immutable, compiled schema registries, independent surface

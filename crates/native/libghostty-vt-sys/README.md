@@ -43,6 +43,49 @@ The verified Ghostty `build.zig.zon` and nested manifests pin native packages by
 Providing the source archive alone does not supply Zig's native dependencies.
 VT-only builds disable the Ghostty executable and do not require renderer libraries.
 
+## Reuse native build inputs
+
+Set `ZIG_GLOBAL_CACHE_DIR` to share Zig's package downloads and compiler cache across Cargo profiles, feature sets, and workspaces.
+Both VT-only and offscreen builds respect this standard Zig variable.
+For example, run this from the workspace root before building:
+
+```sh
+export ZIG_GLOBAL_CACHE_DIR="$PWD/target/zig-global-cache"
+```
+
+Relative paths resolve from the Cargo package directory, not the private staged source directory.
+An empty value is an error.
+Without this variable, each build keeps its global cache under Cargo's `OUT_DIR`, as before.
+Local build caches, staged sources, and installed libraries remain private to each Cargo build.
+Zig decides which cached artifacts it can reuse; different source paths or build options can still require compilation.
+Use a writable cache that you trust. Do not use an untrusted shared cache.
+Changing the variable makes Cargo rerun the native build.
+
+`GHOSTTY_ZIG_SYSTEM_DIR` supplies pinned package sources; it is not the compiler cache.
+For builds without network access, provide it together with `GHOSTTY_SOURCE_ARCHIVE` or `GHOSTTY_SOURCE_DIR`.
+Cargo's `--offline` flag alone does not prevent Zig or the source downloader from using the network.
+Source archive checksum checks, Git object checks, and the exact Zig version check still apply when caches are shared.
+
+## Prebuilt and Cargo options
+
+For unmodified VT-only builds, the optional `pkg-config` feature can use a compatible installed library instead of running Zig.
+It probes `libghostty-vt-static` by default, or `libghostty-vt` with `link-dynamic`, for versions `>=1.1.0, <2.0.0`.
+Source overrides, `osc-context`, and `offscreen` keep their private source builds.
+An installed library must match these bindings; a matching package version alone does not verify its provenance.
+
+Existing crates do not replace this package's private renderer and OSC adaptations:
+
+- [libghostty-vt-sys 0.2.2](https://docs.rs/crate/libghostty-vt-sys/0.2.2) uses source builds and optional system linking.
+- [ghostty-vt-sys 0.9.0+ghostty-vt.1.0.1](https://docs.rs/crate/ghostty-vt-sys/0.9.0+ghostty-vt.1.0.1) verifies release prebuilts on selected targets.
+  It targets VT 1.0.1, not this package's pinned VT 1.1.0 sources and adapters.
+
+This package does not download native binaries.
+An automatic prebuilt path would need verified artifacts for the exact source revision, adapters, target, and build options.
+The pinned source build remains the fallback.
+[Cargo artifact dependencies](https://doc.rust-lang.org/cargo/reference/unstable.html#artifact-dependencies) remain unstable and do not supply these native artifacts.
+
+## Distribution
+
 The package includes Rust sources, build scripts, native adapters, attribution, and license notices.
 The fetched Ghostty/Zig packages preserve their own source manifests and licenses.
 Distributors must collect those exact sources and applicable notices for binaries, including z2d MPL-2.0 obligations.

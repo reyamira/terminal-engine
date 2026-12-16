@@ -23,6 +23,19 @@ pub fn zig() -> std::ffi::OsString {
     zig
 }
 
+pub fn global_cache_dir(out: &Path, fallback: &str) -> PathBuf {
+    let Some(path) = env::var_os("ZIG_GLOBAL_CACHE_DIR") else {
+        return out.join(fallback);
+    };
+    assert!(
+        !path.is_empty(),
+        "ZIG_GLOBAL_CACHE_DIR must not be empty when set"
+    );
+    // Zig runs inside the private source tree, not Cargo's package directory.
+    // Resolve relative overrides before changing the child process directory.
+    std::path::absolute(Path::new(&path)).expect("resolve ZIG_GLOBAL_CACHE_DIR")
+}
+
 pub fn run(command: &mut Command) -> Vec<u8> {
     let output = command
         .output()

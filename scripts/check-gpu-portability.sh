@@ -20,6 +20,7 @@ Override this with LIBGHOSTTY_VT_SYS_OPTIMIZE.
 Uses CARGO_TARGET_DIR (default: target/gpu-portability) for build/native caches.
 Uses GHOSTTY_SOURCE_ARCHIVE, GHOSTTY_SOURCE_DIR and GHOSTTY_ZIG_SYSTEM_DIR overrides.
 Cross checks do not link executables, run them, or prove GPU hardware support.
+These consumers cover replay/host transports and rendering, not owned PTYs.
 The Linux-only native-offscreen and vulkan-interop features are not portable checks.
 USAGE
 }
@@ -88,11 +89,14 @@ case "$mode:$backend:$host" in
   hardware:*) fail 'hardware requires --backend metal on macOS or --backend dx12 on Windows' ;;
 esac
 
+inputs=crates/native/libghostty-vt-sys/native/inputs.rs
+zig_version=$(sed -n 's/^pub const ZIG_VERSION: &str = "\([^"]*\)";.*/\1/p' "$inputs")
+[[ -n $zig_version ]] || fail 'cannot read the pinned Zig version'
 zig=${ZIG:-zig}
-[[ $("$zig" version) == 0.17.* ]] || fail 'portable VT builds require Zig 0.17.x'
+[[ $("$zig" version) == "$zig_version" ]] || fail "portable VT builds require Zig $zig_version"
 # Share the immutable archive between feature sets. The build script verifies its checksum.
 if [[ -z ${GHOSTTY_SOURCE_DIR:-} && -z ${GHOSTTY_SOURCE_ARCHIVE:-} ]]; then
-  commit=$(sed -n 's/^const GHOSTTY_COMMIT: &str = "\([^"]*\)";.*/\1/p' crates/native/libghostty-vt-sys/build.rs)
+  commit=$(sed -n 's/^pub const GHOSTTY_COMMIT: &str = "\([^"]*\)";.*/\1/p' "$inputs")
   [[ -n $commit ]] || fail 'cannot read the pinned Ghostty revision'
   mkdir -p "$cache"
   export GHOSTTY_SOURCE_ARCHIVE=$cache/ghostty-$commit.tar.gz
@@ -127,5 +131,5 @@ if [[ $mode == hardware ]]; then
   printf 'Running real %s hardware checks on this host.\n' "$backend"
   "${cargo_command[@]}" run "${args[@]}" --features render-cpu,render-gpu -- --backend "$backend"
 else
-  printf 'Compilation passed. No Metal/DX12 hardware check ran.\n'
+  printf 'Compilation passed. No GPU hardware check ran.\n'
 fi

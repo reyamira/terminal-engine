@@ -27,7 +27,10 @@ pub(super) fn link(zig: &OsStr, out: &Path, stage: &Path) {
         .arg(&prefix)
         .arg("--cache-dir")
         .arg(out.join("gpu-zig-cache"))
-        .env("ZIG_GLOBAL_CACHE_DIR", out.join("gpu-zig-global-cache"));
+        .env(
+            "ZIG_GLOBAL_CACHE_DIR",
+            pinned_source::global_cache_dir(out, "gpu-zig-global-cache"),
+        );
     if let Some(dir) = env::var_os("GHOSTTY_ZIG_SYSTEM_DIR") {
         let dir = PathBuf::from(dir);
         assert!(

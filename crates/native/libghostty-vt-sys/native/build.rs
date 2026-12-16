@@ -18,7 +18,7 @@ mod staging;
 #[path = "build/terminal.rs"]
 mod terminal;
 
-pub use pinned_source::zig;
+pub use pinned_source::{global_cache_dir, zig};
 
 pub fn stage_source(out: &Path, stage: &Path) {
     pinned_source::extract_source(out, stage);
