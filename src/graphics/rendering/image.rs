@@ -15,7 +15,7 @@ enum Pixels {
     Gpu {
         width: u32,
         height: u32,
-        data: Vec<u8>,
+        data: std::sync::Arc<Vec<u8>>,
     },
 }
 
@@ -27,8 +27,7 @@ impl RgbaImage {
     }
 
     #[cfg(feature = "render-gpu")]
-    pub(super) fn from_portable(width: u32, height: u32, mut data: Vec<u8>) -> Self {
-        crate::render_core::straight_alpha(&mut data);
+    pub(super) fn from_portable(width: u32, height: u32, data: std::sync::Arc<Vec<u8>>) -> Self {
         Self {
             pixels: Pixels::Gpu {
                 width,
@@ -131,7 +130,7 @@ impl RgbaImage {
             pixels: Pixels::Gpu {
                 width: pixels.width,
                 height: pixels.height,
-                data,
+                data: std::sync::Arc::new(data),
             },
         })
     }

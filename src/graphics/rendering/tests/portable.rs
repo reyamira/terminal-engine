@@ -206,3 +206,67 @@ fn supplied_gpu_presents_views_and_recovers_from_real_device_loss() {
     renderer.render_rgba(&mut session).unwrap();
     assert_eq!(renderer.backend(), Backend::Cpu);
 }
+
+#[test]
+fn captures_follow_changes_rebinds_and_escaped_texture_writes() -> Result<()> {
+    let (device, queue) = amd_device();
+    let resources = GpuResources::new(&device, &queue);
+    let mut renderer = Renderer::new_with_gpu(RenderPolicy::Gpu, options(), &resources)?;
+    let mut session = make_session(&renderer);
+    let original = renderer.render_rgba(&mut session)?;
+    assert_eq!(renderer.render_rgba(&mut session)?.rgba(), original.rgba());
+    session.feed(b"\x1b[1;1H\x1b[48;2;10;220;30m ")?;
+    let changed = renderer.render_rgba(&mut session)?;
+    assert_eq!(pixel(&changed, 5, 5), &[10, 220, 30, 255]);
+    assert_eq!(pixel(&original, 5, 5), &[201, 32, 48, 255]);
+    renderer.rebind_gpu(&resources)?;
+    assert_eq!(renderer.render_rgba(&mut session)?.rgba(), changed.rgba());
+    let mut larger = Session::replay(SessionOptions {
+        columns: 8,
+        rows: 4,
+        shell_integration: false,
+        ..Default::default()
+    })?;
+    larger.feed(b"\x1b[?25l")?;
+    let resized = renderer.render_rgba(&mut larger)?;
+    let (cw, ch) = renderer.cell_size();
+    assert_eq!((resized.width(), resized.height()), (8 * cw, 4 * ch));
+    let texture = renderer
+        .render_portable_texture(&mut larger)?
+        .texture()
+        .clone();
+    let mut readback = Readback::new(&device, texture.width(), texture.height())?;
+    for color in [[10, 20, 30, 255], [70, 60, 50, 255]] {
+        let data = color.repeat(texture.width() as usize * texture.height() as usize);
+        queue.write_texture(
+            texture.as_image_copy(),
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(texture.width() * 4),
+                rows_per_image: Some(texture.height()),
+            },
+            texture.size(),
+        );
+        assert_eq!(readback.read(&device, &queue, &texture)?, data);
+        assert_eq!(renderer.render_rgba(&mut larger)?.rgba(), data);
+    }
+    renderer.rebind_gpu(&resources)?;
+    renderer.render_rgba(&mut larger)?;
+    // This second escape route also permits writes through cloned handles.
+    let texture = renderer.portable_gpu().unwrap().native_texture().clone();
+    let data = [90, 80, 70, 255].repeat(texture.width() as usize * texture.height() as usize);
+    queue.write_texture(
+        texture.as_image_copy(),
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(texture.width() * 4),
+            rows_per_image: Some(texture.height()),
+        },
+        texture.size(),
+    );
+    assert_eq!(renderer.render_rgba(&mut larger)?.rgba(), data);
+    Ok(())
+}
+

@@ -1,5 +1,9 @@
 use super::{Backend, Error, ErrorKind, RenderPolicy, RenderSource, Renderer, Result, RgbaImage};
 use crate::wgpu_renderer::{self, GpuResources, Readback, wgpu};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 /// A borrowed, renderer-owned portable texture on the caller's device.
 ///
@@ -30,6 +34,8 @@ impl PortableTexture<'_> {
 pub(super) struct State {
     pub renderer: wgpu_renderer::GpuRenderer,
     readback: Option<(u32, u32, Readback)>,
+    capture: RefCell<Option<(u64, Arc<Vec<u8>>)>>,
+    capture_allowed: Cell<bool>,
 }
 
 impl State {
@@ -39,6 +45,8 @@ impl State {
         Ok(Self {
             renderer,
             readback: None,
+            capture: RefCell::new(None),
+            capture_allowed: Cell::new(true),
         })
     }
 
@@ -60,10 +68,24 @@ impl State {
         Ok(())
     }
 
+    fn expose_texture(&self) {
+        // Escaped texture handles permit external queue writes that our damage
+        // revision cannot track. Keep explicit capture fresh from then on.
+        self.capture_allowed.set(false);
+        self.capture.borrow_mut().take();
+    }
+
     pub fn capture(&mut self, source: &mut RenderSource<'_>) -> Result<RgbaImage> {
         self.render(source)?;
         let texture = self.renderer.native_texture();
         let (width, height) = (texture.width(), texture.height());
+        let revision = self.renderer.output_revision();
+        if let Some((cached_revision, data)) = self.capture.borrow().as_ref()
+            && *cached_revision == revision
+        {
+            return Ok(RgbaImage::from_portable(width, height, data.clone()));
+        }
+        self.capture.get_mut().take();
         if !self
             .readback
             .as_ref()
@@ -75,7 +97,7 @@ impl State {
                 Readback::new(self.renderer.device(), width, height)?,
             ));
         }
-        let data = self
+        let mut data = self
             .readback
             .as_mut()
             .expect("initialized readback")
@@ -83,6 +105,11 @@ impl State {
             .read(self.renderer.device(), self.renderer.queue(), texture)?;
         if let Some(error) = self.renderer.device_loss() {
             return Err(error);
+        }
+        crate::render_core::straight_alpha(&mut data);
+        let data = Arc::new(data);
+        if self.capture_allowed.get() {
+            *self.capture.borrow_mut() = Some((revision, data.clone()));
         }
         Ok(RgbaImage::from_portable(width, height, data))
     }
@@ -127,6 +154,7 @@ impl Renderer {
             "portable texture output requires supplied render-gpu resources and the selected portable GPU backend",
         ))?;
         portable.render(&mut source.into())?;
+        portable.expose_texture();
         Ok(PortableTexture {
             renderer: &portable.renderer,
         })
@@ -134,6 +162,9 @@ impl Renderer {
 
     /// Access the selected portable backend. `None` means CPU or native EGL.
     pub fn portable_gpu(&self) -> Option<&wgpu_renderer::GpuRenderer> {
-        self.portable.as_ref().map(|portable| &portable.renderer)
+        self.portable.as_ref().map(|portable| {
+            portable.expose_texture();
+            &portable.renderer
+        })
     }
 }

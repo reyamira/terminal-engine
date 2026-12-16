@@ -195,6 +195,10 @@ impl Iterator for DamageRegions<'_> {
 }
 
 impl GpuRenderer {
+    pub(crate) fn output_revision(&self) -> u64 {
+        self.presentation_damage.revision
+    }
+
     /// Encode only changed rows into a persistent RGBA/BGRA Unorm or sRGB target.
     ///
     /// First use, source replacement, resize and full invalidation copy every

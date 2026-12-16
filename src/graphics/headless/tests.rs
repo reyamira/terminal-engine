@@ -263,3 +263,44 @@ fn incremental_targets_preserve_independent_views_and_redraw_padding() {
         live.screenshot().unwrap().rgba()
     );
 }
+
+#[test]
+fn rectangle_fills_preserve_clipping_coverage_and_alpha() {
+    let mut actual = Pixmap::new(10, 9).unwrap();
+    actual.fill(tiny_skia::Color::from_rgba8(13, 27, 39, 128));
+    let mut expected = actual.clone();
+    for (x, y, width, height, opacity) in [
+        (0.0, 0.0, 5.0, 4.0, 255),
+        (-3.0, -2.0, 6.0, 5.0, 255),
+        (4.0, 3.0, 20.0, 10.0, 255),
+        (20.0, 0.0, 2.0, 3.0, 255),
+        (0.25, 1.75, 4.5, 3.5, 255),
+        (1.0, 0.0, 3.0, 6.0, 127),
+    ] {
+        let rect = Rectangle {
+            x,
+            y,
+            width,
+            height,
+            color: 0xc08040,
+            opacity,
+        };
+        rectangles(&mut actual, std::slice::from_ref(&rect), 1);
+        let left = (x + 1.0).max(1.0);
+        let top = (y + 1.0).max(1.0);
+        let right = (x + width + 1.0).min(9.0);
+        let bottom = (y + height + 1.0).min(8.0);
+        let source = [192, 128, 64].map(fast_srgb8::srgb8_to_f32);
+        for py in top.floor() as usize..bottom.ceil() as usize {
+            for px in left.floor() as usize..right.ceil() as usize {
+                let alpha = f32::from(opacity) / 255.0
+                    * (right.min(px as f32 + 1.0) - left.max(px as f32)).max(0.0)
+                    * (bottom.min(py as f32 + 1.0) - top.max(py as f32)).max(0.0);
+                let start = (py * 10 + px) * 4;
+                blend_pixel(&mut expected.data_mut()[start..start + 4], source, alpha);
+            }
+        }
+        assert_eq!(actual.data(), expected.data());
+    }
+}
+

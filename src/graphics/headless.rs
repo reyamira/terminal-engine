@@ -215,6 +215,23 @@ fn rectangles(pixmap: &mut Pixmap, rectangles: &[Rectangle], padding: u32) {
             (rect.color >> 8) as u8,
             rect.color as u8,
         ];
+        if left >= end_x || top >= end_y {
+            continue;
+        }
+        if rect.opacity == 255 && [left, top, end_x, end_y].iter().all(|v| v.fract() == 0.0) {
+            let color =
+                tiny_skia::ColorU8::from_rgba(color[0], color[1], color[2], 255).premultiply();
+            let width = pixmap.width() as usize;
+            for row in pixmap
+                .pixels_mut()
+                .chunks_exact_mut(width)
+                .take(end_y as usize)
+                .skip(top as usize)
+            {
+                row[left as usize..end_x as usize].fill(color);
+            }
+            continue;
+        }
         let linear = color.map(fast_srgb8::srgb8_to_f32);
         for y in top.floor() as usize..end_y.ceil() as usize {
             let coverage_y = (end_y.min(y as f32 + 1.0) - top.max(y as f32)).max(0.0);
@@ -247,19 +264,17 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
     let layer_stride = viewport_width * 4;
     let background = rgb(scene.background);
     let alpha = options.appearance.background_alpha();
-    let background =
+    let background_pixel =
         tiny_skia::ColorU8::from_rgba(background.r(), background.g(), background.b(), alpha)
             .premultiply();
     let background = [
-        background.red(),
-        background.green(),
-        background.blue(),
+        background_pixel.red(),
+        background_pixel.green(),
+        background_pixel.blue(),
         alpha,
     ];
     if repaint {
-        for pixel in pixmap.data_mut().chunks_exact_mut(4) {
-            pixel.copy_from_slice(&background);
-        }
+        pixmap.pixels_mut().fill(background_pixel);
     }
     let mut shared = scene.resources.borrow_mut();
     let TextResources { fonts, swash, .. } = &mut *shared;
@@ -308,6 +323,9 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
             ]
             .map(fast_srgb8::srgb8_to_f32);
             let mut coverage_cache = [-1.0f32; 256];
+            // Most mask pixels repeat the same coverage over the same background.
+            // Key by the actual destination too, so overlaps and images stay exact.
+            let mut blends: [Option<([u8; 4], [u8; 4])>; 256] = [None; 256];
             for glyph in &text.buffer.glyphs {
                 let physical = glyph.physical((text.x, text.y + options.baseline), 1.0);
                 swash.with_pixels(
@@ -342,15 +360,25 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
                         } else {
                             f32::from(color.a()) / 255.0
                         };
-                        blend_pixel(
-                            &mut data[offset..offset + 4],
-                            if mask {
-                                foreground_linear
-                            } else {
-                                [color.r(), color.g(), color.b()].map(fast_srgb8::srgb8_to_f32)
-                            },
-                            alpha,
-                        );
+                        let pixel = &mut data[offset..offset + 4];
+                        if mask {
+                            let cached = &mut blends[color.a() as usize];
+                            if let Some((destination, output)) = cached
+                                && pixel == destination
+                            {
+                                pixel.copy_from_slice(output);
+                                return;
+                            }
+                            let destination: [u8; 4] = pixel.try_into().unwrap();
+                            blend_pixel(pixel, foreground_linear, alpha);
+                            *cached = Some((destination, <[u8; 4]>::try_from(&*pixel).unwrap()));
+                        } else {
+                            blend_pixel(
+                                pixel,
+                                [color.r(), color.g(), color.b()].map(fast_srgb8::srgb8_to_f32),
+                                alpha,
+                            );
+                        }
                     },
                 );
             }
