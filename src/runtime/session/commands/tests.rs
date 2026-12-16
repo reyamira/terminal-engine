@@ -172,3 +172,18 @@ fn command_and_prompt_navigation_follow_retained_native_anchors() -> Result<()> 
     assert!(!session.scroll_to_prompt(first_prompt)?);
     Ok(())
 }
+
+#[test]
+fn cursor_return_does_not_prove_empty_output() -> Result<()> {
+    for chunks in [1, usize::MAX] {
+        let mut session = Session::replay(SessionOptions::default())?;
+        let output = b"\x1b]133;C\x07hello\r\x1b]133;D\x07";
+        for chunk in output.chunks(chunks.min(output.len())) {
+            session.feed(chunk)?;
+        }
+        assert_eq!(session.last_command_output()?, None);
+        session.feed(b"\x1b]133;C\x1b\\\r\x1b]133;D\x1b\\")?;
+        assert_eq!(session.last_command_output()?.as_deref(), Some(""));
+    }
+    Ok(())
+}

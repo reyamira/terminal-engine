@@ -25,16 +25,28 @@ impl InteractionTarget<'_> {
             Self::View(_) => None,
         }
     }
+    pub(super) fn is_interaction_owner(&self, owner: SessionId) -> bool {
+        match self {
+            Self::Session(s) => s.is_interaction_owner(owner),
+            Self::View(_) => false,
+        }
+    }
+    pub(super) fn is_gesture_owner(&self, owner: SessionId) -> bool {
+        match self {
+            Self::Session(s) => s.is_gesture_owner(owner),
+            Self::View(v) => v.is_gesture_owner(owner),
+        }
+    }
     pub(super) fn selection_autoscroll(&self) -> Result<bool> {
         match self {
             Self::Session(s) => s.selection_autoscroll(),
             Self::View(v) => v.selection_autoscroll(),
         }
     }
-    pub(super) fn gesture(&mut self, input: GestureInput) -> Result<String> {
+    pub(super) fn gesture(&mut self, owner: SessionId, input: GestureInput) -> Result<String> {
         match self {
-            Self::Session(s) => s.gesture(input),
-            Self::View(v) => v.gesture(input),
+            Self::Session(s) => s.interaction_gesture(owner, input),
+            Self::View(v) => v.interaction_gesture(owner, input),
         }
     }
     pub(super) fn scroll(&mut self, input: ScrollNavigation) -> Result<()> {

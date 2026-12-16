@@ -133,6 +133,12 @@ impl CommandHistory {
             .filter(|command| Some(command.id) == self.active)
     }
 
+    #[cfg(feature = "session")]
+    pub(super) fn restore_active(&mut self, protocol: ShellProtocol) {
+        // A checkpoint supplies presence, not a local start time or prompt.
+        self.push_command(None, 0, protocol);
+    }
+
     pub fn last_completed_command(&self) -> Option<&CommandRecord> {
         self.commands
             .iter()

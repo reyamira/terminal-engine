@@ -6,8 +6,9 @@
 //! Nothing is captured until [`crate::Session::start_document`] is called.
 //!
 //! `max_bytes` bounds retained text and snapshot payloads. `max_commands` bounds
-//! metadata and fixed-size search indexes. Allocator overhead, temporary formatter
-//! buffers (bounded by `max_output_bytes`), and caller-owned exports are additional.
+//! metadata and fixed-size search indexes. Pending fresh-output evidence and
+//! temporary formatter buffers are bounded by `max_output_bytes`. Allocator
+//! overhead and caller-owned exports are additional.
 //! Disabling capture affects future entries; [`Document::clear`] removes old data.
 //! Memory erasure is not guaranteed. JSON exports include sensitive snapshots.
 //!
@@ -19,7 +20,7 @@
 //! session.start_document(Options::default())?;
 //! session.feed(b"\x1b]133;C\x07hello\x1b]133;D;0\x07\r\n")?;
 //! let document = session.stop_document().unwrap();
-//! let hit = document.search("hello").remove(0);
+//! let hit = document.search("hello").next().unwrap();
 //! assert_eq!(document.resolve(hit.reference), Some("hello"));
 //! # Ok(())
 //! # }
@@ -157,6 +158,8 @@ pub struct Gaps {
     pub resets: u64,
     /// Capture started after a command's output-start marker.
     pub started_mid_command: bool,
+    /// Legacy recording checkpoints do not say whether a command was active.
+    pub initial_state_unknown: bool,
 }
 
 #[derive(Debug)]
@@ -246,22 +249,20 @@ impl Document {
     }
 
     /// Fixed-size trigram indexes reject impossible entries before exact matching.
-    /// Matches are case-sensitive, non-overlapping, and ordered by stream position.
-    pub fn search(&self, literal: &str) -> Vec<SearchMatch> {
-        if literal.is_empty() {
-            return Vec::new();
-        }
+    /// Matches are case-sensitive, non-overlapping, and yielded lazily in stream order.
+    pub fn search<'a>(&'a self, literal: &'a str) -> impl Iterator<Item = SearchMatch> + 'a {
         let index = index(literal);
         self.commands
             .iter()
-            .filter(|entry| {
+            .take(if literal.is_empty() { 0 } else { usize::MAX })
+            .filter(move |entry| {
                 entry
                     .index
                     .iter()
                     .zip(index)
                     .all(|(have, need)| have & need == need)
             })
-            .flat_map(|entry| {
+            .flat_map(move |entry| {
                 entry.output.text().into_iter().flat_map(move |text| {
                     text.match_indices(literal)
                         .map(move |(start, matched)| SearchMatch {
@@ -270,7 +271,6 @@ impl Document {
                         })
                 })
             })
-            .collect()
     }
 
     /// Export structured immutable data, including explicit gaps and availability.
@@ -308,6 +308,10 @@ impl Document {
     pub(crate) fn output_limit(&self, command_id: u64) -> Option<usize> {
         (self.capture && !self.private_through.is_some_and(|id| command_id <= id))
             .then_some(self.options.max_output_bytes.min(self.options.max_bytes))
+    }
+
+    pub(crate) fn screens_private(&self) -> bool {
+        self.screens_private
     }
 
     pub(crate) fn observe(&mut self, record: CommandRecord, output: Output, reset: bool) {

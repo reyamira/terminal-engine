@@ -3,6 +3,21 @@ use crate::{GestureInput, GestureOptions, Result};
 use libghostty_vt::selection::gesture::Gesture;
 
 impl View {
+    pub(crate) fn is_gesture_owner(&self, owner: crate::SessionId) -> bool {
+        self.gesture_owner == Some(owner)
+    }
+
+    pub(crate) fn interaction_gesture(
+        &mut self,
+        owner: crate::SessionId,
+        request: GestureInput,
+    ) -> Result<String> {
+        let release = request.action == "release";
+        let text = self.gesture(request)?;
+        self.gesture_owner = (!release).then_some(owner);
+        Ok(text)
+    }
+
     pub(crate) fn selection_autoscroll(&self) -> Result<bool> {
         let replica = self.replica.borrow();
         replica.check()?;
@@ -49,6 +64,7 @@ impl View {
             request,
             self.clock.elapsed(),
         )?;
+        self.gesture_owner = None;
         if !release {
             replica.force_frame = true;
             replica.changed();

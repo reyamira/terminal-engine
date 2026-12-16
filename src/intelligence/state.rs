@@ -62,6 +62,11 @@ impl Intelligence {
         self.commands.active_command()
     }
 
+    #[cfg(feature = "session")]
+    pub(crate) fn restore_active_command(&mut self, protocol: ShellProtocol) {
+        self.commands.restore_active(protocol);
+    }
+
     pub fn last_completed_command(&self) -> Option<&CommandRecord> {
         self.commands.last_completed_command()
     }

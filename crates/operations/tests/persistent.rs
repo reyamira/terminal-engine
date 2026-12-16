@@ -516,3 +516,21 @@ fn reconnect_sync_replays_changes_without_restoring_input_and_resyncs_gaps() {
     restarted.stop();
     child_gone(&spawned);
 }
+
+#[test]
+fn client_admission_is_bounded_and_disconnect_releases_a_slot() {
+    let mut host = Host::start(&[]);
+    let mut clients = Vec::new();
+    for _ in 0..64 {
+        let mut client = Connection::new(&host.socket);
+        assert_eq!(client.call("list", json!({}))["sessions"], json!([]));
+        clients.push(client);
+    }
+    let mut rejected = Connection::new(&host.socket);
+    let mut line = String::new();
+    assert_eq!(rejected.0.read_line(&mut line).unwrap(), 0);
+    clients.pop().unwrap().disconnect();
+    let mut replacement = Connection::new(&host.socket);
+    assert_eq!(replacement.call("list", json!({}))["sessions"], json!([]));
+    host.stop();
+}

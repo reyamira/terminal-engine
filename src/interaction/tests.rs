@@ -645,10 +645,20 @@ fn changing_a_lease_cancels_pending_paste_and_ime_on_the_same_controller() {
                 &second
             )
             .unwrap(),
-        InteractionEffect::Ignored(IgnoreReason::StalePaste)
+        InteractionEffect::Ignored(IgnoreReason::Unfocused)
     ));
     assert_eq!(session.frame().unwrap().preedit, "");
     assert!(bytes.borrow().is_empty());
+    assert!(!controller.is_focused());
+    controller
+        .handle_with_lease(
+            InteractionTarget::Session(&mut session),
+            InteractionEvent::Focus(true),
+            now,
+            &registry,
+            &second,
+        )
+        .unwrap();
     controller
         .handle_with_lease(
             InteractionTarget::Session(&mut session),
@@ -838,4 +848,318 @@ fn native_drag_cancellation_stops_deadlines_after_a_screen_switch() {
         )
         .unwrap();
     assert_eq!(controller.next_deadline(), None);
+}
+
+#[test]
+fn paste_mode_changes_require_new_review_tokens_in_both_directions() {
+    for initial_bracketed in [false, true] {
+        let (mut session, output) = attached();
+        if initial_bracketed {
+            session.feed(b"\x1b[?2004h").unwrap();
+        }
+        let mut controller = owned(&mut session);
+        let InteractionEffect::ReadClipboard(first) = dispatch(
+            &mut controller,
+            &mut session,
+            InteractionEvent::RequestPaste,
+        ) else {
+            panic!()
+        };
+        assert!(matches!(
+            dispatch(
+                &mut controller,
+                &mut session,
+                InteractionEvent::ProvidePaste {
+                    token: first,
+                    bytes: b"one two".to_vec(),
+                },
+            ),
+            InteractionEffect::ReviewPaste { bracketed, .. } if bracketed == initial_bracketed
+        ));
+        session
+            .feed(if initial_bracketed {
+                b"\x1b[?2004l"
+            } else {
+                b"\x1b[?2004h"
+            })
+            .unwrap();
+        let InteractionEffect::ReviewPaste {
+            token: second,
+            bracketed,
+            contains_line_breaks,
+            ..
+        } = dispatch(
+            &mut controller,
+            &mut session,
+            InteractionEvent::DecidePaste {
+                token: first,
+                accept: true,
+            },
+        )
+        else {
+            panic!()
+        };
+        assert_ne!(first, second);
+        assert_eq!(bracketed, !initial_bracketed);
+        assert!(!contains_line_breaks);
+        assert!(output.borrow().is_empty());
+        assert!(matches!(
+            dispatch(
+                &mut controller,
+                &mut session,
+                InteractionEvent::DecidePaste {
+                    token: first,
+                    accept: true,
+                },
+            ),
+            InteractionEffect::Ignored(IgnoreReason::StalePaste)
+        ));
+        assert!(matches!(
+            dispatch(
+                &mut controller,
+                &mut session,
+                InteractionEvent::DecidePaste {
+                    token: second,
+                    accept: true,
+                },
+            ),
+            InteractionEffect::InputSent
+        ));
+        assert_eq!(
+            output.borrow().as_slice(),
+            if initial_bracketed {
+                b"one two".as_slice()
+            } else {
+                b"\x1b[200~one two\x1b[201~".as_slice()
+            }
+        );
+    }
+}
+
+#[test]
+fn standalone_transfers_require_each_writer_to_gain_its_own_focus() {
+    let (mut session, output) = attached();
+    session.feed(b"\x1b[?1004h").unwrap();
+    let mut first = owned(&mut session);
+    let mut second = InteractionController::for_session(&session);
+    dispatch(&mut second, &mut session, InteractionEvent::Focus(true));
+    second
+        .set_input_ownership(
+            InteractionTarget::Session(&mut session),
+            InputOwnership::Owned,
+        )
+        .unwrap();
+    output.borrow_mut().clear();
+    for controller in [&mut first, &mut second] {
+        assert!(matches!(
+            dispatch(
+                controller,
+                &mut session,
+                InteractionEvent::CommitText("blocked".into())
+            ),
+            InteractionEffect::Ignored(IgnoreReason::Unfocused)
+        ));
+    }
+    dispatch(&mut second, &mut session, InteractionEvent::Focus(true));
+    assert_eq!(output.borrow().as_slice(), b"\x1b[I");
+    dispatch(&mut first, &mut session, InteractionEvent::Focus(false));
+    assert_eq!(output.borrow().as_slice(), b"\x1b[I");
+    second
+        .set_input_ownership(
+            InteractionTarget::Session(&mut session),
+            InputOwnership::ReadOnly,
+        )
+        .unwrap();
+    second
+        .set_input_ownership(
+            InteractionTarget::Session(&mut session),
+            InputOwnership::Owned,
+        )
+        .unwrap();
+    assert!(!second.is_focused());
+    assert!(matches!(
+        dispatch(
+            &mut second,
+            &mut session,
+            InteractionEvent::CommitText("blocked".into())
+        ),
+        InteractionEffect::Ignored(IgnoreReason::Unfocused)
+    ));
+    dispatch(&mut second, &mut session, InteractionEvent::Focus(true));
+    assert_eq!(output.borrow().as_slice(), b"\x1b[I\x1b[I");
+    second
+        .handle_authorized(
+            InteractionTarget::Session(&mut session),
+            InteractionEvent::Focus(true),
+            Instant::now(),
+            |_| false,
+        )
+        .unwrap();
+    assert!(!second.is_focused());
+    assert!(matches!(
+        second
+            .handle_authorized(
+                InteractionTarget::Session(&mut session),
+                InteractionEvent::CommitText("blocked".into()),
+                Instant::now(),
+                |_| true,
+            )
+            .unwrap(),
+        InteractionEffect::Ignored(IgnoreReason::Unfocused)
+    ));
+    second
+        .handle_authorized(
+            InteractionTarget::Session(&mut session),
+            InteractionEvent::Focus(true),
+            Instant::now(),
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(output.borrow().as_slice(), b"\x1b[I\x1b[I\x1b[I");
+}
+
+#[test]
+fn renewed_lease_requires_focus_and_reports_a_fresh_gain() {
+    let (mut session, output) = attached();
+    session.feed(b"\x1b[?1004h").unwrap();
+    let mut registry =
+        crate::attachment::AttachmentRegistry::<(), ()>::new(NonZeroUsize::new(1).unwrap());
+    registry.insert(session.id(), ());
+    let attachment = registry.attach(session.id()).unwrap();
+    let first = registry.claim_writer(&attachment).unwrap();
+    let mut controller = InteractionController::for_session(&session);
+    let now = Instant::now();
+    controller
+        .handle_with_lease(
+            InteractionTarget::Session(&mut session),
+            InteractionEvent::Focus(true),
+            now,
+            &registry,
+            &first,
+        )
+        .unwrap();
+    registry.revoke_writer(session.id()).unwrap();
+    let second = registry.claim_writer(&attachment).unwrap();
+    output.borrow_mut().clear();
+    assert!(matches!(
+        controller
+            .handle_with_lease(
+                InteractionTarget::Session(&mut session),
+                InteractionEvent::CommitText("blocked".into()),
+                now,
+                &registry,
+                &second,
+            )
+            .unwrap(),
+        InteractionEffect::Ignored(IgnoreReason::Unfocused)
+    ));
+    assert!(output.borrow().is_empty());
+    controller
+        .handle_with_lease(
+            InteractionTarget::Session(&mut session),
+            InteractionEvent::Focus(true),
+            now,
+            &registry,
+            &second,
+        )
+        .unwrap();
+    assert_eq!(output.borrow().as_slice(), b"\x1b[I");
+}
+
+#[test]
+fn stale_revoked_selection_cancellation_cannot_release_the_new_drag() {
+    let (mut session, _) = attached();
+    session.feed(b"alpha beta gamma").unwrap();
+    let mut registry =
+        crate::attachment::AttachmentRegistry::<(), ()>::new(NonZeroUsize::new(2).unwrap());
+    registry.insert(session.id(), ());
+    let attachment = registry.attach(session.id()).unwrap();
+    let first = registry.claim_writer(&attachment).unwrap();
+    let mut old = InteractionController::for_session(&session);
+    let mut new = InteractionController::for_session(&session);
+    let now = Instant::now();
+    let press = PointerEvent {
+        force_selection: true,
+        click_count: 2,
+        ..pointer(PointerAction::Press(MouseButton::Left), 0, 0)
+    };
+    old.handle_with_lease(
+        InteractionTarget::Session(&mut session),
+        InteractionEvent::Pointer(press),
+        now,
+        &registry,
+        &first,
+    )
+    .unwrap();
+    registry.revoke_writer(session.id()).unwrap();
+    let second = registry.claim_writer(&attachment).unwrap();
+    new.handle_with_lease(
+        InteractionTarget::Session(&mut session),
+        InteractionEvent::Pointer(press),
+        now,
+        &registry,
+        &second,
+    )
+    .unwrap();
+    old.handle_with_lease(
+        InteractionTarget::Session(&mut session),
+        InteractionEvent::Cancel,
+        now,
+        &registry,
+        &first,
+    )
+    .unwrap();
+    let effect = new
+        .handle_with_lease(
+            InteractionTarget::Session(&mut session),
+            InteractionEvent::Pointer(pointer(PointerAction::Move, 9, 0)),
+            now,
+            &registry,
+            &second,
+        )
+        .unwrap();
+    assert!(matches!(effect, InteractionEffect::SelectionChanged(text) if text == "alpha beta"));
+}
+
+#[test]
+fn stale_view_controller_cannot_cancel_or_extend_another_controllers_drag() {
+    let (mut session, _) = attached();
+    session.feed(b"alpha beta gamma").unwrap();
+    let mut view = session.view().unwrap();
+    let mut old = InteractionController::for_view(&view);
+    let mut new = InteractionController::for_view(&view);
+    let now = Instant::now();
+    let press = PointerEvent {
+        click_count: 2,
+        ..pointer(PointerAction::Press(MouseButton::Left), 0, 0)
+    };
+    for controller in [&mut old, &mut new] {
+        controller
+            .handle(
+                InteractionTarget::View(&mut view),
+                InteractionEvent::Pointer(press),
+                now,
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        old.handle(
+            InteractionTarget::View(&mut view),
+            InteractionEvent::Pointer(pointer(PointerAction::Move, 14, 0)),
+            now,
+        )
+        .unwrap(),
+        InteractionEffect::Ignored(IgnoreReason::NoCapture)
+    ));
+    old.handle(
+        InteractionTarget::View(&mut view),
+        InteractionEvent::Cancel,
+        now,
+    )
+    .unwrap();
+    assert!(matches!(new.handle(
+        InteractionTarget::View(&mut view),
+        InteractionEvent::Pointer(pointer(PointerAction::Move, 8, 0)),
+        now,
+    ).unwrap(), InteractionEffect::SelectionChanged(text) if text == "alpha beta"));
 }

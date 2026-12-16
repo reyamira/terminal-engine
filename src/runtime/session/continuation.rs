@@ -18,6 +18,15 @@ pub struct CheckpointContinuation {
     pending_command_reported: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replay_state: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell: Option<ShellContinuation>,
+}
+
+/// Only command presence survives; no identity, text, timing, or authority does.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShellContinuation {
+    active: Option<crate::ShellProtocol>,
 }
 
 #[derive(Deserialize)]
@@ -31,6 +40,8 @@ struct WireContinuation {
     pending_command_reported: Option<bool>,
     #[serde(default, deserialize_with = "bounded_bytes")]
     replay_state: Vec<u8>,
+    #[serde(default)]
+    shell: Option<ShellContinuation>,
 }
 
 impl TryFrom<WireContinuation> for CheckpointContinuation {
@@ -43,6 +54,7 @@ impl TryFrom<WireContinuation> for CheckpointContinuation {
             pending_extension: wire.pending_extension,
             pending_command_reported: wire.pending_command_reported,
             replay_state: wire.replay_state,
+            shell: wire.shell,
         };
         continuation.validate()?;
         Ok(continuation)
@@ -57,6 +69,11 @@ impl CheckpointContinuation {
 
     pub fn replay_state(&self) -> &[u8] {
         &self.replay_state
+    }
+
+    #[cfg(feature = "document")]
+    pub(crate) fn has_command_state(&self) -> bool {
+        self.shell.is_some()
     }
 
     /// Store at most 16 KiB of host-defined metadata. Do not include secrets or capabilities.
@@ -102,7 +119,7 @@ impl CheckpointContinuation {
 
 impl Session {
     /// Capture the host-side parser state omitted by the raw native snapshot API.
-    /// Retains pending OSC 26, OSC 3008, and OSC 633 metadata, never command text or resume authority.
+    /// Retains pending extension metadata and active command presence, never command text or resume authority.
     pub fn checkpoint_continuation(&self) -> Result<CheckpointContinuation> {
         let effects = self.effects.borrow();
         let pending = &effects.pending_extension;
@@ -126,13 +143,19 @@ impl Session {
             pending_extension,
             pending_command_reported,
             replay_state: Vec::new(),
+            shell: Some(ShellContinuation {
+                active: effects
+                    .intelligence
+                    .active_command()
+                    .map(|record| record.protocol),
+            }),
         };
         continuation.validate()?;
         Ok(continuation)
     }
 
     /// Restore a new process-free session under current host policy.
-    /// Continuation never restores handles, permissions, prior intelligence, or reply delivery.
+    /// Continuation never restores handles, permissions, prior reports, command timing, or reply delivery.
     pub fn restore_with_continuation(
         snapshot: &[u8],
         continuation: &CheckpointContinuation,
@@ -147,6 +170,11 @@ impl Session {
                 .clone_from(&continuation.pending_extension);
             effects.pending_command_reported = continuation.pending_command_reported;
             effects.applied_bytes = continuation.applied_bytes;
+            if effects.semantic_capture != crate::SemanticCapture::Disabled
+                && let Some(protocol) = continuation.shell.as_ref().and_then(|shell| shell.active)
+            {
+                effects.intelligence.restore_active_command(protocol);
+            }
         }
         Ok(session)
     }
@@ -485,5 +513,44 @@ mod restore_tests {
                 assert!(disabled.signal_transitions(0).transitions.is_empty());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn active_command_continuation_retains_presence_without_timing_or_authority() -> Result<()> {
+        let mut source = Session::replay(SessionOptions::default())?;
+        source.feed(b"\x1b]633;C\x07secret")?;
+        let snapshot = source.snapshot()?;
+        let continuation = source.checkpoint_continuation()?;
+        assert!(!serde_json::to_string(&continuation)?.contains("secret"));
+        let mut restored = Session::restore_with_continuation(
+            &snapshot,
+            &continuation,
+            SessionOptions::default(),
+        )?;
+        let active = restored.last_command().unwrap();
+        assert!(active.is_active());
+        assert_eq!(active.started_at, None);
+        assert_eq!(active.protocol, crate::ShellProtocol::Osc633);
+        restored.feed(b"\x1b]633;D;3\x07")?;
+        let completed = restored.last_command().unwrap();
+        assert_eq!(completed.exit_code, Some(3));
+        assert_eq!(completed.duration(), None);
+        assert_eq!(restored.last_command_output()?, None);
+
+        let disabled = Session::restore_with_continuation(
+            &snapshot,
+            &continuation,
+            SessionOptions {
+                semantic_capture: crate::SemanticCapture::Disabled,
+                ..SessionOptions::default()
+            },
+        )?;
+        assert!(disabled.last_command().is_none());
+        Ok(())
     }
 }

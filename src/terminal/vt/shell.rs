@@ -205,6 +205,15 @@ impl Effects {
             );
         }
         #[cfg(feature = "document")]
+        if phase == ShellPhase::OutputStart
+            && let Some(record) = self.intelligence.active_command()
+            && let Some(document) = &self.document
+            && document.screens_private()
+            && let Some(limit) = document.output_limit(record.id.0)
+        {
+            self.output_marks.require_fresh_output(record.id, limit);
+        }
+        #[cfg(feature = "document")]
         if matches!(phase, ShellPhase::CommandEnd | ShellPhase::PromptStart)
             && let Some(record) = self.intelligence.latest_command().copied()
             && record.boundary.is_some()
@@ -221,6 +230,7 @@ impl Effects {
                 Output::Unavailable(Unavailable::Privacy)
             };
             document.observe(record, output, false);
+            self.output_marks.clear_document_output();
         }
         let kind = match phase {
             ShellPhase::PromptStart => "prompt_start",

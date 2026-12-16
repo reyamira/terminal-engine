@@ -77,6 +77,13 @@ impl InteractionController {
             self.autoscroll_due = None;
             return Ok(InteractionEffect::InputSent);
         }
+        if !matches!(event.action, PointerAction::Press(_))
+            && matches!(self.capture, Some(Capture::Selection))
+            && !target.is_gesture_owner(self.token_namespace)
+        {
+            self.cancel_drag(target)?;
+            return Ok(InteractionEffect::Ignored(IgnoreReason::NoCapture));
+        }
         let action = match event.action {
             PointerAction::Press(MouseButton::Left) => "press",
             PointerAction::Move if matches!(self.capture, Some(Capture::Selection)) => "drag",
@@ -87,7 +94,7 @@ impl InteractionController {
             }
             _ => return Ok(InteractionEffect::Ignored(IgnoreReason::NoCapture)),
         };
-        let text = target.gesture(Self::gesture_input(event, action))?;
+        let text = target.gesture(self.token_namespace, Self::gesture_input(event, action))?;
         self.pointer = Some(event);
         if action == "release" {
             self.capture = None;
@@ -116,12 +123,17 @@ impl InteractionController {
         if now < due {
             return Ok(InteractionEffect::Ignored(IgnoreReason::NoDeadline));
         }
-        if !matches!(self.capture, Some(Capture::Selection)) {
-            self.autoscroll_due = None;
+        if !matches!(self.capture, Some(Capture::Selection))
+            || !target.is_gesture_owner(self.token_namespace)
+        {
+            self.cancel_drag(target)?;
             return Ok(InteractionEffect::Ignored(IgnoreReason::NoCapture));
         }
         let pointer = self.pointer.unwrap();
-        let text = target.gesture(Self::gesture_input(pointer, "autoscroll"))?;
+        let text = target.gesture(
+            self.token_namespace,
+            Self::gesture_input(pointer, "autoscroll"),
+        )?;
         // One bounded step, not a burst of missed ticks after a delayed host event.
         self.autoscroll_due = if target.selection_autoscroll()? {
             now.checked_add(self.autoscroll_interval)

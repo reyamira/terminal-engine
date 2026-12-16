@@ -83,6 +83,7 @@ pub struct Session {
     interaction_owner: Option<SessionId>,
     encoded: Vec<u8>,
     gesture: gesture::Gesture<'static>,
+    gesture_owner: Option<SessionId>,
     gesture_options: GestureOptions,
     search: Search<'static>,
     match_buffer: MatchBuffer,

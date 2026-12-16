@@ -142,6 +142,7 @@ impl Session {
             interaction_owner: None,
             encoded: Vec::with_capacity(128),
             gesture: gesture::Gesture::new()?,
+            gesture_owner: None,
             gesture_options: GestureOptions::default(),
             match_buffer: MatchBuffer::new(),
             clock: Instant::now(),

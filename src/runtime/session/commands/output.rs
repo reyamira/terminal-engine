@@ -19,6 +19,8 @@ struct OutputMark {
     start_exclusive: bool,
     end: Option<TrackedGridRef>,
     empty: bool,
+    activity: bool,
+    closed: bool,
 }
 
 struct PromptMark {
@@ -30,9 +32,144 @@ struct PromptMark {
 pub(crate) struct OutputMarks {
     commands: VecDeque<OutputMark>,
     prompts: VecDeque<PromptMark>,
+    inside_osc: bool,
+    pending_escape: bool,
+    skip_st: bool,
+    #[cfg(feature = "document")]
+    fresh: Option<(CommandId, FreshOutput)>,
+}
+
+#[cfg(feature = "document")]
+struct FreshOutput {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+#[cfg(feature = "document")]
+impl FreshOutput {
+    fn append(&mut self, bytes: &[u8]) {
+        if self.exceeded {
+            return;
+        }
+        if bytes.len() > self.limit - self.bytes.len() {
+            self.bytes.clear();
+            self.exceeded = true;
+        } else {
+            if bytes.len() > self.bytes.capacity() - self.bytes.len() {
+                let capacity = self.limit.min(
+                    self.bytes
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(self.bytes.len() + bytes.len()),
+                );
+                self.bytes.reserve_exact(capacity - self.bytes.len());
+            }
+            self.bytes.extend_from_slice(bytes);
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        let text = std::str::from_utf8(&self.bytes).ok()?;
+        if text
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\r' && ch != '\n')
+            || text.as_bytes().iter().enumerate().any(|(offset, byte)| {
+                *byte == b'\r' && text.as_bytes().get(offset + 1) != Some(&b'\n')
+            })
+        {
+            return None;
+        }
+        Some(text.trim_end())
+    }
 }
 
 impl OutputMarks {
+    /// Native OSC boundaries exclude reports from output evidence, including
+    /// split ESC introducers and the second byte of ST.
+    pub(crate) fn observe_stream(
+        &mut self,
+        mut bytes: &[u8],
+        stop: Option<&libghostty_vt::terminal::WriteStop>,
+    ) {
+        use libghostty_vt::terminal::{Boundary, StringEnd, StringIntroducer};
+        if self.skip_st {
+            self.skip_st = false;
+            if bytes.first() == Some(&b'\\') {
+                bytes = &bytes[1..];
+            } else {
+                // ESC ended the OSC, but did not form ST. It can introduce
+                // cursor motion, so the following bytes are not plain output.
+                self.note_activity(b"\x1b");
+            }
+        }
+        if stop.is_some_and(|stop| stop.reached.contains(Boundary::OSC_END)) {
+            self.inside_osc = false;
+            self.skip_st = stop.is_some_and(|stop| stop.end == Some(StringEnd::StEsc));
+            return;
+        }
+        if self.inside_osc {
+            return;
+        }
+        if let Some(stop) = stop.filter(|stop| stop.reached.contains(Boundary::OSC_START)) {
+            let introducer =
+                if stop.introducer == Some(StringIntroducer::Esc) && bytes.ends_with(b"\x1b]") {
+                    2
+                } else {
+                    1
+                };
+            bytes = &bytes[..bytes.len() - introducer];
+            self.inside_osc = true;
+            if bytes.is_empty() {
+                self.pending_escape = false;
+            }
+        }
+        if self.pending_escape {
+            self.note_activity(b"\x1b");
+            self.pending_escape = false;
+        }
+        if bytes.last() == Some(&b'\x1b') {
+            self.pending_escape = true;
+            bytes = &bytes[..bytes.len() - 1];
+        }
+        self.note_activity(bytes);
+    }
+
+    fn note_activity(&mut self, bytes: &[u8]) {
+        if let Some(mark) = self.commands.back_mut().filter(|mark| !mark.closed) {
+            mark.activity |= bytes.iter().any(|byte| !matches!(*byte, b'\r' | b'\n'));
+            #[cfg(feature = "document")]
+            if let Some((id, fresh)) = &mut self.fresh
+                && *id == mark.id
+            {
+                fresh.append(bytes);
+            }
+        }
+    }
+
+    #[cfg(feature = "document")]
+    pub(crate) fn require_fresh_output(&mut self, id: CommandId, limit: usize) {
+        if self
+            .fresh
+            .as_ref()
+            .is_none_or(|(current, _)| *current != id)
+        {
+            self.fresh = Some((
+                id,
+                FreshOutput {
+                    bytes: Vec::new(),
+                    limit,
+                    exceeded: false,
+                },
+            ));
+        }
+    }
+
+    #[cfg(feature = "document")]
+    pub(crate) fn clear_document_output(&mut self) {
+        self.fresh = None;
+    }
+
     pub(crate) fn observe_prompt(
         &mut self,
         term: &Terminal<'_, '_>,
@@ -90,12 +227,15 @@ impl OutputMarks {
                     start_exclusive,
                     end: None,
                     empty: false,
+                    activity: false,
+                    closed: false,
                 });
             }
             ShellPhase::CommandEnd => {
                 let Some(mark) = self.commands.back_mut().filter(|m| m.id == record.id) else {
                     return Ok(());
                 };
+                mark.closed = true;
                 let Some(start) = mark.start.point(Space::Screen)? else {
                     return Ok(());
                 };
@@ -109,7 +249,7 @@ impl OutputMarks {
                 }
                 if !term.is_cursor_pending_wrap()? {
                     if end == start {
-                        mark.empty = true;
+                        mark.empty = !mark.activity && !self.pending_escape;
                         return Ok(());
                     }
                     if end.x == 0 {
@@ -123,7 +263,7 @@ impl OutputMarks {
                 // cell before output. The following row may not exist until D.
                 if mark.start_exclusive {
                     if end == start {
-                        mark.empty = true;
+                        mark.empty = !mark.activity && !self.pending_escape;
                         return Ok(());
                     }
                     let next = if start.x + 1 == term.cols()? {
@@ -154,14 +294,34 @@ impl OutputMarks {
         limit: usize,
     ) -> crate::document::Output {
         use crate::document::{Output, Unavailable};
-        match self.read_with(term, id, |selection| match selection {
+        let fresh = self.fresh.as_ref().filter(|(current, _)| *current == id);
+        let fresh_text = match fresh {
+            Some((_, fresh)) if fresh.exceeded => {
+                return Output::Unavailable(Unavailable::Capacity);
+            }
+            Some((_, fresh)) => match fresh.text() {
+                Some(text) => Some(text),
+                None => return Output::Unavailable(Unavailable::Privacy),
+            },
+            None => None,
+        };
+        let output = match self.read_with(term, id, |selection| match selection {
             Some(selection) => crate::document::capture_text(term, selection, limit),
             None => Ok(Output::Available(String::new())),
         }) {
             Ok(Some(output)) => output,
             Ok(None) => Output::Unavailable(Unavailable::GridUnavailable),
             Err(_) => Output::Unavailable(Unavailable::CaptureFailed),
+        };
+        // Grid cells can predate the pause, even when C and D are new. Exact
+        // equality proves the returned text came from fresh plain output.
+        if let Some(fresh) = fresh_text
+            && let Output::Available(text) = &output
+            && !text.chars().eq(fresh.chars().filter(|ch| *ch != '\r'))
+        {
+            return Output::Unavailable(Unavailable::Privacy);
         }
+        output
     }
 
     fn read(&self, term: &Terminal<'_, '_>, id: CommandId) -> Result<Option<String>> {

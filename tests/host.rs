@@ -1,4 +1,7 @@
 //! Boundary contracts for hosts that already own their PTY or remote transport.
+#[cfg(feature = "document")]
+#[path = "host/reconnect.rs"]
+mod reconnect;
 #[path = "host/stream.rs"]
 mod stream;
 use std::{

@@ -7,6 +7,14 @@
 //! snapshot fields. Save the returned cursor only after applying all updates.
 //! Reconnect with `attach`, then `sync` with the saved cursor. Input ownership
 //! never survives disconnect, and a cursor never grants input permission.
+//! JSON lines, including the newline and response envelope, are limited to 1 MiB.
+//! Oversized update batches fall back to full state. If full state cannot fit,
+//! `sync` fails with `response_too_large` and returns no cursor or partial state.
+//! The host admits 64 clients and 8 MiB of queued/in-flight request frames, with
+//! at most 16 queued requests per client. It closes overloaded connections.
+//! Idle connections have no deadline. Once a request starts, its line must finish
+//! within 60 seconds. Replies have a 5-second deadline, including cancellation
+//! receipts. Disconnect releases input ownership before waiting for reply delivery.
 
 use crate::{
     Client,
@@ -16,20 +24,27 @@ use crate::{
 use opcon::Surface;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
 use terminal_engine::{
     SessionId,
     attachment::{Attachment, AttachmentError, AttachmentRegistry, SyncCursor, WriterLease},
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::UnixStream,
-    sync::{Mutex, mpsc},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
+    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
 type Result<T, E = Failure> = std::result::Result<T, E>;
+
+const MAX_CLIENTS: usize = 64;
+const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const SUCCESS_FRAME_OVERHEAD: usize = b"{\"ok\":true,\"result\":}\n".len();
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BatchCall {
@@ -78,6 +93,30 @@ impl std::io::Write for CountBytes {
     }
 }
 
+fn fits_response(result: &impl Serialize) -> bool {
+    let mut counter = CountBytes(SUCCESS_FRAME_OVERHEAD);
+    serde_json::to_writer(&mut counter, result).expect("response JSON");
+    counter.0 <= local_socket::MAX_FRAME
+}
+
+fn response_frame(result: Result<Value>) -> Vec<u8> {
+    let mut value = match result {
+        Ok(result) => json!({"ok":true,"result":result}),
+        Err(error) => json!({"ok":false,"error":error}),
+    };
+    let mut counter = CountBytes(1); // The final newline is part of the frame limit.
+    serde_json::to_writer(&mut counter, &value).expect("JSON response");
+    if counter.0 > local_socket::MAX_FRAME {
+        value = json!({"ok":false,"error":failure(
+            "response_too_large",
+            "The response exceeds the 1 MiB JSON-line limit. The operation may have completed; do not retry mutations.",
+        )});
+    }
+    let mut frame = serde_json::to_vec(&value).expect("JSON response");
+    frame.push(b'\n');
+    frame
+}
+
 struct State {
     attachments: AttachmentRegistry<Value, Patch>,
 }
@@ -124,6 +163,27 @@ impl State {
                 .map_err(attachment_error)?;
         }
         Ok(())
+    }
+
+    fn sync(&self, attached: &Attachment, cursor: Option<SyncCursor>) -> Result<Value> {
+        let sync = self
+            .attachments
+            .sync(attached, cursor)
+            .map_err(attachment_error)?;
+        if fits_response(&sync) {
+            return Ok(serde_json::to_value(sync).expect("state sync JSON"));
+        }
+        let full = self
+            .attachments
+            .sync(attached, None)
+            .map_err(attachment_error)?;
+        if !fits_response(&full) {
+            return Err(failure(
+                "response_too_large",
+                "The full sync snapshot exceeds the 1 MiB JSON-line limit. No cursor or partial state was returned.",
+            ));
+        }
+        Ok(serde_json::to_value(full).expect("full state sync JSON"))
     }
 }
 
@@ -294,13 +354,7 @@ impl Host {
                     .call(Surface::Cli, "observe", json!({"session":id}), cancellation)
                     .await?;
                 state.publish(id, &snapshot)?;
-                return Ok(serde_json::to_value(
-                    state
-                        .attachments
-                        .sync(&attached.handle, argument.cursor)
-                        .map_err(attachment_error)?,
-                )
-                .expect("state sync JSON"));
+                return state.sync(&attached.handle, argument.cursor);
             }
             "observe" | "capture" | "wait" | "send" | "interact" | "resize" | "terminate" => {}
             _ => {
@@ -363,43 +417,121 @@ impl Host {
     }
 }
 
-async fn connection(host: Arc<Host>, stream: UnixStream, shutdown: CancellationToken) {
+struct RequestFrame {
+    frame: Vec<u8>,
+    _bytes: OwnedSemaphorePermit,
+}
+
+async fn read_requests(
+    mut reader: impl AsyncBufRead + Unpin,
+    sender: mpsc::Sender<RequestFrame>,
+    budget: Arc<Semaphore>,
+    disconnected: CancellationToken,
+    request_timeout: Duration,
+) {
+    loop {
+        // Keep idle clients connected; start the deadline only after the first byte.
+        let ready = tokio::select! {
+            _ = disconnected.cancelled() => break,
+            available = reader.fill_buf() => matches!(available, Ok(bytes) if !bytes.is_empty()),
+        };
+        if !ready {
+            break;
+        }
+        let frame = tokio::select! {
+            _ = disconnected.cancelled() => break,
+            frame = timeout(request_timeout, local_socket::read_frame(&mut reader)) => match frame {
+                Ok(Ok(Some(frame))) => frame,
+                _ => break,
+            },
+        };
+        // Never wait for queue space: keep reading through to EOF behind pending work.
+        let Ok(bytes) = budget.clone().try_acquire_many_owned(frame.len() as u32) else {
+            break;
+        };
+        if sender
+            .try_send(RequestFrame {
+                frame,
+                _bytes: bytes,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+    disconnected.cancel();
+}
+
+async fn write_reply(
+    host: &Host,
+    attached: &mut Option<Attached>,
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &[u8],
+    cancellation: &CancellationToken,
+    shutdown: &CancellationToken,
+    reply_timeout: Duration,
+) -> bool {
+    let write = timeout(reply_timeout, writer.write_all(frame));
+    tokio::pin!(write);
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return false,
+        _ = cancellation.cancelled() => {
+            // A peer may stop requests but still read its cancellation receipt.
+            // Revoke ownership now, without waiting for its receive buffer.
+            release(&mut *host.state.lock().await, attached);
+        }
+        result = &mut write => return matches!(result, Ok(Ok(()))),
+    }
+    // Resume the same write future: restarting write_all could duplicate a prefix.
+    tokio::select! {
+        _ = shutdown.cancelled() => false,
+        result = write => matches!(result, Ok(Ok(()))),
+    }
+}
+
+async fn connection(
+    host: Arc<Host>,
+    stream: UnixStream,
+    shutdown: CancellationToken,
+    budget: Arc<Semaphore>,
+    slot: OwnedSemaphorePermit,
+) {
     let cancellation = shutdown.child_token();
     let (reader, mut writer) = stream.into_split();
     let (sender, mut receiver) = mpsc::channel(16);
-    let disconnected = cancellation.clone();
-    let reader = tokio::spawn(async move {
-        let mut reader = BufReader::new(reader);
-        loop {
-            let frame = tokio::select! {
-                _ = disconnected.cancelled() => break,
-                frame = local_socket::read_frame(&mut reader) => match frame { Ok(Some(frame)) => frame, _ => break },
-            };
-            // Detect EOF even behind a pending wait; reject overloaded connections.
-            if sender.try_send(frame).is_err() {
-                break;
-            }
-        }
-        disconnected.cancel();
-    });
+    let reader = tokio::spawn(read_requests(
+        BufReader::new(reader),
+        sender,
+        budget,
+        cancellation.clone(),
+        REQUEST_TIMEOUT,
+    ));
     let mut attached = None;
     loop {
-        let frame = tokio::select! {
+        let RequestFrame { frame, _bytes } = tokio::select! {
             biased;
             _ = cancellation.cancelled() => break,
             frame = receiver.recv() => match frame { Some(frame) => frame, None => break },
         };
-        let result = match serde_json::from_slice::<BatchCall>(&frame) {
+        let call = serde_json::from_slice::<BatchCall>(&frame);
+        drop(frame);
+        let result = match call {
             Ok(call) => host.call(&mut attached, call, cancellation.clone()).await,
             Err(error) => Err(failure("invalid_input", error)),
         };
-        let value = match result {
-            Ok(result) => json!({"ok":true,"result":result}),
-            Err(error) => json!({"ok":false,"error":error}),
-        };
-        let mut frame = serde_json::to_vec(&value).expect("JSON response");
-        frame.push(b'\n');
-        if tokio::select! { _ = shutdown.cancelled() => true, result = writer.write_all(&frame) => result.is_err() }
+        drop(_bytes);
+        let frame = response_frame(result);
+        if !write_reply(
+            &host,
+            &mut attached,
+            &mut writer,
+            &frame,
+            &cancellation,
+            &shutdown,
+            REPLY_TIMEOUT,
+        )
+        .await
         {
             break;
         }
@@ -408,6 +540,9 @@ async fn connection(host: Arc<Host>, stream: UnixStream, shutdown: CancellationT
     reader.abort();
     let _ = reader.await;
     release(&mut *host.state.lock().await, &mut attached);
+    drop(receiver);
+    // Return admission before closing the reply side, so EOF permits reconnection.
+    drop(slot);
 }
 
 pub async fn serve(
@@ -421,15 +556,19 @@ pub async fn serve(
         state: Mutex::new(State::default()),
     });
     let mut clients = JoinSet::new();
+    let budget = Arc::new(Semaphore::new(MAX_QUEUED_BYTES));
+    let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     println!("{}", json!({"ready":true,"socket":path}));
     let result = loop {
         tokio::select! {
+            biased;
             _ = cancellation.cancelled() => break Ok(()),
             result = clients.join_next(), if !clients.is_empty() => { let _ = result; }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     if local_socket::check_peer(&stream).is_err() { continue; }
-                    clients.spawn(connection(host.clone(), stream, cancellation.clone()));
+                    let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
+                    clients.spawn(connection(host.clone(), stream, cancellation.clone(), budget.clone(), slot));
                 }
                 Err(error) => break Err(error),
             },
@@ -441,3 +580,6 @@ pub async fn serve(
     drop(host); // The last Client joins the owner and cleans up all owned PTY children.
     result.map_err(Into::into)
 }
+
+#[cfg(test)]
+mod tests;

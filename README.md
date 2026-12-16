@@ -571,6 +571,17 @@ screen changes overwrite it. This is separate from searching the current grid.
 Use `document::Options` to bound command count, retained bytes and individual
 outputs. Missing evidence is not empty output. Treat exports as sensitive:
 output can contain echoed secrets, and optional screen snapshots include scrollback.
+`Document::search` returns a lazy iterator. Use `.take(n)` to limit results.
+When importing a recording, inspect `document.gaps()`. `started_mid_command`
+means the recording missed a command's start. `initial_state_unknown` means
+the recording lacks the evidence needed to tell.
+
+Call `session.set_document_capture(false)` before private output. This withholds
+the whole active command. After `set_document_capture(true)`, the document
+accepts only output it can verify against fresh plain text. Cursor motion or
+formatting can make output unavailable. Screen snapshots stay off for the rest
+of that document. A pause does not erase older entries, hide the live grid,
+or pause a separate recording.
 
 With `session`, keep an `attachment::AttachmentRegistry` beside the host's
 scheduler. Disconnect clients without dropping their sessions. Authorize a
@@ -578,6 +589,9 @@ client before issuing a writer lease. Validate the lease on every input event.
 Use a separate `interaction::InteractionController` for each client and target.
 Views are read-only. The host decides whether to open a link or access a
 clipboard and delivers drag deadlines from `next_deadline()`.
+After each writer change, send a new `Focus(true)` event before input.
+If bracketed paste mode changes before approval, `DecidePaste` returns
+`ReviewPaste` with a new token instead of sending bytes. Review it again.
 
 ```rust
 # #[cfg(feature = "document")] {
@@ -599,7 +613,7 @@ clients.disconnect(&first)?;
 // The host keeps processing output even while no frontend is connected.
 session.feed(b"\x1b]133;C\x07ready\x1b]133;D;0\x07\x1b[2J")?;
 let history = session.stop_document().unwrap();
-let hit = history.search("ready").remove(0);
+let hit = history.search("ready").next().unwrap();
 let output = history.resolve(hit.reference).unwrap();
 clients.publish(id, output.to_owned(), output.to_owned())?;
 let second = clients.attach(id)?;
@@ -620,6 +634,17 @@ when present, then replace the fields in `delta.set`. A full response replaces a
 A stale cursor can require a full response and never grants input ownership.
 Use `claim` on the new connection before sending input. Reconnection requires
 the host to remain alive; it does not resurrect a terminated process.
+
+The socket limits each request and response to 1 MiB. If the updates do not
+fit, `sync` returns full state. If that also exceeds the limit, it returns
+`response_too_large` without a cursor. Keep the previous cursor on error.
+An oversized response does not undo an operation. Never retry uncertain input.
+
+The host admits 64 clients and queues up to 16 requests per client.
+Queued and active requests share an 8 MiB byte budget. Idle connections have
+no deadline. After the first byte, a client has 60 seconds to finish a line.
+The host allows 5 seconds to write a reply. Overload or timeout closes the
+connection, not the session.
 
 ### Optional interfaces
 

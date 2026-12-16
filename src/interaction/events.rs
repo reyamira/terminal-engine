@@ -87,6 +87,7 @@ pub enum InteractionEvent {
         bytes: Vec<u8>,
     },
     /// A host decision after examining `ReviewPaste`; never inferred from output.
+    /// If bracketed mode changed, approval returns `ReviewPaste` with a fresh token instead.
     DecidePaste {
         token: PasteToken,
         accept: bool,

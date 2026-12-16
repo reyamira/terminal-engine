@@ -42,13 +42,13 @@ fn same_feed_completion_freezes_outputs_and_screens_before_rewrites() -> Result<
         .expect("native screen snapshot");
     assert!(first.read("screen", "plain")?.contains("first"));
     assert!(!first.read("screen", "plain")?.contains("second"));
-    assert_eq!(document.search("second")[0].range, 0..6);
+    assert_eq!(document.search("second").next().unwrap().range, 0..6);
     assert_eq!(
-        document.resolve(document.search("first")[0].reference),
+        document.resolve(document.search("first").next().unwrap().reference),
         Some("first")
     );
-    assert!(document.search("").is_empty());
-    assert!(document.search("First").is_empty());
+    assert!(document.search("").next().is_none());
+    assert!(document.search("First").next().is_none());
     Ok(())
 }
 
@@ -78,7 +78,7 @@ fn bounded_retention_drops_old_refs_and_distinguishes_oversize_from_empty() -> R
         Output::Unavailable(Unavailable::Capacity)
     );
     assert_eq!(entries[1].output.text(), Some(""));
-    assert!(document.search("abc").is_empty());
+    assert!(document.search("abc").next().is_none());
     assert_eq!(document.gaps().evicted_commands, 2);
     let reference = entries[1].reference;
     document.clear();
@@ -107,7 +107,7 @@ fn privacy_taints_whole_command_and_prevents_later_screen_disclosure() -> Result
     ));
     assert_eq!(entries[1].output.text(), Some("public"));
     assert!(!String::from_utf8(document.to_json()?)?.contains("secret"));
-    assert!(document.search("secret").is_empty());
+    assert!(document.search("secret").next().is_none());
     Ok(())
 }
 
@@ -156,7 +156,7 @@ fn real_recording_replay_keeps_stream_order_and_unicode_literal_ranges() -> Resu
     assert_eq!(entries[1].output.text(), Some("last"));
     let hits = document.search("héllo");
     assert_eq!(
-        hits.iter().map(|hit| hit.range.clone()).collect::<Vec<_>>(),
+        hits.map(|hit| hit.range).collect::<Vec<_>>(),
         vec![0..6, 7..13]
     );
     assert!(
@@ -222,5 +222,176 @@ fn recording_document_rejects_invalid_recording_before_replay() -> Result<()> {
     assert!(
         Document::from_recording(&invalid, SessionOptions::default(), Options::default()).is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn resumed_capture_never_uses_private_cells_as_new_output() -> Result<()> {
+    for chunk_size in [1, 3, usize::MAX] {
+        for (private, output) in [
+            (
+                b"secret".as_slice(),
+                b"\r\x1b]133;C\x07\x1b[6C\x1b]133;D\x07".as_slice(),
+            ),
+            (
+                b"\x1b[3;1Hsecret\x1b[1;1H",
+                b"\x1b]133;C\x07\x1b[3;1H\x1b[6C\x1b]133;D\x07",
+            ),
+            (b"secret", b"\r\x1b]133;C\x07x\x1b[5C\x1b]133;D\x07"),
+            (
+                b"\x1b[2;1Hsecret\x1b[1;1H",
+                b"\x1b]133;C\x07\x1b[M\x1b[6C\x1b]133;D\x07",
+            ),
+            (b"[3C", b"\r\x1b]133;C\x07\x1b]0;title\x1b[3C\x1b]133;D\x07"),
+        ] {
+            let mut session = session(Options::default())?;
+            session.set_document_capture(false);
+            session.feed(private)?;
+            session.set_document_capture(true);
+            for chunk in output.chunks(chunk_size.min(output.len())) {
+                session.feed(chunk)?;
+            }
+            let document = session.stop_document().unwrap();
+            assert_eq!(
+                document.commands().next().unwrap().output,
+                Output::Unavailable(Unavailable::Privacy)
+            );
+            assert!(document.search("secret").next().is_none());
+            assert!(!String::from_utf8(document.to_json()?)?.contains("secret"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resumed_plain_output_survives_fragmented_markers_utf8_and_crlf() -> Result<()> {
+    for chunk_size in [1, 2, usize::MAX] {
+        for protocol in [133, 633] {
+            let mut session = session(Options::default())?;
+            session.set_document_capture(false);
+            session.feed(b"secret")?;
+            session.set_document_capture(true);
+            let output =
+                format!("\r\n\x1b]{protocol};C\x1b\\héllo\r\nworld\x1b]{protocol};D;0\x1b\\");
+            for chunk in output.as_bytes().chunks(chunk_size.min(output.len())) {
+                session.feed(chunk)?;
+            }
+            let document = session.stop_document().unwrap();
+            assert_eq!(
+                document.commands().next().unwrap().output.text(),
+                Some("héllo\nworld")
+            );
+            assert!(!String::from_utf8(document.to_json()?)?.contains("secret"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resumed_evidence_obeys_output_capacity() -> Result<()> {
+    let mut session = session(Options {
+        max_output_bytes: 3,
+        ..Options::default()
+    })?;
+    session.set_document_capture(false);
+    session.feed(b"secret")?;
+    session.set_document_capture(true);
+    session.feed(b"\r\n\x1b]133;C\x07four\x1b]133;D\x07")?;
+    assert_eq!(
+        session
+            .stop_document()
+            .unwrap()
+            .commands()
+            .next()
+            .unwrap()
+            .output,
+        Output::Unavailable(Unavailable::Capacity)
+    );
+    Ok(())
+}
+
+#[test]
+fn recording_mid_command_preserves_gap_through_completion_or_exit() -> Result<()> {
+    for (protocol, exit) in [(133, false), (633, false), (133, true), (633, true)] {
+        let mut source = Session::replay(SessionOptions::default())?;
+        source.feed(format!("\x1b]{protocol};C\x07before").as_bytes())?;
+        source.start_recording(crate::recording::Options::default())?;
+        if exit {
+            source
+                .document_effects()
+                .borrow_mut()
+                .recording
+                .as_mut()
+                .unwrap()
+                .exited(7);
+        } else {
+            source.feed(format!("after\x1b]{protocol};D;0\x07").as_bytes())?;
+        }
+        let recording = source.stop_recording().unwrap();
+        let document =
+            Document::from_recording(&recording, SessionOptions::default(), Options::default())?;
+        assert!(document.gaps().started_mid_command);
+        assert!(!document.gaps().initial_state_unknown);
+        let command = document.commands().next().unwrap();
+        assert_eq!(
+            command.boundary,
+            if exit {
+                Boundary::ProcessExit
+            } else {
+                Boundary::Completed
+            }
+        );
+        assert_eq!(
+            command.output,
+            Output::Unavailable(Unavailable::MissingStart)
+        );
+        assert_eq!(document.commands().len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_recording_checkpoint_reports_unknown_initial_command_state() -> Result<()> {
+    let mut source = Session::replay(SessionOptions::default())?;
+    source.feed(b"\x1b]133;C\x07before")?;
+    source.start_recording(crate::recording::Options::default())?;
+    source.feed(b"after\x1b]133;D\x07")?;
+    let recording = source.stop_recording().unwrap();
+    for without_continuation in [false, true] {
+        let mut wire: serde_json::Value = serde_json::from_slice(&recording.to_json()?)?;
+        let checkpoint = wire["checkpoints"][0].as_object_mut().unwrap();
+        if without_continuation {
+            checkpoint.remove("continuation");
+        } else {
+            checkpoint
+                .get_mut("continuation")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("shell");
+        }
+        let recording = crate::recording::Recording::from_json(&serde_json::to_vec(&wire)?)?;
+        let document =
+            Document::from_recording(&recording, SessionOptions::default(), Options::default())?;
+        assert!(document.gaps().initial_state_unknown);
+        assert_eq!(
+            document.commands().next().unwrap().output,
+            Output::Unavailable(Unavailable::MissingStart)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_return_after_output_is_not_an_empty_document_command() -> Result<()> {
+    let mut session = session(Options::default())?;
+    session.feed(b"\x1b]133;C\x07hello\r\x1b]133;D\x07\x1b]133;C\x07\r\x1b]133;D\x07")?;
+    let document = session.stop_document().unwrap();
+    let mut commands = document.commands();
+    assert_eq!(
+        commands.next().unwrap().output,
+        Output::Unavailable(Unavailable::GridUnavailable)
+    );
+    assert_eq!(commands.next().unwrap().output.text(), Some(""));
     Ok(())
 }

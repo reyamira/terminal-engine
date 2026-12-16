@@ -47,6 +47,7 @@ pub struct View {
     // Tracked references and the review search must drop before their replica.
     review: Option<review::ReviewState>,
     gesture: Option<libghostty_vt::selection::gesture::Gesture<'static>>,
+    gesture_owner: Option<SessionId>,
     gesture_options: crate::GestureOptions,
     replica: Rc<RefCell<Replica>>,
     subscriptions: Weak<RefCell<Vec<Weak<RefCell<Replica>>>>>,
@@ -84,6 +85,7 @@ impl View {
             source: session.id(),
             review: None,
             gesture: None,
+            gesture_owner: None,
             gesture_options: crate::GestureOptions::default(),
             replica,
             subscriptions,

@@ -22,6 +22,16 @@ impl Document {
             None => Session::restore(checkpoint.snapshot(), session_options)?,
         };
         session.start_document(options)?;
+        session
+            .document_effects()
+            .borrow_mut()
+            .document
+            .as_mut()
+            .unwrap()
+            .gaps
+            .initial_state_unknown = checkpoint
+            .continuation()
+            .is_none_or(|continuation| !continuation.has_command_state());
         for event in &recording.events()[checkpoint.event_index()..] {
             use crate::recording::Event;
             match &event.kind {
@@ -69,8 +79,8 @@ impl Session {
     }
 
     /// A host-only privacy control. Terminal output cannot enable capture.
-    /// A privacy pause also disables later snapshots in this document: retained
-    /// screen cells could otherwise disclose output from the private interval.
+    /// A pause disables later snapshots in this document. Resumed output requires
+    /// fresh plain UTF-8 text; cursor edits cannot expose retained private cells.
     /// This changes future capture only; take and clear the document to remove old data.
     pub fn set_document_capture(&mut self, capture: bool) {
         let mut effects = self.document_effects().borrow_mut();
@@ -91,10 +101,15 @@ impl Session {
             }
             document.capture = capture;
         }
+        if !capture {
+            effects.output_marks.clear_document_output();
+        }
     }
 
     /// Stop capture and transfer its immutable history without changing the grid.
     pub fn stop_document(&mut self) -> Option<Document> {
-        self.document_effects().borrow_mut().document.take()
+        let mut effects = self.document_effects().borrow_mut();
+        effects.output_marks.clear_document_output();
+        effects.document.take()
     }
 }
