@@ -25,16 +25,14 @@ impl Session {
 
     pub fn select(&mut self, request: SelectionInput) -> Result<String> {
         inspection::select(&self.terminal, self.columns, self.rows, request)?;
-        self.force_frame = true;
-        self.changed();
+        self.force_changed();
         self.refresh()?;
         self.selection_text()
     }
 
     pub fn clear_selection(&mut self) -> Result<()> {
         inspection::clear_selection(&self.terminal)?;
-        self.force_frame = true;
-        self.changed();
+        self.force_changed();
         self.refresh()?;
         Ok(())
     }

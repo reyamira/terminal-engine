@@ -130,8 +130,7 @@ impl Session {
     pub(crate) fn release_render_sync(&mut self) -> Result<()> {
         self.terminal
             .set_mode(libghostty_vt::mode::Mode::SYNC_OUTPUT, false)?;
-        self.force_frame = true;
-        self.changed();
+        self.force_changed();
         self.refresh()?;
         Ok(())
     }
@@ -159,8 +158,7 @@ impl Session {
         }
         self.check_reply()?;
         crate::accessibility::set_native_selection(&self.terminal, selection)?;
-        self.force_frame = true;
-        self.changed();
+        self.force_changed();
         self.refresh()?;
         Ok(())
     }
@@ -210,6 +208,11 @@ impl Session {
         {
             self.gpu_activity = self.gpu_activity.wrapping_add(1);
         }
+    }
+
+    fn force_changed(&mut self) {
+        self.force_frame = true;
+        self.changed();
     }
 
     fn refresh(&mut self) -> Result<bool> {

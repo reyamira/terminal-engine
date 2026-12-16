@@ -22,6 +22,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "pty")]
+pub(super) struct OutputTurn {
+    remaining: usize,
+}
+
+#[cfg(feature = "pty")]
+impl OutputTurn {
+    pub(super) fn has_remaining(&self) -> bool {
+        self.remaining != 0
+    }
+
+    pub(super) fn consume(&mut self, session: &mut Session) -> Result<bool> {
+        if !self.has_remaining() {
+            return Ok(false);
+        }
+        let count = session.consume_output()?;
+        self.remaining = self.remaining.saturating_sub(count);
+        Ok(count != 0)
+    }
+}
+
 impl Session {
     /// Restore source geometry and VT state under the caller's current policy.
     /// Native restore evicts older images when the chosen budget cannot hold them.
@@ -170,6 +191,13 @@ impl Session {
         self.pty.as_ref().map_or(0, pty::Pty::begin_output)
     }
 
+    #[cfg(feature = "pty")]
+    pub(super) fn begin_output_turn(&self) -> OutputTurn {
+        OutputTurn {
+            remaining: self.begin_tick(),
+        }
+    }
+
     pub fn pending_output_bytes(&self) -> usize {
         #[cfg(feature = "pty")]
         if let Some(pty) = &self.pty {
@@ -224,13 +252,8 @@ impl Session {
     pub fn tick(&mut self) -> Result<bool> {
         #[cfg(feature = "pty")]
         {
-            let mut remaining = self.begin_tick();
-            while remaining != 0 {
-                let count = self.consume_output()?;
-                if count == 0 {
-                    break;
-                }
-                remaining = remaining.saturating_sub(count);
+            let mut turn = self.begin_output_turn();
+            while turn.consume(self)? {
                 if self
                     .next_deadline()
                     .is_some_and(|due| due <= Instant::now())

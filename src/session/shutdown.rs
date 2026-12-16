@@ -78,13 +78,11 @@ impl Session {
             // Subscribe before checking state, so output and exit cannot lose an edge.
             let generation = self.pty.as_ref().unwrap().activity_generation();
             self.service_shutdown()?;
-            let mut remaining = self.begin_tick();
-            while remaining != 0 && Instant::now() < deadline {
-                let count = self.consume_output()?;
-                if count == 0 {
+            let mut turn = self.begin_output_turn();
+            while turn.has_remaining() && Instant::now() < deadline {
+                if !turn.consume(self)? {
                     break;
                 }
-                remaining = remaining.saturating_sub(count);
                 self.service_shutdown()?;
             }
             self.finish_tick()?;

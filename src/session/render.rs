@@ -48,14 +48,8 @@ impl Session {
         #[cfg(feature = "pty")]
         {
             // The sealed tail prevents later arrivals from extending this barrier.
-            let mut remaining = self.begin_tick();
-            while remaining != 0 {
-                let count = self.consume_output()?;
-                if count == 0 {
-                    break;
-                }
-                remaining = remaining.saturating_sub(count);
-            }
+            let mut turn = self.begin_output_turn();
+            while turn.consume(self)? {}
         }
         let live = self.is_alive();
         let resize_transport = |size: PtySize| -> io::Result<()> {
@@ -100,8 +94,7 @@ impl Session {
         self.views.resize(columns, rows, cell_width, cell_height);
         #[cfg(feature = "recording")]
         self.record_change(|recorder| recorder.resize(size));
-        self.force_frame = true;
-        self.changed();
+        self.force_changed();
         self.refresh()?;
         self.check_reply()
     }
@@ -114,8 +107,7 @@ impl Session {
         let previous = vt::color_scheme(&self.terminal);
         vt::apply_theme(&mut self.terminal, theme)?;
         self.views.set_theme(theme);
-        self.force_frame = true;
-        self.changed();
+        self.force_changed();
         self.refresh()?;
         let scheme = vt::color_scheme(&self.terminal);
         if self.is_alive()

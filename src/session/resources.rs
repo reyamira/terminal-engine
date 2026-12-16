@@ -145,8 +145,7 @@ impl Session {
         if let Some(pty) = &self.pty {
             pty.set_output_max_bytes(limits.output_buffer_bytes);
         }
-        self.force_frame = true;
-        self.changed();
+        self.force_changed();
         self.refresh()?;
         Ok(())
     }

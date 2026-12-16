@@ -150,8 +150,7 @@ impl Session {
             }
         };
         self.terminal.set_selection(selection)?;
-        self.force_frame = true;
-        self.changed();
+        self.force_changed();
         self.refresh()?;
         self.selection_text()
     }
