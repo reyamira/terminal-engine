@@ -395,7 +395,7 @@ mod tests {
         assert!(scene.rows[1].cursor.is_none());
         assert_eq!(scene.rows[1].text[0].x, 20.0);
         assert_eq!(scene.rows[1].text[0].width, 30.0);
-        assert!(!scene.rows[1].decorations.is_empty());
+        assert!(!scene.rows[1].underlines.is_empty());
         scene
             .update(super::super::Source::Session(&mut session))
             .unwrap();

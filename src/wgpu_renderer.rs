@@ -600,7 +600,12 @@ impl GpuRenderer {
                 Self::append_rectangle(&mut self.vertices, cursor, width, height, pad);
             }
         }
-        let background_end = self.vertices.len() as u32;
+        for &y in &self.scene.dirty {
+            for rect in &self.scene.rows[y].underlines {
+                Self::append_rectangle(&mut self.vertices, rect, width, height, pad);
+            }
+        }
+        let underline_end = self.vertices.len() as u32;
         for &y in &self.scene.dirty {
             for rect in &self.scene.rows[y].decorations {
                 Self::append_rectangle(&mut self.vertices, rect, width, height, pad);
@@ -656,13 +661,13 @@ impl GpuRenderer {
             let mut pass = self.row_pass(encoder);
             pass.set_pipeline(rectangles);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.draw(start..background_end, 0..1);
+            pass.draw(start..underline_end, 0..1);
             self.text_renderer
                 .render(atlas, &self.viewport, &mut pass)
                 .map_err(gpu_error)?;
             pass.set_pipeline(rectangles);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.draw(background_end..decoration_end, 0..1);
+            pass.draw(underline_end..decoration_end, 0..1);
         }
         self.encode_native_images(encoder, images::Layer::AboveText)?;
         self.resolve_paint(encoder);

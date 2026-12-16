@@ -29,6 +29,7 @@ pub(crate) struct Text {
 #[derive(Default)]
 pub(crate) struct Row {
     pub backgrounds: Vec<Rectangle>,
+    pub underlines: Vec<Rectangle>,
     pub decorations: Vec<Rectangle>,
     pub text: Vec<Text>,
     pub cursor: Option<Rectangle>,
@@ -265,6 +266,7 @@ impl Scene {
             for &y in &self.dirty {
                 let row = &mut self.rows[y];
                 row.backgrounds.clear();
+                row.underlines.clear();
                 row.decorations.clear();
                 row.text.clear();
                 row.cursor = None;
@@ -450,7 +452,11 @@ fn build_row(
                     };
                     if geometry_error.is_none() {
                         geometry_error = push_rectangle(
-                            &mut row.decorations,
+                            if underline {
+                                &mut row.underlines
+                            } else {
+                                &mut row.decorations
+                            },
                             Rectangle {
                                 x: x + dx as f32,
                                 y: cy + dy as f32,

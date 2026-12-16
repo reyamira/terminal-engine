@@ -135,3 +135,63 @@ fn scene_work_budget_rejects_input_before_populating_rows() {
     assert!(scene.rows.is_empty());
     assert!(!scene.initialized);
 }
+
+#[cfg(feature = "render-cpu")]
+#[test]
+fn overlapping_sprite_covers_underline_without_hiding_other_decorations() {
+    let options = RenderOptions {
+        padding: 0,
+        show_cursor: false,
+        ..Default::default()
+    };
+    let cell_width = options.cell_width;
+    let renderer = crate::headless::Renderer::new(options).unwrap();
+    let mut frame = Frame {
+        columns: 2,
+        rows: 1,
+        lines: vec![FrameRow {
+            viewport_y: 0,
+            cells: ["█", " "]
+                .into_iter()
+                .map(|text| FrameCell {
+                    text: text.into(),
+                    width: 1,
+                    fg: 0x00ff00,
+                    underline_color: Some(0xff0000),
+                    strikethrough: true,
+                    overline: true,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for underline in ["single", "double", "curly", "dotted", "dashed"] {
+        for cell in &mut frame.lines[0].cells {
+            cell.underline = underline;
+        }
+        let image = renderer.render_frame(&frame).unwrap();
+        let stride = image.width() as usize * 4;
+        let cell_bytes = cell_width as usize * 4;
+        let mut visible_underline = false;
+        for row in image.rgba().chunks_exact(stride) {
+            assert!(
+                row[..cell_bytes]
+                    .chunks_exact(4)
+                    .all(|pixel| pixel == [0, 255, 0, 255]),
+                "{underline} must not cover the full-block glyph"
+            );
+            visible_underline |= row[cell_bytes..].chunks_exact(4).any(|pixel| pixel[0] > 0);
+        }
+        assert!(
+            visible_underline,
+            "{underline} must remain visible in a blank cell"
+        );
+        assert_eq!(
+            &image.rgba()[cell_bytes..cell_bytes + 4],
+            &[0, 255, 0, 255],
+            "overline must retain its foreground order"
+        );
+    }
+}

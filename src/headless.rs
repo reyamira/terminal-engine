@@ -295,6 +295,7 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
         if let Some(cursor) = &row.cursor {
             rectangles(pixmap, std::slice::from_ref(cursor), options.padding);
         }
+        rectangles(pixmap, &row.underlines, options.padding);
         let data = pixmap.data_mut();
         for text in &row.text {
             let foreground_luminance = crate::render_core::appearance::luminance(text.color)

@@ -24,7 +24,7 @@ Host background images and trusted WGSL postprocessing also have source implemen
 
 The GPU image path uploads native image resources and draws placements on the GPU. It no longer CPU-composites Kitty viewport layers. [P23]
 
-These mechanisms do not establish complete native parity. Font output, decoration order, defaults, host integration, and runtime behavior still require profile-specific acceptance.
+These mechanisms do not establish complete native parity. Font output, decoration geometry, defaults, host integration, and runtime behavior still require profile-specific acceptance.
 
 Batch, damage, managed visibility, and resource accounting complement these display features. None establishes platform support or performance results. [P7–P9, P15]
 
@@ -34,7 +34,7 @@ Batch, damage, managed visibility, and resource accounting complement these disp
 | P0 gate | Live session/view search overlays now exist. Detached frames still carry no native search state. | Check ordinary/active matches, selection precedence, screen changes, and observer isolation. [P17] |
 | P0 gate | Cursor deadlines and mode-2026 holds now exist. | Check timeout release, activity resets, hidden-source service, and first-frame behavior without stopping input. [P18, P19] |
 | P1 gate | `Appearance` exposes opacity, contrast, faint alpha, and cell-relative highlight colors. | Check transparent output, explicit backgrounds, decorations, and fallback normalization. [P20] |
-| P1 | Font engines, decoration layering, and selection defaults still differ. | Review matched-font fixtures and approve each required difference. [P2, P4, P20] |
+| P1 | Font engines, decoration geometry, and selection defaults still differ. | Review matched-font fixtures and approve each required difference. [P2, P4, P20] |
 | P1 gate | Kitty placements now use per-resource GPU textures and destination snapshots. | Check ordering, cropping, image generations, alpha, and retained output; measure costs separately. [P23] |
 | P1 | Device-loss reporting requires callback installation or forwarding. | Reject stale resources; restore content and reapply host renderer controls on a fresh device. [P4, P10] |
 | P1 gate | WGSL effects and host background images now exist. | Keep inputs trusted; check effect chains, alpha, full damage, and background ordering. [P21, P22] |
@@ -91,8 +91,8 @@ These are separate contracts. Opaque fixtures cannot prove transparent compositi
 | Emoji and color glyphs | Implemented color-raster path; coverage unverified | Portable accepts Swash color rasters. Font fallback and raster differences remain. [P4] |
 | Subpixel raster input | Missing | Portable explicitly returns `Unsupported` for `SwashContent::SubpixelMask`. Native equivalence was not established. [P4] |
 | Blocks, box drawing, braille and terminal sprites | Implemented supported sprite set | Portable uses the maintained `qwertty-term-sprite` geometry, not a font for supported single scalars. Combining text stays with shaping. [P6] |
-| Single/double/curly/dotted/dashed underline | Implemented; geometry and layering partial | Portable uses sprite metrics and draws decorations after text. Native puts underline geometry before text to protect descenders. [P2, P6, U1] |
-| Underline color, strike, overline | Implemented alpha/contrast controls; exact parity unverified | Portable resolves explicit underline colors, faint alpha, and contrast. Font metrics and draw ordering still differ. [P2, P20, U1] |
+| Single/double/curly/dotted/dashed underline | Implemented ordering; exact geometry parity unverified | Portable CPU and GPU paint underlines before font and sprite glyphs, like native. Strike, overline, and foreground cursor geometry retain their later order. [P1, P2, P6, U1] |
+| Underline color, strike, overline | Implemented alpha/contrast controls; exact parity unverified | Portable resolves explicit underline colors, faint alpha, and contrast. Font metrics and rasterization still differ. [P2, P20, U1] |
 | Selection range and text extraction | Implemented, shared | Native gestures and terminal selections remain independent of renderer choice. [P14] |
 | Selection paint | Implemented configurable colors; defaults remain partial | `Appearance` supports RGB and cell-relative colors. Unset portable selection colors retain `RenderOptions` defaults, unlike native theme-derived defaults. [P2, P20, N2, U1] |
 | Search and selected-match paint | Implemented for sessions/views; absent for detached frames | Portable reads native search state, clips viewport ranges, includes wide tails, and dirties old/new highlight rows. Selection takes precedence. [P17, P20] |
