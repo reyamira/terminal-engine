@@ -1,6 +1,6 @@
 [package]
 name = "terminal-engine-bindings"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 description = "UniFFI bindings for terminal-engine"
@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
-terminal-engine = { path = "../..", version = "=0.1.1", features = ["automation"] }
+terminal-engine = { path = "../..", version = "=0.1.2", features = ["automation"] }
 uniffi = { version = "0.30", default-features = false }
 thiserror = "2"
 serde_json = "1"

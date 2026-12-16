@@ -1,6 +1,6 @@
 [package]
 name = "terminal-engine-operations"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -36,7 +36,7 @@ name = "persistent"
 required-features = ["cli", "persistent"]
 
 [dependencies]
-terminal-engine = { path = "../..", version = "=0.1.1", default-features = false, features = ["automation", "schema", "pty"] }
+terminal-engine = { path = "../..", version = "=0.1.2", default-features = false, features = ["automation", "schema", "pty"] }
 opcon = { version = "=0.4.0", default-features = false }
 rmcp = { version = "3.14", optional = true, default-features = false, features = ["server", "transport-io"] }
 clap = { version = "4.5", optional = true }

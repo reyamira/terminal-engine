@@ -30,7 +30,7 @@ checks. They exercise engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
-All seven workspace packages use `0.1.1`, with exact local dependency versions.
+All seven workspace packages use `0.1.2`, with exact local dependency versions.
 Six packages support registry publication. The UniFFI host remains source-only.
 
 Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
