@@ -12,7 +12,7 @@ use journal::Journal;
 use lru::LruCache;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroUsize,
     process::Command,
     rc::Rc,
@@ -49,14 +49,20 @@ struct Call {
     connection: Uuid,
     peer: EndpointId,
     access: Access,
-    request: Request,
+    request: HostRequest,
     expected: Option<Attachment>,
     reply: oneshot::Sender<Result<Reply>>,
+}
+
+enum HostRequest {
+    Remote(Request),
+    ValidateArtifact(Attachment),
 }
 
 enum Reply {
     Response(Response),
     Pending(Attachment),
+    Artifact(Attachment, oneshot::Receiver<Result<Response>>),
 }
 
 struct Disconnect {
@@ -84,8 +90,8 @@ struct HostOwner {
     // Only recent receipt evidence is retained. Never retain raw keystrokes.
     ledger: LruCache<InputKey, InputRecord>,
     fingerprint_key: [u8; 32],
-    artifacts: artifacts::Store,
-    recordings: HashMap<SessionId, artifacts::RecordingExport>,
+    artifacts: artifacts::Worker,
+    recordings: HashSet<SessionId>,
     controls: Arc<Mutex<Vec<Disconnect>>>,
     changed: watch::Sender<()>,
 }
@@ -114,8 +120,8 @@ impl Host {
                 cells: HashMap::new(),
                 ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
                 fingerprint_key: crate::SecretKey::generate().to_bytes(),
-                artifacts: artifacts::Store::default(),
-                recordings: HashMap::new(),
+                artifacts: artifacts::Worker::default(),
+                recordings: HashSet::new(),
                 controls: owner_controls,
                 changed: owner_changed,
             };
@@ -186,17 +192,18 @@ impl Host {
                         connection,
                         peer,
                         access,
-                        if visible_only {
+                        HostRequest::Remote(if visible_only {
                             Request::ViewWatch { since }
                         } else {
                             Request::Watch { since }
-                        },
+                        }),
                         expected,
                     )
                     .await?
                 {
                     Reply::Response(response) => return Ok(response),
                     Reply::Pending(handle) => expected = Some(handle),
+                    Reply::Artifact(..) => unreachable!("watch cannot start artifact work"),
                 }
                 changed
                     .changed()
@@ -204,9 +211,27 @@ impl Host {
                     .map_err(|error| Error::Disconnected(error.to_string()))?;
             }
         }
-        match self.ask(connection, peer, access, request, None).await? {
+        match self
+            .ask(connection, peer, access, HostRequest::Remote(request), None)
+            .await?
+        {
             Reply::Response(response) => Ok(response),
             Reply::Pending(_) => unreachable!("only watch can wait"),
+            Reply::Artifact(handle, receive) => {
+                let result = receive
+                    .await
+                    .map_err(|error| Error::Disconnected(error.to_string()))?;
+                // Revoke in-flight results when the attachment changes or disconnects.
+                self.ask(
+                    connection,
+                    peer,
+                    access,
+                    HostRequest::ValidateArtifact(handle),
+                    None,
+                )
+                .await?;
+                result
+            }
         }
     }
 
@@ -215,7 +240,7 @@ impl Host {
         connection: Uuid,
         peer: EndpointId,
         access: Access,
-        request: Request,
+        request: HostRequest,
         expected: Option<Attachment>,
     ) -> Result<Reply> {
         let (reply, receive) = oneshot::channel();
@@ -291,7 +316,19 @@ impl HostOwner {
 
     fn dispatch(&mut self, call: &mut Call) -> Result<Reply> {
         let connection = call.connection;
-        match &call.request {
+        let request = match &mut call.request {
+            HostRequest::ValidateArtifact(expected) => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                if self.attached(connection)? != *expected {
+                    return Err(invalid("attachment changed during artifact work"));
+                }
+                return Ok(Reply::Response(Response::Ok));
+            }
+            HostRequest::Remote(request) => request,
+        };
+        match &*request {
             Request::List => {
                 return Ok(Reply::Response(Response::Sessions(
                     self.attachments.sessions().collect(),
@@ -331,11 +368,8 @@ impl HostOwner {
         }
         let handle = self.attached(connection)?;
         let session = handle.session_id();
-        let visible_only = matches!(
-            &call.request,
-            Request::View { .. } | Request::ViewWatch { .. }
-        );
-        let response = match &mut call.request {
+        let visible_only = matches!(&*request, Request::View { .. } | Request::ViewWatch { .. });
+        let response = match request {
             Request::Claim => {
                 if !call.access.write {
                     return Err(Error::Denied);
@@ -366,7 +400,12 @@ impl HostOwner {
                     return Err(invalid("attachment changed during watch"));
                 }
                 let journal = self.attachments.state(session).unwrap().borrow();
-                if since.session == session && since.sequence == journal.sequence {
+                let sequence = if visible_only {
+                    journal.sequence | journal::PROJECTED_SEQUENCE
+                } else {
+                    journal.sequence
+                };
+                if since.session == session && since.sequence == sequence {
                     return Ok(Reply::Pending(handle));
                 }
                 drop(journal);
@@ -446,13 +485,16 @@ impl HostOwner {
                 if !call.access.history {
                     return Err(Error::Denied);
                 }
-                Response::Export(self.export(session, *kind)?)
+                return Ok(Reply::Artifact(handle, self.export(session, *kind)?));
             }
             Request::Artifact { id, offset } => {
                 if !call.access.history {
                     return Err(Error::Denied);
                 }
-                Response::Artifact(self.artifacts.range(session, *id, *offset)?)
+                return Ok(Reply::Artifact(
+                    handle,
+                    self.artifacts.range(session, *id, *offset)?,
+                ));
             }
             _ => unreachable!("handled above"),
         };

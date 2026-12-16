@@ -213,6 +213,19 @@ fn backup_rotation_and_recovery_do_not_restore_revoked_grants() {
     assert!(restored.is_revoked(approved));
     assert!(restored.is_revoked(revoked_later));
     assert!(restored.is_revoked(SecretKey::generate().public()));
+    assert!(
+        restored
+            .import_tailnet(approved, identity("external reapproval"))
+            .is_err()
+    );
+    assert!(
+        restored
+            .import_tailnet(
+                SecretKey::generate().public(),
+                identity("new external peer")
+            )
+            .is_err()
+    );
     assert_eq!(restored.snapshot().hosts[&address.id].name, "saved");
     assert_ne!(
         read_key(&dir.join("owner.key")).unwrap().public(),
@@ -273,4 +286,251 @@ fn revocation_survives_restart_until_new_explicit_consent() {
         .unwrap();
     assert!(reopened.redeem(peer, &ticket).unwrap());
     assert!(!Registry::open(&dir).unwrap().is_revoked(peer));
+}
+
+#[test]
+fn old_automatic_tickets_cannot_undo_peer_decisions() {
+    for deny_pending in [false, true] {
+        let (_root, dir, registry, address) = setup();
+        let peer = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let stale = registry
+            .invite(address.clone(), identity("old automatic"), 60, true)
+            .unwrap();
+        let still_stale = registry
+            .invite(address.clone(), identity("older automatic"), 60, true)
+            .unwrap();
+        if deny_pending {
+            let pending = registry
+                .invite(address.clone(), identity("pending"), 60, false)
+                .unwrap();
+            registry.redeem(peer, &pending).unwrap();
+            registry.deny(peer).unwrap();
+        } else {
+            registry.device(peer, Some(identity("approved"))).unwrap();
+            registry.device(peer, None).unwrap();
+        }
+        let reopened = Registry::open(&dir).unwrap();
+        assert!(matches!(reopened.redeem(peer, &stale), Err(Error::Denied)));
+        // A peer's decision does not consume or invalidate a shared invitation.
+        assert!(reopened.redeem(other, &stale).unwrap());
+        let fresh = reopened
+            .invite(address.clone(), identity("new consent"), 60, true)
+            .unwrap();
+        assert!(reopened.redeem(peer, &fresh).unwrap());
+        reopened
+            .change(|state| {
+                state.snapshot.devices.get_mut(&peer).unwrap().grant.expires = Some(now());
+                Ok(())
+            })
+            .unwrap();
+        // Reapproval must not forget the earlier ticket cutoff.
+        let reopened = Registry::open(&dir).unwrap();
+        assert!(matches!(
+            reopened.redeem(peer, &still_stale),
+            Err(Error::Denied)
+        ));
+        let fresh = reopened
+            .invite(address, identity("manual consent"), 60, false)
+            .unwrap();
+        assert!(!reopened.redeem(peer, &fresh).unwrap());
+        reopened.approve(peer).unwrap();
+        assert_eq!(reopened.snapshot().devices[&peer].name, "manual consent");
+    }
+}
+
+#[test]
+fn expired_grants_and_pending_requests_allow_fresh_tickets() {
+    for (pending, automatic) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (_root, dir, registry, address) = setup();
+        let peer = SecretKey::generate().public();
+        let previous = registry
+            .invite(address.clone(), identity("old"), 60, !pending)
+            .unwrap();
+        registry.redeem(peer, &previous).unwrap();
+        registry
+            .change(|state| {
+                let identities = if pending {
+                    &mut state.snapshot.pending
+                } else {
+                    &mut state.snapshot.devices
+                };
+                identities.get_mut(&peer).unwrap().grant.expires = Some(now());
+                Ok(())
+            })
+            .unwrap();
+        let reopened = Registry::open(&dir).unwrap();
+        let fresh = reopened
+            .invite(address, identity("replacement"), 60, automatic)
+            .unwrap();
+        assert_eq!(reopened.redeem(peer, &fresh).unwrap(), automatic);
+        if !automatic {
+            reopened.approve(peer).unwrap();
+        }
+        assert!(!reopened.snapshot().pending.contains_key(&peer));
+        assert_eq!(reopened.snapshot().devices[&peer].name, "replacement");
+    }
+}
+
+#[test]
+fn legacy_upgrade_keeps_revocations_and_treats_unknown_sources_as_local() {
+    let (_root, dir, registry, address) = setup();
+    let revoked = SecretKey::generate().public();
+    let local = SecretKey::generate().public();
+    let other = SecretKey::generate().public();
+    registry.device(revoked, None).unwrap();
+    registry
+        .device(local, Some(identity("legacy device")))
+        .unwrap();
+    let automatic = registry
+        .invite(address.clone(), identity("legacy automatic"), 60, true)
+        .unwrap();
+    let manual = registry
+        .invite(address, identity("legacy manual"), 60, false)
+        .unwrap();
+    // Version 1 cannot distinguish tickets minted before and after revocation.
+    let mut legacy = serde_json::to_value(&*registry.state.lock().unwrap()).unwrap();
+    let object = legacy.as_object_mut().unwrap();
+    object.insert("version".into(), 1.into());
+    for field in ["generation", "invalidated", "tailnet"] {
+        object.remove(field);
+    }
+    for invitation in object
+        .get_mut("invitations")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        invitation.as_object_mut().unwrap().remove("generation");
+    }
+    fs::write(
+        dir.join("registry.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let upgraded = Registry::open(&dir).unwrap();
+    assert!(matches!(
+        upgraded.redeem(revoked, &automatic),
+        Err(Error::Denied)
+    ));
+    assert!(upgraded.redeem(other, &automatic).unwrap());
+    upgraded
+        .change(|state| {
+            state
+                .snapshot
+                .devices
+                .get_mut(&local)
+                .unwrap()
+                .grant
+                .expires = Some(now());
+            Ok(())
+        })
+        .unwrap();
+    let upgraded = Registry::open(&dir).unwrap();
+    assert!(
+        upgraded
+            .import_tailnet(local, identity("external"))
+            .is_err()
+    );
+    assert!(!upgraded.redeem(revoked, &manual).unwrap());
+    upgraded.approve(revoked).unwrap();
+    assert!(!Registry::open(&dir).unwrap().is_revoked(revoked));
+}
+
+#[test]
+fn tailnet_renewal_requires_expired_tailnet_provenance() {
+    let (_root, dir, registry, _address) = setup();
+    let peer = SecretKey::generate().public();
+    registry
+        .import_tailnet(peer, identity("first import"))
+        .unwrap();
+    assert!(
+        registry
+            .import_tailnet(peer, identity("duplicate"))
+            .is_err()
+    );
+    registry
+        .change(|state| {
+            state.snapshot.devices.get_mut(&peer).unwrap().grant.expires = Some(now());
+            Ok(())
+        })
+        .unwrap();
+    let reopened = Registry::open(&dir).unwrap();
+    reopened.import_tailnet(peer, identity("renewed")).unwrap();
+    assert_eq!(reopened.snapshot().devices[&peer].name, "renewed");
+    // A local edit takes ownership even if the external import used the same name.
+    reopened
+        .device(peer, Some(identity("local policy")))
+        .unwrap();
+    reopened
+        .change(|state| {
+            state.snapshot.devices.get_mut(&peer).unwrap().grant.expires = Some(now());
+            Ok(())
+        })
+        .unwrap();
+    let reopened = Registry::open(&dir).unwrap();
+    assert!(reopened.import_tailnet(peer, identity("external")).is_err());
+    reopened.device(peer, None).unwrap();
+    assert!(
+        Registry::open(&dir)
+            .unwrap()
+            .import_tailnet(peer, identity("external"))
+            .is_err()
+    );
+}
+
+#[test]
+fn tailnet_import_cannot_override_pending_apps_or_local_identities() {
+    let (_root, dir, registry, address) = setup();
+    let pending = SecretKey::generate().public();
+    let app = SecretKey::generate().public();
+    let ticket = registry
+        .invite(address.clone(), identity("pending"), 60, false)
+        .unwrap();
+    registry.redeem(pending, &ticket).unwrap();
+    registry.app(app, Some(identity("app"))).unwrap();
+    registry
+        .change(|state| {
+            state
+                .snapshot
+                .pending
+                .get_mut(&pending)
+                .unwrap()
+                .grant
+                .expires = Some(now());
+            state.snapshot.apps.get_mut(&app).unwrap().grant.expires = Some(now());
+            Ok(())
+        })
+        .unwrap();
+    for peer in [
+        pending,
+        app,
+        address.id,
+        read_key(&dir.join("owner.key")).unwrap().public(),
+    ] {
+        assert!(registry.import_tailnet(peer, identity("external")).is_err());
+    }
+    registry.deny(pending).unwrap();
+    assert!(
+        registry
+            .import_tailnet(pending, identity("external"))
+            .is_err()
+    );
+}
+
+#[test]
+fn incomplete_current_revocation_state_is_rejected() {
+    let (_root, dir, registry, _address) = setup();
+    registry
+        .device(SecretKey::generate().public(), None)
+        .unwrap();
+    let mut incomplete = serde_json::to_value(&*registry.state.lock().unwrap()).unwrap();
+    incomplete.as_object_mut().unwrap().remove("invalidated");
+    fs::write(
+        dir.join("registry.json"),
+        serde_json::to_vec(&incomplete).unwrap(),
+    )
+    .unwrap();
+    assert!(Registry::open(&dir).is_err());
 }

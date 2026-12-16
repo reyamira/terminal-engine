@@ -120,22 +120,14 @@ impl Runtime {
         let approved = match request {
             Enrollment::Ticket(ticket) => self.store(move |r| r.redeem(peer, &ticket)).await?,
             Enrollment::Tailnet => {
-                if self.registry.is_revoked(peer)
-                    || self
-                        .registry
-                        .snapshot()
-                        .devices
-                        .get(&peer)
-                        .is_some_and(|d| d.grant.valid())
-                {
-                    return Err(Error::Denied);
-                }
+                // The registry checks provenance, revocation and expiry atomically.
                 let grant = tailnet.ok_or(Error::Denied)?;
                 let identity = Identity {
                     name: "Tailnet".into(),
                     grant,
                 };
-                self.store(move |r| r.device(peer, Some(identity))).await?;
+                self.store(move |r| r.import_tailnet(peer, identity))
+                    .await?;
                 true
             }
         };

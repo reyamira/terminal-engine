@@ -247,7 +247,7 @@ for a local QUIC echo and reconnect measurement. It does not measure WAN latency
 
 For resumable exports in Rust, call `Client::artifact_export` on an attached
 session with history permission. Save the manifest. Call `download_artifact`
-with that manifest and a private, readable and writable partial file. After
+with that manifest and a private read/write file opened without append mode. After
 reconnection, reuse both. The client checks existing ranges and verifies
 the final BLAKE3 digest. The host can evict exports and loses them on restart.
 Set `"recording":true` on the machine hosting the PTY to enable recording
@@ -288,11 +288,14 @@ Treat it as a password. Do not place it in shell arguments or logs.
 Use `sessions` and `share SESSION_UUID` for temporary access to one session.
 The invitation expires within five minutes. The access deadline starts at
 creation, not redemption. The host sends a plain visible screen without
-scrollback, command history, file access or recording exports. This does not
-hide secrets on the screen. Write access still grants the shell's authority.
+concealed cells, scrollback, command history, file access or recording exports.
+Secrets displayed on screen remain visible. Write access grants the shell's
+OS permissions. For untrusted writers, isolate the shell from service credentials.
 `active` lists inbound connections. `disconnect UUID` ends one connection;
-`revoke device ID` also prevents ordinary reconnection. `forget ID` only
-removes an outbound contact. `diagnostics` shows local counters.
+`revoke device ID` also prevents automatic enrollment with older invitations.
+Other devices can still redeem those invitations. After a grant expires, use
+a fresh invitation. `forget ID` only removes an outbound contact.
+`diagnostics` shows local counters.
 
 #### Authorize applications
 
@@ -312,6 +315,11 @@ Both commands read one JSON object per line. The owner can use all
 Supply the session UUID for session operations. Use `claim` before input
 and `release` when finished. In Rust, use `device::DeviceClient` for apps
 and `device::control` for the owner. Address discovery is not authorization.
+
+Owner administration has separate capacity from long-running terminal watches.
+Keep the cursor returned by `sync` or `watch` intact. A change between a
+visible-only screen and full history requires a new snapshot. The host selects
+it automatically. An application must discard the previous screen on replacement.
 
 An app identity proves possession of its key, not the name of the executable.
 Use a separate OS account or sandbox for the service if apps are untrusted.
@@ -348,11 +356,28 @@ The default capability is `https://terminal-engine.dev/cap/device`. Configure
 `max_access`, `max_session` and `max_ttl_secs` under `tailnet` on the host.
 An imported grant lasts at most five minutes. External policy changes do
 not cancel an issued grant immediately. Revoke it locally for immediate removal.
+After an imported grant expires, repeat `join_tailnet` for a fresh policy
+check. An external policy cannot renew an expired local grant.
 
 For isolated Linux outage and NAT migration checks, run
 `cargo run --release --manifest-path scripts/patchbay/Cargo.toml -- --require`.
 This needs unprivileged user namespaces, `nft`, `tc`, netem and devpts.
 Exit 77 means the platform cannot run the lab.
+
+### Private Iroh experiments
+
+These standalone experiments use local test identities and loopback sockets.
+They do not change the engine's dependencies, enrollment or discovery defaults.
+
+```sh
+cargo run --release --locked --manifest-path scripts/iroh-lab/Cargo.toml --features blobs --bin blobs
+cargo run --release --locked --manifest-path scripts/iroh-lab/Cargo.toml --features directory --bin directory
+```
+
+The Blobs comparison uses the same export for both download paths. Loopback
+timings do not predict performance over a WAN. The directory uses Docs for
+replicated metadata and Gossip for hints. The host remains responsible for
+permissions. Revocation cannot erase metadata a peer has already copied.
 
 ### Resource budgets
 

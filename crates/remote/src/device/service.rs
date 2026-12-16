@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Notify, RwLock, mpsc},
+    sync::{Mutex, Notify, RwLock, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -173,6 +173,9 @@ impl Drop for Device {
     }
 }
 
+const LOCAL_REQUESTS: usize = 64;
+const OWNER_REQUESTS: usize = 8;
+
 async fn run(
     service: Runtime,
     local: Endpoint,
@@ -182,6 +185,11 @@ async fn run(
     let _cancel_on_exit = service.stop.clone().drop_guard();
     let mut requests = JoinSet::new();
     let mut enrollments = JoinSet::new();
+    // Authenticated application watches can remain pending indefinitely. Keep
+    // their permits separate from both handshakes and owner administration.
+    let applications = Arc::new(Semaphore::new(LOCAL_REQUESTS));
+    let administration = Arc::new(Semaphore::new(OWNER_REQUESTS));
+    let mut handshakes = JoinSet::<Option<iroh::endpoint::Connection>>::new();
     let expiry = service.clone();
     requests.spawn(async move { expiry.expire_apps().await });
     loop {
@@ -190,12 +198,26 @@ async fn run(
             _=service.stop.cancelled()=>break,
             Some(done)=requests.join_next(), if !requests.is_empty()=>if done.is_err(){break},
             Some(done)=enrollments.join_next(), if !enrollments.is_empty()=>if done.is_err(){break},
+            Some(handshake)=handshakes.join_next(), if !handshakes.is_empty()=>{
+                let Ok(Some(conn))=handshake else { continue };
+                let capacity = if conn.remote_id() == service.owner {
+                    &administration
+                } else {
+                    &applications
+                };
+                let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                    conn.close(1u32.into(), b"local request capacity exhausted");
+                    continue;
+                };
+                let state=service.clone();
+                let data = applications.clone();
+                requests.spawn(async move { rpc::local(&state, conn, permit, &data).await });
+            }
             incoming=local.accept()=>{
                 let Some(incoming)=incoming else{break};
-                if requests.len()>=65 {incoming.refuse();continue;}
-                let state=service.clone();
-                requests.spawn(async move{
-                    if let Ok(Ok(conn))=timeout(Duration::from_secs(5),incoming).await {rpc::local(&state,conn).await;}
+                if handshakes.len()>=LOCAL_REQUESTS + OWNER_REQUESTS {incoming.refuse();continue;}
+                handshakes.spawn(async move {
+                    timeout(Duration::from_secs(5), incoming).await.ok()?.ok()
                 });
             }
             conn=pairs.recv(),if enrollments.len()<8=>{
@@ -207,6 +229,7 @@ async fn run(
     }
     service.stop.cancel();
     pairs.close();
+    handshakes.shutdown().await;
     local.close().await;
     while requests.join_next().await.is_some() {}
     while enrollments.join_next().await.is_some() {}

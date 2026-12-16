@@ -81,6 +81,21 @@ async fn public_download_resumes_and_repairs_partial_recording_after_reconnect()
         let manifest = client.artifact_export(Kind::Recording).await.unwrap();
         assert!(manifest.size > 2 * CHUNK as u64);
         let first = client.artifact_range(&manifest, 0).await.unwrap();
+        let destination = tempfile::NamedTempFile::new().unwrap();
+        let mut append = std::fs::File::options()
+            .read(true)
+            .append(true)
+            .open(destination.path())
+            .unwrap();
+        append.write_all(b"damaged prefix").unwrap();
+        assert!(matches!(
+            client.download_artifact(&manifest, &mut append).await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(
+            std::fs::read(destination.path()).unwrap(),
+            b"damaged prefix"
+        );
         let mut partial = tempfile::tempfile().unwrap();
         partial.write_all(&first.bytes).unwrap();
         partial.write_all(&vec![0; CHUNK]).unwrap();

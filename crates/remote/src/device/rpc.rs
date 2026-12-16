@@ -12,6 +12,7 @@ use irpc::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 const LOCAL: &[u8] = b"terminal-engine/control/1";
@@ -37,6 +38,7 @@ enum Part {
     Failure(String),
     Denied,
     Uncertain(String),
+    Busy,
 }
 
 #[rpc_requests(message=LocalMessage)]
@@ -153,6 +155,7 @@ impl DeviceClient {
                 let data = match part {
                     Part::Failure(e) => return Err(Error::Remote(e)),
                     Part::Denied => return Err(Error::Denied),
+                    Part::Busy => return Err(Error::Busy),
                     Part::Uncertain(e) => return Err(Error::Uncertain(e)),
                     Part::Data(data) | Part::End(data) => data,
                 };
@@ -194,7 +197,12 @@ pub async fn control(dir: &Path, cmd: Control) -> Result<Value> {
     result
 }
 
-pub(super) async fn local(service: &Runtime, conn: Connection) {
+pub(super) async fn local(
+    service: &Runtime,
+    conn: Connection,
+    mut admission: OwnedSemaphorePermit,
+    data: &std::sync::Arc<Semaphore>,
+) {
     let peer = conn.remote_id();
     let Ok(Ok(Some(message))) = timeout(DEADLINE, read_request::<LocalProtocol>(&conn)).await
     else {
@@ -221,6 +229,19 @@ pub(super) async fn local(service: &Runtime, conn: Connection) {
             )
         }
     };
+    // An owner can also act as a terminal client. In particular a `Watch`
+    // must not consume the capacity reserved for administration.
+    let cmd = match cmd {
+        Ok(command @ Control::Remote { .. }) if peer == service.owner => data
+            .clone()
+            .try_acquire_owned()
+            .map(|permit| {
+                admission = permit;
+                command
+            })
+            .map_err(|_| Error::Busy),
+        other => other,
+    };
     let result = match cmd {
         Ok(command @ Control::Remote { .. }) => tokio::select! {
             biased;
@@ -245,6 +266,7 @@ pub(super) async fn local(service: &Runtime, conn: Connection) {
             }
             Ok(_) => Part::Failure("reply exceeds device limit".into()),
             Err(Error::Denied) => Part::Denied,
+            Err(Error::Busy) => Part::Busy,
             Err(Error::Uncertain(message)) => Part::Uncertain(message),
             Err(error) => Part::Failure(error.to_string()),
         };
@@ -253,6 +275,7 @@ pub(super) async fn local(service: &Runtime, conn: Connection) {
         conn.closed().await;
     };
     let _ = timeout(DEADLINE, send).await;
+    drop(admission);
 }
 
 pub(super) async fn enroll(

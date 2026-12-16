@@ -1,5 +1,9 @@
 use super::*;
+use std::io::Write;
 use terminal_engine::{ReplyPolicy, SemanticCapture, Session};
+
+#[cfg(test)]
+mod tests;
 
 impl HostOwner {
     pub(super) fn visible_sync(&self, session: SessionId) -> Result<Update> {
@@ -9,9 +13,10 @@ impl HostOwner {
             .session(session)
             .expect("attached session exists");
         let info = source.info();
-        // Active screen, never the scrollback viewport. A new terminal drops
-        // inactive screens, OSC metadata, images, pending escapes and history.
-        let text = source.read("screen", "plain")?;
+        // A new view starts at the active screen's bottom, not the owner's
+        // scrollback viewport. Only visible cell text crosses this boundary.
+        let mut view = source.view()?;
+        let frame = view.frame()?;
         let mut visible = Session::replay(SessionOptions {
             columns: info.columns,
             rows: info.rows,
@@ -25,16 +30,31 @@ impl HostOwner {
             image_storage_limit: 0,
             ..Default::default()
         })?;
-        let mut safe = Vec::with_capacity(text.len());
-        for character in text.chars() {
-            if character == '\n' {
-                safe.extend_from_slice(b"\r\n");
-            } else if !character.is_control() {
-                let mut bytes = [0; 4];
-                safe.extend_from_slice(character.encode_utf8(&mut bytes).as_bytes());
+        let mut safe = Vec::new();
+        for (row, line) in frame.lines.iter().enumerate() {
+            safe.clear();
+            write!(&mut safe, "\x1b[{};1H", row + 1).expect("write to buffer");
+            let mut cells = line.cells.iter();
+            while let Some(cell) = cells.next() {
+                if cell.invisible || cell.image_placeholder || cell.width == 0 {
+                    safe.push(b' ');
+                    if cell.width == 2 {
+                        safe.push(b' ');
+                    }
+                } else {
+                    for character in cell.text.chars().filter(|c| !c.is_control()) {
+                        let mut bytes = [0; 4];
+                        safe.extend_from_slice(character.encode_utf8(&mut bytes).as_bytes());
+                    }
+                }
+                // Wide text or its replacement already occupies the tail.
+                // A standalone spacer head still occupies one blank cell.
+                if cell.width == 2 {
+                    cells.next();
+                }
             }
+            visible.feed(&safe)?;
         }
-        visible.feed(&safe)?;
         let mut metadata = persistence::Metadata::capture(&visible, 0);
         metadata.source_session_id = session;
         let snapshot = visible.snapshot()?;
@@ -46,7 +66,7 @@ impl HostOwner {
         Ok(Update {
             cursor: Cursor {
                 session,
-                sequence: journal.sequence,
+                sequence: journal.sequence | journal::PROJECTED_SEQUENCE,
             },
             change: Change::Full(checkpoint.into_bytes()),
             exit_code: journal.exit_code,

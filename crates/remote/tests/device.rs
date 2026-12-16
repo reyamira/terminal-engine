@@ -52,6 +52,33 @@ fn host_config() -> Config {
     }
 }
 
+async fn share(h: &Path, d: &Path) -> Vec<SessionId> {
+    let sessions: Vec<SessionId> =
+        serde_json::from_value(control(h, Control::Sessions).await.unwrap()).unwrap();
+    let token: Value = control(
+        h,
+        Control::Share {
+            name: "guest".into(),
+            session: sessions[0],
+            write: false,
+            ttl: 90,
+        },
+    )
+    .await
+    .unwrap();
+    let answer = control(
+        d,
+        Control::Redeem {
+            ticket: token.as_str().unwrap().into(),
+            name: "shared".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer["approved"], true);
+    sessions
+}
+
 #[tokio::test]
 async fn separate_local_apps_share_a_device_but_not_authority() {
     tokio::time::timeout(Duration::from_secs(18), async {
@@ -158,29 +185,7 @@ async fn one_session_invitation_does_not_authorize_another_session_or_export() {
         let d = base.path().join("guest");
         let host = start(&h, host_config()).await;
         let guest = start(&d, Config::default()).await;
-        let sessions: Vec<SessionId> =
-            serde_json::from_value(control(&h, Control::Sessions).await.unwrap()).unwrap();
-        let token: Value = control(
-            &h,
-            Control::Share {
-                name: "guest".into(),
-                session: sessions[0],
-                write: false,
-                ttl: 90,
-            },
-        )
-        .await
-        .unwrap();
-        let answer = control(
-            &d,
-            Control::Redeem {
-                ticket: token.as_str().unwrap().into(),
-                name: "shared".into(),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(answer["approved"], true);
+        let sessions = share(&h, &d).await;
         let call = |session, request| {
             control(
                 &d,
@@ -210,4 +215,55 @@ async fn one_session_invitation_does_not_authorize_another_session_or_export() {
     })
     .await
     .expect("local share deadline");
+}
+
+#[tokio::test]
+async fn owner_can_revoke_an_app_while_its_watches_fill_local_capacity() {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let root = tempfile::tempdir().unwrap();
+        let h = root.path().join("host");
+        let d = root.path().join("guest");
+        let host = start(&h, host_config()).await;
+        let guest = start(&d, Config::default()).await;
+        let session = share(&h, &d).await[0];
+        let viewer = app(&d, &guest, "watcher", false).await;
+        let remote = |request| Control::Remote {
+            host: host.id(),
+            session: Some(session),
+            request,
+        };
+        let initial = viewer
+            .call(remote(Request::Sync { since: None }))
+            .await
+            .unwrap();
+        let Response::Update(update) = serde_json::from_value(initial).unwrap() else {
+            panic!("expected initial update")
+        };
+        let mut watches = (0..65)
+            .map(|_| {
+                viewer.call(remote(Request::Watch {
+                    since: update.cursor,
+                }))
+            })
+            .collect::<FuturesUnordered<_>>();
+        // The first refusal is the barrier. The remaining calls stay pending
+        // until the owner revokes this identity, without generating PTY output.
+        assert!(watches.next().await.unwrap().is_err());
+        let id = viewer.id();
+        assert_eq!(
+            control(&d, Control::Status).await.unwrap()["apps"][id.to_string()]["name"],
+            "watcher"
+        );
+        control(&d, Control::RevokeApp { id }).await.unwrap();
+        while let Some(result) = watches.next().await {
+            assert!(matches!(result, Err(Error::Denied)), "{result:?}");
+        }
+        viewer.close().await;
+        guest.shutdown().await.unwrap();
+        host.shutdown().await.unwrap();
+    })
+    .await
+    .expect("owner must not queue behind application watches");
 }

@@ -25,8 +25,8 @@ fn owner() -> (HostOwner, SessionId, SessionId) {
             cells: HashMap::from([(first, (10, 20)), (second, (10, 20))]),
             ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
             fingerprint_key: [0; 32],
-            artifacts: artifacts::Store::default(),
-            recordings: HashMap::new(),
+            artifacts: artifacts::Worker::default(),
+            recordings: HashSet::new(),
             controls: Arc::new(Mutex::new(Vec::new())),
             changed,
         },
@@ -46,10 +46,52 @@ fn dispatch(
         connection,
         peer: peer(1),
         access: Access::ALL,
-        request,
+        request: HostRequest::Remote(request),
         expected,
         reply,
     })
+}
+
+fn finish_reply(host: &mut HostOwner, connection: Uuid, reply: Reply) -> Result<Response> {
+    match reply {
+        Reply::Response(response) => Ok(response),
+        Reply::Artifact(handle, receive) => {
+            let result = receive.blocking_recv().unwrap();
+            let (reply, _) = oneshot::channel();
+            host.dispatch(&mut Call {
+                connection,
+                peer: peer(1),
+                access: Access::ALL,
+                request: HostRequest::ValidateArtifact(handle),
+                expected: None,
+                reply,
+            })?;
+            result
+        }
+        Reply::Pending(_) => panic!("request cannot wait for screen changes"),
+    }
+}
+
+fn respond(host: &mut HostOwner, connection: Uuid, request: Request) -> Result<Response> {
+    let reply = dispatch(host, connection, request, None)?;
+    finish_reply(host, connection, reply)
+}
+
+fn artifact_range(
+    host: &HostOwner,
+    session: SessionId,
+    id: crate::artifact::Id,
+    offset: u64,
+) -> Result<crate::artifact::Range> {
+    match host
+        .artifacts
+        .range(session, id, offset)?
+        .blocking_recv()
+        .unwrap()?
+    {
+        Response::Artifact(range) => Ok(range),
+        _ => panic!("artifact range response"),
+    }
 }
 
 #[test]
@@ -200,7 +242,7 @@ fn read_only_cannot_claim_and_receipts_are_peer_scoped() {
             connection,
             peer: peer(1),
             access: Access::READ_ONLY,
-            request: Request::Claim,
+            request: HostRequest::Remote(Request::Claim),
             expected: None,
             reply
         }),
@@ -442,7 +484,7 @@ fn visible_updates_drop_history_metadata_and_inactive_screen() {
             Request::ViewWatch {
                 since: Cursor {
                     session,
-                    sequence: 0
+                    sequence: journal::PROJECTED_SEQUENCE
                 }
             },
             None
@@ -465,6 +507,30 @@ fn visible_updates_drop_history_metadata_and_inactive_screen() {
         panic!("view response")
     };
     assert!(matches!(update.change, Change::Full(_)));
+    assert_eq!(update.cursor.sequence, journal::PROJECTED_SEQUENCE);
+    let Response::Update(normal) = respond(
+        &mut host,
+        connection,
+        Request::Watch {
+            since: update.cursor,
+        },
+    )
+    .unwrap() else {
+        panic!("normal watch response")
+    };
+    assert!(matches!(normal.change, Change::Full(_)));
+    let Reply::Response(Response::Update(projected)) = dispatch(
+        &mut host,
+        connection,
+        Request::ViewWatch {
+            since: normal.cursor,
+        },
+        None,
+    )
+    .unwrap() else {
+        panic!("projected watch must not accept a normal cursor")
+    };
+    assert_eq!(projected.cursor.sequence, journal::PROJECTED_SEQUENCE);
 }
 
 #[test]
@@ -472,30 +538,29 @@ fn immutable_exports_require_history_on_every_range_and_stay_session_scoped() {
     let (mut host, session, other) = owner();
     let connection = Uuid::new_v4();
     dispatch(&mut host, connection, Request::Attach { session }, None).unwrap();
-    let Reply::Response(Response::Export(manifest)) = dispatch(
+    let Response::Export(manifest) = respond(
         &mut host,
         connection,
         Request::Export {
             kind: crate::artifact::Kind::Checkpoint,
         },
-        None,
     )
     .unwrap() else {
         panic!("export manifest")
     };
-    let range = host.artifacts.range(session, manifest.id, 0).unwrap();
+    let range = artifact_range(&host, session, manifest.id, 0).unwrap();
     manifest.verify_range(&range).unwrap();
-    assert!(host.artifacts.range(other, manifest.id, 0).is_err());
+    assert!(artifact_range(&host, other, manifest.id, 0).is_err());
     let (reply, _) = oneshot::channel();
     assert!(matches!(
         host.dispatch(&mut Call {
             connection,
             peer: peer(1),
             access: Access::READ_ONLY,
-            request: Request::Artifact {
+            request: HostRequest::Remote(Request::Artifact {
                 id: manifest.id,
                 offset: 0
-            },
+            }),
             expected: None,
             reply,
         }),
@@ -504,17 +569,16 @@ fn immutable_exports_require_history_on_every_range_and_stay_session_scoped() {
     let reconnected = Uuid::new_v4();
     dispatch(&mut host, reconnected, Request::Attach { session }, None).unwrap();
     assert!(matches!(
-        dispatch(
+        respond(
             &mut host,
             reconnected,
             Request::Artifact {
                 id: manifest.id,
                 offset: 0
             },
-            None
         )
         .unwrap(),
-        Reply::Response(Response::Artifact(_))
+        Response::Artifact(_)
     ));
 }
 
@@ -535,14 +599,22 @@ fn recording_export_seals_real_output_without_input_capture() {
             source.feed(b"recorded-output").unwrap();
         })
         .unwrap();
-    let manifest = host
-        .export(session, crate::artifact::Kind::Recording)
-        .unwrap();
+    let connection = Uuid::new_v4();
+    dispatch(&mut host, connection, Request::Attach { session }, None).unwrap();
+    let Response::Export(manifest) = respond(
+        &mut host,
+        connection,
+        Request::Export {
+            kind: crate::artifact::Kind::Recording,
+        },
+    )
+    .unwrap() else {
+        panic!("recording manifest")
+    };
     let mut bytes = Vec::new();
     for offset in (0..manifest.size).step_by(crate::CHUNK) {
         bytes.extend(
-            host.artifacts
-                .range(session, manifest.id, offset)
+            artifact_range(&host, session, manifest.id, offset)
                 .unwrap()
                 .bytes,
         );
@@ -563,9 +635,96 @@ fn recording_export_seals_real_output_without_input_capture() {
         .unwrap()
         .1
         .unwrap();
-    assert_eq!(
-        host.export(session, crate::artifact::Kind::Recording)
-            .unwrap(),
-        manifest
-    );
+    let Response::Export(repeated) = respond(
+        &mut host,
+        connection,
+        Request::Export {
+            kind: crate::artifact::Kind::Recording,
+        },
+    )
+    .unwrap() else {
+        panic!("sealed recording manifest")
+    };
+    assert_eq!(repeated, manifest);
+}
+
+#[test]
+fn busy_artifact_worker_preserves_capture_and_revokes_in_flight_results() {
+    let (mut host, session, other) = owner();
+    let connection = Uuid::new_v4();
+    dispatch(&mut host, connection, Request::Attach { session }, None).unwrap();
+    host.scheduler
+        .with_session(session, |source| {
+            source.start_recording(terminal_engine::recording::Options::default())
+        })
+        .unwrap()
+        .1
+        .unwrap();
+    let release = host.artifacts.pause();
+    let permits: Vec<_> = (0..4).map(|_| host.artifacts.reserve().unwrap()).collect();
+    assert!(matches!(
+        dispatch(
+            &mut host,
+            connection,
+            Request::Export {
+                kind: crate::artifact::Kind::Recording
+            },
+            None,
+        ),
+        Err(Error::Busy)
+    ));
+    host.scheduler
+        .with_session(session, |source| source.feed(b"after-busy"))
+        .unwrap()
+        .1
+        .unwrap();
+    drop(permits);
+    let pending = dispatch(
+        &mut host,
+        connection,
+        Request::Export {
+            kind: crate::artifact::Kind::Recording,
+        },
+        None,
+    )
+    .unwrap();
+    // Neither native requests nor attachment revocation wait for artifact I/O.
+    assert!(matches!(
+        dispatch(&mut host, connection, Request::List, None).unwrap(),
+        Reply::Response(Response::Sessions(_))
+    ));
+    dispatch(
+        &mut host,
+        connection,
+        Request::Attach { session: other },
+        None,
+    )
+    .unwrap();
+    release.send(()).unwrap();
+    assert!(finish_reply(&mut host, connection, pending).is_err());
+    dispatch(&mut host, connection, Request::Attach { session }, None).unwrap();
+    let Response::Export(manifest) = respond(
+        &mut host,
+        connection,
+        Request::Export {
+            kind: crate::artifact::Kind::Recording,
+        },
+    )
+    .unwrap() else {
+        panic!("recording retry")
+    };
+    let mut bytes = Vec::new();
+    for offset in (0..manifest.size).step_by(crate::CHUNK) {
+        bytes.extend(
+            artifact_range(&host, session, manifest.id, offset)
+                .unwrap()
+                .bytes,
+        );
+    }
+    manifest.verify(&bytes).unwrap();
+    let recording = terminal_engine::recording::Recording::from_json(&bytes).unwrap();
+    assert!(recording.events().iter().any(|event| matches!(
+        &event.kind,
+        terminal_engine::recording::Event::Output { bytes } if bytes == b"after-busy"
+    )));
 }

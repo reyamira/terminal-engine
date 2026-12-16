@@ -65,8 +65,9 @@ pub(super) fn load(dir: &Path) -> Result<State> {
     if bytes.len() as u64 > MAX_STATE {
         return Err(invalid("device registry exceeds its size limit"));
     }
-    let state: State = serde_json::from_slice(&bytes)
+    let mut state: State = serde_json::from_slice(&bytes)
         .map_err(|err| Error::Invalid(format!("invalid device registry: {err}")))?;
+    state.upgrade();
     state.validate()?;
     if key(dir, "device.key")?.public() != state.device
         || key(dir, "owner.key")?.public() != state.owner
@@ -302,6 +303,8 @@ pub(super) fn recover(dir: &Path, backup: &Path) -> Result<EndpointId> {
     restored.version = VERSION;
     restored.snapshot.hosts = state.snapshot.hosts;
     restored.revoked = state.revoked;
+    restored.generation = state.generation;
+    restored.invalidated = state.invalidated;
     restored.require_explicit_approval = true;
     restored.validate()?;
     let temporary = stage(dir)?;

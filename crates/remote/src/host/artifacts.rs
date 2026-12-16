@@ -6,10 +6,13 @@ use std::{
 };
 use terminal_engine::recording::Recording;
 
+mod worker;
+pub(super) use worker::Worker;
+
 const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_EXPORTS: usize = 32;
 
-pub(super) enum RecordingExport {
+enum RecordingExport {
     Pending(Recording),
     Sealed(Id),
 }
@@ -19,7 +22,7 @@ struct Export {
     file: File,
 }
 
-pub(super) struct Store {
+struct Store {
     exports: LruCache<(SessionId, Id), Export>,
     bytes: u64,
 }
@@ -103,7 +106,7 @@ impl Store {
             .ok_or_else(|| invalid("artifact expired or is not in this session"))
     }
 
-    pub(super) fn range(&mut self, session: SessionId, id: Id, offset: u64) -> Result<Range> {
+    fn range(&mut self, session: SessionId, id: Id, offset: u64) -> Result<Range> {
         let export = self
             .exports
             .get_mut(&(session, id))
@@ -141,39 +144,27 @@ impl Write for LimitedWriter<'_> {
 }
 
 impl HostOwner {
-    pub(super) fn export(&mut self, session: SessionId, kind: Kind) -> Result<Manifest> {
-        match kind {
-            Kind::Checkpoint => {
-                let bytes = self.checkpoint(session)?;
-                self.artifacts.insert(session, kind, |writer| {
-                    writer.write_all(&bytes)?;
-                    Ok(())
-                })
+    pub(super) fn export(
+        &mut self,
+        session: SessionId,
+        kind: Kind,
+    ) -> Result<oneshot::Receiver<Result<Response>>> {
+        // Reserve before native capture so saturation cannot discard a recording.
+        let pending = self.artifacts.reserve()?;
+        let capture = match kind {
+            Kind::Checkpoint => Some(worker::Capture::Checkpoint(self.checkpoint(session)?)),
+            Kind::Recording if !self.recordings.contains(&session) => {
+                let recording = self
+                    .scheduler
+                    .with_session(session, |session| session.stop_recording())
+                    .expect("attached session exists")
+                    .1
+                    .ok_or_else(|| invalid("recording capture is disabled"))?;
+                self.recordings.insert(session);
+                Some(worker::Capture::Recording(recording))
             }
-            Kind::Recording => {
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.recordings.entry(session)
-                {
-                    let recording = self
-                        .scheduler
-                        .with_session(session, |session| session.stop_recording())
-                        .expect("attached session exists")
-                        .1
-                        .ok_or_else(|| invalid("recording capture is disabled"))?;
-                    entry.insert(RecordingExport::Pending(recording));
-                }
-                let manifest = match self.recordings.get(&session).unwrap() {
-                    RecordingExport::Sealed(id) => return self.artifacts.manifest(session, *id),
-                    RecordingExport::Pending(recording) => {
-                        self.artifacts.insert(session, kind, |writer| {
-                            serde_json::to_writer(writer, recording).map_err(remote)
-                        })?
-                    }
-                };
-                self.recordings
-                    .insert(session, RecordingExport::Sealed(manifest.id));
-                Ok(manifest)
-            }
-        }
+            Kind::Recording => None,
+        };
+        Ok(pending.export(session, kind, capture))
     }
 }

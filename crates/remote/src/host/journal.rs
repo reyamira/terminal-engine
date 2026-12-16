@@ -4,6 +4,9 @@ use terminal_engine::stream;
 
 const MAX_EVENTS: usize = 1024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+// Projected checkpoints cannot continue the original terminal's delta stream.
+// Keep both cursor ranges exactly representable by JSON clients using doubles.
+pub(super) const PROJECTED_SEQUENCE: u64 = 1 << 52;
 
 #[derive(Default)]
 pub(super) struct Journal {
@@ -21,10 +24,7 @@ impl Journal {
         if let stream::Data::Output(bytes) = event.data
             && bytes.len() > MAX_BYTES
         {
-            self.sequence = self
-                .sequence
-                .checked_add(1)
-                .expect("stream sequence exhausted");
+            self.advance();
             self.dirty = true;
             self.events.clear();
             self.bytes = 0;
@@ -55,10 +55,7 @@ impl Journal {
     }
 
     fn push(&mut self, delta: Delta) {
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .expect("stream sequence exhausted");
+        self.advance();
         self.dirty = true;
         let bytes = weight(&delta);
         if bytes > MAX_BYTES {
@@ -72,10 +69,20 @@ impl Journal {
         self.bytes += bytes;
         self.events.push_back((self.sequence, delta));
     }
+    fn advance(&mut self) {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .filter(|sequence| *sequence < PROJECTED_SEQUENCE)
+            .expect("stream sequence exhausted");
+    }
 
     pub fn deltas(&self, session: SessionId, since: Option<Cursor>) -> Option<Vec<Delta>> {
         let since = since?;
-        if since.session != session || since.sequence > self.sequence {
+        if since.session != session
+            || since.sequence & PROJECTED_SEQUENCE != 0
+            || since.sequence > self.sequence
+        {
             return None;
         }
         let oldest = self

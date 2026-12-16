@@ -1,15 +1,17 @@
 //! Shares fixed-session connections without sharing an app's writer authority.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use tokio::sync::{Mutex, OnceCell, watch};
+use tokio::{
+    sync::{Mutex, OnceCell, OwnedMutexGuard, oneshot, watch},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Client, EndpointId, Error, Lifecycle, Request, Response, Result, SessionId, Uuid};
@@ -21,31 +23,38 @@ mod tests;
 
 type Key = (EndpointId, Option<SessionId>, Option<EndpointId>);
 
+// Leave room below the server's 32-client cap while old transports close.
+const HOST_SLOTS: usize = 16;
+
 /// App identities and grants must come from the authenticated local control service.
 pub struct Broker {
     endpoint: iroh::Endpoint,
     state: StdMutex<State>,
     stop: CancellationToken,
     input_key: [u8; 32],
+    tasks: StdMutex<JoinSet<()>>,
 }
 
 #[derive(Default)]
 struct State {
     slots: HashMap<Key, Arc<Slot>>,
     apps: HashMap<EndpointId, CancellationToken>,
+    tick: u64,
 }
 
 struct Slot {
     client: OnceCell<Client>,
-    ordered: Mutex<Ownership>,
+    ordered: Arc<Mutex<Ownership>>,
     end: CancellationToken,
     users: AtomicUsize,
+    last_used: AtomicU64,
 }
 
 #[derive(Default)]
 struct Ownership {
     writer: Option<Writer>,
     lifecycle: Option<watch::Receiver<Lifecycle>>,
+    uploads: HashSet<String>,
 }
 
 struct Writer {
@@ -64,6 +73,7 @@ impl Broker {
             state: StdMutex::new(State::default()),
             stop: CancellationToken::new(),
             input_key,
+            tasks: StdMutex::new(JoinSet::new()),
         }
     }
 
@@ -89,26 +99,44 @@ impl Broker {
         let file_app =
             matches!(&request, Request::Download { .. } | Request::Upload { .. }).then_some(app);
         let key = (host.addr.id, session, file_app);
-        let (slot, app_end) = {
+        let (slot, app_end, evicted) = {
             let mut state = self.state.lock().unwrap();
             if self.stop.is_cancelled() {
                 return Err(closed());
             }
+            let evicted = if !state.slots.contains_key(&key)
+                && state.slots.keys().filter(|(id, _, _)| *id == key.0).count() >= HOST_SLOTS
+            {
+                let idle = state
+                    .slots
+                    .iter()
+                    .filter(|((id, _, _), slot)| *id == key.0 && slot.evictable())
+                    .min_by_key(|(_, slot)| slot.last_used.load(Ordering::Relaxed))
+                    .map(|(key, _)| *key)
+                    .ok_or(Error::Busy)?;
+                state.slots.remove(&idle)
+            } else {
+                None
+            };
             let app_end = state.apps.entry(app).or_default().clone();
+            state.tick = state.tick.saturating_add(1);
+            let tick = state.tick;
             let slot = state
                 .slots
                 .entry(key)
                 .or_insert_with(|| {
                     Arc::new(Slot {
                         client: OnceCell::new(),
-                        ordered: Mutex::new(Ownership::default()),
+                        ordered: Arc::new(Mutex::new(Ownership::default())),
                         end: self.stop.child_token(),
                         users: AtomicUsize::new(0),
+                        last_used: AtomicU64::new(tick),
                     })
                 })
                 .clone();
+            slot.last_used.store(tick, Ordering::Relaxed);
             slot.users.fetch_add(1, Ordering::Relaxed);
-            (slot, app_end)
+            (slot, app_end, evicted)
         };
         let _pending = PendingSlot {
             broker: self,
@@ -116,6 +144,9 @@ impl Broker {
             slot: &slot,
         };
         let work = async {
+            if let Some(evicted) = evicted {
+                close_slots(vec![evicted]).await;
+            }
             let client = slot
                 .client
                 .get_or_try_init(|| async {
@@ -142,40 +173,13 @@ impl Broker {
             if matches!(request, Request::Watch { .. } | Request::ViewWatch { .. }) {
                 return client.call(request).await;
             }
-            let mut ownership = slot.ordered.lock().await;
-            ownership.refresh(client);
-            if ownership
-                .writer
-                .as_ref()
-                .is_some_and(|writer| writer.expires.is_some_and(|expiry| expiry <= now()))
-            {
-                ownership.writer = None;
-                // Clear the shared remote lease before another app can use it.
-                client.call(Request::Release).await?;
+            let ownership = slot.ordered.clone().lock_owned().await;
+            // Admission owns the ordered lock. Once admitted, an exchange drains
+            // even if its caller disappears; dropping it would close every app's
+            // shared transport and lose an unrelated writer's lease.
+            if !grant.valid() || app_end.is_cancelled() {
+                return Err(Error::Denied);
             }
-            match &request {
-                Request::Claim => {
-                    if ownership
-                        .writer
-                        .as_ref()
-                        .is_some_and(|writer| writer.app != app)
-                    {
-                        return Err(Error::Busy);
-                    }
-                }
-                Request::Release | Request::Input { .. } | Request::Resize { .. } => {
-                    if ownership
-                        .writer
-                        .as_ref()
-                        .is_none_or(|writer| writer.app != app)
-                    {
-                        return Err(Error::Denied);
-                    }
-                }
-                _ => {}
-            }
-            let claim = matches!(request, Request::Claim);
-            let release = matches!(request, Request::Release);
             let request = match request {
                 Request::Input { id, bytes } => Request::Input {
                     id: self.input_id(app, id),
@@ -186,37 +190,47 @@ impl Broker {
                 },
                 other => other,
             };
-            let response = client.call(request).await?;
-            // A read may reconnect. Do not retain the old connection's lease.
-            ownership.refresh(client);
-            if claim {
-                ownership.writer = Some(Writer {
-                    app,
-                    expires: grant.expires,
+            let (send, receive) = oneshot::channel();
+            {
+                let mut tasks = self.tasks.lock().unwrap();
+                while tasks.try_join_next().is_some() {}
+                if self.stop.is_cancelled() || slot.end.is_cancelled() {
+                    return Err(closed());
+                }
+                let active = ActiveSlot::new(slot.clone());
+                let client = client.clone();
+                let end = slot.end.clone();
+                let expires = grant.expires;
+                tasks.spawn(async move {
+                    let _active = active;
+                    let response = tokio::select! {
+                        biased;
+                        _ = end.cancelled() => Err(closed()),
+                        response = ordered_call(client, ownership, app, expires, request) => response,
+                    };
+                    // A cancelled caller has no response destination.
+                    let _ = send.send(response);
                 });
-            } else if release {
-                ownership.writer = None;
             }
-            if let Response::Sessions(ids) = response {
-                Ok(Response::Sessions(
-                    ids.into_iter().filter(|id| grant.allows(*id)).collect(),
-                ))
-            } else {
-                Ok(response)
-            }
+            receive.await.unwrap_or_else(|_| Err(closed()))
         };
         let response = tokio::select! {
             biased;
             _ = self.stop.cancelled() => Err(closed()),
             _ = app_end.cancelled() => Err(Error::Denied),
             _ = slot.end.cancelled() => Err(closed()),
-            _ = expiry(grant.expires) => Err(Error::Denied),
+            _ = crate::server::wait_expiry(grant.expires) => Err(Error::Denied),
             response = work => response,
         };
         if !grant.valid() || app_end.is_cancelled() {
             return Err(Error::Denied);
         }
-        response
+        match response? {
+            Response::Sessions(ids) => Ok(Response::Sessions(
+                ids.into_iter().filter(|id| grant.allows(*id)).collect(),
+            )),
+            response => Ok(response),
+        }
     }
 
     /// Cancel this app's calls before releasing its leases. Other apps keep
@@ -242,6 +256,9 @@ impl Broker {
         close_slots(files).await;
         for slot in slots {
             let mut ownership = slot.ordered.lock().await;
+            if let Some(client) = slot.client.get() {
+                ownership.refresh(client);
+            }
             if ownership
                 .writer
                 .as_ref()
@@ -288,6 +305,8 @@ impl Broker {
                 .collect::<Vec<_>>()
         };
         close_slots(slots).await;
+        let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        while tasks.join_next().await.is_some() {}
     }
 
     pub async fn status(&self) -> serde_json::Value {
@@ -356,6 +375,104 @@ impl Drop for PendingSlot<'_> {
         }
     }
 }
+
+// A draining exchange must keep its slot pinned after its caller has gone.
+struct ActiveSlot(Arc<Slot>);
+
+impl ActiveSlot {
+    fn new(slot: Arc<Slot>) -> Self {
+        slot.users.fetch_add(1, Ordering::Relaxed);
+        Self(slot)
+    }
+}
+
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        self.0.users.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Slot {
+    fn evictable(&self) -> bool {
+        if self.users.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let Ok(mut ownership) = self.ordered.try_lock() else {
+            return false;
+        };
+        if let Some(client) = self.client.get() {
+            ownership.refresh(client);
+        }
+        ownership.writer.is_none() && ownership.uploads.is_empty()
+    }
+}
+
+async fn ordered_call(
+    client: Client,
+    mut ownership: OwnedMutexGuard<Ownership>,
+    app: EndpointId,
+    expires: Option<u64>,
+    request: Request,
+) -> Result<Response> {
+    ownership.refresh(&client);
+    if ownership
+        .writer
+        .as_ref()
+        .is_some_and(|writer| writer.expires.is_some_and(|expiry| expiry <= now()))
+    {
+        // Do not publish an unowned lease if release fails.
+        if let Err(error) = client.call(Request::Release).await {
+            client.disconnect().await;
+            ownership.refresh(&client);
+            return Err(error);
+        }
+        ownership.writer = None;
+    }
+    match &request {
+        Request::Claim => {
+            if ownership
+                .writer
+                .as_ref()
+                .is_some_and(|writer| writer.app != app)
+            {
+                return Err(Error::Busy);
+            }
+        }
+        Request::Release | Request::Input { .. } | Request::Resize { .. } => {
+            if ownership
+                .writer
+                .as_ref()
+                .is_none_or(|writer| writer.app != app)
+            {
+                return Err(Error::Denied);
+            }
+        }
+        _ => {}
+    }
+    let claim = matches!(request, Request::Claim);
+    let release = matches!(request, Request::Release);
+    let upload = match &request {
+        Request::Upload { name, finish, .. } => Some((name.clone(), *finish)),
+        _ => None,
+    };
+    let response = client.call(request).await;
+    // Reads can reconnect. Neither a writer nor staging survives that transport.
+    ownership.refresh(&client);
+    if let Some((name, finish)) = upload {
+        if response.is_ok() && !finish {
+            ownership.uploads.insert(name);
+        } else {
+            ownership.uploads.remove(&name);
+        }
+    }
+    let response = response?;
+    if claim {
+        ownership.writer = Some(Writer { app, expires });
+    } else if release {
+        ownership.writer = None;
+    }
+    Ok(response)
+}
 impl Ownership {
     fn refresh(&mut self, client: &Client) {
         let lifecycle = self
@@ -363,6 +480,7 @@ impl Ownership {
             .get_or_insert_with(|| client.subscribe_lifecycle());
         if lifecycle.has_changed().unwrap_or(true) || *lifecycle.borrow() != Lifecycle::Connected {
             self.writer = None;
+            self.uploads.clear();
             lifecycle.borrow_and_update();
         }
     }
@@ -433,18 +551,6 @@ async fn close_slots(slots: Vec<Arc<Slot>>) {
         if let Some(client) = slot.client.get() {
             client.close().await;
         }
-    }
-}
-
-async fn expiry(expires: Option<u64>) {
-    match expires {
-        Some(expires) => {
-            let elapsed = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            tokio::time::sleep(Duration::from_secs(expires).saturating_sub(elapsed)).await;
-        }
-        None => std::future::pending().await,
     }
 }
 

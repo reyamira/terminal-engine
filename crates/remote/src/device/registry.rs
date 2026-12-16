@@ -17,7 +17,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_TICKET: usize = 64 * 1024;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -35,6 +35,8 @@ struct Invitation {
     identity: Identity,
     expires: u64,
     automatic: bool,
+    #[serde(default)]
+    generation: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -49,6 +51,12 @@ struct State {
     revoked: HashSet<EndpointId>,
     #[serde(default)]
     require_explicit_approval: bool,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    invalidated: HashMap<EndpointId, u64>,
+    #[serde(default)]
+    tailnet: HashSet<EndpointId>,
 }
 
 impl State {
@@ -61,13 +69,62 @@ impl State {
             invitations: HashMap::new(),
             revoked: HashSet::new(),
             require_explicit_approval: false,
+            generation: 0,
+            invalidated: HashMap::new(),
+            tailnet: HashSet::new(),
         }
+    }
+
+    fn upgrade(&mut self) {
+        if self.version == 1 {
+            // Legacy tickets cannot prove they followed a recorded revocation.
+            self.generation = 1;
+            self.invalidated = self.revoked.iter().map(|id| (*id, 1)).collect();
+            for invitation in self.invitations.values_mut() {
+                invitation.generation = 0;
+            }
+            // Legacy device records do not identify their enrollment source.
+            self.tailnet.clear();
+            self.version = VERSION;
+        }
+    }
+
+    fn invalidate(&mut self, id: EndpointId) -> Result<()> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| Error::Invalid("registry generation exhausted".into()))?;
+        self.invalidated.insert(id, self.generation);
+        self.revoked.insert(id);
+        self.tailnet.remove(&id);
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
         if self.version != VERSION || self.device == self.owner {
             return Err(Error::Invalid(
                 "unsupported registry version or duplicate local identities".into(),
+            ));
+        }
+        if self
+            .invalidated
+            .values()
+            .any(|generation| *generation == 0 || *generation > self.generation)
+            || self
+                .invitations
+                .values()
+                .any(|invitation| invitation.generation > self.generation)
+            || self
+                .revoked
+                .iter()
+                .any(|id| !self.invalidated.contains_key(id))
+            || self
+                .tailnet
+                .iter()
+                .any(|id| !self.snapshot.devices.contains_key(id))
+        {
+            return Err(Error::Invalid(
+                "inconsistent registry enrollment state".into(),
             ));
         }
         for id in self
@@ -229,6 +286,7 @@ impl Registry {
                     identity,
                     expires,
                     automatic,
+                    generation: state.generation,
                 },
             );
             Ok(())
@@ -237,27 +295,45 @@ impl Registry {
     }
 
     /// Consume a ticket and persist approval or pending consent in one commit.
-    /// Even an expired existing approval cannot be overwritten by enrollment.
+    /// Expired device grants and pending requests can be replaced by fresh consent.
     pub fn redeem(&self, peer: EndpointId, ticket: &str) -> Result<bool> {
         let addr = destination(ticket)?;
         let hash = ticket_hash(ticket);
         self.change(|state| {
             state.external(peer)?;
             if addr.id != state.device
-                || state.snapshot.devices.contains_key(&peer)
+                || state
+                    .snapshot
+                    .devices
+                    .get(&peer)
+                    .is_some_and(|identity| identity.grant.valid())
                 || state.snapshot.apps.contains_key(&peer)
-                || state.snapshot.pending.contains_key(&peer)
+                || state
+                    .snapshot
+                    .pending
+                    .get(&peer)
+                    .is_some_and(|identity| identity.grant.valid())
             {
                 return Err(Error::Denied);
             }
             let invitation = state.invitations.get(&hash).ok_or(Error::Denied)?;
-            if invitation.expires <= now() || !invitation.identity.grant.valid() {
+            if invitation.expires <= now()
+                || !invitation.identity.grant.valid()
+                || (invitation.automatic
+                    && state
+                        .invalidated
+                        .get(&peer)
+                        .is_some_and(|generation| invitation.generation < *generation))
+            {
                 return Err(Error::Denied);
             }
             let invitation = state
                 .invitations
                 .remove(&hash)
                 .expect("validated invitation");
+            state.snapshot.devices.remove(&peer);
+            state.snapshot.pending.remove(&peer);
+            state.tailnet.remove(&peer);
             let target = if invitation.automatic {
                 &mut state.snapshot.devices
             } else {
@@ -282,6 +358,7 @@ impl Registry {
                 return Err(Error::Denied);
             }
             state.snapshot.devices.insert(id, identity);
+            state.tailnet.remove(&id);
             state.revoked.remove(&id);
             Ok(())
         })
@@ -294,15 +371,16 @@ impl Registry {
                 return Err(Error::Denied);
             }
             state.snapshot.pending.remove(&id);
-            state.revoked.insert(id);
+            state.invalidate(id)?;
             Ok(())
         })
     }
 
     pub fn device(&self, id: EndpointId, value: Option<Identity>) -> Result<()> {
         self.change(|state| {
+            state.external(id)?;
             if let Some(identity) = value {
-                state.external(id)?;
+                state.tailnet.remove(&id);
                 if state.snapshot.apps.contains_key(&id) || !identity.grant.valid() {
                     return Err(Error::Denied);
                 }
@@ -312,8 +390,32 @@ impl Registry {
             } else {
                 state.snapshot.devices.remove(&id);
                 state.snapshot.pending.remove(&id);
-                state.revoked.insert(id);
+                state.invalidate(id)?;
             }
+            Ok(())
+        })
+    }
+
+    /// Import external consent without replacing local decisions or local grants.
+    /// Only an expired grant from this same source can be renewed automatically.
+    pub fn import_tailnet(&self, id: EndpointId, identity: Identity) -> Result<()> {
+        self.change(|state| {
+            state.external(id)?;
+            if !identity.grant.valid()
+                || state.require_explicit_approval
+                || state.revoked.contains(&id)
+                || state.snapshot.apps.contains_key(&id)
+                || state.snapshot.pending.contains_key(&id)
+                || state
+                    .snapshot
+                    .devices
+                    .get(&id)
+                    .is_some_and(|existing| existing.grant.valid() || !state.tailnet.contains(&id))
+            {
+                return Err(Error::Denied);
+            }
+            state.snapshot.devices.insert(id, identity);
+            state.tailnet.insert(id);
             Ok(())
         })
     }

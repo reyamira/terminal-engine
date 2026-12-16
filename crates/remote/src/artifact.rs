@@ -121,7 +121,7 @@ impl Client {
         Ok(range)
     }
 
-    /// Resume into a dedicated partial file, checking all existing ranges first.
+    /// Resume into an exclusive, read/write regular file without append mode.
     /// Corrupt or incomplete ranges are fetched again. Errors preserve the partial
     /// file for another call with the same manifest. Do not share its file handle
     /// with another task. Success verifies the complete content and syncs the file.
@@ -131,8 +131,19 @@ impl Client {
         file: &mut std::fs::File,
     ) -> Result<()> {
         manifest.validate()?;
+        use rustix::fs::{OFlags, fcntl_getfl};
+        let flags = fcntl_getfl(&*file).map_err(std::io::Error::from)?;
+        if flags & (OFlags::RWMODE | OFlags::APPEND) != OFlags::RDWR {
+            return Err(invalid(
+                "artifact destination must allow reads and in-place writes",
+            ));
+        }
         let mut file = tokio::fs::File::from_std(file.try_clone()?);
-        let existing = file.metadata().await?.len();
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            return Err(invalid("artifact destination must be a regular file"));
+        }
+        let existing = metadata.len();
         let mut buffer = vec![0; CHUNK];
         let mut content = blake3::Hasher::new();
         for (index, expected) in manifest.chunks.iter().enumerate() {
@@ -150,10 +161,13 @@ impl Client {
                 let range = self.artifact_range(manifest, offset).await?;
                 file.seek(SeekFrom::Start(offset)).await?;
                 file.write_all(&range.bytes).await?;
-                content.update(&range.bytes);
-            } else {
-                content.update(bytes);
+                // Hash the stored bytes, not the network buffer. The seek also
+                // waits for the pending file write before reading this range.
+                file.flush().await?;
+                file.seek(SeekFrom::Start(offset)).await?;
+                file.read_exact(bytes).await?;
             }
+            content.update(bytes);
         }
         if Id(*content.finalize().as_bytes()) != manifest.id {
             return Err(invalid("artifact content failed verification"));
