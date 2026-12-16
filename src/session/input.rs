@@ -4,26 +4,30 @@ mod modes;
 mod mouse;
 
 use super::Session;
-use crate::{Event as IntelligenceEvent, Result, vt};
+use crate::{Event as IntelligenceEvent, Result, stream::InputOrigin, vt};
 use libghostty_vt::{mode::Mode, terminal::ScrollViewport};
+use std::fs::File;
 #[cfg(feature = "pty")]
 use std::io::{self, Read};
 
 impl Session {
     pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
         self.outbound.submit(bytes)?;
-        self.observe_raw_input(bytes);
+        self.observe_input(InputOrigin::Raw, bytes);
         self.finish_raw_input(!bytes.is_empty())?;
         Ok(())
     }
 
-    pub(super) fn observe_raw_input(&self, bytes: &[u8]) {
-        self.effects
-            .borrow_mut()
-            .stream
-            .input(crate::stream::InputOrigin::Raw, bytes);
+    pub(super) fn observe_input(&self, origin: InputOrigin, bytes: &[u8]) {
+        self.effects.borrow_mut().stream.input(origin, bytes);
         #[cfg(feature = "recording")]
         self.record_input(bytes);
+    }
+
+    fn observe_input_batch(&self, origin: InputOrigin, batch: &mut File) {
+        self.effects.borrow_mut().stream.batch(origin, batch);
+        #[cfg(feature = "recording")]
+        self.record_batch(batch);
     }
 
     #[cfg(feature = "pty")]
@@ -47,7 +51,7 @@ impl Session {
             }
             match reader.read(&mut buffer) {
                 Ok(0) => return,
-                Ok(count) => self.observe_raw_input(&buffer[..count]),
+                Ok(count) => self.observe_input(InputOrigin::Raw, &buffer[..count]),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     #[cfg(feature = "recording")]

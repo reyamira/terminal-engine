@@ -130,6 +130,15 @@ fn with_value<T: Copy, R>(cell: &Cell<T>, value: T, f: impl FnOnce() -> R) -> R 
     f()
 }
 
+#[cfg(feature = "pty")]
+pub(crate) fn input_error(error: io::Error) -> crate::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        crate::Error::new(crate::ErrorKind::LimitExceeded, error.to_string())
+    } else {
+        error.into()
+    }
+}
+
 /// All input paths (including native callbacks) share the same liveness check.
 pub(crate) enum Outbound {
     #[cfg(feature = "pty")]
@@ -172,10 +181,7 @@ impl Outbound {
     pub fn submit_tracked(&self, bytes: &[u8]) -> Result<Option<(u64, u64)>> {
         match self.live()? {
             #[cfg(feature = "pty")]
-            Self::Owned(input, _) => input
-                .submit_receipt(bytes)
-                .map(Some)
-                .map_err(crate::session::transport::input_error),
+            Self::Owned(input, _) => input.submit_receipt(bytes).map(Some).map_err(input_error),
             Self::Attached { host, .. } => {
                 let mut writer = host.borrow_mut();
                 writer
@@ -191,9 +197,7 @@ impl Outbound {
     pub fn submit_reader(&self, reader: &mut impl Read) -> Result<()> {
         match self.live()? {
             #[cfg(feature = "pty")]
-            Self::Owned(input, _) => input
-                .submit_reader(reader)
-                .map_err(crate::session::transport::input_error),
+            Self::Owned(input, _) => input.submit_reader(reader).map_err(input_error),
             Self::Attached { host, .. } => {
                 let mut writer = host.borrow_mut();
                 io::copy(reader, &mut *writer)

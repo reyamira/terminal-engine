@@ -66,12 +66,7 @@ impl Session {
         }
         if !self.encoded.is_empty() {
             *receipt = self.submit_tracked(&self.encoded)?;
-            self.effects
-                .borrow_mut()
-                .stream
-                .input(crate::stream::InputOrigin::Mouse, &self.encoded);
-            #[cfg(feature = "recording")]
-            self.record_input(&self.encoded);
+            self.observe_input(crate::stream::InputOrigin::Mouse, &self.encoded);
         }
         self.mouse_buttons = buttons;
         self.check_reply()?;
@@ -91,12 +86,7 @@ impl Session {
         }
         batch.rewind()?;
         self.outbound.submit_reader(&mut batch)?;
-        self.effects
-            .borrow_mut()
-            .stream
-            .batch(crate::stream::InputOrigin::Mouse, &mut batch);
-        #[cfg(feature = "recording")]
-        self.record_batch(&mut batch);
+        self.observe_input_batch(crate::stream::InputOrigin::Mouse, &mut batch);
         self.mouse_buttons = buttons;
         self.check_reply()
     }

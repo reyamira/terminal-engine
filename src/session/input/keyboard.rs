@@ -100,12 +100,7 @@ impl Session {
         // Legacy releases and modifier-only events can legitimately produce no bytes.
         if has_output {
             *receipt = self.submit_tracked(&self.encoded)?;
-            self.effects
-                .borrow_mut()
-                .stream
-                .input(crate::stream::InputOrigin::Keyboard, &self.encoded);
-            #[cfg(feature = "recording")]
-            self.record_input(&self.encoded);
+            self.observe_input(crate::stream::InputOrigin::Keyboard, &self.encoded);
         }
         self.finish_keyboard(
             pressed && (cancel || (committed_text && has_output)),
@@ -133,12 +128,7 @@ impl Session {
         batch.rewind()?;
         if has_output {
             self.outbound.submit_reader(&mut batch)?;
-            self.effects
-                .borrow_mut()
-                .stream
-                .batch(crate::stream::InputOrigin::Keyboard, &mut batch);
-            #[cfg(feature = "recording")]
-            self.record_batch(&mut batch);
+            self.observe_input_batch(crate::stream::InputOrigin::Keyboard, &mut batch);
         }
         self.finish_keyboard(clear_preedit, has_output)
     }

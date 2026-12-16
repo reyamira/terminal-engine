@@ -1,6 +1,8 @@
 //! Explicit transport admission and byte-delivery boundaries.
 mod budget;
 use super::Session;
+#[cfg(feature = "pty")]
+use crate::transport::input_error;
 use crate::{Result, SessionId};
 #[cfg(feature = "pty")]
 pub(crate) use budget::{Account, Kind, Wake};
@@ -68,15 +70,6 @@ fn unsupported() -> crate::Error {
         crate::ErrorKind::Unsupported,
         "operation requires an owned PTY transport",
     )
-}
-
-#[cfg(feature = "pty")]
-pub(crate) fn input_error(error: std::io::Error) -> crate::Error {
-    if error.kind() == std::io::ErrorKind::WouldBlock {
-        crate::Error::new(crate::ErrorKind::LimitExceeded, error.to_string())
-    } else {
-        error.into()
-    }
 }
 
 impl Session {
@@ -163,7 +156,7 @@ impl Session {
             let receipt = self
                 .submit_tracked(bytes)?
                 .expect("owned transport receipt");
-            self.observe_raw_input(bytes);
+            self.observe_input(crate::stream::InputOrigin::Raw, bytes);
             self.complete_receipt_input(!bytes.is_empty());
             return Ok(receipt);
         }
