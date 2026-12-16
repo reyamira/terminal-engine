@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::SessionOptions;
+use crate::model::{FrameOptions, SessionOptions};
 
 fn session(columns: u32, rows: u32) -> Session {
     Session::replay(SessionOptions {
@@ -312,4 +312,40 @@ fn rebinding_drops_old_content_and_subscriptions() {
     assert!(!text.contains("private"));
     assert!(!text.contains("secret"));
     assert_ne!(view.frame().unwrap().image_screen, old_image_screen);
+}
+
+#[test]
+fn skipped_changes_preserve_each_observers_row_revisions() {
+    let mut owner = session(12, 2);
+    owner.feed(b"original").unwrap();
+    let mut fast = owner.view().unwrap();
+    let mut slow = owner.view().unwrap();
+    let initial = fast.frame().unwrap().lines[0].revision;
+    assert_eq!(slow.frame().unwrap().lines[0].revision, initial);
+    owner.feed(b"\rmodified").unwrap();
+    let changed = fast.frame().unwrap().lines[0].revision;
+    assert_ne!(changed, initial);
+    owner.feed(b"\roriginal").unwrap();
+    assert_ne!(fast.frame().unwrap().lines[0].revision, changed);
+    let frame = slow.frame().unwrap();
+    assert_eq!(frame.lines[0].revision, initial);
+    assert_eq!(frame.lines[0].cells[0].text, "o");
+}
+
+#[test]
+fn shared_frames_preserve_graphemes_spacers_and_blanks_after_reuse() {
+    let mut owner = session(12, 2);
+    let mut first = owner.view().unwrap();
+    let mut second = owner.view().unwrap();
+    for text in ["", "a界e\u{301}", "x", "👩‍👩‍👧‍👧", ""] {
+        owner
+            .feed(format!("\x1b[H\x1b[2J{text}").as_bytes())
+            .unwrap();
+        let source = owner.frame().unwrap();
+        for view in [&mut first, &mut second] {
+            let frame = view.frame().unwrap();
+            assert_eq!(frame.lines[0].cells, source.lines[0].cells);
+            assert_eq!(frame.lines[1].cells[0].text, " ");
+        }
+    }
 }

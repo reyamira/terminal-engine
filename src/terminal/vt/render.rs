@@ -236,11 +236,7 @@ impl Renderer {
                     if column >= columns as usize {
                         break;
                     }
-                    let target = if compare {
-                        &mut self.scratch
-                    } else {
-                        &mut line.cells[column]
-                    };
+                    let target = &mut self.scratch;
                     target.width = match cell.raw_cell().and_then(|c| c.wide())? {
                         CellWide::Narrow => 1,
                         CellWide::Wide => 2,
@@ -298,8 +294,19 @@ impl Renderer {
                         column >= range.start_x as usize && column <= range.end_x as usize
                     });
                     target.image_placeholder = target.text.starts_with('\u{10eeee}');
-                    if compare && self.scratch != line.cells[column] {
-                        std::mem::swap(&mut self.scratch, &mut line.cells[column]);
+                    if !compare || self.scratch != line.cells[column] {
+                        let target = &mut line.cells[column];
+                        std::mem::swap(&mut self.scratch, target);
+                        // Keep one native UTF-8 decode buffer. New cell strings
+                        // use their exact byte length, not String's minimum
+                        // growth capacity; existing cell allocations are reused.
+                        std::mem::swap(&mut self.scratch.text, &mut target.text);
+                        if target.text.capacity() < self.scratch.text.len() {
+                            target.text = self.scratch.text.clone();
+                        } else {
+                            target.text.clear();
+                            target.text.push_str(&self.scratch.text);
+                        }
                         row_changed = true;
                     }
                     column += 1;

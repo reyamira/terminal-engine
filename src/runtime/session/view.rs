@@ -1,16 +1,17 @@
 use super::{Session, SessionId, inspection};
 use crate::{
     Result,
-    model::{Frame, FrameOptions, ScrollNavigation, SearchResult, SelectionInput},
+    model::{Frame, ScrollNavigation, SearchResult, SelectionInput},
     vt,
 };
 use libghostty_vt::{screen::Screen, terminal::ScrollViewport};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
+mod frames;
 #[cfg(feature = "native-offscreen")]
 mod gpu;
 mod replica;
@@ -46,9 +47,11 @@ pub struct View {
     review: Option<review::ReviewState>,
     replica: Rc<RefCell<Replica>>,
     subscriptions: Weak<RefCell<Vec<Weak<RefCell<Replica>>>>>,
-    frame_capacity: Rc<Cell<usize>>,
+    frame_capacity: Rc<RefCell<frames::FrameMemory>>,
     revision_offset: u64,
     renderer: vt::Renderer,
+    shared_frame: Option<Rc<Frame>>,
+    capture_id: Option<u64>,
     captured_revision: Option<u64>,
     animation_revision: Option<u64>,
     overscan: (u16, u16),
@@ -68,9 +71,10 @@ impl View {
         let replica = session.views.replica(session)?;
         let alternate_screen = replica.borrow().terminal.active_screen()? == Screen::Alternate;
         let renderer = vt::Renderer::new()?;
-        let frame_capacity = Rc::new(Cell::new(super::resources::frame_capacity_bytes(
-            &renderer.frame,
-        )));
+        let frame_capacity = Rc::new(RefCell::new(frames::FrameMemory {
+            private_capacity: super::resources::frame_capacity_bytes(&renderer.frame),
+            shared: Weak::new(),
+        }));
         let subscriptions = session.views.subscribe(&frame_capacity);
         Ok(Self {
             id: SessionId(uuid::Uuid::new_v4()),
@@ -81,6 +85,8 @@ impl View {
             frame_capacity,
             revision_offset: 0,
             renderer,
+            shared_frame: None,
+            capture_id: None,
             captured_revision: None,
             animation_revision: None,
             overscan: (0, 0),
@@ -165,7 +171,7 @@ impl View {
             .revision()
             .wrapping_add(1)
             .wrapping_sub(replacement.replica.borrow().revision);
-        replacement.renderer.frame.image_screen = self.renderer.frame.image_screen.wrapping_add(1);
+        replacement.renderer.frame.image_screen = self.current_frame().image_screen.wrapping_add(1);
         *self = replacement;
         Ok(())
     }
@@ -325,55 +331,6 @@ impl View {
         let replica = self.replica.borrow();
         replica.check()?;
         crate::images::with_resource(&replica.terminal, id, visitor)
-    }
-
-    pub fn frame(&mut self) -> Result<&Frame> {
-        self.frame_with_options(FrameOptions::default())
-    }
-
-    pub fn frame_with_options(&mut self, options: FrameOptions) -> Result<&Frame> {
-        self.advance_animation()?;
-        let mut replica = self.replica.borrow_mut();
-        replica.check()?;
-        let overscan = (options.overscan_above, options.overscan_below);
-        let capture_changed = self.overscan != overscan;
-        if self.captured_revision != Some(replica.revision) || capture_changed {
-            let replica = &mut *replica;
-            let alternate = replica.terminal.active_screen()? == Screen::Alternate;
-            let screen_changed = alternate != self.alternate_screen;
-            // A last surviving observer may still have missed earlier captures.
-            let track_rows = Rc::strong_count(&self.replica) > 1 || !replica.row_stamps.is_empty();
-            let shared = track_rows.then_some(vt::SharedRows {
-                stamps: &mut replica.row_stamps,
-                current: replica.revision,
-                previous: if capture_changed {
-                    None
-                } else {
-                    self.captured_revision
-                },
-            });
-            let result = self.renderer.update(
-                &replica.terminal,
-                &mut replica.native_render,
-                vt::RenderUpdate {
-                    revision: replica.revision.wrapping_add(self.revision_offset),
-                    force: replica.force_frame || capture_changed,
-                    screen_changed,
-                    capture: Some(options),
-                    shared,
-                },
-            );
-            self.frame_capacity.set(
-                super::resources::frame_capacity_bytes(&self.renderer.frame)
-                    .saturating_add(self.renderer.scratch_capacity_bytes()),
-            );
-            result?;
-            replica.force_frame = false;
-            self.alternate_screen = alternate;
-            self.overscan = overscan;
-            self.captured_revision = Some(replica.revision);
-        }
-        Ok(&self.renderer.frame)
     }
 
     fn advance_animation(&mut self) -> Result<()> {

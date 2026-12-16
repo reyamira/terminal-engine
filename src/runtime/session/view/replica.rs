@@ -1,4 +1,7 @@
-use super::View;
+use super::{
+    View,
+    frames::{CapturedFrame, FrameMemory, RecycledFrame},
+};
 use crate::{
     Result,
     model::{CursorDefaults, Theme},
@@ -12,7 +15,8 @@ use libghostty_vt::{
     terminal::ScrollViewport,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
+    collections::HashSet,
     mem::size_of,
     rc::{Rc, Weak},
 };
@@ -34,6 +38,9 @@ pub(super) struct Replica {
     pub(super) force_frame: bool,
     pub(super) shareable: bool,
     pub(super) row_stamps: Vec<u64>,
+    pub(super) captures: Vec<CapturedFrame>,
+    pub(super) recycled_frame: Option<RecycledFrame>,
+    pub(super) next_capture_id: u64,
     cursor_defaults: CursorDefaults,
     error: Option<crate::Error>,
 }
@@ -100,6 +107,9 @@ impl Replica {
             force_frame: true,
             shareable: true,
             row_stamps: Vec::new(),
+            captures: Vec::new(),
+            recycled_frame: None,
+            next_capture_id: 1,
             cursor_defaults,
             error: None,
         })
@@ -129,7 +139,7 @@ impl Replica {
 #[derive(Default)]
 pub(crate) struct ViewFeed {
     replicas: Rc<RefCell<Vec<Weak<RefCell<Replica>>>>>,
-    frames: RefCell<Vec<Weak<Cell<usize>>>>,
+    frames: RefCell<Vec<Weak<RefCell<FrameMemory>>>>,
 }
 
 impl ViewFeed {
@@ -151,7 +161,7 @@ impl ViewFeed {
 
     pub(super) fn subscribe(
         &self,
-        frame_capacity: &Rc<Cell<usize>>,
+        frame_capacity: &Rc<RefCell<FrameMemory>>,
     ) -> Weak<RefCell<Vec<Weak<RefCell<Replica>>>>> {
         let mut frames = self.frames.borrow_mut();
         frames.retain(|frame| frame.strong_count() != 0);
@@ -182,12 +192,14 @@ impl ViewFeed {
         let mut frames = self.frames.borrow_mut();
         frames.retain(|frame| frame.strong_count() != 0);
         let mut usage = resources::ViewMemoryAccounting {
+            // Frame snapshots can belong to both a replica cache and several views.
             accounted_rust_capacity_bytes: size_of::<RefCell<Vec<Weak<RefCell<Replica>>>>>()
                 + 2 * size_of::<usize>()
                 + replicas.capacity() * size_of::<Weak<RefCell<Replica>>>()
-                + frames.capacity() * size_of::<Weak<Cell<usize>>>(),
+                + frames.capacity() * size_of::<Weak<RefCell<FrameMemory>>>(),
             ..Default::default()
         };
+        let mut captured = HashSet::new();
         for replica in replicas.iter().filter_map(Weak::upgrade) {
             let replica = replica.borrow();
             let native = replica.terminal.memory_usage()?;
@@ -203,19 +215,50 @@ impl ViewFeed {
                 .accounted_rust_capacity_bytes
                 .saturating_add(size_of::<RefCell<Replica>>() + 2 * size_of::<usize>())
                 .saturating_add(replica.row_stamps.capacity() * size_of::<u64>())
+                .saturating_add(replica.captures.capacity() * size_of::<CapturedFrame>())
+                .saturating_add(
+                    replica
+                        .recycled_frame
+                        .as_ref()
+                        .map_or(0, |buffer| resources::frame_capacity_bytes(&buffer.frame)),
+                )
                 .saturating_add(
                     replica
                         .error
                         .as_ref()
                         .map_or(0, crate::Error::heap_capacity_bytes),
                 );
+            for capture in &replica.captures {
+                if let Some(frame) = capture.frame.upgrade()
+                    && captured.insert(Rc::as_ptr(&frame))
+                {
+                    usage.accounted_rust_capacity_bytes = usage
+                        .accounted_rust_capacity_bytes
+                        .saturating_add(resources::frame_capacity_bytes(&frame))
+                        .saturating_add(size_of::<crate::Frame>() + 2 * size_of::<usize>());
+                } else if captured.insert(capture.frame.as_ptr()) {
+                    // An expired weak cache entry still owns its Rc allocation.
+                    usage.accounted_rust_capacity_bytes = usage
+                        .accounted_rust_capacity_bytes
+                        .saturating_add(size_of::<crate::Frame>() + 2 * size_of::<usize>());
+                }
+            }
         }
         for frame in frames.iter().filter_map(Weak::upgrade) {
             usage.count += 1;
+            let frame = frame.borrow();
             usage.accounted_rust_capacity_bytes = usage
                 .accounted_rust_capacity_bytes
-                .saturating_add(size_of::<Cell<usize>>() + 2 * size_of::<usize>())
-                .saturating_add(frame.get());
+                .saturating_add(size_of::<RefCell<FrameMemory>>() + 2 * size_of::<usize>())
+                .saturating_add(frame.private_capacity);
+            if let Some(shared) = frame.shared.upgrade()
+                && captured.insert(Rc::as_ptr(&shared))
+            {
+                usage.accounted_rust_capacity_bytes = usage
+                    .accounted_rust_capacity_bytes
+                    .saturating_add(resources::frame_capacity_bytes(&shared))
+                    .saturating_add(size_of::<crate::Frame>() + 2 * size_of::<usize>());
+            }
         }
         Ok(usage)
     }
@@ -338,6 +381,7 @@ impl View {
         }
         self.replica = replacement;
         self.captured_revision = None;
+        self.capture_id = None;
         Ok(())
     }
 }

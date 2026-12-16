@@ -6,7 +6,7 @@ pub struct FrameOptions {
     pub overscan_below: u16,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Frame {
     pub columns: u32,
     pub rows: u32,
@@ -28,7 +28,7 @@ pub struct Frame {
     pub image_placements_generation: u64,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Cursor {
     pub column: u32,
     pub row: u32,
@@ -40,7 +40,7 @@ pub struct Cursor {
     pub wide_tail: bool,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct FrameRow {
     /// Viewport index, absent for overscan rows.
     pub index: Option<u32>,
@@ -65,7 +65,7 @@ fn serialize_row_id<S: serde::Serializer>(
 
 /// Colors are final display RGB values, with inverse, faint, and invisible applied.
 /// Style flags preserve protocol state. Consumers must not apply those effects again.
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FrameCell {
     pub text: String,
     pub width: u8,
