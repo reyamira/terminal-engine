@@ -1,7 +1,7 @@
 use super::Session;
 use crate::{
     PtySize, Result,
-    recording::{Options, Recording, SessionRecorder},
+    recording::{Options, Recording, RetentionLimits, RetentionStatus, SessionRecorder},
 };
 use std::{
     fs::File,
@@ -12,8 +12,26 @@ impl Session {
     /// Start with a snapshot of the current terminal. Output may include echoed
     /// input, even when explicit input capture is disabled.
     pub fn start_recording(&mut self, options: Options) -> Result<()> {
-        if self.is_recording() {
-            return Err("session is already recording".into());
+        self.start_recording_inner(options, None)
+    }
+
+    /// Stop capture before retained events or checkpoint buffers exceed a limit.
+    /// Retrieve the replayable prefix with `stop_recording` after an automatic stop.
+    pub fn start_recording_with_limits(
+        &mut self,
+        options: Options,
+        limits: RetentionLimits,
+    ) -> Result<()> {
+        self.start_recording_inner(options, Some(limits))
+    }
+
+    fn start_recording_inner(
+        &mut self,
+        options: Options,
+        limits: Option<RetentionLimits>,
+    ) -> Result<()> {
+        if self.effects.borrow().recording.is_some() {
+            return Err("session already has a recording; call stop_recording first".into());
         }
         let size = PtySize::new(self.columns, self.rows, self.cell_width, self.cell_height)?;
         let initial_viewport_row = if self.terminal.viewport_active()? {
@@ -24,13 +42,21 @@ impl Session {
                     .map_err(|_| "viewport offset exceeds native range")?,
             )
         };
-        let mut recorder = SessionRecorder::new(
-            self.snapshot()?,
-            Some(self.checkpoint_continuation()?),
-            size,
-            options,
-            initial_viewport_row,
-        )?;
+        let snapshot = self.snapshot()?;
+        let continuation = Some(self.checkpoint_continuation()?);
+        let mut recorder = match limits {
+            Some(limits) => SessionRecorder::new_with_limits(
+                snapshot,
+                continuation,
+                size,
+                options,
+                initial_viewport_row,
+                Some(limits),
+            )?,
+            None => {
+                SessionRecorder::new(snapshot, continuation, size, options, initial_viewport_row)?
+            }
+        };
         if let Some(code) = self.exit_code {
             recorder.exited(code);
         }
@@ -38,8 +64,22 @@ impl Session {
         Ok(())
     }
 
+    /// False after an automatic retention stop, even before the recording is taken.
     pub fn is_recording(&self) -> bool {
-        self.effects.borrow().recording.is_some()
+        self.effects
+            .borrow()
+            .recording
+            .as_ref()
+            .is_some_and(|recorder| recorder.is_active())
+    }
+
+    /// Includes stopped capture until `stop_recording` takes the recording.
+    pub fn recording_status(&self) -> Option<RetentionStatus> {
+        self.effects
+            .borrow()
+            .recording
+            .as_ref()
+            .map(|recorder| recorder.status())
     }
 
     /// Take the timeline without closing the session or changing its viewport.
@@ -113,6 +153,9 @@ impl Session {
                     return Ok(());
                 }
                 self.record_input(&buffer[..n]);
+                if !self.is_recording() {
+                    return Ok(());
+                }
             }
         };
         if let Err(error) = capture() {

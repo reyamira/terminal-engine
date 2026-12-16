@@ -74,6 +74,151 @@ fn input_capture_requires_explicit_permission_and_preserves_binary_bytes() {
 }
 
 #[test]
+fn bounded_capture_stops_at_a_replayable_prefix_without_replacing_it() {
+    let mut session = Session::replay(options()).unwrap();
+    let limits = RetentionLimits {
+        max_events: 4,
+        max_heap_bytes: 1024 * 1024,
+    };
+    session
+        .start_recording_with_limits(
+            Options {
+                record_input: false,
+                checkpoint_interval: Duration::ZERO,
+            },
+            limits,
+        )
+        .unwrap();
+    session.feed(b"A").unwrap();
+    session.feed(b"\x1b[3").unwrap();
+    session.feed(b"1mNOT CAPTURED").unwrap();
+    assert!(!session.is_recording());
+    let stopped = session.recording_status().unwrap();
+    assert_eq!(stopped.stopped, Some(RetentionLimit::Events));
+    assert_eq!(stopped.retained_events, 4);
+    assert!(stopped.retained_heap_bytes <= limits.max_heap_bytes);
+    session.feed(b"STILL LIVE").unwrap();
+    assert_eq!(session.recording_status(), Some(stopped));
+    assert!(session.start_recording(Options::default()).is_err());
+    let recording = session.stop_recording().unwrap();
+    assert_eq!(recording.events().len(), 4);
+    assert_eq!(recording.retained_heap_bytes(), stopped.retained_heap_bytes);
+    let recording = Recording::from_json(&recording.to_json().unwrap()).unwrap();
+    assert_eq!(
+        recording.retention_stop_reason(),
+        Some(RetentionLimit::Events)
+    );
+    let mut playback = Playback::new(recording, options()).unwrap();
+    playback.seek(Duration::MAX).unwrap();
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "A");
+    playback.session_mut().feed(b"1mRESUMED").unwrap();
+    assert_eq!(
+        playback.session().read("screen", "plain").unwrap(),
+        "ARESUMED"
+    );
+    playback.seek(Duration::ZERO).unwrap();
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "");
+    assert!(session.recording_status().is_none());
+    session.start_recording(Options::default()).unwrap();
+}
+
+#[test]
+fn checkpoint_memory_stop_preserves_the_already_captured_output() {
+    let mut session = Session::replay(options()).unwrap();
+    session.start_recording(Options::default()).unwrap();
+    let initial_bytes = session.recording_status().unwrap().retained_heap_bytes;
+    session.stop_recording().unwrap();
+    let limits = RetentionLimits {
+        max_events: 100,
+        max_heap_bytes: initial_bytes + 3 * std::mem::size_of::<RecordedEvent>() + 1,
+    };
+    session
+        .start_recording_with_limits(
+            Options {
+                checkpoint_interval: Duration::ZERO,
+                ..Options::default()
+            },
+            limits,
+        )
+        .unwrap();
+    session.feed(b"A").unwrap();
+    let stopped = session.recording_status().unwrap();
+    assert_eq!(stopped.stopped, Some(RetentionLimit::HeapBytes));
+    assert!(stopped.retained_heap_bytes <= limits.max_heap_bytes);
+    let recording = session.stop_recording().unwrap();
+    assert_eq!(recording.checkpoints().len(), 1);
+    assert_eq!(
+        recording.retention_stop_reason(),
+        Some(RetentionLimit::HeapBytes)
+    );
+    let mut playback = Playback::new(recording, options()).unwrap();
+    playback.seek(Duration::MAX).unwrap();
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "A");
+}
+
+#[test]
+fn bounded_input_keeps_privacy_and_stops_before_copying_an_oversized_event() {
+    let mut session = Session::replay(options()).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    let continuation = Some(session.checkpoint_continuation().unwrap());
+    let mut recorder = SessionRecorder::new_with_limits(
+        snapshot,
+        continuation,
+        size(),
+        Options::default(),
+        None,
+        Some(RetentionLimits {
+            max_events: 3,
+            max_heap_bytes: 1024 * 1024,
+        }),
+    )
+    .unwrap();
+    let before = recorder.status();
+    recorder.input(b"PRIVATE INPUT");
+    assert_eq!(recorder.status(), before);
+    recorder.output(b"visible");
+    recorder.output(&vec![b'X'; 1024 * 1024]);
+    assert_eq!(recorder.status().stopped, Some(RetentionLimit::Events));
+    let recording = recorder.finish();
+    let json = String::from_utf8(recording.to_json().unwrap()).unwrap();
+    assert!(!json.contains("PRIVATE INPUT"));
+    assert_eq!(recording.events().len(), 3);
+
+    let mut opted_in = SessionRecorder::new_with_limits(
+        session.snapshot().unwrap(),
+        Some(session.checkpoint_continuation().unwrap()),
+        size(),
+        Options {
+            record_input: true,
+            ..Options::default()
+        },
+        None,
+        Some(RetentionLimits {
+            max_events: 10,
+            max_heap_bytes: 1024 * 1024,
+        }),
+    )
+    .unwrap();
+    opted_in.input(b"allowed");
+    opted_in.input(&vec![b'X'; 1024 * 1024]);
+    assert_eq!(opted_in.status().stopped, Some(RetentionLimit::HeapBytes));
+    assert!(!opted_in.records_input());
+    let stopped = opted_in.status();
+    opted_in.input(b"DO NOT RETAIN");
+    assert_eq!(opted_in.status(), stopped);
+    let recording = opted_in.finish();
+    assert!(
+        recording
+            .events()
+            .iter()
+            .any(|event| { matches!(&event.kind, Event::Input { bytes } if bytes == b"allowed") })
+    );
+    let mut playback = Playback::new(recording, options()).unwrap();
+    playback.seek(Duration::MAX).unwrap();
+    assert_eq!(playback.session().read("screen", "plain").unwrap(), "");
+}
+
+#[test]
 fn playback_seeks_across_native_parser_checkpoint_resize_input_and_exit() {
     let mut session = Session::replay(options()).unwrap();
     let mut recorder = recorder(&mut session, true);

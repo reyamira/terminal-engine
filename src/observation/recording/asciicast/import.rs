@@ -214,6 +214,7 @@ impl ImportBuilder {
                 version: 2,
                 size,
                 initial_viewport_row,
+                retention_stop: None,
                 events: vec![RecordedEvent {
                     at: Duration::ZERO,
                     kind: Event::Started,

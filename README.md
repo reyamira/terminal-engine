@@ -94,13 +94,23 @@ and `persistence::Checkpoint::capture` do this automatically. `applied_bytes()`
 counts parsed output, not queued output or acknowledged replies. Host replay
 metadata is opaque and limited to 16 KiB. Do not store credentials or permissions.
 
-Enable `recording` to capture a session from its current state. The recorder keeps the timeline and seek checkpoints in memory. Stop capture before the recording exceeds your storage budget.
+Enable `recording` to capture a session from its current state.
+`start_recording` keeps the timeline and seek checkpoints in memory without a limit.
+Use `start_recording_with_limits` to bound retained heap capacity and event count.
+The budget does not cap temporary snapshot memory or process RSS.
+If the initial snapshot cannot fit, capture fails to start.
+After an automatic stop, `recording_status()` returns `Some(status)` with the
+reason in `status.stopped`. Call `stop_recording()` to take the replayable prefix.
+The session continues.
 
 ```rust
 # #[cfg(feature = "recording")] {
-use terminal_engine::{recording::{Playback, Options}, Session, SessionOptions};
+use terminal_engine::{recording::{Playback, Options, RetentionLimits}, Session, SessionOptions};
 let mut session = Session::replay(SessionOptions::default())?;
-session.start_recording(Options::default())?;
+session.start_recording_with_limits(
+    Options::default(),
+    RetentionLimits { max_events: 100_000, max_heap_bytes: 64 * 1024 * 1024 },
+)?;
 session.feed(b"first line\r\n")?;
 session.resize(100, 30, 8, 16)?;
 let recording = session.stop_recording().unwrap();

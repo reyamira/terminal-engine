@@ -5,11 +5,13 @@
 mod asciicast;
 mod playback;
 mod recorder;
+mod retention;
 mod validation;
 
 pub use asciicast::{AsciicastExportOptions, AsciicastImportOptions, AsciicastVersion};
 pub use playback::Playback;
 pub(crate) use recorder::SessionRecorder;
+pub use retention::{RetentionLimit, RetentionLimits, RetentionStatus};
 
 #[cfg(test)]
 use crate::PtySize;
@@ -55,6 +57,16 @@ pub enum Event {
     Marker { label: String },
 }
 
+impl Event {
+    fn heap_capacity_bytes(&self) -> usize {
+        match self {
+            Self::Output { bytes } | Self::Input { bytes } => bytes.capacity(),
+            Self::Marker { label } => label.capacity(),
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedEvent {
     /// Monotonic time since recording began, independent of wall-clock changes.
@@ -74,6 +86,14 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    fn heap_capacity_bytes(&self) -> usize {
+        self.snapshot.capacity().saturating_add(
+            self.continuation
+                .as_ref()
+                .map_or(0, |state| state.heap_capacity_bytes()),
+        )
+    }
+
     pub fn position(&self) -> Duration {
         self.at
     }
@@ -107,6 +127,8 @@ pub struct Recording {
     initial_viewport_row: Option<usize>,
     events: Vec<RecordedEvent>,
     checkpoints: Vec<Checkpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention_stop: Option<RetentionLimit>,
 }
 
 impl Recording {
@@ -121,6 +143,36 @@ impl Recording {
     }
     pub fn duration(&self) -> Duration {
         self.events.last().map_or(Duration::ZERO, |event| event.at)
+    }
+
+    /// Present when capture stopped at a limit. Later events were not captured.
+    /// The retained recording remains a replayable prefix.
+    pub fn retention_stop_reason(&self) -> Option<RetentionLimit> {
+        self.retention_stop
+    }
+
+    /// Retained buffers, excluding this value and allocator overhead.
+    pub fn retained_heap_bytes(&self) -> usize {
+        let payload_bytes = self.events.iter().fold(0usize, |total, event| {
+            total.saturating_add(event.kind.heap_capacity_bytes())
+        });
+        let payload_bytes = self
+            .checkpoints
+            .iter()
+            .fold(payload_bytes, |total, checkpoint| {
+                total.saturating_add(checkpoint.heap_capacity_bytes())
+            });
+        payload_bytes
+            .saturating_add(
+                self.events
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RecordedEvent>()),
+            )
+            .saturating_add(
+                self.checkpoints
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Checkpoint>()),
+            )
     }
 
     pub fn to_json(&self) -> Result<Vec<u8>> {
