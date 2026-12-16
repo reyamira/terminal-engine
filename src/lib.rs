@@ -17,6 +17,8 @@
 
 #[cfg(feature = "automation")]
 pub mod automation;
+#[cfg(feature = "document")]
+pub mod document;
 mod error;
 #[cfg(any(
     feature = "render-cpu",
@@ -25,6 +27,8 @@ mod error;
 ))]
 mod graphics;
 mod intelligence;
+#[cfg(feature = "session")]
+pub mod interaction;
 #[cfg(feature = "session")]
 mod model;
 #[cfg(any(
@@ -54,6 +58,8 @@ pub use observation::accessibility;
 pub use observation::recognition;
 #[cfg(feature = "recording")]
 pub use observation::recording;
+#[cfg(feature = "session")]
+pub use runtime::attachment;
 #[cfg(feature = "session")]
 use runtime::{scheduler, session, termination};
 #[cfg(feature = "session")]

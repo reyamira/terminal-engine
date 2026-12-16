@@ -11,6 +11,11 @@ mod output;
 pub(crate) use output::OutputMarks;
 
 impl Session {
+    #[cfg(feature = "document")]
+    pub(crate) fn document_effects(&self) -> &std::cell::RefCell<crate::vt::Effects> {
+        &self.effects
+    }
+
     /// Borrow the bounded history without copying it or querying the OS. The
     /// exclusive session borrow prevents reentrancy while the history is in use.
     pub fn command_history(&mut self) -> Ref<'_, CommandHistory> {

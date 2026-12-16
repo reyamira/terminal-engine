@@ -146,7 +146,37 @@ impl OutputMarks {
         Ok(())
     }
 
+    #[cfg(feature = "document")]
+    pub(crate) fn read_document(
+        &self,
+        term: &Terminal<'_, '_>,
+        id: CommandId,
+        limit: usize,
+    ) -> crate::document::Output {
+        use crate::document::{Output, Unavailable};
+        match self.read_with(term, id, |selection| match selection {
+            Some(selection) => crate::document::capture_text(term, selection, limit),
+            None => Ok(Output::Available(String::new())),
+        }) {
+            Ok(Some(output)) => output,
+            Ok(None) => Output::Unavailable(Unavailable::GridUnavailable),
+            Err(_) => Output::Unavailable(Unavailable::CaptureFailed),
+        }
+    }
+
     fn read(&self, term: &Terminal<'_, '_>, id: CommandId) -> Result<Option<String>> {
+        self.read_with(term, id, |selection| match selection {
+            Some(selection) => format_selection(term, Some(selection), Format::Plain),
+            None => Ok(String::new()),
+        })
+    }
+
+    fn read_with<'t, T>(
+        &self,
+        term: &'t Terminal<'_, '_>,
+        id: CommandId,
+        format: impl FnOnce(Option<libghostty_vt::selection::Selection<'t>>) -> Result<T>,
+    ) -> Result<Option<T>> {
         let Some(mark) = self.commands.iter().rev().find(|m| m.id == id) else {
             return Ok(None);
         };
@@ -157,7 +187,7 @@ impl OutputMarks {
             return Ok(None);
         };
         if mark.empty {
-            return Ok(Some(String::new()));
+            return format(None).map(Some);
         }
         let Some(end) = &mark.end else {
             return Ok(None);
@@ -166,7 +196,7 @@ impl OutputMarks {
             return Ok(None);
         };
         let range = term.select(start, end, false);
-        format_selection(term, Some(range), Format::Plain).map(Some)
+        format(Some(range)).map(Some)
     }
 
     pub(super) fn command_point(&self, id: CommandId) -> Result<Option<Coordinate>> {

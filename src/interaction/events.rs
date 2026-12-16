@@ -1,0 +1,143 @@
+use crate::{KeyInput, SearchResult, SessionId};
+
+/// A host grant, never inferred from terminal output. Views remain read-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputOwnership {
+    #[default]
+    ReadOnly,
+    Owned,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+impl MouseButton {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Middle => "middle",
+            Self::Right => "right",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerAction {
+    Press(MouseButton),
+    Move,
+    Release(MouseButton),
+}
+
+/// Cell coordinates may lie outside the viewport during a captured drag.
+/// Modifiers use the same bits as `MouseInput`; Alt selects rectangles.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerEvent {
+    pub action: PointerAction,
+    pub column: i32,
+    pub row: i32,
+    pub column_fraction: f64,
+    pub row_fraction: f64,
+    pub modifiers: u32,
+    /// A host multi-click hint in 1..=3. One also permits native click counting.
+    pub click_count: u8,
+    /// Explicit host override of application mouse reporting, usually Shift.
+    pub force_selection: bool,
+}
+
+/// Positive deltas move down. The host converts physical wheel units to rows.
+/// A dispatch accepts at most 256 rows. Split larger host gestures into events.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollEvent {
+    pub delta: i32,
+    pub column: u32,
+    pub row: u32,
+    pub modifiers: u32,
+    pub force_local: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchDirection {
+    Next,
+    Previous,
+}
+
+/// Opaque, single-use clipboard exchange identity, scoped to one controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasteToken(pub(super) SessionId, pub(super) u64);
+
+#[derive(Debug)]
+pub enum InteractionEvent {
+    Keyboard(KeyInput),
+    CommitText(String),
+    Preedit(String),
+    Focus(bool),
+    Pointer(PointerEvent),
+    Scroll(ScrollEvent),
+    Search(String),
+    SearchNavigate(SearchDirection),
+    ClearSelection,
+    Copy,
+    RequestPaste,
+    /// Supply clipboard data only in response to `ReadClipboard`.
+    ProvidePaste {
+        token: PasteToken,
+        bytes: Vec<u8>,
+    },
+    /// A host decision after examining `ReviewPaste`; never inferred from output.
+    DecidePaste {
+        token: PasteToken,
+        accept: bool,
+    },
+    /// Only an explicit host activation event can produce a link intent.
+    ActivateLink {
+        column: u32,
+        row: u32,
+    },
+    /// Deliver once at `next_deadline()`. Idle controllers need no timer.
+    Deadline,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgnoreReason {
+    ReadOnly,
+    Unfocused,
+    NoCapture,
+    NoLink,
+    NoSelection,
+    StalePaste,
+    NoDeadline,
+}
+
+/// Untrusted URI data plus its source identity. This is not permission to open it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkIntent {
+    pub session_id: SessionId,
+    pub uri: String,
+}
+
+/// No variant accesses a platform clipboard or opens a URL.
+#[derive(Debug)]
+pub enum InteractionEffect {
+    None,
+    InputSent,
+    FocusChanged,
+    PreeditChanged,
+    Scrolled,
+    SelectionChanged(String),
+    SearchChanged(SearchResult),
+    WriteClipboard(String),
+    ReadClipboard(PasteToken),
+    ReviewPaste {
+        token: PasteToken,
+        byte_len: usize,
+        contains_line_breaks: bool,
+        contains_controls: bool,
+        bracketed: bool,
+    },
+    ActivateLink(LinkIntent),
+    Ignored(IgnoreReason),
+}

@@ -1,0 +1,390 @@
+//! Opt-in, framework-independent routing for a single session or observer.
+//!
+//! The host supplies events, clipboard data, authority and deadline delivery.
+//! This module never opens links, reads a clipboard, or starts a timer.
+//!
+//! ```
+//! use terminal_engine::{Session, SessionOptions};
+//! use terminal_engine::interaction::{InteractionController, InteractionEvent, InteractionEffect,
+//!     InteractionTarget};
+//! let mut session = Session::replay(SessionOptions::default())?;
+//! session.feed(b"alpha beta")?;
+//! let mut view = session.view()?;
+//! let mut controller = InteractionController::for_view(&view);
+//! let effect = controller.handle(InteractionTarget::View(&mut view),
+//!     InteractionEvent::Search("beta".into()), std::time::Instant::now())?;
+//! assert!(matches!(effect, InteractionEffect::SearchChanged(result) if result.total_matches == 1));
+//! assert!(controller.next_deadline().is_none());
+//! # Ok::<(), terminal_engine::Error>(())
+//! ```
+
+mod events;
+mod pointer;
+mod target;
+#[cfg(test)]
+mod tests;
+
+use crate::{Error, GestureInput, Result, Session, SessionId, View};
+pub use events::*;
+use std::time::{Duration, Instant};
+pub use target::InteractionTarget;
+
+#[derive(Clone, Copy)]
+enum Capture {
+    Selection,
+    Application(u8),
+}
+
+struct PendingPaste {
+    token: PasteToken,
+    bytes: Option<Vec<u8>>,
+}
+
+/// Host interaction state bound to an exact session or view incarnation.
+/// A rebound view requires a new controller. Constructors grant no input rights.
+/// A controller does not restrict callers that use `Session` input APIs directly.
+/// Standalone hosts must revoke old controllers before granting another writer.
+/// Use `handle_with_lease` for live attachments; do not mix authority styles.
+pub struct InteractionController {
+    binding: (SessionId, bool),
+    token_namespace: SessionId,
+    token_counter: u64,
+    ownership: InputOwnership,
+    // Compared only for stream continuity; never reused to authorize an event.
+    lease_identity: Option<crate::attachment::WriterLease>,
+    focused: bool,
+    composing: bool,
+    capture: Option<Capture>,
+    pointer: Option<PointerEvent>,
+    normalize_pointer: bool,
+    autoscroll_due: Option<Instant>,
+    autoscroll_interval: Duration,
+    search: String,
+    paste: Option<PendingPaste>,
+}
+
+impl InteractionController {
+    pub fn for_session(session: &Session) -> Self {
+        Self::new(session.id(), false)
+    }
+    pub fn for_view(view: &View) -> Self {
+        Self::new(view.id(), true)
+    }
+    fn new(id: SessionId, view: bool) -> Self {
+        Self {
+            binding: (id, view),
+            token_namespace: SessionId(uuid::Uuid::new_v4()),
+            token_counter: 0,
+            ownership: InputOwnership::ReadOnly,
+            focused: false,
+            lease_identity: None,
+            composing: false,
+            capture: None,
+            pointer: None,
+            normalize_pointer: true,
+            autoscroll_due: None,
+            autoscroll_interval: Duration::from_millis(40),
+            search: String::new(),
+            paste: None,
+        }
+    }
+
+    pub fn input_ownership(&self) -> InputOwnership {
+        self.ownership
+    }
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Grant or revoke standalone host input ownership. Revocation cancels pending paste and IME.
+    /// Views reject ownership grants. Terminal modes can never grant ownership.
+    pub fn set_input_ownership(
+        &mut self,
+        mut target: InteractionTarget<'_>,
+        ownership: InputOwnership,
+    ) -> Result<()> {
+        self.check(&target)?;
+        if ownership == InputOwnership::Owned && self.binding.1 {
+            return Err(Error::invalid("views cannot own terminal input"));
+        }
+        if ownership == InputOwnership::ReadOnly {
+            self.cancel(&mut target)?;
+        }
+        self.ownership = ownership;
+        Ok(())
+    }
+
+    /// A pacing deadline exists only while a selection drag is outside the viewport.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.autoscroll_due
+    }
+
+    /// Configure drag pacing; this is not an output or state polling interval.
+    pub fn set_autoscroll_interval(&mut self, interval: Duration) -> Result<()> {
+        if interval.is_zero() {
+            return Err(Error::invalid("autoscroll interval must be positive"));
+        }
+        self.autoscroll_interval = interval;
+        Ok(())
+    }
+
+    fn check(&self, target: &InteractionTarget<'_>) -> Result<()> {
+        if target.identity() != self.binding {
+            return Err(Error::invalid(
+                "interaction target belongs to another session or view binding",
+            ));
+        }
+        Ok(())
+    }
+
+    fn input_denial(&self, target: &InteractionTarget<'_>) -> Option<IgnoreReason> {
+        if self.ownership != InputOwnership::Owned || target.identity().1 {
+            Some(IgnoreReason::ReadOnly)
+        } else if !self.focused {
+            Some(IgnoreReason::Unfocused)
+        } else {
+            None
+        }
+    }
+
+    /// Validate host authority anew for this dispatch, without storing a grant.
+    /// The callback receives the source session identity, never a terminal-reported identity.
+    /// Failure overrides standalone ownership. Restoration also applies on errors.
+    /// Use one logical input stream; cancel it before changing the host principal.
+    pub fn handle_authorized(
+        &mut self,
+        mut target: InteractionTarget<'_>,
+        event: InteractionEvent,
+        now: Instant,
+        authorize: impl FnOnce(SessionId) -> bool,
+    ) -> Result<InteractionEffect> {
+        self.check(&target)?;
+        let owned = !self.binding.1 && authorize(target.source());
+        if !owned {
+            self.cancel(&mut target)?;
+        }
+        let previous = self.ownership;
+        self.ownership = if owned {
+            InputOwnership::Owned
+        } else {
+            InputOwnership::ReadOnly
+        };
+        let result = self.handle(target, event, now);
+        self.ownership = previous;
+        result
+    }
+
+    /// Validate the current live-attachment lease immediately before each dispatch.
+    /// Lease changes cancel old IME, capture and paste before accepting new events.
+    /// Invalid old leases cannot cancel a newer lease's active input stream.
+    pub fn handle_with_lease<S, D>(
+        &mut self,
+        mut target: InteractionTarget<'_>,
+        event: InteractionEvent,
+        now: Instant,
+        registry: &crate::attachment::AttachmentRegistry<S, D>,
+        lease: &crate::attachment::WriterLease,
+    ) -> Result<InteractionEffect> {
+        self.check(&target)?;
+        let authorized = !self.binding.1
+            && registry
+                .validate_writer(lease)
+                .is_ok_and(|id| id == target.source());
+        if !authorized {
+            if self.lease_identity == Some(*lease) {
+                self.cancel(&mut target)?;
+                self.lease_identity = None;
+            }
+            return Ok(InteractionEffect::Ignored(IgnoreReason::ReadOnly));
+        }
+        if self.lease_identity != Some(*lease) {
+            self.cancel(&mut target)?;
+            self.lease_identity = Some(*lease);
+        }
+        self.handle_authorized(target, event, now, |_| true)
+    }
+
+    pub fn handle(
+        &mut self,
+        mut target: InteractionTarget<'_>,
+        event: InteractionEvent,
+        now: Instant,
+    ) -> Result<InteractionEffect> {
+        self.check(&target)?;
+        use InteractionEffect as Effect;
+        use InteractionEvent as Event;
+        match event {
+            Event::Keyboard(input) => {
+                if let Some(reason) = self.input_denial(&target) {
+                    return Ok(Effect::Ignored(reason));
+                }
+                self.input_session(&mut target)?.keyboard(input)?;
+                Ok(Effect::InputSent)
+            }
+            Event::CommitText(text) => {
+                if let Some(reason) = self.input_denial(&target) {
+                    return Ok(Effect::Ignored(reason));
+                }
+                self.input_session(&mut target)?.commit_text(&text)?;
+                Ok(Effect::InputSent)
+            }
+            Event::Preedit(text) => {
+                if let Some(reason) = self.input_denial(&target) {
+                    return Ok(Effect::Ignored(reason));
+                }
+                self.input_session(&mut target)?.set_preedit(&text)?;
+                self.composing = !text.is_empty();
+                Ok(Effect::PreeditChanged)
+            }
+            Event::Focus(focused) => {
+                if !focused {
+                    self.cancel(&mut target)?;
+                }
+                let changed = self.focused != focused;
+                self.focused = focused;
+                if changed && self.ownership == InputOwnership::Owned {
+                    if let Some(session) = target.writer() {
+                        session.claim_interaction(self.token_namespace)?;
+                        session.focus(focused)?;
+                    }
+                }
+                Ok(Effect::FocusChanged)
+            }
+            Event::Pointer(pointer) => self.pointer_event(&mut target, pointer, now),
+            Event::Scroll(scroll) => self.scroll_event(&mut target, scroll),
+            Event::Search(query) => {
+                let result = target.search(&query, None)?;
+                self.search = query;
+                Ok(Effect::SearchChanged(result))
+            }
+            Event::SearchNavigate(direction) => {
+                let direction = match direction {
+                    SearchDirection::Next => "next",
+                    SearchDirection::Previous => "previous",
+                };
+                target
+                    .search(&self.search, Some(direction))
+                    .map(Effect::SearchChanged)
+            }
+            Event::ClearSelection => {
+                self.cancel_drag(&mut target)?;
+                target.clear_selection()?;
+                Ok(Effect::SelectionChanged(String::new()))
+            }
+            Event::Copy => {
+                let text = target.selection_text()?;
+                Ok(if text.is_empty() {
+                    Effect::Ignored(IgnoreReason::NoSelection)
+                } else {
+                    Effect::WriteClipboard(text)
+                })
+            }
+            Event::RequestPaste => {
+                if let Some(reason) = self.input_denial(&target) {
+                    return Ok(Effect::Ignored(reason));
+                }
+                self.token_counter = self.token_counter.wrapping_add(1);
+                let token = PasteToken(self.token_namespace, self.token_counter);
+                self.paste = Some(PendingPaste { token, bytes: None });
+                Ok(Effect::ReadClipboard(token))
+            }
+            Event::ProvidePaste { token, bytes } => {
+                if let Some(reason) = self.input_denial(&target) {
+                    self.paste = None;
+                    return Ok(Effect::Ignored(reason));
+                }
+                let Some(pending) = self
+                    .paste
+                    .as_mut()
+                    .filter(|p| p.token == token && p.bytes.is_none())
+                else {
+                    return Ok(Effect::Ignored(IgnoreReason::StalePaste));
+                };
+                let effect = Effect::ReviewPaste {
+                    token,
+                    byte_len: bytes.len(),
+                    contains_line_breaks: bytes.iter().any(|b| matches!(b, b'\r' | b'\n')),
+                    contains_controls: bytes.iter().any(|b| b.is_ascii_control()),
+                    bracketed: target.writer().unwrap().input_modes()?.bracketed_paste,
+                };
+                pending.bytes = Some(bytes);
+                Ok(effect)
+            }
+            Event::DecidePaste { token, accept } => {
+                if let Some(reason) = self.input_denial(&target) {
+                    self.paste = None;
+                    return Ok(Effect::Ignored(reason));
+                }
+                if !self
+                    .paste
+                    .as_ref()
+                    .is_some_and(|p| p.token == token && p.bytes.is_some())
+                {
+                    return Ok(Effect::Ignored(IgnoreReason::StalePaste));
+                }
+                let pending = self.paste.take().unwrap();
+                if !accept {
+                    return Ok(Effect::None);
+                }
+                self.input_session(&mut target)?
+                    .paste(pending.bytes.as_deref().unwrap())?;
+                self.composing = false;
+                Ok(Effect::InputSent)
+            }
+            Event::ActivateLink { column, row } => Ok(match target.hyperlink(column, row)? {
+                Some(uri) => Effect::ActivateLink(LinkIntent {
+                    session_id: target.source(),
+                    uri,
+                }),
+                None => Effect::Ignored(IgnoreReason::NoLink),
+            }),
+            Event::Deadline => self.deadline(&mut target, now),
+            Event::Cancel => {
+                self.cancel(&mut target)?;
+                Ok(Effect::None)
+            }
+        }
+    }
+
+    fn input_session<'a>(&self, target: &'a mut InteractionTarget<'_>) -> Result<&'a mut Session> {
+        let session = target.writer().expect("input ownership requires a session");
+        session.claim_interaction(self.token_namespace)?;
+        Ok(session)
+    }
+
+    fn cancel_drag(&mut self, target: &mut InteractionTarget<'_>) -> Result<()> {
+        self.autoscroll_due = None;
+        self.normalize_pointer = true;
+        if matches!(self.capture.take(), Some(Capture::Selection)) {
+            if let Some(pointer) = self.pointer {
+                target.gesture(Self::gesture_input(pointer, "release"))?;
+            }
+        }
+        self.pointer = None;
+        Ok(())
+    }
+
+    fn cancel(&mut self, target: &mut InteractionTarget<'_>) -> Result<()> {
+        self.paste = None;
+        self.cancel_drag(target)?;
+        if self.composing {
+            if let Some(session) = target.writer() {
+                session.clear_interaction_preedit(self.token_namespace)?;
+            }
+            self.composing = false;
+        }
+        Ok(())
+    }
+
+    fn gesture_input(pointer: PointerEvent, action: &str) -> GestureInput {
+        GestureInput {
+            action: action.into(),
+            column: pointer.column,
+            row: pointer.row,
+            column_fraction: pointer.column_fraction,
+            row_fraction: pointer.row_fraction,
+            click_count: pointer.click_count,
+            modifiers: pointer.modifiers & 4,
+        }
+    }
+}

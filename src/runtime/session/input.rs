@@ -2,6 +2,7 @@ mod gesture;
 mod keyboard;
 mod modes;
 mod mouse;
+pub(super) use gesture::apply as apply_gesture;
 
 use super::Session;
 use crate::{Event as IntelligenceEvent, Result, stream::InputOrigin, vt};

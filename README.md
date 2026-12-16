@@ -31,6 +31,7 @@ The default build enables `shared-io` (including `pty`), `png` and `schema`. Dis
 | `vulkan-interop` | Linux Vulkan DMA-BUF import and export with explicit fences. No terminal session or Zig required. |
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
 | `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |
+| `document` | Adds opt-in, bounded command history and historical output to `recording`. |
 | `recognition` | Adds content detection for text and terminal cells to `session`. |
 | `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |
 | `native-offscreen` | Adds native Ghostty EGL texture and DMA-BUF output to `png` on Linux x86-64 GNU. |
@@ -561,6 +562,64 @@ An attached transport cannot provide that evidence. Never retry uncertain input.
 An accessibility tree describes terminal text and selection. A cooperating
 application must supply its own control identities, actions and focus. A missing
 provider is not an empty control tree. Never infer buttons from terminal text.
+
+### Command documents and live clients
+
+These APIs are available in the development checkout, not the `0.1.2` archives.
+Enable `document` to retain output at explicit command boundaries, before later
+screen changes overwrite it. This is separate from searching the current grid.
+Use `document::Options` to bound command count, retained bytes and individual
+outputs. Missing evidence is not empty output. Treat exports as sensitive:
+output can contain echoed secrets, and optional screen snapshots include scrollback.
+
+With `session`, keep an `attachment::AttachmentRegistry` beside the host's
+scheduler. Disconnect clients without dropping their sessions. Authorize a
+client before issuing a writer lease. Validate the lease on every input event.
+Use a separate `interaction::InteractionController` for each client and target.
+Views are read-only. The host decides whether to open a link or access a
+clipboard and delivers drag deadlines from `next_deadline()`.
+
+```rust
+# #[cfg(feature = "document")] {
+use std::{num::NonZeroUsize, time::Instant};
+use terminal_engine::{Session, SessionOptions, attachment::AttachmentRegistry,
+    document, interaction::{InteractionController, InteractionEvent, InteractionTarget,
+                            InteractionEffect, IgnoreReason}};
+
+let mut session = Session::replay(SessionOptions::default())?;
+let id = session.id();
+session.start_document(document::Options::default())?;
+let mut clients = AttachmentRegistry::<String, String>::new(NonZeroUsize::new(16).unwrap());
+clients.insert(id, String::new());
+let first = clients.attach(id)?;
+let lease = clients.claim_writer(&first)?;
+let mut controller = InteractionController::for_session(&session);
+clients.disconnect(&first)?;
+
+// The host keeps processing output even while no frontend is connected.
+session.feed(b"\x1b]133;C\x07ready\x1b]133;D;0\x07\x1b[2J")?;
+let history = session.stop_document().unwrap();
+let hit = history.search("ready").remove(0);
+let output = history.resolve(hit.reference).unwrap();
+clients.publish(id, output.to_owned(), output.to_owned())?;
+let second = clients.attach(id)?;
+assert!(matches!(clients.sync(&second, None)?,
+    terminal_engine::attachment::StateSync::Full { state, .. } if state == "ready"));
+let result = controller.handle_with_lease(InteractionTarget::Session(&mut session),
+    InteractionEvent::CommitText("stale".into()), Instant::now(), &clients, &lease)?;
+assert!(matches!(result, InteractionEffect::Ignored(IgnoreReason::ReadOnly)));
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+For a persistent Unix host, use `serve --socket PATH` in a private directory.
+Run `connect --socket PATH --attach UUID sync` for the full observation.
+Pass its cursor as JSON with `sync --cursor JSON` to request subsequent changes.
+Apply updates in order. Delete the top-level fields listed in `delta.remove`
+when present, then replace the fields in `delta.set`. A full response replaces all state.
+A stale cursor can require a full response and never grants input ownership.
+Use `claim` on the new connection before sending input. Reconnection requires
+the host to remain alive; it does not resurrect a terminated process.
 
 ### Optional interfaces
 

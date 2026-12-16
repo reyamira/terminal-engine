@@ -59,6 +59,14 @@ fn session_commands() -> Vec<Command> {
         Command::new("detach").about("Detach and release input"),
         Command::new("claim").about("Claim exclusive input for the attached session"),
         Command::new("release").about("Release input for the attached session"),
+        Command::new("sync")
+            .about("Read incremental state, or full state after a gap or host restart")
+            .arg(
+                Arg::new("cursor")
+                    .long("cursor")
+                    .value_name("JSON")
+                    .help("Cursor from the previous sync response; omit for full state"),
+            ),
     ]
 }
 
@@ -92,8 +100,9 @@ fn command(cli: &Cli) -> Command {
                 .help("Explicitly claim input for this connection"))
             .subcommand_required(true)
             .subcommands(cli.commands())
+            .subcommands(session_commands())
             .subcommand(Command::new("batch").about("Exchange CLI-projected JSON lines with the host"))
-            .subcommand(Command::new("repl").about("Run terminal and list, attach, detach, claim, release commands")));
+            .subcommand(Command::new("repl").about("Run terminal and list, attach, detach, claim, release, sync commands")));
     #[cfg(feature = "typescript")]
     let command = command.subcommand(
         Command::new("typescript")
@@ -126,6 +135,26 @@ fn invocation(
     cli: &Cli,
     matches: &clap::ArgMatches,
 ) -> Result<(String, Value), Box<dyn std::error::Error>> {
+    #[cfg(all(feature = "persistent", unix))]
+    match matches.subcommand() {
+        Some(("attach", options)) => {
+            return Ok((
+                "attach".into(),
+                json!({"session":options.get_one::<String>("session")}),
+            ));
+        }
+        Some(("sync", options)) => {
+            let cursor = options
+                .get_one::<String>("cursor")
+                .map(|cursor| serde_json::from_str::<Value>(cursor))
+                .transpose()?;
+            return Ok(("sync".into(), json!({"cursor":cursor})));
+        }
+        Some((tool @ ("list" | "detach" | "claim" | "release"), _)) => {
+            return Ok((tool.into(), empty_arguments()));
+        }
+        _ => {}
+    }
     let Invocation {
         tool,
         mut arguments,
@@ -203,16 +232,7 @@ async fn lines(
                     command
                         .try_get_matches_from(std::iter::once("terminal".into()).chain(arguments))
                 } {
-                    Ok(matches) => match matches.subcommand() {
-                        Some(("attach", options)) => Ok((
-                            "attach".into(),
-                            json!({"session":options.get_one::<String>("session")}),
-                        )),
-                        Some((tool @ ("list" | "detach" | "claim" | "release"), _)) => {
-                            Ok((tool.into(), empty_arguments()))
-                        }
-                        _ => invocation(cli, &matches),
-                    },
+                    Ok(matches) => invocation(cli, &matches),
                     Err(error) => {
                         eprint!("{error}");
                         continue;

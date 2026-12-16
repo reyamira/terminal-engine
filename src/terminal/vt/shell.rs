@@ -204,6 +204,24 @@ impl Effects {
                 json!({"error":format!("tracking command output: {error}")}),
             );
         }
+        #[cfg(feature = "document")]
+        if matches!(phase, ShellPhase::CommandEnd | ShellPhase::PromptStart)
+            && let Some(record) = self.intelligence.latest_command().copied()
+            && record.boundary.is_some()
+            && let Some(document) = &mut self.document
+        {
+            use crate::document::{Output, Unavailable};
+            let output = if phase != ShellPhase::CommandEnd {
+                Output::Unavailable(Unavailable::MissingCompletion)
+            } else if record.started_at.is_none() || document.started_before_capture(record.id.0) {
+                Output::Unavailable(Unavailable::MissingStart)
+            } else if let Some(limit) = document.output_limit(record.id.0) {
+                self.output_marks.read_document(term, record.id, limit)
+            } else {
+                Output::Unavailable(Unavailable::Privacy)
+            };
+            document.observe(record, output, false);
+        }
         let kind = match phase {
             ShellPhase::PromptStart => "prompt_start",
             ShellPhase::InputStart => "input_start",

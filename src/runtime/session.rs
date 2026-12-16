@@ -80,6 +80,7 @@ pub struct Session {
     mouse_encoder: mouse::Encoder<'static>,
     mouse_event: mouse::Event<'static>,
     mouse_buttons: u8,
+    interaction_owner: Option<SessionId>,
     encoded: Vec<u8>,
     gesture: gesture::Gesture<'static>,
     gesture_options: GestureOptions,

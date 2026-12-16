@@ -12,6 +12,7 @@ use std::{
 };
 
 mod frames;
+mod gesture;
 #[cfg(feature = "native-offscreen")]
 mod gpu;
 mod replica;
@@ -45,6 +46,8 @@ pub struct View {
     source: SessionId,
     // Tracked references and the review search must drop before their replica.
     review: Option<review::ReviewState>,
+    gesture: Option<libghostty_vt::selection::gesture::Gesture<'static>>,
+    gesture_options: crate::GestureOptions,
     replica: Rc<RefCell<Replica>>,
     subscriptions: Weak<RefCell<Vec<Weak<RefCell<Replica>>>>>,
     frame_capacity: Rc<RefCell<frames::FrameMemory>>,
@@ -80,6 +83,8 @@ impl View {
             id: SessionId(uuid::Uuid::new_v4()),
             source: session.id(),
             review: None,
+            gesture: None,
+            gesture_options: crate::GestureOptions::default(),
             replica,
             subscriptions,
             frame_capacity,

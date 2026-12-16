@@ -35,8 +35,10 @@ pub struct Effects {
     pub reply_error: Option<crate::Error>,
     pub explicit_paste: bool,
     pub intelligence: Intelligence,
-    pub(super) semantic_capture: crate::SemanticCapture,
+    pub(crate) semantic_capture: crate::SemanticCapture,
     pub output_marks: crate::session::commands::OutputMarks,
+    #[cfg(feature = "document")]
+    pub(crate) document: Option<crate::document::Document>,
     #[cfg(feature = "recording")]
     pub recording: Option<Box<crate::recording::SessionRecorder>>,
     #[cfg(feature = "automation")]
@@ -81,6 +83,8 @@ impl Effects {
             intelligence: Intelligence::default(),
             semantic_capture: options.semantic_capture,
             output_marks: Default::default(),
+            #[cfg(feature = "document")]
+            document: None,
             #[cfg(feature = "recording")]
             recording: None,
             #[cfg(feature = "automation")]
@@ -116,9 +120,44 @@ impl Effects {
     }
 
     pub fn apply_intelligence(&mut self, event: IntelligenceEvent<'_>) {
+        #[cfg(feature = "document")]
+        let document_reset = matches!(event, IntelligenceEvent::Reset);
+        #[cfg(feature = "document")]
+        let document_exit = matches!(event, IntelligenceEvent::Exited(_));
+        #[cfg(feature = "document")]
+        let interrupted = document_reset
+            .then(|| self.intelligence.active_command().copied())
+            .flatten();
         let source = event.source();
+        #[cfg(feature = "document")]
+        if document_reset && let Some(document) = &mut self.document {
+            document.reset();
+            if let Some(record) = interrupted {
+                document.observe(
+                    record,
+                    crate::document::Output::Unavailable(
+                        crate::document::Unavailable::MissingCompletion,
+                    ),
+                    true,
+                );
+            }
+        }
         if !self.intelligence.apply(event) {
             return;
+        }
+        #[cfg(feature = "document")]
+        if document_exit
+            && let Some(record) = self.intelligence.latest_command().copied()
+            && record.boundary == Some(crate::CommandBoundary::ProcessExit)
+            && let Some(document) = &mut self.document
+        {
+            document.observe(
+                record,
+                crate::document::Output::Unavailable(
+                    crate::document::Unavailable::MissingCompletion,
+                ),
+                false,
+            );
         }
         if let Some(sequence) = self.sequence.checked_add(1) {
             self.sequence = sequence;
@@ -284,9 +323,17 @@ pub fn write(
                 super::shell::osc633_command(&mut state, terminal, reported, b"");
             }
         }
+        #[cfg(feature = "document")]
+        if let Some(document) = &mut effects.borrow_mut().document {
+            document.capture_screen(terminal);
+        }
         let Some(stop) = terminal.vt_write_until(bytes, Boundary::OSC_END)? else {
             break;
         };
+        #[cfg(feature = "document")]
+        if let Some(document) = &mut effects.borrow_mut().document {
+            document.capture_screen(terminal);
+        }
         bytes = &bytes[stop.consumed..];
     }
     Ok(())

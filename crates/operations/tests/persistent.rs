@@ -425,3 +425,94 @@ fn cli_cancellation_preserves_accepted_interaction_receipt() {
     host.stop();
     child_gone(&spawned);
 }
+
+fn apply_sync(state: &mut Value, sync: &Value) {
+    match sync["kind"].as_str().unwrap() {
+        "full" => *state = sync["state"].clone(),
+        "updates" => {
+            for update in sync["updates"].as_array().unwrap() {
+                if let Some(removed) = update["delta"]["remove"].as_array() {
+                    for key in removed {
+                        state.as_object_mut().unwrap().remove(key.as_str().unwrap());
+                    }
+                }
+                for (field, value) in update["delta"]["set"].as_object().unwrap() {
+                    state[field] = value.clone();
+                }
+            }
+        }
+        kind => panic!("unknown sync kind: {kind}"),
+    }
+}
+
+#[test]
+fn reconnect_sync_replays_changes_without_restoring_input_and_resyncs_gaps() {
+    let mut host = Host::start(&["--allow-control"]);
+    let mut writer = Connection::new(&host.socket);
+    let spawned = writer.call(
+        "spawn",
+        json!({"executable":"/bin/sh","args":["-c","read hold"]}),
+    );
+    let id = spawned["session"]["id"].clone();
+    let initial = writer.call("sync", json!({}));
+    assert_eq!(initial["kind"], "full");
+    let mut state = initial["state"].clone();
+    let initial_cursor = initial["cursor"].clone();
+    writer.call("claim", json!({}));
+    writer.call("resize", json!({"columns":93,"rows":32}));
+    writer.disconnect();
+
+    let mut reader = Connection::new(&host.socket);
+    reader.call("attach", json!({"session":id}));
+    let updates = reader.call("sync", json!({"cursor":initial_cursor}));
+    assert_eq!(updates["kind"], "updates", "{updates}");
+    assert!(updates.get("state").is_none());
+    apply_sync(&mut state, &updates);
+    assert_eq!(state["session"]["columns"], 93);
+    assert_eq!(state["session"]["rows"], 32);
+    reader.denied("send", json!({"text":"not-owned\n"}), "input_required");
+    reader.denied(
+        "sync",
+        json!({"cursor":updates["cursor"],"input_owner":true}),
+        "invalid_input",
+    );
+    reader.call("claim", json!({}));
+    for index in 0..65 {
+        reader.call("resize", json!({"columns":94 + index,"rows":32}));
+    }
+    let full = reader.call("sync", json!({"cursor":initial_cursor}));
+    assert_eq!(full["kind"], "full");
+    apply_sync(&mut state, &full);
+    assert_eq!(state["session"]["columns"], 158);
+    let current = reader.call("sync", json!({"cursor":full["cursor"]}));
+    assert_eq!(current["kind"], "updates");
+    assert_eq!(current["updates"], json!([]));
+
+    let mut direct = Process::start(&[
+        "connect",
+        "--socket",
+        host.socket.to_str().unwrap(),
+        "--attach",
+        id.as_str().unwrap(),
+        "sync",
+        "--cursor",
+        &full["cursor"].to_string(),
+    ]);
+    assert_eq!(direct.read()["result"]["kind"], "updates");
+    direct.finish(false);
+    host.stop();
+    child_gone(&spawned);
+
+    let mut restarted = Host::start(&["--allow-control"]);
+    let mut fresh = Connection::new(&restarted.socket);
+    let spawned = fresh.call(
+        "spawn",
+        json!({"executable":"/bin/sh","args":["-c","read hold"]}),
+    );
+    let resynced = fresh.call("sync", json!({"cursor":full["cursor"]}));
+    assert_eq!(resynced["kind"], "full");
+    assert_eq!(resynced["state"]["session"]["id"], spawned["session"]["id"]);
+    fresh.denied("send", json!({"text":"no-lease\n"}), "input_required");
+    restarted.stop();
+    child_gone(&spawned);
+}

@@ -31,7 +31,7 @@ impl Size {
 }
 
 impl Recording {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.version != 1 && self.version != 2 {
             return Err(crate::Error::data("unsupported native recording version"));
         }

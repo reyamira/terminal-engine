@@ -4,6 +4,13 @@ use libghostty_vt::{mode::Mode, mouse, screen::Screen};
 use std::io::{Seek, Write};
 
 impl Session {
+    /// Start an authorized host pointer sequence without stale capture state.
+    /// Controllers must not call this from a denied or read-only dispatch.
+    pub(crate) fn reset_mouse_capture(&mut self) {
+        self.mouse_buttons = 0;
+        self.mouse_encoder.reset();
+    }
+
     /// Whether a running application requests pointer reports rather than host selection.
     pub fn mouse_tracking(&self) -> Result<bool> {
         if !self.is_alive() {

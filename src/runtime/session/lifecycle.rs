@@ -139,6 +139,7 @@ impl Session {
             mouse_encoder: mouse::Encoder::new()?,
             mouse_event: mouse::Event::new()?,
             mouse_buttons: 0,
+            interaction_owner: None,
             encoded: Vec::with_capacity(128),
             gesture: gesture::Gesture::new()?,
             gesture_options: GestureOptions::default(),
