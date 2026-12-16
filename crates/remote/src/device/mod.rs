@@ -77,6 +77,12 @@ pub enum Control {
     Directory {
         host: EndpointId,
     },
+    /// Wait for the visible session set or device grant to change, then refresh.
+    #[cfg(feature = "directory")]
+    WatchDirectory {
+        host: EndpointId,
+        since: [u8; 32],
+    },
     /// Owner-only last-known metadata, never a fallback for a rejected refresh.
     #[cfg(feature = "directory")]
     CachedDirectory {
@@ -147,7 +153,9 @@ impl Control {
         match self {
             Self::Remote { .. } => true,
             #[cfg(feature = "directory")]
-            Self::Directory { .. } | Self::CachedDirectory { .. } => true,
+            Self::Directory { .. } | Self::WatchDirectory { .. } | Self::CachedDirectory { .. } => {
+                true
+            }
             _ => false,
         }
     }

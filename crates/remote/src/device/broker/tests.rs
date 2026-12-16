@@ -98,13 +98,37 @@ async fn shared_writer_and_input_receipts_remain_app_owned() {
         let session = f.sessions[0];
         f.call(f.app, session, Request::Claim).await.unwrap();
         let id = Uuid::new_v4();
+        let event = terminal_engine::KeyInput {
+            action: terminal_engine::KeyAction::Press,
+            physical_key: terminal_engine::PhysicalKey::Enter,
+            modifiers: 0,
+            consumed_modifiers: 0,
+            unshifted_codepoint: None,
+            text: String::new(),
+            composing: false,
+        };
+        assert!(matches!(
+            f.broker
+                .call(
+                    f.app,
+                    &grant(Access::READ_ONLY, None),
+                    &f.host,
+                    Some(session),
+                    Request::Key {
+                        id,
+                        event: event.clone()
+                    },
+                )
+                .await,
+            Err(Error::Denied)
+        ));
         assert!(matches!(
             f.call(
                 f.app,
                 session,
-                Request::Input {
+                Request::Key {
                     id,
-                    bytes: b"first\n".to_vec()
+                    event: event.clone(),
                 }
             )
             .await
@@ -122,6 +146,10 @@ async fn shared_writer_and_input_receipts_remain_app_owned() {
             Request::Input {
                 id,
                 bytes: b"second\n".to_vec(),
+            },
+            Request::Key {
+                id,
+                event: event.clone(),
             },
             Request::Resize {
                 columns: 90,

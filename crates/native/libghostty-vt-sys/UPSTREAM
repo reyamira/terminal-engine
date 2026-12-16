@@ -6,7 +6,7 @@ License: MIT OR Apache-2.0; original MIT notice preserved as LICENSE.
 Apache-2.0 terms are included as LICENSE-APACHE.
 
 Local delta:
-- Local packages use terminal-engine-vt and terminal-engine-vt-sys version 0.1.0.
+- Local packages use terminal-engine-vt and terminal-engine-vt-sys version 0.1.3.
   Registry dependencies require these exact derivative versions.
 - Rust FFI declarations and target layouts were regenerated from the VT 1.1.0 headers.
 - Cargo manifests use an exact local sys dependency; upstream attribution remains here.

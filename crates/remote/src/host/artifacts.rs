@@ -143,12 +143,17 @@ impl Write for LimitedWriter<'_> {
     }
 }
 
-impl HostOwner {
+impl<S: HostedSessions> HostOwner<S> {
     pub(super) fn export(
         &mut self,
         session: SessionId,
         kind: Kind,
     ) -> Result<oneshot::Receiver<Result<Response>>> {
+        if kind == Kind::Recording && !self.recording_allowed(session) {
+            return Err(invalid(
+                "recording export requires the session owner's permission",
+            ));
+        }
         // Reserve before native capture so saturation cannot discard a recording.
         let pending = self.artifacts.reserve()?;
         let capture = match kind {

@@ -58,6 +58,8 @@ struct Inner {
     lifecycle: watch::Sender<Lifecycle>,
     generation: AtomicU64,
     closed: CancellationToken,
+    #[cfg(feature = "blobs")]
+    blobs: tokio::sync::Semaphore,
 }
 
 #[derive(Default)]
@@ -125,6 +127,8 @@ impl Client {
                 lifecycle,
                 generation: AtomicU64::new(0),
                 closed: CancellationToken::new(),
+                #[cfg(feature = "blobs")]
+                blobs: tokio::sync::Semaphore::new(2),
             }),
         };
         client.reconnect().await?;
@@ -429,6 +433,11 @@ impl Client {
             Ok(())
         })
         .await
+    }
+
+    #[cfg(feature = "blobs")]
+    pub(crate) fn blob_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.inner.blobs.try_acquire().map_err(|_| Error::Busy)
     }
 
     pub(crate) async fn connection(&self) -> Result<Connection> {

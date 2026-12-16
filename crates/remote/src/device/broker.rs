@@ -185,6 +185,10 @@ impl Broker {
                     id: self.input_id(app, id),
                     bytes,
                 },
+                Request::Key { id, event } => Request::Key {
+                    id: self.input_id(app, id),
+                    event,
+                },
                 Request::Receipt { id } => Request::Receipt {
                     id: self.input_id(app, id),
                 },
@@ -438,7 +442,7 @@ async fn ordered_call(
                 return Err(Error::Busy);
             }
         }
-        Request::Release | Request::Input { .. } | Request::Resize { .. } => {
+        Request::Release | Request::Input { .. } | Request::Key { .. } | Request::Resize { .. } => {
             if ownership
                 .writer
                 .as_ref()
@@ -522,6 +526,7 @@ fn authorize(
         Request::Claim
             | Request::Release
             | Request::Input { .. }
+            | Request::Key { .. }
             | Request::Receipt { .. }
             | Request::Resize { .. }
     ) && !grant.access.write

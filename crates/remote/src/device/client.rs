@@ -141,7 +141,35 @@ impl DeviceClient {
     /// Fetch the host's current private session directory through local authorization.
     #[cfg(feature = "directory")]
     pub async fn directory(&self, host: EndpointId) -> Result<super::DirectoryEntry> {
-        let entry: super::DirectoryEntry = self.request(Control::Directory { host }).await?;
+        self.directory_request(host, Control::Directory { host })
+            .await
+    }
+
+    /// Wait for visible membership or grant changes. Dropping this future cancels
+    /// the wait. The previous entry identifies a view, never a credential.
+    #[cfg(feature = "directory")]
+    pub async fn watch_directory(
+        &self,
+        previous: &super::DirectoryEntry,
+    ) -> Result<super::DirectoryEntry> {
+        let host = previous.host;
+        self.directory_request(
+            host,
+            Control::WatchDirectory {
+                host,
+                since: previous.cursor(),
+            },
+        )
+        .await
+    }
+
+    #[cfg(feature = "directory")]
+    async fn directory_request(
+        &self,
+        host: EndpointId,
+        command: Control,
+    ) -> Result<super::DirectoryEntry> {
+        let entry: super::DirectoryEntry = self.request(command).await?;
         if entry.host != host || entry.expires <= super::now() {
             return Err(Error::Invalid("invalid or expired directory entry".into()));
         }

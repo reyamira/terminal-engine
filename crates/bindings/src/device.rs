@@ -1,6 +1,7 @@
 //! Approved applications use only their own key and the public loopback endpoint.
+
 use crate::{
-    RemoteError, RemoteInputStatus, RemoteObservation,
+    KeyInput, RemoteError, RemoteInputStatus, RemoteObservation,
     remote::{input_status, invalid, owner::Owner, remote, replica_observation},
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
@@ -242,6 +243,28 @@ impl DeviceClient {
         })
     }
 
+    /// Encode once with live host modes. Claim the session's writer lease first.
+    /// Use a fresh UUID for each intentional key; query receipt after uncertainty.
+    pub fn key(
+        &self,
+        session: DeviceSession,
+        input_id: String,
+        event: KeyInput,
+    ) -> Result<RemoteInputStatus> {
+        let (host, session) = session.native()?;
+        let id = input_id.parse().map_err(invalid)?;
+        let event = event.native()?;
+        self.owner.run(move |state| async move {
+            Ok(input_status(
+                state
+                    .client
+                    .key(host, session, id, event)
+                    .await
+                    .map_err(remote)?,
+            ))
+        })
+    }
+
     pub fn receipt(&self, session: DeviceSession, input_id: String) -> Result<RemoteInputStatus> {
         let (host, session) = session.native()?;
         let id = input_id.parse().map_err(invalid)?;
@@ -323,19 +346,64 @@ impl DeviceClient {
         let host: EndpointId = host_id.parse().map_err(invalid)?;
         self.owner.run(move |state| async move {
             let entry = state.client.directory(host).await.map_err(remote)?;
-            Ok(DeviceDirectoryEntry {
-                host_id: entry.host.to_string(),
-                sessions: entry
-                    .sessions
-                    .into_iter()
-                    .map(|id| DeviceSession {
-                        host_id: entry.host.to_string(),
-                        session_id: id.to_string(),
-                    })
-                    .collect(),
-                expires: entry.expires,
-            })
+            Ok(entry.into())
         })
+    }
+
+    /// Wait for directory changes without polling. A timeout cancels only this wait.
+    pub fn watch_directory(
+        &self,
+        previous: DeviceDirectoryEntry,
+        timeout_ms: u32,
+    ) -> Result<DeviceDirectoryEntry> {
+        if timeout_ms == 0 {
+            return Err(invalid("watch timeout must be greater than zero"));
+        }
+        let host = previous.host_id.parse().map_err(invalid)?;
+        let sessions = previous
+            .sessions
+            .into_iter()
+            .map(|s| {
+                let (peer, session) = s.native()?;
+                if peer != host {
+                    return Err(invalid("session belongs to another host"));
+                }
+                Ok(session)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let previous = terminal_engine_remote::device::DirectoryEntry {
+            host,
+            sessions,
+            expires: previous.expires,
+        };
+        self.owner.run(move |state| async move {
+            let wait = state.client.watch_directory(&previous);
+            let entry = tokio::time::timeout(Duration::from_millis(timeout_ms.into()), wait)
+                .await
+                .map_err(|_| RemoteError::TimedOut)?
+                .map_err(remote)?;
+            Ok(entry.into())
+        })
+    }
+}
+
+#[cfg(feature = "directory")]
+impl From<terminal_engine_remote::device::DirectoryEntry> for DeviceDirectoryEntry {
+    fn from(entry: terminal_engine_remote::device::DirectoryEntry) -> Self {
+        let host_id = entry.host.to_string();
+        let sessions = entry
+            .sessions
+            .into_iter()
+            .map(|id| DeviceSession {
+                host_id: host_id.clone(),
+                session_id: id.to_string(),
+            })
+            .collect();
+        Self {
+            host_id,
+            sessions,
+            expires: entry.expires,
+        }
     }
 }
 

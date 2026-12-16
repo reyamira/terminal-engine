@@ -79,6 +79,21 @@ pub struct Device {
 }
 impl Device {
     pub async fn start(dir: &Path, config: Config) -> Result<Self> {
+        Self::start_inner(dir, config, None).await
+    }
+
+    /// Serve an existing host. Its owner, not the device configuration, controls
+    /// process creation and capture. Keep driving an embedded owner until shutdown.
+    pub async fn start_with_host(dir: &Path, config: Config, host: Host) -> Result<Self> {
+        if !config.commands.is_empty() || config.history || config.recording {
+            return Err(Error::Invalid(
+                "an existing host owns its commands, history and recordings".into(),
+            ));
+        }
+        Self::start_inner(dir, config, Some(host)).await
+    }
+
+    async fn start_inner(dir: &Path, config: Config, host: Option<Host>) -> Result<Self> {
         let guard = lock(dir)?;
         let registry = Arc::new(Registry::open(dir)?);
         let secret = read_key(&dir.join("device.key"))?;
@@ -92,13 +107,16 @@ impl Device {
         } else {
             None
         };
-        let host = Host::from_commands(
-            &config.commands,
-            Capture {
-                history: config.history,
-                recording: config.recording,
-            },
-        )?;
+        let host = match host {
+            Some(host) => host,
+            None => Host::from_commands(
+                &config.commands,
+                Capture {
+                    history: config.history,
+                    recording: config.recording,
+                },
+            )?,
+        };
         let files = config
             .files
             .map(|share| Files::new(share.root, share.max_bytes))
@@ -129,6 +147,8 @@ impl Device {
         let stop = CancellationToken::new();
         let runtime = Runtime {
             server,
+            #[cfg(feature = "directory")]
+            directory_watches: Arc::new(Semaphore::new(32)),
             #[cfg(feature = "directory")]
             directory,
             owner,
@@ -196,6 +216,7 @@ async fn run(
     let _cancel_on_exit = service.stop.clone().drop_guard();
     let mut requests = JoinSet::new();
     let mut enrollments = JoinSet::new();
+    let admission = Arc::new(Semaphore::new(8));
     // Authenticated application watches can remain pending indefinitely. Keep
     // their permits separate from both handshakes and owner administration.
     let applications = Arc::new(Semaphore::new(LOCAL_REQUESTS));
@@ -231,10 +252,14 @@ async fn run(
                     timeout(Duration::from_secs(5), incoming).await.ok()?.ok()
                 });
             }
-            conn=pairs.recv(),if enrollments.len()<8=>{
+            conn=pairs.recv()=>{
                 let Some(conn)=conn else{break};
+                let Ok(permit) = admission.clone().try_acquire_owned() else {
+                    conn.close(1u32.into(), b"pairing busy");
+                    continue;
+                };
                 let state=service.clone();
-                enrollments.spawn(async move{rpc::incoming(&state,conn).await;});
+                enrollments.spawn(async move{rpc::incoming(&state,conn,permit).await;});
             }
         }
     }

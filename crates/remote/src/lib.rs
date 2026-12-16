@@ -3,12 +3,15 @@
 //! Unscoped live access includes scrollback, even with document capture disabled.
 //! Session grants without history are visible-only. Peer keys identify devices.
 pub mod artifact;
+#[cfg(feature = "blobs")]
+mod blobs;
 mod client;
 #[cfg(feature = "device")]
 pub mod device;
 mod files;
 mod host;
 mod identity;
+mod keys;
 mod launch;
 mod network;
 mod protocol;
@@ -17,9 +20,10 @@ mod server;
 
 pub use client::*;
 pub use files::Files;
-pub use host::{Host, Launch};
+pub use host::{EmbeddedHost, Host, HostedSessions, Launch};
 pub use identity::{generate_key, read_key};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+pub use keys::{KeyAction, KeyInput, PhysicalKey};
 pub use launch::Capture;
 pub use network::Network;
 pub use protocol::*;

@@ -7,7 +7,7 @@ set -euo pipefail
 if [[ $# != 1 || $1 == --help || $1 == -h ]]; then
     echo "Usage: $0 /path/to/blobs" >&2
     echo "Requires Linux unprivileged user/network namespaces, iproute2 netem, ethtool, ping, and a built blobs binary." >&2
-    echo "Profile: 2 MiB terminal output, 16 ms RTT, 0.5% packet loss, seed 42, three measured pairs." >&2
+    echo "Profile: 2 MiB terminal output, 16 ms RTT, 0.5% packet loss, seed 42, three samples per path." >&2
     exit 2
 fi
 for tool in unshare ip tc ethtool ping readlink realpath bash; do

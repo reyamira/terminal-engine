@@ -230,6 +230,22 @@ impl Wire {
             reset_on_drop: client,
         }
     }
+
+    #[cfg(feature = "blobs")]
+    pub(crate) fn blob_streams(&mut self) -> Result<(&mut SendStream, &mut RecvStream)> {
+        // Both sides wait for the framed acknowledgement before switching.
+        // Reject pipelined bytes rather than losing the codec's buffered input.
+        if !self.receive.read_buffer().is_empty() || !self.send.write_buffer().is_empty() {
+            return Err(Error::Invalid("unexpected buffered blob data".into()));
+        }
+        self.reset_on_drop = true;
+        Ok((self.send.get_mut(), self.receive.get_mut()))
+    }
+
+    #[cfg(feature = "blobs")]
+    pub(crate) fn blob_finished(&mut self) {
+        self.reset_on_drop = false;
+    }
 }
 
 impl Drop for Wire {

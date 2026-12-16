@@ -1,12 +1,18 @@
 mod artifacts;
+mod embedded;
+mod input;
+pub use embedded::EmbeddedHost;
 mod journal;
+mod sessions;
+pub use sessions::HostedSessions;
+use sessions::OwnerWake;
 #[cfg(test)]
 mod tests;
 mod visible;
 
 use crate::{
-    Access, Change, Cursor, EndpointId, Error, History, HistoryEntry, InputStatus, MAX_INPUT,
-    Request, Response, Result, SessionId, Update, Uuid,
+    Access, Change, Cursor, EndpointId, Error, History, HistoryEntry, InputStatus, Request,
+    Response, Result, SessionId, Update, Uuid,
 };
 use journal::Journal;
 use lru::LruCache;
@@ -16,16 +22,17 @@ use std::{
     num::NonZeroUsize,
     process::Command,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use terminal_engine::{
-    InputReceipt, Scheduler, SessionOptions,
+    InputReceipt, Scheduler, SchedulerWake, SessionOptions,
     attachment::{Attachment, AttachmentRegistry, WriterLease},
     automation::owner::{Handler, Owner, StartError},
     persistence, stream,
 };
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 const MAX_LEDGER: usize = 4096;
 const MAX_HISTORY_ENTRIES: u32 = 256;
@@ -40,9 +47,57 @@ pub struct Launch {
 
 /// Owns processes independently of their remote attachments.
 pub struct Host {
-    owner: Owner<Call>,
+    owner: Mailbox,
     controls: Arc<Mutex<Vec<Disconnect>>>,
     changed: watch::Sender<()>,
+    membership: watch::Sender<()>,
+}
+
+enum Mailbox {
+    Standalone(Owner<Call>),
+    Embedded {
+        sender: mpsc::SyncSender<Call>,
+        wake: OwnerWake,
+        cancellation: CancellationToken,
+    },
+}
+
+impl Mailbox {
+    fn send(&self, call: Call) -> std::result::Result<(), mpsc::TrySendError<Call>> {
+        match self {
+            Self::Standalone(owner) => owner.send(call),
+            Self::Embedded {
+                sender,
+                wake,
+                cancellation,
+            } => {
+                if cancellation.is_cancelled() {
+                    return Err(mpsc::TrySendError::Disconnected(call));
+                }
+                sender.try_send(call)?;
+                wake.wake();
+                Ok(())
+            }
+        }
+    }
+
+    fn wake(&self) {
+        match self {
+            Self::Standalone(owner) => owner.wake_handle().wake(),
+            Self::Embedded { wake, .. } => wake.wake(),
+        };
+    }
+
+    fn stopped(&self) -> bool {
+        matches!(self, Self::Embedded { cancellation, .. } if cancellation.is_cancelled())
+    }
+
+    async fn cancelled(&self) {
+        match self {
+            Self::Standalone(_) => std::future::pending().await,
+            Self::Embedded { cancellation, .. } => cancellation.cancelled().await,
+        }
+    }
 }
 
 struct Call {
@@ -56,13 +111,18 @@ struct Call {
 
 enum HostRequest {
     Remote(Request),
-    ValidateArtifact(Attachment),
+    ValidateArtifact(ArtifactGuard),
 }
 
 enum Reply {
     Response(Response),
     Pending(Attachment),
-    Artifact(Attachment, oneshot::Receiver<Result<Response>>),
+    Artifact(ArtifactGuard, oneshot::Receiver<Result<Response>>),
+}
+
+struct ArtifactGuard {
+    handle: Attachment,
+    recording_permission: Option<Uuid>,
 }
 
 struct Disconnect {
@@ -82,11 +142,10 @@ struct InputRecord {
 
 type InputKey = (EndpointId, SessionId, Uuid);
 
-struct HostOwner {
-    scheduler: Scheduler,
+struct HostOwner<S = Scheduler> {
+    scheduler: S,
     attachments: AttachmentRegistry<Rc<RefCell<Journal>>, ()>,
     connections: HashMap<Uuid, Attached>,
-    cells: HashMap<SessionId, (u32, u32)>,
     // Only recent receipt evidence is retained. Never retain raw keystrokes.
     ledger: LruCache<InputKey, InputRecord>,
     fingerprint_key: [u8; 32],
@@ -94,6 +153,10 @@ struct HostOwner {
     recordings: HashSet<SessionId>,
     controls: Arc<Mutex<Vec<Disconnect>>>,
     changed: watch::Sender<()>,
+    membership: watch::Sender<()>,
+    subscriptions: HashMap<SessionId, stream::Subscription>,
+    // None preserves standalone capture ownership. Embedded capture needs consent.
+    recording_exports: Option<HashMap<SessionId, Uuid>>,
 }
 
 impl Host {
@@ -110,6 +173,8 @@ impl Host {
     fn new_inner(launches: Vec<Launch>, recording: bool) -> Result<Self> {
         let controls = Arc::new(Mutex::new(Vec::new()));
         let (changed, _) = watch::channel(());
+        let (membership, _) = watch::channel(());
+        let owner_membership = membership.clone();
         let owner_controls = controls.clone();
         let owner_changed = changed.clone();
         let owner = Owner::spawn("terminal-remote-host", move || {
@@ -117,16 +182,17 @@ impl Host {
                 scheduler: Scheduler::default(),
                 attachments: AttachmentRegistry::new(NonZeroUsize::new(1).unwrap()),
                 connections: HashMap::new(),
-                cells: HashMap::new(),
                 ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
                 fingerprint_key: crate::SecretKey::generate().to_bytes(),
                 artifacts: artifacts::Worker::default(),
                 recordings: HashSet::new(),
                 controls: owner_controls,
                 changed: owner_changed,
+                membership: owner_membership,
+                subscriptions: HashMap::new(),
+                recording_exports: None,
             };
             for launch in launches {
-                let cell = (launch.options.cell_width, launch.options.cell_height);
                 let id = host
                     .scheduler
                     .spawn_command(launch.options, launch.command)?;
@@ -158,7 +224,6 @@ impl Host {
                     .expect("new session exists")
                     .1?;
                 host.attachments.insert(id, journal);
-                host.cells.insert(id, cell);
             }
             Ok::<_, Error>(host)
         })
@@ -167,10 +232,17 @@ impl Host {
             other => Error::Disconnected(other.to_string()),
         })?;
         Ok(Self {
-            owner,
+            owner: Mailbox::Standalone(owner),
             controls,
             changed,
+            membership,
         })
+    }
+
+    /// Watch changes to the shared session set, not terminal output or attachments.
+    /// Subscribe before listing sessions, then refresh the list after each change.
+    pub fn membership(&self) -> watch::Receiver<()> {
+        self.membership.subscribe()
     }
 
     pub(crate) async fn call(
@@ -218,9 +290,10 @@ impl Host {
             Reply::Response(response) => Ok(response),
             Reply::Pending(_) => unreachable!("only watch can wait"),
             Reply::Artifact(handle, receive) => {
-                let result = receive
-                    .await
-                    .map_err(|error| Error::Disconnected(error.to_string()))?;
+                let result = tokio::select! {
+                    result = receive => result.map_err(|error| Error::Disconnected(error.to_string()))?,
+                    () = self.owner.cancelled() => return Err(Error::Disconnected("host stopped".into())),
+                };
                 // Revoke in-flight results when the attachment changes or disconnects.
                 self.ask(
                     connection,
@@ -267,16 +340,36 @@ impl Host {
     pub(crate) async fn disconnect(&self, connection: Uuid) {
         // Cleanup cannot be rejected by a full request mailbox.
         let (reply, receive) = oneshot::channel();
-        self.controls
-            .lock()
-            .unwrap()
-            .push(Disconnect { connection, reply });
-        self.owner.wake_handle().wake();
+        {
+            let mut controls = self.controls.lock().unwrap();
+            if self.owner.stopped() {
+                return;
+            }
+            controls.push(Disconnect { connection, reply });
+        }
+        self.owner.wake();
         let _ = receive.await;
     }
 }
 
-impl HostOwner {
+impl<S: HostedSessions> HostOwner<S> {
+    fn recording_permission(&self, session: SessionId) -> Option<Uuid> {
+        self.recording_exports
+            .as_ref()
+            .and_then(|allowed| allowed.get(&session))
+            .copied()
+    }
+
+    fn recording_allowed(&self, session: SessionId) -> bool {
+        self.recording_exports.is_none() || self.recording_permission(session).is_some()
+    }
+
+    fn artifact_guard(&self, handle: Attachment) -> ArtifactGuard {
+        ArtifactGuard {
+            handle,
+            recording_permission: self.recording_permission(handle.session_id()),
+        }
+    }
     fn drain_controls(&mut self) {
         let controls = std::mem::take(&mut *self.controls.lock().unwrap());
         for control in controls {
@@ -321,7 +414,10 @@ impl HostOwner {
                 if !call.access.history {
                     return Err(Error::Denied);
                 }
-                if self.attached(connection)? != *expected {
+                if self.attached(connection)? != expected.handle
+                    || self.recording_permission(expected.handle.session_id())
+                        != expected.recording_permission
+                {
                     return Err(invalid("attachment changed during artifact work"));
                 }
                 return Ok(Reply::Response(Response::Ok));
@@ -415,36 +511,8 @@ impl HostOwner {
                     self.sync(session, Some(*since))?
                 })
             }
-            Request::Input { id, bytes } => {
-                if !call.access.write {
-                    return Err(Error::Denied);
-                }
-                if bytes.len() > MAX_INPUT {
-                    return Err(invalid("input exceeds MAX_INPUT"));
-                }
-                let key = (call.peer, session, *id);
-                let fingerprint = blake3::keyed_hash(&self.fingerprint_key, bytes);
-                if let Some(record) = self.ledger.peek(&key) {
-                    if record.fingerprint != fingerprint {
-                        return Err(invalid("input identifier already names different bytes"));
-                    }
-                    Response::Input(self.input_status(session, record)?)
-                } else {
-                    self.writer(connection, call.access)?;
-                    let result = self
-                        .scheduler
-                        .with_session(session, |session| session.send_with_receipt(bytes))
-                        .expect("attached session exists")
-                        .1
-                        .map_err(|error| error.to_string());
-                    let record = InputRecord {
-                        fingerprint,
-                        result,
-                    };
-                    let status = self.input_status(session, &record);
-                    self.ledger.put(key, record);
-                    Response::Input(status?)
-                }
+            Request::Input { .. } | Request::Key { .. } => {
+                self.submit_input(connection, call.peer, call.access, session, request)?
             }
             Request::Receipt { id } => {
                 if !call.access.write {
@@ -460,7 +528,12 @@ impl HostOwner {
             }
             Request::Resize { columns, rows } => {
                 self.writer(connection, call.access)?;
-                let (cell_width, cell_height) = self.cells[&session];
+                let info = self
+                    .scheduler
+                    .session(session)
+                    .expect("attached session exists")
+                    .info();
+                let (cell_width, cell_height) = (info.cell_width, info.cell_height);
                 self.scheduler
                     .with_session(session, |session| {
                         session.resize(*columns, *rows, cell_width, cell_height)
@@ -485,15 +558,19 @@ impl HostOwner {
                 if !call.access.history {
                     return Err(Error::Denied);
                 }
-                return Ok(Reply::Artifact(handle, self.export(session, *kind)?));
+                return Ok(Reply::Artifact(
+                    self.artifact_guard(handle),
+                    self.export(session, *kind)?,
+                ));
             }
             Request::Artifact { id, offset } => {
                 if !call.access.history {
                     return Err(Error::Denied);
                 }
                 return Ok(Reply::Artifact(
-                    handle,
-                    self.artifacts.range(session, *id, *offset)?,
+                    self.artifact_guard(handle),
+                    self.artifacts
+                        .range(session, *id, *offset, self.recording_allowed(session))?,
                 ));
             }
             _ => unreachable!("handled above"),
@@ -619,7 +696,29 @@ impl Handler for HostOwner {
         }
     }
     fn poll(&mut self, _: &[terminal_engine::SessionUpdate]) -> Option<Instant> {
+        self.publish_changes();
+        None
+    }
+    fn stopped(&mut self) {
         self.drain_controls();
+    }
+}
+
+impl<S: HostedSessions> HostOwner<S> {
+    fn publish_changes(&mut self) {
+        self.drain_controls();
+        let removed: Vec<_> = self
+            .attachments
+            .sessions()
+            .filter(|id| {
+                self.scheduler
+                    .session(*id)
+                    .is_none_or(|source| source.id() != *id)
+            })
+            .collect();
+        for id in removed {
+            self.unshare(id);
+        }
         let mut dirty = false;
         for session in self.attachments.sessions() {
             let mut journal = self.attachments.state(session).unwrap().borrow_mut();
@@ -628,10 +727,6 @@ impl Handler for HostOwner {
         if dirty {
             self.changed.send_replace(());
         }
-        None
-    }
-    fn stopped(&mut self) {
-        self.drain_controls();
     }
 }
 

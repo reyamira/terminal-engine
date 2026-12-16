@@ -9,7 +9,7 @@ use a path dependency or a Git revision containing the features you need.
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=0.1.2", features = ["automation"] }
+terminal-engine = { version = "=0.1.3", features = ["automation"] }
 ```
 
 Import `Session`, `View`, `Scheduler` and their core options from `terminal_engine`. Optional capabilities use `automation`, `recording`, `persistence` and `recognition`. Use `resources::Policy` for scheduler budgets.
@@ -55,7 +55,7 @@ Attached and replay sessions return `ErrorKind::Unsupported`.
 
 ### Source distribution and release policy
 
-All eight workspace packages use version `0.1.2`. Source bundles support offline builds.
+All eight workspace packages target `0.1.3`. Source bundles support offline builds.
 The native packages use the distinct names `terminal-engine-vt` and
 `terminal-engine-vt-sys`. The patched renderer uses `terminal-engine-glyphon`;
 the optional Linux transport uses `terminal-engine-render-interop`.
@@ -172,12 +172,26 @@ The engine owns the local client process. Its exit status can indicate a
 connection failure. Closing the local PTY does not guarantee that a remote
 process stopped. Do not retry a command solely because a connection failed.
 
-### Native remote sessions (development checkout)
+### Native remote sessions (0.1.3 release candidate)
 
 `terminal-engine-remote` runs the PTY on the machine doing the work. It needs
 neither SSH nor a hosted networking account. A client can leave and reattach
-while the host stays alive. Stopping the host ends its PTYs. A saved checkpoint
+while the host stays alive. Stopping a standalone host ends its PTYs.
+An embedded application retains its own sessions. A saved checkpoint
 restores terminal state for replay, not a running process.
+
+For development, point both dependencies at the same checkout. After publication,
+pin `terminal-engine` and `terminal-engine-remote` to the same release:
+
+```toml
+[dependencies]
+terminal-engine = "=0.1.3"
+terminal-engine-remote = { version = "=0.1.3", features = ["directory", "blobs"] }
+```
+
+The remote crate requires neither feature for direct PTY connections.
+`directory` includes `device`. Use `device` alone to omit the directory database.
+`blobs` enables the streaming export path independently.
 
 **Pair only trusted machines.** A `serve` configuration gives each allowed
 peer every hosted session, including live output and scrollback. The optional
@@ -242,6 +256,10 @@ evidence does not mean the command failed. The host retains the last 4,096
 input IDs and their receipts across all sessions. Never reuse an input ID,
 even after eviction. The receipt records PTY delivery, not child consumption.
 
+Use `Client::key(id, event)` for physical keyboard events. The host encodes
+`KeyInput` against the live terminal modes. Keep `Input` for pre-encoded bytes.
+Both use the same writer lease, UUID namespace and receipt lookup.
+
 Run `cargo run --release -p terminal-engine-remote --example remote_perf`
 for a local QUIC echo and reconnect measurement. It does not measure WAN latency.
 
@@ -254,6 +272,45 @@ Set `"recording":true` on the machine hosting the PTY to enable recording
 exports. This setting is independent of command
 history. The first recording export seals capture without stopping the PTY.
 Even without raw input capture, echoed secrets can appear in recorded output.
+
+With `blobs` enabled on both ends, `Client::download_artifact_blobs` accepts
+the same manifest and destination. It streams missing ranges over an authenticated
+terminal connection. It reuses the bounded export cache, without a separate
+filesystem store, worker runtime or public hash listener. It permits four concurrent
+transfers per server and two per client. Each connection can request 256 MiB
+of payload, including failed attempts. Each transfer has a 120-second network
+deadline. The default `download_artifact` method remains available. Neither
+method grants file access.
+
+#### Share an existing session
+
+Use this option inside the trusted process that owns the scheduler. Pass a
+`Host` to `Server::bind` or to `Device::start_with_host`. Do not distribute the
+service's private state to client applications.
+
+```rust,ignore
+let (host, mut owner) = terminal_engine_remote::Host::embedded(&scheduler);
+owner.share(&mut scheduler, existing_session)?;
+let device = Device::start_with_host(state_dir, config, host).await?;
+```
+
+Leave `commands` empty and disable `history` and `recording` in this device
+configuration. The application controls capture on its own sessions.
+Remote requests wake the existing scheduler. After `scheduler.service()`,
+call `owner.pump(&mut scheduler)?` before the next wait. Keep servicing
+requests while the network service shuts down. Never block that thread on
+a remote operation that needs the same scheduler.
+
+If the application already uses `SessionService`, pass its event-loop waker
+to `Host::embedded_with_waker` instead. Call `share` and `pump` on the
+application's `HashMap<SessionId, Session>` or implement `HostedSessions` for
+its own container. Keep `SessionService` responsible for processing PTY output.
+
+Call `owner.unshare(id)` to stop sharing without closing the local PTY.
+An embedded host does not export an application's recording by default.
+`owner.allow_recording_export(id, true)?` permits a remote history reader
+to seal the application's recording. This includes any input the application
+chose to record. Review capture settings before granting access.
 
 ### Shared device service (optional, Unix)
 
@@ -345,6 +402,7 @@ client.watch(host, session, &mut replica).await?;
 
 Keep the input ID until the result is known. After an uncertain outcome,
 call `receipt(host, session, id)` instead of repeating the input.
+For keyboard events, use `client.key(host, session, id, event)` instead of `input`.
 Use one replica per host and session. `watch` waits for changes without polling.
 For Python, Swift and Kotlin, use
 `crates/bindings/generate-bindings.sh --device python swift kotlin`.
@@ -359,6 +417,14 @@ Use `client.directory(host).await?` or `{"op":"directory","host":"HOST_ID"}`.
 The approved app gets the host ID, session IDs and an exclusive Unix expiry.
 Each refresh checks the current host grant and the local app grant.
 Pending approval and a saved address alone do not authorize a read.
+
+Pass the last entry to `client.watch_directory(&entry).await?` to wait for
+membership changes. The host subscribes before comparing the visible session
+IDs. A change between calls therefore does not require polling. A notification
+triggers a fresh authorized read, not permission to use the previous entry.
+The cursor excludes renewal timestamps. Discard expired metadata even while
+a watch is pending. Cancel the wait by dropping the future. Generated clients
+accept a timeout in milliseconds.
 
 The service transfers signed Iroh Docs records over authenticated device RPC.
 It does not expose a general Docs, Gossip or Blobs listener. Each device shares
@@ -421,8 +487,9 @@ cargo run --release --locked --manifest-path scripts/iroh-lab/Cargo.toml --featu
 cargo run --release --locked --manifest-path scripts/iroh-lab/Cargo.toml --features directory --bin directory
 ```
 
-The Blobs comparison uses the same export for both download paths. Loopback
-timings do not predict performance over a WAN. The directory uses Docs for
+The benchmark compares one export through the default transfer, a separate
+Iroh filesystem store and the integrated `blobs` feature. Loopback timings
+do not predict performance over a WAN. The experimental directory uses Docs for
 replicated metadata and Gossip for hints. The host remains responsible for
 permissions. Revocation cannot erase metadata a peer has already copied.
 
@@ -738,7 +805,7 @@ redraw the entire target. Pass an empty shader slice to disable them.
 
 ### Shader compatibility
 
-The engine uses `terminal-engine-glyphon` 0.1.2, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
+The engine uses `terminal-engine-glyphon` 0.1.3, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
 The vertex shader constructs its output directly to avoid invalid SPIR-V layout
 decorations on Vulkan 1.3. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
 

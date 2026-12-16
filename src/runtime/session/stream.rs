@@ -16,6 +16,16 @@ impl Session {
         Ok(())
     }
 
+    /// Observe future output and lifecycle events without replacing the primary sink.
+    /// This exposes raw output, including echoed secrets, but never input or replies.
+    /// Drop the subscription to stop. Existing stream and recording ownership stays unchanged.
+    pub fn observe_output(
+        &mut self,
+        sink: impl FnMut(crate::stream::Event<'_>) + 'static,
+    ) -> crate::stream::Subscription {
+        self.effects.borrow_mut().stream.observe(sink)
+    }
+
     /// Report completed writes, not queued bytes, for an attached transport.
     pub fn report_attached_delivery(&mut self, bytes: u64) -> Result<()> {
         if !matches!(&*self.outbound, super::Outbound::Attached { .. }) {
@@ -39,6 +49,6 @@ impl Session {
     }
 
     pub fn is_streaming(&self) -> bool {
-        self.effects.borrow().stream.active()
+        self.effects.borrow().stream.primary_active()
     }
 }

@@ -1,6 +1,8 @@
 //! One read-only Docs record per host and recipient. Transfer it in the authenticated
 //! device RPC, not on a public Docs, Gossip or hash-addressed Blobs listener.
 mod cache;
+mod watch;
+pub(super) use watch::{Wait, Wake};
 
 use super::{Grant, now, rpc, runtime::Runtime};
 use crate::{EndpointAddr, EndpointId, Error, Result, SessionId};
@@ -114,11 +116,7 @@ impl Catalog {
 }
 
 impl Runtime {
-    pub(super) async fn directory_reply(
-        &self,
-        recipient: EndpointId,
-        query: Query,
-    ) -> Result<Reply> {
+    async fn directory_entry(&self, recipient: EndpointId) -> Result<(DirectoryEntry, Grant)> {
         self.directory.as_ref().ok_or(Error::Denied)?;
         // Reject unknown identities before asking the PTY owner for anything.
         self.registry.directory_grant(recipient)?;
@@ -132,6 +130,15 @@ impl Runtime {
         };
         entry.restrict(&grant);
         entry.sessions.sort_unstable();
+        Ok((entry, grant))
+    }
+
+    pub(super) async fn directory_reply(
+        &self,
+        recipient: EndpointId,
+        query: Query,
+    ) -> Result<Reply> {
+        let (entry, _) = self.directory_entry(recipient).await?;
         let content = entry.content()?;
         let hash = Hash::new(&content);
         if query.known == Some(hash) {

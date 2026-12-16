@@ -72,6 +72,26 @@ impl Session {
         self.keyboard_with_budget(input, usize::MAX).map(|_| ())
     }
 
+    /// Encode with live terminal modes and admit once to an owned PTY.
+    /// None means the encoded input exceeded `max_bytes`; no input was admitted.
+    /// Empty encodings receive a zero-byte receipt. Query delivery instead of resending.
+    pub fn keyboard_with_receipt(
+        &mut self,
+        input: KeyInput,
+        max_bytes: usize,
+    ) -> Result<Option<crate::InputReceipt>> {
+        self.transport_diagnostics()?;
+        let mut receipt = None;
+        match self.admit_keyboard(input, max_bytes, &mut receipt, true) {
+            Ok(_) => Ok(receipt),
+            Err(error) if receipt.is_some() => {
+                self.effects.borrow_mut().reply_error = Some(error);
+                Ok(receipt)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Return None without submitting input or changing preedit when encoding exceeds the budget.
     pub(crate) fn keyboard_with_budget(
         &mut self,
@@ -87,6 +107,16 @@ impl Session {
         budget: usize,
         receipt: &mut Option<crate::InputReceipt>,
     ) -> Result<Option<usize>> {
+        self.admit_keyboard(input, budget, receipt, false)
+    }
+
+    fn admit_keyboard(
+        &mut self,
+        input: KeyInput,
+        budget: usize,
+        receipt: &mut Option<crate::InputReceipt>,
+        receipt_empty: bool,
+    ) -> Result<Option<usize>> {
         self.outbound.live()?;
         let committed_text = !input.composing && !input.text.is_empty();
         let cancel = input.physical_key == PhysicalKey::Escape;
@@ -98,8 +128,10 @@ impl Session {
         }
         let has_output = !self.encoded.is_empty();
         // Legacy releases and modifier-only events can legitimately produce no bytes.
-        if has_output {
+        if has_output || receipt_empty {
             *receipt = self.submit_tracked(&self.encoded)?;
+        }
+        if has_output {
             self.observe_input(crate::stream::InputOrigin::Keyboard, &self.encoded);
         }
         self.finish_keyboard(

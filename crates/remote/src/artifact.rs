@@ -131,19 +131,8 @@ impl Client {
         file: &mut std::fs::File,
     ) -> Result<()> {
         manifest.validate()?;
-        use rustix::fs::{OFlags, fcntl_getfl};
-        let flags = fcntl_getfl(&*file).map_err(std::io::Error::from)?;
-        if flags & (OFlags::RWMODE | OFlags::APPEND) != OFlags::RDWR {
-            return Err(invalid(
-                "artifact destination must allow reads and in-place writes",
-            ));
-        }
-        let mut file = tokio::fs::File::from_std(file.try_clone()?);
-        let metadata = file.metadata().await?;
-        if !metadata.is_file() {
-            return Err(invalid("artifact destination must be a regular file"));
-        }
-        let existing = metadata.len();
+        let mut file = destination(file).await?;
+        let existing = file.metadata().await?.len();
         let mut buffer = vec![0; CHUNK];
         let mut content = blake3::Hasher::new();
         for (index, expected) in manifest.chunks.iter().enumerate() {
@@ -176,6 +165,21 @@ impl Client {
         file.sync_all().await?;
         Ok(())
     }
+}
+
+pub(crate) async fn destination(file: &std::fs::File) -> Result<tokio::fs::File> {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    let flags = fcntl_getfl(file).map_err(std::io::Error::from)?;
+    if flags & (OFlags::RWMODE | OFlags::APPEND) != OFlags::RDWR {
+        return Err(invalid(
+            "artifact destination must allow reads and in-place writes",
+        ));
+    }
+    let file = tokio::fs::File::from_std(file.try_clone()?);
+    if !file.metadata().await?.is_file() {
+        return Err(invalid("artifact destination must be a regular file"));
+    }
+    Ok(file)
 }
 
 pub(crate) fn digest(bytes: &[u8]) -> Id {

@@ -5,7 +5,7 @@ use terminal_engine::{ReplyPolicy, SemanticCapture, Session};
 #[cfg(test)]
 mod tests;
 
-impl HostOwner {
+impl<S: HostedSessions> HostOwner<S> {
     pub(super) fn visible_sync(&self, session: SessionId) -> Result<Update> {
         let journal = self.attachments.state(session).unwrap().borrow();
         let source = self

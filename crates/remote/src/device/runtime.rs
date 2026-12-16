@@ -19,6 +19,8 @@ pub(super) struct Runtime {
     pub server: Server,
     #[cfg(feature = "directory")]
     pub directory: Option<super::directory::Directory>,
+    #[cfg(feature = "directory")]
+    pub directory_watches: Arc<tokio::sync::Semaphore>,
     pub owner: EndpointId,
     pub endpoint: Endpoint,
     pub relay_urls: Vec<RelayUrl>,
@@ -248,7 +250,10 @@ impl Runtime {
                 (app.value.clone(), app.end.clone())
             };
             #[cfg(feature = "directory")]
-            if let Control::Directory { host } | Control::CachedDirectory { host } = cmd {
+            if let Control::Directory { host }
+            | Control::WatchDirectory { host, .. }
+            | Control::CachedDirectory { host } = cmd
+            {
                 let directory = self.directory.as_ref().ok_or(Error::Denied)?;
                 let route = routes.hosts.get(&host).ok_or(Error::Denied)?;
                 let (route, forgotten) = (route.value.clone(), route.end.clone());
@@ -264,6 +269,11 @@ impl Runtime {
                     _ = forgotten.cancelled() => return Err(Error::Denied),
                     _ = crate::server::wait_expiry(grant.expires) => return Err(Error::Denied),
                     value = async {
+                        // A waiting app must not block another app's refresh or an owner read.
+                        if let Control::WatchDirectory { since, .. } = cmd {
+                            let wait = super::directory::Wait::new(host, since, grant.session);
+                            rpc::wait_directory(&self.endpoint, route.contact.addr.clone(), wait).await?;
+                        }
                         let _guard = route.refresh.lock().await;
                         directory.read(&self.endpoint, route.contact.addr.clone(), cached, forgotten.clone()).await
                     } => value?,

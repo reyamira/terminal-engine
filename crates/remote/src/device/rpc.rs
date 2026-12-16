@@ -56,7 +56,7 @@ pub(super) enum Enrollment {
     Tailnet,
 }
 #[cfg(feature = "directory")]
-use super::directory::{Query, Reply};
+use super::directory::{Query, Reply, Wait, Wake};
 
 #[rpc_requests(message=PairMessage)]
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,6 +66,9 @@ enum PairProtocol {
     #[cfg(feature = "directory")]
     #[rpc(tx=oneshot::Sender<Option<Reply>>)]
     Directory(Query),
+    #[cfg(feature = "directory")]
+    #[rpc(tx=mpsc::Sender<Wake>)]
+    WatchDirectory(Wait),
 }
 
 fn lost(e: impl std::fmt::Display) -> Error {
@@ -134,6 +137,8 @@ impl DeviceClient {
                 ..
             }
         );
+        #[cfg(feature = "directory")]
+        let watch = watch || matches!(&command, Control::WatchDirectory { .. });
         let exchange = async {
             let mut parts = match command {
                 Control::Remote {
@@ -326,7 +331,30 @@ pub(super) async fn directory(
     .map_err(lost)?
 }
 
-pub(super) async fn incoming(service: &Runtime, conn: Connection) {
+#[cfg(feature = "directory")]
+pub(super) async fn wait_directory(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    wait: Wait,
+) -> Result<()> {
+    let (conn, mut messages) = timeout(DEADLINE, async {
+        let conn = endpoint.connect(addr, PAIR_ALPN).await.map_err(lost)?;
+        let rpc = irpc::Client::<PairProtocol>::boxed(conn.clone());
+        let messages = rpc.server_streaming(wait, 1).await.map_err(lost)?;
+        Ok::<_, Error>((conn, messages))
+    })
+    .await
+    .map_err(lost)??;
+    let result = messages.recv().await;
+    conn.close(0u32.into(), b"done");
+    match result.map_err(lost)? {
+        Some(Wake::Refresh) => Ok(()),
+        Some(Wake::Busy) => Err(Error::Busy),
+        None => Err(lost("directory watch closed")),
+    }
+}
+
+pub(super) async fn incoming(service: &Runtime, conn: Connection, admission: OwnedSemaphorePermit) {
     let Ok(Ok(Some(message))) = timeout(DEADLINE, read_request::<PairProtocol>(&conn)).await else {
         return;
     };
@@ -340,6 +368,36 @@ pub(super) async fn incoming(service: &Runtime, conn: Connection) {
             let reply = service.directory_reply(conn.remote_id(), msg.inner).await;
             let _ = timeout(DEADLINE, msg.tx.send(reply.ok())).await;
         }
+        #[cfg(feature = "directory")]
+        PairMessage::WatchDirectory(msg) => {
+            // Retain a separate, bounded permit for the entire idle connection.
+            // An idle subscription never occupies an enrollment slot.
+            let Ok(_watch) = service.directory_watches.try_acquire() else {
+                let _ = timeout(DEADLINE, msg.tx.send(Wake::Busy)).await;
+                drop(msg.tx);
+                let _ = timeout(DEADLINE, conn.closed()).await;
+                return;
+            };
+            drop(admission);
+            let wake = tokio::select! {
+                biased;
+                _ = service.stop.cancelled() => return,
+                _ = conn.closed() => return,
+                _ = msg.tx.closed() => return,
+                result = service.directory_changed(conn.remote_id(), msg.inner) => match result {
+                    Err(Error::Busy) => Wake::Busy,
+                    _ => Wake::Refresh,
+                },
+            };
+            let _ = timeout(DEADLINE, msg.tx.send(wake)).await;
+            drop(msg.tx);
+            tokio::select! {
+                _ = service.stop.cancelled() => {},
+                _ = timeout(DEADLINE, conn.closed()) => {},
+            }
+            return;
+        }
     }
     let _ = timeout(DEADLINE, conn.closed()).await;
+    drop(admission);
 }

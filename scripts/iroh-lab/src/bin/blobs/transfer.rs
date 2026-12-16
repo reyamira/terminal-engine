@@ -100,7 +100,7 @@ pub async fn run() -> Result<()> {
         .spawn();
     let connection = receiver.connect(provider_addr, iroh_blobs::ALPN).await?;
     println!(
-        "profile=netem rtt_ms=16 loss_percent=0.5 seed=42 recording_bytes={} digest={} samples=3 warmup_pairs=1",
+        "profile=netem rtt_ms=16 loss_percent=0.5 seed=42 recording_bytes={} digest={} samples=3 warmup_rounds=1",
         fixture.manifest.size, hash
     );
     println!(

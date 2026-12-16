@@ -27,6 +27,8 @@ struct Service {
     host: Host,
     files: Option<Files>,
     active: Mutex<HashMap<Uuid, Live>>,
+    #[cfg(feature = "blobs")]
+    blobs: tokio::sync::Semaphore,
     #[cfg(feature = "device")]
     pair: Option<tokio::sync::mpsc::Sender<Connection>>,
 }
@@ -160,6 +162,8 @@ impl Server {
                 host,
                 files,
                 active: Mutex::new(HashMap::new()),
+                #[cfg(feature = "blobs")]
+                blobs: tokio::sync::Semaphore::new(crate::blobs::TRANSFERS),
                 #[cfg(feature = "device")]
                 pair: None,
             },
@@ -186,6 +190,8 @@ impl Server {
                 host,
                 files,
                 active: Mutex::new(HashMap::new()),
+                #[cfg(feature = "blobs")]
+                blobs: tokio::sync::Semaphore::new(crate::blobs::TRANSFERS),
                 pair: Some(pair),
             },
             peers
@@ -216,6 +222,21 @@ impl Server {
 
     pub fn addr(&self) -> EndpointAddr {
         self.endpoint.addr()
+    }
+
+    #[cfg(feature = "directory")]
+    pub(crate) fn membership(&self) -> watch::Receiver<()> {
+        self.service.host.membership()
+    }
+
+    #[cfg(feature = "directory")]
+    pub(crate) fn grant_end(&self, peer: EndpointId) -> Result<CancellationToken> {
+        self.grants
+            .borrow()
+            .get(&peer)
+            .filter(|grant| grant.valid())
+            .map(|grant| grant.end.clone())
+            .ok_or(Error::Denied)
     }
 
     /// Replace or revoke this peer's local authorization. Already admitted writes
@@ -346,7 +367,13 @@ async fn serve(
                         end: end.clone(),
                     });
                     let _active = ActiveGuard { service: &service, id };
-                    let session = ConnectionState { id, peer, grant: &grant, service:&service };
+                    let session = ConnectionState {
+                        id, peer, grant: &grant, service: &service,
+                        #[cfg(feature = "blobs")]
+                        attachment: tokio::sync::RwLock::new(()),
+                        #[cfg(feature = "blobs")]
+                        blob_bytes: std::sync::atomic::AtomicU64::new(0),
+                    };
                     // Drop all dispatch futures before releasing leases and staged files.
                     tokio::select! {
                         biased;
@@ -385,6 +412,10 @@ struct ConnectionState<'a> {
     peer: EndpointId,
     grant: &'a Grant,
     service: &'a Service,
+    #[cfg(feature = "blobs")]
+    attachment: tokio::sync::RwLock<()>,
+    #[cfg(feature = "blobs")]
+    blob_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl ConnectionState<'_> {
@@ -407,6 +438,12 @@ impl ConnectionState<'_> {
     }
 
     async fn host_call(&self, request: Request) -> Result<Response> {
+        #[cfg(feature = "blobs")]
+        let _attachment = if matches!(request, Request::Attach { .. }) {
+            Some(self.attachment.write().await)
+        } else {
+            None
+        };
         self.grant.authorize(&request)?;
         let request = if self.grant.session.is_some() && !self.grant.access.history {
             match request {
@@ -497,6 +534,24 @@ impl ConnectionState<'_> {
     }
 
     async fn auxiliary(&self, mut wire: network::Wire) -> Result<()> {
+        #[cfg(feature = "blobs")]
+        let request = {
+            let opening = timeout(
+                HANDSHAKE,
+                network::receive::<crate::blobs::Opening>(&mut wire),
+            )
+            .await
+            .map_err(|_| Error::Busy)??;
+            match opening {
+                crate::blobs::Opening::Command(request) => request,
+                crate::blobs::Opening::Blobs { artifact_blobs } => {
+                    return timeout(crate::blobs::DEADLINE, self.blobs(wire, artifact_blobs))
+                        .await
+                        .map_err(|_| Error::Busy)?;
+                }
+            }
+        };
+        #[cfg(not(feature = "blobs"))]
         let request = timeout(HANDSHAKE, network::receive::<Request>(&mut wire))
             .await
             .map_err(|_| Error::Busy)??;
@@ -515,6 +570,59 @@ impl ConnectionState<'_> {
             },
         };
         reply(&mut wire, result).await
+    }
+
+    #[cfg(feature = "blobs")]
+    async fn blobs(&self, mut wire: network::Wire, transfer: crate::blobs::Transfer) -> Result<()> {
+        // Freeze attachment identity, not the command stream or writer lease.
+        // A concurrent Attach resumes when this bounded transfer ends.
+        let _attachment = self.attachment.read().await;
+        let prepare = || -> Result<_> {
+            transfer.validate()?;
+            self.grant.authorize(&Request::Artifact {
+                id: transfer.id,
+                offset: 0,
+            })?;
+            if !self.grant.access.history
+                || self
+                    .service
+                    .active
+                    .lock()
+                    .unwrap()
+                    .get(&self.id)
+                    .and_then(|live| live.info.session)
+                    != Some(transfer.session)
+            {
+                return Err(Error::Denied);
+            }
+            let permit = self.service.blobs.try_acquire().map_err(|_| Error::Busy)?;
+            crate::blobs::reserve(&self.blob_bytes, transfer.bytes())?;
+            Ok(permit)
+        };
+        let _permit = match prepare() {
+            Ok(permit) => permit,
+            Err(error) => return reply(&mut wire, Err(error)).await,
+        };
+        reply(&mut wire, Ok(Response::Ok)).await?;
+        crate::blobs::send(
+            &mut wire,
+            &transfer,
+            |offset| async move {
+                match self
+                    .host_call(Request::Artifact {
+                        id: transfer.id,
+                        offset,
+                    })
+                    .await?
+                {
+                    Response::Artifact(range) => Ok(range),
+                    _ => Err(Error::Invalid("expected artifact range".into())),
+                }
+            },
+            || self.grant.valid(),
+            HANDSHAKE,
+        )
+        .await
     }
 }
 

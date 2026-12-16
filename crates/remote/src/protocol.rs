@@ -29,8 +29,8 @@ impl Access {
     };
 }
 
-/// Requests operate on one connection's current attachment. `Input` identifiers
-/// must be fresh for each intentional write. On uncertainty only query `Receipt`.
+/// Requests operate on one connection's current attachment. `Input` and `Key`
+/// identifiers must be fresh for each intentional write. On uncertainty only query `Receipt`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -89,6 +89,11 @@ pub enum Request {
         #[serde(with = "binary")]
         bytes: Vec<u8>,
         finish: bool,
+    },
+    /// Encode one physical key with the host terminal's current modes.
+    Key {
+        id: Uuid,
+        event: terminal_engine::KeyInput,
     },
 }
 

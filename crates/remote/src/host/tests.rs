@@ -22,13 +22,15 @@ fn owner() -> (HostOwner, SessionId, SessionId) {
             scheduler,
             attachments,
             connections: HashMap::new(),
-            cells: HashMap::from([(first, (10, 20)), (second, (10, 20))]),
             ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
             fingerprint_key: [0; 32],
             artifacts: artifacts::Worker::default(),
             recordings: HashSet::new(),
             controls: Arc::new(Mutex::new(Vec::new())),
             changed,
+            membership: watch::channel(()).0,
+            subscriptions: HashMap::new(),
+            recording_exports: None,
         },
         first,
         second,
@@ -85,7 +87,7 @@ fn artifact_range(
 ) -> Result<crate::artifact::Range> {
     match host
         .artifacts
-        .range(session, id, offset)?
+        .range(session, id, offset, true)?
         .blocking_recv()
         .unwrap()?
     {

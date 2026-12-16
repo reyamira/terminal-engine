@@ -31,14 +31,15 @@ PTY exercise. They test engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
-All eight workspace packages use `0.1.2`, with exact local dependency versions.
+All eight workspace packages use `0.1.3`, with exact local dependency versions.
 Seven packages support registry publication. The UniFFI host remains source-only.
 
 Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
 archives offline. Omit `--package-only` to build an independent consumer from
 the local registry with the native inputs above. Neither command uploads crates.
 The script rejects mixed workspace versions and non-exact local dependencies.
-The full rehearsal runs a replay session and checks GPU and interop dependencies.
+The full rehearsal runs a replay session and checks published device, directory,
+blob transfer, GPU and interop APIs, including each optional remote feature alone.
 It does not verify registry ownership or publish permissions.
 
 Run `python3 scripts/check-licenses.py` with Python 3.11+ and cached Cargo
@@ -55,6 +56,9 @@ Run the feature-matrix and compatibility gate against the previous registry rele
 ```sh
 bash scripts/check-release.sh 0.1.2
 ```
+
+The remote package has no registry baseline before its initial `0.1.3` publication.
+The gate excludes it from compatibility comparisons, but checks each feature.
 
 The gate uses `cargo-hack` and `cargo-semver-checks`.
 Then run `bash scripts/prepare-registry.sh --dry-run` to rehearse publication.

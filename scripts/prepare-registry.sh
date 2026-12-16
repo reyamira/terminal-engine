@@ -156,17 +156,72 @@ publish = false
 [dependencies]
 terminal-engine = {{ version = "={versions['terminal-engine']}", registry = "prepared", default-features = false, features = ["automation", "schema"] }}
 terminal-engine-operations = {{ version = "={versions['terminal-engine-operations']}", registry = "prepared", default-features = false }}
+terminal-engine-remote = {{ version = "={versions['terminal-engine-remote']}", registry = "prepared", default-features = false }}
 [features]
-registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop"]
+registry-device = ["terminal-engine-remote/device"]
+registry-directory = ["registry-device", "terminal-engine-remote/directory"]
+registry-blobs = ["terminal-engine-remote/blobs"]
+registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop", "registry-directory", "registry-blobs"]
 ''')
 (consumer / 'src' / 'main.rs').write_text('''use terminal_engine::{Session, SessionOptions};
 use terminal_engine_operations::{Permissions, TerminalOperations};
 fn main() -> terminal_engine::Result<()> {
-    let _host = TerminalOperations::new(Permissions::read_only());
+    // Compile app-facing calls without contacting a device or consuming private data.
+    #[cfg(feature = "registry-device")]
+    let _ = device_api;
+    #[cfg(feature = "registry-directory")]
+    let _ = directory_api;
+    #[cfg(feature = "registry-blobs")]
+    let _ = blobs_api;
+    let mut scheduler = terminal_engine::Scheduler::default();
+    let (_host, mut owner) = terminal_engine_remote::Host::embedded(&scheduler);
+    owner.pump(&mut scheduler).expect("service existing scheduler");
+    let _operations = TerminalOperations::new(Permissions::read_only());
     let mut session = Session::replay(SessionOptions::default())?;
     session.feed(b"registry-ready")?;
     assert!(session.read("viewport", "plain")?.contains("registry-ready"));
     Ok(())
+}
+
+#[cfg(feature = "registry-device")]
+async fn device_api(
+    client: &terminal_engine_remote::device::DeviceClient,
+    host: terminal_engine_remote::EndpointId,
+    session: terminal_engine_remote::SessionId,
+    replica: &mut terminal_engine_remote::Replica,
+    event: terminal_engine_remote::KeyInput,
+) -> terminal_engine_remote::Result<()> {
+    let _: std::collections::HashMap<terminal_engine_remote::EndpointId, String> = client.hosts().await?;
+    let _: Vec<terminal_engine_remote::SessionId> = client.sessions(host).await?;
+    client.sync(host, session, replica).await?;
+    client.watch(host, session, replica).await?;
+    client.claim(host, session).await?;
+    let id = terminal_engine_remote::Uuid::new_v4();
+    let _: terminal_engine_remote::InputStatus = client.input(host, session, id, b"app-input".to_vec()).await?;
+    let _: terminal_engine_remote::InputStatus = client.receipt(host, session, id).await?;
+    let _: terminal_engine_remote::InputStatus =
+        client.key(host, session, terminal_engine_remote::Uuid::new_v4(), event).await?;
+    client.resize(host, session, 80, 24).await?;
+    client.release(host, session).await
+}
+
+#[cfg(feature = "registry-directory")]
+async fn directory_api(
+    client: &terminal_engine_remote::device::DeviceClient,
+    host: terminal_engine_remote::EndpointId,
+) -> terminal_engine_remote::Result<terminal_engine_remote::device::DirectoryEntry> {
+    let entry: terminal_engine_remote::device::DirectoryEntry = client.directory(host).await?;
+    client.watch_directory(&entry).await
+}
+
+#[cfg(feature = "registry-blobs")]
+async fn blobs_api(
+    client: &terminal_engine_remote::Client,
+    file: &mut std::fs::File,
+) -> terminal_engine_remote::Result<()> {
+    let manifest: terminal_engine_remote::artifact::Manifest =
+        client.artifact_export(terminal_engine_remote::artifact::Kind::Checkpoint).await?;
+    client.download_artifact_blobs(&manifest, file).await
 }
 ''')
 # Seed dependency versions; Cargo adjusts only source identities and the consumer entry.
@@ -176,6 +231,9 @@ if [[ $consumer == true ]]; then
   cd "$output/consumer"
   cargo metadata --offline --all-features --format-version 1 > "$output/consumer-metadata.json"
   cargo run --offline --locked --release
+  for feature in registry-device registry-directory registry-blobs; do
+    cargo check --offline --locked --release --features "$feature"
+  done
   cargo check --offline --locked --release --all-features
 fi
 if [[ $dry_run == true ]]; then

@@ -2,8 +2,10 @@
 //! buffer for the callback only. No queue, history, or background task is added.
 use crate::{Error, ProcessTermination, PtySize, Result};
 use std::{
+    cell::RefCell,
     fs::File,
     io::{self, Read, Seek},
+    rc::{Rc, Weak},
     time::Instant,
 };
 
@@ -79,6 +81,18 @@ impl<F: FnMut(Event<'_>) -> io::Result<()>> Sink for F {
     }
 }
 
+/// An independent output observer. Drop this token to stop observation.
+/// It does not replace or flush the session's primary stream sink.
+pub struct Subscription {
+    _observer: Rc<RefCell<Observer>>,
+}
+
+struct Observer {
+    // The subscription owns the sink, so dropping it releases captured output immediately.
+    sequence: u64,
+    sink: Box<dyn FnMut(Event<'_>)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Capture {
     sink: Option<Box<dyn Sink>>,
@@ -86,20 +100,33 @@ pub(crate) struct Capture {
     sequence: u64,
     drained: bool,
     error: Option<Error>,
+    observers: Vec<Weak<RefCell<Observer>>>,
 }
 
 impl Capture {
     pub(crate) fn start(&mut self, options: Options, sink: impl Sink + 'static) -> Result<()> {
         self.check()?;
-        if self.active() {
+        if self.sink.is_some() {
             return Err("a stream sink is already installed".into());
         }
-        *self = Self {
-            sink: Some(Box::new(sink)),
-            options,
-            ..Default::default()
-        };
+        self.sink = Some(Box::new(sink));
+        self.options = options;
+        self.sequence = 0;
+        self.drained = false;
         Ok(())
+    }
+
+    pub(crate) fn observe(&mut self, sink: impl FnMut(Event<'_>) + 'static) -> Subscription {
+        self.observers
+            .retain(|observer| observer.strong_count() != 0);
+        let observer = Rc::new(RefCell::new(Observer {
+            sequence: 0,
+            sink: Box::new(sink),
+        }));
+        self.observers.push(Rc::downgrade(&observer));
+        Subscription {
+            _observer: observer,
+        }
     }
 
     pub(crate) fn stop(&mut self) -> Result<()> {
@@ -111,6 +138,14 @@ impl Capture {
     }
 
     pub(crate) fn active(&self) -> bool {
+        self.sink.is_some()
+            || self
+                .observers
+                .iter()
+                .any(|observer| observer.strong_count() != 0)
+    }
+
+    pub(crate) fn primary_active(&self) -> bool {
         self.sink.is_some()
     }
 
@@ -127,17 +162,36 @@ impl Capture {
     }
 
     fn emit(&mut self, data: Data<'_>, at: Option<Instant>) {
+        if self.sink.is_none() && self.observers.is_empty() {
+            return;
+        }
+        let at = at.unwrap_or_else(Instant::now);
+        // Independent observers never receive input, replies, or delivery evidence,
+        // even when the application's primary sink explicitly captures them.
+        if !matches!(
+            data,
+            Data::Input(..) | Data::Reply(..) | Data::Delivered(..)
+        ) {
+            self.observers
+                .retain(|observer| observer.strong_count() != 0);
+            for observer in &self.observers {
+                let Some(observer) = observer.upgrade() else {
+                    continue;
+                };
+                let mut observer = observer.borrow_mut();
+                if let Some(sequence) = observer.sequence.checked_add(1) {
+                    observer.sequence = sequence;
+                    (observer.sink)(Event { sequence, at, data });
+                }
+            }
+        }
         let Some(sink) = &mut self.sink else { return };
         let Some(sequence) = self.sequence.checked_add(1) else {
             self.fail(io::Error::other("stream sequence exhausted"));
             return;
         };
         self.sequence = sequence;
-        if let Err(error) = sink.event(Event {
-            sequence,
-            at: at.unwrap_or_else(Instant::now),
-            data,
-        }) {
+        if let Err(error) = sink.event(Event { sequence, at, data }) {
             self.fail(error);
         }
     }
@@ -152,7 +206,7 @@ impl Capture {
 
     #[cfg(feature = "pty")]
     pub(crate) fn tracks_delivery(&self) -> bool {
-        self.options.delivery && self.active()
+        self.options.delivery && self.sink.is_some()
     }
 
     pub(crate) fn delivered(&mut self, count: u64) {
@@ -169,11 +223,11 @@ impl Capture {
 
     #[cfg(feature = "pty")]
     pub(crate) fn records_input(&self) -> bool {
-        self.options.input && self.active()
+        self.options.input && self.sink.is_some()
     }
 
     pub(crate) fn batch(&mut self, origin: InputOrigin, batch: &mut File) {
-        if !self.options.input || !self.active() {
+        if !self.options.input || self.sink.is_none() {
             return;
         }
         if let Err(error) = batch.rewind() {
@@ -181,7 +235,7 @@ impl Capture {
             return;
         }
         let mut buffer = [0; 8192];
-        while self.active() {
+        while self.sink.is_some() {
             match batch.read(&mut buffer) {
                 Ok(0) => return,
                 Ok(n) => self.input(origin, &buffer[..n]),

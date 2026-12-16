@@ -185,7 +185,7 @@ pub enum KeyAction {
 
 /// Physical keyboard event and committed text. Preedit uses Session::set_preedit.
 /// Frontends must remove platform placeholders from physical events before calling.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KeyInput {

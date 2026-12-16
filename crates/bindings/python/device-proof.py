@@ -68,6 +68,18 @@ def wait_text(client, session, text):
     return observation
 
 
+def typed_key(text="", physical_key=te.PhysicalKey.UNIDENTIFIED, codepoint=None):
+    return te.KeyInput(
+        action=te.KeyAction.PRESS,
+        physical_key=physical_key,
+        modifiers=0,
+        consumed_modifiers=0,
+        unshifted_codepoint=codepoint,
+        text=text,
+        composing=False,
+    )
+
+
 def proof(binary):
     services = []
     clients = []
@@ -116,6 +128,7 @@ def proof(binary):
                 assert sorted(s.session_id for s in entry.sessions) == sorted(s.session_id for s in sessions)
 
             denied(lambda: client.input(first, te.remote_input_id(), b"no-lease\n"))
+            denied(lambda: client.key(first, te.remote_input_id(), typed_key("no-lease")))
             client.claim(first)
             input_id = te.remote_input_id()
             accepted = client.input(first, input_id, b"generated-device\n")
@@ -126,6 +139,17 @@ def proof(binary):
             assert seen.cursor.sequence >= initial.cursor.sequence
             assert "generated-device" not in client.sync(second).observation.text
             assert isinstance(client.receipt(first, input_id), te.RemoteInputStatus.ACCEPTED)
+            key_id = te.remote_input_id()
+            typed = client.key(first, key_id, typed_key("typed-é", codepoint=ord("é")))
+            assert isinstance(typed, te.RemoteInputStatus.ACCEPTED)
+            assert typed.receipt.session_id() == first.session_id
+            assert typed.receipt.end() - typed.receipt.start() == len("typed-é".encode())
+            client.key(first, te.remote_input_id(), typed_key(physical_key=te.PhysicalKey.ENTER))
+            wait_text(client, first, "typed-é")
+            evidence = client.receipt(first, key_id)
+            assert isinstance(evidence, te.RemoteInputStatus.ACCEPTED)
+            assert evidence.receipt.start() == typed.receipt.start()
+            assert evidence.receipt.end() == typed.receipt.end()
             client.resize(first, 92, 30)
             resized = client.sync(first).observation
             assert (resized.columns, resized.rows) == (92, 30)
@@ -139,10 +163,17 @@ def proof(binary):
             })
             assert [s.session_id for s in reader.sessions(host_id)] == [first.session_id]
             denied(lambda: reader.claim(first))
+            denied(lambda: reader.key(first, te.remote_input_id(), typed_key("denied")))
             denied(lambda: reader.sync(second))
             assert "generated-device" in reader.sync(first).observation.text
             if directory_enabled:
-                assert [s.session_id for s in reader.directory(host_id).sessions] == [first.session_id]
+                previous = reader.directory(host_id)
+                assert [s.session_id for s in previous.sessions] == [first.session_id]
+                control(binary, app_dir, {
+                    "op": "set_app", "id": reader.id(), "identity": approval(False),
+                })
+                changed = reader.watch_directory(previous, 4000)
+                assert sorted(s.session_id for s in changed.sessions) == sorted(s.session_id for s in sessions)
             control(binary, app_dir, {"op": "revoke_app", "id": reader.id()})
             denied(lambda: reader.sessions(host_id))
             client.close()

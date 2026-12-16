@@ -7,6 +7,8 @@ use terminal_engine_remote::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 
+mod key;
+pub use key::*;
 pub(crate) mod owner;
 
 type Result<T, E = RemoteError> = std::result::Result<T, E>;
@@ -175,6 +177,15 @@ impl RemoteClient {
     pub fn send(&self, input_id: String, bytes: Vec<u8>) -> Result<RemoteInputStatus> {
         let id = input_id.parse().map_err(invalid)?;
         self.input(Request::Input { id, bytes })
+    }
+
+    /// Encode using live host modes. Query the UUID after uncertainty, never replay.
+    pub fn key(&self, input_id: String, event: KeyInput) -> Result<RemoteInputStatus> {
+        let id = input_id.parse().map_err(invalid)?;
+        let event = event.native()?;
+        self.run(move |client, _| async move {
+            Ok(input_status(client.key(id, event).await.map_err(remote)?))
+        })
     }
 
     pub fn receipt(&self, input_id: String) -> Result<RemoteInputStatus> {

@@ -27,6 +27,7 @@ enum Job {
         id: Id,
         offset: u64,
         reply: oneshot::Sender<Result<Response>>,
+        recording_allowed: bool,
     },
     #[cfg(test)]
     Pause {
@@ -67,10 +68,20 @@ impl Worker {
                             id,
                             offset,
                             reply,
+                            recording_allowed,
                         } => {
                             if !reply.is_closed() {
-                                let _ = reply
-                                    .send(store.range(session, id, offset).map(Response::Artifact));
+                                let result = store.exports.get(&(session, id))
+                                    .ok_or_else(|| invalid("artifact expired or is not in this session"))
+                                    .and_then(|export| {
+                                        if export.manifest.kind == Kind::Recording && !recording_allowed {
+                                            Err(invalid("recording export requires the session owner's permission"))
+                                        } else {
+                                            Ok(())
+                                        }
+                                    })
+                                    .and_then(|()| store.range(session, id, offset));
+                                let _ = reply.send(result.map(Response::Artifact));
                             }
                         }
                         #[cfg(test)]
@@ -112,6 +123,7 @@ impl Worker {
         session: SessionId,
         id: Id,
         offset: u64,
+        recording_allowed: bool,
     ) -> Result<oneshot::Receiver<Result<Response>>> {
         let sender = self
             .sender
@@ -124,6 +136,7 @@ impl Worker {
             id,
             offset,
             reply,
+            recording_allowed,
         });
         Ok(receive)
     }

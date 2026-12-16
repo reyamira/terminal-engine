@@ -8,6 +8,7 @@ pub(super) enum Expected {
     Ok,
     Update(Option<Cursor>),
     Input(Option<u64>),
+    Key,
     History,
     Checkpoint,
     Export(artifact::Kind),
@@ -32,6 +33,7 @@ impl Expected {
             Request::Sync { since } | Request::View { since } => Self::Update(*since),
             Request::Watch { since } | Request::ViewWatch { since } => Self::Update(Some(*since)),
             Request::Input { bytes, .. } => Self::Input(Some(bytes.len() as u64)),
+            Request::Key { .. } => Self::Key,
             Request::Receipt { .. } => Self::Input(None),
             Request::History { .. } => Self::History,
             Request::Checkpoint => Self::Checkpoint,
@@ -95,6 +97,15 @@ impl Expected {
                         })
                 }
             },
+            (Self::Key, Response::Input(InputStatus::Accepted { receipt, delivery })) => {
+                let accepted = receipt.end.checked_sub(receipt.start);
+                session.is_none_or(|session| session == receipt.session_id)
+                    && accepted.is_some_and(|accepted| {
+                        accepted <= crate::MAX_INPUT as u64
+                            && delivery.accepted_bytes == accepted
+                            && delivery.delivered_bytes <= accepted
+                    })
+            }
             (Self::Export(kind), Response::Export(manifest)) => {
                 manifest.validate()?;
                 manifest.kind == *kind && session.is_none_or(|session| session == manifest.session)

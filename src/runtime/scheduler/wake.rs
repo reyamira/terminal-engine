@@ -9,6 +9,11 @@ use std::{
 };
 
 impl SchedulerWake {
+    /// Whether both handles notify the same scheduler owner.
+    pub fn same_owner(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.alive, &other.alive)
+    }
+
     /// Coalesce notifications until the owner receives the preceding wake.
     /// Returns false if the scheduler has been dropped.
     pub fn wake(&self) -> bool {

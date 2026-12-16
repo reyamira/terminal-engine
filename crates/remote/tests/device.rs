@@ -122,6 +122,35 @@ async fn separate_local_apps_share_a_device_but_not_authority() {
         let session = sessions[0];
         a.claim(id, session).await.unwrap();
         assert!(matches!(b.claim(id, session).await, Err(Error::Denied)));
+        let event = terminal_engine_remote::KeyInput {
+            action: terminal_engine_remote::KeyAction::Press,
+            physical_key: terminal_engine_remote::PhysicalKey::Unidentified,
+            modifiers: 0,
+            consumed_modifiers: 0,
+            unshifted_codepoint: Some('é'),
+            text: "é".into(),
+            composing: false,
+        };
+        assert!(matches!(
+            b.key(id, session, Uuid::new_v4(), event.clone()).await,
+            Err(Error::Denied)
+        ));
+        // This crosses the real local IRPC transport, including Option<char>.
+        let key_id = Uuid::new_v4();
+        let InputStatus::Accepted { receipt: typed, .. } =
+            a.key(id, session, key_id, event).await.unwrap()
+        else {
+            panic!("expected typed key receipt")
+        };
+        assert_eq!(typed.session_id, session);
+        assert_eq!(typed.end - typed.start, "é".len() as u64);
+        let InputStatus::Accepted {
+            receipt: retained, ..
+        } = a.receipt(id, session, key_id).await.unwrap()
+        else {
+            panic!("expected typed key evidence")
+        };
+        assert_eq!(retained, typed);
         let mut replica = Replica::new();
         b.sync(id, session, &mut replica).await.unwrap();
         assert!(matches!(
@@ -270,21 +299,27 @@ async fn directory_requires_both_grants_and_never_substitutes_cached_authority()
         )
         .await
         .unwrap();
-        assert!(viewer.directory(id).await.unwrap().sessions.is_empty());
-        control(
-            &h,
-            Control::SetDevice {
-                id: guest.id(),
-                identity: approval("expanded", false),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(viewer.directory(id).await.unwrap().sessions, [sessions[1]]);
-        control(&d, Control::RevokeApp { id: viewer.id() })
-            .await
-            .unwrap();
-        assert!(matches!(viewer.directory(id).await, Err(Error::Denied)));
+        let previous = viewer.directory(id).await.unwrap();
+        assert!(previous.sessions.is_empty());
+        let (changed, expanded) = tokio::join!(
+            viewer.watch_directory(&previous),
+            control(
+                &h,
+                Control::SetDevice {
+                    id: guest.id(),
+                    identity: approval("expanded", false),
+                },
+            )
+        );
+        expanded.unwrap();
+        let current = changed.unwrap();
+        assert_eq!(current.sessions, [sessions[1]]);
+        let (watch, revoke) = tokio::join!(
+            viewer.watch_directory(&current),
+            control(&d, Control::RevokeApp { id: viewer.id() })
+        );
+        revoke.unwrap();
+        assert!(matches!(watch, Err(Error::Denied)));
         control(&h, Control::RevokeDevice { id: guest.id() })
             .await
             .unwrap();
@@ -301,6 +336,115 @@ async fn directory_requires_both_grants_and_never_substitutes_cached_authority()
     })
     .await
     .expect("directory service deadline");
+}
+
+#[cfg(feature = "directory")]
+#[tokio::test]
+async fn embedded_directory_wakes_on_share_and_survives_a_missed_notification() {
+    use std::{process::Command, sync::Arc};
+    use terminal_engine::Scheduler;
+    use terminal_engine_remote::{EmbeddedHost, Host};
+    use tokio::sync::Notify;
+
+    async fn drive<T>(
+        owner: &mut EmbeddedHost,
+        scheduler: &mut Scheduler,
+        ready: &Notify,
+        work: impl Future<Output = T>,
+    ) -> T {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                value = &mut work => return value,
+                _ = ready.notified() => {
+                    scheduler.service();
+                    owner.pump(scheduler).unwrap();
+                }
+            }
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let base = tempfile::tempdir().unwrap();
+        let h = base.path().join("host");
+        let d = base.path().join("guest");
+        registry::initialize(&h).unwrap();
+        let config = || Config {
+            directory: true,
+            ..Default::default()
+        };
+        let mut scheduler = Scheduler::default();
+        let ready = Arc::new(Notify::new());
+        let signaller = ready.clone();
+        scheduler.set_waker(Some(Arc::new(move || signaller.notify_one())));
+        let (source, mut owner) = Host::embedded(&scheduler);
+        let host = Device::start_with_host(&h, config(), source).await.unwrap();
+        let guest = start(&d, config()).await;
+        let ticket = control(
+            &h,
+            Control::Invite {
+                name: "guest".into(),
+                grant: approval("", false).grant,
+                ttl: 90,
+                automatic: true,
+            },
+        )
+        .await
+        .unwrap();
+        control(
+            &d,
+            Control::Redeem {
+                ticket: ticket.as_str().unwrap().into(),
+                name: "host".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let viewer = app(&d, &guest, "viewer", false).await;
+        let empty = drive(
+            &mut owner,
+            &mut scheduler,
+            &ready,
+            viewer.directory(host.id()),
+        )
+        .await
+        .unwrap();
+        assert!(empty.sessions.is_empty());
+
+        // The scheduler is empty. Only the watch's initial list request can wake it.
+        let watch = viewer.watch_directory(&empty);
+        tokio::pin!(watch);
+        tokio::select! {
+            result = &mut watch => panic!("no membership change yet: {result:?}"),
+            _ = ready.notified() => {}
+        }
+        scheduler.service();
+        owner.pump(&mut scheduler).unwrap();
+        let session = scheduler
+            .spawn_command(Default::default(), Command::new("/bin/cat"))
+            .unwrap();
+        owner.share(&mut scheduler, session).unwrap();
+        let current = drive(&mut owner, &mut scheduler, &ready, watch)
+            .await
+            .unwrap();
+        assert_eq!(current.sessions, [session]);
+        assert!(owner.unshare(session));
+        let changed = drive(
+            &mut owner,
+            &mut scheduler,
+            &ready,
+            viewer.watch_directory(&current),
+        )
+        .await
+        .unwrap();
+        assert!(changed.sessions.is_empty());
+        viewer.close().await;
+        guest.shutdown().await.unwrap();
+        host.shutdown().await.unwrap();
+        assert!(scheduler.session(session).is_some());
+    })
+    .await
+    .expect("embedded directory deadline");
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ publish = false
 [workspace]
 
 [features]
-blobs = ["dep:iroh-blobs"]
+blobs = ["dep:iroh-blobs", "terminal-engine-remote/blobs"]
 directory = ["blobs", "dep:iroh-docs", "dep:iroh-gossip"]
 
 [[bin]]

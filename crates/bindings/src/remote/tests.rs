@@ -70,7 +70,16 @@ fn remote_control_observation_and_owner_shutdown() {
         client.reconnect().unwrap();
         assert!(client.send(remote_input_id(), b"no-lease\n".to_vec()).is_err());
         client.claim().unwrap();
-        client.send(remote_input_id(), b"still-connected\n".to_vec()).unwrap();
+        client.send(remote_input_id(), b"still-connected".to_vec()).unwrap();
+        client.key(remote_input_id(), KeyInput {
+            action: KeyAction::Press,
+            physical_key: PhysicalKey::Enter,
+            modifiers: 0,
+            consumed_modifiers: 0,
+            unshifted_codepoint: None,
+            text: String::new(),
+            composing: false,
+        }).unwrap();
         wait_for_text(&client, "seen:still-connected");
 
         let watching = client.clone();

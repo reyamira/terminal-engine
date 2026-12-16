@@ -1,5 +1,5 @@
 use crate::{Cursor, Delta, SessionId};
-use std::collections::VecDeque;
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
 use terminal_engine::stream;
 
 const MAX_EVENTS: usize = 1024;
@@ -17,9 +17,19 @@ pub(super) struct Journal {
     pub dirty: bool,
     events: VecDeque<(u64, Delta)>,
     bytes: usize,
+    clock: Option<Rc<Cell<u64>>>,
 }
 
 impl Journal {
+    pub(super) fn with_clock(clock: Rc<Cell<u64>>) -> Self {
+        let mut journal = Self {
+            clock: Some(clock),
+            ..Default::default()
+        };
+        journal.advance();
+        journal
+    }
+
     pub fn event(&mut self, event: stream::Event<'_>) {
         if let stream::Data::Output(bytes) = event.data
             && bytes.len() > MAX_BYTES
@@ -71,10 +81,15 @@ impl Journal {
     }
     fn advance(&mut self) {
         self.sequence = self
-            .sequence
+            .clock
+            .as_ref()
+            .map_or(self.sequence, |clock| clock.get())
             .checked_add(1)
             .filter(|sequence| *sequence < PROJECTED_SEQUENCE)
             .expect("stream sequence exhausted");
+        if let Some(clock) = &self.clock {
+            clock.set(self.sequence);
+        }
     }
 
     pub fn deltas(&self, session: SessionId, since: Option<Cursor>) -> Option<Vec<Delta>> {
