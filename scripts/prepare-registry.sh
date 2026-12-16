@@ -3,18 +3,21 @@ set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 usage() {
-  printf '%s\n' 'Usage: scripts/prepare-registry.sh [--package-only] [OUTPUT_DIRECTORY]' \
+  printf '%s\n' 'Usage: scripts/prepare-registry.sh [--package-only] [--dry-run] [OUTPUT_DIRECTORY]' \
     'Packages publishable workspace crates offline, in Cargo dependency order.' \
     'Creates a local registry and checks an independent registry-only consumer.' \
     '--package-only skips the consumer and needs no native inputs.' \
+    '--dry-run also checks publication with read-only registry access, without uploading or rebuilding.' \
     'The consumer needs pinned Zig, GHOSTTY_SOURCE_ARCHIVE and GHOSTTY_ZIG_SYSTEM_DIR.' \
-    'Never publishes or contacts a registry. No credentials are needed.'
+    'Packaging and consumer checks stay offline. No credentials are needed.'
 }
 consumer=true
+dry_run=false
 output=$root/target/registry
 while (($#)); do
   case "$1" in
     --package-only) consumer=false ;;
+    --dry-run) dry_run=true ;;
     -h|--help) usage; exit 0 ;;
     -*) usage >&2; exit 2 ;;
     *) output=$1 ;;
@@ -49,8 +52,18 @@ cargo metadata --offline --locked --no-deps --format-version 1 > "$output/worksp
 mapfile -t packages < <(python3 - "$output/workspace.json" <<'PY'
 import json, sys
 metadata = json.load(open(sys.argv[1]))
-for package in metadata['packages']:
-    if package['id'] in metadata['workspace_members'] and package['publish'] != []:
+members = [p for p in metadata['packages'] if p['id'] in metadata['workspace_members']]
+versions = {p['version'] for p in members}
+if len(versions) != 1:
+    raise SystemExit('Workspace packages must share one release version')
+version = versions.pop()
+names = {p['name'] for p in members}
+for package in members:
+    for dep in package['dependencies']:
+        if dep.get('path') and (dep['name'] not in names or dep['req'] != '=' + version):
+            raise SystemExit(f"{package['name']}: local dependency must be a workspace sibling pinned to ={version}: {dep['name']}")
+for package in members:
+    if package['publish'] != []:
         print(package['name'])
 PY
 )
@@ -164,6 +177,10 @@ if [[ $consumer == true ]]; then
   cargo metadata --offline --all-features --format-version 1 > "$output/consumer-metadata.json"
   cargo run --offline --locked --release
   cargo check --offline --locked --release --all-features
+fi
+if [[ $dry_run == true ]]; then
+  cd "$root"
+  CARGO_NET_OFFLINE=false cargo publish --dry-run --locked --allow-dirty --no-verify "${args[@]}"
 fi
 printf 'Prepared local registry: %s\n' "$output"
 printf 'Archive checksums: %s/SHA256SUMS\n' "$output"

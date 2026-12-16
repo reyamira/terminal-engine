@@ -222,6 +222,18 @@ impl Drop for WaitOperation {
     }
 }
 
+/// Literal process launch settings. Environment values never undergo shell expansion.
+#[derive(uniffi::Record)]
+pub struct SpawnOptions {
+    pub program: String,
+    pub arguments: Vec<String>,
+    pub columns: u32,
+    pub rows: u32,
+    pub working_directory: Option<String>,
+    pub environment: std::collections::HashMap<String, String>,
+    pub inherit_environment: bool,
+}
+
 #[derive(uniffi::Object)]
 pub struct Session {
     owner: Owner<owner::Request>,
@@ -238,8 +250,29 @@ impl Session {
         rows: u32,
         listener: Option<Box<dyn EventListener>>,
     ) -> Result<Arc<Self>> {
+        Self::spawn_with_options(
+            SpawnOptions {
+                program,
+                arguments,
+                columns,
+                rows,
+                working_directory: None,
+                environment: Default::default(),
+                inherit_environment: true,
+            },
+            listener,
+        )
+    }
+
+    /// Launch with an explicit directory and environment on the owner thread.
+    /// Clearing inheritance does not disable the terminal's required PTY environment.
+    #[uniffi::constructor]
+    pub fn spawn_with_options(
+        options: SpawnOptions,
+        listener: Option<Box<dyn EventListener>>,
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            owner: owner::start(program, arguments, columns, rows, listener)?,
+            owner: owner::start(options, listener)?,
         }))
     }
 
@@ -252,6 +285,17 @@ impl Session {
     /// Inspect OS delivery, not child processing or response causality.
     pub fn input_delivery(&self, receipt: Arc<InputReceipt>) -> Result<InputDelivery> {
         self.request(|reply| owner::Request::Delivery(receipt.native, reply))
+    }
+
+    /// Paste through native terminal encoding, including bracketed-paste mode.
+    /// A guard is checked before admission. Success does not prove child processing.
+    pub fn paste(&self, bytes: Vec<u8>, guard: Option<RevisionGuard>) -> Result<()> {
+        self.request(|reply| owner::Request::Paste(bytes, guard, reply))
+    }
+
+    /// Report host focus using the child's negotiated terminal mode.
+    pub fn focus(&self, focused: bool) -> Result<()> {
+        self.request(|reply| owner::Request::Focus(focused, reply))
     }
 
     pub fn wait(&self, condition: Arc<Condition>, timeout_ms: u32) -> Result<Arc<WaitOperation>> {
@@ -320,7 +364,7 @@ impl Session {
     }
 
     /// Join the owner after it drops the scheduler and owned child transport.
-    pub fn close(&self) -> Result<()> {
+    pub fn shutdown(&self) -> Result<()> {
         if self.owner.is_current() {
             return Err(BindingError::ReentrantCall);
         }

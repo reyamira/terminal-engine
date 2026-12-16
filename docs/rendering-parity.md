@@ -14,7 +14,7 @@ The pinned Ghostty revision is `58deb5fb92503433c9da25047f9e7932b0ef1a2c`. The e
 
 **Unverified** means that source inspection cannot establish the result. This status is separate from implementation status.
 
-This audit made no production changes and ran no builds, tests, GUI checks, or benchmarks. Test and harness references describe available checks, not passing results.
+The source audit made no production changes. The acceptance section below records later Linux hardware checks and their limits.
 
 ## Decision summary
 
@@ -169,9 +169,124 @@ Upstream renderer support does not imply engine API support. The native bridge c
 | Measurements | Comparison harness separates readback and direct GPU-complete batches and records adapter/CPU/memory data. [V3] | Do not substitute submission timing for GPU completion, or readback latency for presentation latency. |
 | Effects trust and retention | Shader replacement validates WGSL before replacing a working chain. An empty chain releases effect state; scratch textures are reused and accounted. [P22] | Validation is not a runtime-cost or termination guarantee. Reject terminal/remote/document shader input and preserve premultiplied output. |
 
+### Measured Linux acceptance
+
+Acceptance ran on 2026-12-15, using Linux `7.3.8-1-cachyos`, Mesa `26.3.2-arch3.2`, Rust/Cargo `1.100.1`, and Zig `0.17.1`.
+Both hardware adapters used native EGL/OpenGL 4.6 and portable Vulkan:
+
+| DRM node | PCI device | Adapter |
+| --- | --- | --- |
+| `/dev/dri/renderD128` | `0000:03:00.0`, `1002:7550` | AMD Radeon RX 9070 XT; radeonsi/RADV GFX1201 |
+| `/dev/dri/renderD129` | `0000:7b:00.0`, `1002:13c0` | AMD Ryzen 9 9950X3D integrated graphics; radeonsi/RADV RAPHAEL_MENDOCINO |
+
+RADV printed its non-conformance warning. These results cover these devices and this driver, not Vulkan driver breadth.
+No check opened a host window or measured display presentation.
+
+#### Matched rendering and retained output
+
+`gpu_parity` passed on both DRM nodes. Each run checked 13 cases across EGL, WGPU, and CPU: 39 backend/case combinations.
+Each backend passed 21 visible-feature probes, semantic color/alpha probes, update markers, retained-feature checks, explicit synchronized holds/releases, and unchanged-frame checks.
+The fixtures used DejaVu Sans Mono at 12 points, `/usr/share/fonts/TTF/DejaVuSansMono.ttf`, measured `10 × 19` cells, and baseline `15`.
+The output size was `400 × 304`. Visual inspection covered the EGL/WGPU IME and combined-feature PNG pairs.
+The combined-feature RGBA output was byte-identical between GPUs for each corresponding backend.
+
+| Feature | Observed result |
+| --- | --- |
+| IME | Preedit `ni\u{301} 日本` changed 418 EGL pixels and 374 WGPU/CPU pixels in its region. |
+| Search | Ordinary and active matches each changed 950 pixels per backend; both color probes passed. |
+| Cursor | Block, opaque block, bar, underline, and hollow cases changed 190, 190, 19, 10, and 54 pixels per backend. |
+| Appearance | Faint, contrast, selection, background opacity, and explicit-cell opacity cases passed their visible-effect and retention checks. |
+| Alpha | Blank-background alpha was 140; explicit-cell alpha was 255 or 203, according to the enabled opacity policy. |
+| Synchronized output | All 39 combinations per GPU retained the previous image during the hold and changed the update region after explicit release. |
+
+Pixel equality between renderers did not pass as a general contract. The harness reports differences rather than rejecting them.
+The largest enabled feature-region differences were the same on both GPUs:
+
+| Pair | Case/region | Composite MAE /255 | p95 /255 | Maximum /255 | Pixels above 8 | Alpha MAE /255 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| EGL–WGPU | IME/IME | 5.751 | 40 | 184 | 8.53% | 0 |
+| EGL–CPU | IME/IME | 5.755 | 40 | 184 | 8.53% | 0 |
+| WGPU–CPU | combined/explicit-cell transparency | 0.324 | 1 | 2 | 0% | 0.000940 |
+
+Composite errors compare straight-alpha pixels over black and white. They do not establish an approved visual tolerance.
+The native/portable font and decoration differences therefore remain acceptance decisions, not missing-feature failures.
+
+#### Focused behavior checks
+
+The following 34 existing checks passed. Each group completed in at most 0.08 seconds, excluding artifact preparation.
+The hardware filters explicitly included ignored tests. Vulkan hardware tests reject CPU adapters.
+
+| Exact test filter | Passed | Covered behavior |
+| --- | ---: | --- |
+| `render_core::ime::tests::` | 6 | Wide/zero-width input, right-edge clipping, anchors, move/cancel retention, sparse rows, observer isolation |
+| `render_core::search::tests::` | 5 | Navigation, output/clear invalidation, wrapping, wide tails, screen changes, selection precedence, observer isolation |
+| `render_core::sync::tests::` | 5 | Native capture during holds, explicit release, resize, first target, external GPU target, detached deadlines, simulated timeout |
+| `render_core::cursor::tests::` | 4 | 600 ms deadlines, activity reset, late wake, focus/visibility, composition suppression, lock priority, colors |
+| `render_core::appearance::tests::` | 8 | Validation, highlight precedence, alpha, faint/decorations, contrast, native metadata, CPU/GPU retained transparent rows |
+| `wgpu_renderer::effects::tests::` | 2 | Shader-chain output, invalid-shader retention, scratch reuse, external target, disable/restore, background CPU/GPU fixture agreement |
+| `wgpu_renderer::images::tests::` | 3 | Crops, layer order, alpha, retention, aggregate budget rejection, cross-session texture reuse/release |
+| `wgpu_renderer::recovery::tests::` | 1 | Fresh-device shader recovery, unchanged pixels, old external-target release |
+
+`gpu_portability --backend vulkan` passed on both physical adapters.
+It checked readback, repeated external/internal target replacement, four RGBA/BGRA Unorm/sRGB presentation formats, loss rejection, and fresh-device recovery.
+`DRI_PRIME=pci-0000_7b_00_0!` selected the integrated adapter; its adapter report confirmed `IntegratedGpu` and PCI `0000:7b:00.0`.
+
+The bounded `gpu_stability --workload loss` run also passed on the RX 9070 XT.
+It used four batches, including one warmup, and finished in 0.40 seconds.
+It destroyed real WGPU logical devices, forwarded loss callbacks, rejected stale resources, checked strict/texture errors, and restored unchanged owner/view content.
+It also checked Auto CPU fallback against explicit CPU output. This was controlled logical-device destruction, not a physical reset or GPU hang.
+
+#### Kitty acceptance
+
+The bounded `gpu_images` run passed on the RX 9070 XT in 0.66 seconds.
+It used two `512 × 512` RGBA images, one warmup and three measured frames per workload, with `960 × 608` output.
+EGL and WGPU passed repeated overlap, sparse reuse, movement, and replacement/upload checks.
+The overlap fixtures retained 12 placements; movement/replacement used one. These example fixtures used one image layer.
+Source-reference RGB MAE ranged from 0.123 to 0.160 byte levels across the sampled outputs.
+The separate three-test hardware image group covered additional layers and crops.
+Three timing samples do not support a performance ranking or tail-latency claim.
+
+#### Evidence and reproduction limits
+
+Raw PNG/RGBA output, JSON metrics, logs, timings, and remote-query responses reside in `/tmp/terminal-engine-platform.bnBrTP`.
+This temporary evidence directory is not a release artifact.
+The parity report is `parity/metrics.json`; its SHA-256 is `717c02265e65c049c29f9ff0c84a4ef61920f1f18e9139fcb52ee4f304cb8f19`.
+The integrated report is `integrated/parity/metrics.json`; Kitty and recovery evidence are `images/comparison.json` and `recovery.jsonl`.
+
+The parity and portability commands rebuilt their examples successfully with `--release --locked --offline --no-default-features`.
+Parity used `--features render-cpu,render-gpu,native-offscreen,vulkan-interop`; portability used `--features render-cpu,render-gpu`.
+The environment resolved `$PWD/target/graphics`, `$PWD/target/sources/ghostty.tar.gz`, and `$PWD/target/sources/deps` before running.
+These supplied `CARGO_TARGET_DIR`, `GHOSTTY_SOURCE_ARCHIVE`, and `GHOSTTY_ZIG_SYSTEM_DIR`, respectively.
+Parity selected each node with `--drm-node`; Kitty used `--frames 3 --warmup 1 --image-size 512x512`.
+Recovery used `--workload loss --batches 4 --warmup-batches 1 --deadline-secs 20`.
+
+A later focused-test build waited for the shared Cargo lock and reached its 180-second command deadline.
+The checks therefore used the existing release test executable, built at `2026-12-15 22:32:58 -0500`, rather than a fresh test build.
+Its SHA-256 is `35e174b4f1579b8a0a0199282bf5ccdb8fc7b46b2ab978bd36501d60bdea3284`.
+Each listed filter ran with `--include-ignored --nocapture`; these results do not certify later source changes.
+Kitty and stability used existing release examples; their SHA-256 values were:
+
+- `gpu_images`: `e79821d5837b47a62643e03df75dd2042c459d6ff80f4ca6fa097452da7a7038`
+- `gpu_stability`: `2277e0acf92185c8e6c74eb40ab4ffce3c04c9141212b5df50017ab2fc51839c`
+
+Direct artifact runs used the existing GPU-native `libghostty-vt.so` through `LD_LIBRARY_PATH`.
+Its SHA-256 is `e8f831bde1b556d74b3fef53cd22d0a9ab78890d401397fa121e85711dff1472`.
+
+### Remote Metal availability
+
+Read-only GitHub queries found zero repository self-hosted runners.
+The workflow requires labels `self-hosted`, `macOS`, and `gpu` for hardware acceptance.
+The organization runner query returned HTTP 403, so organization-level availability remains unknown.
+The configured SSH host inventory exposed no identifiable macOS acceptance host.
+
+[Existing workflow run 49713645598](https://github.com/reyamira/terminal-engine/actions/runs/49713645598) passed its hosted `macos-15` compile/link job.
+Its hardware job was skipped. This is compilation evidence, not a Metal rendering result.
+No workflow was dispatched, no new runner was registered, and no external CI was triggered by this acceptance work.
+Metal hardware acceptance remains unverified through the available authorized infrastructure.
+
 ### Unverified results
 
-No runtime result in this section was measured by this audit.
+The measured subsets above do not establish the following results:
 
 - Exact native/portable pixels, including fonts, antialiasing, sprites, decoration order, faint/contrast rules, composition clipping, lock glyphs, and cursor overlap.
 - Real OS IME placement, focus transitions, selection gestures, accessibility registration, clipboard integration, and surface recovery.
@@ -180,8 +295,8 @@ No runtime result in this section was measured by this audit.
 - Real device resets, GPU hangs, out-of-memory behavior, stale cross-process resources, and compositor teardown races.
 - Long-session cache steady state, actual allocator residency, transient memory peaks, and multi-view image-heavy throughput.
 - End-to-end input-to-present latency, display pacing, power use, hidden-session CPU use, and scanout.
-- Effects-chain output, shader rejection/retention, alpha preservation, full-damage behavior, and host background sampling equivalence.
-- Live search precedence and isolation, hidden synchronized-output deadlines, detached-frame timeout behavior, and animation-independent cursor activity.
+- Transparent effect-chain alpha preservation, arbitrary shader cost, exhaustive full-damage behavior, and all host-background sampling configurations.
+- Real host scheduling of hidden synchronized-output deadlines, cursor animation/activity under live input, and native EGL context-loss recovery.
 
 ## Migration criteria
 
@@ -200,7 +315,7 @@ No runtime result in this section was measured by this audit.
 13. Record median/p95 latency, CPU time, uploads, accounted allocations, actual driver memory, and all excluded costs.
 14. Accept a platform only after its hardware smoke and host integration pass; WGPU compilation alone is insufficient.
 
-The source includes focused checks for composition, appearance, search, synchronized output, cursor policy, backgrounds, effects, and image composition. This audit did not run them. [P16–P23]
+The focused acceptance above ran existing composition, appearance, search, synchronized-output, cursor, background, effect, image, and recovery checks. [P16–P23]
 
 GPU image checks are explicitly ignored hardware tests. A normal test run does not execute them without the ignored-test filter. [P23]
 
@@ -212,7 +327,7 @@ Existing scene, shaping, texture-consumer, presentation-format, and retained-out
 
 For focused checks, use the repository's pinned offline environment and exact test filters. Do not run a full benchmark merely to approve this document.
 
-These commands are proposed checks, not results from this audit:
+These additional commands identify available checks; only results explicitly recorded above were measured:
 
 ```sh
 cargo test --release --offline --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --lib render_core::scene::tests::

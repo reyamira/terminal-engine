@@ -34,7 +34,7 @@ for package in workspace["packages"]:
     print(Path(package["manifest_path"]).parent.relative_to(workspace["workspace_root"]))
 ')
 while IFS= read -r package; do
-  files=$(cargo package --manifest-path "$package/Cargo.toml" --list --allow-dirty --offline)
+  files=$(cargo package --manifest-path "$package/Cargo.toml" --list --allow-dirty --offline --locked)
   while IFS= read -r file; do
     # Cargo lists generated registry metadata too. Keep the original workspace manifests.
     [[ -f $package/$file ]] || continue

@@ -30,11 +30,15 @@ checks. They exercise engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
+All seven workspace packages use `0.1.1`, with exact local dependency versions.
+Six packages support registry publication. The UniFFI host remains source-only.
+
 Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
 archives offline. Omit `--package-only` to build an independent consumer from
 the local registry with the native inputs above. Neither command uploads crates.
-The full rehearsal runs a replay session and checks the GPU and interop
-dependencies. It does not verify registry ownership or publish permissions.
+The script rejects mixed workspace versions and non-exact local dependencies.
+The full rehearsal runs a replay session and checks GPU and interop dependencies.
+It does not verify registry ownership or publish permissions.
 
 Run `python3 scripts/check-licenses.py` with Python 3.11+ and cached Cargo
 sources. Review changes with `--inventory`. A matching inventory detects
@@ -42,11 +46,22 @@ drift, not license compatibility. See `resources/ghostty/NOTICE-dependencies.txt
 before redistributing binaries.
 
 Before a registry release, review package names, licenses and native source notices.
-Bump the local packages together and update every exact local dependency.
+Bump all seven workspace packages together and update every exact local dependency.
 Use a minor version bump for incompatible changes before version `1.0`.
+
+Run the feature-matrix and compatibility gate against the previous registry release:
+
+```sh
+bash scripts/check-release.sh 0.1.0
+```
+
+The gate uses `cargo-hack` and `cargo-semver-checks`.
+Then run `bash scripts/prepare-registry.sh --dry-run` to rehearse publication.
+The dry run skips rebuilding archives already checked by the registry consumer.
+Unlike packaging and consumer checks, publication preflight requires registry network access.
+It does not upload packages or need registry credentials.
+
 Publish `terminal-engine-vt-sys`, `terminal-engine-glyphon` and
 `terminal-engine-render-interop` first. Then publish `terminal-engine-vt`,
 `terminal-engine` and `terminal-engine-operations`, in that order.
-The UniFFI host remains a source-only workspace package.
-Rehearse the selected packages with `cargo publish --dry-run` before uploading.
-No package is published by the source or consumer commands.
+No package is published by the source, registry, dry-run or consumer commands.

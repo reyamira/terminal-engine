@@ -8,6 +8,7 @@ import os
 import statistics
 import threading
 import time
+import tempfile
 
 import terminal_engine_bindings as te
 
@@ -149,7 +150,7 @@ def proof():
         final = session.wait_exit(3000).result()
         assert not final.alive and final.output_drained and final.exit_code == 7
         assert "received:hello" in session.observe().text
-        session.close()
+        session.shutdown()
         assert not pid_exists(child_pid)
         assert len(listener.threads) == 1
         assert threading.get_ident() not in listener.threads
@@ -165,7 +166,7 @@ def proof():
         except te.BindingError.Closed:
             pass
         else:
-            raise AssertionError("closed session accepted observe")
+            raise AssertionError("shut down session accepted observe")
         native_ns = statistics.median(native_samples)
         python_ns = statistics.median(python_samples)
         return {
@@ -183,7 +184,7 @@ def proof():
         }
     finally:
         listener.session = None
-        session.close()
+        session.shutdown()
 
 
 def admitted_timeout():
@@ -212,7 +213,7 @@ def admitted_timeout():
         assert "accepted:once" in session.wait_text("accepted:once", 3000).result().text
         return "passed"
     finally:
-        session.close()
+        session.shutdown()
 
 
 def active_cleanup():
@@ -221,17 +222,71 @@ def active_cleanup():
         observed = session.wait_text("pid:", 3000).result()
         pid = int(observed.text.split("pid:", 1)[1].split()[0])
         operation = session.wait_text("never-emitted-marker", 3000)
-        session.close()
+        session.shutdown()
         assert not pid_exists(pid)
         try:
             operation.result()
         except te.BindingError.Closed:
             pass
         else:
-            raise AssertionError("close did not finish the pending wait")
+            raise AssertionError("shutdown did not finish the pending wait")
         return "passed"
     finally:
-        session.close()
+        session.shutdown()
+
+
+def configured_launch_and_paste():
+    # Disable echo and canonical input so native paste wrappers remain observable.
+    program = (
+        "import os, sys, tty; tty.setraw(0); "
+        "print(os.getcwd(), os.environ['BINDING_LITERAL'], "
+        "'inherited=' + str('BINDING_PARENT_ONLY' in os.environ), flush=True); "
+        "sys.stdout.write('\\x1b[?2004h\\x1b[?1004hready'); sys.stdout.flush(); "
+        "data = b''; "
+        "exec(\"while not data.endswith(b'\\\\x1b[201~'):\\n data += os.read(0, 1)\"); "
+        "print('\\r\\ninput:' + data.hex(), flush=True)"
+    )
+    previous = os.environ.get("BINDING_PARENT_ONLY")
+    os.environ["BINDING_PARENT_ONLY"] = "must-not-leak"
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            session = te.Session.spawn_with_options(
+                te.SpawnOptions(
+                    program=os.path.realpath(os.sys.executable),
+                    arguments=["-c", program],
+                    columns=120, rows=24,
+                    working_directory=directory,
+                    environment={"BINDING_LITERAL": "$literal value"},
+                    inherit_environment=False,
+                ),
+                None,
+            )
+            try:
+                ready = session.wait_text("ready", 3000).result()
+                assert directory in ready.text
+                assert "$literal value" in ready.text and "inherited=False" in ready.text
+                stale = te.RevisionGuard(frame=None, output=None, signal=ready.signal_revision ^ (1 << 63))
+                try:
+                    session.paste(b"must-not-arrive", stale)
+                except te.BindingError.StaleRevision:
+                    pass
+                else:
+                    raise AssertionError("stale paste admitted input")
+                session.focus(False)
+                session.focus(True)
+                session.paste(b"literal $text", None)
+                final = session.wait_exit(3000).result()
+                expected = b"\x1b[O\x1b[I\x1b[200~literal $text\x1b[201~"
+                assert "input:" + expected.hex() in final.text
+                assert final.exit_code == 0
+            finally:
+                session.shutdown()
+    finally:
+        if previous is None:
+            os.environ.pop("BINDING_PARENT_ONLY", None)
+        else:
+            os.environ["BINDING_PARENT_ONLY"] = previous
+    return "passed"
 
 
 if __name__ == "__main__":
@@ -240,4 +295,5 @@ if __name__ == "__main__":
     result = proof()
     result["active_child_and_pending_wait_cleanup"] = active_cleanup()
     result["admission_receipts_survive_timeout"] = admitted_timeout()
+    result["configured_launch_guarded_paste_and_focus"] = configured_launch_and_paste()
     print(json.dumps(result, indent=2))

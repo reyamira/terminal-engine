@@ -9,7 +9,7 @@ use a path dependency or a Git revision containing the features you need.
 
 ```toml
 [dependencies]
-terminal-engine = { version = "0.1.0", features = ["automation"] }
+terminal-engine = { version = "=0.1.1", features = ["automation"] }
 ```
 
 Import `Session`, `View`, `Scheduler` and their core options from `terminal_engine`. Optional capabilities use `automation`, `recording`, `persistence` and `recognition`. Use `resources::Policy` for scheduler budgets.
@@ -54,7 +54,7 @@ Attached and replay sessions return `ErrorKind::Unsupported`.
 
 ### Source distribution and release policy
 
-The local packages use version `0.1.0`. Source bundles support offline builds.
+All seven workspace packages use version `0.1.1`. Source bundles support offline builds.
 The native packages use the distinct names `terminal-engine-vt` and
 `terminal-engine-vt-sys`. The patched renderer uses `terminal-engine-glyphon`;
 the optional Linux transport uses `terminal-engine-render-interop`.
@@ -463,7 +463,7 @@ redraw the entire target. Pass an empty shader slice to disable them.
 
 ### Shader compatibility
 
-The engine uses `terminal-engine-glyphon` 0.1.0, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
+The engine uses `terminal-engine-glyphon` 0.1.1, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
 The vertex shader constructs its output directly to avoid invalid SPIR-V layout
 decorations on Vulkan 1.3. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
 
@@ -608,10 +608,16 @@ Use `Condition.from_json()` with the same condition format. Python observations
 expose typed `intelligence` and revision fields. `send` returns an admission
 receipt. Check the result's `failure` field after an interaction, even if
 the call returned normally.
+Generate a language module with `bash crates/bindings/generate-bindings.sh python`
+from a source checkout. Substitute `swift` or `kotlin` for other languages.
+Run `bash crates/bindings/run-language-proof.sh swift` with `swiftc` installed.
+The `kotlin` proof requires `kotlinc`, Java and `JNA_JAR` pointing to JNA.
+Use `shutdown()` for terminal shutdown. Kotlin's `close()` releases the binding object.
+
 Run `bash crates/bindings/run-python-proof.sh` to generate the module and run
-the real PTY example in `crates/bindings/python/proof.py`. Close sessions
-explicitly. Only one wait can be pending per session. Output callbacks run on
-the owner thread and may contain sensitive data. Do not block or call back
+the real PTY example in `crates/bindings/python/proof.py`. Call `shutdown()`
+explicitly to close a session. Only one wait can be pending per session.
+Output callbacks run on the owner thread and may contain sensitive data. Do not block or call back
 into the session from a callback.
 
 ### Keep sessions alive across client disconnects

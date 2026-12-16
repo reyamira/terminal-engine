@@ -1,6 +1,6 @@
 use super::{
     BindingError, Event, EventListener, InputReceipt, Observation, Receipts, Reply, Result,
-    WaitOperation, engine, internal,
+    SpawnOptions, WaitOperation, engine, internal,
 };
 use std::{
     process::Command,
@@ -19,6 +19,8 @@ use terminal_engine::{
 
 pub(super) enum Request {
     Send(Vec<u8>, Option<RevisionGuard>, Reply<Arc<InputReceipt>>),
+    Paste(Vec<u8>, Option<RevisionGuard>, Reply<()>),
+    Focus(bool, Reply<()>),
     Delivery(
         terminal_engine::InputReceipt,
         Reply<terminal_engine::InputDelivery>,
@@ -148,22 +150,26 @@ fn wait_error(error: automation::Error) -> BindingError {
 }
 
 pub(super) fn start(
-    program: String,
-    arguments: Vec<String>,
-    columns: u32,
-    rows: u32,
+    options: SpawnOptions,
     listener: Option<Box<dyn EventListener>>,
 ) -> Result<Owner<Request>> {
     Owner::spawn("terminal-binding-owner", move || {
         // Construct and destroy all !Send terminal state on this thread.
         let mut scheduler = Scheduler::default();
-        let mut command = Command::new(program);
-        command.args(arguments);
+        let mut command = Command::new(options.program);
+        command.args(options.arguments);
+        if let Some(directory) = options.working_directory {
+            command.current_dir(directory);
+        }
+        if !options.inherit_environment {
+            command.env_clear();
+        }
+        command.envs(options.environment);
         let id = scheduler
             .spawn_command(
                 SessionOptions {
-                    columns,
-                    rows,
+                    columns: options.columns,
+                    rows: options.rows,
                     shell_integration: false,
                     ..SessionOptions::default()
                 },
@@ -245,6 +251,27 @@ impl Handler for BindingOwner {
                         .and_then(|(_, result)| result.map_err(engine))
                 };
                 let _ = reply.send(result.map(|native| Arc::new(InputReceipt { native })));
+            }
+            Request::Paste(bytes, guard, reply) => {
+                let result = if let Some(guard) = guard {
+                    automation::conditional_action(scheduler, id, guard, |session| {
+                        session.paste(&bytes)
+                    })
+                    .map_err(wait_error)
+                } else {
+                    scheduler
+                        .with_session(id, |session| session.paste(&bytes))
+                        .ok_or(BindingError::Closed)
+                        .and_then(|(_, result)| result.map_err(engine))
+                };
+                let _ = reply.send(result);
+            }
+            Request::Focus(focused, reply) => {
+                let result = scheduler
+                    .with_session(id, |session| session.focus(focused))
+                    .ok_or(BindingError::Closed)
+                    .and_then(|(_, result)| result.map_err(engine));
+                let _ = reply.send(result);
             }
             Request::Delivery(receipt, reply) => {
                 let result = scheduler
