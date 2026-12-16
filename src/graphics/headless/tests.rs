@@ -303,4 +303,3 @@ fn rectangle_fills_preserve_clipping_coverage_and_alpha() {
         assert_eq!(actual.data(), expected.data());
     }
 }
-

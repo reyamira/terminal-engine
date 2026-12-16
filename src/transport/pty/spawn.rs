@@ -166,7 +166,10 @@ fn spawn_command(
         });
     }
     let flags = OFlag::from_bits_truncate(fcntl(master.as_ref(), FcntlArg::F_GETFL)?);
-    fcntl(master.as_ref(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    fcntl(
+        master.as_ref(),
+        FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
+    )?;
     let io_master = master.clone();
     let monitor_master = master.clone();
     let (input, writes) = input::channel()?;

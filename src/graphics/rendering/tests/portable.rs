@@ -269,4 +269,3 @@ fn captures_follow_changes_rebinds_and_escaped_texture_writes() -> Result<()> {
     assert_eq!(renderer.render_rgba(&mut larger)?.rgba(), data);
     Ok(())
 }
-
