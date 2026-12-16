@@ -41,14 +41,18 @@ if [[ $native == true ]]; then
   : "${GHOSTTY_SOURCE_ARCHIVE:?Set GHOSTTY_SOURCE_ARCHIVE to the pinned source archive}"
   : "${GHOSTTY_ZIG_SYSTEM_DIR:?Set GHOSTTY_ZIG_SYSTEM_DIR to the Zig package store}"
   [[ -f $GHOSTTY_SOURCE_ARCHIVE && -d $GHOSTTY_ZIG_SYSTEM_DIR ]] || { printf 'Native inputs do not exist.\n' >&2; exit 1; }
-  expected=$(sed -n 's/^const ARCHIVE_SHA256: &str = "\([^"]*\)";.*/\1/p' crates/native/libghostty-vt-sys/native/source.rs)
+  pins=crates/native/libghostty-vt-sys/native/inputs.rs
+  expected=$(sed -n 's/^pub const ARCHIVE_SHA256: &str = "\([^"]*\)";.*/\1/p' "$pins")
   actual=$(sha256sum "$GHOSTTY_SOURCE_ARCHIVE")
-  [[ ${actual%% *} == "$expected" ]] || { printf 'Ghostty source archive checksum mismatch.\n' >&2; exit 1; }
+  [[ -n $expected && ${actual%% *} == "$expected" ]] || { printf 'Ghostty source archive checksum mismatch.\n' >&2; exit 1; }
   mkdir -p "$bundle/native-inputs"
   cp "$GHOSTTY_SOURCE_ARCHIVE" "$bundle/native-inputs/ghostty.tar.gz"
   # Preserve complete source trees and notices, not only compiled native objects.
   cp -R "$GHOSTTY_ZIG_SYSTEM_DIR" "$bundle/native-inputs/deps"
-  "${ZIG:-zig}" version > "$bundle/native-inputs/zig-version.txt"
+  expected=$(sed -n 's/^pub const ZIG_VERSION: &str = "\([^"]*\)";.*/\1/p' "$pins")
+  [[ $("${ZIG:-zig}" version) == "$expected" ]] || { printf 'Select pinned Zig %s with ZIG.\n' "$expected" >&2; exit 1; }
+  printf '%s\n' "$expected" > "$bundle/native-inputs/zig-version.txt"
+  cp "$pins" "$bundle/native-inputs/inputs.rs"
 fi
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --mode=u+rwX,go+rX,go-w --owner=0 --group=0 --numeric-owner -C "$stage" -cf - terminal-engine | gzip -n > "$output"
 sha256sum "$output"

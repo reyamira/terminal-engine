@@ -20,13 +20,8 @@ use std::{
 fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {
     #[cfg(feature = "shared-io")]
     thread::scope(|scope| {
-        use crate::transport_experiment::Backend;
-        for backend in [
-            None,
-            Some(Backend::Integrated),
-            Some(Backend::PollSharded),
-            Some(Backend::Sharded),
-        ] {
+        use crate::transport::Backend;
+        for backend in [Backend::Dedicated, Backend::Sharded] {
             scope.spawn(move || assert_foreground_shutdown(backend));
         }
     });
@@ -34,9 +29,7 @@ fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {
     assert_foreground_shutdown();
 }
 
-fn assert_foreground_shutdown(
-    #[cfg(feature = "shared-io")] backend: Option<crate::transport_experiment::Backend>,
-) {
+fn assert_foreground_shutdown(#[cfg(feature = "shared-io")] backend: crate::transport::Backend) {
     const TIMEOUT: Duration = Duration::from_secs(3);
     let (mut control, job_control) = UnixStream::pair().unwrap();
     control.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -74,11 +67,7 @@ fn assert_foreground_shutdown(
             )
         };
         #[cfg(feature = "shared-io")]
-        let pty = match backend {
-            Some(backend) => crate::transport_experiment::with_backend(backend, spawn),
-            None => spawn(),
-        }
-        .unwrap();
+        let pty = crate::transport::with_backend(backend, spawn).unwrap();
         #[cfg(not(feature = "shared-io"))]
         let pty = spawn().unwrap();
         let exit = pty.exit.clone();

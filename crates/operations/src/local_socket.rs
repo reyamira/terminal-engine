@@ -10,8 +10,12 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+    net::{
+        UnixListener, UnixStream,
+        unix::{OwnedReadHalf, OwnedWriteHalf},
+    },
 };
+use tokio_util::sync::CancellationToken;
 
 const MAX_FRAME: usize = 1024 * 1024;
 
@@ -167,13 +171,16 @@ pub async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<
 }
 
 pub struct Remote {
-    stream: BufReader<UnixStream>,
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
 }
 
 impl Remote {
     pub async fn new(path: &Path) -> io::Result<Self> {
+        let (reader, writer) = connect(path).await?.into_split();
         Ok(Self {
-            stream: BufReader::new(connect(path).await?),
+            reader: BufReader::new(reader),
+            writer,
         })
     }
 
@@ -181,21 +188,41 @@ impl Remote {
         &mut self,
         tool: &str,
         arguments: serde_json::Value,
-    ) -> Result<serde_json::Value, terminal_engine_operations::contract::Failure> {
-        let result = self.exchange(tool, arguments).await;
-        result.unwrap_or_else(|error| {
-            Err(terminal_engine_operations::contract::Failure {
-                code: "connection".into(),
-                message: error.to_string(),
+    ) -> Result<serde_json::Value, crate::contract::Failure> {
+        self.call_cancellable(tool, arguments, CancellationToken::new())
+            .await
+    }
+
+    /// Cancel future input by closing the request side, then retain the owner's final reply.
+    /// Cancellation ends this connection; it never retries an accepted operation.
+    pub async fn call_cancellable(
+        &mut self,
+        tool: &str,
+        arguments: serde_json::Value,
+        cancellation: CancellationToken,
+    ) -> Result<serde_json::Value, crate::contract::Failure> {
+        if cancellation.is_cancelled() {
+            return Err(crate::contract::Failure {
+                code: "cancelled".into(),
+                message: "The operation was cancelled.".into(),
+            });
+        }
+        self.exchange(tool, arguments, cancellation)
+            .await
+            .unwrap_or_else(|error| {
+                Err(crate::contract::Failure {
+                    code: "connection".into(),
+                    message: error.to_string(),
+                })
             })
-        })
     }
 
     async fn exchange(
         &mut self,
         tool: &str,
         arguments: serde_json::Value,
-    ) -> io::Result<Result<serde_json::Value, terminal_engine_operations::contract::Failure>> {
+        cancellation: CancellationToken,
+    ) -> io::Result<Result<serde_json::Value, crate::contract::Failure>> {
         let mut frame =
             serde_json::to_vec(&serde_json::json!({"tool":tool,"arguments":arguments}))?;
         frame.push(b'\n');
@@ -205,15 +232,22 @@ impl Remote {
                 "JSON lines must not exceed 1 MiB.",
             ));
         }
-        self.stream.get_mut().write_all(&frame).await?;
-        let frame = read_frame(&mut self.stream).await?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "The host disconnected.")
-        })?;
-        let value: serde_json::Value = serde_json::from_slice(&frame)?;
+        self.writer.write_all(&frame).await?;
+        let response = read_frame(&mut self.reader);
+        tokio::pin!(response);
+        let frame = tokio::select! {
+            frame = &mut response => frame?,
+            _ = cancellation.cancelled() => {
+                self.writer.shutdown().await?;
+                response.await?
+            }
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "The host disconnected."))?;
+        let mut value: serde_json::Value = serde_json::from_slice(&frame)?;
         if value["ok"] == true {
-            Ok(Ok(value["result"].clone()))
+            Ok(Ok(value["result"].take()))
         } else {
-            Ok(Err(serde_json::from_value(value["error"].clone())?))
+            Ok(Err(serde_json::from_value(value["error"].take())?))
         }
     }
 }

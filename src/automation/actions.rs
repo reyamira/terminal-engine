@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 /// Omitted domains are unconstrained. Revisions are equality tokens, not ordering claims.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct RevisionGuard {
     pub frame: Option<u64>,
     pub output: Option<u64>,
@@ -21,7 +22,7 @@ impl RevisionGuard {
         }
     }
 
-    fn matches(self, actual: Self) -> bool {
+    pub(super) fn matches(self, actual: Self) -> bool {
         self.frame.is_none_or(|value| actual.frame == Some(value))
             && self.output.is_none_or(|value| actual.output == Some(value))
             && self.signal.is_none_or(|value| actual.signal == Some(value))
@@ -52,4 +53,27 @@ pub fn conditional_action<T>(
         })
         .ok_or(Error::MissingSession(id))?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RevisionGuard;
+
+    #[test]
+    fn guard_deserialization_rejects_unknown_revision_domains() {
+        let guard: RevisionGuard = serde_json::from_str(r#"{"frame":7,"signal":9}"#).unwrap();
+        assert_eq!(
+            guard,
+            RevisionGuard {
+                frame: Some(7),
+                output: None,
+                signal: Some(9),
+            }
+        );
+        assert!(serde_json::from_str::<RevisionGuard>(r#"{"frame_revision":7}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<RevisionGuard>("{}").unwrap(),
+            RevisionGuard::default()
+        );
+    }
 }

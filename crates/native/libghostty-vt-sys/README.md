@@ -1,14 +1,14 @@
 # libghostty-vt-sys local derivative
 
 This package preserves Uzaaft's raw Ghostty VT bindings under MIT OR Apache-2.0.
-Package `terminal-engine-vt-sys` 0.1.0 uses a separate identity from upstream. This repository does not publish the package.
+Package `terminal-engine-vt-sys` 0.1.0 uses a separate registry identity from upstream.
 See `UPSTREAM` and `LICENSE` for attribution.
 Use the matching `terminal-engine-vt` package for the safe public API.
 
 The default build retains upstream static VT linking without GPU dependencies.
 The optional `offscreen` feature builds the pinned VT and renderer in one Zig module.
 All adapter sources and source acquisition code live under this package's `native/` directory.
-The renderer supports matching Linux x86_64 GNU host/target, Zig 0.17.x, EGL and desktop OpenGL 4.3+.
+The renderer supports matching Linux x86_64 GNU host/target, pinned Zig 0.17.1, EGL and desktop OpenGL 4.3+.
 It needs system Fontconfig, FreeType, HarfBuzz, GBM, EGL/GL development files and their runtime libraries.
 Cold builds fetch pinned upstream sources and native dependencies unless local inputs supply them.
 This source package is not an offline binary bundle.
@@ -37,7 +37,9 @@ Its SHA256 must match the value above. A different archive format, including a f
 Set only one of `GHOSTTY_SOURCE_DIR` and `GHOSTTY_SOURCE_ARCHIVE`.
 Cargo tracks the archive path and environment variable for rebuilds.
 The Rust `sha2` crate verifies the archive on Linux and macOS; no `sha256sum` command is required.
-`ZIG` selects Zig. `GHOSTTY_ZIG_SYSTEM_DIR` selects a pre-populated Zig package cache with `--system`.
+`ZIG` selects Zig. Every source build checks for exactly Zig 0.17.1.
+`GHOSTTY_ZIG_SYSTEM_DIR` selects a pre-populated Zig package cache with `--system`.
+The verified Ghostty `build.zig.zon` and nested manifests pin native packages by content hash.
 Providing the source archive alone does not supply Zig's native dependencies.
 VT-only builds disable the Ghostty executable and do not require renderer libraries.
 

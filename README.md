@@ -37,7 +37,7 @@ The default build enables `shared-io` (including `pty`), `png` and `schema`. Dis
 
 ### Source distribution and release policy
 
-All local packages use version `0.1.0` and keep `publish = false`.
+The local packages use version `0.1.0`. Use a source bundle until release.
 The native packages use the distinct names `terminal-engine-vt` and
 `terminal-engine-vt-sys`. The patched renderer uses `terminal-engine-glyphon`;
 the optional Linux transport uses `terminal-engine-render-interop`.
@@ -66,12 +66,23 @@ Use `--features ""` for pure Rust or `--features pty` for dedicated PTYs.
 Use `--features shared-io` to check shared PTY transport.
 Cargo must already have the required Rust dependencies.
 
+Run `bash scripts/check-external-consumer.sh --source "$PWD" --acceptance all`
+from the extracted workspace for the independent Gizmo-style and Terma-style
+checks. They exercise engine contracts, not the applications themselves.
+The checks require `/bin/sh` and `stty`. By default they need no display.
+Use `--acceptance gizmo --gpu required` to require GPU coverage.
+
+Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
+archives offline. Omit `--package-only` to build an independent consumer from
+the local registry with the native inputs above. Neither command uploads crates.
+
 Before a registry release, review package names, licenses and native source notices.
 Bump the local packages together and update every exact local dependency.
 Use a minor version bump for incompatible changes before version `1.0`.
-Remove publication guards only after that review.
-The dependency order is sys, patched glyphon and interop first, then VT,
-then the engine, and finally optional bindings and operations packages.
+Publish `terminal-engine-vt-sys`, `terminal-engine-glyphon` and
+`terminal-engine-render-interop` first. Then publish `terminal-engine-vt`,
+`terminal-engine` and `terminal-engine-operations`, in that order.
+The UniFFI host remains a source-only workspace package.
 Run `cargo publish --dry-run -p PACKAGE` only after its dependencies exist in the registry.
 No package is published by the source or consumer commands.
 
@@ -554,17 +565,32 @@ An accessibility tree describes terminal text and selection. A cooperating
 application must supply its own control identities, actions and focus. A missing
 provider is not an empty control tree. Never infer buttons from terminal text.
 
-### Optional interface experiments
+### Optional interfaces
 
-The workspace includes two independent experiments. Neither changes the
-dependencies of applications that use only `terminal-engine`.
+Neither interface changes the dependencies of applications that use only
+`terminal-engine`.
 
 `terminal-engine-operations` shares `spawn`, `observe`, `send`, `wait`,
-`interact`, `capture`, `resize` and `terminate` between Rust, a CLI and a stdio MCP server.
-Use `Client` for a standalone owner. If the host already owns a `Scheduler`,
+`delivery`, `interact`, `capture`, `resize` and `terminate` across interfaces.
+Disable default features to embed the contracts and host execution alone.
+Select `standalone` for an asynchronous `Client` with its own owner.
+Select `cli`, `mcp`, `typescript` or `persistent` for individual adapters.
+The executable requires `cli`. Its subcommands depend on the selected features.
+`shared-io` enables the engine's sharded transport. The default enables all adapters
+and `shared-io`. If the host already owns a `Scheduler`,
 use `TerminalOperations` with that scheduler. Service sessions, dispatch requests,
 and pass the same update batch to pending operations. Drop finished operations
 to release their slots. The default limit is 128 pending operations.
+
+`wait`, `capture` and `interact` expectations use the same `automation::Condition`
+representation. For example, use `"exited"` or `{"geometry":{"columns":80,"rows":24}}`.
+`send` and `interact` accept an optional revision guard. The owner checks it
+before the first input, not when the request enters the queue.
+
+For owned PTYs, inspect input receipts even if the result reports a later
+failure. Use `delivery` to check a receipt. A receipt identifies a session
+and admitted byte range, not permission to access the session. Do not replay
+an interaction after a partial failure.
 
 Signal revisions count observations. Repeated program and progress reports can
 advance them without changing the displayed state.
@@ -581,7 +607,7 @@ and `session`; MCP uses `program` and `id`. Exposure does not grant authority.
 ```sh
 cargo run -p terminal-engine-operations -- --allow spawn batch <<'EOF'
 {"tool":"spawn","arguments":{"executable":"/bin/echo","args":["ready"]}}
-{"tool":"wait","arguments":{"condition":{"kind":"exited"},"timeout_ms":3000}}
+{"tool":"wait","arguments":{"condition":"exited","timeout_ms":3000}}
 EOF
 ```
 
@@ -591,6 +617,10 @@ grant. **Granting `spawn` permits arbitrary code execution as the host user.**
 Operation permissions do not sandbox programs or isolate clients.
 
 `terminal-engine-bindings` embeds a session in a Python process through UniFFI.
+Use `Condition.from_json()` with the same condition format. Python observations
+expose typed `intelligence` and revision fields. `send` returns an admission
+receipt. Check the result's `failure` field after an interaction, even if
+the call returned normally.
 Run `bash crates/bindings/run-python-proof.sh` to generate the module and run
 the real PTY example in `crates/bindings/python/proof.py`. Close sessions
 explicitly. Only one wait can be pending per session. Output callbacks run on
@@ -626,7 +656,7 @@ does not restore running processes.
 
 ### Build and examples
 
-Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.x, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
+Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.1, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
 
 ```sh
 cargo run -p terminal-engine --example replay
@@ -634,7 +664,7 @@ cargo run -p terminal-engine --example live
 cargo run -p terminal-engine --no-default-features --features render-cpu --example headless
 cargo run --release --locked -p terminal-engine --features recording,recognition,persistence,automation --example ingest
 cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- dedicated 32
-cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- integrated 32
+cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- sharded 32
 EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features native-offscreen --example gpu
 ```
 
@@ -653,22 +683,17 @@ callback stalls the whole shard.
 For a dedicated I/O worker and supervisor per PTY, set `default-features = false`
 and `features = ["pty", "png", "schema"]`. Cargo unifies features across
 dependencies. If another dependency enables `shared-io`, use
-`transport_experiment::with_backend(Backend::Dedicated, || ...)` around
+`transport::with_backend(Backend::Dedicated, || ...)` around
 the spawn to select dedicated workers for that session.
 
-With `shared-io`, wrap synchronous spawns in
-`transport_experiment::with_backend(Backend::Integrated, || ...)`. Selection
-is thread-local and does not move existing sessions. `integrated` combines
-supervision and I/O on one thread per PTY. Compare `sharded` (persistent
-kernel registration) against `poll-sharded` (descriptor scanning) in fresh
-processes. Both grow the shard limit by one per 16 active PTYs, capped
-at available parallelism or four, whichever is smaller. Workers start on demand.
-Use `with_shard_limit` to override placement for new sessions (1–64).
+Selection is thread-local and does not move existing sessions. The sharded
+backend grows the shard limit by one per 16 active PTYs, capped at available
+parallelism or four, whichever is smaller. Workers start on demand.
+Use `transport::with_shard_limit` to override placement for new sessions (1–64).
 
 For example, run `pty_scale sharded 128 4` with four shards or omit the last
 argument for adaptive placement. A limit of one runs a unified reactor.
-The old `mio` dispatcher, `shared-supervisor` and separate `unified` options
-are no longer available. The benchmark records zero for an unspecified limit.
+The benchmark records zero for an unspecified limit.
 
 `pty_scale` reports one JSON line per Linux run. It measures batched startup,
 idle CPU over 100 ms, one interactive peer, concurrent probes, one busy peer,
@@ -681,7 +706,7 @@ Memory cases use fresh processes with 16 sessions each. Linux RSS includes alloc
 
 The `native-offscreen` feature requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See `crates/native/libghostty-vt-sys/README.md` for build and redistribution requirements.
 
-The unpublished engine adapts Gizmo's terminal core and native bindings. Keep the original `UPSTREAM`, `LICENSE`, native notices, and `resources/ghostty/NOTICE.txt` with their sources. The license below applies to the standalone intelligence package, not every bundled component.
+The engine adapts Gizmo's terminal core and native bindings. Keep the original `UPSTREAM`, `LICENSE`, native notices, and `resources/ghostty/NOTICE.txt` with their sources. The license below applies to the standalone intelligence package, not every bundled component.
 
 ## Terminal intelligence
 

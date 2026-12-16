@@ -7,6 +7,7 @@ description = "UniFFI bindings for terminal-engine"
 license = "MIT OR Apache-2.0"
 rust-version = "1.96"
 repository = "https://github.com/reyamira/terminal-engine"
+include = ["Cargo.toml", "src/**", "python/**", "run-python-proof.sh", "LICENSE-*"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

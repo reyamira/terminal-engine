@@ -1,5 +1,6 @@
 use super::{
-    BindingError, Event, EventListener, Observation, Reply, Result, WaitOperation, engine,
+    BindingError, Event, EventListener, InputReceipt, Observation, Receipts, Reply, Result,
+    WaitOperation, engine, internal,
 };
 use std::{
     process::Command,
@@ -10,52 +11,65 @@ use std::{
 use terminal_engine::{
     Scheduler, SessionId, SessionOptions, SessionUpdate,
     automation::{
-        self, Condition, Poll, RevisionGuard, Subscription,
+        self, Condition, Poll, RevisionGuard, Sequence, Subscription,
         owner::{Handler, Owner, StartError},
     },
     stream,
 };
 
 pub(super) enum Request {
-    Send(Vec<u8>, Reply<()>),
-    SendConditional(Vec<u8>, RevisionGuard, Reply<()>),
+    Send(Vec<u8>, Option<RevisionGuard>, Reply<Arc<InputReceipt>>),
+    Delivery(
+        terminal_engine::InputReceipt,
+        Reply<terminal_engine::InputDelivery>,
+    ),
     Observe(Reply<Observation>),
     Resize(u32, u32, Reply<()>),
-    WaitText(String, u32, Reply<Arc<WaitOperation>>),
-    WaitExit(u32, Reply<Arc<WaitOperation>>),
+    Wait(Condition, u32, Reply<Arc<WaitOperation>>),
+    Interact(
+        Vec<u8>,
+        Condition,
+        u32,
+        Option<RevisionGuard>,
+        Reply<Arc<WaitOperation>>,
+    ),
     Revision(Reply<u64>),
 }
 
+enum Operation {
+    Wait(Subscription),
+    Interact(Sequence),
+}
+
 struct Pending {
-    wait: Subscription,
+    operation: Operation,
     result: Reply<Observation>,
+    receipts: Receipts,
 }
 
 fn observation(scheduler: &Scheduler, id: SessionId) -> Result<Observation> {
     let session = scheduler.session(id).ok_or(BindingError::Closed)?;
     automation::Observation::capture(session)
         .map_err(wait_error)
-        .and_then(|value| convert_observation(value, session.activity_revisions()))
+        .map(convert_observation)
 }
 
-fn convert_observation(
-    value: automation::Observation,
-    revisions: (u64, u64),
-) -> Result<Observation> {
-    Ok(Observation {
+fn convert_observation(value: automation::Observation) -> Observation {
+    Observation {
+        session_id: value.session.id.to_string(),
         text: value.visible_text,
-        revision: value.session.revision,
+        revision: value.revisions.frame.unwrap(),
         columns: value.session.columns,
         rows: value.session.rows,
         alive: value.session.alive,
         output_drained: value.output_drained,
         exit_code: value.session.exit_code,
-        intelligence_json: serde_json::to_string(&value.intelligence).map_err(engine)?,
-        output_revision: revisions.0,
-        signal_revision: revisions.1,
+        intelligence: value.intelligence,
+        output_revision: value.revisions.output.unwrap(),
+        signal_revision: value.revisions.signal.unwrap(),
         synchronized_output: value.synchronization.active,
         synchronization_epoch: value.synchronization.epoch,
-    })
+    }
 }
 
 fn start_wait(
@@ -64,32 +78,72 @@ fn start_wait(
     pending: &mut Option<Pending>,
     condition: Condition,
     timeout_ms: u32,
+    input: Option<(Vec<u8>, Option<RevisionGuard>)>,
 ) -> Result<Arc<WaitOperation>> {
     if pending.is_some() {
         return Err(BindingError::Busy);
     }
-    let wait = Subscription::new(
-        scheduler,
-        id,
-        condition,
-        Duration::from_millis(timeout_ms.into()),
-    )
-    .map_err(wait_error)?;
+    let timeout = Duration::from_millis(timeout_ms.into());
+    let (operation, cancel) = if let Some((bytes, guard)) = input {
+        let mut sequence = Sequence::new(scheduler, id, timeout)
+            .map_err(wait_error)?
+            .send(bytes)
+            .expect(condition);
+        if let Some(guard) = guard {
+            sequence = sequence.with_guard(guard);
+        }
+        let cancel = sequence.cancellation_handle();
+        (Operation::Interact(sequence), cancel)
+    } else {
+        let wait = Subscription::new(scheduler, id, condition, timeout).map_err(wait_error)?;
+        let cancel = wait.cancellation_handle();
+        (Operation::Wait(wait), cancel)
+    };
     let (result, receiver) = mpsc::sync_channel(1);
-    let operation = Arc::new(WaitOperation {
-        cancel: wait.cancellation_handle(),
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let handle = Arc::new(WaitOperation {
+        cancel,
         result: Mutex::new(receiver),
+        receipts: receipts.clone(),
         owner: thread::current().id(),
     });
-    *pending = Some(Pending { wait, result });
-    Ok(operation)
+    *pending = Some(Pending {
+        operation,
+        result,
+        receipts,
+    });
+    Ok(handle)
 }
 
 fn wait_error(error: automation::Error) -> BindingError {
     match error {
+        automation::Error::MissingSession(_) => BindingError::Closed,
         automation::Error::Cancelled => BindingError::Cancelled,
         automation::Error::TimedOut => BindingError::TimedOut,
-        other => engine(other),
+        automation::Error::AlreadyCompleted => BindingError::AlreadyCompleted,
+        automation::Error::DeadlineOverflow => BindingError::DeadlineOverflow,
+        automation::Error::PendingOutput => BindingError::PendingOutput,
+        automation::Error::InputExceedsBudget { limit } => BindingError::InputExceedsBudget {
+            limit: limit as u64,
+        },
+        automation::Error::StaleRevision { expected, actual } => {
+            BindingError::StaleRevision { expected, actual }
+        }
+        automation::Error::SignalGap {
+            after_revision,
+            oldest_revision,
+        } => BindingError::SignalGap {
+            after_revision,
+            oldest_revision,
+        },
+        automation::Error::EventGap {
+            cursor,
+            oldest_sequence,
+        } => BindingError::EventGap {
+            cursor,
+            oldest_sequence,
+        },
+        automation::Error::Session(error) | automation::Error::Driver(error) => engine(error),
     }
 }
 
@@ -153,7 +207,7 @@ pub(super) fn start(
     })
     .map_err(|error| match error {
         StartError::Initialize(error) => error,
-        other => engine(other),
+        other => internal(other),
     })
 }
 
@@ -178,19 +232,25 @@ impl Handler for BindingOwner {
         } = self;
         let id = *id;
         match request {
-            Request::Send(bytes, reply) => {
-                let result = scheduler
-                    .with_session(id, |session| session.send(&bytes))
-                    .unwrap()
-                    .1
-                    .map_err(engine);
-                let _ = reply.send(result);
+            Request::Send(bytes, guard, reply) => {
+                let result = if let Some(guard) = guard {
+                    automation::conditional_action(scheduler, id, guard, |session| {
+                        session.send_with_receipt(&bytes)
+                    })
+                    .map_err(wait_error)
+                } else {
+                    scheduler
+                        .with_session(id, |session| session.send_with_receipt(&bytes))
+                        .ok_or(BindingError::Closed)
+                        .and_then(|(_, result)| result.map_err(engine))
+                };
+                let _ = reply.send(result.map(|native| Arc::new(InputReceipt { native })));
             }
-            Request::SendConditional(bytes, guard, reply) => {
-                let result = automation::conditional_action(scheduler, id, guard, |session| {
-                    session.send(&bytes)
-                })
-                .map_err(wait_error);
+            Request::Delivery(receipt, reply) => {
+                let result = scheduler
+                    .session(id)
+                    .ok_or(BindingError::Closed)
+                    .and_then(|session| session.input_delivery(receipt).map_err(engine));
                 let _ = reply.send(result);
             }
             Request::Observe(reply) => {
@@ -204,18 +264,19 @@ impl Handler for BindingOwner {
                     .map_err(engine);
                 let _ = reply.send(result);
             }
-            Request::WaitText(text, timeout, reply) => {
+            Request::Wait(condition, timeout, reply) => {
+                let result = start_wait(scheduler, id, pending, condition, timeout, None);
+                let _ = reply.send(result);
+            }
+            Request::Interact(bytes, condition, timeout, guard, reply) => {
                 let result = start_wait(
                     scheduler,
                     id,
                     pending,
-                    Condition::VisibleText(text),
+                    condition,
                     timeout,
+                    Some((bytes, guard)),
                 );
-                let _ = reply.send(result);
-            }
-            Request::WaitExit(timeout, reply) => {
-                let result = start_wait(scheduler, id, pending, Condition::Exited, timeout);
                 let _ = reply.send(result);
             }
             Request::Revision(reply) => {
@@ -227,14 +288,23 @@ impl Handler for BindingOwner {
     fn poll(&mut self, updates: &[SessionUpdate]) -> Option<Instant> {
         let mut deadline = None;
         if let Some(active) = &mut self.pending {
-            let result = match active.wait.poll_updates(&self.scheduler, updates) {
-                Ok(Poll::Matched(value)) => Some(convert_observation(
-                    value,
-                    self.scheduler
-                        .session(self.id)
-                        .unwrap()
-                        .activity_revisions(),
-                )),
+            let polled = match &mut active.operation {
+                Operation::Wait(wait) => wait.poll_updates(&self.scheduler, updates),
+                Operation::Interact(sequence) => {
+                    let result = sequence.poll_updates(&mut self.scheduler, updates);
+                    let admitted = sequence.input_receipts();
+                    let mut receipts = active.receipts.lock().unwrap();
+                    let previous = receipts.len();
+                    receipts.extend(
+                        admitted[previous..]
+                            .iter()
+                            .map(|&native| Arc::new(InputReceipt { native })),
+                    );
+                    result
+                }
+            };
+            let result = match polled {
+                Ok(Poll::Matched(value)) => Some(Ok(convert_observation(value))),
                 Ok(Poll::Pending { deadline: due }) => {
                     deadline = Some(due);
                     None

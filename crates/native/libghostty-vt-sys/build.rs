@@ -5,8 +5,8 @@ use std::process::Command;
 #[path = "native/build.rs"]
 mod offscreen;
 
-// vt-1.1.0: both the Git checkout and private archive builds use this commit.
-const GHOSTTY_COMMIT: &str = "58deb5fb92503433c9da25047f9e7932b0ef1a2c";
+#[path = "native/inputs.rs"]
+mod inputs;
 
 /// File name of the static archive on Windows. Ghostty installs it under this
 /// name for every Windows ABI so it does not collide with `ghostty-vt.lib`,
@@ -82,7 +82,12 @@ fn main() {
     if env::var("CARGO_CFG_MIRI").is_ok() {
         return;
     }
-    for name in ["GHOSTTY_SOURCE_DIR", "GHOSTTY_SOURCE_ARCHIVE", "GHOSTTY_ZIG_SYSTEM_DIR", "ZIG"] {
+    for name in [
+        "GHOSTTY_SOURCE_DIR",
+        "GHOSTTY_SOURCE_ARCHIVE",
+        "GHOSTTY_ZIG_SYSTEM_DIR",
+        "ZIG",
+    ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
     println!("cargo:rerun-if-changed=native");
@@ -202,10 +207,7 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
         );
     }
 
-    // Users can override the zig command with the `ZIG` env variable.
-    // We default to assuming zig is in path.
-    let zig = env::var_os("ZIG").unwrap_or_else(|| "zig".into());
-    let mut build = Command::new(zig);
+    let mut build = Command::new(offscreen::zig());
     build
         .arg("build")
         .arg("-Demit-lib-vt=true")
@@ -436,7 +438,6 @@ fn zig_optimize_mode() -> &'static str {
         _ => "fast",
     }
 }
-
 
 fn run(mut command: Command, context: &str) {
     let status = command

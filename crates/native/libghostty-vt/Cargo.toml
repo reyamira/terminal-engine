@@ -4,10 +4,9 @@ description = "Safe Rust API for libghostty-vt, the Ghostty terminal emulation l
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-publish = false
 rust-version = "1.96"
 readme = "README.md"
-include = ["src/**", "examples/**", "build.rs", "Cargo.toml", "README.md", "LICENSE", "UPSTREAM"]
+include = ["src/**", "examples/**", "build.rs", "Cargo.toml", "README.md", "LICENSE", "LICENSE-APACHE", "UPSTREAM"]
 repository = "https://github.com/reyamira/terminal-engine"
 
 [lib]

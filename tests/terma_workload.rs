@@ -6,7 +6,7 @@ use std::{
 };
 use terminal_engine::{
     Scheduler, Session, SessionId, SessionOptions,
-    transport_experiment::{Backend, with_backend},
+    transport::{Backend, with_backend},
 };
 
 // Terma's isolated driver journey types text, presses Enter, waits for visible

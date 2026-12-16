@@ -276,3 +276,45 @@ fn capture_failure_keeps_admission_receipt_and_rejects_new_input_before_delivery
         session.stop_stream().unwrap();
     }
 }
+
+#[test]
+fn tracked_attached_input_preserves_host_writes_without_delivery_claims() {
+    let written = Rc::new(RefCell::new(Vec::new()));
+    let mut session =
+        Session::attach(SessionOptions::default(), Attached(written.clone())).unwrap();
+    assert_eq!(session.send_tracked(b"once").unwrap(), None);
+    assert_eq!(&*written.borrow(), b"once");
+}
+
+#[cfg(feature = "pty")]
+#[test]
+fn deserialized_receipts_validate_session_and_admitted_range() {
+    let mut session = waiting_session();
+    let other = waiting_session();
+    let receipt = session.send_tracked(b"once").unwrap().unwrap();
+    let encoded = serde_json::to_value(receipt).unwrap();
+    let decoded: InputReceipt = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(decoded, receipt);
+    assert_eq!(session.input_delivery(decoded).unwrap().accepted_bytes, 4);
+    for (field, value) in [
+        ("session_id", serde_json::to_value(other.id()).unwrap()),
+        ("start", serde_json::json!(receipt.end + 1)),
+        ("end", serde_json::json!(receipt.end + 1)),
+    ] {
+        let mut forged = encoded.clone();
+        forged[field] = value;
+        let forged = serde_json::from_value(forged).unwrap();
+        assert_eq!(
+            session.input_delivery(forged).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        other.input_delivery(receipt).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        serde_json::to_value(InputDeliveryState::Delivered).unwrap(),
+        serde_json::json!("delivered")
+    );
+}

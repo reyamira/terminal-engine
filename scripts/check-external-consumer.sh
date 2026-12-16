@@ -4,24 +4,38 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 source=$root
 features=automation,render-cpu,render-gpu,vulkan-interop
+acceptance=none
+gpu=none
 usage() {
-  printf '%s\n' 'Usage: scripts/check-external-consumer.sh [--source DIRECTORY] [--features LIST]' \
+  printf '%s\n' 'Usage: scripts/check-external-consumer.sh [--source DIRECTORY] [--features LIST] [--acceptance gizmo|terma|all] [--gpu none|auto|required]' \
     'Builds an independent locked consumer without workspace patches.' \
     'Uses cached Cargo dependencies and native inputs only.' \
-    'Use --features "" for the pure Rust build.'
+    'Use --features "" for the pure Rust build.' \
+    '--acceptance runs real PTY and host contracts from the selected source bundle.' \
+    'Gizmo uses CPU by default. GPU auto permits CPU; required needs a hardware GPU.' \
+    'No acceptance mode requires a GUI or display server.'
 }
 while (($#)); do
   case "$1" in
-    --source|--features)
+    --source|--features|--acceptance|--gpu)
       (($# >= 2)) || { usage >&2; exit 2; }
-      if [[ $1 == --source ]]; then source=$2; else features=$2; fi
+      case "$1" in
+        --source) source=$2 ;;
+        --features) features=$2 ;;
+        --acceptance) acceptance=$2 ;;
+        --gpu) gpu=$2 ;;
+      esac
       shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
+case "$acceptance" in none|gizmo|terma|all) ;; *) usage >&2; exit 2 ;; esac
+case "$gpu" in none|auto|required) ;; *) usage >&2; exit 2 ;; esac
 source=$(cd -- "$source" && pwd)
-case ",$features," in
+native_features=$features
+[[ $acceptance == none ]] || native_features+=,pty
+case ",$native_features," in
   *,session,*|*,pty,*|*,shared-io,*|*,png,*|*,accessibility,*|*,render-cpu,*|*,render-gpu,*|*,automation,*|*,recording,*|*,recognition,*|*,persistence,*|*,native-offscreen,*)
     [[ -n ${GHOSTTY_SOURCE_ARCHIVE:-}${GHOSTTY_SOURCE_DIR:-} && -d ${GHOSTTY_ZIG_SYSTEM_DIR:-} ]] || {
       printf 'Native features require GHOSTTY_SOURCE_ARCHIVE or GHOSTTY_SOURCE_DIR, plus GHOSTTY_ZIG_SYSTEM_DIR.\n' >&2
@@ -44,12 +58,14 @@ CARGO_TARGET_DIR=$(cd -- "$CARGO_TARGET_DIR" && pwd)
 export CARGO_TARGET_DIR
 consumer=$(mktemp -d)
 trap 'rm -rf -- "$consumer"' EXIT
-mkdir "$consumer/src"
 # TOML accepts literal paths. Reject its delimiter instead of changing path meaning.
 [[ $source != *"'"* && $source != *$'\n'* ]] || { printf 'Unsupported source path.\n' >&2; exit 2; }
-cat > "$consumer/Cargo.toml" <<EOF
+write_manifest() {
+  local directory=$1 name=$2
+  mkdir -p "$directory/src"
+  cat > "$directory/Cargo.toml" <<EOF
 [package]
-name = "terminal-engine-external-check"
+name = "$name"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -57,30 +73,51 @@ publish = false
 [workspace]
 
 [dependencies]
-terminal-engine = { path = '$source', default-features = false }
-
-[features]
 EOF
-for feature in session pty shared-io png schema accessibility render-cpu render-gpu automation recording recognition persistence native-offscreen vulkan-interop; do
-  printf '%s = ["terminal-engine/%s"]\n' "$feature" "$feature" >> "$consumer/Cargo.toml"
-done
-cat > "$consumer/src/main.rs" <<'EOF'
-fn main() {
-    let _ = terminal_engine::Intelligence::default();
-    #[cfg(any(feature = "session", feature = "pty", feature = "shared-io", feature = "png", feature = "accessibility", feature = "render-cpu", feature = "render-gpu", feature = "automation", feature = "recording", feature = "recognition", feature = "persistence", feature = "native-offscreen"))]
-    let _ = terminal_engine::Session::replay(terminal_engine::SessionOptions::default());
-    #[cfg(feature = "render-cpu")]
-    let _ = terminal_engine::headless::Renderer::new(Default::default());
-    #[cfg(feature = "render-gpu")]
-    let _ = std::mem::size_of::<terminal_engine::wgpu_renderer::GpuRenderer>();
-    #[cfg(all(feature = "vulkan-interop", target_os = "linux"))]
-    let _ = std::mem::size_of::<terminal_engine::dmabuf::wgpu::Texture>();
 }
-EOF
-# Reuse dependency versions, then add only this consumer's lock entry.
-cp "$source/Cargo.lock" "$consumer/Cargo.lock"
-cargo metadata --manifest-path "$consumer/Cargo.toml" --offline --format-version 1 > /dev/null
-args=(--manifest-path "$consumer/Cargo.toml" --release --locked --offline)
+lock_consumer() {
+  local directory=$1
+  # Reuse dependency versions, then add only this consumer's lock entry.
+  cp -- "$source/Cargo.lock" "$directory/Cargo.lock"
+  cargo metadata --manifest-path "$directory/Cargo.toml" --offline --format-version 1 > /dev/null
+}
+fixtures=$source/scripts/fixtures/external-consumer
+check=$consumer/check
+write_manifest "$check" terminal-engine-external-check
+printf "terminal-engine = { path = '%s', default-features = false }\n\n[features]\n" "$source" >> "$check/Cargo.toml"
+for feature in session pty shared-io png schema accessibility render-cpu render-gpu automation recording recognition persistence native-offscreen vulkan-interop; do
+  printf '%s = ["terminal-engine/%s"]\n' "$feature" "$feature" >> "$check/Cargo.toml"
+done
+cp -- "$fixtures/check.rs" "$check/src/main.rs"
+lock_consumer "$check"
+args=(--manifest-path "$check/Cargo.toml" --release --locked --offline)
 [[ -z $features ]] || args+=(--features "$features")
 cargo build "${args[@]}"
 printf 'External consumer built: %s\n' "${features:-pure Rust}"
+
+# Each application gets a separate Cargo graph. The Terma host cannot inherit
+# Gizmo's rendering features, and neither consumer inherits workspace patches.
+for style in gizmo terma; do
+  [[ $acceptance == "$style" || $acceptance == all ]] || continue
+  directory=$consumer/$style
+  write_manifest "$directory" "terminal-engine-$style-consumer"
+  if [[ $style == gizmo ]]; then
+    cat >> "$directory/Cargo.toml" <<EOF
+terminal-engine = { path = '$source', default-features = false, features = ["pty", "automation", "render-cpu", "render-gpu"] }
+pollster = "0.4"
+EOF
+  else
+    cat >> "$directory/Cargo.toml" <<EOF
+terminal-engine = { path = '$source', default-features = false, features = ["automation", "schema", "shared-io"] }
+terminal-engine-operations = { path = '$source/crates/operations', default-features = false }
+serde = "1"
+serde_json = "1"
+EOF
+  fi
+  cp -- "$fixtures/$style.rs" "$directory/src/main.rs"
+  cp -- "$fixtures/common.rs" "$directory/src/common.rs"
+  lock_consumer "$directory"
+  run=(cargo run --manifest-path "$directory/Cargo.toml" --release --locked --offline)
+  [[ $style != gizmo ]] || run+=(-- "$gpu")
+  "${run[@]}"
+done

@@ -1,3 +1,8 @@
+//! Host transports and owned-PTY scheduling.
+//!
+//! With `shared-io`, owned PTYs use adaptive Mio shards by default.
+//! Backend selection applies only to synchronous spawns on the calling thread.
+
 #[cfg(feature = "pty")]
 use crate::pty;
 use crate::{Result, termination::ProcessTermination};
@@ -26,6 +31,64 @@ pub struct PtySize {
 /// can have delivered a prefix, so callers must not blindly retry input.
 pub trait HostTransport: Write {
     fn resize(&mut self, size: PtySize) -> io::Result<()>;
+}
+
+/// Scheduling for newly spawned owned PTYs.
+#[cfg(feature = "shared-io")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// One I/O worker and one supervisor per session.
+    Dedicated,
+    /// Persistent kernel readiness with direct per-shard service.
+    Sharded,
+}
+
+#[cfg(feature = "shared-io")]
+thread_local! {
+    static BACKEND: Cell<Backend> = const { Cell::new(Backend::Sharded) };
+    static SHARD_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[cfg(feature = "shared-io")]
+pub(crate) fn current() -> Backend {
+    BACKEND.get()
+}
+
+/// Select a backend for synchronous spawns within `f`, including nested scopes.
+/// Existing sessions retain their transport.
+#[cfg(feature = "shared-io")]
+pub fn with_backend<T>(backend: Backend, f: impl FnOnce() -> T) -> T {
+    BACKEND.with(|cell| with_value(cell, backend, f))
+}
+
+/// Override adaptive shard placement for synchronous spawns within `f`.
+/// The limit must be 1..=64. Existing PTYs do not change owners.
+#[cfg(feature = "shared-io")]
+pub fn with_shard_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    assert!((1..=64).contains(&limit), "shard limit must be 1..=64");
+    SHARD_LIMIT.with(|cell| with_value(cell, Some(limit), f))
+}
+
+#[cfg(feature = "shared-io")]
+pub(crate) fn shard_limit(active: usize) -> usize {
+    SHARD_LIMIT.get().unwrap_or_else(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        // Two workers served 32 PTYs best in the release sweep. Beyond four,
+        // extra workers cost CPU without a consistent latency gain.
+        active.div_ceil(16).clamp(1, cpus.min(4))
+    })
+}
+
+#[cfg(feature = "shared-io")]
+fn with_value<T: Copy, R>(cell: &Cell<T>, value: T, f: impl FnOnce() -> R) -> R {
+    struct Restore<'a, T: Copy>(&'a Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(cell, cell.replace(value));
+    f()
 }
 
 /// All input paths (including native callbacks) share the same liveness check.
@@ -64,16 +127,22 @@ impl Outbound {
     }
 
     pub fn submit(&self, bytes: &[u8]) -> Result<()> {
+        self.submit_tracked(bytes).map(|_| ())
+    }
+
+    pub fn submit_tracked(&self, bytes: &[u8]) -> Result<Option<(u64, u64)>> {
         match self.live()? {
             #[cfg(feature = "pty")]
             Self::Owned(input, _) => input
-                .submit(bytes)
+                .submit_receipt(bytes)
+                .map(Some)
                 .map_err(crate::session::transport::input_error),
             Self::Attached { host, .. } => {
                 let mut writer = host.borrow_mut();
                 writer
                     .write_all(bytes)
                     .and_then(|()| writer.flush())
+                    .map(|()| None)
                     .map_err(crate::Error::from)
             }
             Self::Replay => unreachable!(),

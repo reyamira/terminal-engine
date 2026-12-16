@@ -7,14 +7,18 @@ pub(crate) use budget::{Account, Kind, Wake};
 pub use budget::{TransportBudget, TransportLimits, TransportUsage};
 use std::io::Read;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A session-local admitted byte range, not an authorization capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InputReceipt {
     pub session_id: SessionId,
     pub start: u64,
     pub end: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum InputDeliveryState {
     Pending,
     Delivered,
@@ -22,7 +26,8 @@ pub enum InputDeliveryState {
 }
 
 /// Delivery means the OS accepted bytes, not that the child processed them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InputDelivery {
     pub accepted_bytes: u64,
     pub delivered_bytes: u64,
@@ -95,21 +100,38 @@ impl Session {
         Err(unsupported())
     }
 
+    /// Admit literal input once, retaining host-attached transport behavior.
+    /// Attached input has no owned-transport delivery receipt.
+    pub fn send_tracked(&mut self, bytes: &[u8]) -> Result<Option<InputReceipt>> {
+        #[cfg(feature = "pty")]
+        if self.pty.is_some() {
+            return self.send_with_receipt(bytes).map(Some);
+        }
+        self.send(bytes).map(|()| None)
+    }
+
+    pub(in crate::session) fn submit_tracked(&self, bytes: &[u8]) -> Result<Option<InputReceipt>> {
+        self.check_reply()?;
+        self.outbound.submit_tracked(bytes).map(|range| {
+            range.map(|(start, end)| InputReceipt {
+                session_id: self.id,
+                start,
+                end,
+            })
+        })
+    }
+
     /// A successful receipt proves queue admission only. Never retry closed input.
     /// Post-admission display or capture errors remain available through `finish_tick`.
     pub fn send_with_receipt(&mut self, bytes: &[u8]) -> Result<InputReceipt> {
         #[cfg(feature = "pty")]
-        if let Some(pty) = &self.pty {
-            self.outbound.live()?;
-            self.check_reply()?;
-            let (start, end) = pty.input.submit_receipt(bytes).map_err(input_error)?;
+        if self.pty.is_some() {
+            let receipt = self
+                .submit_tracked(bytes)?
+                .expect("owned transport receipt");
             self.observe_raw_input(bytes);
             self.complete_receipt_input(!bytes.is_empty());
-            return Ok(InputReceipt {
-                session_id: self.id,
-                start,
-                end,
-            });
+            return Ok(receipt);
         }
         let _ = bytes;
         Err(unsupported())

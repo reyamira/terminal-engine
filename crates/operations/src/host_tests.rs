@@ -109,7 +109,7 @@ fn composed_service_uses_existing_host_scheduler_and_structured_input() {
         panic!("ready sequence must complete")
     };
     assert_eq!(&*input.lock().unwrap(), b"literal input\n");
-    assert_eq!(result["session"]["id"], id.to_string());
+    assert_eq!(result["snapshot"]["session"]["id"], id.to_string());
     assert_eq!(app.scheduler.len(), 1);
     assert_eq!(app.title, "host-owned app");
 }
@@ -142,7 +142,7 @@ fn host_authority_precedes_input_and_wait_cancel_does_not_remove_session() {
             &mut scheduler,
             Surface::Rust,
             "wait",
-            json!({"condition":{"kind":"visible_text","text":"absent"}}),
+            json!({"condition":{"visible_text":"absent"}}),
         )
         .unwrap()
     else {
@@ -157,7 +157,7 @@ fn host_authority_precedes_input_and_wait_cancel_does_not_remove_session() {
         &mut scheduler,
         Surface::Rust,
         "capture",
-        json!({"condition":{"kind":"prompt"}}),
+        json!({"condition":"prompt"}),
     ) else {
         panic!("host wait admission must be bounded")
     };
@@ -169,13 +169,24 @@ fn host_authority_precedes_input_and_wait_cancel_does_not_remove_session() {
     assert_eq!(error.code, "cancelled");
     assert!(scheduler.session(id).is_some());
     drop(pending);
-    let Operation::Pending(mut next) = terminal.call(&mut scheduler, Surface::Rust, "wait", json!({"condition":{"kind":"structured","condition":{"geometry":{"columns":80,"rows":24}}}})).unwrap() else { panic!("released slot must be reusable") };
+    let Operation::Pending(mut next) = terminal
+        .call(
+            &mut scheduler,
+            Surface::Rust,
+            "wait",
+            json!({"condition":{"geometry":{"columns":80,"rows":24}}}),
+        )
+        .unwrap()
+    else {
+        panic!("released slot must be reusable")
+    };
     assert!(matches!(
         next.poll_updates(&mut scheduler, &[]),
         Ok(OperationPoll::Complete(_))
     ));
 }
 
+#[cfg(feature = "standalone")]
 #[tokio::test]
 async fn pending_limit_rejects_work_without_blocking_control_or_cancellation() {
     let client =
@@ -194,7 +205,7 @@ async fn pending_limit_rejects_work_without_blocking_control_or_cancellation() {
     let wait = client.call(
         Surface::Rust,
         "wait",
-        json!({"condition":{"kind":"visible_text","text":"absent"}}),
+        json!({"condition":{"visible_text":"absent"}}),
         cancellation.clone(),
     );
     let mut wait = std::pin::pin!(wait);
@@ -225,7 +236,15 @@ async fn pending_limit_rejects_work_without_blocking_control_or_cancellation() {
     assert_eq!(observed["session"]["columns"], 90);
     cancellation.cancel();
     assert_eq!(wait.await.unwrap_err().code, "cancelled");
-    let result = client.call(Surface::Rust, "wait", json!({"condition":{"kind":"structured","condition":{"geometry":{"columns":90,"rows":30}}}}), CancellationToken::new()).await.unwrap();
+    let result = client
+        .call(
+            Surface::Rust,
+            "wait",
+            json!({"condition":{"geometry":{"columns":90,"rows":30}}}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     assert_eq!(result["session"]["rows"], 30);
 }
 
@@ -249,7 +268,7 @@ fn read_only_capture_preserves_native_hold_and_returns_timeout_and_cancel_eviden
         (Surface::Mcp, "id"),
     ] {
         let mut arguments = json!({
-            "condition":{"kind":"structured","condition":{"geometry":{"columns":80,"rows":24}}},
+            "condition":{"geometry":{"columns":80,"rows":24}},
             "timeout_ms":2000,
             "synchronization_timeout_ms":0
         });
@@ -291,7 +310,7 @@ fn read_only_capture_preserves_native_hold_and_returns_timeout_and_cancel_eviden
             &mut scheduler,
             Surface::Rust,
             "capture",
-            json!({"condition":{"kind":"visible_text","text":"absent"},"timeout_ms":0}),
+            json!({"condition":{"visible_text":"absent"},"timeout_ms":0}),
         )
         .unwrap()
     else {
@@ -311,7 +330,7 @@ fn read_only_capture_preserves_native_hold_and_returns_timeout_and_cancel_eviden
             &mut scheduler,
             Surface::Rust,
             "capture",
-            json!({"condition":{"kind":"visible_text","text":"absent"}}),
+            json!({"condition":{"visible_text":"absent"}}),
         )
         .unwrap()
     else {
@@ -333,4 +352,127 @@ fn read_only_capture_preserves_native_hold_and_returns_timeout_and_cancel_eviden
             .active
     );
     assert!(input.lock().unwrap().is_empty());
+}
+
+#[test]
+fn guarded_input_rejects_changed_host_state_before_any_write() {
+    let input = Arc::new(Mutex::new(Vec::new()));
+    let mut scheduler = Scheduler::default();
+    let id = scheduler
+        .insert(Session::attach(SessionOptions::default(), Input(input.clone())).unwrap())
+        .unwrap();
+    let mut terminal = TerminalOperations::new(Permissions::all());
+    terminal.set_latest(&scheduler, id).unwrap();
+    let guard = terminal_engine::automation::RevisionGuard::capture(scheduler.session(id).unwrap());
+    let Operation::Pending(mut pending) = terminal
+        .call(
+            &mut scheduler,
+            Surface::Rust,
+            "interact",
+            json!({"actions":[{"kind":"send","text":"do-not-write"}],"guard":guard}),
+        )
+        .unwrap()
+    else {
+        panic!("interaction must yield before input")
+    };
+    scheduler
+        .with_session(id, |session| session.feed(b"changed state"))
+        .unwrap()
+        .1
+        .unwrap();
+    let Err(error) = terminal.call(
+        &mut scheduler,
+        Surface::Rust,
+        "send",
+        json!({"text":"do-not-write","guard":guard}),
+    ) else {
+        panic!("send must reject the stale guard")
+    };
+    assert_eq!(error.code, "stale_revision");
+    let OperationPoll::Complete(value) = pending.poll_updates(&mut scheduler, &[]).unwrap() else {
+        panic!("stale interaction must stop")
+    };
+    let result: contract::Interaction = serde_json::from_value(value).unwrap();
+    assert_eq!(result.failure.unwrap().code, "stale_revision");
+    assert!(result.receipts.is_empty());
+    assert!(input.lock().unwrap().is_empty());
+}
+
+#[test]
+fn accepted_interaction_cancellation_preserves_receipts_and_delivery_lookup() {
+    let mut scheduler = Scheduler::default();
+    let id = scheduler
+        .spawn_command(SessionOptions::default(), {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "cat >/dev/null"]);
+            command
+        })
+        .unwrap();
+    let mut terminal = TerminalOperations::new(Permissions::all());
+    terminal.set_latest(&scheduler, id).unwrap();
+    let Operation::Pending(mut pending) = terminal
+        .call(
+            &mut scheduler,
+            Surface::Rust,
+            "interact",
+            json!({"actions":[
+                {"kind":"send","text":"second"},
+                {"kind":"delay","milliseconds":60000},
+                {"kind":"send","text":"must-not-write"}
+            ]}),
+        )
+        .unwrap()
+    else {
+        panic!("interaction must yield")
+    };
+    assert!(matches!(
+        pending.poll_updates(&mut scheduler, &[]).unwrap(),
+        OperationPoll::Pending { .. }
+    ));
+    pending.cancellation_handle().cancel();
+    let OperationPoll::Complete(value) = pending.poll_updates(&mut scheduler, &[]).unwrap() else {
+        panic!("cancelled interaction must return its admission evidence")
+    };
+    let result: contract::Interaction = serde_json::from_value(value).unwrap();
+    assert_eq!(result.failure.unwrap().code, "cancelled");
+    let [receipt] = result.receipts.as_slice() else {
+        panic!("the accepted chunk must retain exactly one receipt")
+    };
+    assert_eq!(receipt.end - receipt.start, 6);
+    assert_eq!(receipt.start, 0);
+    let Operation::Complete(value) = terminal
+        .call(
+            &mut scheduler,
+            Surface::Rust,
+            "delivery",
+            json!({"receipt":receipt}),
+        )
+        .unwrap()
+    else {
+        panic!("delivery lookup must be immediate")
+    };
+    let delivery: terminal_engine::InputDelivery = serde_json::from_value(value).unwrap();
+    assert_eq!(delivery.accepted_bytes, 6);
+    let Operation::Complete(value) = terminal
+        .call(
+            &mut scheduler,
+            Surface::Rust,
+            "send",
+            json!({"text":"first"}),
+        )
+        .unwrap()
+    else {
+        panic!("send must return its admission result")
+    };
+    let sent: contract::Sent = serde_json::from_value(value).unwrap();
+    assert!(sent.failure.is_none());
+    let first_receipt = sent.receipt.unwrap();
+    assert_eq!(first_receipt.end - first_receipt.start, 5);
+    let diagnostics = scheduler
+        .session(id)
+        .unwrap()
+        .transport_diagnostics()
+        .unwrap();
+    assert_eq!(first_receipt.start, receipt.end);
+    assert_eq!(diagnostics.accepted_input_bytes, first_receipt.end);
 }

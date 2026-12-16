@@ -8,7 +8,6 @@ name = "terminal-engine"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
-publish = false
 license = "MIT OR Apache-2.0"
 description = "Ghostty terminal sessions, process transport, independent views and terminal intelligence"
 repository = "https://github.com/reyamira/terminal-engine"
@@ -38,7 +37,7 @@ swash = { version = "0.2.11", optional = true }
 fast-srgb8 = { version = "1", optional = true }
 tiny-skia = { version = "0.12", optional = true }
 qwertty-term-sprite = { version = "0.4", optional = true }
-# Use a direct path so downstream workspaces get the shader fix too.
+# This derivative preserves the shader fix in downstream registry builds.
 glyphon = { package = "terminal-engine-glyphon", path = "crates/vendor/glyphon", version = "=0.1.0", optional = true }
 wgpu = { version = "30", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }

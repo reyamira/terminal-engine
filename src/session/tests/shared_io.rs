@@ -24,8 +24,8 @@ impl io::Read for HeldInput {
 
 #[test]
 fn stalled_submissions_and_full_queues_do_not_block_another_pty() {
-    use crate::transport_experiment::{Backend::*, with_backend};
-    for backend in [Dedicated, Integrated, PollSharded, Sharded] {
+    use crate::transport::{Backend::*, with_backend};
+    for backend in [Dedicated, Sharded] {
         with_backend(backend, check_stalled_producers);
     }
 }
@@ -153,9 +153,9 @@ fn gate_pair(path: &std::path::Path) -> (std::fs::File, std::fs::File) {
 
 #[test]
 fn child_exit_and_pty_eof_are_independent_even_at_capacity() {
-    use crate::transport_experiment::{Backend::*, with_backend};
+    use crate::transport::{Backend::*, with_backend};
     use std::io::Write;
-    for backend in [Dedicated, Integrated, PollSharded, Sharded] {
+    for backend in [Dedicated, Sharded] {
         for exit_first in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("gate");

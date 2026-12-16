@@ -1,7 +1,9 @@
-//! Optional UniFFI experiment. Engine state stays on one dedicated owner thread.
+//! UniFFI bindings. Engine state stays on one dedicated owner thread.
 //! Callbacks run synchronously on that thread and must return promptly.
 mod owner;
+mod records;
 
+pub use records::*;
 use std::{
     sync::{Arc, Mutex, mpsc},
     thread::{self, ThreadId},
@@ -13,11 +15,31 @@ uniffi::setup_scaffolding!();
 
 type Result<T, E = BindingError> = std::result::Result<T, E>;
 type Reply<T> = mpsc::SyncSender<Result<T>>;
+type Receipts = Arc<Mutex<Vec<Arc<InputReceipt>>>>;
+
+#[derive(Debug, uniffi::Enum)]
+pub enum EngineErrorCategory {
+    State,
+    InvalidInput,
+    InvalidData,
+    LimitExceeded,
+    Unsupported,
+    Rejected,
+    Io,
+    Native,
+}
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum BindingError {
     #[error("engine: {message}")]
-    Engine { message: String },
+    Engine {
+        category: EngineErrorCategory,
+        message: String,
+    },
+    #[error("internal error: {message}")]
+    Internal { message: String },
+    #[error("invalid condition: {message}")]
+    InvalidCondition { message: String },
     #[error("session is closed")]
     Closed,
     #[error("a wait is already active")]
@@ -28,18 +50,102 @@ pub enum BindingError {
     Cancelled,
     #[error("wait timed out")]
     TimedOut,
+    #[error("operation already completed")]
+    AlreadyCompleted,
+    #[error("timeout exceeds the clock range")]
+    DeadlineOverflow,
+    #[error("pending output requires service before input")]
+    PendingOutput,
+    #[error("input exceeds the poll byte budget")]
+    InputExceedsBudget { limit: u64 },
+    #[error("action rejected a stale revision")]
+    StaleRevision {
+        expected: RevisionGuard,
+        actual: RevisionGuard,
+    },
+    #[error("signal history gap")]
+    SignalGap {
+        after_revision: u64,
+        oldest_revision: u64,
+    },
+    #[error("event history gap")]
+    EventGap { cursor: u64, oldest_sequence: u64 },
     #[error("session calls cannot re-enter an owner callback")]
     ReentrantCall,
 }
 
-fn engine(error: impl std::fmt::Display) -> BindingError {
+fn engine(error: terminal_engine::Error) -> BindingError {
+    use terminal_engine::ErrorKind;
+    let category = match error.kind() {
+        ErrorKind::State => EngineErrorCategory::State,
+        ErrorKind::InvalidInput => EngineErrorCategory::InvalidInput,
+        ErrorKind::InvalidData => EngineErrorCategory::InvalidData,
+        ErrorKind::LimitExceeded => EngineErrorCategory::LimitExceeded,
+        ErrorKind::Unsupported => EngineErrorCategory::Unsupported,
+        ErrorKind::Rejected => EngineErrorCategory::Rejected,
+        ErrorKind::Io(_) => EngineErrorCategory::Io,
+        ErrorKind::Native => EngineErrorCategory::Native,
+        _ => return internal(error),
+    };
     BindingError::Engine {
+        category,
         message: error.to_string(),
+    }
+}
+
+fn internal(error: impl std::fmt::Display) -> BindingError {
+    BindingError::Internal {
+        message: error.to_string(),
+    }
+}
+
+/// Native condition syntax and evaluation, shared with Rust and operation hosts.
+#[derive(uniffi::Object)]
+pub struct Condition {
+    native: terminal_engine::automation::Condition,
+}
+
+#[uniffi::export]
+impl Condition {
+    /// Parse the native serde representation. This does not evaluate terminal state.
+    #[uniffi::constructor]
+    pub fn from_json(json: String) -> Result<Arc<Self>> {
+        let native =
+            serde_json::from_str(&json).map_err(|error| BindingError::InvalidCondition {
+                message: error.to_string(),
+            })?;
+        Ok(Arc::new(Self { native }))
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string(&self.native).map_err(internal)
+    }
+}
+
+/// Admission only: delivery does not prove that the child processed these bytes.
+#[derive(uniffi::Object)]
+pub struct InputReceipt {
+    native: terminal_engine::InputReceipt,
+}
+
+#[uniffi::export]
+impl InputReceipt {
+    pub fn session_id(&self) -> String {
+        self.native.session_id.to_string()
+    }
+
+    pub fn start(&self) -> u64 {
+        self.native.start
+    }
+
+    pub fn end(&self) -> u64 {
+        self.native.end
     }
 }
 
 #[derive(uniffi::Record)]
 pub struct Observation {
+    pub session_id: String,
     pub text: String,
     pub revision: u64,
     pub columns: u32,
@@ -47,8 +153,8 @@ pub struct Observation {
     pub alive: bool,
     pub output_drained: bool,
     pub exit_code: Option<i32>,
-    /// Structured child reports. All strings are untrusted terminal data.
-    pub intelligence_json: String,
+    /// Child reports are untrusted data, not proof of work or authority.
+    pub intelligence: TerminalIntelligence,
     pub output_revision: u64,
     pub signal_revision: u64,
     pub synchronized_output: bool,
@@ -80,6 +186,7 @@ pub struct Timing {
 pub struct WaitOperation {
     cancel: Cancel,
     result: Mutex<mpsc::Receiver<Result<Observation>>>,
+    receipts: Receipts,
     owner: ThreadId,
 }
 
@@ -100,6 +207,12 @@ impl WaitOperation {
             .unwrap()
             .recv()
             .map_err(|_| BindingError::Closed)?
+    }
+
+    /// Available during execution and after success, timeout, cancellation or failure.
+    /// Never retry admitted bytes because a later observation failed.
+    pub fn input_receipts(&self) -> Vec<Arc<InputReceipt>> {
+        self.receipts.lock().unwrap().clone()
     }
 }
 
@@ -130,24 +243,33 @@ impl Session {
         }))
     }
 
-    pub fn send(&self, bytes: Vec<u8>) -> Result<()> {
-        self.request(|reply| owner::Request::Send(bytes, reply))
+    /// Submit literal bytes once and return admission evidence.
+    /// A guard is checked on the owner immediately before input admission.
+    pub fn send(&self, bytes: Vec<u8>, guard: Option<RevisionGuard>) -> Result<Arc<InputReceipt>> {
+        self.request(|reply| owner::Request::Send(bytes, guard, reply))
     }
 
-    /// Reject stale observations before submitting any input.
-    pub fn send_if_revisions(
+    /// Inspect OS delivery, not child processing or response causality.
+    pub fn input_delivery(&self, receipt: Arc<InputReceipt>) -> Result<InputDelivery> {
+        self.request(|reply| owner::Request::Delivery(receipt.native, reply))
+    }
+
+    pub fn wait(&self, condition: Arc<Condition>, timeout_ms: u32) -> Result<Arc<WaitOperation>> {
+        self.request(|reply| owner::Request::Wait(condition.native.clone(), timeout_ms, reply))
+    }
+
+    /// Send once, then wait with native post-input freshness rules.
+    /// Accepted chunks remain available through the returned operation's receipts.
+    pub fn interact(
         &self,
         bytes: Vec<u8>,
-        frame: Option<u64>,
-        output: Option<u64>,
-        signal: Option<u64>,
-    ) -> Result<()> {
-        let guard = terminal_engine::automation::RevisionGuard {
-            frame,
-            output,
-            signal,
-        };
-        self.request(|reply| owner::Request::SendConditional(bytes, guard, reply))
+        condition: Arc<Condition>,
+        timeout_ms: u32,
+        guard: Option<RevisionGuard>,
+    ) -> Result<Arc<WaitOperation>> {
+        self.request(|reply| {
+            owner::Request::Interact(bytes, condition.native.clone(), timeout_ms, guard, reply)
+        })
     }
 
     pub fn observe(&self) -> Result<Observation> {
@@ -159,12 +281,24 @@ impl Session {
     }
 
     pub fn wait_text(&self, text: String, timeout_ms: u32) -> Result<Arc<WaitOperation>> {
-        self.request(|reply| owner::Request::WaitText(text, timeout_ms, reply))
+        self.request(|reply| {
+            owner::Request::Wait(
+                terminal_engine::automation::Condition::VisibleText(text),
+                timeout_ms,
+                reply,
+            )
+        })
     }
 
     /// Exit includes EOF: the final output remains available for observation.
     pub fn wait_exit(&self, timeout_ms: u32) -> Result<Arc<WaitOperation>> {
-        self.request(|reply| owner::Request::WaitExit(timeout_ms, reply))
+        self.request(|reply| {
+            owner::Request::Wait(
+                terminal_engine::automation::Condition::Exited,
+                timeout_ms,
+                reply,
+            )
+        })
     }
 
     pub fn revision(&self) -> Result<u64> {
@@ -192,7 +326,7 @@ impl Session {
         }
         self.owner
             .shutdown()
-            .map_err(|_| engine("owner thread panicked"))
+            .map_err(|_| internal("owner thread panicked"))
     }
 }
 

@@ -63,6 +63,7 @@ impl Process {
         result["result"].clone()
     }
 
+    #[cfg(feature = "mcp")]
     fn initialize(&mut self) {
         self.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
             "protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"operations-check","version":"1"}
@@ -73,6 +74,7 @@ impl Process {
         self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     }
 
+    #[cfg(feature = "mcp")]
     fn rpc(&mut self, id: u64, method: &str, params: Value) -> Value {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
         let result = self.read();
@@ -81,6 +83,7 @@ impl Process {
         result["result"].clone()
     }
 
+    #[cfg(feature = "mcp")]
     fn tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
         let result = self.rpc(id, "tools/call", json!({"name":name,"arguments":arguments}));
         assert_ne!(result["isError"], true, "{result}");
@@ -104,7 +107,7 @@ fn cli_batch_runs_all_six_operations() {
     process.call("send", json!({"text":"ready\n"}));
     let matched = process.call(
         "wait",
-        json!({"condition":{"kind":"visible_text","text":"cli:ready"},"timeout_ms":2000}),
+        json!({"condition":{"visible_text":"cli:ready"},"timeout_ms":2000}),
     );
     assert!(
         matched["visible_text"]
@@ -137,9 +140,7 @@ fn cli_repl_preserves_sessions_and_closes_them_on_quit() {
     let spawned = process.read();
     assert_eq!(spawned["ok"], true, "{spawned}");
     let id = spawned["result"]["session"]["id"].clone();
-    process.line(
-        "wait --condition '{\"kind\":\"visible_text\",\"text\":\"repl-ready\"}' --timeout-ms 2000",
-    );
+    process.line("wait --condition '{\"visible_text\":\"repl-ready\"}' --timeout-ms 2000");
     let matched = process.read();
     assert_eq!(matched["ok"], true, "{matched}");
     assert!(
@@ -169,10 +170,15 @@ fn cli_repl_preserves_sessions_and_closes_them_on_quit() {
 }
 
 #[test]
-fn cli_and_mcp_enforce_host_permissions() {
+fn cli_enforces_host_permissions() {
     let mut cli = Process::new(&["batch"]);
     cli.send(json!({"tool":"spawn","arguments":{"executable":"/bin/sh"}}));
     assert_eq!(cli.read()["error"]["code"], "permission_denied");
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_enforces_host_permissions() {
     let mut mcp = Process::new(&["mcp"]);
     mcp.initialize();
     let result = mcp.rpc(
@@ -184,6 +190,7 @@ fn cli_and_mcp_enforce_host_permissions() {
     assert_eq!(result["structuredContent"]["code"], "permission_denied");
 }
 
+#[cfg(feature = "mcp")]
 #[test]
 fn mcp_stdio_runs_operations_and_cancels_wait() {
     let mut process = Process::new(&["--allow-control", "mcp"]);
@@ -203,14 +210,18 @@ fn mcp_stdio_runs_operations_and_cancels_wait() {
     );
     let spawned = process.tool(3, "spawn", json!({"program":"/bin/sh","args":["-c","read value; printf 'mcp:%s\\n' \"$value\"; read hold"]}));
     let id = spawned["session"]["id"].clone();
-    let captured = process.tool(90, "capture", json!({"id":id,"condition":{"kind":"structured","condition":{"geometry":{"columns":80,"rows":24}}},"timeout_ms":2000}));
+    let captured = process.tool(
+        90,
+        "capture",
+        json!({"id":id,"condition":{"geometry":{"columns":80,"rows":24}},"timeout_ms":2000}),
+    );
     assert_eq!(captured["status"], "matched");
     assert_eq!(captured["snapshot"]["session"]["id"], id);
     assert_eq!(captured["evidence"]["condition_matched"], true);
     assert_eq!(captured["evidence"]["input_delivery"], Value::Null);
     process.send(
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait","arguments":{
-            "id":id,"condition":{"kind":"visible_text","text":"never-produced"},"timeout_ms":30_000
+            "id":id,"condition":{"visible_text":"never-produced"},"timeout_ms":30_000
         }}}),
     );
     let resized = process.tool(5, "resize", json!({"id":id,"columns":93,"rows":33}));
@@ -237,7 +248,7 @@ fn mcp_stdio_runs_operations_and_cancels_wait() {
     let matched = process.tool(
         8,
         "wait",
-        json!({"id":id,"condition":{"kind":"visible_text","text":"mcp:ready"},"timeout_ms":2000}),
+        json!({"id":id,"condition":{"visible_text":"mcp:ready"},"timeout_ms":2000}),
     );
     assert!(
         matched["visible_text"]

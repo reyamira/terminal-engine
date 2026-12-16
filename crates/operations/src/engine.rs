@@ -36,7 +36,7 @@ impl Drop for CancelOnDrop {
 
 impl Connection {
     pub(crate) fn new() -> Result<Self, Failure> {
-        Self::with_pending_limit(NonZeroUsize::new(128).unwrap())
+        Self::with_pending_limit(crate::host::DEFAULT_PENDING_LIMIT)
     }
 
     pub(crate) fn with_pending_limit(limit: NonZeroUsize) -> Result<Self, Failure> {
@@ -62,7 +62,7 @@ impl Connection {
             wake: self.owner.wake_handle(),
             armed: true,
         };
-        let (reply, response) = oneshot::channel();
+        let (reply, mut response) = oneshot::channel();
         self.owner
             .send(Call {
                 request,
@@ -75,14 +75,16 @@ impl Connection {
                 }
                 TrySendError::Disconnected(_) => stopped(),
             })?;
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => Err(Failure::new("cancelled", "The operation was cancelled.")),
-            result = response => {
-                guard.armed = false;
-                result.map_err(|_| stopped())?
+        let result = tokio::select! {
+            result = &mut response => result,
+            _ = token.cancelled() => {
+                // Cancellation stops future input, but accepted input still needs its receipt.
+                self.owner.wake_handle().wake();
+                response.await
             }
-        }
+        };
+        guard.armed = false;
+        result.map_err(|_| stopped())?
     }
 }
 
@@ -117,9 +119,14 @@ impl Handler for Engine {
             )));
             return;
         }
-        // Retire cancelled work before admission; cancellation does not depend on mailbox capacity.
-        self.pending
-            .retain(|pending| !pending.cancellation.is_cancelled() && !pending.reply.is_closed());
+        // Retire cancelled work through polling so accepted input keeps its receipt reply.
+        if self
+            .pending
+            .iter()
+            .any(|pending| pending.cancellation.is_cancelled() || pending.reply.is_closed())
+        {
+            self.poll(&[]);
+        }
         match self.operations.dispatch(&mut self.scheduler, call.request) {
             Ok(Operation::Pending(operation)) => self.pending.push(Pending {
                 operation,

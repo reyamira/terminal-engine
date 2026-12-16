@@ -6,8 +6,7 @@ edition = "2021"
 homepage = "https://github.com/grovesNL/glyphon.git"
 repository = "https://github.com/reyamira/terminal-engine"
 license = "MIT OR Apache-2.0 OR Zlib"
-publish = false
-include = ["Cargo.toml", "src/**", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-ZLIB"]
+include = ["Cargo.toml", "src/**", "UPSTREAM", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-ZLIB"]
 
 [lib]
 name = "glyphon"

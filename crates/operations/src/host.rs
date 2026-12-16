@@ -19,6 +19,8 @@ use terminal_engine::{
     automation::{self, Sequence, Subscription},
 };
 
+pub(crate) const DEFAULT_PENDING_LIMIT: NonZeroUsize = NonZeroUsize::new(128).unwrap();
+
 /// A completed result or work that the host must keep polling after scheduler service.
 pub enum Operation {
     Complete(Value),
@@ -32,7 +34,7 @@ pub enum OperationPoll {
 
 enum Task {
     Wait(Subscription),
-    Interact(Sequence),
+    Interact { id: SessionId, sequence: Sequence },
     Capture(automation::Capture),
 }
 
@@ -54,7 +56,7 @@ impl PendingOperation {
     pub fn cancellation_handle(&self) -> automation::Cancel {
         match &self.task {
             Task::Wait(wait) => wait.cancellation_handle(),
-            Task::Interact(sequence) => sequence.cancellation_handle(),
+            Task::Interact { sequence, .. } => sequence.cancellation_handle(),
             Task::Capture(capture) => capture.cancellation_handle(),
         }
     }
@@ -62,7 +64,7 @@ impl PendingOperation {
     pub fn deadline(&self) -> Instant {
         match &self.task {
             Task::Wait(wait) => wait.deadline(),
-            Task::Interact(sequence) => sequence.deadline(),
+            Task::Interact { sequence, .. } => sequence.deadline(),
             Task::Capture(capture) => capture.deadline(),
         }
     }
@@ -77,7 +79,30 @@ impl PendingOperation {
     ) -> Result<OperationPoll, Failure> {
         let result = match &mut self.task {
             Task::Wait(wait) => wait.poll_updates(scheduler, updates),
-            Task::Interact(sequence) => sequence.poll_updates(scheduler, updates),
+            Task::Interact { id, sequence } => {
+                let result = sequence.poll_updates(scheduler, updates);
+                let (observation, mut failure) = match result {
+                    Ok(automation::Poll::Pending { deadline }) => {
+                        return Ok(OperationPoll::Pending { deadline });
+                    }
+                    Ok(automation::Poll::Matched(observation)) => {
+                        (Some(Snapshot::from(observation)), None)
+                    }
+                    Err(error) => (None, Some(wait_error(error))),
+                };
+                let snapshot = observation.or_else(|| match capture(scheduler, *id) {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        None
+                    }
+                });
+                return Ok(OperationPoll::Complete(encode(contract::Interaction {
+                    receipts: sequence.input_receipts().to_vec(),
+                    snapshot,
+                    failure,
+                })?));
+            }
             Task::Capture(capture) => {
                 return match capture
                     .poll_updates(scheduler, updates)
@@ -89,7 +114,7 @@ impl PendingOperation {
                     automation::CapturePoll::Complete(outcome) => {
                         Ok(OperationPoll::Complete(encode(crate::capture::Captured {
                             status: outcome.status.into(),
-                            snapshot: snapshot(outcome.observation)?,
+                            snapshot: outcome.observation.into(),
                             evidence: outcome.evidence.into(),
                         })?))
                     }
@@ -99,9 +124,9 @@ impl PendingOperation {
         .map_err(wait_error)?;
         match result {
             automation::Poll::Pending { deadline } => Ok(OperationPoll::Pending { deadline }),
-            automation::Poll::Matched(observation) => {
-                Ok(OperationPoll::Complete(encode(snapshot(observation)?)?))
-            }
+            automation::Poll::Matched(observation) => Ok(OperationPoll::Complete(encode(
+                Snapshot::from(observation),
+            )?)),
         }
     }
 }
@@ -117,7 +142,7 @@ pub struct TerminalOperations {
 
 impl TerminalOperations {
     pub fn new(permissions: Permissions) -> Self {
-        Self::with_pending_limit(permissions, NonZeroUsize::new(128).unwrap())
+        Self::with_pending_limit(permissions, DEFAULT_PENDING_LIMIT)
     }
 
     pub fn with_pending_limit(permissions: Permissions, limit: NonZeroUsize) -> Self {
@@ -172,6 +197,7 @@ impl TerminalOperations {
             TerminalRequest::Observe { .. } => "observe",
             TerminalRequest::Capture { .. } => "capture",
             TerminalRequest::Send { .. } => "send",
+            TerminalRequest::Delivery { .. } => "delivery",
             TerminalRequest::Wait { .. } => "wait",
             TerminalRequest::Interact { .. } => "interact",
             TerminalRequest::Resize { .. } => "resize",
@@ -204,7 +230,7 @@ impl TerminalOperations {
                 let capture = automation::Capture::new(
                     scheduler,
                     id,
-                    request.condition.into(),
+                    request.condition,
                     Duration::from_millis(request.timeout_ms),
                 )
                 .map_err(wait_error)?
@@ -218,12 +244,40 @@ impl TerminalOperations {
             }
             TerminalRequest::Send { request } => {
                 let id = self.id(scheduler, &request.session_id)?;
-                scheduler
-                    .with_session(id, |session| session.send(request.text.as_bytes()))
-                    .ok_or_else(missing)?
-                    .1
-                    .map_err(engine_error)?;
-                encode(capture(scheduler, id)?)?
+                let mut owned = false;
+                let mut attempted = false;
+                let mut send = |session: &mut terminal_engine::Session| {
+                    owned = session.mode() == terminal_engine::SessionMode::Owned;
+                    attempted = true;
+                    session.send_tracked(request.text.as_bytes())
+                };
+                let result = if let Some(guard) = request.guard {
+                    automation::conditional_action(scheduler, id, guard, send)
+                } else {
+                    scheduler
+                        .with_session(id, &mut send)
+                        .ok_or_else(missing)?
+                        .1
+                        .map_err(automation::Error::Session)
+                };
+                let (receipt, failure) = match result {
+                    Ok(receipt) => (receipt, None),
+                    // An attached host write can fail after delivering a prefix.
+                    // It has no owned PTY receipt and must never suggest a retry.
+                    Err(error) if attempted && !owned => (None, Some(wait_error(error))),
+                    Err(error) => return Err(wait_error(error)),
+                };
+                encode(sent(scheduler, id, receipt, failure))?
+            }
+            TerminalRequest::Delivery { request } => {
+                let session = scheduler
+                    .session(request.receipt.session_id)
+                    .ok_or_else(missing)?;
+                encode(
+                    session
+                        .input_delivery(request.receipt)
+                        .map_err(engine_error)?,
+                )?
             }
             TerminalRequest::Wait { request } => {
                 let id = self.id(scheduler, &request.session_id)?;
@@ -231,7 +285,7 @@ impl TerminalOperations {
                 let wait = Subscription::new(
                     scheduler,
                     id,
-                    request.condition.into(),
+                    request.condition,
                     Duration::from_millis(request.timeout_ms),
                 )
                 .map_err(wait_error)?;
@@ -246,6 +300,9 @@ impl TerminalOperations {
                 let mut sequence =
                     Sequence::new(scheduler, id, Duration::from_millis(request.timeout_ms))
                         .map_err(wait_error)?;
+                if let Some(guard) = request.guard {
+                    sequence = sequence.with_guard(guard);
+                }
                 for action in request.actions {
                     sequence = match action {
                         contract::Action::Send { text, pace_ms } => {
@@ -260,7 +317,7 @@ impl TerminalOperations {
                     };
                 }
                 return Ok(Operation::Pending(PendingOperation {
-                    task: Task::Interact(sequence),
+                    task: Task::Interact { id, sequence },
                     _permit: permit,
                 }));
             }
@@ -311,25 +368,65 @@ impl TerminalOperations {
 fn missing() -> Failure {
     Failure::new("missing_session", "The session does not exist.")
 }
-fn engine_error(error: impl ToString) -> Failure {
-    Failure::new("engine", error)
+fn engine_error(error: terminal_engine::Error) -> Failure {
+    use terminal_engine::ErrorKind;
+    let code = match error.kind() {
+        ErrorKind::State => "invalid_state",
+        ErrorKind::InvalidInput => "invalid_input",
+        ErrorKind::InvalidData => "invalid_data",
+        ErrorKind::LimitExceeded => "limit_exceeded",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::Rejected => "rejected",
+        ErrorKind::Io(std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected) => {
+            "input_closed"
+        }
+        ErrorKind::Io(_) => "io",
+        ErrorKind::Native => "native",
+        _ => "engine",
+    };
+    Failure::new(code, error)
 }
 fn encode(value: impl serde::Serialize) -> Result<Value, Failure> {
-    serde_json::to_value(value).map_err(engine_error)
+    serde_json::to_value(value).map_err(|error| Failure::new("invalid_data", error))
 }
 fn capture(scheduler: &Scheduler, id: SessionId) -> Result<Snapshot, Failure> {
-    snapshot(
-        automation::Observation::capture(scheduler.session(id).ok_or_else(missing)?)
-            .map_err(wait_error)?,
-    )
+    automation::Observation::capture(scheduler.session(id).ok_or_else(missing)?)
+        .map(Snapshot::from)
+        .map_err(wait_error)
 }
-fn snapshot(observation: automation::Observation) -> Result<Snapshot, Failure> {
-    Ok(Snapshot {
-        session: encode(observation.session)?.into(),
-        visible_text: observation.visible_text,
-        intelligence: encode(observation.intelligence)?.into(),
-        output_drained: observation.output_drained,
-    })
+
+fn sent(
+    scheduler: &Scheduler,
+    id: SessionId,
+    receipt: Option<terminal_engine::InputReceipt>,
+    mut failure: Option<Failure>,
+) -> contract::Sent {
+    let delivery = receipt.and_then(|receipt| {
+        let result = scheduler
+            .session(id)
+            .ok_or_else(missing)
+            .and_then(|session| session.input_delivery(receipt).map_err(engine_error));
+        match result {
+            Ok(delivery) => Some(delivery),
+            Err(error) => {
+                failure.get_or_insert(error);
+                None
+            }
+        }
+    });
+    let snapshot = match capture(scheduler, id) {
+        Ok(snapshot) => Some(snapshot),
+        Err(error) => {
+            failure.get_or_insert(error);
+            None
+        }
+    };
+    contract::Sent {
+        receipt,
+        delivery,
+        snapshot,
+        failure,
+    }
 }
 fn wait_error(error: automation::Error) -> Failure {
     let code = match &error {
@@ -340,7 +437,12 @@ fn wait_error(error: automation::Error) -> Failure {
         automation::Error::SignalGap { .. } => "signal_gap",
         automation::Error::StaleRevision { .. } => "stale_revision",
         automation::Error::PendingOutput => "pending_output",
-        _ => "engine",
+        automation::Error::AlreadyCompleted => "already_completed",
+        automation::Error::DeadlineOverflow => "deadline_overflow",
+        automation::Error::InputExceedsBudget { .. } => "input_exceeds_budget",
+        automation::Error::Session(error) | automation::Error::Driver(error) => {
+            return engine_error(error.clone());
+        }
     };
     Failure::new(code, error)
 }

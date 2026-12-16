@@ -55,12 +55,10 @@ mod shell;
 pub mod stream;
 #[cfg(feature = "session")]
 mod termination;
-#[cfg(feature = "shared-io")]
-pub mod transport_experiment;
 #[cfg(feature = "session")]
 pub use termination::ProcessTermination;
 #[cfg(feature = "session")]
-mod transport;
+pub mod transport;
 #[cfg(feature = "session")]
 mod vt;
 #[cfg(feature = "render-gpu")]

@@ -1,7 +1,14 @@
-use opcon::{ContractError, Exposure, JsonValue, Surface};
+use opcon::{ContractError, Exposure, Surface};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use terminal_engine::{
+    InputDelivery, InputReceipt,
+    automation::{Condition, RevisionGuard},
+};
+
+mod observation;
+pub use observation::{SessionSnapshot, Snapshot};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Failure {
@@ -76,26 +83,9 @@ pub struct Send {
     pub session_id: String,
     /// Exact UTF-8 input, including any required newline.
     pub text: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Condition {
-    VisibleText {
-        text: String,
-    },
-    Idle {
-        milliseconds: u64,
-    },
-    Exited,
-    RevisionChanged {
-        after: u64,
-    },
-    Prompt,
-    /// Evaluate the engine's structured, composable condition without text heuristics.
-    Structured {
-        condition: terminal_engine::automation::Condition,
-    },
+    /// Compare revisions immediately before executing input, not when queued.
+    #[serde(default)]
+    pub guard: Option<RevisionGuard>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -106,21 +96,6 @@ pub struct Wait {
     pub condition: Condition,
     #[serde(default = "timeout")]
     pub timeout_ms: u64,
-}
-
-impl From<Condition> for terminal_engine::automation::Condition {
-    fn from(condition: Condition) -> Self {
-        match condition {
-            Condition::VisibleText { text } => Self::VisibleText(text),
-            Condition::Idle { milliseconds } => {
-                Self::Idle(std::time::Duration::from_millis(milliseconds))
-            }
-            Condition::Exited => Self::Exited,
-            Condition::RevisionChanged { after } => Self::RevisionChanged(after),
-            Condition::Prompt => Self::Prompt,
-            Condition::Structured { condition } => condition,
-        }
-    }
 }
 
 /// Ordered input and native-state expectations under one total timeout.
@@ -154,6 +129,9 @@ pub struct Interact {
     pub actions: Vec<Action>,
     #[serde(default = "timeout")]
     pub timeout_ms: u64,
+    /// Checked once, immediately before the first input action executes.
+    #[serde(default)]
+    pub guard: Option<RevisionGuard>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -172,12 +150,30 @@ pub struct Terminate {
     pub session_id: String,
 }
 
+/// An input queue admission receipt, or an attached-host transport attempt.
+/// A later snapshot failure never turns accepted input into a retryable error.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct Snapshot {
-    pub session: JsonValue,
-    pub visible_text: String,
-    pub intelligence: JsonValue,
-    pub output_drained: bool,
+pub struct Sent {
+    /// None for attached transports, which cannot prove owned PTY delivery.
+    pub receipt: Option<InputReceipt>,
+    pub delivery: Option<InputDelivery>,
+    pub snapshot: Option<Snapshot>,
+    pub failure: Option<Failure>,
+}
+
+/// Final result after an interaction was accepted for execution.
+/// Failure stops future input; all earlier admission receipts remain valid.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Interaction {
+    pub receipts: Vec<InputReceipt>,
+    pub snapshot: Option<Snapshot>,
+    pub failure: Option<Failure>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Delivery {
+    pub receipt: InputReceipt,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -190,7 +186,7 @@ fn exposures(name: &str, _: &Value) -> Vec<Exposure> {
     let mut mcp = Exposure::new(Surface::Mcp, name);
     if name == "spawn" {
         cli = cli.rename("executable", "program");
-    } else {
+    } else if name != "delivery" {
         cli = cli.rename("session", "session_id");
         mcp = mcp.rename("id", "session_id");
     }
@@ -212,13 +208,16 @@ pub trait Terminal {
     ) -> Result<crate::capture::Captured, Failure>;
     /// Send exact text to a process. The server must grant send permission.
     #[operation(exposures = exposures)]
-    fn send(request: Send) -> Result<Snapshot, Failure>;
+    fn send(request: Send) -> Result<Sent, Failure>;
+    /// Query OS delivery for an input receipt. Delivery does not prove child processing.
+    #[operation(exposures = exposures)]
+    fn delivery(request: Delivery) -> Result<InputDelivery, Failure>;
     /// Wait for terminal state without blocking other session operations.
     #[operation(exposures = exposures)]
     fn wait(request: Wait) -> Result<Snapshot, Failure>;
     /// Execute ordered input and structured expectations under one deadline. Requires interact permission.
     #[operation(exposures = exposures)]
-    fn interact(request: Interact) -> Result<Snapshot, Failure>;
+    fn interact(request: Interact) -> Result<Interaction, Failure>;
     /// Resize a terminal and its PTY. The server must grant resize permission.
     #[operation(exposures = exposures)]
     fn resize(request: Resize) -> Result<Snapshot, Failure>;

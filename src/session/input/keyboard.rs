@@ -78,6 +78,15 @@ impl Session {
         input: KeyInput,
         budget: usize,
     ) -> Result<Option<usize>> {
+        self.keyboard_tracked_with_budget(input, budget, &mut None)
+    }
+
+    pub(crate) fn keyboard_tracked_with_budget(
+        &mut self,
+        input: KeyInput,
+        budget: usize,
+        receipt: &mut Option<crate::InputReceipt>,
+    ) -> Result<Option<usize>> {
         self.outbound.live()?;
         let committed_text = !input.composing && !input.text.is_empty();
         let cancel = input.physical_key == PhysicalKey::Escape;
@@ -90,7 +99,7 @@ impl Session {
         let has_output = !self.encoded.is_empty();
         // Legacy releases and modifier-only events can legitimately produce no bytes.
         if has_output {
-            self.outbound.submit(&self.encoded)?;
+            *receipt = self.submit_tracked(&self.encoded)?;
             self.effects
                 .borrow_mut()
                 .stream

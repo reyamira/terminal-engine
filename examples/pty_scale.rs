@@ -1,6 +1,6 @@
 //! Real PTY transport comparison: `pty_scale <backend> <count> [shards]`.
 //! One flat numeric JSON record; CPU and resources exclude child processes.
-//! Backend IDs: dedicated=0, integrated=2, poll-sharded=4, sharded=6.
+//! Backend IDs: dedicated=0, sharded=6.
 //! Keep 64 KiB bursts, 12 probe rounds, four NUL
 //! throughput rounds, and a 100 ms idle window comparable to the old benchmark.
 #[path = "pty_scale/metrics.rs"]
@@ -16,17 +16,15 @@ use std::{
 };
 use terminal_engine::{
     Result, Scheduler, SessionId, SessionOptions,
-    transport_experiment::{self, Backend},
+    transport::{self, Backend},
 };
 use workload::{Pending, Request};
 
 fn backend(name: &str) -> Result<(Backend, u32)> {
     Ok(match name {
         "dedicated" => (Backend::Dedicated, 0),
-        "integrated" => (Backend::Integrated, 2),
-        "poll-sharded" => (Backend::PollSharded, 4),
         "sharded" => (Backend::Sharded, 6),
-        _ => return Err("expected dedicated, integrated, poll-sharded or sharded".into()),
+        _ => return Err("expected dedicated or sharded".into()),
     })
 }
 
@@ -83,7 +81,7 @@ fn benchmark(backend: Backend, backend_id: u32, count: usize) -> Result<Metrics>
         let mut command = Command::new(&executable);
         command.arg("--child");
         let sent = Instant::now();
-        let id = transport_experiment::with_backend(backend, || {
+        let id = transport::with_backend(backend, || {
             scheduler.spawn_command(SessionOptions::default(), command)
         })?;
         ids.push(id);
@@ -228,18 +226,16 @@ fn main() -> Result<()> {
         .transpose()?;
     if count == 0
         || args.next().is_some()
-        || limit.is_some_and(|n| {
-            !(1..=64).contains(&n) || !matches!(backend, Backend::Sharded | Backend::PollSharded)
-        })
+        || limit.is_some_and(|n| !(1..=64).contains(&n) || backend != Backend::Sharded)
     {
         return Err(
-            "usage: pty_scale <backend> <positive count> [shards: 1..64 for sharded backends]"
+            "usage: pty_scale <dedicated|sharded> <positive count> [shards: 1..64 for sharded]"
                 .into(),
         );
     }
     let run = || benchmark(backend, backend_id, count);
     let mut result = match limit {
-        Some(n) => transport_experiment::with_shard_limit(n, run),
+        Some(n) => transport::with_shard_limit(n, run),
         None => run(),
     }?;
     result.number("shard_limit", limit.unwrap_or(0) as f64);

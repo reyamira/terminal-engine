@@ -47,6 +47,15 @@ impl Session {
         request: MouseInput,
         budget: usize,
     ) -> Result<Option<usize>> {
+        self.mouse_tracked_with_budget(request, budget, &mut None)
+    }
+
+    pub(crate) fn mouse_tracked_with_budget(
+        &mut self,
+        request: MouseInput,
+        budget: usize,
+        receipt: &mut Option<crate::InputReceipt>,
+    ) -> Result<Option<usize>> {
         self.outbound.live()?;
         let buttons = self.prepare_mouse(request, self.mouse_buttons)?;
         self.encode_mouse()?;
@@ -56,7 +65,7 @@ impl Session {
             return Ok(None);
         }
         if !self.encoded.is_empty() {
-            self.outbound.submit(&self.encoded)?;
+            *receipt = self.submit_tracked(&self.encoded)?;
             self.effects
                 .borrow_mut()
                 .stream

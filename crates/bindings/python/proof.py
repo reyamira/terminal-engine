@@ -49,6 +49,7 @@ def cancelled(operation):
 def proof():
     listener = Listener()
     program = (
+        "printf '\\033]0;binding-title\\007\\033]133;A\\007'; "
         "printf 'pid:%s\\nready\\n' \"$$\"; "
         "read -r first; printf 'received:%s\\n' \"$first\"; "
         "read -r second; printf 'size:'; stty size; "
@@ -60,12 +61,44 @@ def proof():
         initial = session.wait_text("ready", 3000).result()
         assert initial.alive and initial.columns == 80 and initial.rows == 24
         child_pid = int(initial.text.split("pid:", 1)[1].split()[0])
-        session.send(b"hello\r")
-        received = session.wait_text("received:hello", 3000).result()
+        assert isinstance(initial.intelligence, te.TerminalIntelligence)
+        assert initial.intelligence.revision == initial.signal_revision
+        assert initial.intelligence.title.text == "binding-title"
+        assert initial.intelligence.shell.phase == te.ShellPhase.PROMPT_START
+        condition = te.Condition.from_json('{"visible_text":"received:hello"}')
+        assert json.loads(condition.to_json()) == {"visible_text": "received:hello"}
+        operation = session.interact(b"hello\r", condition, 3000, None)
+        received = operation.result()
+        receipts = operation.input_receipts()
+        assert sum(receipt.end() - receipt.start() for receipt in receipts) == 6
+        assert all(receipt.session_id() == initial.session_id for receipt in receipts)
+        assert all(
+            session.input_delivery(receipt).state == te.InputDeliveryState.DELIVERED
+            for receipt in receipts
+        )
         assert "received:hello" in received.text
 
+        stale = te.RevisionGuard(
+            frame=None, output=None, signal=received.signal_revision ^ (1 << 63)
+        )
+        try:
+            session.send(b"must-not-arrive\r", stale)
+        except te.BindingError.StaleRevision as error:
+            assert error.expected.signal == stale.signal
+            assert error.actual.signal != stale.signal
+        else:
+            raise AssertionError("stale send admitted input")
+
+        rejected = session.interact(b"must-not-arrive\r", condition, 3000, stale)
+        try:
+            rejected.result()
+        except te.BindingError.StaleRevision:
+            assert not rejected.input_receipts()
+        else:
+            raise AssertionError("stale interact admitted input")
         session.resize(101, 37)
-        session.send(b"size\r")
+        size_receipt = session.send(b"size\r", None)
+        assert size_receipt.end() - size_receipt.start() == 5
         resized = session.wait_text("size:37 101", 3000).result()
         assert (resized.columns, resized.rows) == (101, 37)
         assert listener.reentry_rejected.is_set()
@@ -112,7 +145,7 @@ def proof():
             python_samples.append((time.perf_counter_ns() - started) / iterations)
             assert revision == native.revision
 
-        session.send(b"quit\r")
+        session.send(b"quit\r", None)
         final = session.wait_exit(3000).result()
         assert not final.alive and final.output_drained and final.exit_code == 7
         assert "received:hello" in session.observe().text
@@ -153,6 +186,35 @@ def proof():
         session.close()
 
 
+def admitted_timeout():
+    session = te.Session.spawn(
+        "/bin/sh",
+        ["-c", "printf 'ready\\n'; read -r line; printf 'accepted:%s\\n' \"$line\"; read -r quit"],
+        80, 24, None,
+    )
+    try:
+        session.wait_text("ready", 3000).result()
+        operation = session.interact(
+            b"once\r", te.Condition.from_json('{"visible_text":"never-emitted-marker"}'),
+            30, None,
+        )
+        try:
+            operation.result()
+        except te.BindingError.TimedOut:
+            receipts = operation.input_receipts()
+            assert sum(receipt.end() - receipt.start() for receipt in receipts) == 5
+            assert all(
+                session.input_delivery(receipt).state == te.InputDeliveryState.DELIVERED
+                for receipt in receipts
+            )
+        else:
+            raise AssertionError("interaction did not time out")
+        assert "accepted:once" in session.wait_text("accepted:once", 3000).result().text
+        return "passed"
+    finally:
+        session.close()
+
+
 def active_cleanup():
     session = te.Session.spawn("/bin/sh", ["-c", "printf 'pid:%s\\n' \"$$\"; read -r line"], 80, 24, None)
     try:
@@ -177,4 +239,5 @@ if __name__ == "__main__":
         raise SystemExit("This focused proof requires POSIX PTYs and /bin/sh.")
     result = proof()
     result["active_child_and_pending_wait_cleanup"] = active_cleanup()
+    result["admission_receipts_survive_timeout"] = admitted_timeout()
     print(json.dumps(result, indent=2))

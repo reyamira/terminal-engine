@@ -6,20 +6,47 @@ rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 description = "Reusable host-executed terminal operation contracts with CLI and MCP adapters"
 repository = "https://github.com/reyamira/terminal-engine"
-publish = false
+keywords = ["terminal", "automation", "mcp", "cli", "operations"]
+categories = ["api-bindings", "command-line-utilities"]
+include = ["Cargo.toml", "src/**", "tests/**", "LICENSE-APACHE", "LICENSE-MIT"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["cli", "mcp", "typescript", "persistent", "shared-io"]
+standalone = ["dep:tokio", "dep:tokio-util", "tokio/rt"]
+cli = ["standalone", "dep:clap", "dep:shlex", "opcon/clap", "tokio/rt-multi-thread", "tokio/io-std", "tokio/io-util", "tokio/signal"]
+mcp = ["standalone", "dep:rmcp"]
+typescript = ["opcon/typescript"]
+persistent = ["standalone", "dep:nix", "tokio/rt", "tokio/net", "tokio/io-util"]
+shared-io = ["terminal-engine/shared-io"]
+
+[[bin]]
+name = "terminal-engine-operations"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "interfaces"
+required-features = ["cli"]
+
+[[test]]
+name = "persistent"
+required-features = ["cli", "persistent"]
 
 [dependencies]
-terminal-engine = { path = "../..", version = "=0.1.0", features = ["automation", "schema"] }
-opcon = { version = "=0.4.0", features = ["clap", "typescript"] }
-rmcp = { version = "3.14", features = ["transport-io"] }
-clap = "4.5"
+terminal-engine = { path = "../..", version = "=0.1.0", default-features = false, features = ["automation", "schema", "pty"] }
+opcon = { version = "=0.4.0", default-features = false }
+rmcp = { version = "3.14", optional = true, default-features = false, features = ["server", "transport-io"] }
+clap = { version = "4.5", optional = true }
 schemars = "=1.2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "signal", "net"] }
-tokio-util = "0.7"
-shlex = "1"
-nix = { version = "0.30", features = ["user", "signal", "process"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["macros", "sync"] }
+tokio-util = { version = "0.7", optional = true, default-features = false }
+shlex = { version = "1", optional = true }
+nix = { version = "0.30", optional = true, features = ["user", "signal", "process"] }
 
 [dev-dependencies]
 tempfile = "3"

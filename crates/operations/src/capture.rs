@@ -8,6 +8,7 @@ use crate::contract::{Condition, Snapshot, latest, timeout};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use terminal_engine::automation;
+pub use terminal_engine::{InputDelivery, InputDeliveryState};
 
 fn synchronization_timeout() -> u64 {
     1_000
@@ -70,23 +71,6 @@ pub struct CaptureEvidence {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct InputDelivery {
-    pub accepted_bytes: u64,
-    /// OS delivery does not prove that the child processed these bytes.
-    pub delivered_bytes: u64,
-    pub state: InputDeliveryState,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum InputDeliveryState {
-    Pending,
-    Delivered,
-    Closed,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SynchronizationState {
     pub active: bool,
     pub epoch: u64,
@@ -108,15 +92,7 @@ impl From<automation::CaptureEvidence> for CaptureEvidence {
             revisions: evidence.revisions,
             condition_matched: evidence.condition_matched,
             output_barrier_reached: evidence.output_barrier_reached,
-            input_delivery: evidence.input_delivery.map(|delivery| InputDelivery {
-                accepted_bytes: delivery.accepted_bytes,
-                delivered_bytes: delivery.delivered_bytes,
-                state: match delivery.state {
-                    terminal_engine::InputDeliveryState::Pending => InputDeliveryState::Pending,
-                    terminal_engine::InputDeliveryState::Delivered => InputDeliveryState::Delivered,
-                    terminal_engine::InputDeliveryState::Closed => InputDeliveryState::Closed,
-                },
-            }),
+            input_delivery: evidence.input_delivery,
             synchronization: SynchronizationState {
                 active: evidence.synchronization.active,
                 epoch: evidence.synchronization.epoch,

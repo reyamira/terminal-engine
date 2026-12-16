@@ -161,6 +161,7 @@ pub struct Input {
 }
 
 impl Input {
+    #[cfg(test)]
     pub fn submit(&self, bytes: &[u8]) -> io::Result<()> {
         self.submit_receipt(bytes).map(|_| ())
     }

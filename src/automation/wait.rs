@@ -67,6 +67,16 @@ impl Wait {
         capture_text: bool,
         input: impl FnOnce(&mut Session) -> crate::Result<()>,
     ) -> crate::Result<bool, Error> {
+        self.submit_guarded_input(scheduler, capture_text, &mut None, input)
+    }
+
+    pub(super) fn submit_guarded_input(
+        &mut self,
+        scheduler: &mut Scheduler,
+        capture_text: bool,
+        guard: &mut Option<super::RevisionGuard>,
+        input: impl FnOnce(&mut Session) -> crate::Result<()>,
+    ) -> crate::Result<bool, Error> {
         self.check_status(Instant::now())?;
         let session = scheduler
             .session(self.id)
@@ -87,6 +97,14 @@ impl Wait {
         if !session.automation_input_ready().map_err(Error::Session)? {
             return Ok(false);
         }
+        if let Some(expected) = *guard {
+            let actual = super::RevisionGuard::capture(session);
+            if !expected.matches(actual) {
+                return Err(Error::StaleRevision { expected, actual });
+            }
+        }
+        // Only execution consumes the guard; output deferral keeps it armed.
+        *guard = None;
         let started = Instant::now();
         let (current, result) = scheduler
             .with_session(self.id, input)

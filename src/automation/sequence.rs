@@ -1,7 +1,7 @@
 use super::driver::{check_updates, run_driver};
 use super::subscription::EvaluationKey;
-use super::{Cancel, Condition, ConditionPoll, Error, Observation, Poll, Wait};
-use crate::{KeyInput, MouseInput, Scheduler, SessionId, SessionUpdate};
+use super::{Cancel, Condition, ConditionPoll, Error, Observation, Poll, RevisionGuard, Wait};
+use crate::{InputReceipt, KeyInput, MouseInput, Scheduler, SessionId, SessionUpdate};
 use std::{
     collections::VecDeque,
     num::NonZeroUsize,
@@ -66,6 +66,8 @@ pub struct Sequence {
     failure: Option<Error>,
     budget: SequenceBudget,
     expectation_key: Option<(EvaluationKey, Instant)>,
+    guard: Option<RevisionGuard>,
+    input_receipts: Vec<InputReceipt>,
 }
 
 impl Sequence {
@@ -82,6 +84,8 @@ impl Sequence {
             failure: None,
             budget: SequenceBudget::default(),
             expectation_key: None,
+            guard: None,
+            input_receipts: Vec::new(),
         })
     }
 
@@ -89,6 +93,19 @@ impl Sequence {
     pub fn with_budget(mut self, budget: SequenceBudget) -> Self {
         self.budget = budget;
         self
+    }
+
+    /// Check these revisions just before the first input action executes.
+    /// Deferral, expectations, delays, and budget yields do not consume the guard.
+    pub fn with_guard(mut self, guard: RevisionGuard) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    /// Every admitted owned-transport input chunk, including those before failure.
+    /// Receipts prove admission, not child processing; attached input has none.
+    pub fn input_receipts(&self) -> &[InputReceipt] {
+        &self.input_receipts
     }
 
     /// Append an expectation. No input or scheduler service occurs here.
@@ -295,12 +312,19 @@ impl Sequence {
                             let count =
                                 remaining.min(if interval.is_zero() { available } else { 1 });
                             if count != 0 {
-                                if !self
-                                    .wait
-                                    .submit_input(scheduler, *capture_text, |session| {
-                                        session.send(&bytes[*offset..*offset + count])
-                                    })?
-                                {
+                                if !self.wait.submit_guarded_input(
+                                    scheduler,
+                                    *capture_text,
+                                    &mut self.guard,
+                                    |session| {
+                                        if let Some(receipt) = session
+                                            .send_tracked(&bytes[*offset..*offset + count])?
+                                        {
+                                            self.input_receipts.push(receipt);
+                                        }
+                                        Ok(())
+                                    },
+                                )? {
                                     return Ok(Poll::Pending {
                                         deadline: self.wait.deadline,
                                     });
@@ -322,14 +346,24 @@ impl Sequence {
                                 return Ok(Poll::Pending { deadline: now });
                             }
                             let mut submitted = None;
-                            if !self
-                                .wait
-                                .submit_input(scheduler, *capture_text, |session| {
-                                    submitted = session
-                                        .keyboard_with_budget(input.take().unwrap(), available)?;
+                            if !self.wait.submit_guarded_input(
+                                scheduler,
+                                *capture_text,
+                                &mut self.guard,
+                                |session| {
+                                    let mut receipt = None;
+                                    let result = session.keyboard_tracked_with_budget(
+                                        input.take().unwrap(),
+                                        available,
+                                        &mut receipt,
+                                    );
+                                    if let Some(receipt) = receipt {
+                                        self.input_receipts.push(receipt);
+                                    }
+                                    submitted = result?;
                                     Ok(())
-                                })?
-                            {
+                                },
+                            )? {
                                 return Ok(Poll::Pending {
                                     deadline: self.wait.deadline,
                                 });
@@ -342,14 +376,24 @@ impl Sequence {
                                 return Ok(Poll::Pending { deadline: now });
                             }
                             let mut submitted = None;
-                            if !self
-                                .wait
-                                .submit_input(scheduler, *capture_text, |session| {
-                                    submitted = session
-                                        .mouse_with_budget(input.take().unwrap(), available)?;
+                            if !self.wait.submit_guarded_input(
+                                scheduler,
+                                *capture_text,
+                                &mut self.guard,
+                                |session| {
+                                    let mut receipt = None;
+                                    let result = session.mouse_tracked_with_budget(
+                                        input.take().unwrap(),
+                                        available,
+                                        &mut receipt,
+                                    );
+                                    if let Some(receipt) = receipt {
+                                        self.input_receipts.push(receipt);
+                                    }
+                                    submitted = result?;
                                     Ok(())
-                                })?
-                            {
+                                },
+                            )? {
                                 return Ok(Poll::Pending {
                                     deadline: self.wait.deadline,
                                 });
@@ -635,6 +679,77 @@ mod tests {
                 .unwrap()
                 .accepted_input_bytes,
             0
+        );
+    }
+
+    #[cfg(all(feature = "pty", unix))]
+    #[test]
+    fn output_deferral_does_not_consume_the_first_input_guard() {
+        let (mut scheduler, id) = crate::automation::tests::queued_report_session();
+        let guard = RevisionGuard::capture(scheduler.session(id).unwrap());
+        let mut sequence = Sequence::new(&scheduler, id, Duration::from_secs(1))
+            .unwrap()
+            .with_guard(guard)
+            .send(b"never\n".to_vec());
+        assert!(matches!(
+            sequence.poll(&mut scheduler),
+            Ok(Poll::Pending { .. })
+        ));
+        let updates = scheduler.service();
+        assert!(matches!(
+            sequence.poll_updates(&mut scheduler, &updates),
+            Err(Error::StaleRevision { .. })
+        ));
+        assert!(sequence.input_receipts().is_empty());
+        assert_eq!(
+            scheduler
+                .session(id)
+                .unwrap()
+                .transport_diagnostics()
+                .unwrap()
+                .accepted_input_bytes,
+            0
+        );
+    }
+
+    #[cfg(all(feature = "pty", unix))]
+    #[test]
+    fn partial_sequence_retains_admission_receipts_after_cancellation() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "while read -r line; do :; done"]);
+        let session = Session::spawn_command(SessionOptions::default(), command).unwrap();
+        let mut scheduler = Scheduler::default();
+        let id = scheduler.insert(session).unwrap();
+        let mut sequence = Sequence::new(&scheduler, id, Duration::from_secs(1))
+            .unwrap()
+            .with_budget(SequenceBudget {
+                actions: NonZeroUsize::new(1).unwrap(),
+                bytes: NonZeroUsize::new(2).unwrap(),
+            })
+            .send(b"abcdef".to_vec());
+        assert!(matches!(
+            sequence.poll(&mut scheduler),
+            Ok(Poll::Pending { .. })
+        ));
+        assert_eq!(sequence.input_receipts().len(), 1);
+        let receipt = sequence.input_receipts()[0];
+        assert_eq!((receipt.start, receipt.end), (0, 2));
+        sequence.cancellation_handle().cancel();
+        for _ in 0..2 {
+            assert!(matches!(
+                sequence.poll(&mut scheduler),
+                Err(Error::Cancelled)
+            ));
+            assert_eq!(sequence.input_receipts(), &[receipt]);
+        }
+        assert_eq!(
+            scheduler
+                .session(id)
+                .unwrap()
+                .transport_diagnostics()
+                .unwrap()
+                .accepted_input_bytes,
+            2
         );
     }
 }

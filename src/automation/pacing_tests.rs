@@ -311,3 +311,131 @@ fn cancelled_delay_and_pacing_timeout_do_not_submit_remaining_bytes() {
     ));
     assert_eq!(log.lock().unwrap().bytes, b"a");
 }
+
+#[test]
+fn revision_guard_waits_for_first_input_and_does_not_recheck_paced_bytes() {
+    let mut scheduler = Scheduler::default();
+    let (id, log) = attached(&mut scheduler);
+    let guard = RevisionGuard::capture(scheduler.session(id).unwrap());
+    let delay = Duration::from_millis(5);
+    let mut stale = Sequence::new(&scheduler, id, Duration::from_secs(1))
+        .unwrap()
+        .with_guard(guard)
+        .delay(delay)
+        .send(b"never".to_vec());
+    let start = stale.wait.started;
+    assert!(matches!(
+        stale.poll_with_clock(&mut scheduler, || start),
+        Ok(Poll::Pending { .. })
+    ));
+    feed(&mut scheduler, id, b"changed before first input");
+    assert!(matches!(
+        stale.poll_with_clock(&mut scheduler, || start + delay),
+        Err(Error::StaleRevision { .. })
+    ));
+    assert!(log.lock().unwrap().bytes.is_empty());
+    assert!(matches!(
+        stale.poll(&mut scheduler),
+        Err(Error::StaleRevision { .. })
+    ));
+
+    let guard = RevisionGuard::capture(scheduler.session(id).unwrap());
+    let mut paced = Sequence::new(&scheduler, id, Duration::from_secs(1))
+        .unwrap()
+        .with_guard(guard)
+        .send_paced(b"ab".to_vec(), delay);
+    let start = paced.wait.started;
+    assert!(matches!(
+        paced.poll_with_clock(&mut scheduler, || start),
+        Ok(Poll::Pending { .. })
+    ));
+    assert_eq!(log.lock().unwrap().bytes, b"a");
+    feed(&mut scheduler, id, b"changed after first input");
+    assert!(matches!(
+        paced.poll_with_clock(&mut scheduler, || start + delay),
+        Ok(Poll::Matched(_))
+    ));
+    assert_eq!(log.lock().unwrap().bytes, b"ab");
+    assert!(paced.input_receipts().is_empty());
+}
+
+#[cfg(all(feature = "pty", unix))]
+#[test]
+fn encoded_input_keeps_receipts_when_capture_fails_after_admission() {
+    for mouse_input in [false, true] {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            if mouse_input {
+                "printf '\\033[?1006h\\033[?1000h'; while read -r line; do :; done"
+            } else {
+                "while read -r line; do :; done"
+            },
+        ]);
+        let mut session = Session::spawn_command(SessionOptions::default(), command).unwrap();
+        session
+            .start_stream(
+                crate::stream::Options {
+                    input: true,
+                    ..Default::default()
+                },
+                |event: crate::stream::Event<'_>| {
+                    if matches!(event.data, crate::stream::Data::Input(..)) {
+                        return Err(io::Error::other("capture failed"));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let mut scheduler = Scheduler::default();
+        let id = scheduler.insert(session).unwrap();
+        if mouse_input {
+            Wait::new(
+                &scheduler,
+                id,
+                Condition::Mode {
+                    mode: crate::automation::TerminalMode::MouseTracking,
+                    enabled: true,
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap()
+            .run(&mut scheduler, |_, _| Ok(()))
+            .unwrap();
+        }
+        let sequence = Sequence::new(&scheduler, id, Duration::from_secs(1)).unwrap();
+        let mut sequence = if mouse_input {
+            sequence.mouse(mouse())
+        } else {
+            sequence.keyboard(key("x"))
+        };
+        assert!(matches!(
+            sequence.poll(&mut scheduler),
+            Err(Error::Session(_))
+        ));
+        assert_eq!(sequence.input_receipts().len(), 1);
+        let receipt = sequence.input_receipts()[0];
+        assert!(receipt.end > receipt.start);
+        let admitted = scheduler
+            .session(id)
+            .unwrap()
+            .transport_diagnostics()
+            .unwrap()
+            .accepted_input_bytes;
+        assert_eq!(receipt.end, admitted);
+        assert!(matches!(
+            sequence.poll(&mut scheduler),
+            Err(Error::Session(_))
+        ));
+        assert_eq!(sequence.input_receipts(), &[receipt]);
+        assert_eq!(
+            scheduler
+                .session(id)
+                .unwrap()
+                .transport_diagnostics()
+                .unwrap()
+                .accepted_input_bytes,
+            admitted
+        );
+    }
+}

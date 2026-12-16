@@ -2,11 +2,12 @@ Base: https://github.com/Uzaaft/libghostty-rs
 Revision: 4466c0f45f51f964f86d1974a50502dbec7cb0de
 Packages: crates/libghostty-vt and crates/libghostty-vt-sys, version 0.2.1
 Local package paths: crates/native/libghostty-vt and crates/native/libghostty-vt-sys.
-License: MIT OR Apache-2.0; original combined license preserved as LICENSE.
+License: MIT OR Apache-2.0; original MIT notice preserved as LICENSE.
+Apache-2.0 terms are included as LICENSE-APACHE.
 
 Local delta:
 - Local packages use terminal-engine-vt and terminal-engine-vt-sys version 0.1.0.
-  This repository keeps the packages unpublished.
+  Registry dependencies require these exact derivative versions.
 - Rust FFI declarations and target layouts were regenerated from the VT 1.1.0 headers.
 - Cargo manifests use an exact local sys dependency; upstream attribution remains here.
 - Each package includes its own LICENSE and this attribution file.

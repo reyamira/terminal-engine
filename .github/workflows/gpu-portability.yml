@@ -7,6 +7,11 @@ on:
       - 'scripts/check-gpu-portability.sh'
       - 'scripts/check-external-consumer.sh'
       - 'scripts/package-source.sh'
+      - 'scripts/prepare-registry.sh'
+      - 'scripts/fixtures/external-consumer/**'
+      - 'crates/operations/**'
+      - 'crates/bindings/**'
+      - 'crates/native/render-interop/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'
@@ -22,6 +27,11 @@ on:
       - 'scripts/check-gpu-portability.sh'
       - 'scripts/check-external-consumer.sh'
       - 'scripts/package-source.sh'
+      - 'scripts/prepare-registry.sh'
+      - 'scripts/fixtures/external-consumer/**'
+      - 'crates/operations/**'
+      - 'crates/bindings/**'
+      - 'crates/native/render-interop/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'
@@ -54,6 +64,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
       - name: Fetch locked Rust dependencies
         run: cargo fetch --locked
+      - name: Rehearse registry packaging without publishing
+        run: bash scripts/prepare-registry.sh --package-only
       - name: Package all local dependencies
         run: bash scripts/package-source.sh
       - name: Build an independent pure Rust consumer

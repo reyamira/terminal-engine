@@ -209,7 +209,10 @@ fn multiple_readers_explicit_handoff_disconnect_and_shutdown() {
     second.denied("claim", json!({}), "input_owned");
     second.denied("resize", json!({"columns":90,"rows":30}), "input_required");
     second.denied("terminate", json!({}), "input_required");
-    let captured = second.call("capture", json!({"condition":{"kind":"structured","condition":{"geometry":{"columns":80,"rows":24}}},"timeout_ms":2000}));
+    let captured = second.call(
+        "capture",
+        json!({"condition":{"geometry":{"columns":80,"rows":24}},"timeout_ms":2000}),
+    );
     assert_eq!(captured["status"], "matched");
     assert_eq!(captured["snapshot"]["session"]["id"], id);
     assert_eq!(captured["evidence"]["condition_matched"], true);
@@ -217,16 +220,16 @@ fn multiple_readers_explicit_handoff_disconnect_and_shutdown() {
     assert_eq!(captured["evidence"]["input_delivery"], Value::Null);
     second.denied(
         "capture",
-        json!({"session":"another-session","condition":{"kind":"prompt"}}),
+        json!({"session":"another-session","condition":"prompt"}),
         "not_attached",
     );
     waiting.send(
         "wait",
-        json!({"condition":{"kind":"visible_text","text":"never-matches"},"timeout_ms":60000}),
+        json!({"condition":{"visible_text":"never-matches"},"timeout_ms":60000}),
     );
     second.send(
         "wait",
-        json!({"condition":{"kind":"visible_text","text":"shared:ready"},"timeout_ms":2000}),
+        json!({"condition":{"visible_text":"shared:ready"},"timeout_ms":2000}),
     );
     first.call("send", json!({"text":"ready\n"}));
     let matched = second.read();
@@ -377,4 +380,48 @@ fn socket_paths_are_private_and_never_overwrite_existing_entries() {
     assert!(!status.success());
     Connection::new(&host.socket).call("list", json!({}));
     host.stop();
+}
+
+#[test]
+fn cli_cancellation_preserves_accepted_interaction_receipt() {
+    let mut host = Host::start(&["--allow-control"]);
+    let mut observer = Connection::new(&host.socket);
+    let spawned = observer.call(
+        "spawn",
+        json!({
+            "executable":"/bin/sh","args":["-c","read value; printf accepted-input; read hold"]
+        }),
+    );
+    let id = spawned["session"]["id"].as_str().unwrap();
+    let mut client = Process::start(&[
+        "connect",
+        "--socket",
+        host.socket.to_str().unwrap(),
+        "--attach",
+        id,
+        "--input",
+        "interact",
+        "--actions",
+        "[{\"kind\":\"send\",\"text\":\"payload\\n\"},{\"kind\":\"expect\",\"condition\":{\"visible_text\":\"never-produced\"}}]",
+    ]);
+    observer.call(
+        "wait",
+        json!({"condition":{"visible_text":"accepted-input"},"timeout_ms":2000}),
+    );
+    kill(
+        Pid::from_raw(client.child.as_ref().unwrap().id() as i32),
+        Signal::SIGINT,
+    )
+    .unwrap();
+    let response = client.read();
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["failure"]["code"], "cancelled");
+    assert_eq!(response["result"]["receipts"][0]["session_id"], id);
+    observer.call(
+        "delivery",
+        json!({"receipt":response["result"]["receipts"][0]}),
+    );
+    client.finish(false);
+    host.stop();
+    child_gone(&spawned);
 }

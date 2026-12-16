@@ -6,7 +6,7 @@ use super::{
     output,
 };
 #[cfg(feature = "shared-io")]
-use crate::transport_experiment::{self, Backend};
+use crate::transport::{self, Backend};
 use nix::{
     errno::Errno,
     fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
@@ -206,9 +206,9 @@ fn spawn_command(
         _resources: resources,
     };
     #[cfg(feature = "shared-io")]
-    let backend = transport_experiment::current();
+    let backend = transport::current();
     #[cfg(feature = "shared-io")]
-    if backend != Backend::Dedicated && (monitor.is_some() || !unreaped) {
+    if backend == Backend::Sharded && (monitor.is_some() || !unreaped) {
         let process = lifecycle::Process::new(
             child,
             monitor,
@@ -218,7 +218,7 @@ fn spawn_command(
             pty.output.clone(),
         );
         let io = (io_master, writes, pty.output.clone());
-        pty.io_worker = Some(Worker::Group(super::group::start(process, io, backend)?));
+        pty.io_worker = Some(Worker::Group(super::group::start(process, io)?));
         return Ok(pty);
     }
     let io_stop = pty.stop.clone();

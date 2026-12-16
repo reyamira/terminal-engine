@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd -P "$(dirname "$0")/../.."
+binding_root="$(cd -P "$(dirname "$0")" && pwd)"
+manifest="$(cargo locate-project --workspace --manifest-path "$binding_root/Cargo.toml" --message-format plain)"
+cd -P "$(dirname "$manifest")"
 if [[ -z "${GHOSTTY_SOURCE_ARCHIVE:-}" && -f "$PWD/target/sources/ghostty.tar.gz" ]]; then
     export GHOSTTY_SOURCE_ARCHIVE="$PWD/target/sources/ghostty.tar.gz"
 fi
@@ -16,9 +18,9 @@ esac
 # Keep generated bindings and all generator build artifacts out of source.
 generated="$PWD/target/bindings-python"
 mkdir -p "$generated"
-cargo build -p terminal-engine-bindings --features bindgen
-"$CARGO_TARGET_DIR/debug/terminal-engine-bindgen" generate \
-    --library "$CARGO_TARGET_DIR/debug/$library" \
+cargo build --release --manifest-path "$binding_root/Cargo.toml" --features bindgen
+"$CARGO_TARGET_DIR/release/terminal-engine-bindgen" generate \
+    --library "$CARGO_TARGET_DIR/release/$library" \
     --language python --out-dir "$generated"
-ln -sfn "$CARGO_TARGET_DIR/debug/$library" "$generated/$library"
-PYTHONPATH="$generated${PYTHONPATH:+:$PYTHONPATH}" python3 crates/bindings/python/proof.py
+ln -sfn "$CARGO_TARGET_DIR/release/$library" "$generated/$library"
+PYTHONPATH="$generated${PYTHONPATH:+:$PYTHONPATH}" python3 "$binding_root/python/proof.py"

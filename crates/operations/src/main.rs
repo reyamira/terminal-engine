@@ -1,6 +1,3 @@
-mod local_socket;
-mod persistent;
-
 use clap::{Arg, ArgAction, Command};
 use opcon::{
     Surface,
@@ -8,20 +5,32 @@ use opcon::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(feature = "mcp")]
+use terminal_engine_operations::mcp::Server;
 use terminal_engine_operations::{
     Client, Permissions,
     contract::{Failure, TerminalContract},
-    mcp::Server,
 };
+#[cfg(all(feature = "persistent", unix))]
+use terminal_engine_operations::{local_socket, persistent};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 enum Target {
     Local(Client),
+    #[cfg(all(feature = "persistent", unix))]
     Remote(local_socket::Remote),
 }
 
 impl Target {
+    fn is_remote(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            #[cfg(all(feature = "persistent", unix))]
+            Self::Remote(_) => true,
+        }
+    }
+
     async fn call(
         &mut self,
         tool: &str,
@@ -34,14 +43,13 @@ impl Target {
                     .call(Surface::Cli, tool, arguments, cancellation)
                     .await
             }
-            Self::Remote(remote) => tokio::select! {
-                _ = cancellation.cancelled() => Err(Failure { code: "cancelled".into(), message: "The operation was cancelled.".into() }),
-                result = remote.call(tool, arguments) => result,
-            },
+            #[cfg(all(feature = "persistent", unix))]
+            Self::Remote(remote) => remote.call_cancellable(tool, arguments, cancellation).await,
         }
     }
 }
 
+#[cfg(all(feature = "persistent", unix))]
 fn session_commands() -> Vec<Command> {
     vec![
         Command::new("list").about("List persistent sessions and input ownership"),
@@ -55,9 +63,9 @@ fn session_commands() -> Vec<Command> {
 }
 
 fn command(cli: &Cli) -> Command {
-    Command::new("terminal-engine-operations")
-        .about("CLI, persistent local host, and stdio MCP front ends for the terminal engine")
-        .after_help("Local sessions end with this process. serve keeps sessions after clients disconnect.\nUse serve --socket /absolute/private-dir/host.sock, then connect --socket PATH batch or repl.\nConnected batch adds list, attach {\"session\":\"UUID\"}, detach, claim, and release tools.\nSpawn attaches but does not claim input. Claim input before send, interact, resize, or terminate.\nFor one call, use connect --socket PATH --attach UUID --input send --text TEXT.\nControl operations require host --allow or --allow-control. EOF ends local sessions, not hosted sessions.")
+    let command = Command::new("terminal-engine-operations")
+        .about("Host-authorized terminal operations")
+        .after_help("Local sessions end with this process. Control operations require --allow or --allow-control.\nConditions use native JSON, for example --condition '{\"visible_text\":\"ready\"}'.")
         .arg(Arg::new("allow-control").long("allow-control").global(true).action(ArgAction::SetTrue)
             .help("Grant spawn, send, interact, resize, and terminate authority"))
         .arg(Arg::new("allow").long("allow").global(true).action(ArgAction::Append)
@@ -65,9 +73,16 @@ fn command(cli: &Cli) -> Command {
             .help("Grant one control operation; repeat to grant more"))
         .subcommand_required(true)
         .subcommands(cli.commands())
-        .subcommand(Command::new("batch").about("Run CLI-projected JSON-line calls in one persistent session owner"))
+        .subcommand(Command::new("batch").about("Run CLI-projected JSON-line calls in one session owner"))
         .subcommand(Command::new("repl").about("Run generated CLI commands, one shell-quoted line at a time; quit exits"))
-        .subcommand(Command::new("mcp").about("Serve MCP JSON-RPC over stdin/stdout"))
+        .subcommand(Command::new("schema").about("Print independent projected tool definitions")
+            .arg(Arg::new("surface").long("surface").value_parser(["cli", "mcp", "rust"]).default_value("mcp")));
+    #[cfg(feature = "mcp")]
+    let command =
+        command.subcommand(Command::new("mcp").about("Serve MCP JSON-RPC over stdin/stdout"));
+    #[cfg(all(feature = "persistent", unix))]
+    let command = command
+        .after_help("serve keeps sessions after clients disconnect. Use serve --socket /absolute/private-dir/host.sock.\nUse connect --socket PATH batch or repl. Spawn attaches but does not claim input.\nClaim input before send, interact, resize, or terminate. EOF does not end hosted sessions.")
         .subcommand(Command::new("serve").about("Host persistent sessions on a private local Unix socket")
             .arg(Arg::new("socket").long("socket").required(true).value_name("ABSOLUTE_PATH")))
         .subcommand(Command::new("connect").about("Connect to a persistent local host")
@@ -78,11 +93,19 @@ fn command(cli: &Cli) -> Command {
             .subcommand_required(true)
             .subcommands(cli.commands())
             .subcommand(Command::new("batch").about("Exchange CLI-projected JSON lines with the host"))
-            .subcommand(Command::new("repl").about("Run terminal and list, attach, detach, claim, release commands")))
-        .subcommand(Command::new("schema").about("Print independent projected tool definitions")
-            .arg(Arg::new("surface").long("surface").value_parser(["cli", "mcp", "rust"]).default_value("mcp")))
-        .subcommand(Command::new("typescript").about("Print projected TypeScript argument and result bindings")
-            .arg(Arg::new("surface").long("surface").value_parser(["cli", "mcp", "rust"]).default_value("mcp")))
+            .subcommand(Command::new("repl").about("Run terminal and list, attach, detach, claim, release commands")));
+    #[cfg(feature = "typescript")]
+    let command = command.subcommand(
+        Command::new("typescript")
+            .about("Print projected TypeScript argument and result bindings")
+            .arg(
+                Arg::new("surface")
+                    .long("surface")
+                    .value_parser(["cli", "mcp", "rust"])
+                    .default_value("mcp"),
+            ),
+    );
+    command
 }
 
 fn permissions(matches: &clap::ArgMatches) -> Result<Permissions, Failure> {
@@ -117,6 +140,14 @@ fn invocation(
             .insert(field, value);
     }
     Ok((tool, arguments))
+}
+
+fn surface(options: &clap::ArgMatches) -> Surface {
+    match options.get_one::<String>("surface").map(String::as_str) {
+        Some("cli") => Surface::Cli,
+        Some("rust") => Surface::Rust,
+        _ => Surface::Mcp,
+    }
 }
 
 fn output(result: Result<Value, Failure>) {
@@ -162,10 +193,13 @@ async fn lines(
         let call: Result<(String, Value), Box<dyn std::error::Error>> = if repl {
             match shlex::split(&line) {
                 Some(arguments) => match {
-                    let mut command = Command::new("terminal").subcommands(cli.commands());
-                    if matches!(client, Target::Remote(_)) {
-                        command = command.subcommands(session_commands());
-                    }
+                    let command = Command::new("terminal").subcommands(cli.commands());
+                    #[cfg(all(feature = "persistent", unix))]
+                    let command = if client.is_remote() {
+                        command.subcommands(session_commands())
+                    } else {
+                        command
+                    };
                     command
                         .try_get_matches_from(std::iter::once("terminal".into()).chain(arguments))
                 } {
@@ -212,22 +246,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::new(TerminalContract::try_registry()?)?;
     let matches = command(&cli).get_matches();
     let (mode, options) = matches.subcommand().expect("required subcommand");
-    if matches!(mode, "schema" | "typescript") {
-        let surface = match options.get_one::<String>("surface").map(String::as_str) {
-            Some("cli") => Surface::Cli,
-            Some("rust") => Surface::Rust,
-            _ => Surface::Mcp,
-        };
-        if mode == "typescript" {
-            print!(
-                "{}",
-                terminal_engine_operations::typescript::generate(surface)?
-            );
-        } else {
-            println!("{}", TerminalContract::registry().tools(surface));
-        }
+    if mode == "schema" {
+        println!("{}", TerminalContract::registry().tools(surface(options)));
         return Ok(());
     }
+    #[cfg(feature = "typescript")]
+    if mode == "typescript" {
+        print!(
+            "{}",
+            terminal_engine_operations::typescript::generate(surface(options))?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "mcp")]
     if mode == "mcp" {
         return Server::new(Client::new(permissions(&matches)?)?)?
             .serve_stdio()
@@ -238,13 +269,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let signal = tokio::spawn(async move {
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
-        }
+        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
         stop.cancel();
     });
     let result = async {
+        #[cfg(all(feature = "persistent", unix))]
         if mode == "serve" {
             let path = options
                 .get_one::<String>("socket")
@@ -256,6 +285,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await;
         }
+        #[cfg(all(feature = "persistent", unix))]
         let (mut target, mode) = if mode == "connect" {
             let path = options
                 .get_one::<String>("socket")
@@ -272,6 +302,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             (Target::Local(Client::new(permissions(&matches)?)?), mode)
         };
+        #[cfg(not(all(feature = "persistent", unix)))]
+        let (mut target, mode) = (Target::Local(Client::new(permissions(&matches)?)?), mode);
         let result = if matches!(mode, "batch" | "repl") {
             lines(&mut target, &cli, mode == "repl", cancellation.clone()).await
         } else {
@@ -292,7 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             }
         };
-        if matches!(target, Target::Remote(_)) && !cancellation.is_cancelled() {
+        if target.is_remote() && !cancellation.is_cancelled() {
             target
                 .call("detach", empty_arguments(), cancellation)
                 .await?;

@@ -1,12 +1,12 @@
 use crate::{
-    BatchCall,
+    Client,
+    contract::Failure,
     local_socket::{self, SocketGuard},
 };
 use opcon::Surface;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
-use terminal_engine_operations::{Client, contract::Failure};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -16,6 +16,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 type Result<T, E = Failure> = std::result::Result<T, E>;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchCall {
+    tool: String,
+    #[serde(default = "empty_arguments")]
+    arguments: Value,
+}
+
+fn empty_arguments() -> Value {
+    json!({})
+}
 
 fn failure(code: &str, message: impl ToString) -> Failure {
     Failure {
@@ -133,6 +144,13 @@ impl Host {
                 *attached = Some(id);
                 return Ok(snapshot);
             }
+            "delivery" => {
+                // Receipt queries need no input lease and do not select a session.
+                return self
+                    .client
+                    .call(Surface::Cli, &tool, arguments, cancellation)
+                    .await;
+            }
             "observe" | "capture" | "wait" | "send" | "interact" | "resize" | "terminate" => {}
             _ => {
                 return Err(failure(
@@ -235,7 +253,7 @@ async fn connection(host: Arc<Host>, id: u64, stream: UnixStream, shutdown: Canc
         };
         let mut frame = serde_json::to_vec(&value).expect("JSON response");
         frame.push(b'\n');
-        if tokio::select! { _ = cancellation.cancelled() => true, result = writer.write_all(&frame) => result.is_err() }
+        if tokio::select! { _ = shutdown.cancelled() => true, result = writer.write_all(&frame) => result.is_err() }
         {
             break;
         }

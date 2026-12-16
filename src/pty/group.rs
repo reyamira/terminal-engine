@@ -1,9 +1,7 @@
-//! Direct, readiness-driven PTY shards and their scan-based poll control.
+//! Direct, readiness-driven PTY shards.
 mod kernel;
-mod poll;
 
-use super::{Notification, input, io, lifecycle::Process, output};
-use crate::transport_experiment::Backend;
+use super::{input, io, lifecycle::Process, output};
 use std::{
     fs::File,
     io as stdio,
@@ -12,14 +10,13 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::Instant,
 };
 
 const MAX_SHARDS: usize = 64;
 const COMMAND_LIMIT: usize = 64;
-static KERNEL_GROUPS: LazyLock<Pool> = LazyLock::new(Pool::new);
-static POLL_GROUPS: LazyLock<Pool> = LazyLock::new(Pool::new);
+static GROUPS: LazyLock<Pool> = LazyLock::new(Pool::new);
 
 struct Pool {
     live: AtomicUsize,
@@ -34,11 +31,11 @@ impl Pool {
         }
     }
 
-    fn start(&'static self, mut node: Node, backend: Backend) -> stdio::Result<()> {
+    fn start(&'static self, mut node: Node) -> stdio::Result<()> {
         // Reserve the new session before choosing an adaptive shard limit.
         let active = self.live.fetch_add(1, Ordering::Relaxed) + 1;
         node.live.backend = Some(&self.live);
-        let allowed = crate::transport_experiment::shard_limit(active);
+        let allowed = crate::transport::shard_limit(active);
         let mut slots = self.slots.lock().unwrap();
         let index = (0..allowed)
             .min_by_key(|&index| {
@@ -51,7 +48,7 @@ impl Pool {
         let client = match slot {
             Some(client) => client.clone(),
             None => {
-                let client = Client::launch(backend, index)?;
+                let client = Client::launch(index)?;
                 *slot = Some(client.clone());
                 client
             }
@@ -65,7 +62,7 @@ impl Pool {
                 *slot = None;
                 let mut node = error.0;
                 node.live.unassign();
-                let client = Client::launch(backend, index)?;
+                let client = Client::launch(index)?;
                 *slot = Some(client.clone());
                 node.live.assign(&client.live);
                 client
@@ -80,39 +77,20 @@ impl Pool {
     }
 }
 
-enum Wake {
-    Kernel(Arc<mio::Waker>),
-    Poll(Arc<Notification>),
-}
-
 struct Client {
     commands: Sender<Node>,
-    wake: Wake,
+    wake: mio::Waker,
     live: Arc<AtomicUsize>,
 }
 
 impl Client {
-    fn launch(backend: Backend, index: usize) -> stdio::Result<Arc<Self>> {
+    fn launch(index: usize) -> stdio::Result<Arc<Self>> {
         let (commands, receiver) = mpsc::channel();
-        let wake = match backend {
-            Backend::Sharded => {
-                let poll = mio::Poll::new()?;
-                let wake = Arc::new(mio::Waker::new(poll.registry(), kernel::WAKE)?);
-                thread::Builder::new()
-                    .name(format!("pty-kernel-{index}"))
-                    .spawn(move || kernel::run(poll, receiver))?;
-                Wake::Kernel(wake)
-            }
-            Backend::PollSharded => {
-                let wake = Arc::new(Notification::new()?);
-                let control = Some((receiver, wake.clone()));
-                thread::Builder::new()
-                    .name(format!("pty-poll-{index}"))
-                    .spawn(move || poll::run(Vec::new(), control))?;
-                Wake::Poll(wake)
-            }
-            Backend::Dedicated | Backend::Integrated => unreachable!("private backend"),
-        };
+        let poll = mio::Poll::new()?;
+        let wake = mio::Waker::new(poll.registry(), kernel::WAKE)?;
+        thread::Builder::new()
+            .name(format!("pty-shard-{index}"))
+            .spawn(move || kernel::run(poll, receiver))?;
         Ok(Arc::new(Self {
             commands,
             wake,
@@ -122,11 +100,7 @@ impl Client {
 
     fn notify(&self) -> stdio::Result<()> {
         loop {
-            let result = match &self.wake {
-                Wake::Kernel(wake) => wake.wake(),
-                Wake::Poll(wake) => wake.try_notify(),
-            };
-            match result {
+            match self.wake.wake() {
                 Err(error) if error.kind() == stdio::ErrorKind::Interrupted => continue,
                 result => return result,
             }
@@ -164,22 +138,17 @@ impl Drop for Live {
 
 pub(super) struct Handle {
     done: Receiver<()>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Handle {
     pub(super) fn join(self) {
         let _ = self.done.recv();
-        if let Some(thread) = self.thread {
-            let _ = thread.join();
-        }
     }
 }
 
 pub(super) fn start(
     process: Process,
     io: (File, input::Consumer, output::Output),
-    backend: Backend,
 ) -> stdio::Result<Handle> {
     let (complete, done) = mpsc::channel();
     let (master, writes, reads) = io;
@@ -192,22 +161,8 @@ pub(super) fn start(
         live: Live::default(),
         _complete: complete,
     };
-    let pool = match backend {
-        Backend::Sharded => &*KERNEL_GROUPS,
-        Backend::PollSharded => &*POLL_GROUPS,
-        Backend::Integrated => {
-            let thread = thread::Builder::new()
-                .name("pty-integrated".into())
-                .spawn(move || poll::run(vec![node], None))?;
-            return Ok(Handle {
-                done,
-                thread: Some(thread),
-            });
-        }
-        Backend::Dedicated => unreachable!("dedicated transport uses private workers"),
-    };
-    pool.start(node, backend)?;
-    Ok(Handle { done, thread: None })
+    GROUPS.start(node)?;
+    Ok(Handle { done })
 }
 
 struct Node {

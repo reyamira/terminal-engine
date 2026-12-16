@@ -5,8 +5,11 @@ use std::path::PathBuf;
 
 /// Fresh identity for this incarnation, unrelated to a PID, title, or OSC claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
-pub struct SessionId(pub(crate) uuid::Uuid);
+pub struct SessionId(
+    #[cfg_attr(feature = "schema", schemars(with = "String"))] pub(crate) uuid::Uuid,
+);
 
 impl std::fmt::Display for SessionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -155,6 +158,7 @@ fn enabled() -> bool {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionInfo {
     pub id: SessionId,
     pub kind: &'static str,

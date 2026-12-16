@@ -9,7 +9,7 @@ use std::{
 };
 use terminal_engine::{
     Frame, Result, Scheduler, ScrollNavigation, SelectionInput, Session, SessionId, SessionOptions,
-    transport_experiment::{self, Backend},
+    transport::{self, Backend},
 };
 
 // The child accepts only this test's line protocol. No interactive shell startup,
@@ -96,7 +96,7 @@ fn panes(backend: Backend) -> Result<(Scheduler, [SessionId; 2])> {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C");
-        transport_experiment::with_backend(backend, || {
+        transport::with_backend(backend, || {
             scheduler.spawn_command(
                 SessionOptions {
                     columns: 32,

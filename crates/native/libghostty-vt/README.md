@@ -25,7 +25,7 @@ Keep both sibling packages when copying these sources. The safe package selects 
 Cargo archives contain package-local source, licenses, and native adapters.
 They do not contain downloaded Ghostty sources, the Zig compiler, system libraries, or fonts.
 Cold builds need network access unless local source inputs and a Zig package cache supply all dependencies.
-These unpublished packages use a sibling path dependency and are not offline binary distributions.
+Registry dependencies use the exact matching derivative version. These packages are not offline binary distributions.
 Do not substitute the upstream sys release; it does not implement the renderer ABI.
 
 ## VT-only use
@@ -44,11 +44,11 @@ cargo run --release -p terminal-engine-vt --no-default-features --example vt
 ```
 
 VT-only uses the upstream static native build and does not compile the GPU stack.
-It needs Rust 1.96+, Zig 0.17.x, and Ghostty's native build dependencies.
+It needs Rust 1.96+, pinned Zig 0.17.1, and Ghostty's native build dependencies.
 VT-only builds disable the Ghostty executable and do not need EGL, GBM, or renderer font libraries.
 `ZIG` selects the compiler. The upstream VT build supports its existing target mapping, including Linux and macOS.
-`GHOSTTY_SOURCE_DIR` selects VT source directly. Use the pinned revision to retain the expected ABI.
-Without a source override, VT-only uses Git to fetch the pinned commit.
+`GHOSTTY_SOURCE_DIR` selects an immutable pinned Git object from a local checkout.
+Without a source override, the build downloads and verifies the pinned source archive.
 
 `GHOSTTY_SOURCE_ARCHIVE` selects a local pre-downloaded copy of this exact source tarball:
 `https://codeload.github.com/ghostty-org/ghostty/tar.gz/58deb5fb92503433c9da25047f9e7932b0ef1a2c`.
@@ -69,7 +69,7 @@ This feature bypasses system library discovery and uses the same pinned source a
 
 The supported renderer target is native **Linux x86_64 GNU**, with matching host and target.
 It uses desktop OpenGL 4.3+ through EGL, not GLES, GLX, Vulkan, Qt, GTK, or a Ghostty application runtime.
-Build tools include Zig 0.17.x, `pkg-config`, and `tar`. Downloads also need `curl` unless local sources are supplied.
+Build tools include pinned Zig 0.17.1, `pkg-config`, and `tar`. Downloads also need `curl` unless local sources are supplied.
 Install Fontconfig, FreeType, HarfBuzz, GBM, and EGL/OpenGL development files.
 Runtime needs compatible glibc, EGL/GL loaders, GBM, an OpenGL driver, system font libraries, and fonts.
 Hardware and software drivers can both satisfy the API. `graphics_info()` reports the actual identity.

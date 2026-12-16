@@ -1,7 +1,9 @@
 use super::*;
+#[cfg(feature = "cli")]
 use contract::{TerminalContract, TerminalRequest};
 use serde_json::json;
 
+#[cfg(feature = "cli")]
 #[test]
 fn projections_remain_independent() {
     let registry = TerminalContract::registry();
@@ -89,9 +91,10 @@ async fn authority_is_independent_of_surface() {
         )
         .await
         .unwrap();
-    for operation in ["send", "resize", "terminate"] {
+    for operation in ["send", "interact", "resize", "terminate"] {
         let arguments = match operation {
             "send" => json!({"text":"exit\n"}),
+            "interact" => json!({"actions":[{"kind":"send","text":"exit\n"}]}),
             "resize" => json!({"columns":90,"rows":30}),
             _ => json!({}),
         };
@@ -125,7 +128,7 @@ async fn real_sessions_keep_serving_during_wait_and_cancel() {
     let waiter = client.call(
         Surface::Rust,
         "wait",
-        json!({"condition":{"kind":"visible_text","text":"never-produced"},"timeout_ms":30_000}),
+        json!({"condition":{"visible_text":"never-produced"},"timeout_ms":30_000}),
         cancellation.clone(),
     );
     let mut waiter = std::pin::pin!(waiter);
@@ -147,7 +150,7 @@ async fn real_sessions_keep_serving_during_wait_and_cancel() {
     call("send", json!({"text":"hello\n"})).await.unwrap();
     let matched = call(
         "wait",
-        json!({"condition":{"kind":"visible_text","text":"answer:hello"},"timeout_ms":2000}),
+        json!({"condition":{"visible_text":"answer:hello"},"timeout_ms":2000}),
     )
     .await
     .unwrap();
@@ -160,18 +163,15 @@ async fn real_sessions_keep_serving_during_wait_and_cancel() {
     assert_eq!(matched["session"]["id"], id);
     let error = call(
         "wait",
-        json!({"condition":{"kind":"visible_text","text":"never-produced"},"timeout_ms":1}),
+        json!({"condition":{"visible_text":"never-produced"},"timeout_ms":1}),
     )
     .await
     .unwrap_err();
     assert_eq!(error.code, "timed_out");
     call("send", json!({"text":"done\n"})).await.unwrap();
-    let exited = call(
-        "wait",
-        json!({"condition":{"kind":"exited"},"timeout_ms":2000}),
-    )
-    .await
-    .unwrap();
+    let exited = call("wait", json!({"condition":"exited","timeout_ms":2000}))
+        .await
+        .unwrap();
     assert_eq!(exited["session"]["alive"], false);
     assert_eq!(exited["session"]["exit_code"], 0);
     assert_eq!(exited["output_drained"], true);
@@ -179,4 +179,52 @@ async fn real_sessions_keep_serving_during_wait_and_cancel() {
     assert_eq!(removed["session_id"], id);
     let error = call("observe", json!({"session_id":id})).await.unwrap_err();
     assert_eq!(error.code, "missing_session");
+}
+
+#[tokio::test]
+async fn cancelling_accepted_interaction_retains_receipts() {
+    let client = Client::new(Permissions::all()).unwrap();
+    let spawned = client.call(
+        Surface::Rust,
+        "spawn",
+        json!({"program":"/bin/sh","args":["-c","read value; printf accepted-input; read hold"]}),
+        CancellationToken::new(),
+    ).await.unwrap();
+    let cancellation = CancellationToken::new();
+    let input = cancellation.clone();
+    let owner = client.clone();
+    let interaction = tokio::spawn(async move {
+        owner.call(Surface::Rust, "interact", json!({
+            "actions":[{"kind":"send","text":"payload\n"},{"kind":"expect","condition":{"visible_text":"never-produced"}}]
+        }), input).await
+    });
+    client
+        .call(
+            Surface::Rust,
+            "wait",
+            json!({
+                "condition":{"visible_text":"accepted-input"},"timeout_ms":2000
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    cancellation.cancel();
+    let result = interaction.await.unwrap().unwrap();
+    assert_eq!(result["failure"]["code"], "cancelled");
+    assert_eq!(
+        result["receipts"][0]["session_id"],
+        spawned["session"]["id"]
+    );
+    client
+        .call(
+            Surface::Rust,
+            "delivery",
+            json!({
+                "receipt":result["receipts"][0]
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 }

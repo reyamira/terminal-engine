@@ -129,13 +129,13 @@ fn mio_observes_and_rearms_a_nested_process_kqueue() {
 fn quiet_exit_and_hangup_escalation_complete() {
     #[cfg(feature = "shared-io")]
     for backend in [
-        crate::transport_experiment::Backend::Dedicated,
-        crate::transport_experiment::Backend::Sharded,
+        crate::transport::Backend::Dedicated,
+        crate::transport::Backend::Sharded,
     ] {
-        crate::transport_experiment::with_backend(backend, || {
+        crate::transport::with_backend(backend, || {
             assert_quiet_exit();
         });
-        assert_hangup_escalation(Some(backend));
+        assert_hangup_escalation(backend);
     }
     #[cfg(not(feature = "shared-io"))]
     {
@@ -196,9 +196,7 @@ fn assert_quiet_exit() {
     assert_eq!(pty.exit.load(Ordering::Acquire), 37);
 }
 
-fn assert_hangup_escalation(
-    #[cfg(feature = "shared-io")] backend: Option<crate::transport_experiment::Backend>,
-) {
+fn assert_hangup_escalation(#[cfg(feature = "shared-io")] backend: crate::transport::Backend) {
     let (mut control, child_control) = UnixStream::pair().unwrap();
     control.set_read_timeout(Some(TIMEOUT)).unwrap();
     let (stop, stopping) = mpsc::channel();
@@ -209,7 +207,7 @@ fn assert_hangup_escalation(
             child_control,
         );
         #[cfg(feature = "shared-io")]
-        let pty = crate::transport_experiment::with_backend(backend.unwrap(), || spawn(command));
+        let pty = crate::transport::with_backend(backend, || spawn(command));
         #[cfg(not(feature = "shared-io"))]
         let pty = spawn(command);
         let exit = pty.exit.clone();

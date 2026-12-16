@@ -9,7 +9,7 @@
 //! Pending work defaults to 128 retained operations; hosts can configure this limit.
 //! Drop completed work to release its slot. Cancellation wakes the scheduler.
 //! Dropping work stops future input but cannot retract input already submitted.
-//! [`Client`] supplies a bounded standalone owner for CLI and MCP consumers.
+//! With `standalone`, `Client` supplies a bounded scheduler owner.
 //! Host-granted [`Permissions`] apply to typed and projected calls.
 //!
 //! # Upstream assessment
@@ -37,14 +37,27 @@
 
 pub mod capture;
 pub mod contract;
+#[cfg(feature = "standalone")]
 mod engine;
 pub mod host;
+#[cfg(all(feature = "persistent", unix))]
+pub mod local_socket;
+#[cfg(feature = "mcp")]
 pub mod mcp;
+#[cfg(all(feature = "persistent", unix))]
+pub mod persistent;
+#[cfg(feature = "typescript")]
 pub mod typescript;
 
-use contract::{Failure, TerminalContract};
+use contract::Failure;
+#[cfg(feature = "standalone")]
+use contract::TerminalContract;
+#[cfg(any(feature = "standalone", test))]
 use opcon::Surface;
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
+#[cfg(feature = "standalone")]
+use std::sync::Arc;
+#[cfg(feature = "standalone")]
 use tokio_util::sync::CancellationToken;
 
 pub use host::{Operation, OperationPoll, PendingOperation, TerminalOperations};
@@ -83,7 +96,9 @@ impl Permissions {
     }
 
     fn authorize(&self, operation: &str) -> Result<(), Failure> {
-        if matches!(operation, "observe" | "wait" | "capture") || self.control.contains(operation) {
+        if matches!(operation, "observe" | "wait" | "capture" | "delivery")
+            || self.control.contains(operation)
+        {
             Ok(())
         } else {
             Err(Failure::new(
@@ -95,12 +110,14 @@ impl Permissions {
 }
 
 /// Cloneable handle to one scheduler owner. Dropping the final handle closes all sessions.
+#[cfg(feature = "standalone")]
 #[derive(Clone)]
 pub struct Client {
     connection: Arc<engine::Connection>,
     permissions: Permissions,
 }
 
+#[cfg(feature = "standalone")]
 impl Client {
     pub fn new(permissions: Permissions) -> Result<Self, Failure> {
         TerminalContract::try_registry().map_err(|error| Failure::from(error.clone()))?;
@@ -138,7 +155,7 @@ impl Client {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "standalone"))]
 mod tests;
 
 #[cfg(test)]

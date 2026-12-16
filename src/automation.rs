@@ -103,6 +103,7 @@ pub enum Condition {
 #[derive(Clone, Debug)]
 pub struct Observation {
     pub session: SessionInfo,
+    pub revisions: RevisionGuard,
     pub visible_text: String,
     pub intelligence: TerminalIntelligence,
     pub last_output_at: Option<Instant>,
@@ -121,6 +122,7 @@ impl Observation {
     fn with_text(session: &Session, visible_text: String) -> crate::Result<Self, Error> {
         Ok(Self {
             session: session.info(),
+            revisions: RevisionGuard::capture(session),
             visible_text,
             intelligence: session.intelligence(),
             last_output_at: session.last_output_at(),
