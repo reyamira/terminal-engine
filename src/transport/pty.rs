@@ -4,7 +4,6 @@ use std::{
     io::Result as IoResult,
     path::Path,
     process::Command,
-    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering},
@@ -52,19 +51,19 @@ pub struct Pty {
     pub exit: Arc<AtomicI32>,
     pub stop: Arc<AtomicBool>,
     pub pid: u32,
-    master: Rc<File>,
+    master: Arc<File>,
     io_worker: Option<Worker>,
     supervisor: Option<thread::JoinHandle<()>>,
     shutdown: Arc<Notification>,
     process_gate: Arc<Mutex<bool>>,
     #[cfg(target_os = "linux")]
-    group_handle: Option<std::os::fd::OwnedFd>,
+    group_handle: Option<Arc<std::os::fd::OwnedFd>>,
     _resources: Option<shell::Resources>,
 }
 
 /// Own the descriptor used by synchronous report callbacks, never a borrowed fd.
 pub(crate) struct ResumeSource {
-    master: Rc<File>,
+    master: Arc<File>,
     pid: u32,
     exit: Arc<AtomicI32>,
 }

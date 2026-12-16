@@ -148,7 +148,7 @@ impl Handle {
 
 pub(super) fn start(
     process: Process,
-    io: (File, input::Consumer, output::Output),
+    io: (Arc<File>, input::Consumer, output::Output),
 ) -> stdio::Result<Handle> {
     let (complete, done) = mpsc::channel();
     let (master, writes, reads) = io;

@@ -17,7 +17,7 @@ use std::{
 };
 
 pub(super) fn io_loop(
-    master: File,
+    master: Arc<File>,
     writes: input::Consumer,
     reads: output::Output,
     stop: Arc<AtomicBool>,

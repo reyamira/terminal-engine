@@ -4,6 +4,7 @@ use std::{
     fs::File,
     io::{self, Write},
     os::fd::{AsFd, BorrowedFd},
+    sync::Arc,
 };
 
 #[derive(Clone, Copy)]
@@ -33,7 +34,7 @@ impl Ready {
 }
 
 pub(super) struct State {
-    master: File,
+    master: Arc<File>,
     writes: input::Consumer,
     reads: output::Output,
     pending: Option<Vec<u8>>,
@@ -42,7 +43,7 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(master: File, writes: input::Consumer, reads: output::Output) -> Self {
+    pub(super) fn new(master: Arc<File>, writes: input::Consumer, reads: output::Output) -> Self {
         Self {
             master,
             writes,
@@ -105,7 +106,7 @@ impl State {
             .intersects(PollFlags::POLLOUT | PollFlags::POLLHUP | PollFlags::POLLERR)
         {
             if let Some(bytes) = &self.pending {
-                match self.master.write(&bytes[self.offset..]) {
+                match self.master.as_ref().write(&bytes[self.offset..]) {
                     Ok(0) => {
                         return Err(io::Error::new(
                             io::ErrorKind::WriteZero,
@@ -139,7 +140,7 @@ impl State {
             // Amortize readiness and rearming across a burst without letting
             // a continuously readable PTY monopolize its shard.
             for _ in 0..4 {
-                match self.reads.read(&mut self.master) {
+                match self.reads.read(&mut self.master.as_ref()) {
                     Ok(Some(0)) => return Ok(false),
                     Ok(Some(_)) => {}
                     Ok(None) => break,

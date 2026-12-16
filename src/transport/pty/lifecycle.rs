@@ -93,8 +93,8 @@ fn watch_pid(pid: Pid) -> io::Result<OwnedFd> {
 
 pub(super) fn supervise(
     mut child: Child,
-    monitor: Option<OwnedFd>,
-    master: File,
+    monitor: Option<Arc<OwnedFd>>,
+    master: Arc<File>,
     shutdown: Arc<Notification>,
     exit: Arc<AtomicI32>,
     output: Output,
@@ -114,7 +114,7 @@ pub(super) fn supervise(
                         .revents()
                         .is_some_and(|flags| flags.contains(PollFlags::POLLIN)) =>
                 {
-                    shutdown::terminate(pid, &master, monitor);
+                    shutdown::terminate(pid, &master, &monitor);
                 }
                 Ok(_)
                     if fds[0].revents().is_some_and(|flags| {
@@ -146,8 +146,8 @@ enum Phase {
 #[cfg(feature = "shared-io")]
 pub(super) struct Process {
     child: Child,
-    monitor: Option<OwnedFd>,
-    master: File,
+    monitor: Option<Arc<OwnedFd>>,
+    master: Arc<File>,
     shutdown: Arc<Notification>,
     exit: Arc<AtomicI32>,
     output: Output,
@@ -159,8 +159,8 @@ pub(super) struct Process {
 impl Process {
     pub(super) fn new(
         child: Child,
-        monitor: Option<OwnedFd>,
-        master: File,
+        monitor: Option<Arc<OwnedFd>>,
+        master: Arc<File>,
         shutdown: Arc<Notification>,
         exit: Arc<AtomicI32>,
         output: Output,

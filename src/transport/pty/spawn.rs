@@ -19,7 +19,6 @@ use std::{
     os::{fd::BorrowedFd, unix::process::CommandExt},
     path::Path,
     process::{Command, Stdio},
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI32, Ordering},
@@ -119,9 +118,9 @@ fn spawn_command(
         ws_ypixel: size.height,
     };
     let pair = nix::pty::openpty(Some(&size), None)?;
-    let master = File::from(pair.master);
+    let master = Arc::new(File::from(pair.master));
     let slave = File::from(pair.slave);
-    for fd in [&master, &slave] {
+    for fd in [master.as_ref(), &slave] {
         fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     }
     command
@@ -166,10 +165,10 @@ fn spawn_command(
             Ok(())
         });
     }
-    let flags = OFlag::from_bits_truncate(fcntl(&master, FcntlArg::F_GETFL)?);
-    fcntl(&master, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-    let io_master = master.try_clone()?;
-    let monitor_master = master.try_clone()?;
+    let flags = OFlag::from_bits_truncate(fcntl(master.as_ref(), FcntlArg::F_GETFL)?);
+    fcntl(master.as_ref(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    let io_master = master.clone();
+    let monitor_master = master.clone();
     let (input, writes) = input::channel()?;
     let output = output::Output::new()?;
     let shutdown = Arc::new(Notification::new()?);
@@ -179,7 +178,7 @@ fn spawn_command(
     // them now, or the parent's slave references would prevent PTY EOF.
     drop(command);
     let monitor = match lifecycle::exit_monitor(&mut child) {
-        Ok(monitor) => monitor,
+        Ok(monitor) => monitor.map(Arc::new),
         Err(error) => {
             if matches!(child.try_wait(), Ok(None)) {
                 signal_session(pid, &monitor_master, Signal::SIGKILL);
@@ -192,14 +191,7 @@ fn spawn_command(
     // dedicated supervisor. A cached status must never be signalled.
     let unreaped = monitor.is_some() || child.try_wait()?.is_none();
     #[cfg(target_os = "linux")]
-    let group_handle = match monitor.as_ref().map(|fd| fd.try_clone()).transpose() {
-        Ok(handle) => handle,
-        Err(error) => {
-            signal_session(pid, &monitor_master, Signal::SIGKILL);
-            let _ = child.wait();
-            return Err(error);
-        }
-    };
+    let group_handle = monitor.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let exit = Arc::new(AtomicI32::new(-1));
     let mut pty = Pty {
@@ -208,7 +200,7 @@ fn spawn_command(
         exit,
         stop,
         pid,
-        master: Rc::new(master),
+        master,
         shutdown,
         process_gate: Default::default(),
         #[cfg(target_os = "linux")]

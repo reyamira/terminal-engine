@@ -1,16 +1,16 @@
 //! Explicit shutdown retains stable Linux group identities independently of reaping.
 use super::Pty;
 use nix::sys::signal::Signal;
-#[cfg(target_os = "linux")]
-use std::os::fd::OwnedFd;
 use std::time::Instant;
+#[cfg(target_os = "linux")]
+use std::{os::fd::OwnedFd, sync::Arc};
 
 pub(crate) struct Shutdown {
     deadline: Instant,
     #[cfg(target_os = "linux")]
-    shell: Option<OwnedFd>,
+    shell: Option<Arc<OwnedFd>>,
     #[cfg(target_os = "linux")]
-    job: Option<OwnedFd>,
+    job: Option<Arc<OwnedFd>>,
 }
 
 impl Shutdown {
@@ -46,13 +46,9 @@ impl Pty {
         let shutdown = Shutdown {
             deadline,
             #[cfg(target_os = "linux")]
-            shell: self
-                .group_handle
-                .as_ref()
-                .map(OwnedFd::try_clone)
-                .transpose()?,
+            shell: self.group_handle.clone(),
             #[cfg(target_os = "linux")]
-            job: super::lifecycle::shutdown::foreground(&self.master, self.pid),
+            job: super::lifecycle::shutdown::foreground(&self.master, self.pid).map(Arc::new),
         };
         #[cfg(target_os = "linux")]
         shutdown.signal(Signal::SIGHUP)?;

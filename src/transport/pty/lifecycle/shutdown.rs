@@ -136,11 +136,11 @@ impl Shutdown {
     }
 }
 
-pub(super) fn terminate(pid: u32, master: &File, monitor: OwnedFd) {
+pub(super) fn terminate(pid: u32, master: &File, monitor: &OwnedFd) {
     let shutdown = Shutdown::new(pid, master);
     // Both watches are armed before hangup. An early shell exit cannot cancel
     // the job's grace period, and an unresponsive job cannot extend it.
-    wait_until(&monitor, shutdown.deadline());
+    wait_until(monitor, shutdown.deadline());
     #[cfg(target_os = "linux")]
     if let Some(job) = &shutdown.job {
         wait_until(job, shutdown.deadline());
