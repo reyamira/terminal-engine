@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Source: https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/src/shell-integration/fish/vendor_conf.d/ghostty-shell-integration.fish
-# Vendored by Gizmo on 2026-11-28; only this attribution header was added.
+# Vendored by Gizmo on 2026-11-28; attribution header added.
+# Modified by Gizmo on 2026-12-01: advertise prompt redraw on resize.
+# Modified by Terminal Engine on 2026-12-15: corrected change notice.
 # License: resources/ghostty/licenses/GHOSTTY-MIT.txt
+# Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors.
 
 # This shell script aims to be written in a way where it can't really fail
 # or all failure scenarios are handled, so that we never leave the shell in
@@ -139,10 +142,13 @@ function __ghostty_setup --on-event fish_prompt -d "Setup ghostty integration"
         end
     end
 
-    # Setup prompt marking
+    # Terminal Engine: do not duplicate the shell's own command boundaries.
+    if not status test-feature mark-prompt
     function __ghostty_mark_prompt_start --on-event fish_prompt --on-event fish_posterror
         # If we never got the output end event, then we need to send it now.
-        if test "$__ghostty_prompt_state" != prompt-start
+        # Terminal Engine: only close an unfinished command. A second D after
+        # post-exec would replace its exit status with an unpaired completion.
+        if test "$__ghostty_prompt_state" = pre-exec
             echo -en "\e]133;D\a"
         end
 
@@ -156,8 +162,10 @@ function __ghostty_setup --on-event fish_prompt -d "Setup ghostty integration"
     end
 
     function __ghostty_mark_output_end --on-event fish_postexec
-        set --global __ghostty_prompt_state post-exec
         echo -en "\e]133;D;$status\a"
+        set --global __ghostty_prompt_state post-exec
+    end
+        __ghostty_mark_prompt_start
     end
 
     # Report pwd. This is actually built-in to fish but only for terminals
@@ -176,7 +184,6 @@ function __ghostty_setup --on-event fish_prompt -d "Setup ghostty integration"
     if string match -q 'cursor*' -- $features
         __ghostty_set_cursor_beam
     end
-    __ghostty_mark_prompt_start
     __update_cwd_osc
 end
 

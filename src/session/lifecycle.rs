@@ -105,6 +105,8 @@ impl Session {
             terminal,
             #[cfg(feature = "pty")]
             pty,
+            #[cfg(feature = "pty")]
+            shutdown: None,
             effects,
             search,
             native_render: RenderState::new()?,
@@ -201,14 +203,22 @@ impl Session {
 
     /// Finish deferred native state and service animation or exit deadlines.
     pub fn finish_tick(&mut self) -> Result<bool> {
+        #[cfg(feature = "pty")]
+        self.service_shutdown()?;
         let changed = self.refresh()?;
         self.check_reply()?;
         Ok(changed)
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.animation_due
-            .and_then(|ms| self.clock.checked_add(Duration::from_millis(ms)))
+        let animation = self
+            .animation_due
+            .and_then(|ms| self.clock.checked_add(Duration::from_millis(ms)));
+        #[cfg(feature = "pty")]
+        if let Some(shutdown) = &self.shutdown {
+            return Some(animation.map_or(shutdown.deadline(), |at| at.min(shutdown.deadline())));
+        }
+        animation
     }
 
     pub fn tick(&mut self) -> Result<bool> {
@@ -323,6 +333,10 @@ impl Drop for Session {
         // Only explicit closure invokes close(); handler Drop belongs to the host.
         #[cfg(feature = "pty")]
         self.effects.borrow_mut().resume.take();
+        #[cfg(feature = "pty")]
+        if let (Some(shutdown), Some(pty)) = (self.shutdown.take(), &self.pty) {
+            let _ = shutdown.kill(pty);
+        }
         self.gesture.reset(&self.terminal);
     }
 }

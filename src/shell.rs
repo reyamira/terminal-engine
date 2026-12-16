@@ -1,4 +1,4 @@
-//! Pinned Ghostty startup injection and private, child-lived terminal resources.
+//! Private, child-lived terminal resources and interactive shell startup.
 use std::{
     env,
     ffi::OsString,
@@ -7,14 +7,14 @@ use std::{
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
 };
 
 const TERMINFO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ghostty.terminfo.bin"));
 const GHOSTTY_LICENSE: &[u8] = include_bytes!("../resources/ghostty/licenses/GHOSTTY-MIT.txt");
-const GPL_LICENSE: &[u8] = include_bytes!("../resources/ghostty/licenses/GPL-3.0.txt");
 
 /// Respect an explicit environment shell, then consult the account database.
 /// POSIX uses /bin/sh when the account has no configured login shell.
@@ -51,7 +51,7 @@ enum Shell {
 
 impl Shell {
     fn detect(executable: &str) -> Option<Self> {
-        // Apple's system Bash disables the POSIX ENV injection used upstream.
+        // Apple's system Bash predates the supported hook facilities.
         if cfg!(target_os = "macos") && executable == "/bin/bash" {
             return None;
         }
@@ -71,7 +71,6 @@ pub(crate) struct Resources {
 
 impl Resources {
     fn new() -> io::Result<Self> {
-        // A fixed ASCII parent avoids Bash ENV expansion of a user-supplied TMPDIR.
         let path = tempfile::Builder::new()
             .prefix("terminal-engine-resources-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -125,17 +124,14 @@ impl Resources {
             self.write("licenses/GHOSTTY-MIT.txt", GHOSTTY_LICENSE)?;
         }
         match shell {
-            Some(Shell::Bash) => {
-                install!("shell-integration/bash/ghostty.bash");
-                install!("shell-integration/bash/bash-preexec.sh");
-                self.write("licenses/GPL-3.0.txt", GPL_LICENSE)?;
-                install!("licenses/BASH-PREEXEC-MIT.txt");
-            }
-            Some(Shell::Zsh) => {
-                install!("shell-integration/zsh/.zshenv");
-                install!("shell-integration/zsh/ghostty-integration");
-                self.write("licenses/GPL-3.0.txt", GPL_LICENSE)?;
-            }
+            Some(Shell::Bash) => self.write(
+                "bash.sh",
+                include_bytes!("../resources/terminal-engine/bash.sh"),
+            )?,
+            Some(Shell::Zsh) => self.write(
+                "zsh/.zshenv",
+                include_bytes!("../resources/terminal-engine/zsh/.zshenv"),
+            )?,
             Some(Shell::Fish) => {
                 install!("shell-integration/fish/vendor_conf.d/ghostty-shell-integration.fish");
             }
@@ -170,7 +166,7 @@ pub(crate) fn configure(
         Err(error) if shell.is_some() => {
             return Err(io::Error::new(
                 error.kind(),
-                format!("cannot prepare Ghostty shell integration for {executable}: {error}"),
+                format!("cannot prepare shell integration for {executable}: {error}"),
             ));
         }
         Err(_) => return Ok(None),
@@ -191,46 +187,22 @@ pub(crate) fn configure(
             .env("TERMINFO_DIRS", search);
     }
     if let Some(shell) = shell {
-        // Do not enable Ghostty executable, PATH, sudo, or SSH-dependent helpers.
-        command
-            .env("GHOSTTY_RESOURCES_DIR", resources.path.path())
-            .env("GHOSTTY_SHELL_FEATURES", "cursor:steady,title");
         match shell {
             Shell::Bash => {
+                // Bash skips --rcfile for a login argv[0]. The hook loads
+                // the login profiles instead, without changing POSIX mode.
                 command
-                    .arg("--posix")
-                    .env(
-                        "ENV",
-                        resources
-                            .path
-                            .path()
-                            .join("shell-integration/bash/ghostty.bash"),
-                    )
-                    .env("GHOSTTY_BASH_INJECT", "1")
-                    .env_remove("GHOSTTY_BASH_RCFILE")
-                    .env_remove("GHOSTTY_BASH_ENV")
-                    .env_remove("GHOSTTY_BASH_UNEXPORT_HISTFILE");
-                if let Some(previous) = env::var_os("ENV") {
-                    command.env("GHOSTTY_BASH_ENV", previous);
-                }
-                // Bash initially starts in POSIX mode. Match upstream's restoration of its normal history path.
-                if env::var_os("HISTFILE").is_none() {
-                    if let Some(home) = home_dir() {
-                        command
-                            .env("HISTFILE", home.join(".bash_history"))
-                            .env("GHOSTTY_BASH_UNEXPORT_HISTFILE", "1");
-                    }
-                }
+                    .arg0("bash")
+                    .arg("--rcfile")
+                    .arg(resources.path.path().join("bash.sh"))
+                    .env("ENGINE_LOGIN", "1");
             }
             Shell::Zsh => {
                 command
-                    .env(
-                        "ZDOTDIR",
-                        resources.path.path().join("shell-integration/zsh"),
-                    )
-                    .env_remove("GHOSTTY_ZSH_ZDOTDIR");
+                    .env("ZDOTDIR", resources.path.path().join("zsh"))
+                    .env_remove("ENGINE_ZDOTDIR");
                 if let Some(previous) = env::var_os("ZDOTDIR") {
-                    command.env("GHOSTTY_ZSH_ZDOTDIR", previous);
+                    command.env("ENGINE_ZDOTDIR", previous);
                 }
             }
             Shell::Fish => {
@@ -243,20 +215,12 @@ pub(crate) fn configure(
                         .unwrap_or_else(|| OsString::from("/usr/local/share:/usr/share")),
                 );
                 command
+                    .env("GHOSTTY_RESOURCES_DIR", resources.path.path())
+                    .env("GHOSTTY_SHELL_FEATURES", "cursor:steady,title")
                     .env("XDG_DATA_DIRS", search)
                     .env("GHOSTTY_SHELL_INTEGRATION_XDG_DIR", integration);
             }
         }
     }
     Ok(Some(resources))
-}
-
-fn home_dir() -> Option<PathBuf> {
-    if let Some(home) = env::var_os("HOME") {
-        return Some(home.into());
-    }
-    nix::unistd::User::from_uid(nix::unistd::Uid::current())
-        .ok()
-        .flatten()
-        .map(|user| user.dir)
 }

@@ -23,7 +23,8 @@ impl PtySize {
 
 impl Session {
     #[cfg(feature = "pty")]
-    /// Start a login shell with optional shell integration.
+    /// Start an interactive shell. Integrated Bash reads login profiles via
+    /// `--rcfile`; disable integration for native login-shell semantics.
     pub fn spawn(options: SessionOptions) -> Result<Self> {
         Self::spawn_with_resume(options, None)
     }

@@ -6,7 +6,7 @@ use std::{
     process::Command,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
@@ -19,11 +19,13 @@ mod io;
 mod lifecycle;
 mod notification;
 mod output;
+mod shutdown;
 mod spawn;
 mod worker;
 pub use input::Input;
 use lifecycle::foreground_group;
 use notification::Notification;
+pub(crate) use shutdown::Shutdown;
 
 enum Worker {
     Thread(thread::JoinHandle<()>),
@@ -53,6 +55,9 @@ pub struct Pty {
     io_worker: Option<Worker>,
     supervisor: Option<thread::JoinHandle<()>>,
     shutdown: Arc<Notification>,
+    process_gate: Arc<Mutex<bool>>,
+    #[cfg(target_os = "linux")]
+    group_handle: Option<std::os::fd::OwnedFd>,
     _resources: Option<crate::shell::Resources>,
 }
 
@@ -217,6 +222,14 @@ impl Pty {
         self.output.applied(bytes);
     }
 
+    pub(crate) fn activity_generation(&self) -> u64 {
+        self.output.generation()
+    }
+
+    pub(crate) fn wait_for_activity(&self, generation: u64, deadline: std::time::Instant) {
+        self.output.wait(generation, deadline);
+    }
+
     pub fn resize(&self, columns: u16, rows: u16, width: u16, height: u16) -> IoResult<()> {
         rustix::termios::tcsetwinsize(
             self.master.as_ref(),
@@ -233,6 +246,13 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.exit.load(Ordering::Acquire) != -1
+            && let Some(handle) = &self.group_handle
+        {
+            // Reaping does not release descendants that still own the slave.
+            let _ = lifecycle::shutdown::signal_group(handle, nix::sys::signal::Signal::SIGKILL);
+        }
         self.stop.store(true, Ordering::Release);
         self.input.close();
         self.shutdown.notify();

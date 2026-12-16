@@ -4,23 +4,23 @@ Source: https://github.com/ghostty-org/ghostty
 Pinned revision: 58deb5fb92503433c9da25047f9e7932b0ef1a2c
 Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors.
 Vendored on 2026-11-28. Attribution comments were added to upstream scripts and Zig modules.
-Bash ghostty.bash also preserves inherited ENV quoting and set-but-empty values (2026-11-28).
-Fish and Zsh explicitly advertise prompt redraw on resize for libghostty-vt embedding (2026-12-01).
+Fish explicitly advertises prompt redraw on resize for libghostty-vt embedding (2026-12-01).
+Terminal Engine also preserves Fish exit status and omits duplicate completion marks.
+The local modification notices were corrected and expanded on 2026-12-15.
 
-Per-file licenses (all paths are relative to this directory):
-  shell-integration/bash/ghostty.bash: GPL-3.0-or-later; based in part on Kitty.
-  shell-integration/zsh/.zshenv: GPL-3.0-or-later; based on Kitty.
-  shell-integration/zsh/ghostty-integration: GPL-3.0-or-later; based on Kitty.
-  shell-integration/bash/bash-preexec.sh: MIT; Ryan Caloras and contributors,
-    https://github.com/rcaloras/bash-preexec, version 0.7.0.
+Per-file upstream license statements (paths are relative to this directory):
   shell-integration/fish/vendor_conf.d/ghostty-shell-integration.fish: MIT; Ghostty.
   terminfo/Source.zig: MIT; Ghostty.
   terminfo/ghostty.zig: MIT; Ghostty.
   terminfo/ghostty.terminfo: generated from the two pinned MIT Zig modules above.
+  terminfo/generate.zig: local generation wrapper; Terminal Engine's MIT OR Apache-2.0 terms.
 
-License texts are in licenses/GPL-3.0.txt, licenses/GHOSTTY-MIT.txt,
-and licenses/BASH-PREEXEC-MIT.txt. Keep these notices and license texts with the resources.
-The GPL-3.0-or-later shell scripts remain separately licensed shell programs.
+The Ghostty license is in licenses/GHOSTTY-MIT.txt. Preserve it with the resources.
+The Terminal Engine Bash and Zsh integrations are separate project sources.
+
+Upstream license evidence:
+  Ghostty MIT: https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/LICENSE
+  No upstream license text has been replaced with Terminal Engine's license.
 
 Regeneration and build requirements:
   With Zig 0.17.x, in terminfo/, run:
@@ -35,7 +35,7 @@ Runtime behavior:
   Resources use a fresh private directory under /tmp.
   The directory remains until PTY teardown; no user or system files are changed.
   Only a successfully prepared database enables TERM=xterm-ghostty.
-  Bash, Zsh, and Fish use the upstream injection mechanisms and normal login shell argv[0].
+  Fish uses Ghostty's upstream integration. Bash loads login profiles via --rcfile.
   Automatic injection is disabled for Apple's /bin/bash, unsupported executable names,
   and shell_integration=false. User startup files can still disable or replace hooks.
   Ghostty executable PATH, sudo, and SSH helpers are not enabled.

@@ -15,7 +15,7 @@ use std::{
 const GRACE: Duration = Duration::from_millis(500);
 
 #[cfg(target_os = "linux")]
-pub(super) fn foreground(master: &File, session: u32) -> Option<OwnedFd> {
+pub(crate) fn foreground(master: &File, session: u32) -> Option<OwnedFd> {
     use super::{foreground_group, watch_pid};
     let id = foreground_group(master, session).filter(|id| id.as_raw() != session as i32)?;
     let handle = watch_pid(id).ok()?;
@@ -28,6 +28,17 @@ pub(super) fn foreground(master: &File, session: u32) -> Option<OwnedFd> {
 #[cfg(target_os = "linux")]
 pub(super) fn signal_job(handle: &OwnedFd, signal: Signal) {
     use rustix::process::{Signal as ProcessSignal, pidfd_send_signal};
+    if signal_group(handle, signal)
+        .is_err_and(|error| error.kind() == crate::ErrorKind::Unsupported)
+    {
+        // An older kernel can still address the original leader safely.
+        let signal = ProcessSignal::from_named_raw(signal as i32).expect("named POSIX signal");
+        let _ = pidfd_send_signal(handle, signal);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn signal_group(handle: &OwnedFd, signal: Signal) -> crate::Result<()> {
     use std::os::fd::AsRawFd;
     // rustix 1.1 only exposes flags=0. Linux 6.9+ can address the original
     // group through its pidfd, even after the leader exits.
@@ -42,11 +53,16 @@ pub(super) fn signal_job(handle: &OwnedFd, signal: Signal) {
             libc::PIDFD_SIGNAL_PROCESS_GROUP,
         )
     };
-    if result < 0 && Errno::last() == Errno::EINVAL {
-        // An older kernel can still address the original leader safely.
-        let signal = ProcessSignal::from_named_raw(signal as i32).expect("named POSIX signal");
-        let _ = pidfd_send_signal(handle, signal);
+    if result == 0 || Errno::last() == Errno::ESRCH {
+        return Ok(());
     }
+    if Errno::last() == Errno::EINVAL {
+        return Err(crate::Error::new(
+            crate::ErrorKind::Unsupported,
+            "process-group shutdown requires Linux 6.9 pidfd group signaling",
+        ));
+    }
+    Err(std::io::Error::last_os_error().into())
 }
 
 fn wait_until(monitor: &OwnedFd, deadline: Instant) {

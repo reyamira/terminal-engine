@@ -9,6 +9,8 @@ mod input;
 mod inspection;
 mod launch;
 mod lifecycle;
+mod shutdown;
+pub use shutdown::{ShutdownOptions, ShutdownOutcome};
 mod render;
 pub(crate) mod resources;
 mod selection;
@@ -107,6 +109,8 @@ pub struct Session {
     exit_code: Option<i32>,
     pending: bool,
     force_frame: bool,
+    #[cfg(feature = "pty")]
+    shutdown: Option<pty::Shutdown>,
 }
 
 impl Session {

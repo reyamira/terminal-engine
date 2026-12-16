@@ -4,11 +4,12 @@
 
 ## Embed the engine
 
-Use a path dependency on the repository root or a Git dependency pinned to a revision containing the features you use. The engine and its matching Ghostty packages are not on crates.io.
+For registry builds, select the matching engine release. For development,
+use a path dependency or a Git revision containing the features you need.
 
 ```toml
 [dependencies]
-terminal-engine = { path = "../terminal-engine", features = ["automation"] }
+terminal-engine = { version = "0.1.0", features = ["automation"] }
 ```
 
 Import `Session`, `View`, `Scheduler` and their core options from `terminal_engine`. Optional capabilities use `automation`, `recording`, `persistence` and `recognition`. Use `resources::Policy` for scheduler budgets.
@@ -35,9 +36,25 @@ The default build enables `shared-io` (including `pty`), `png` and `schema`. Dis
 | `native-offscreen` | Adds native Ghostty EGL texture and DMA-BUF output to `png` on Linux x86-64 GNU. |
 | `shared-io` | Selects adaptive kernel-backed sharding for owned PTYs. Enables `pty`. |
 
+### Stop an owned terminal
+
+For event loops, call `Session::request_shutdown(grace_period)` and keep
+servicing the scheduler. For a single owner that can block, use
+`session.shutdown_and_drain(ShutdownOptions::default())`. The default allows
+250 ms for hangup handlers within a one-second total timeout.
+
+Check `timed_out`, `termination` and `output_drained` separately. A timeout
+does not discard queued bytes or cancel shutdown. Continue servicing the
+session to finish. The terminal remains available for inspection.
+
+This targets owned process groups, not descendants that detach into other
+sessions. Linux needs process-group signaling through pidfds (6.9 or newer).
+On macOS, group signaling stops when the direct child is reaped.
+Attached and replay sessions return `ErrorKind::Unsupported`.
+
 ### Source distribution and release policy
 
-The local packages use version `0.1.0`. Use a source bundle until release.
+The local packages use version `0.1.0`. Source bundles support offline builds.
 The native packages use the distinct names `terminal-engine-vt` and
 `terminal-engine-vt-sys`. The patched renderer uses `terminal-engine-glyphon`;
 the optional Linux transport uses `terminal-engine-render-interop`.
@@ -90,7 +107,7 @@ Publish `terminal-engine-vt-sys`, `terminal-engine-glyphon` and
 `terminal-engine-render-interop` first. Then publish `terminal-engine-vt`,
 `terminal-engine` and `terminal-engine-operations`, in that order.
 The UniFFI host remains a source-only workspace package.
-Run `cargo publish --dry-run -p PACKAGE` only after its dependencies exist in the registry.
+Rehearse the selected packages with `cargo publish --dry-run` before uploading.
 No package is published by the source or consumer commands.
 
 
@@ -211,7 +228,7 @@ Cargo combines features requested by dependents. Use one Ghostty source across t
 
 Choose the owner of the stream:
 
-- `Session::spawn` starts a login shell. `spawn_command` runs a supplied `std::process::Command` with its arguments, without adding shell hooks. Use `Scheduler::wait` and `service` to drive sessions, or integrate `set_waker`, `tick`, and `next_deadline` into the host event loop. For a final screen, wait for both exit and drained output.
+- `Session::spawn` starts an interactive shell. `spawn_command` runs a supplied `std::process::Command` with its arguments, without adding shell hooks. Use `Scheduler::wait` and `service` to drive sessions, or integrate `set_waker`, `tick`, and `next_deadline` into the host event loop. For a final screen, wait for both exit and drained output.
 - Dropping an owned session sends `SIGHUP` to the shell group and reaps the direct child. On Linux, the engine also tracks a separate foreground job if it can open and verify its leader's pidfd before hangup. The leaders share one 500 ms grace period. Linux 6.9+ supports escalation to the pinned foreground group. Older Linux kernels support only its pinned leader. On macOS, the engine relies on terminal hangup for separate foreground jobs. It does not force-stop them by a possibly reused group ID. Detached jobs and other background groups are outside this policy.
 - `Session::attach` leaves the process with the host. Implement `HostTransport` for ordered writes and resize. Call `feed` for output, then `finish_attached` after the last bytes. Writes run synchronously; queue them without blocking the owner thread. See `tests/host.rs`.
 - `Session::replay` and `Session::restore` do not start a process or send replies. A snapshot preserves VT state, not intelligence claims, session identity, input authority or a running program. Use trusted snapshots from a compatible native build. A reviewed file-pinned restart through `Session::resume` creates a new Linux process.
@@ -497,6 +514,15 @@ The vertex shader constructs its output directly to avoid invalid SPIR-V layout
 decorations on Vulkan 1.3. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
 
 ### Commands, observations and updates
+
+Terminal Engine provides Bash and Zsh hooks under MIT OR Apache-2.0. Fish
+uses Ghostty's MIT integration. Bash integration uses `--rcfile` and reads
+login profiles, but Bash does not set `login_shell` or run its logout file.
+Use Bash 4.4 or later with `promptvars` enabled for completion events.
+To check all three shells, run `cargo test --features pty --test shell_integration -- --ignored`.
+Set `shell_integration` to `false` for unmodified login-shell startup.
+The native-input bundle includes upstream Ghostty source, not just the files
+compiled into the engine. Review that archive separately before redistribution.
 
 Shell integration emits OSC 133 markers. `Session::command_history()` borrows up to 256 commands and 256 primary prompts. Command IDs are session-local. `last_failure()` uses only explicit nonzero exit codes. `duration()` requires both start and end markers. Replay timing measures delivery, not the original process. Use `Intelligence::apply_at` for externally timed events.
 

@@ -13,7 +13,7 @@ description = "Ghostty terminal sessions, process transport, independent views a
 repository = "https://github.com/reyamira/terminal-engine"
 keywords = ["terminal", "pty", "ghostty", "automation", "emulator"]
 categories = ["command-line-interface", "api-bindings"]
-include = ["Cargo.toml", "build.rs", "src/**", "tests/**", "examples/**", "resources/**", "resources/ghostty/shell-integration/zsh/.zshenv", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+include = ["Cargo.toml", "build.rs", "src/**", "tests/**", "examples/**", "resources/**", "resources/terminal-engine/zsh/.zshenv", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -11,11 +11,9 @@ Do not replace the inventory without reviewing new versions and terms.
 
 Exceptions and distribution requirements
 
-The root package's MIT OR Apache-2.0 declaration does not relicense bundled
-resources. GPL-3.0-or-later Bash and Zsh programs retain their separate terms;
-see resources/ghostty/NOTICE.txt and the accompanying complete license texts.
-The source package includes these resources. A binary embedding them must
-preserve their notices and meet the applicable source distribution requirements.
+The engine supplies its own MIT OR Apache-2.0 Bash and Zsh scripts.
+Ghostty's Fish integration and terminfo retain their MIT attribution.
+Keep resources/ghostty/NOTICE.txt and the included Ghostty license with them.
 
 UniFFI 0.30.0 crates use MPL-2.0. Native z2d also uses MPL-2.0.
 Preserve covered source and modifications as required when distributing them.

@@ -98,6 +98,8 @@ pub use session::view::{
 #[cfg(feature = "session")]
 pub use session::{CheckpointContinuation, Session, validate_size};
 #[cfg(feature = "session")]
+pub use session::{ShutdownOptions, ShutdownOutcome};
+#[cfg(feature = "session")]
 pub use transport::{HostTransport, PtySize};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

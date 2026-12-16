@@ -191,6 +191,15 @@ fn spawn_command(
     // Darwin's late registration leaves the exiting child for the
     // dedicated supervisor. A cached status must never be signalled.
     let unreaped = monitor.is_some() || child.try_wait()?.is_none();
+    #[cfg(target_os = "linux")]
+    let group_handle = match monitor.as_ref().map(|fd| fd.try_clone()).transpose() {
+        Ok(handle) => handle,
+        Err(error) => {
+            signal_session(pid, &monitor_master, Signal::SIGKILL);
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let exit = Arc::new(AtomicI32::new(-1));
     let mut pty = Pty {
@@ -201,6 +210,9 @@ fn spawn_command(
         pid,
         master: Rc::new(master),
         shutdown,
+        process_gate: Default::default(),
+        #[cfg(target_os = "linux")]
+        group_handle,
         io_worker: None,
         supervisor: None,
         _resources: resources,
@@ -216,6 +228,7 @@ fn spawn_command(
             pty.shutdown.clone(),
             pty.exit.clone(),
             pty.output.clone(),
+            pty.process_gate.clone(),
         );
         let io = (io_master, writes, pty.output.clone());
         pty.io_worker = Some(Worker::Group(super::group::start(process, io)?));
@@ -240,6 +253,7 @@ fn spawn_command(
     let child_exit = pty.exit.clone();
     let child_shutdown = pty.shutdown.clone();
     let child_output = pty.output.clone();
+    let process_gate = pty.process_gate.clone();
     let supervisor = thread::Builder::new()
         .name("terminal-engine-pty-supervisor".into())
         .spawn(move || {
@@ -250,6 +264,7 @@ fn spawn_command(
                 child_shutdown,
                 child_exit,
                 child_output,
+                process_gate,
             );
         });
     pty.supervisor = Some(match supervisor {

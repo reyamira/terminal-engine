@@ -5,7 +5,7 @@ use std::{
     io::{self, Read},
     os::fd::{AsFd, BorrowedFd},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -37,6 +37,7 @@ struct Queue {
     closed: bool,
     waker: Option<Waker>,
     wake_pending: bool,
+    generation: u64,
     delivery: Option<u64>,
     account: Account,
 }
@@ -62,6 +63,7 @@ impl Queue {
 
 struct Shared {
     queue: Mutex<Queue>,
+    activity: Condvar,
     capacity: Notification,
     capacity_wake: Mutex<Option<Wake>>,
     applied: AtomicU64,
@@ -88,9 +90,11 @@ impl Output {
                 closed: false,
                 waker: None,
                 wake_pending: false,
+                generation: 0,
                 delivery: None,
                 account: Account::default(),
             }),
+            activity: Condvar::new(),
             capacity: Notification::new()?,
             capacity_wake: Mutex::new(None),
             applied: AtomicU64::new(0),
@@ -190,6 +194,8 @@ impl Output {
     pub(super) fn wake(&self) {
         let waker = {
             let mut queue = self.0.queue.lock().unwrap();
+            queue.generation = queue.generation.wrapping_add(1);
+            self.0.activity.notify_all();
             // Child exit can precede host callback registration, even when a
             // descendant keeps the PTY open without producing any output.
             if queue.waker.is_none() {
@@ -199,6 +205,21 @@ impl Output {
         };
         if let Some(waker) = waker {
             waker();
+        }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.0.queue.lock().unwrap().generation
+    }
+
+    pub(super) fn wait(&self, generation: u64, deadline: Instant) {
+        let mut queue = self.0.queue.lock().unwrap();
+        while queue.generation == generation {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            queue = self.0.activity.wait_timeout(queue, remaining).unwrap().0;
         }
     }
 
@@ -382,6 +403,10 @@ impl Output {
             }
         };
         let read = result.as_ref().copied().unwrap_or(0);
+        if read != 0 {
+            queue.generation = queue.generation.wrapping_add(1);
+            self.0.activity.notify_all();
+        }
         queue.account.release(Kind::Output, (allowed - read) as u64);
         queue.update_pressure();
         let capacity_wake = queue.account.wakes();

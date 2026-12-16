@@ -1,6 +1,6 @@
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
-mod shutdown;
+pub(super) mod shutdown;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
@@ -98,6 +98,7 @@ pub(super) fn supervise(
     shutdown: Arc<Notification>,
     exit: Arc<AtomicI32>,
     output: Output,
+    process_gate: Arc<std::sync::Mutex<bool>>,
 ) {
     let pid = child.id();
     if let Some(monitor) = monitor {
@@ -124,6 +125,10 @@ pub(super) fn supervise(
             break;
         }
     }
+    // Darwin can defer wait completion until the reader drains the slave.
+    // Disable numeric signaling before reaping, but never hold the owner lock
+    // across that wait: shutdown must remain bounded while output is queued.
+    *process_gate.lock().unwrap() = true;
     let termination = crate::termination::ProcessTermination::from_wait(child.wait());
     exit.store(termination.encode(), Ordering::Release);
     output.wake();
@@ -147,6 +152,7 @@ pub(super) struct Process {
     exit: Arc<AtomicI32>,
     output: Output,
     phase: Phase,
+    process_gate: Arc<std::sync::Mutex<bool>>,
 }
 
 #[cfg(feature = "shared-io")]
@@ -158,6 +164,7 @@ impl Process {
         shutdown: Arc<Notification>,
         exit: Arc<AtomicI32>,
         output: Output,
+        process_gate: Arc<std::sync::Mutex<bool>>,
     ) -> Self {
         Self {
             child,
@@ -166,6 +173,7 @@ impl Process {
             shutdown,
             exit,
             output,
+            process_gate,
             phase: Phase::Running,
         }
     }
@@ -215,6 +223,8 @@ impl Process {
         if matches!(self.phase, Phase::Running) && self.monitor.is_some() && !exited {
             return false;
         }
+        let gate = self.process_gate.clone();
+        let _guard = gate.lock().unwrap();
         loop {
             match self.child.try_wait() {
                 Ok(None) => return false,
@@ -251,6 +261,7 @@ impl Drop for Process {
                 Phase::Killing | Phase::Reaped => {}
             }
         }
+        *self.process_gate.lock().unwrap() = true;
         let status = self.child.wait();
         self.finish(status);
     }
