@@ -1,0 +1,283 @@
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+use futures_util::StreamExt;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, Watcher,
+    address_lookup::{DnsAddressLookup, PkarrPublisher, memory::MemoryLookup},
+    endpoint::Builder,
+};
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, watch};
+
+use crate::{Error, Result};
+
+/// Discovery is private by default. Each external service requires its own opt-in.
+/// mDNS advertises the endpoint identity and addresses to the local network.
+/// DNS sends queried identities to system DNS and the configured origin.
+/// The publisher sends signed relay addresses to the configured HTTP(S) server.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Discovery {
+    #[serde(default)]
+    pub mdns: bool,
+    /// Self-hosted DNS origin domain; no built-in public origin is used.
+    #[serde(default)]
+    pub dns: Option<String>,
+    /// Self-hosted pkarr publication URL; IP addresses are not published.
+    #[serde(default)]
+    pub publisher: Option<String>,
+    #[serde(skip)]
+    state: Arc<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    memory: MemoryLookup,
+    remembered: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
+    local: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
+    events: broadcast::Sender<Event>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            memory: MemoryLookup::new(),
+            remembered: Mutex::default(),
+            local: Mutex::default(),
+            events: broadcast::channel(64).0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Remembered { addr: EndpointAddr },
+    Forgotten { id: EndpointId },
+    Discovered { addr: EndpointAddr },
+    Expired { id: EndpointId },
+}
+
+impl Discovery {
+    /// Replace a private route. Clones and already-bound endpoints share it.
+    pub fn remember(&self, addr: EndpointAddr) {
+        let mut remembered = self
+            .state
+            .remembered
+            .lock()
+            .expect("discovery state poisoned");
+        self.state.memory.set_endpoint_info(addr.clone());
+        remembered.insert(addr.id, addr.clone());
+        let _ = self.state.events.send(Event::Remembered { addr });
+    }
+
+    /// Remove the private lookup entry, not an authorization grant or live route.
+    pub fn forget(&self, id: EndpointId) {
+        let mut remembered = self
+            .state
+            .remembered
+            .lock()
+            .expect("discovery state poisoned");
+        self.state.memory.remove_endpoint_info(id);
+        remembered.remove(&id);
+        let _ = self.state.events.send(Event::Forgotten { id });
+    }
+
+    /// Local mDNS results and remembered routes; neither implies authorization.
+    pub fn discovered(&self) -> Vec<EndpointAddr> {
+        let mut addresses = self
+            .state
+            .local
+            .lock()
+            .expect("discovery state poisoned")
+            .clone();
+        addresses.extend(
+            self.state
+                .remembered
+                .lock()
+                .expect("discovery state poisoned")
+                .iter()
+                .map(|(id, addr)| (*id, addr.clone())),
+        );
+        addresses.into_values().collect()
+    }
+
+    /// Subscribe before calling discovered(). On lag, read discovered() again.
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.state.events.subscribe()
+    }
+
+    pub(crate) async fn configure(&self, mut builder: Builder, id: EndpointId) -> Result<Builder> {
+        builder = builder.address_lookup(self.state.memory.clone());
+        if let Some(origin) = &self.dns {
+            // Accept a DNS name, not a URL, search path, or empty implicit default.
+            let domain = origin.strip_suffix('.').unwrap_or(origin);
+            if domain.len() > 253
+                || domain.is_empty()
+                || domain.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            {
+                return Err(Error::Invalid(
+                    "discovery DNS origin must be a domain name".into(),
+                ));
+            }
+            builder = builder.address_lookup(DnsAddressLookup::builder(domain.to_owned()));
+        }
+        if let Some(url) = &self.publisher {
+            let url = url
+                .parse::<iroh::RelayUrl>()
+                .map_err(|error| Error::Invalid(format!("invalid discovery publisher: {error}")))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(Error::Invalid(
+                    "discovery publisher must be an HTTP(S) URL without credentials or fragment"
+                        .into(),
+                ));
+            }
+            builder = builder.address_lookup(PkarrPublisher::builder(url.into()));
+        }
+        if self.mdns {
+            let lookup = MdnsAddressLookup::builder()
+                .service_name("terminal-engine")
+                .build(id)
+                .map_err(|error| Error::Disconnected(error.to_string()))?;
+            let mut events = lookup.subscribe().await;
+            let state = Arc::downgrade(&self.state);
+            tokio::spawn(async move {
+                while let Some(event) = events.next().await {
+                    let Some(state) = state.upgrade() else { return };
+                    match event {
+                        DiscoveryEvent::Discovered { endpoint_info, .. } => {
+                            let addr = endpoint_info.to_endpoint_addr();
+                            state
+                                .local
+                                .lock()
+                                .expect("discovery state poisoned")
+                                .insert(addr.id, addr.clone());
+                            let _ = state.events.send(Event::Discovered { addr });
+                        }
+                        DiscoveryEvent::Expired { endpoint_id } => {
+                            state
+                                .local
+                                .lock()
+                                .expect("discovery state poisoned")
+                                .remove(&endpoint_id);
+                            let _ = state.events.send(Event::Expired { id: endpoint_id });
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            builder = builder.address_lookup(lookup);
+        }
+        Ok(builder)
+    }
+}
+
+/// Local diagnostics only. This does not open a metrics listener or send data.
+pub fn diagnostics(endpoint: &Endpoint) -> Value {
+    json!({
+        "id": endpoint.id(),
+        "address": endpoint.addr(),
+        "closed": endpoint.is_closed(),
+        "lookup_services": endpoint.address_lookup().map(|services| services.len()).unwrap_or(0),
+        "metrics": endpoint.metrics(),
+    })
+}
+
+/// Watch local address/relay changes without polling. Drop the receiver to stop.
+/// Call diagnostics() after a notification for the latest counters.
+pub fn subscribe(endpoint: &Endpoint) -> watch::Receiver<Value> {
+    let mut addresses = endpoint.watch_addr();
+    let (sender, receiver) = watch::channel(diagnostics(endpoint));
+    let endpoint = endpoint.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = sender.closed() => return,
+                _ = endpoint.closed() => {
+                    sender.send_replace(diagnostics(&endpoint));
+                    return;
+                }
+                update = addresses.updated() => {
+                    if update.is_err() { return; }
+                    sender.send_replace(diagnostics(&endpoint));
+                }
+            }
+        }
+    });
+    receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    #[test]
+    fn remembered_routes_replace_and_retract_across_clones() {
+        let discovery = Discovery::default();
+        let clone = discovery.clone();
+        let id = SecretKey::generate().public();
+        let first = EndpointAddr::from(id).with_ip_addr("127.0.0.1:1234".parse().unwrap());
+        let second = EndpointAddr::from(id).with_ip_addr("127.0.0.1:5678".parse().unwrap());
+        let mut events = clone.subscribe();
+        discovery.remember(first);
+        discovery.remember(second.clone());
+        assert_eq!(
+            clone
+                .state
+                .memory
+                .get_endpoint_info(id)
+                .unwrap()
+                .into_endpoint_addr(),
+            second
+        );
+        assert_eq!(clone.discovered(), vec![second]);
+        clone.forget(id);
+        assert!(discovery.state.memory.get_endpoint_info(id).is_none());
+        assert!(discovery.discovered().is_empty());
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::Remembered { .. }
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::Remembered { .. }
+        ));
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::Forgotten { id: forgotten } if forgotten == id)
+        );
+    }
+
+    #[test]
+    fn serialized_config_never_exports_private_contacts() {
+        let discovery: Discovery = serde_json::from_str("{}").unwrap();
+        let id = SecretKey::generate().public();
+        discovery.remember(EndpointAddr::from(id));
+        let encoded = serde_json::to_value(&discovery).unwrap();
+        assert_eq!(
+            encoded,
+            json!({ "mdns": false, "dns": null, "publisher": null })
+        );
+        let restored: Discovery = serde_json::from_value(encoded).unwrap();
+        assert!(restored.discovered().is_empty());
+        assert!(serde_json::from_str::<Discovery>(r#"{"public_defaults":true}"#).is_err());
+    }
+}

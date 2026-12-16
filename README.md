@@ -179,9 +179,10 @@ neither SSH nor a hosted networking account. A client can leave and reattach
 while the host stays alive. Stopping the host ends its PTYs. A saved checkpoint
 restores terminal state for replay, not a running process.
 
-**Pair only trusted machines.** Every allowed peer can read every hosted
-session, including live output and scrollback. A writer can run commands as
-the host user. Use separate hosts for separate trust groups. Verify endpoint
+**Pair only trusted machines.** A `serve` configuration gives each allowed
+peer every hosted session, including live output and scrollback. The optional
+device service below supports narrower grants. A writer can run commands as
+the host user. Verify endpoint
 IDs through a trusted channel before exchanging address files. A full sync
 restores a native checkpoint and requires compatible native builds.
 
@@ -243,6 +244,115 @@ even after eviction. The receipt records PTY delivery, not child consumption.
 
 Run `cargo run --release -p terminal-engine-remote --example remote_perf`
 for a local QUIC echo and reconnect measurement. It does not measure WAN latency.
+
+For resumable exports in Rust, call `Client::artifact_export` on an attached
+session with history permission. Save the manifest. Call `download_artifact`
+with that manifest and a private, readable and writable partial file. After
+reconnection, reuse both. The client checks existing ranges and verifies
+the final BLAKE3 digest. The host can evict exports and loses them on restart.
+Set `"recording":true` on the machine hosting the PTY to enable recording
+exports. This setting is independent of command
+history. The first recording export seals capture without stopping the PTY.
+Even without raw input capture, echoed secrets can appear in recorded output.
+
+### Shared device service (optional, Unix)
+
+Build `cargo build --release -p terminal-engine-remote --features device`.
+Use `terminal-engine-device` from the release directory. Each machine runs one
+service. A service can host PTYs, connect to other hosts, or do both. The two
+roles are independent: adding a host never authorizes it to connect back.
+
+On the host, save `{"commands":[["/bin/sh"]],"history":true}` in `host.json`.
+Keep configuration, app credentials and backups outside the private state directory.
+Run these commands with a new directory name. The parent directory must exist.
+
+```sh
+terminal-engine-device init host-state
+terminal-engine-device serve host-state host.json
+```
+
+On a client machine:
+
+```sh
+terminal-engine-device init client-state
+terminal-engine-device serve client-state
+```
+
+In another terminal on each machine, open `terminal-engine-device panel DIR`
+with the corresponding state directory. Use `invite` on the host. Enter `redeem`
+on the client and paste the ticket privately. For interactive approval, compare
+the client's public ID with `pending` on the host before `approve ID`.
+An automatic ticket authorizes its first redeemer without another prompt.
+Treat it as a password. Do not place it in shell arguments or logs.
+
+Use `sessions` and `share SESSION_UUID` for temporary access to one session.
+The invitation expires within five minutes. The access deadline starts at
+creation, not redemption. The host sends a plain visible screen without
+scrollback, command history, file access or recording exports. This does not
+hide secrets on the screen. Write access still grants the shell's authority.
+`active` lists inbound connections. `disconnect UUID` ends one connection;
+`revoke device ID` also prevents ordinary reconnection. `forget ID` only
+removes an outbound contact. `diagnostics` shows local counters.
+
+#### Authorize applications
+
+Run `terminal-engine-device app-key app.key` as the application user.
+Enter `grant app PUBLIC_ID` in the client panel. Give the app only the
+service's public loopback address (the JSON line printed by `serve`) and
+its own key. Save the address as `endpoint.json` and refresh it after restart.
+
+```sh
+echo '{"op":"hosts"}' | terminal-engine-device app endpoint.json app.key
+echo '{"op":"status"}' | terminal-engine-device control client-state
+```
+
+Both commands read one JSON object per line. The owner can use all
+`device::Control` operations. Apps can use `hosts` and `remote`, for example
+`{"op":"remote","host":"HOST_ID","session":null,"request":"list"}`.
+Supply the session UUID for session operations. Use `claim` before input
+and `release` when finished. In Rust, use `device::DeviceClient` for apps
+and `device::control` for the owner. Address discovery is not authorization.
+
+An app identity proves possession of its key, not the name of the executable.
+Use a separate OS account or sandbox for the service if apps are untrusted.
+Never give apps access to `owner.key`, `device.key` or the registry. File
+permissions alone cannot isolate processes running as the same user.
+
+Stop the service before `backup DIR NEW_BACKUP`, `rotate DIR NEW_BACKUP` or
+`recover DIR BACKUP`. These are `terminal-engine-device` subcommands.
+Protect backups as private keys. Rotation changes the public identity;
+revoke the old ID and approve the new one on other hosts. Recovery restores
+device identity and contacts, not old approvals or invitations. Reapprove
+apps and clients. Restarting the host does not restore running processes.
+
+#### Optional private infrastructure
+
+The `serve` JSON accepts `relays` and `files` as above. Discovery defaults
+to a private in-memory directory. Set `discovery.mdns` to `true` only on
+trusted LANs. Set `discovery.dns` to your DNS origin and `discovery.publisher`
+to your own pkarr URL for signed relay publication. No public lookup is required.
+Use `discover` to inspect addresses; `remember` saves a verified host.
+
+`terminal-engine-device relay relay.json` runs a separate TLS relay. Set
+`enabled` to true, `http_bind` and `https_bind` to socket addresses, and
+`certificate` and `private_key` to PEM paths. Set `approved` to an array of
+allowed endpoint IDs. Restart after editing the list. Relay permission does
+not grant terminal access.
+
+For Tailscale or Headscale, opt in with `tailnet.enabled` and the absolute
+`tailnet.socket` path to the trusted Tailscale LocalAPI. Use `tailnet` in
+the panel to query peers. `join_tailnet` accepts a `contact` with `name`
+and `addr`. The host checks the direct tailnet path, device identity and
+an application capability containing `{"endpoint":"DEVICE_ID","grant":{"access":{},"expires":UNIX_SECONDS}}`.
+The default capability is `https://terminal-engine.dev/cap/device`. Configure
+`max_access`, `max_session` and `max_ttl_secs` under `tailnet` on the host.
+An imported grant lasts at most five minutes. External policy changes do
+not cancel an issued grant immediately. Revoke it locally for immediate removal.
+
+For isolated Linux outage and NAT migration checks, run
+`cargo run --release --manifest-path scripts/patchbay/Cargo.toml -- --require`.
+This needs unprivileged user namespaces, `nft`, `tc`, netem and devpts.
+Exit 77 means the platform cannot run the lab.
 
 ### Resource budgets
 

@@ -19,6 +19,24 @@ const REQUEST_FRAME: usize = 128 * 1024;
 const BIND_DEADLINE: Duration = Duration::from_secs(3);
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
+// A lost close packet must not leave a stale writer until the QUIC idle timeout.
+// This proof identifies one exact predecessor, never another tab on the same device.
+pub(crate) type Binding = [u8; 32];
+
+pub(crate) fn binding(conn: &Connection) -> Result<Binding> {
+    let mut proof = [0; 32];
+    conn.export_keying_material(&mut proof, b"EXPORTER-terminal-engine-replace-v1", b"")
+        .map_err(|_| Error::Invalid("connection binding unavailable".into()))?;
+    Ok(proof)
+}
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Opening {
+    Replace { predecessor: Binding },
+    Command(crate::Request),
+}
+
 /// Endpoint identity and explicitly selected, self-hosted relay servers.
 ///
 /// An empty relay list enables direct connections only. No address publication,
@@ -40,8 +58,24 @@ impl Network {
     }
 
     pub async fn bind(self) -> Result<Endpoint> {
+        Self::finish_bind(self.builder(false)).await
+    }
+
+    /// Enable private device lookup and the pairing protocol explicitly.
+    #[cfg(feature = "device")]
+    pub async fn bind_device(
+        self,
+        config: &crate::device::discovery::Discovery,
+    ) -> Result<Endpoint> {
+        let id = self.secret.public();
+        let builder = config.configure(self.builder(true), id).await?;
+        Self::finish_bind(builder).await
+    }
+
+    fn builder(self, device: bool) -> iroh::endpoint::Builder {
         let policy = RelayPolicy {
             relays: self.relays.iter().cloned().collect(),
+            device,
         };
         let relay_mode = if self.relays.is_empty() {
             RelayMode::Disabled
@@ -56,18 +90,24 @@ impl Network {
             .with_system_defaults()
             .disable_fallback()
             .build();
-        let endpoint = Endpoint::builder(presets::Minimal)
+        let mut alpns = vec![ALPN.to_vec()];
+        #[cfg(feature = "device")]
+        if device {
+            alpns.push(crate::device::PAIR_ALPN.to_vec());
+        }
+        Endpoint::builder(presets::Minimal)
             .secret_key(self.secret)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(std::mem::take(&mut alpns))
             .relay_mode(relay_mode)
             .clear_address_lookup()
             .dns_resolver(dns)
             .portmapper_config(PortmapperConfig::Disabled)
             .net_report_config(reports)
             .hooks(policy)
-            .bind()
-            .await
-            .map_err(disconnected)?;
+    }
+
+    async fn finish_bind(builder: iroh::endpoint::Builder) -> Result<Endpoint> {
+        let endpoint = builder.bind().await.map_err(disconnected)?;
 
         // Do not await online(): it waits forever in direct mode or when all
         // configured relays are unavailable. Wait only for local bind results.
@@ -98,6 +138,7 @@ impl Network {
 #[derive(Debug)]
 struct RelayPolicy {
     relays: BTreeSet<RelayUrl>,
+    device: bool,
 }
 
 impl EndpointHooks for RelayPolicy {
@@ -106,8 +147,11 @@ impl EndpointHooks for RelayPolicy {
         addr: &'a EndpointAddr,
         alpn: &'a [u8],
     ) -> BeforeConnectOutcome {
-        let permitted = !addr.is_empty()
-            && alpn == ALPN
+        let protocol = alpn == ALPN;
+        #[cfg(feature = "device")]
+        let protocol = protocol || (self.device && alpn == crate::device::PAIR_ALPN);
+        let permitted = (!addr.is_empty() || self.device)
+            && protocol
             && addr.addrs.iter().all(|addr| match addr {
                 TransportAddr::Ip(_) => true,
                 TransportAddr::Relay(url) => self.relays.contains(url),
@@ -122,7 +166,16 @@ impl EndpointHooks for RelayPolicy {
 }
 
 pub(crate) async fn dial(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Connection> {
-    if addr.is_empty() {
+    dial_on(endpoint, addr, false).await
+}
+
+#[cfg(feature = "device")]
+pub(crate) async fn dial_device(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Connection> {
+    dial_on(endpoint, addr, true).await
+}
+
+async fn dial_on(endpoint: &Endpoint, addr: EndpointAddr, device: bool) -> Result<Connection> {
+    if addr.is_empty() && !device {
         return Err(Error::Invalid(
             "an explicit direct address or relay is required".into(),
         ));
@@ -142,6 +195,20 @@ pub(crate) async fn accept(incoming: Incoming) -> Result<Connection> {
     if connection.alpn() != ALPN {
         connection.close(1u32.into(), b"unsupported protocol");
         return Err(Error::Invalid("unsupported remote protocol".into()));
+    }
+    Ok(connection)
+}
+
+/// Complete an authenticated handshake before dispatching the device ALPN.
+#[cfg(feature = "device")]
+pub(crate) async fn accept_device(incoming: Incoming) -> Result<Connection> {
+    let connection = tokio::time::timeout(HANDSHAKE_DEADLINE, incoming)
+        .await
+        .map_err(|_| Error::Disconnected("connection handshake timed out".into()))?
+        .map_err(disconnected)?;
+    if connection.alpn() != ALPN && connection.alpn() != crate::device::PAIR_ALPN {
+        connection.close(1u32.into(), b"unsupported protocol");
+        return Err(Error::Invalid("unsupported device protocol".into()));
     }
     Ok(connection)
 }

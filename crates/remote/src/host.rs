@@ -1,6 +1,8 @@
+mod artifacts;
 mod journal;
 #[cfg(test)]
 mod tests;
+mod visible;
 
 use crate::{
     Access, Change, Cursor, EndpointId, Error, History, HistoryEntry, InputStatus, MAX_INPUT,
@@ -82,12 +84,24 @@ struct HostOwner {
     // Only recent receipt evidence is retained. Never retain raw keystrokes.
     ledger: LruCache<InputKey, InputRecord>,
     fingerprint_key: [u8; 32],
+    artifacts: artifacts::Store,
+    recordings: HashMap<SessionId, artifacts::RecordingExport>,
     controls: Arc<Mutex<Vec<Disconnect>>>,
     changed: watch::Sender<()>,
 }
 
 impl Host {
     pub fn new(launches: Vec<Launch>) -> Result<Self> {
+        Self::new_inner(launches, false)
+    }
+
+    /// Opt in to bounded output recordings for all launched sessions.
+    /// Output can contain echoed secrets. This never captures raw input.
+    pub fn with_recording(launches: Vec<Launch>) -> Result<Self> {
+        Self::new_inner(launches, true)
+    }
+
+    fn new_inner(launches: Vec<Launch>, recording: bool) -> Result<Self> {
         let controls = Arc::new(Mutex::new(Vec::new()));
         let (changed, _) = watch::channel(());
         let owner_controls = controls.clone();
@@ -100,6 +114,8 @@ impl Host {
                 cells: HashMap::new(),
                 ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
                 fingerprint_key: crate::SecretKey::generate().to_bytes(),
+                artifacts: artifacts::Store::default(),
+                recordings: HashMap::new(),
                 controls: owner_controls,
                 changed: owner_changed,
             };
@@ -115,6 +131,15 @@ impl Host {
                         if let Some(mut options) = launch.history {
                             options.max_output_bytes = options.max_output_bytes.min(1024 * 1024);
                             session.start_document(options)?;
+                        }
+                        if recording {
+                            session.start_recording_with_limits(
+                                terminal_engine::recording::Options::default(),
+                                terminal_engine::recording::RetentionLimits {
+                                    max_events: 16384,
+                                    max_heap_bytes: 8 * 1024 * 1024,
+                                },
+                            )?;
                         }
                         session.start_stream(
                             stream::Options::default(),
@@ -149,14 +174,25 @@ impl Host {
         access: Access,
         request: Request,
     ) -> Result<Response> {
-        if let Request::Watch { since } = request {
+        let visible_only = matches!(&request, Request::View { .. } | Request::ViewWatch { .. });
+        if let Request::Watch { since } | Request::ViewWatch { since } = request {
             // Subscribe before checking owner state. A watch owns no pending owner request.
             let mut changed = self.changed.subscribe();
             let mut expected = None;
             loop {
                 changed.borrow_and_update();
                 match self
-                    .ask(connection, peer, access, Request::Watch { since }, expected)
+                    .ask(
+                        connection,
+                        peer,
+                        access,
+                        if visible_only {
+                            Request::ViewWatch { since }
+                        } else {
+                            Request::Watch { since }
+                        },
+                        expected,
+                    )
                     .await?
                 {
                     Reply::Response(response) => return Ok(response),
@@ -295,6 +331,10 @@ impl HostOwner {
         }
         let handle = self.attached(connection)?;
         let session = handle.session_id();
+        let visible_only = matches!(
+            &call.request,
+            Request::View { .. } | Request::ViewWatch { .. }
+        );
         let response = match &mut call.request {
             Request::Claim => {
                 if !call.access.write {
@@ -314,8 +354,14 @@ impl HostOwner {
                 }
                 Response::Ok
             }
-            Request::Sync { since } => Response::Update(self.sync(session, *since)?),
-            Request::Watch { since } => {
+            Request::Sync { since } | Request::View { since } => {
+                Response::Update(if visible_only {
+                    self.visible_sync(session)?
+                } else {
+                    self.sync(session, *since)?
+                })
+            }
+            Request::Watch { since } | Request::ViewWatch { since } => {
                 if call.expected.is_some_and(|expected| expected != handle) {
                     return Err(invalid("attachment changed during watch"));
                 }
@@ -324,7 +370,11 @@ impl HostOwner {
                     return Ok(Reply::Pending(handle));
                 }
                 drop(journal);
-                Response::Update(self.sync(session, Some(*since))?)
+                Response::Update(if visible_only {
+                    self.visible_sync(session)?
+                } else {
+                    self.sync(session, Some(*since))?
+                })
             }
             Request::Input { id, bytes } => {
                 if !call.access.write {
@@ -391,6 +441,18 @@ impl HostOwner {
                     return Err(Error::Denied);
                 }
                 Response::Checkpoint(self.checkpoint(session)?)
+            }
+            Request::Export { kind } => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                Response::Export(self.export(session, *kind)?)
+            }
+            Request::Artifact { id, offset } => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                Response::Artifact(self.artifacts.range(session, *id, *offset)?)
             }
             _ => unreachable!("handled above"),
         };

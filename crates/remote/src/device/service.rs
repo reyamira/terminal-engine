@@ -1,0 +1,216 @@
+use super::{
+    broker::Broker,
+    discovery::Discovery,
+    registry::Registry,
+    rpc,
+    runtime::{Routes, Runtime},
+    tailnet::Tailnet,
+};
+use crate::{
+    Capture, EndpointAddr, EndpointId, Error, Files, Host, Network, RelayUrl, Result, SecretKey,
+    Server, read_key,
+};
+use iroh::Endpoint;
+use serde::Deserialize;
+use std::{
+    fs::File,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex, Notify, RwLock, mpsc},
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+
+/// No public discovery, tailnet access, file sharing, or processes by default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub commands: Vec<Vec<String>>,
+    pub history: bool,
+    pub recording: bool,
+    pub files: Option<FileRoot>,
+    pub relays: Vec<RelayUrl>,
+    pub discovery: Discovery,
+    pub tailnet: Option<Tailnet>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRoot {
+    pub root: PathBuf,
+    pub max_bytes: u64,
+}
+
+/// All offline changes and the daemon must lock the same sibling, even during key rotation.
+pub fn lock(dir: &Path) -> Result<File> {
+    let mut name = dir
+        .file_name()
+        .ok_or_else(|| Error::Invalid("expected a named state directory".into()))?
+        .to_owned();
+    name.push(".lock");
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(dir.with_file_name(name))?;
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => Error::Busy,
+        std::fs::TryLockError::Error(e) => Error::Io(e),
+    })?;
+    Ok(file)
+}
+
+pub struct Device {
+    id: EndpointId,
+    local: EndpointAddr,
+    stop: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+impl Device {
+    pub async fn start(dir: &Path, config: Config) -> Result<Self> {
+        let guard = lock(dir)?;
+        let registry = Arc::new(Registry::open(dir)?);
+        let secret = read_key(&dir.join("device.key"))?;
+        let owner = read_key(&dir.join("owner.key"))?.public();
+        if owner == secret.public() {
+            return Err(Error::Invalid("use a distinct owner identity".into()));
+        }
+        let host = Host::from_commands(
+            &config.commands,
+            Capture {
+                history: config.history,
+                recording: config.recording,
+            },
+        )?;
+        let files = config
+            .files
+            .map(|share| Files::new(share.root, share.max_bytes))
+            .transpose()?;
+        let routes = RwLock::new(Routes::load(&registry, &config.discovery));
+        let network = Network {
+            secret,
+            relays: config.relays.clone(),
+        };
+        let endpoint = network.bind_device(&config.discovery).await?;
+        let id = endpoint.id();
+        let loopback = rpc::loopback(SecretKey::generate()).await?;
+        let socket = loopback
+            .bound_sockets()
+            .into_iter()
+            .find(|s| s.ip().is_loopback())
+            .ok_or_else(|| Error::Disconnected("no loopback address".into()))?;
+        let local = EndpointAddr::from(loopback.id()).with_ip_addr(socket);
+        let (tx, rx) = mpsc::channel(8);
+        let grants = registry
+            .snapshot()
+            .devices
+            .into_iter()
+            .filter(|(_, i)| i.grant.valid())
+            .map(|(id, i)| (id, i.grant))
+            .collect();
+        let server = Server::on_endpoint(endpoint.clone(), host, grants, files, tx);
+        let stop = CancellationToken::new();
+        let runtime = Runtime {
+            server,
+            owner,
+            broker: Broker::new(endpoint.clone()),
+            endpoint,
+            relay_urls: config.relays,
+            discovery: config.discovery,
+            tailnet: config.tailnet,
+            registry,
+            stop: stop.clone(),
+            updates: Mutex::new(()),
+            routes,
+            changed: Notify::new(),
+        };
+        let path = dir.join("control.json");
+        let mut out = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut out, &local).map_err(|e| Error::Invalid(e.to_string()))?;
+        out.flush()?;
+        out.persist(&path).map_err(|e| e.error)?;
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            run(runtime, loopback, rx).await;
+            let _ = std::fs::remove_file(path);
+        });
+        Ok(Self {
+            id,
+            local,
+            stop,
+            task: Some(task),
+        })
+    }
+    pub fn id(&self) -> EndpointId {
+        self.id
+    }
+    /// Public local endpoint to distribute to approved apps. Contains no keys or grants.
+    pub fn local_addr(&self) -> &EndpointAddr {
+        &self.local
+    }
+    pub async fn stopped(&self) {
+        self.stop.cancelled().await;
+    }
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.stop.cancel();
+        if let Some(task) = self.task.take() {
+            task.await.map_err(|e| Error::Disconnected(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+async fn run(
+    service: Runtime,
+    local: Endpoint,
+    mut pairs: mpsc::Receiver<iroh::endpoint::Connection>,
+) {
+    let service = Arc::new(service);
+    let _cancel_on_exit = service.stop.clone().drop_guard();
+    let mut requests = JoinSet::new();
+    let mut enrollments = JoinSet::new();
+    let expiry = service.clone();
+    requests.spawn(async move { expiry.expire_apps().await });
+    loop {
+        tokio::select! {
+            biased;
+            _=service.stop.cancelled()=>break,
+            Some(done)=requests.join_next(), if !requests.is_empty()=>if done.is_err(){break},
+            Some(done)=enrollments.join_next(), if !enrollments.is_empty()=>if done.is_err(){break},
+            incoming=local.accept()=>{
+                let Some(incoming)=incoming else{break};
+                if requests.len()>=65 {incoming.refuse();continue;}
+                let state=service.clone();
+                requests.spawn(async move{
+                    if let Ok(Ok(conn))=timeout(Duration::from_secs(5),incoming).await {rpc::local(&state,conn).await;}
+                });
+            }
+            conn=pairs.recv(),if enrollments.len()<8=>{
+                let Some(conn)=conn else{break};
+                let state=service.clone();
+                enrollments.spawn(async move{rpc::incoming(&state,conn).await;});
+            }
+        }
+    }
+    service.stop.cancel();
+    pairs.close();
+    local.close().await;
+    while requests.join_next().await.is_some() {}
+    while enrollments.join_next().await.is_some() {}
+    let service = Arc::into_inner(service).expect("all request owners joined");
+    service.broker.shutdown().await;
+    service.server.shutdown().await;
+}

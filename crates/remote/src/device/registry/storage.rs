@@ -1,0 +1,311 @@
+use super::{State, VERSION};
+use crate::{EndpointId, Error, Result, SecretKey, read_key};
+use rustix::fs::{Mode, OFlags, open};
+use serde::Serialize;
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Read, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+use tempfile::{NamedTempFile, TempDir};
+
+const STATE: &str = "registry.json";
+const MAX_STATE: u64 = 16 * 1024 * 1024;
+
+fn invalid(message: &str) -> Error {
+    Error::Invalid(message.into())
+}
+
+fn private_directory(dir: &Path) -> Result<File> {
+    let fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let file = File::from(fd);
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        return Err(invalid("device directory must be private (mode 0700)"));
+    }
+    Ok(file)
+}
+
+fn private_file(path: &Path) -> Result<File> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let file = File::from(fd);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 || metadata.nlink() != 1 {
+        return Err(invalid(
+            "registry files must be private regular files without hard links",
+        ));
+    }
+    Ok(file)
+}
+
+fn key(dir: &Path, name: &str) -> Result<SecretKey> {
+    // In addition to read_key's checks, reject hard links to secret material.
+    private_file(&dir.join(name))?;
+    read_key(&dir.join(name))
+}
+
+pub(super) fn load(dir: &Path) -> Result<State> {
+    private_directory(dir)?;
+    let file = private_file(&dir.join(STATE))?;
+    if file.metadata()?.len() > MAX_STATE {
+        return Err(invalid("device registry exceeds its size limit"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STATE {
+        return Err(invalid("device registry exceeds its size limit"));
+    }
+    let state: State = serde_json::from_slice(&bytes)
+        .map_err(|err| Error::Invalid(format!("invalid device registry: {err}")))?;
+    state.validate()?;
+    if key(dir, "device.key")?.public() != state.device
+        || key(dir, "owner.key")?.public() != state.owner
+    {
+        return Err(invalid("device registry does not match its key files"));
+    }
+    Ok(state)
+}
+
+pub(super) fn save(dir: &Path, state: &State) -> Result<()> {
+    let directory = private_directory(dir)?;
+    let mut temporary = NamedTempFile::new_in(dir)?;
+    serialize(temporary.as_file_mut(), state)?;
+    temporary
+        .persist(dir.join(STATE))
+        .map_err(|err| Error::Io(err.error))?;
+    directory
+        .sync_all()
+        .map_err(|err| Error::Uncertain(format!("device registry commit: {err}")))?;
+    Ok(())
+}
+
+fn parent(path: &Path) -> Result<&Path> {
+    if path.file_name().is_none() {
+        return Err(invalid("device path must name a directory"));
+    }
+    Ok(path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new(".")))
+}
+
+fn stage(destination: &Path) -> Result<TempDir> {
+    let directory = tempfile::Builder::new()
+        .prefix(".device-")
+        .tempdir_in(parent(destination)?)?;
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(directory)
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut output = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    output.write_all(bytes)?;
+    output.sync_all()?;
+    Ok(())
+}
+
+fn populate(directory: &Path, device: &SecretKey, owner: &SecretKey, state: &State) -> Result<()> {
+    write_file(&directory.join("device.key"), &device.to_bytes())?;
+    write_file(&directory.join("owner.key"), &owner.to_bytes())?;
+    // Writing a new directory needs no replacement transaction.
+    write_json(&directory.join(STATE), state)?;
+    private_directory(directory)?.sync_all()?;
+    Ok(())
+}
+
+fn serialize(output: &mut File, state: &impl Serialize) -> Result<()> {
+    {
+        let mut writer = BufWriter::new(&mut *output);
+        serde_json::to_writer(&mut writer, state)
+            .map_err(|err| Error::Io(std::io::Error::other(err)))?;
+        writer.flush()?;
+    }
+    if output.metadata()?.len() > MAX_STATE {
+        return Err(invalid("device registry exceeds its size limit"));
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+fn write_json(path: &Path, state: &impl Serialize) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut output = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    serialize(&mut output, state)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn rename(source: &Path, destination: &Path, replace: bool) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let flags = if replace {
+        RenameFlags::EXCHANGE
+    } else {
+        RenameFlags::NOREPLACE
+    };
+    renameat_with(CWD, source, CWD, destination, flags).map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn rename(source: &Path, destination: &Path, replace: bool) -> Result<()> {
+    // Never degrade an all-or-nothing key change to sequential file writes.
+    let _ = (source, destination, replace);
+    Err(invalid(
+        "atomic offline registry publication requires renameat2 or renameatx_np",
+    ))
+}
+
+fn publish(temporary: TempDir, destination: &Path, replace: bool) -> Result<()> {
+    let parent = File::open(parent(destination)?)?;
+    rename(temporary.path(), destination, replace)?;
+    parent
+        .sync_all()
+        .map_err(|err| Error::Uncertain(format!("device directory commit: {err}")))?;
+    // After EXCHANGE the temporary path contains the old directory. Its private
+    // contents are removed only after the replacement name is durable.
+    if replace {
+        temporary
+            .close()
+            .map_err(|err| Error::Uncertain(format!("old device directory cleanup: {err}")))?;
+        parent
+            .sync_all()
+            .map_err(|err| Error::Uncertain(format!("device directory cleanup commit: {err}")))?;
+    } else {
+        let _ = temporary.keep();
+    }
+    Ok(())
+}
+
+fn fresh_owner(device: &SecretKey) -> SecretKey {
+    loop {
+        let owner = SecretKey::generate();
+        if owner.public() != device.public() {
+            return owner;
+        }
+    }
+}
+
+pub(super) fn initialize(dir: &Path) -> Result<()> {
+    let temporary = stage(dir)?;
+    let device = SecretKey::generate();
+    let owner = fresh_owner(&device);
+    let state = State::new(device.public(), owner.public());
+    populate(temporary.path(), &device, &owner, &state)?;
+    publish(temporary, dir, false)
+}
+
+fn separate_paths(dir: &Path, backup: &Path) -> Result<()> {
+    let original = fs::canonicalize(dir)?;
+    let parent = fs::canonicalize(parent(backup)?)?;
+    // A nested backup could disappear with the old directory during rotation.
+    if parent.starts_with(&original) {
+        return Err(invalid("backup must be outside the device directory"));
+    }
+    let target = parent.join(
+        backup
+            .file_name()
+            .ok_or_else(|| invalid("backup path must name a directory"))?,
+    );
+    if target == original {
+        return Err(invalid("backup must differ from the device directory"));
+    }
+    Ok(())
+}
+
+pub(super) fn backup(dir: &Path, destination: &Path) -> Result<()> {
+    separate_paths(dir, destination)?;
+    let state = load(dir)?;
+    let device = key(dir, "device.key")?;
+    let owner = key(dir, "owner.key")?;
+    let temporary = stage(destination)?;
+    populate(temporary.path(), &device, &owner, &state)?;
+    publish(temporary, destination, false)
+}
+
+fn replaceable(dir: &Path) -> Result<()> {
+    private_directory(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !["device.key", "owner.key", STATE, "control.json"]
+            .iter()
+            .any(|name| entry.file_name() == std::ffi::OsStr::new(name))
+        {
+            return Err(invalid(
+                "device directory contains unrelated files; refusing replacement",
+            ));
+        }
+        private_file(&entry.path())?;
+    }
+    Ok(())
+}
+
+pub(super) fn rotate(dir: &Path, destination: &Path) -> Result<EndpointId> {
+    let mut state = load(dir)?;
+    replaceable(dir)?;
+    backup(dir, destination)?;
+    let device = SecretKey::generate();
+    let owner = fresh_owner(&device);
+    state.device = device.public();
+    state.owner = owner.public();
+    state.invitations.clear();
+    state.snapshot.pending.clear();
+    state.validate()?;
+    let temporary = stage(dir)?;
+    populate(temporary.path(), &device, &owner, &state)?;
+    publish(temporary, dir, true)?;
+    Ok(device.public())
+}
+
+pub(super) fn recover(dir: &Path, backup: &Path) -> Result<EndpointId> {
+    // Validate both paths before replacing anything. A missing target is allowed
+    // for disaster recovery; an existing unsafe target is not silently repaired.
+    let existing = match fs::symlink_metadata(dir) {
+        Ok(_) => {
+            replaceable(dir)?;
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    let state = load(backup)?;
+    let canonical_backup = fs::canonicalize(backup)?;
+    let target: PathBuf = fs::canonicalize(parent(dir)?)?.join(
+        dir.file_name()
+            .ok_or_else(|| invalid("device path must name a directory"))?,
+    );
+    if canonical_backup.starts_with(&target) || target.starts_with(&canonical_backup) {
+        return Err(invalid(
+            "recovery source and destination must be separate directories",
+        ));
+    }
+    let device = key(backup, "device.key")?;
+    let owner = fresh_owner(&device);
+    let mut restored = State::new(device.public(), owner.public());
+    restored.version = VERSION;
+    restored.snapshot.hosts = state.snapshot.hosts;
+    restored.revoked = state.revoked;
+    restored.require_explicit_approval = true;
+    restored.validate()?;
+    let temporary = stage(dir)?;
+    populate(temporary.path(), &device, &owner, &restored)?;
+    publish(temporary, dir, existing)?;
+    Ok(device.public())
+}

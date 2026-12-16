@@ -1,0 +1,39 @@
+use crate::{Error, Host, Launch, Result};
+use std::process::Command;
+use terminal_engine::{SessionOptions, document};
+
+/// Host configuration shared by the standalone listener and the device service.
+/// Only the local operator selects commands and opts into output capture.
+#[derive(Default)]
+pub struct Capture {
+    pub history: bool,
+    pub recording: bool,
+}
+
+impl Host {
+    pub fn from_commands(commands: &[Vec<String>], capture: Capture) -> Result<Self> {
+        let mut launches = Vec::with_capacity(commands.len());
+        for argv in commands {
+            let (program, args) = argv
+                .split_first()
+                .ok_or_else(|| Error::Invalid("empty command".into()))?;
+            let mut command = Command::new(program);
+            command.args(args);
+            launches.push(Launch {
+                command,
+                options: SessionOptions {
+                    event_retention: Some(256),
+                    scrollback_max_bytes: Some(8 << 20),
+                    image_storage_limit: 4 << 20,
+                    ..Default::default()
+                },
+                history: capture.history.then(document::Options::default),
+            });
+        }
+        if capture.recording {
+            Self::with_recording(launches)
+        } else {
+            Self::new(launches)
+        }
+    }
+}

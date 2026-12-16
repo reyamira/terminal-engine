@@ -52,6 +52,7 @@ pub struct Client {
 
 struct Inner {
     endpoint: Endpoint,
+    owns_endpoint: bool,
     addr: EndpointAddr,
     state: Mutex<State>,
     lifecycle: watch::Sender<Lifecycle>,
@@ -63,6 +64,7 @@ struct Inner {
 struct State {
     live: Option<Live>,
     attachment: Option<SessionId>,
+    binding: Option<network::Binding>,
 }
 struct Live {
     connection: Connection,
@@ -98,10 +100,26 @@ impl Drop for Exchange {
 impl Client {
     pub async fn connect(network: Network, addr: EndpointAddr) -> Result<Self> {
         let endpoint = deadline(network.bind(), REQUEST_TIMEOUT).await?;
+        Self::connect_inner(endpoint, addr, true).await
+    }
+
+    /// Use a device endpoint without taking ownership of its lifetime.
+    /// Its registered private lookup may resolve an address containing only an ID.
+    #[cfg(feature = "device")]
+    pub async fn connect_on(endpoint: Endpoint, addr: EndpointAddr) -> Result<Self> {
+        Self::connect_inner(endpoint, addr, false).await
+    }
+
+    async fn connect_inner(
+        endpoint: Endpoint,
+        addr: EndpointAddr,
+        owns_endpoint: bool,
+    ) -> Result<Self> {
         let (lifecycle, _) = watch::channel(Lifecycle::Disconnected);
         let client = Self {
             inner: Arc::new(Inner {
                 endpoint,
+                owns_endpoint,
                 addr,
                 state: Mutex::new(State::default()),
                 lifecycle,
@@ -204,7 +222,7 @@ impl Client {
                 REQUEST_TIMEOUT,
             )
             .await?;
-            if matches!(request, Request::Watch { .. }) {
+            if matches!(request, Request::Watch { .. } | Request::ViewWatch { .. }) {
                 network::receive::<Response>(&mut wire).await
             } else {
                 deadline(network::receive::<Response>(&mut wire), REQUEST_TIMEOUT).await
@@ -256,11 +274,15 @@ impl Client {
                 .await?;
             }
             match self
-                .until_closed(deadline(self.establish(state.attachment), DIAL_TIMEOUT))
+                .until_closed(deadline(
+                    self.establish(state.attachment, state.binding),
+                    DIAL_TIMEOUT,
+                ))
                 .await
             {
                 Ok(live) => {
                     let connection = live.connection.clone();
+                    state.binding = Some(network::binding(&connection)?);
                     state.live = Some(live);
                     self.inner.lifecycle.send_replace(Lifecycle::Connected);
                     transition.complete = true;
@@ -278,12 +300,27 @@ impl Client {
         Err(error)
     }
 
-    async fn establish(&self, attachment: Option<SessionId>) -> Result<Live> {
+    async fn establish(
+        &self,
+        attachment: Option<SessionId>,
+        previous: Option<network::Binding>,
+    ) -> Result<Live> {
+        #[cfg(feature = "device")]
+        let connection = if self.inner.owns_endpoint {
+            network::dial(&self.inner.endpoint, self.inner.addr.clone()).await?
+        } else {
+            network::dial_device(&self.inner.endpoint, self.inner.addr.clone()).await?
+        };
+        #[cfg(not(feature = "device"))]
         let connection = network::dial(&self.inner.endpoint, self.inner.addr.clone()).await?;
         let mut exchange = Exchange::new(&connection);
         let mut wire = network::open(&connection).await?;
         // Establish the ordered command stream before any independent stream.
-        network::send(&mut wire, &Request::List).await?;
+        if let (Some(_), Some(predecessor)) = (attachment, previous) {
+            network::send(&mut wire, &network::Opening::Replace { predecessor }).await?;
+        } else {
+            network::send(&mut wire, &Request::List).await?;
+        }
         match response_result(network::receive(&mut wire).await?)? {
             Response::Sessions(_) => {}
             _ => return Err(Error::Invalid("unexpected initialization response".into())),
@@ -336,9 +373,14 @@ impl Client {
     pub async fn close(&self) {
         self.inner.closed.cancel();
         self.inner.lifecycle.send_replace(Lifecycle::Closed);
-        // Closing the endpoint interrupts commands even while they own the mutex.
-        self.inner.endpoint.close().await;
-        let _state = self.inner.state.lock().await;
+        if self.inner.owns_endpoint {
+            // Closing an owned endpoint also interrupts a command holding the mutex.
+            self.inner.endpoint.close().await;
+        }
+        let mut state = self.inner.state.lock().await;
+        if let Some(live) = state.live.take() {
+            live.connection.close(0u32.into(), b"client closed");
+        }
         self.inner.lifecycle.send_replace(Lifecycle::Closed);
     }
 
@@ -360,6 +402,24 @@ impl Client {
     /// This stream ends on connection loss; subscribe again after reconnecting.
     pub async fn path_events(&self) -> Result<PathEventStream> {
         Ok(self.connection().await?.path_events())
+    }
+
+    /// Local endpoint counters and current paths; no external metrics service.
+    #[cfg(feature = "device")]
+    pub async fn diagnostics(&self) -> serde_json::Value {
+        let paths = self.paths().await.ok();
+        serde_json::json!({
+            "endpoint": crate::device::discovery::diagnostics(&self.inner.endpoint),
+            "peer": self.inner.addr.id,
+            "lifecycle": format!("{:?}", self.lifecycle()),
+            "generation": self.inner.generation.load(Ordering::SeqCst),
+            "paths": paths.map(|paths| paths.into_iter().map(|path| serde_json::json!({
+                "remote": path.remote,
+                "selected": path.selected,
+                "direct": path.direct,
+                "rtt_micros": path.rtt.as_micros(),
+            })).collect::<Vec<_>>()),
+        })
     }
 
     /// Notify Iroh when the embedding platform detects a network change.
@@ -430,7 +490,10 @@ fn disconnected() -> Error {
 fn independent(request: &Request) -> bool {
     matches!(
         request,
-        Request::Watch { .. } | Request::Download { .. } | Request::Upload { .. }
+        Request::Watch { .. }
+            | Request::ViewWatch { .. }
+            | Request::Download { .. }
+            | Request::Upload { .. }
     )
 }
 fn safe_read(request: &Request) -> bool {
@@ -439,10 +502,13 @@ fn safe_read(request: &Request) -> bool {
         Request::List
             | Request::Sync { .. }
             | Request::Watch { .. }
+            | Request::View { .. }
+            | Request::ViewWatch { .. }
             | Request::Receipt { .. }
             | Request::History { .. }
             | Request::Checkpoint
             | Request::Download { .. }
+            | Request::Artifact { .. }
     )
 }
 fn transport_error(error: &Error) -> bool {
@@ -460,5 +526,55 @@ fn response_result(response: Response) -> Result<Response> {
         Response::Failure(message) => Err(Error::Remote(message)),
         Response::Uncertain(message) => Err(Error::Uncertain(message)),
         other => Ok(other),
+    }
+}
+
+#[cfg(all(test, feature = "device"))]
+mod device_tests {
+    use super::*;
+    use crate::{SecretKey, device::discovery::Discovery};
+
+    #[tokio::test]
+    async fn private_lookup_and_client_close_preserve_shared_endpoint() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server = Network::direct(SecretKey::generate()).bind().await.unwrap();
+            let discovery = Discovery::default();
+            discovery.remember(server.addr());
+            let endpoint = Network::direct(SecretKey::generate())
+                .bind_device(&discovery)
+                .await
+                .unwrap();
+            let server_task = tokio::spawn({
+                let server = server.clone();
+                async move {
+                    for _ in 0..2 {
+                        let connection = network::accept(server.accept().await.unwrap())
+                            .await
+                            .unwrap();
+                        let mut wire = network::accept_stream(&connection).await.unwrap();
+                        assert!(matches!(
+                            network::receive::<Request>(&mut wire).await.unwrap(),
+                            Request::List
+                        ));
+                        network::send(&mut wire, &Response::Sessions(Vec::new()))
+                            .await
+                            .unwrap();
+                        connection.closed().await;
+                    }
+                }
+            });
+            let addr = EndpointAddr::from(server.id());
+            let first = Client::connect_on(endpoint.clone(), addr.clone())
+                .await
+                .unwrap();
+            first.close().await;
+            assert!(!endpoint.is_closed());
+            let second = Client::connect_on(endpoint.clone(), addr).await.unwrap();
+            second.close().await;
+            server_task.await.unwrap();
+            tokio::join!(endpoint.close(), server.close());
+        })
+        .await
+        .expect("private shared endpoint deadline");
     }
 }

@@ -1,10 +1,15 @@
 use crate::{
-    Access, EndpointAddr, EndpointId, Error, Files, Host, Network, Request, Response, Result, Uuid,
-    network,
+    Access, EndpointAddr, EndpointId, Error, Files, Host, Network, Request, Response, Result,
+    SessionId, Uuid, network,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use iroh::endpoint::Connection;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{
     sync::watch,
     task::{JoinHandle, JoinSet},
@@ -21,13 +26,112 @@ const REPLY: Duration = Duration::from_secs(30);
 struct Service {
     host: Host,
     files: Option<Files>,
+    active: Mutex<HashMap<Uuid, Live>>,
+    #[cfg(feature = "device")]
+    pair: Option<tokio::sync::mpsc::Sender<Connection>>,
+}
+
+/// One authenticated terminal connection. `session` is its current attachment;
+/// `scope` is the only session allowed by a limited grant.
+#[derive(Clone, Debug, Serialize)]
+pub struct Active {
+    pub id: Uuid,
+    pub peer: EndpointId,
+    pub access: Access,
+    pub session: Option<SessionId>,
+    pub scope: Option<SessionId>,
+    pub expires: Option<u64>,
+}
+
+struct Live {
+    info: Active,
+    end: CancellationToken,
+    binding: network::Binding,
+    finished: CancellationToken,
 }
 
 /// A changed grant terminates old connections even if a peer is immediately re-added.
 #[derive(Clone)]
 struct Grant {
     access: Access,
+    session: Option<SessionId>,
+    expires: Option<u64>,
     end: CancellationToken,
+}
+
+impl Grant {
+    fn unlimited(access: Access) -> Self {
+        Self {
+            access,
+            session: None,
+            expires: None,
+            end: CancellationToken::new(),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        !self.end.is_cancelled() && unexpired(self.expires)
+    }
+
+    fn authorize(&self, request: &Request) -> Result<()> {
+        if !self.valid() {
+            return Err(Error::Denied);
+        }
+        match request {
+            Request::Attach { session } if self.session.is_some_and(|scope| scope != *session) => {
+                Err(Error::Denied)
+            }
+            Request::Upload { .. } | Request::Download { .. }
+                if self.session.is_some() || !self.access.files =>
+            {
+                Err(Error::Denied)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn expired(&self) {
+        wait_expiry(self.expires).await
+    }
+}
+
+pub(crate) async fn wait_expiry(expires: Option<u64>) {
+    match expires {
+        Some(expires) => {
+            let elapsed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let remaining = Duration::from_secs(expires).saturating_sub(elapsed);
+            match tokio::time::Instant::now().checked_add(remaining) {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                // No representable process lifetime can reach this expiry.
+                None => std::future::pending::<()>().await,
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(feature = "device")]
+impl From<crate::device::Grant> for Grant {
+    fn from(grant: crate::device::Grant) -> Self {
+        Self {
+            access: grant.access,
+            session: grant.session,
+            expires: grant.expires,
+            end: CancellationToken::new(),
+        }
+    }
+}
+
+fn unexpired(expires: Option<u64>) -> bool {
+    expires.is_none_or(|expires| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            < expires
+    })
 }
 
 type Peers = HashMap<EndpointId, Grant>;
@@ -36,6 +140,7 @@ type Peers = HashMap<EndpointId, Grant>;
 /// Dropping the server requests shutdown. Await `shutdown` for deterministic cleanup.
 pub struct Server {
     endpoint: iroh::Endpoint,
+    service: Arc<Service>,
     grants: watch::Sender<Peers>,
     stop: CancellationToken,
     task: Option<JoinHandle<()>>,
@@ -49,29 +154,64 @@ impl Server {
         files: Option<Files>,
     ) -> Result<Self> {
         let endpoint = network.bind().await?;
-        let stop = CancellationToken::new();
-        let (grants, registry) = watch::channel(
+        Ok(Self::start(
+            endpoint,
+            Service {
+                host,
+                files,
+                active: Mutex::new(HashMap::new()),
+                #[cfg(feature = "device")]
+                pair: None,
+            },
             peers
                 .into_iter()
-                .map(|(id, access)| {
-                    (
-                        id,
-                        Grant {
-                            access,
-                            end: stop.child_token(),
-                        },
-                    )
-                })
+                .map(|(id, access)| (id, Grant::unlimited(access)))
                 .collect(),
-        );
-        let service = Arc::new(Service { host, files });
-        let task = tokio::spawn(serve(endpoint.clone(), service, registry, stop.clone()));
-        Ok(Self {
+        ))
+    }
+
+    /// Serve terminal and pairing traffic on an already configured endpoint.
+    /// Pairing receives the authenticated QUIC identity, never client-supplied authorization.
+    #[cfg(feature = "device")]
+    pub fn on_endpoint(
+        endpoint: iroh::Endpoint,
+        host: Host,
+        peers: HashMap<EndpointId, crate::device::Grant>,
+        files: Option<Files>,
+        pair: tokio::sync::mpsc::Sender<Connection>,
+    ) -> Self {
+        Self::start(
             endpoint,
+            Service {
+                host,
+                files,
+                active: Mutex::new(HashMap::new()),
+                pair: Some(pair),
+            },
+            peers
+                .into_iter()
+                .map(|(id, grant)| (id, grant.into()))
+                .collect(),
+        )
+    }
+
+    fn start(endpoint: iroh::Endpoint, service: Service, peers: Peers) -> Self {
+        let stop = CancellationToken::new();
+        let (grants, registry) = watch::channel(peers);
+        let service = Arc::new(service);
+        let task = tokio::spawn(serve(
+            endpoint.clone(),
+            service.clone(),
+            registry,
+            stop.clone(),
+        ));
+        Self {
+            endpoint,
+            service,
             grants,
             stop,
             task: Some(task),
-        })
+        }
     }
 
     pub fn addr(&self) -> EndpointAddr {
@@ -81,20 +221,61 @@ impl Server {
     /// Replace or revoke this peer's local authorization. Already admitted writes
     /// are not undone by closing a connection.
     pub fn set_access(&self, peer: EndpointId, access: Option<Access>) {
+        self.replace_grant(peer, access.map(Grant::unlimited));
+    }
+
+    #[cfg(feature = "device")]
+    pub fn set_grant(&self, peer: EndpointId, grant: Option<crate::device::Grant>) {
+        self.replace_grant(peer, grant.map(Grant::from));
+    }
+
+    fn replace_grant(&self, peer: EndpointId, grant: Option<Grant>) {
         self.grants.send_modify(|grants| {
             if let Some(old) = grants.remove(&peer) {
                 old.end.cancel();
             }
-            if let Some(access) = access {
-                grants.insert(
-                    peer,
-                    Grant {
-                        access,
-                        end: self.stop.child_token(),
-                    },
-                );
+            if let Some(grant) = grant {
+                grants.insert(peer, grant);
             }
         });
+    }
+
+    pub fn active(&self) -> Vec<Active> {
+        self.service
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|live| !live.end.is_cancelled() && unexpired(live.info.expires))
+            .map(|live| live.info.clone())
+            .collect()
+    }
+
+    pub fn disconnect(&self, id: Uuid) -> bool {
+        let active = self.service.active.lock().unwrap();
+        let Some(live) = active.get(&id) else {
+            return false;
+        };
+        live.end.cancel();
+        true
+    }
+
+    /// List local sessions without borrowing a remote connection's grant or attachment.
+    pub async fn sessions(&self) -> Result<Vec<SessionId>> {
+        match self
+            .service
+            .host
+            .call(
+                Uuid::new_v4(),
+                self.endpoint.id(),
+                Access::READ_ONLY,
+                Request::List,
+            )
+            .await?
+        {
+            Response::Sessions(sessions) => Ok(sessions),
+            _ => Err(Error::Invalid("host did not return sessions".into())),
+        }
     }
 
     pub async fn shutdown(mut self) {
@@ -128,25 +309,57 @@ async fn serve(
                 if clients.len()>=CLIENTS {incoming.refuse();continue;}
                 let (service,peers,stop)=(service.clone(),peers.clone(),stop.clone());
                 clients.spawn(async move {
+                    let accept = async {
+                        #[cfg(feature = "device")]
+                        if service.pair.is_some() {
+                            return network::accept_device(incoming).await;
+                        }
+                        network::accept(incoming).await
+                    };
                     let conn=tokio::select!{
                         _=stop.cancelled()=>return,
-                        ready=timeout(HANDSHAKE,network::accept(incoming))=>match ready {Ok(Ok(c))=>c,_=>return},
+                        ready=timeout(HANDSHAKE,accept)=>match ready {Ok(Ok(c))=>c,_=>return},
                     };
+                    #[cfg(feature = "device")]
+                    if conn.alpn() == crate::device::PAIR_ALPN {
+                        if let Some(pair) = &service.pair {
+                            if let Err(error) = pair.try_send(conn) {
+                                error.into_inner().close(1u32.into(), b"pairing busy");
+                            }
+                        } else {
+                            conn.close(1u32.into(), b"pairing disabled");
+                        }
+                        return;
+                    }
                     let peer=conn.remote_id();
-                    let Some(grant)=peers.borrow().get(&peer).cloned() else {
-                        conn.close(1u32.into(),b"unpaired");return;
+                    let Some(grant)=peers.borrow().get(&peer).filter(|grant| grant.valid()).cloned() else {
+                        conn.close(1u32.into(),b"unpaired or expired");return;
                     };
-                    let session = ConnectionState { id:Uuid::new_v4(), peer, access:grant.access, service:&service };
+                    let id = Uuid::new_v4();
+                    let end = grant.end.child_token();
+                    let Ok(binding) = network::binding(&conn) else {return};
+                    let finished = CancellationToken::new();
+                    let _finished = finished.clone().drop_guard();
+                    service.active.lock().unwrap().insert(id, Live {
+                        info: Active { id, peer, access: grant.access, session: None, scope: grant.session, expires: grant.expires },
+                        binding, finished,
+                        end: end.clone(),
+                    });
+                    let _active = ActiveGuard { service: &service, id };
+                    let session = ConnectionState { id, peer, grant: &grant, service:&service };
                     // Drop all dispatch futures before releasing leases and staged files.
                     tokio::select! {
                         biased;
-                        _=grant.end.cancelled()=>{},
+                        _=stop.cancelled()=>{},
+                        _=end.cancelled()=>{},
+                        _=grant.expired()=>{},
                         _=conn.closed()=>{},
                         _=session.run(&conn)=>{},
                     }
+                    end.cancel();
                     conn.close(0u32.into(),b"closed");
-                    service.host.disconnect(session.id).await;
-                    if let Some(files)=&service.files {files.disconnect(session.id).await;}
+                    service.host.disconnect(id).await;
+                    if let Some(files)=&service.files {files.disconnect(id).await;}
                 });
             }
         }
@@ -156,10 +369,21 @@ async fn serve(
     endpoint.close().await;
 }
 
+struct ActiveGuard<'a> {
+    service: &'a Service,
+    id: Uuid,
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.service.active.lock().unwrap().remove(&self.id);
+    }
+}
+
 struct ConnectionState<'a> {
     id: Uuid,
     peer: EndpointId,
-    access: Access,
+    grant: &'a Grant,
     service: &'a Service,
 }
 
@@ -182,19 +406,91 @@ impl ConnectionState<'_> {
         }
     }
 
+    async fn host_call(&self, request: Request) -> Result<Response> {
+        self.grant.authorize(&request)?;
+        let request = if self.grant.session.is_some() && !self.grant.access.history {
+            match request {
+                Request::Sync { since } => Request::View { since },
+                Request::Watch { since } => Request::ViewWatch { since },
+                other => other,
+            }
+        } else {
+            request
+        };
+        let mut response = self
+            .service
+            .host
+            .call(self.id, self.peer, self.grant.access, request)
+            .await?;
+        // Do not disclose a response that completed after its grant was revoked.
+        if !self.grant.valid() {
+            return Err(Error::Denied);
+        }
+        match &mut response {
+            Response::Sessions(sessions) => {
+                if let Some(scope) = self.grant.session {
+                    sessions.retain(|session| *session == scope);
+                }
+            }
+            Response::Attached(session) => {
+                if let Some(live) = self.service.active.lock().unwrap().get_mut(&self.id) {
+                    live.info.session = Some(*session);
+                }
+            }
+            _ => {}
+        }
+        Ok(response)
+    }
+
+    // Only the authenticated peer that knows the old TLS binding may retire it.
+    // Wait for owner cleanup before answering; no lease transfers to the new link.
+    async fn opening(&self, wire: &mut network::Wire) -> Result<Request> {
+        match network::receive::<network::Opening>(wire).await? {
+            network::Opening::Command(request) => Ok(request),
+            network::Opening::Replace { predecessor } => {
+                let previous = self
+                    .service
+                    .active
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .find(|live| {
+                        live.info.peer == self.peer
+                            && live.info.id != self.id
+                            && live.binding == predecessor
+                    })
+                    .map(|live| (live.end.clone(), live.finished.clone()));
+                if let Some((end, finished)) = previous {
+                    end.cancel();
+                    finished.cancelled().await;
+                }
+                Ok(Request::List)
+            }
+        }
+    }
+
     async fn commands(&self, mut wire: network::Wire) -> Result<()> {
+        let mut first = Some(
+            timeout(HANDSHAKE, self.opening(&mut wire))
+                .await
+                .map_err(|_| Error::Busy)??,
+        );
         loop {
-            let request = network::receive::<Request>(&mut wire).await?;
-            let result = match request {
-                Request::Watch { .. } | Request::Upload { .. } | Request::Download { .. } => {
-                    Err(Error::Invalid("use a separate stream".into()))
-                }
-                _ => {
-                    self.service
-                        .host
-                        .call(self.id, self.peer, self.access, request)
-                        .await
-                }
+            let request = match first.take() {
+                Some(request) => request,
+                None => network::receive::<Request>(&mut wire).await?,
+            };
+            let result = match self.grant.authorize(&request) {
+                Err(error) => Err(error),
+                Ok(()) => match request {
+                    Request::Watch { .. }
+                    | Request::ViewWatch { .. }
+                    | Request::Upload { .. }
+                    | Request::Download { .. } => {
+                        Err(Error::Invalid("use a separate stream".into()))
+                    }
+                    _ => self.host_call(request).await,
+                },
             };
             reply(&mut wire, result).await?;
         }
@@ -204,16 +500,19 @@ impl ConnectionState<'_> {
         let request = timeout(HANDSHAKE, network::receive::<Request>(&mut wire))
             .await
             .map_err(|_| Error::Busy)??;
-        let result = match request {
-            Request::Watch { .. } => tokio::select! {
-                _=network::receive::<Request>(&mut wire)=>return Ok(()),
-                response=self.service.host.call(self.id,self.peer,self.access,request)=>response,
+        let result = match self.grant.authorize(&request) {
+            Err(error) => Err(error),
+            Ok(()) => match request {
+                Request::Watch { .. } | Request::ViewWatch { .. } => tokio::select! {
+                    _=network::receive::<Request>(&mut wire)=>return Ok(()),
+                    response=self.host_call(request)=>response,
+                },
+                Request::Upload { .. } | Request::Download { .. } => match &self.service.files {
+                    Some(files) => files.call(self.id, request).await,
+                    None => Err(Error::Denied),
+                },
+                _ => Err(Error::Invalid("use the ordered command stream".into())),
             },
-            Request::Upload { .. } | Request::Download { .. } => match &self.service.files {
-                Some(files) if self.access.files => files.call(self.id, request).await,
-                _ => Err(Error::Denied),
-            },
-            _ => Err(Error::Invalid("use the ordered command stream".into())),
         };
         reply(&mut wire, result).await
     }
@@ -228,3 +527,6 @@ async fn reply(wire: &mut network::Wire, result: Result<Response>) -> Result<()>
         .await
         .map_err(|_| Error::Busy)?
 }
+
+#[cfg(all(test, feature = "device"))]
+mod scopes;

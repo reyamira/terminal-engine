@@ -1,0 +1,405 @@
+//! Private enrollment state. The caller holds the daemon's stable sibling lock.
+
+use super::{Contact, Identity, now};
+use crate::{EndpointAddr, EndpointId, Error, Result, SecretKey};
+use iroh_tickets::endpoint::EndpointTicket;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+mod storage;
+#[cfg(test)]
+mod tests;
+
+const VERSION: u32 = 1;
+const MAX_TICKET: usize = 64 * 1024;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub devices: HashMap<EndpointId, Identity>,
+    pub apps: HashMap<EndpointId, Identity>,
+    pub pending: HashMap<EndpointId, Identity>,
+    pub hosts: HashMap<EndpointId, Contact>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invitation {
+    identity: Identity,
+    expires: u64,
+    automatic: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    version: u32,
+    device: EndpointId,
+    owner: EndpointId,
+    snapshot: Snapshot,
+    invitations: HashMap<String, Invitation>,
+    #[serde(default)]
+    revoked: HashSet<EndpointId>,
+    #[serde(default)]
+    require_explicit_approval: bool,
+}
+
+impl State {
+    fn new(device: EndpointId, owner: EndpointId) -> Self {
+        Self {
+            version: VERSION,
+            device,
+            owner,
+            snapshot: Snapshot::default(),
+            invitations: HashMap::new(),
+            revoked: HashSet::new(),
+            require_explicit_approval: false,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.version != VERSION || self.device == self.owner {
+            return Err(Error::Invalid(
+                "unsupported registry version or duplicate local identities".into(),
+            ));
+        }
+        for id in self
+            .snapshot
+            .devices
+            .keys()
+            .chain(self.snapshot.pending.keys())
+        {
+            self.external(*id)?;
+            if self.snapshot.apps.contains_key(id) {
+                return Err(Error::Invalid(
+                    "an identity cannot be both an app and a device".into(),
+                ));
+            }
+        }
+        for id in self.snapshot.apps.keys() {
+            self.external(*id)?;
+        }
+        if self
+            .snapshot
+            .pending
+            .keys()
+            .any(|id| self.snapshot.devices.contains_key(id))
+        {
+            return Err(Error::Invalid(
+                "a device cannot be both approved and pending".into(),
+            ));
+        }
+        if self
+            .revoked
+            .iter()
+            .any(|id| self.snapshot.devices.contains_key(id))
+        {
+            return Err(Error::Invalid(
+                "a device cannot be both approved and revoked".into(),
+            ));
+        }
+        if self
+            .snapshot
+            .hosts
+            .iter()
+            .any(|(id, contact)| *id != contact.addr.id)
+        {
+            return Err(Error::Invalid(
+                "saved host ID does not match its address".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn external(&self, id: EndpointId) -> Result<()> {
+        if id == self.device || id == self.owner {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+}
+
+pub struct Registry {
+    dir: PathBuf,
+    state: Mutex<State>,
+    unusable: AtomicBool,
+}
+
+impl Registry {
+    /// Open an initialized private registry. This never creates or repairs keys.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let state = storage::load(dir)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            state: Mutex::new(state),
+            unusable: AtomicBool::new(false),
+        })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.state
+            .lock()
+            .expect("registry lock poisoned")
+            .snapshot
+            .clone()
+    }
+
+    /// Local revocation, pending consent, identity roles, and recovered state
+    /// take precedence over external automatic enrollment systems.
+    pub fn is_revoked(&self, id: EndpointId) -> bool {
+        let state = self.state.lock().expect("registry lock poisoned");
+        self.unusable.load(Ordering::Acquire)
+            || state.external(id).is_err()
+            || state.revoked.contains(&id)
+            || state.snapshot.apps.contains_key(&id)
+            || state.snapshot.pending.contains_key(&id)
+            || state
+                .snapshot
+                .devices
+                .get(&id)
+                .is_some_and(|identity| !identity.grant.valid())
+            || (state.require_explicit_approval && !state.snapshot.devices.contains_key(&id))
+    }
+
+    // The candidate isolates failed writes from live state. Publish only after the
+    // durable commit. An uncertain commit poisons further mutations until reopen.
+    fn change<T>(&self, apply: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        let mut current = self
+            .state
+            .lock()
+            .map_err(|_| Error::Disconnected("registry must be reopened".into()))?;
+        if self.unusable.load(Ordering::Acquire) {
+            return Err(Error::Disconnected(
+                "registry must be reopened after an uncertain commit".into(),
+            ));
+        }
+        let mut candidate = current.clone();
+        let result = apply(&mut candidate)?;
+        candidate.validate()?;
+        if let Err(error) = storage::save(&self.dir, &candidate) {
+            if matches!(&error, Error::Uncertain(_)) {
+                self.unusable.store(true, Ordering::Release);
+            }
+            return Err(error);
+        }
+        *current = candidate;
+        Ok(result)
+    }
+
+    /// Mint a bearer ticket. Its destination is an Iroh endpoint ticket; only a
+    /// hash of the independent random enrollment capability is stored on disk.
+    pub fn invite(
+        &self,
+        addr: EndpointAddr,
+        identity: Identity,
+        ttl: u64,
+        automatic: bool,
+    ) -> Result<String> {
+        let expires = now().checked_add(ttl).filter(|_| ttl != 0).ok_or_else(|| {
+            Error::Invalid("invitation lifetime must be positive and finite".into())
+        })?;
+        if !identity.grant.valid() {
+            return Err(Error::Denied);
+        }
+        let secret = SecretKey::generate();
+        let token = blake3::hash(&secret.to_bytes()).to_hex();
+        let endpoint = addr.id;
+        let ticket = format!("{}:{token}", EndpointTicket::new(addr));
+        if ticket.len() > MAX_TICKET {
+            return Err(Error::Invalid("invitation is too large".into()));
+        }
+        let hash = ticket_hash(&ticket);
+        self.change(|state| {
+            if endpoint != state.device {
+                return Err(Error::Denied);
+            }
+            state
+                .invitations
+                .retain(|_, invite| invite.expires > now() && invite.identity.grant.valid());
+            state.invitations.insert(
+                hash,
+                Invitation {
+                    identity,
+                    expires,
+                    automatic,
+                },
+            );
+            Ok(())
+        })?;
+        Ok(ticket)
+    }
+
+    /// Consume a ticket and persist approval or pending consent in one commit.
+    /// Even an expired existing approval cannot be overwritten by enrollment.
+    pub fn redeem(&self, peer: EndpointId, ticket: &str) -> Result<bool> {
+        let addr = destination(ticket)?;
+        let hash = ticket_hash(ticket);
+        self.change(|state| {
+            state.external(peer)?;
+            if addr.id != state.device
+                || state.snapshot.devices.contains_key(&peer)
+                || state.snapshot.apps.contains_key(&peer)
+                || state.snapshot.pending.contains_key(&peer)
+            {
+                return Err(Error::Denied);
+            }
+            let invitation = state.invitations.get(&hash).ok_or(Error::Denied)?;
+            if invitation.expires <= now() || !invitation.identity.grant.valid() {
+                return Err(Error::Denied);
+            }
+            let invitation = state
+                .invitations
+                .remove(&hash)
+                .expect("validated invitation");
+            let target = if invitation.automatic {
+                &mut state.snapshot.devices
+            } else {
+                &mut state.snapshot.pending
+            };
+            target.insert(peer, invitation.identity);
+            if invitation.automatic {
+                state.revoked.remove(&peer);
+            }
+            Ok(invitation.automatic)
+        })
+    }
+
+    pub fn approve(&self, id: EndpointId) -> Result<()> {
+        self.change(|state| {
+            state.external(id)?;
+            if state.snapshot.apps.contains_key(&id) || state.snapshot.devices.contains_key(&id) {
+                return Err(Error::Denied);
+            }
+            let identity = state.snapshot.pending.remove(&id).ok_or(Error::Denied)?;
+            if !identity.grant.valid() {
+                return Err(Error::Denied);
+            }
+            state.snapshot.devices.insert(id, identity);
+            state.revoked.remove(&id);
+            Ok(())
+        })
+    }
+
+    pub fn deny(&self, id: EndpointId) -> Result<()> {
+        self.change(|state| {
+            state.external(id)?;
+            if state.snapshot.devices.contains_key(&id) {
+                return Err(Error::Denied);
+            }
+            state.snapshot.pending.remove(&id);
+            state.revoked.insert(id);
+            Ok(())
+        })
+    }
+
+    pub fn device(&self, id: EndpointId, value: Option<Identity>) -> Result<()> {
+        self.change(|state| {
+            if let Some(identity) = value {
+                state.external(id)?;
+                if state.snapshot.apps.contains_key(&id) || !identity.grant.valid() {
+                    return Err(Error::Denied);
+                }
+                state.snapshot.pending.remove(&id);
+                state.snapshot.devices.insert(id, identity);
+                state.revoked.remove(&id);
+            } else {
+                state.snapshot.devices.remove(&id);
+                state.snapshot.pending.remove(&id);
+                state.revoked.insert(id);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn app(&self, id: EndpointId, value: Option<Identity>) -> Result<()> {
+        self.change(|state| {
+            if let Some(identity) = value {
+                state.external(id)?;
+                if state.snapshot.devices.contains_key(&id)
+                    || state.snapshot.pending.contains_key(&id)
+                    || !identity.grant.valid()
+                {
+                    return Err(Error::Denied);
+                }
+                state.snapshot.apps.insert(id, identity);
+            } else {
+                state.snapshot.apps.remove(&id);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn host(&self, id: EndpointId, value: Option<Contact>) -> Result<()> {
+        self.change(|state| {
+            if let Some(contact) = value {
+                if contact.addr.id != id {
+                    return Err(Error::Invalid(
+                        "saved host ID does not match its address".into(),
+                    ));
+                }
+                state.snapshot.hosts.insert(id, contact);
+            } else {
+                state.snapshot.hosts.remove(&id);
+            }
+            Ok(())
+        })
+    }
+}
+
+fn ticket_hash(ticket: &str) -> String {
+    blake3::hash(ticket.as_bytes()).to_hex().to_string()
+}
+
+pub fn destination(ticket: &str) -> Result<EndpointAddr> {
+    if ticket.len() > MAX_TICKET {
+        return Err(Error::Invalid("invitation is too large".into()));
+    }
+    let (endpoint, token) = ticket
+        .split_once(':')
+        .ok_or_else(|| Error::Invalid("invalid device invitation".into()))?;
+    if token.len() != 64
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Error::Invalid(
+            "invalid device invitation capability".into(),
+        ));
+    }
+    let endpoint: EndpointTicket = endpoint
+        .parse()
+        .map_err(|err| Error::Invalid(format!("invalid endpoint ticket: {err}")))?;
+    Ok(endpoint.into())
+}
+
+/// Publish a complete new registry atomically. Refuse any existing destination.
+/// The parent directory must exist; no existing permissions or keys are changed.
+pub fn initialize(dir: &Path) -> Result<()> {
+    storage::initialize(dir)
+}
+
+/// Create a new, private full backup. Never replace an existing backup.
+/// Backups contain secret keys and must be protected like the original directory.
+pub fn backup(dir: &Path, backup: &Path) -> Result<()> {
+    storage::backup(dir, backup)
+}
+
+/// Back up first, then atomically replace both keys. Preserve explicit approvals
+/// and contacts, but discard invitations and pending consent.
+pub fn rotate(dir: &Path, backup: &Path) -> Result<EndpointId> {
+    storage::rotate(dir, backup)
+}
+
+/// Restore only the device identity and contacts. Generate a fresh owner key and
+/// require all apps/devices to enroll again; stale backups cannot revive grants.
+/// Automatic external enrollment also stays disabled for unknown identities.
+pub fn recover(dir: &Path, backup: &Path) -> Result<EndpointId> {
+    storage::recover(dir, backup)
+}

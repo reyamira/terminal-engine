@@ -1,0 +1,372 @@
+use std::{
+    fs::{self, OpenOptions},
+    process::Command,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use nix::{
+    mount::{MsFlags, mount},
+    sched::{CloneFlags, unshare},
+};
+use patchbay::{Device, Lab, LinkCondition, LinkDirection, Nat, Router, RouterPreset};
+use terminal_engine_remote::{
+    Access, Client, Error, Host, InputStatus, Launch, Lifecycle, Network, Replica, Request,
+    Response, SecretKey, Server, Uuid,
+};
+use tokio::time::timeout;
+
+// A timeout cancels an in-flight mutation while the link is down. It is not a
+// discovery delay: completion is forbidden until the network recovers.
+const OUTAGE_DEADLINE: Duration = Duration::from_millis(250);
+const CASE_DEADLINE: Duration = Duration::from_secs(8);
+
+pub fn bootstrap() -> Result<()> {
+    for (program, argument) in [("nft", "--version"), ("tc", "-V")] {
+        let output = Command::new(program)
+            .arg(argument)
+            .output()
+            .with_context(|| format!("{program} must be executable in PATH"))?;
+        ensure!(output.status.success(), "{program} version check failed");
+    }
+    ensure!(
+        Command::new("/bin/sh")
+            .args(["-c", "command -v stty >/dev/null"])
+            .status()?
+            .success(),
+        "/bin/sh and stty are required"
+    );
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .context("a usable PTY multiplexer and devpts mount are required")?;
+
+    let host_user = fs::read_link("/proc/self/ns/user")?;
+    let host_net = fs::read_link("/proc/self/ns/net")?;
+    let host_mount = fs::read_link("/proc/self/ns/mnt")?;
+    patchbay::init_userns().context("unprivileged user namespaces are unavailable")?;
+    ensure!(
+        fs::read_link("/proc/self/ns/user")? != host_user,
+        "user namespace did not change; refusing to continue"
+    );
+    // The outer sandbox is an additional barrier. Even the lab coordinator has
+    // no host interfaces, routes, or nftables namespace. Never bypass this.
+    unshare(CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWNS)
+        .context("private network and mount namespaces are unavailable")?;
+    ensure!(
+        fs::read_link("/proc/self/ns/net")? != host_net
+            && fs::read_link("/proc/self/ns/mnt")? != host_mount,
+        "network or mount namespace did not change; refusing to continue"
+    );
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+        None::<&str>,
+    )
+    .context("cannot make sandbox mounts private")?;
+    patchbay::check_caps().context("namespace networking capabilities are unavailable")?;
+    Ok(())
+}
+
+pub struct Topology {
+    // Retain the lab until every endpoint, PTY, and device task has stopped.
+    _lab: Lab,
+    host: Device,
+    client: Device,
+    alternate: Router,
+}
+
+pub async fn prepare() -> Result<Topology> {
+    timeout(Duration::from_secs(10), async {
+        let lab = Lab::new().await?;
+        let public = lab
+            .add_router("host-router")
+            .preset(RouterPreset::PublicV4)
+            .build()
+            .await?;
+        let first = lab
+            .add_router("nat-a")
+            .preset(RouterPreset::PublicV4)
+            .nat(Nat::Moderate)
+            .downstream_cidr("10.71.0.0/24".parse()?)
+            .build()
+            .await?;
+        let alternate = lab
+            .add_router("nat-b")
+            .preset(RouterPreset::PublicV4)
+            .nat(Nat::Moderate)
+            .downstream_cidr("10.72.0.0/24".parse()?)
+            .build()
+            .await?;
+        let host = lab
+            .add_device("pty-host")
+            .iface("eth0", public.id())
+            .build()
+            .await?;
+        let client = lab
+            .add_device("terminal-client")
+            .iface("eth0", first.id())
+            .build()
+            .await?;
+        // Exercise tc/netem during preflight, not midway through assertions.
+        client
+            .iface("eth0")
+            .context("client interface")?
+            .set_condition(LinkCondition::new().latency_ms(1), LinkDirection::Both)
+            .await?;
+        // Patchbay 0.7 logs some tc failures without returning an error.
+        // Read kernel state so missing sch_netem produces an explicit skip.
+        client.run_sync(|| {
+            let output = Command::new("tc")
+                .args(["qdisc", "show", "dev", "eth0"])
+                .output()
+                .context("reading the namespace qdisc")?;
+            ensure!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("netem"),
+                "tc netem is unavailable in the private namespace (kernel sch_netem required)"
+            );
+            Ok(())
+        })?;
+        Ok(Topology {
+            _lab: lab,
+            host,
+            client,
+            alternate,
+        })
+    })
+    .await
+    .context("namespace topology setup deadline")?
+}
+
+pub async fn run(topology: &Topology, selection: &str) -> Result<()> {
+    if selection == "all" || selection == "outage" {
+        case(topology, false).await.context("outage and recovery")?;
+        println!("PASS outage: attachment recovered, writer reset, no input replay");
+    }
+    if selection == "all" || selection == "migration" {
+        case(topology, true).await.context("NAT path migration")?;
+        println!("PASS migration: new subnet and NAT path, same writer, exact PTY input count");
+    }
+    Ok(())
+}
+
+async fn case(topology: &Topology, migrate: bool) -> Result<()> {
+    let key = SecretKey::generate();
+    let peer = key.public();
+    let server = topology
+        .host
+        .spawn(async move |_| {
+            // The shell counts effects, not transport receipts. Raw mode and no
+            // echo prevent the terminal driver from creating false evidence.
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                "stty raw -echo || exit; count=0; printf 'READY\\r\\n'; \
+                 while IFS= read -r line; do \
+                   case \"$line\" in \
+                     write) count=$((count + 1)); printf 'W=%s\\r\\n' \"$count\" ;; \
+                     report) printf 'REPORT=%s\\r\\n' \"$count\" ;; \
+                     *) printf 'BAD-INPUT\\r\\n' ;; \
+                   esac; \
+                 done",
+            ]);
+            let host = Host::new(vec![Launch {
+                command,
+                options: Default::default(),
+                history: None,
+            }])?;
+            Server::bind(
+                Network::direct(SecretKey::generate()),
+                host,
+                [(peer, Access::ALL)].into(),
+                None,
+            )
+            .await
+        })?
+        .await
+        .context("host namespace worker")??;
+    let addr = server.addr();
+    let alternate = topology.alternate.clone();
+    // Replica owns thread-affine native state. Keep its reactor and sockets
+    // on one dedicated thread inside the client's network namespace.
+    let device = topology.client.clone();
+    let task = topology.client.spawn_thread(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async move {
+                let client = Client::connect(Network::direct(key), addr).await?;
+                let result = timeout(CASE_DEADLINE, async {
+                    let Response::Sessions(sessions) = client.call(Request::List).await? else {
+                        bail!("expected session list")
+                    };
+                    ensure!(sessions.len() == 1, "expected one genuine PTY");
+                    let session = sessions[0];
+                    client.call(Request::Attach { session }).await?;
+                    client.call(Request::Claim).await?;
+                    let mut replica = Replica::new();
+                    replica.sync(&client).await?;
+                    expect_output(&mut replica, &client, "READY").await?;
+                    let seed = Uuid::new_v4();
+                    input(&client, seed, b"write\n").await?;
+                    expect_output(&mut replica, &client, "W=1").await?;
+                    if migrate {
+                        migration(&client, &device, &alternate, &mut replica).await?;
+                    } else {
+                        outage(&client, &device, &mut replica, seed).await?;
+                    }
+                    ensure!(
+                        !replica
+                            .session()?
+                            .read("screen", "plain")?
+                            .contains("BAD-INPUT"),
+                        "PTY received unexpected input"
+                    );
+                    ensure!(
+                        client
+                            .paths()
+                            .await?
+                            .iter()
+                            .any(|path| path.direct && path.selected),
+                        "expected an isolated direct QUIC path, not a relay"
+                    );
+                    Ok(())
+                })
+                .await
+                .context("PTY network scenario deadline")
+                .and_then(|result| result);
+                client.close().await;
+                result
+            })
+    })?;
+    let result = tokio::task::spawn_blocking(move || task.join())
+        .await
+        .context("joining client worker")?
+        .map_err(|_| anyhow::anyhow!("client namespace worker panicked"))?;
+    server.shutdown().await;
+    result
+}
+
+async fn outage(client: &Client, device: &Device, replica: &mut Replica, seed: Uuid) -> Result<()> {
+    let iface = device.iface("eth0").context("client interface")?;
+    iface.link_down().await?;
+    let lost = Uuid::new_v4();
+    match timeout(
+        OUTAGE_DEADLINE,
+        client.call(Request::Input {
+            id: lost,
+            bytes: b"write\n".to_vec(),
+        }),
+    )
+    .await
+    {
+        Err(_) => {} // Cancellation closes the uncertain command stream.
+        Ok(Err(Error::Uncertain(_) | Error::Disconnected(_) | Error::Io(_))) => {}
+        other => bail!("mutation unexpectedly completed during total outage: {other:?}"),
+    }
+    iface.link_up().await?;
+    client.network_change().await?;
+    client.reconnect().await?;
+    ensure!(
+        client.lifecycle() == Lifecycle::Connected,
+        "recovery did not connect"
+    );
+    // Sync uses the saved attachment; this never issues another Attach.
+    replica.sync(client).await?;
+    ensure!(
+        matches!(
+            client.call(Request::Receipt { id: lost }).await?,
+            Response::Input(InputStatus::Unknown)
+        ),
+        "input sent during a complete outage reached the host"
+    );
+    ensure!(
+        matches!(
+            client
+                .call(Request::Input {
+                    id: Uuid::new_v4(),
+                    bytes: b"write\n".to_vec(),
+                })
+                .await,
+            Err(Error::Remote(_))
+        ),
+        "reconnect restored writer authority"
+    );
+    client.call(Request::Claim).await?;
+    // An explicit retry of accepted input must also retain its original effect.
+    input(client, seed, b"write\n").await?;
+    input(client, Uuid::new_v4(), b"report\n").await?;
+    expect_output(replica, client, "REPORT=1").await?;
+    input(client, Uuid::new_v4(), b"write\n").await?;
+    expect_output(replica, client, "W=2").await?;
+    Ok(())
+}
+
+async fn migration(
+    client: &Client,
+    device: &Device,
+    alternate: &Router,
+    replica: &mut Replica,
+) -> Result<()> {
+    let before = device.ip().context("initial client address")?;
+    device
+        .iface("eth0")
+        .context("client interface")?
+        .replug(alternate.id())
+        .await?;
+    let after = device.ip().context("migrated client address")?;
+    ensure!(
+        before != after,
+        "migration did not change the source subnet"
+    );
+    ensure!(
+        after.octets()[..3] == [10, 72, 0],
+        "wrong destination subnet"
+    );
+    client.network_change().await?;
+    // Do not reconnect or reclaim. A successful write proves that the existing
+    // authenticated QUIC connection, attachment, and writer survived NAT rebinding.
+    input(client, Uuid::new_v4(), b"write\n").await?;
+    expect_output(replica, client, "W=2").await?;
+    input(client, Uuid::new_v4(), b"report\n").await?;
+    expect_output(replica, client, "REPORT=2").await?;
+    ensure!(
+        client.lifecycle() == Lifecycle::Connected,
+        "migration disconnected"
+    );
+    Ok(())
+}
+
+async fn input(client: &Client, id: Uuid, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        matches!(
+            client
+                .call(Request::Input {
+                    id,
+                    bytes: bytes.to_vec()
+                })
+                .await?,
+            Response::Input(InputStatus::Accepted { .. })
+        ),
+        "expected an input receipt"
+    );
+    Ok(())
+}
+
+async fn expect_output(replica: &mut Replica, client: &Client, expected: &str) -> Result<()> {
+    loop {
+        let screen = replica.session()?.read("screen", "plain")?;
+        if screen.lines().any(|line| line.trim_end() == expected) {
+            return Ok(());
+        }
+        ensure!(
+            !screen.contains("BAD-INPUT"),
+            "PTY received unexpected input"
+        );
+        replica.watch(client).await?;
+    }
+}

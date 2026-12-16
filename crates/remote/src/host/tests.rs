@@ -25,6 +25,8 @@ fn owner() -> (HostOwner, SessionId, SessionId) {
             cells: HashMap::from([(first, (10, 20)), (second, (10, 20))]),
             ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
             fingerprint_key: [0; 32],
+            artifacts: artifacts::Store::default(),
+            recordings: HashMap::new(),
             controls: Arc::new(Mutex::new(Vec::new())),
             changed,
         },
@@ -382,4 +384,188 @@ async fn cancelling_watch_drops_its_only_subscription() {
     }
     assert_eq!(host.changed.receiver_count(), 0);
     host.disconnect(connection).await;
+}
+
+#[test]
+fn visible_updates_drop_history_metadata_and_inactive_screen() {
+    let (mut host, session, _) = owner();
+    host.scheduler
+        .with_session(session, |source| {
+            source
+                .feed(b"\x1b]2;private-title\x07\x1b]7;file:///private/path\x07private-primary\r\n")
+                .unwrap();
+            for _ in 0..40 {
+                source.feed(b"private-history\r\n").unwrap();
+            }
+            source
+                .feed(b"\x1b[?1049h\x1b[2J\x1b[Hpublic-visible")
+                .unwrap();
+        })
+        .unwrap();
+    let update = host.visible_sync(session).unwrap();
+    let Change::Full(bytes) = update.change else {
+        panic!("view must never send raw deltas")
+    };
+    let recovered =
+        persistence::RecoveredSnapshot::decode(&bytes, None, &persistence::Limits::default())
+            .unwrap();
+    assert_eq!(recovered.metadata().source_session_id, session);
+    assert!(recovered.metadata().title.is_empty());
+    assert!(recovered.metadata().cwd.is_none());
+    let mut visible = recovered.restore(SessionOptions::default()).unwrap();
+    let screen = visible.view().unwrap().read("screen", "plain").unwrap();
+    assert!(screen.contains("public-visible"));
+    assert!(!screen.contains("private"));
+    assert!(
+        visible
+            .view()
+            .unwrap()
+            .read("history", "plain")
+            .unwrap()
+            .is_empty()
+    );
+    visible.feed(b"\x1b[?1049l").unwrap();
+    assert!(
+        !visible
+            .view()
+            .unwrap()
+            .read("screen", "plain")
+            .unwrap()
+            .contains("private")
+    );
+    let connection = Uuid::new_v4();
+    dispatch(&mut host, connection, Request::Attach { session }, None).unwrap();
+    assert!(matches!(
+        dispatch(
+            &mut host,
+            connection,
+            Request::ViewWatch {
+                since: Cursor {
+                    session,
+                    sequence: 0
+                }
+            },
+            None
+        )
+        .unwrap(),
+        Reply::Pending(_)
+    ));
+    let Reply::Response(Response::Update(update)) = dispatch(
+        &mut host,
+        connection,
+        Request::View {
+            since: Some(Cursor {
+                session,
+                sequence: 0,
+            }),
+        },
+        None,
+    )
+    .unwrap() else {
+        panic!("view response")
+    };
+    assert!(matches!(update.change, Change::Full(_)));
+}
+
+#[test]
+fn immutable_exports_require_history_on_every_range_and_stay_session_scoped() {
+    let (mut host, session, other) = owner();
+    let connection = Uuid::new_v4();
+    dispatch(&mut host, connection, Request::Attach { session }, None).unwrap();
+    let Reply::Response(Response::Export(manifest)) = dispatch(
+        &mut host,
+        connection,
+        Request::Export {
+            kind: crate::artifact::Kind::Checkpoint,
+        },
+        None,
+    )
+    .unwrap() else {
+        panic!("export manifest")
+    };
+    let range = host.artifacts.range(session, manifest.id, 0).unwrap();
+    manifest.verify_range(&range).unwrap();
+    assert!(host.artifacts.range(other, manifest.id, 0).is_err());
+    let (reply, _) = oneshot::channel();
+    assert!(matches!(
+        host.dispatch(&mut Call {
+            connection,
+            peer: peer(1),
+            access: Access::READ_ONLY,
+            request: Request::Artifact {
+                id: manifest.id,
+                offset: 0
+            },
+            expected: None,
+            reply,
+        }),
+        Err(Error::Denied)
+    ));
+    let reconnected = Uuid::new_v4();
+    dispatch(&mut host, reconnected, Request::Attach { session }, None).unwrap();
+    assert!(matches!(
+        dispatch(
+            &mut host,
+            reconnected,
+            Request::Artifact {
+                id: manifest.id,
+                offset: 0
+            },
+            None
+        )
+        .unwrap(),
+        Reply::Response(Response::Artifact(_))
+    ));
+}
+
+#[test]
+fn recording_export_seals_real_output_without_input_capture() {
+    let (mut host, session, _) = owner();
+    host.scheduler
+        .with_session(session, |source| {
+            source
+                .start_recording_with_limits(
+                    terminal_engine::recording::Options::default(),
+                    terminal_engine::recording::RetentionLimits {
+                        max_events: 100,
+                        max_heap_bytes: 1024 * 1024,
+                    },
+                )
+                .unwrap();
+            source.feed(b"recorded-output").unwrap();
+        })
+        .unwrap();
+    let manifest = host
+        .export(session, crate::artifact::Kind::Recording)
+        .unwrap();
+    let mut bytes = Vec::new();
+    for offset in (0..manifest.size).step_by(crate::CHUNK) {
+        bytes.extend(
+            host.artifacts
+                .range(session, manifest.id, offset)
+                .unwrap()
+                .bytes,
+        );
+    }
+    manifest.verify(&bytes).unwrap();
+    let recording = terminal_engine::recording::Recording::from_json(&bytes).unwrap();
+    assert!(recording.events().iter().any(|event| matches!(
+        &event.kind, terminal_engine::recording::Event::Output { bytes } if bytes == b"recorded-output"
+    )));
+    assert!(
+        !recording
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, terminal_engine::recording::Event::Input { .. }))
+    );
+    host.scheduler
+        .with_session(session, |source| source.feed(b"later-output"))
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(
+        host.export(session, crate::artifact::Kind::Recording)
+            .unwrap(),
+        manifest
+    );
 }

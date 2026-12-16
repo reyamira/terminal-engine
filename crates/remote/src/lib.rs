@@ -1,11 +1,15 @@
 //! Native remote sessions. The host owns the PTYs independently of any connection.
 //! Only pair trusted hosts: initial synchronization can contain native terminal data.
-//! Access to a live session includes its screen and scrollback, even when document
-//! capture is disabled. Peer keys are identities, not bearer tokens.
+//! Unscoped live access includes scrollback, even with document capture disabled.
+//! Session grants without history are visible-only. Peer keys identify devices.
+pub mod artifact;
 mod client;
+#[cfg(feature = "device")]
+pub mod device;
 mod files;
 mod host;
 mod identity;
+mod launch;
 mod network;
 mod protocol;
 mod replica;
@@ -16,9 +20,11 @@ pub use files::Files;
 pub use host::{Host, Launch};
 pub use identity::{generate_key, read_key};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+pub use launch::Capture;
 pub use network::Network;
 pub use protocol::*;
 pub use replica::Replica;
+pub use server::Active;
 pub use server::Server;
 pub use terminal_engine::SessionId;
 pub use uuid::Uuid;

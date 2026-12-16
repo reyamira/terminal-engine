@@ -4,11 +4,9 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
-use terminal_engine::{SessionOptions, document};
 use terminal_engine_remote::{
-    Access, EndpointId, Files, Host, Launch, Network, RelayUrl, Server, generate_key, read_key,
+    Access, Capture, EndpointId, Files, Host, Network, RelayUrl, Server, generate_key, read_key,
 };
 
 #[derive(Deserialize)]
@@ -21,6 +19,8 @@ struct Config {
     commands: Vec<Vec<String>>,
     #[serde(default)]
     history: bool,
+    #[serde(default)]
+    recording: bool,
     files: Option<Share>,
 }
 
@@ -54,27 +54,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .files
         .map(|share| Files::new(share.root, share.max_bytes))
         .transpose()?;
-    let mut launches = Vec::new();
-    for argv in config.commands {
-        let (program, args) = argv.split_first().ok_or("empty command")?;
-        let mut command = Command::new(program);
-        command.args(args);
-        launches.push(Launch {
-            command,
-            options: SessionOptions {
-                event_retention: Some(256),
-                scrollback_max_bytes: Some(8 << 20),
-                image_storage_limit: 4 << 20,
-                ..Default::default()
-            },
-            history: config.history.then(document::Options::default),
-        });
-    }
+    let host = Host::from_commands(
+        &config.commands,
+        Capture {
+            history: config.history,
+            recording: config.recording,
+        },
+    )?;
     let network = Network {
         secret,
         relays: config.relays.clone(),
     };
-    let server = Server::bind(network, Host::new(launches)?, config.peers, files).await?;
+    let server = Server::bind(network, host, config.peers, files).await?;
     let mut addr = server.addr();
     for relay in config.relays {
         addr = addr.with_relay_url(relay);

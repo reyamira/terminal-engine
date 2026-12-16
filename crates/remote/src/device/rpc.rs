@@ -1,0 +1,288 @@
+use super::{Control, PAIR_ALPN, runtime::Runtime};
+use crate::{EndpointAddr, EndpointId, Error, Request, Result, SecretKey, SessionId, read_key};
+use iroh::{
+    Endpoint,
+    endpoint::{Connection, NetReportConfig, PortmapperConfig, presets},
+};
+use irpc::{
+    channel::{mpsc, oneshot},
+    rpc::read_request,
+    rpc_requests,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{path::Path, time::Duration};
+use tokio::time::timeout;
+
+const LOCAL: &[u8] = b"terminal-engine/control/1";
+const DEADLINE: Duration = Duration::from_secs(15);
+const PART: usize = 256 * 1024;
+const MAX_REPLY: usize = crate::MAX_FRAME + PART;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Manage(Vec<u8>);
+#[derive(Debug, Serialize, Deserialize)]
+struct Terminal {
+    host: EndpointId,
+    session: Option<SessionId>,
+    request: Request,
+}
+
+// irpc frames are smaller than a full terminal checkpoint. An explicit final
+// fragment distinguishes a complete reply from a cancelled stream.
+#[derive(Debug, Serialize, Deserialize)]
+enum Part {
+    Data(Vec<u8>),
+    End(Vec<u8>),
+    Failure(String),
+    Denied,
+    Uncertain(String),
+}
+
+#[rpc_requests(message=LocalMessage)]
+#[derive(Debug, Serialize, Deserialize)]
+enum LocalProtocol {
+    #[rpc(tx=mpsc::Sender<Part>)]
+    Manage(Manage),
+    #[rpc(tx=mpsc::Sender<Part>)]
+    Terminal(Terminal),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Enrollment {
+    Ticket(String),
+    Tailnet,
+}
+#[rpc_requests(message=PairMessage)]
+#[derive(Debug, Serialize, Deserialize)]
+enum PairProtocol {
+    #[rpc(tx=oneshot::Sender<Option<bool>>)]
+    Enroll(Enrollment),
+}
+
+fn lost(e: impl std::fmt::Display) -> Error {
+    Error::Disconnected(e.to_string())
+}
+fn invalid(e: impl std::fmt::Display) -> Error {
+    Error::Invalid(e.to_string())
+}
+
+pub(super) async fn loopback(key: SecretKey) -> Result<Endpoint> {
+    Endpoint::builder(presets::Minimal)
+        .secret_key(key)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .map_err(invalid)?
+        .clear_relay_transports()
+        .clear_address_lookup()
+        .portmapper_config(PortmapperConfig::Disabled)
+        .net_report_config(NetReportConfig::minimal())
+        .alpns(vec![LOCAL.to_vec()])
+        .bind()
+        .await
+        .map_err(lost)
+}
+
+/// Authenticated application connection. Only the approved application key is needed.
+pub struct DeviceClient {
+    endpoint: Endpoint,
+    addr: EndpointAddr,
+}
+impl DeviceClient {
+    pub async fn new(addr: EndpointAddr, key: SecretKey) -> Result<Self> {
+        if addr.addrs.len() != 1 || !addr.ip_addrs().any(|a| a.ip().is_loopback()) {
+            return Err(Error::Denied);
+        }
+        Ok(Self {
+            endpoint: loopback(key).await?,
+            addr,
+        })
+    }
+    pub fn id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+    pub async fn close(&self) {
+        self.endpoint.close().await;
+    }
+
+    /// Calls are never replayed. A watch may remain pending until a change or revocation.
+    pub async fn call(&self, command: Control) -> Result<Value> {
+        let conn = timeout(DEADLINE, self.endpoint.connect(self.addr.clone(), LOCAL))
+            .await
+            .map_err(lost)?
+            .map_err(lost)?;
+        let rpc = irpc::Client::<LocalProtocol>::boxed(conn.clone());
+        let watch = matches!(
+            &command,
+            Control::Remote {
+                request: Request::Watch { .. } | Request::ViewWatch { .. },
+                ..
+            }
+        );
+        let exchange = async {
+            let mut parts = match command {
+                Control::Remote {
+                    host,
+                    session,
+                    request,
+                } => {
+                    rpc.server_streaming(
+                        Terminal {
+                            host,
+                            session,
+                            request,
+                        },
+                        2,
+                    )
+                    .await
+                }
+                other => {
+                    rpc.server_streaming(Manage(serde_json::to_vec(&other).map_err(invalid)?), 2)
+                        .await
+                }
+            }
+            .map_err(lost)?;
+            let mut bytes = Vec::new();
+            loop {
+                let part = parts
+                    .recv()
+                    .await
+                    .map_err(lost)?
+                    .ok_or_else(|| lost("incomplete device response"))?;
+                let last = matches!(part, Part::End(_));
+                let data = match part {
+                    Part::Failure(e) => return Err(Error::Remote(e)),
+                    Part::Denied => return Err(Error::Denied),
+                    Part::Uncertain(e) => return Err(Error::Uncertain(e)),
+                    Part::Data(data) | Part::End(data) => data,
+                };
+                if bytes.len() + data.len() > MAX_REPLY {
+                    return Err(invalid("device response exceeds limit"));
+                }
+                if last && bytes.is_empty() {
+                    return serde_json::from_slice(&data).map_err(invalid);
+                }
+                bytes.extend_from_slice(&data);
+                if last {
+                    return serde_json::from_slice(&bytes).map_err(invalid);
+                }
+            }
+        };
+        let result = if watch {
+            exchange.await
+        } else {
+            timeout(Duration::from_secs(45), exchange)
+                .await
+                .map_err(lost)
+                .and_then(|r| r)
+        };
+        conn.close(0u32.into(), b"complete");
+        match result {
+            Err(Error::Disconnected(message)) => Err(Error::Uncertain(message)),
+            other => other,
+        }
+    }
+}
+
+/// Local owner helper. Other applications use DeviceClient, not owner.key.
+pub async fn control(dir: &Path, cmd: Control) -> Result<Value> {
+    let addr =
+        serde_json::from_slice(&std::fs::read(dir.join("control.json"))?).map_err(invalid)?;
+    let api = DeviceClient::new(addr, read_key(&dir.join("owner.key"))?).await?;
+    let result = api.call(cmd).await;
+    api.close().await;
+    result
+}
+
+pub(super) async fn local(service: &Runtime, conn: Connection) {
+    let peer = conn.remote_id();
+    let Ok(Ok(Some(message))) = timeout(DEADLINE, read_request::<LocalProtocol>(&conn)).await
+    else {
+        return;
+    };
+    let (tx, cmd) = match message {
+        LocalMessage::Manage(msg) => (
+            msg.tx,
+            serde_json::from_slice::<Control>(&msg.inner.0).map_err(invalid),
+        ),
+        LocalMessage::Terminal(msg) => {
+            let Terminal {
+                host,
+                session,
+                request,
+            } = msg.inner;
+            (
+                msg.tx,
+                Ok(Control::Remote {
+                    host,
+                    session,
+                    request,
+                }),
+            )
+        }
+    };
+    let result = match cmd {
+        Ok(command @ Control::Remote { .. }) => tokio::select! {
+            biased;
+            _=service.stop.cancelled()=>return,
+            _=tx.closed()=>return,
+            result=service.execute(peer,command)=>result,
+        },
+        Ok(command) => service.execute(peer, command).await,
+        Err(error) => Err(error),
+    };
+    let send = async {
+        let last = match result {
+            Ok(bytes) if bytes.len() <= PART => Part::End(bytes),
+            Ok(bytes) if bytes.len() <= MAX_REPLY => {
+                let mut chunks = bytes.chunks_exact(PART);
+                for chunk in &mut chunks {
+                    if tx.send(Part::Data(chunk.to_vec())).await.is_err() {
+                        return;
+                    }
+                }
+                Part::End(chunks.remainder().to_vec())
+            }
+            Ok(_) => Part::Failure("reply exceeds device limit".into()),
+            Err(Error::Denied) => Part::Denied,
+            Err(Error::Uncertain(message)) => Part::Uncertain(message),
+            Err(error) => Part::Failure(error.to_string()),
+        };
+        let _ = tx.send(last).await;
+        drop(tx);
+        conn.closed().await;
+    };
+    let _ = timeout(DEADLINE, send).await;
+}
+
+pub(super) async fn enroll(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    request: Enrollment,
+) -> Result<bool> {
+    let conn = timeout(DEADLINE, endpoint.connect(addr, PAIR_ALPN))
+        .await
+        .map_err(lost)?
+        .map_err(lost)?;
+    let rpc = irpc::Client::<PairProtocol>::boxed(conn.clone());
+    let reply = timeout(DEADLINE, rpc.rpc(request)).await;
+    conn.close(0u32.into(), b"done");
+    reply
+        .map_err(|e| Error::Uncertain(e.to_string()))?
+        .map_err(|e| Error::Uncertain(e.to_string()))?
+        .ok_or(Error::Denied)
+}
+
+pub(super) async fn incoming(service: &Runtime, conn: Connection) {
+    let Ok(Ok(Some(PairMessage::Enroll(msg)))) =
+        timeout(DEADLINE, read_request::<PairProtocol>(&conn)).await
+    else {
+        return;
+    };
+    let result = service.admit(&conn, msg.inner).await;
+    let _ = timeout(DEADLINE, async {
+        let _ = msg.tx.send(result.ok()).await;
+        conn.closed().await;
+    })
+    .await;
+}

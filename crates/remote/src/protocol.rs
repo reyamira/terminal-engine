@@ -6,9 +6,9 @@ pub const MAX_INPUT: usize = 65536;
 pub const CHUNK: usize = 65536;
 pub const MAX_FRAME: usize = 32 * 1024 * 1024;
 
-/// Local grants for a paired peer. Never accepted from the wire. All paired peers
-/// may see every session's live terminal state, including retained scrollback.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+/// Local permissions, never accepted from the wire. Unscoped peers can read
+/// live state and scrollback. Session grants without history see only visible text.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Access {
     pub write: bool,
@@ -46,6 +46,13 @@ pub enum Request {
     Watch {
         since: Cursor,
     },
+    /// Current visible text only; never sends deltas or hidden terminal state.
+    View {
+        since: Option<Cursor>,
+    },
+    ViewWatch {
+        since: Cursor,
+    },
     Input {
         id: Uuid,
         #[serde(with = "binary")]
@@ -63,6 +70,15 @@ pub enum Request {
         limit: u32,
     },
     Checkpoint,
+    /// Freeze an immutable export of the attached session.
+    Export {
+        kind: crate::artifact::Kind,
+    },
+    /// Re-fetch one aligned, bounded range. History permission is required.
+    Artifact {
+        id: crate::artifact::Id,
+        offset: u64,
+    },
     Download {
         name: String,
         offset: u64,
@@ -76,6 +92,12 @@ pub enum Request {
     },
 }
 
+impl Request {
+    pub fn is_artifact(&self) -> bool {
+        matches!(self, Self::Export { .. } | Self::Artifact { .. })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Response {
@@ -86,6 +108,8 @@ pub enum Response {
     Input(InputStatus),
     History(History),
     Checkpoint(#[serde(with = "binary")] Vec<u8>),
+    Export(crate::artifact::Manifest),
+    Artifact(crate::artifact::Range),
     Chunk {
         offset: u64,
         #[serde(with = "binary")]
@@ -163,15 +187,15 @@ pub enum InputStatus {
     },
 }
 
-mod binary {
+pub(crate) mod binary {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
-    pub(super) fn serialize<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(&base64::display::Base64Display::new(data, &STANDARD))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<u8>, D::Error> {
         let data = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
