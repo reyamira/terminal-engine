@@ -3,10 +3,12 @@ set -euo pipefail
 binding_root="$(cd -P "$(dirname "$0")" && pwd)"
 usage() {
     cat <<'HELP'
-Usage: generate-bindings.sh [--remote] [--out-dir DIR] [--profile debug|release] [--library FILE] LANGUAGE...
+Usage: generate-bindings.sh [--features FEATURES] [--remote|--device|--directory] [--out-dir DIR] [--profile debug|release] [--library FILE] LANGUAGE...
 Languages: python swift kotlin
 Build once, then generate each language below DIR (default: target/bindings).
 --remote includes the optional remote client API when building the library.
+--device includes the typed local application client; --directory also includes directory lookup.
+--features accepts a comma-separated Cargo feature list in addition to bindgen.
 --library reuses a built library and requires an existing bindgen executable.
 BINDGEN_BIN overrides the generator executable. Generated files stay outside source.
 HELP
@@ -20,6 +22,11 @@ while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --remote) features+=,remote; shift ;;
+        --device) features+=,device; shift ;;
+        --directory) features+=,directory; shift ;;
+        --features)
+            (($# >= 2)) && [[ -n "$2" ]] || { usage >&2; exit 2; }
+            features+=",$2"; shift 2 ;;
         --out-dir|--profile|--library)
             (($# >= 2)) || { usage >&2; exit 2; }
             case "$1" in

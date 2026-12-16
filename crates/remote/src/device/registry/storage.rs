@@ -245,9 +245,15 @@ fn replaceable(dir: &Path) -> Result<()> {
     private_directory(dir)?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if !["device.key", "owner.key", STATE, "control.json"]
-            .iter()
-            .any(|name| entry.file_name() == std::ffi::OsStr::new(name))
+        if ![
+            "device.key",
+            "owner.key",
+            STATE,
+            "control.json",
+            "directory.redb",
+        ]
+        .iter()
+        .any(|name| entry.file_name() == std::ffi::OsStr::new(name))
         {
             return Err(invalid(
                 "device directory contains unrelated files; refusing replacement",

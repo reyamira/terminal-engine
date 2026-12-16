@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) struct Runtime {
     pub server: Server,
+    #[cfg(feature = "directory")]
+    pub directory: Option<super::directory::Directory>,
     pub owner: EndpointId,
     pub endpoint: Endpoint,
     pub relay_urls: Vec<RelayUrl>,
@@ -43,9 +45,24 @@ impl<T> Route<T> {
         }
     }
 }
+struct HostRoute {
+    contact: Contact,
+    #[cfg(feature = "directory")]
+    refresh: Mutex<()>,
+}
+impl HostRoute {
+    fn route(contact: Contact) -> Route<Arc<Self>> {
+        Route::new(Arc::new(Self {
+            contact,
+            #[cfg(feature = "directory")]
+            refresh: Mutex::new(()),
+        }))
+    }
+}
+
 pub(super) struct Routes {
     apps: HashMap<EndpointId, Route<Grant>>,
-    hosts: HashMap<EndpointId, Route<Contact>>,
+    hosts: HashMap<EndpointId, Route<Arc<HostRoute>>>,
 }
 impl Routes {
     pub fn load(registry: &Registry, discovery: &Discovery) -> Self {
@@ -61,7 +78,7 @@ impl Routes {
             .into_iter()
             .map(|(id, h)| {
                 discovery.remember(h.addr.clone());
-                (id, Route::new(h))
+                (id, HostRoute::route(h))
             })
             .collect();
         Self { apps, hosts }
@@ -155,10 +172,14 @@ impl Runtime {
             old.end.cancel();
             self.broker.forget(id).await;
             self.discovery.forget(id);
+            #[cfg(feature = "directory")]
+            if let Some(directory) = &self.directory {
+                directory.forget(id).await?;
+            }
         }
         if let Some(contact) = value {
             self.discovery.remember(contact.addr.clone());
-            routes.hosts.insert(id, Route::new(contact));
+            routes.hosts.insert(id, HostRoute::route(contact));
         }
         Ok(())
     }
@@ -207,7 +228,7 @@ impl Runtime {
         }
     }
     pub async fn execute(&self, peer: EndpointId, cmd: Control) -> Result<Vec<u8>> {
-        if matches!(cmd, Control::Hosts | Control::Remote { .. }) {
+        if matches!(cmd, Control::Hosts) || cmd.uses_data_capacity() {
             let routes = self.routes.read().await;
             let (grant, end) = if peer == self.owner {
                 (
@@ -226,6 +247,33 @@ impl Runtime {
                     .ok_or(Error::Denied)?;
                 (app.value.clone(), app.end.clone())
             };
+            #[cfg(feature = "directory")]
+            if let Control::Directory { host } | Control::CachedDirectory { host } = cmd {
+                let directory = self.directory.as_ref().ok_or(Error::Denied)?;
+                let route = routes.hosts.get(&host).ok_or(Error::Denied)?;
+                let (route, forgotten) = (route.value.clone(), route.end.clone());
+                drop(routes);
+                let cached = matches!(cmd, Control::CachedDirectory { .. });
+                if cached && peer != self.owner {
+                    return Err(Error::Denied);
+                }
+                let mut entry = tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => return Err(Error::Denied),
+                    _ = end.cancelled() => return Err(Error::Denied),
+                    _ = forgotten.cancelled() => return Err(Error::Denied),
+                    _ = crate::server::wait_expiry(grant.expires) => return Err(Error::Denied),
+                    value = async {
+                        let _guard = route.refresh.lock().await;
+                        directory.read(&self.endpoint, route.contact.addr.clone(), cached, forgotten.clone()).await
+                    } => value?,
+                };
+                if !grant.valid() || forgotten.is_cancelled() || end.is_cancelled() {
+                    return Err(Error::Denied);
+                }
+                entry.restrict(&grant);
+                return encode(entry);
+            }
             let Control::Remote {
                 host,
                 session,
@@ -236,17 +284,17 @@ impl Runtime {
                     routes
                         .hosts
                         .iter()
-                        .map(|(id, h)| (id, &h.value.name))
+                        .map(|(id, h)| (id, &h.value.contact.name))
                         .collect::<HashMap<_, _>>(),
                 );
             };
             let route = routes.hosts.get(&host).ok_or(Error::Denied)?;
-            let (contact, forgotten) = (route.value.clone(), route.end.clone());
+            let (host_route, forgotten) = (route.value.clone(), route.end.clone());
             drop(routes);
             return tokio::select! {biased;
                 _=end.cancelled()=>Err(Error::Denied),
                 _=forgotten.cancelled()=>Err(Error::Denied),
-                result=self.broker.call(peer,&grant,&contact,session,request)=>encode(result?),
+                result=self.broker.call(peer,&grant,&host_route.contact,session,request)=>encode(result?),
             };
         }
         if peer != self.owner {

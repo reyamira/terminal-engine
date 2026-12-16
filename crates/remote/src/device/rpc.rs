@@ -55,11 +55,17 @@ pub(super) enum Enrollment {
     Ticket(String),
     Tailnet,
 }
+#[cfg(feature = "directory")]
+use super::directory::{Query, Reply};
+
 #[rpc_requests(message=PairMessage)]
 #[derive(Debug, Serialize, Deserialize)]
 enum PairProtocol {
     #[rpc(tx=oneshot::Sender<Option<bool>>)]
     Enroll(Enrollment),
+    #[cfg(feature = "directory")]
+    #[rpc(tx=oneshot::Sender<Option<Reply>>)]
+    Directory(Query),
 }
 
 fn lost(e: impl std::fmt::Display) -> Error {
@@ -109,6 +115,13 @@ impl DeviceClient {
 
     /// Calls are never replayed. A watch may remain pending until a change or revocation.
     pub async fn call(&self, command: Control) -> Result<Value> {
+        self.request(command).await
+    }
+
+    pub(super) async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        command: Control,
+    ) -> Result<T> {
         let conn = timeout(DEADLINE, self.endpoint.connect(self.addr.clone(), LOCAL))
             .await
             .map_err(lost)?
@@ -232,7 +245,7 @@ pub(super) async fn local(
     // An owner can also act as a terminal client. In particular a `Watch`
     // must not consume the capacity reserved for administration.
     let cmd = match cmd {
-        Ok(command @ Control::Remote { .. }) if peer == service.owner => data
+        Ok(command) if peer == service.owner && command.uses_data_capacity() => data
             .clone()
             .try_acquire_owned()
             .map(|permit| {
@@ -243,7 +256,7 @@ pub(super) async fn local(
         other => other,
     };
     let result = match cmd {
-        Ok(command @ Control::Remote { .. }) => tokio::select! {
+        Ok(command) if command.uses_data_capacity() => tokio::select! {
             biased;
             _=service.stop.cancelled()=>return,
             _=tx.closed()=>return,
@@ -296,16 +309,37 @@ pub(super) async fn enroll(
         .ok_or(Error::Denied)
 }
 
+#[cfg(feature = "directory")]
+pub(super) async fn directory(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    query: Query,
+) -> Result<Option<Reply>> {
+    timeout(DEADLINE, async {
+        let conn = endpoint.connect(addr, PAIR_ALPN).await.map_err(lost)?;
+        let rpc = irpc::Client::<PairProtocol>::boxed(conn.clone());
+        let result = rpc.rpc(query).await.map_err(lost);
+        conn.close(0u32.into(), b"done");
+        result
+    })
+    .await
+    .map_err(lost)?
+}
+
 pub(super) async fn incoming(service: &Runtime, conn: Connection) {
-    let Ok(Ok(Some(PairMessage::Enroll(msg)))) =
-        timeout(DEADLINE, read_request::<PairProtocol>(&conn)).await
-    else {
+    let Ok(Ok(Some(message))) = timeout(DEADLINE, read_request::<PairProtocol>(&conn)).await else {
         return;
     };
-    let result = service.admit(&conn, msg.inner).await;
-    let _ = timeout(DEADLINE, async {
-        let _ = msg.tx.send(result.ok()).await;
-        conn.closed().await;
-    })
-    .await;
+    match message {
+        PairMessage::Enroll(msg) => {
+            let result = service.admit(&conn, msg.inner).await;
+            let _ = timeout(DEADLINE, msg.tx.send(result.ok())).await;
+        }
+        #[cfg(feature = "directory")]
+        PairMessage::Directory(msg) => {
+            let reply = service.directory_reply(conn.remote_id(), msg.inner).await;
+            let _ = timeout(DEADLINE, msg.tx.send(reply.ok())).await;
+        }
+    }
+    let _ = timeout(DEADLINE, conn.closed()).await;
 }

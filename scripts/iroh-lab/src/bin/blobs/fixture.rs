@@ -18,12 +18,16 @@ pub struct Fixture {
 
 impl Fixture {
     pub async fn new() -> Result<Self> {
+        Self::with_output_bytes(256 * 1024).await
+    }
+
+    pub async fn with_output_bytes(output_bytes: usize) -> Result<Self> {
         let host_key = SecretKey::generate();
         let client_key = SecretKey::generate();
         let host_endpoint = terminal_endpoint(host_key.clone(), [client_key.public()]).await?;
         let client_endpoint = endpoint(client_key.clone(), [host_key.public()]).await?;
         let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", "printf '%0262144d' 0"]);
+        command.args(["-c", &format!("printf '%0{output_bytes}d' 0")]);
         let host = Host::with_recording(vec![
             Launch {
                 command,
@@ -79,7 +83,7 @@ impl Fixture {
         let manifest = exports.pop().unwrap();
         let other_session = exports.pop().unwrap().session;
         ensure!(
-            manifest.size > 256 * 1024,
+            manifest.size > output_bytes as u64,
             "recording must contain enough actual terminal output for interruption"
         );
         client

@@ -20,10 +20,14 @@ device = [
     "dep:iroh-mdns-address-lookup", "dep:hyper", "dep:hyper-util", "dep:http-body-util",
     "dep:rustls", "dep:rustls-pemfile",
 ]
+directory = ["device", "dep:iroh-docs", "dep:iroh-blobs", "dep:redb"]
 
 [dependencies]
 terminal-engine = { path = "../..", version = "=0.1.2", default-features = false, features = ["pty", "png", "automation", "persistence", "document"] }
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+iroh-docs = { version = "0.101", default-features = false, optional = true }
+iroh-blobs = { version = "0.103", default-features = false, optional = true }
+redb = { version = "4.1", optional = true }
 irpc = { version = "1", default-features = false, features = ["iroh", "derive"], optional = true }
 iroh-tickets = { version = "1", optional = true }
 iroh-relay = { version = "1.7", default-features = false, features = ["server", "tls-ring"], optional = true }

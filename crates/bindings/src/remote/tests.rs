@@ -1,5 +1,5 @@
 use super::*;
-use std::{collections::HashMap, process::Command, time::Instant};
+use std::{collections::HashMap, process::Command, sync::mpsc, thread, time::Instant};
 use terminal_engine_remote::{Access, Host, Launch, Server};
 
 #[test]

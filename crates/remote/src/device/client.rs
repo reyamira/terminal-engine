@@ -1,0 +1,162 @@
+use std::collections::HashMap;
+
+use super::{Control, DeviceClient};
+use crate::{EndpointId, Error, InputStatus, Replica, Request, Response, Result, SessionId, Uuid};
+
+mod validation;
+
+impl DeviceClient {
+    /// Hosts available through this application's local device grant.
+    pub async fn hosts(&self) -> Result<HashMap<EndpointId, String>> {
+        self.request(Control::Hosts).await
+    }
+
+    pub async fn sessions(&self, host: EndpointId) -> Result<Vec<SessionId>> {
+        match self.remote(host, None, Request::List).await? {
+            Response::Sessions(sessions) => Ok(sessions),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Send one request without replaying it or changing another call's attachment.
+    pub async fn remote(
+        &self,
+        host: EndpointId,
+        session: Option<SessionId>,
+        request: Request,
+    ) -> Result<Response> {
+        let expected = validation::Expected::new(session, &request)?;
+        let response = self
+            .request(Control::Remote {
+                host,
+                session,
+                request,
+            })
+            .await?;
+        expected.validate(session, response)
+    }
+
+    /// Apply retained changes, or a full checkpoint when the host's journal has a gap.
+    /// A replica already bound to another session is rejected without changing it.
+    pub async fn sync(
+        &self,
+        host: EndpointId,
+        session: SessionId,
+        replica: &mut Replica,
+    ) -> Result<()> {
+        let since = replica_cursor(session, replica)?;
+        self.receive(host, session, replica, Request::Sync { since })
+            .await
+    }
+
+    /// Wait for one terminal change. An empty replica first receives a full sync.
+    pub async fn watch(
+        &self,
+        host: EndpointId,
+        session: SessionId,
+        replica: &mut Replica,
+    ) -> Result<()> {
+        let Some(since) = replica_cursor(session, replica)? else {
+            return self.sync(host, session, replica).await;
+        };
+        if replica.is_complete() {
+            return Ok(());
+        }
+        self.receive(host, session, replica, Request::Watch { since })
+            .await
+    }
+
+    async fn receive(
+        &self,
+        host: EndpointId,
+        session: SessionId,
+        replica: &mut Replica,
+        request: Request,
+    ) -> Result<()> {
+        match self.remote(host, Some(session), request).await? {
+            Response::Update(update) => replica.apply(update),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Use a fresh ID for each intentional write. Query `receipt` after uncertainty.
+    pub async fn input(
+        &self,
+        host: EndpointId,
+        session: SessionId,
+        id: Uuid,
+        bytes: Vec<u8>,
+    ) -> Result<InputStatus> {
+        match self
+            .remote(host, Some(session), Request::Input { id, bytes })
+            .await?
+        {
+            Response::Input(status) => Ok(status),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Missing receipt evidence does not establish that an input was lost.
+    pub async fn receipt(
+        &self,
+        host: EndpointId,
+        session: SessionId,
+        id: Uuid,
+    ) -> Result<InputStatus> {
+        match self
+            .remote(host, Some(session), Request::Receipt { id })
+            .await?
+        {
+            Response::Input(status) => Ok(status),
+            _ => Err(unexpected()),
+        }
+    }
+
+    pub async fn claim(&self, host: EndpointId, session: SessionId) -> Result<()> {
+        self.command(host, session, Request::Claim).await
+    }
+
+    pub async fn release(&self, host: EndpointId, session: SessionId) -> Result<()> {
+        self.command(host, session, Request::Release).await
+    }
+
+    pub async fn resize(
+        &self,
+        host: EndpointId,
+        session: SessionId,
+        columns: u32,
+        rows: u32,
+    ) -> Result<()> {
+        self.command(host, session, Request::Resize { columns, rows })
+            .await
+    }
+
+    async fn command(&self, host: EndpointId, session: SessionId, request: Request) -> Result<()> {
+        match self.remote(host, Some(session), request).await? {
+            Response::Ok => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Fetch the host's current private session directory through local authorization.
+    #[cfg(feature = "directory")]
+    pub async fn directory(&self, host: EndpointId) -> Result<super::DirectoryEntry> {
+        let entry: super::DirectoryEntry = self.request(Control::Directory { host }).await?;
+        if entry.host != host || entry.expires <= super::now() {
+            return Err(Error::Invalid("invalid or expired directory entry".into()));
+        }
+        Ok(entry)
+    }
+}
+
+fn replica_cursor(session: SessionId, replica: &Replica) -> Result<Option<crate::Cursor>> {
+    let cursor = replica.cursor();
+    if cursor.is_some_and(|cursor| cursor.session != session) {
+        return Err(Error::Invalid("replica belongs to another session".into()));
+    }
+    Ok(cursor)
+}
+
+fn unexpected() -> Error {
+    Error::Invalid("unexpected device response".into())
+}

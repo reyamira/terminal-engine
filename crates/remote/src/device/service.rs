@@ -38,6 +38,9 @@ pub struct Config {
     pub relays: Vec<RelayUrl>,
     pub discovery: Discovery,
     pub tailnet: Option<Tailnet>,
+    /// Opt in to both publishing and receiving scoped directory records.
+    #[cfg(feature = "directory")]
+    pub directory: bool,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +86,12 @@ impl Device {
         if owner == secret.public() {
             return Err(Error::Invalid("use a distinct owner identity".into()));
         }
+        #[cfg(feature = "directory")]
+        let directory = if config.directory {
+            Some(super::directory::Directory::open(dir, secret.public()).await?)
+        } else {
+            None
+        };
         let host = Host::from_commands(
             &config.commands,
             Capture {
@@ -120,6 +129,8 @@ impl Device {
         let stop = CancellationToken::new();
         let runtime = Runtime {
             server,
+            #[cfg(feature = "directory")]
+            directory,
             owner,
             broker: Broker::new(endpoint.clone()),
             endpoint,

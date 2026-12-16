@@ -326,6 +326,53 @@ Use a separate OS account or sandbox for the service if apps are untrusted.
 Never give apps access to `owner.key`, `device.key` or the registry. File
 permissions alone cannot isolate processes running as the same user.
 
+#### Typed application clients
+
+With `terminal-engine-remote`'s `device` feature, use `DeviceClient::new`
+with the public local endpoint and the application's own key. `hosts()` lists
+saved hosts. `sessions(host)` queries the selected host. Neither operation
+creates a writer lease.
+
+```rust,ignore
+let mut replica = terminal_engine_remote::Replica::new();
+client.sync(host, session, &mut replica).await?;
+client.claim(host, session).await?;
+let id = terminal_engine_remote::Uuid::new_v4();
+let status = client.input(host, session, id, b"pwd\n".to_vec()).await?;
+client.release(host, session).await?;
+client.watch(host, session, &mut replica).await?;
+```
+
+Keep the input ID until the result is known. After an uncertain outcome,
+call `receipt(host, session, id)` instead of repeating the input.
+Use one replica per host and session. `watch` waits for changes without polling.
+For Python, Swift and Kotlin, use
+`crates/bindings/generate-bindings.sh --device python swift kotlin`.
+
+#### Private session directory
+
+Build both services with `--features directory` instead of `--features device`.
+Add `"directory": true` to both configuration objects. Omission disables it.
+To generate bindings with directory lookup, use `--directory` instead of `--device`.
+
+Use `client.directory(host).await?` or `{"op":"directory","host":"HOST_ID"}`.
+The approved app gets the host ID, session IDs and an exclusive Unix expiry.
+Each refresh checks the current host grant and the local app grant.
+Pending approval and a saved address alone do not authorize a read.
+
+The service transfers signed Iroh Docs records over authenticated device RPC.
+It does not expose a general Docs, Gossip or Blobs listener. Each device shares
+one private `directory.redb` cache across applications. The directory excludes
+terminal contents, credentials, paths and titles.
+
+Only the owner can request `{"op":"cached_directory","host":"HOST_ID"}`.
+This last-known view can outlive a remote change until the next refresh or
+expiry (at most two minutes). A denied refresh clears the cached record.
+The service never uses cached entries for access decisions or as a fallback.
+Backups exclude the cache. Key rotation discards it.
+
+#### Offline backup and recovery
+
 Stop the service before `backup DIR NEW_BACKUP`, `rotate DIR NEW_BACKUP` or
 `recover DIR BACKUP`. These are `terminal-engine-device` subcommands.
 Protect backups as private keys. Rotation changes the public identity;
@@ -378,6 +425,16 @@ The Blobs comparison uses the same export for both download paths. Loopback
 timings do not predict performance over a WAN. The directory uses Docs for
 replicated metadata and Gossip for hints. The host remains responsible for
 permissions. Revocation cannot erase metadata a peer has already copied.
+
+On Linux, compare larger transfers with network delay and packet loss:
+
+```sh
+cargo build --release --locked --manifest-path scripts/iroh-lab/Cargo.toml --features blobs --bin blobs
+scripts/iroh-lab/transfer-bench.sh "${CARGO_TARGET_DIR:-scripts/iroh-lab/target}/release/blobs"
+```
+
+This requires unprivileged user and network namespaces, `ip`, `tc`, `ethtool`
+and `ping`. The experiment changes only the isolated loopback interface.
 
 ### Resource budgets
 

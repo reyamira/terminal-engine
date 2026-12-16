@@ -208,6 +208,21 @@ impl Registry {
             .clone()
     }
 
+    #[cfg(feature = "directory")]
+    pub(super) fn directory_grant(&self, peer: EndpointId) -> Result<super::Grant> {
+        let state = self.state.lock().map_err(|_| Error::Denied)?;
+        if self.unusable.load(Ordering::Acquire) {
+            return Err(Error::Denied);
+        }
+        state
+            .snapshot
+            .devices
+            .get(&peer)
+            .filter(|identity| identity.grant.valid())
+            .map(|identity| identity.grant.clone())
+            .ok_or(Error::Denied)
+    }
+
     /// Local revocation, pending consent, identity roles, and recovered state
     /// take precedence over external automatic enrollment systems.
     pub fn is_revoked(&self, id: EndpointId) -> bool {

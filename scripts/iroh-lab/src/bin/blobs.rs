@@ -4,6 +4,8 @@ mod bench;
 mod fixture;
 #[path = "blobs/gate.rs"]
 mod gate;
+#[path = "blobs/transfer.rs"]
+mod transfer;
 
 use anyhow::{Result, ensure};
 use futures_util::StreamExt;
@@ -287,6 +289,21 @@ async fn exercise() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // A deadline bounds protocol failures; no timer discovers state or coordinates revocation.
-    tokio::time::timeout(std::time::Duration::from_secs(25), exercise()).await?
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => {
+            // A deadline bounds protocol failures, not state discovery.
+            tokio::time::timeout(std::time::Duration::from_secs(25), exercise()).await?
+        }
+        [arg] if arg == "--benchmark" => {
+            tokio::time::timeout(std::time::Duration::from_secs(45), transfer::run()).await?
+        }
+        [arg] if arg == "--help" || arg == "-h" => {
+            println!("Usage: blobs [--benchmark]");
+            println!("Default: privacy, revoke, resume, and private loopback comparison.");
+            println!("Impaired benchmark: scripts/iroh-lab/transfer-bench.sh /path/to/blobs");
+            Ok(())
+        }
+        _ => anyhow::bail!("unknown arguments; use --help"),
+    }
 }

@@ -1,23 +1,16 @@
 //! Remote clients keep network futures and the native replica on one owned thread.
 use crate::{InputDelivery, InputReceipt, Observation, owner::convert_observation};
-use std::{
-    future::Future,
-    pin::Pin,
-    rc::Rc,
-    sync::{Arc, Mutex, mpsc},
-    thread,
-    time::Duration,
-};
+use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 use terminal_engine_remote::{
     Client, Cursor, EndpointAddr, EndpointId, InputStatus, Network, Replica, Request, Response,
     SecretKey, Uuid,
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc as channel, oneshot};
+use tokio::sync::Mutex as AsyncMutex;
+
+pub(crate) mod owner;
 
 type Result<T, E = RemoteError> = std::result::Result<T, E>;
 type ReplicaOwner = Rc<AsyncMutex<Replica>>;
-type Task = Pin<Box<dyn Future<Output = ()>>>;
-type Job = Box<dyn FnOnce(Arc<Client>, ReplicaOwner) -> Task + Send>;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum RemoteError {
@@ -36,20 +29,20 @@ pub enum RemoteError {
     TimedOut,
 }
 
-fn failed(error: impl std::fmt::Display) -> RemoteError {
+pub(crate) fn failed(error: impl std::fmt::Display) -> RemoteError {
     RemoteError::Failed {
         message: error.to_string(),
     }
 }
 
-fn remote(error: terminal_engine_remote::Error) -> RemoteError {
+pub(crate) fn remote(error: terminal_engine_remote::Error) -> RemoteError {
     match error {
         terminal_engine_remote::Error::Uncertain(message) => RemoteError::Uncertain { message },
         error => failed(error),
     }
 }
 
-fn invalid(error: impl std::fmt::Display) -> RemoteError {
+pub(crate) fn invalid(error: impl std::fmt::Display) -> RemoteError {
     RemoteError::Invalid {
         message: error.to_string(),
     }
@@ -101,9 +94,7 @@ pub fn remote_input_id() -> String {
 #[derive(uniffi::Object)]
 pub struct RemoteClient {
     id: String,
-    jobs: channel::Sender<Job>,
-    stop: Mutex<Option<oneshot::Sender<()>>>,
-    thread: Mutex<Option<thread::JoinHandle<()>>>,
+    owner: owner::Owner<(Arc<Client>, ReplicaOwner)>,
 }
 
 #[uniffi::export]
@@ -126,70 +117,16 @@ impl RemoteClient {
             network.relays.push(url.parse().map_err(invalid)?);
             address = address.with_relay_url(network.relays[0].clone());
         }
-        let (jobs, mut requests) = channel::channel::<Job>(64);
-        let (stop, mut stopped) = oneshot::channel();
-        let (ready, startup) = mpsc::sync_channel(1);
-        let thread = thread::Builder::new()
-            .name("terminal-remote-binding".into())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        let _ = ready.send(Err(failed(error)));
-                        return;
-                    }
-                };
-                let local = tokio::task::LocalSet::new();
-                local.block_on(&runtime, async move {
-                    let client = match Client::connect(network, address).await {
-                        Ok(client) => Arc::new(client),
-                        Err(error) => {
-                            let _ = ready.send(Err(remote(error)));
-                            return;
-                        }
-                    };
-                    if ready.send(Ok(client.id().to_string())).is_err() {
-                        client.close().await;
-                        return;
-                    }
-                    let replica = Rc::new(AsyncMutex::new(Replica::new()));
-                    let mut tasks = tokio::task::JoinSet::new();
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = &mut stopped => break,
-                            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-                            job = requests.recv(), if tasks.len() < 64 => {
-                                let Some(job) = job else { break };
-                                tasks.spawn_local(job(client.clone(), replica.clone()));
-                            }
-                        }
-                    }
-                    requests.close();
-                    tasks.abort_all();
-                    client.close().await;
-                    while tasks.join_next().await.is_some() {}
-                });
-            })
-            .map_err(failed)?;
-        match startup.recv() {
-            Ok(Ok(id)) => Ok(Arc::new(Self {
-                id,
-                jobs,
-                stop: Mutex::new(Some(stop)),
-                thread: Mutex::new(Some(thread)),
-            })),
-            result => {
-                let _ = thread.join();
-                match result {
-                    Ok(Err(error)) => Err(error),
-                    _ => Err(RemoteError::Closed),
-                }
-            }
-        }
+        let id = network.secret.public().to_string();
+        let owner = owner::Owner::start(
+            "terminal-remote-binding",
+            move || async move {
+                let client = Client::connect(network, address).await.map_err(remote)?;
+                Ok((Arc::new(client), Rc::new(AsyncMutex::new(Replica::new()))))
+            },
+            |state| async move { state.0.close().await },
+        )?;
+        Ok(Arc::new(Self { id, owner }))
     }
 
     pub fn id(&self) -> String {
@@ -332,18 +269,8 @@ impl RemoteClient {
         F: FnOnce(Arc<Client>, ReplicaOwner) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + 'static,
     {
-        let (reply, result) = mpsc::sync_channel(1);
-        let job: Job = Box::new(move |client, replica| {
-            Box::pin(async move {
-                let result = operation(client, replica).await;
-                let _ = reply.send(result);
-            })
-        });
-        self.jobs.try_send(job).map_err(|error| match error {
-            channel::error::TrySendError::Full(_) => RemoteError::Overloaded,
-            channel::error::TrySendError::Closed(_) => RemoteError::Closed,
-        })?;
-        result.recv().map_err(|_| RemoteError::Closed)?
+        self.owner
+            .run(move |state| operation(state.0.clone(), state.1.clone()))
     }
 
     fn command(&self, request: Request) -> Result<()> {
@@ -358,36 +285,24 @@ impl RemoteClient {
     fn input(&self, request: Request) -> Result<RemoteInputStatus> {
         self.run(move |client, _| async move {
             match client.call(request).await.map_err(remote)? {
-                Response::Input(InputStatus::Unknown) => Ok(RemoteInputStatus::Unknown),
-                Response::Input(InputStatus::Accepted { receipt, delivery }) => {
-                    Ok(RemoteInputStatus::Accepted {
-                        receipt: Arc::new(InputReceipt { native: receipt }),
-                        delivery,
-                    })
-                }
+                Response::Input(status) => Ok(input_status(status)),
                 response => Err(unexpected(response)),
             }
         })
     }
 
     fn close(&self) -> Result<()> {
-        if let Some(stop) = self.stop.lock().map_err(failed)?.take() {
-            let _ = stop.send(());
-        }
-        // Keep the join lock until shutdown completes, including concurrent callers.
-        let mut thread = self.thread.lock().map_err(failed)?;
-        if let Some(thread) = thread.take() {
-            thread
-                .join()
-                .map_err(|_| failed("remote owner thread panicked"))?;
-        }
-        Ok(())
+        self.owner.close()
     }
 }
 
-impl Drop for RemoteClient {
-    fn drop(&mut self) {
-        let _ = self.close();
+pub(crate) fn input_status(status: InputStatus) -> RemoteInputStatus {
+    match status {
+        InputStatus::Unknown => RemoteInputStatus::Unknown,
+        InputStatus::Accepted { receipt, delivery } => RemoteInputStatus::Accepted {
+            receipt: Arc::new(InputReceipt { native: receipt }),
+            delivery,
+        },
     }
 }
 
@@ -401,6 +316,10 @@ async fn synchronize(
     } else {
         replica.sync(client).await.map_err(remote)?;
     }
+    replica_observation(replica)
+}
+
+pub(crate) fn replica_observation(replica: &mut Replica) -> Result<RemoteObservation> {
     let Cursor { session, sequence } = replica
         .cursor()
         .ok_or_else(|| failed("missing remote cursor"))?;
@@ -421,7 +340,7 @@ async fn synchronize(
     })
 }
 
-fn unexpected(response: Response) -> RemoteError {
+pub(crate) fn unexpected(response: Response) -> RemoteError {
     // Do not include terminal output or checkpoint bytes in error strings.
     let _ = response;
     failed("host returned an unexpected response type")

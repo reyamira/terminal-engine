@@ -1,6 +1,11 @@
 //! Optional device service. A device credential never crosses the application API.
 //! The host checks device grants. The local broker separately checks application grants.
 pub mod broker;
+mod client;
+#[cfg(feature = "directory")]
+mod directory;
+#[cfg(feature = "directory")]
+pub use directory::DirectoryEntry;
 pub mod discovery;
 pub mod panel;
 pub mod registry;
@@ -59,13 +64,24 @@ pub struct Contact {
     pub addr: EndpointAddr,
 }
 
-/// Commands accepted only on the local listener. Applications may use Hosts and Remote.
+/// Approved applications can list hosts and use scoped terminal and directory
+/// requests. All administrative operations require the owner key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
     Status,
     Sessions,
     Hosts,
+    /// Synchronize with the host. A cached entry never proves current membership.
+    #[cfg(feature = "directory")]
+    Directory {
+        host: EndpointId,
+    },
+    /// Owner-only last-known metadata, never a fallback for a rejected refresh.
+    #[cfg(feature = "directory")]
+    CachedDirectory {
+        host: EndpointId,
+    },
     Invite {
         name: String,
         grant: Grant,
@@ -123,4 +139,16 @@ pub enum Control {
     JoinTailnet {
         contact: Contact,
     },
+}
+
+impl Control {
+    /// Operations that can wait for a remote host must not occupy owner-only capacity.
+    fn uses_data_capacity(&self) -> bool {
+        match self {
+            Self::Remote { .. } => true,
+            #[cfg(feature = "directory")]
+            Self::Directory { .. } | Self::CachedDirectory { .. } => true,
+            _ => false,
+        }
+    }
 }

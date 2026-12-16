@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 use terminal_engine_remote::{
-    Access, Error, Request, Response, SecretKey, SessionId, Uuid,
+    Access, Error, InputStatus, Replica, Request, Response, SecretKey, SessionId, Uuid,
     device::{Config, Control, Device, DeviceClient, Grant, Identity, control, registry},
 };
 
@@ -116,33 +116,35 @@ async fn separate_local_apps_share_a_device_but_not_authority() {
         let a = app(&d, &device, "writer", true).await;
         let b = app(&d, &device, "observer", false).await;
         assert!(matches!(a.call(Control::Status).await, Err(Error::Denied)));
-        let remote = |session, request| Control::Remote {
-            host: host.id(),
-            session,
-            request,
-        };
-        let sessions = a.call(remote(None, Request::List)).await.unwrap();
-        let session: SessionId = serde_json::from_value(sessions["sessions"][0].clone()).unwrap();
-        let cmd = |req| remote(Some(session), req);
-        a.call(cmd(Request::Claim)).await.unwrap();
-        assert!(b.call(cmd(Request::Claim)).await.is_err());
-        let id = Uuid::new_v4();
+        let id = host.id();
+        assert_eq!(a.hosts().await.unwrap()[&id], "workstation");
+        let sessions = a.sessions(id).await.unwrap();
+        let session = sessions[0];
+        a.claim(id, session).await.unwrap();
+        assert!(matches!(b.claim(id, session).await, Err(Error::Denied)));
+        let mut replica = Replica::new();
+        b.sync(id, session, &mut replica).await.unwrap();
+        assert!(matches!(
+            b.sync(id, sessions[1], &mut replica).await,
+            Err(Error::Invalid(_))
+        ));
+        a.resize(id, session, 90, 24).await.unwrap();
+        b.watch(id, session, &mut replica).await.unwrap();
+        assert_eq!(replica.session().unwrap().info().columns, 90);
+        let input = Uuid::new_v4();
         let sent = a
-            .call(cmd(Request::Input {
-                id,
-                bytes: b"hello\n".to_vec(),
-            }))
+            .input(id, session, input, b"hello\n".to_vec())
             .await
             .unwrap();
+        assert!(matches!(sent, InputStatus::Accepted { .. }));
         assert!(matches!(
-            serde_json::from_value::<Response>(sent).unwrap(),
-            Response::Input(_)
+            a.receipt(id, session, input).await.unwrap(),
+            InputStatus::Accepted { .. }
         ));
-        let sync = b.call(cmd(Request::Sync { since: None })).await.unwrap();
-        assert!(matches!(
-            serde_json::from_value::<Response>(sync).unwrap(),
-            Response::Update(_)
-        ));
+        a.release(id, session).await.unwrap();
+        a.claim(id, session).await.unwrap();
+        #[cfg(feature = "directory")]
+        assert!(matches!(b.directory(id).await, Err(Error::Denied)));
         let active = control(&h, Control::Status).await.unwrap();
         assert_eq!(
             active["active"]
@@ -156,12 +158,12 @@ async fn separate_local_apps_share_a_device_but_not_authority() {
         control(&d, Control::RevokeApp { id: a.id() })
             .await
             .unwrap();
-        assert!(a.call(remote(None, Request::List)).await.is_err());
-        assert_eq!(b.call(remote(None, Request::List)).await.unwrap(), sessions);
+        assert!(a.sessions(id).await.is_err());
+        assert_eq!(b.sessions(id).await.unwrap(), sessions);
         control(&h, Control::RevokeDevice { id: peer })
             .await
             .unwrap();
-        assert!(b.call(remote(None, Request::List)).await.is_err());
+        assert!(b.sessions(id).await.is_err());
         a.close().await;
         b.close().await;
         device.shutdown().await.unwrap();
@@ -215,6 +217,90 @@ async fn one_session_invitation_does_not_authorize_another_session_or_export() {
     })
     .await
     .expect("local share deadline");
+}
+
+#[cfg(feature = "directory")]
+#[tokio::test]
+async fn directory_requires_both_grants_and_never_substitutes_cached_authority() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let base = tempfile::tempdir().unwrap();
+        let h = base.path().join("host");
+        let d = base.path().join("guest");
+        let host = start(
+            &h,
+            Config {
+                directory: true,
+                ..host_config()
+            },
+        )
+        .await;
+        let guest = start(
+            &d,
+            Config {
+                directory: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let id = host.id();
+        let sessions = share(&h, &d).await;
+        let viewer = app(&d, &guest, "viewer", false).await;
+        let cached = Control::CachedDirectory { host: id };
+        let entry = viewer.directory(id).await.unwrap();
+        assert_eq!(entry.sessions, [sessions[0]]);
+        assert!(entry.expires <= terminal_engine_remote::device::now() + 90);
+        assert_eq!(viewer.directory(id).await.unwrap().sessions, entry.sessions);
+        assert!(matches!(
+            viewer.call(cached.clone()).await,
+            Err(Error::Denied)
+        ));
+        assert_eq!(
+            control(&d, cached.clone()).await.unwrap()["sessions"],
+            serde_json::json!(entry.sessions)
+        );
+
+        let mut scoped = approval("restricted", false);
+        scoped.grant.session = Some(sessions[1]);
+        control(
+            &d,
+            Control::SetApp {
+                id: viewer.id(),
+                identity: scoped,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(viewer.directory(id).await.unwrap().sessions.is_empty());
+        control(
+            &h,
+            Control::SetDevice {
+                id: guest.id(),
+                identity: approval("expanded", false),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(viewer.directory(id).await.unwrap().sessions, [sessions[1]]);
+        control(&d, Control::RevokeApp { id: viewer.id() })
+            .await
+            .unwrap();
+        assert!(matches!(viewer.directory(id).await, Err(Error::Denied)));
+        control(&h, Control::RevokeDevice { id: guest.id() })
+            .await
+            .unwrap();
+        assert!(matches!(
+            control(&d, Control::Directory { host: id }).await,
+            Err(Error::Denied)
+        ));
+        assert!(matches!(control(&d, cached).await, Err(Error::Denied)));
+        viewer.close().await;
+        guest.shutdown().await.unwrap();
+        host.shutdown().await.unwrap();
+        registry::rotate(&d, &base.path().join("backup")).unwrap();
+        assert!(!d.join("directory.redb").exists());
+    })
+    .await
+    .expect("directory service deadline");
 }
 
 #[tokio::test]
