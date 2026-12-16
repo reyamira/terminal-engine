@@ -15,52 +15,57 @@
 //! # Ok::<(), terminal_engine::Error>(())
 //! ```
 
-#[cfg(feature = "accessibility")]
-pub mod accessibility;
 #[cfg(feature = "automation")]
 pub mod automation;
-#[cfg(feature = "session")]
-mod delta;
 mod error;
-#[cfg(feature = "render-cpu")]
-pub mod headless;
-#[cfg(feature = "session")]
-mod images;
-#[cfg(feature = "session")]
-mod input;
+#[cfg(any(
+    feature = "render-cpu",
+    feature = "render-gpu",
+    feature = "native-offscreen"
+))]
+mod graphics;
 mod intelligence;
 #[cfg(feature = "session")]
 mod model;
+#[cfg(any(
+    feature = "accessibility",
+    feature = "recognition",
+    feature = "recording"
+))]
+mod observation;
 #[cfg(feature = "persistence")]
 pub mod persistence;
-#[cfg(feature = "pty")]
-mod pty;
-#[cfg(feature = "recognition")]
-pub mod recognition;
-#[cfg(feature = "recording")]
-pub mod recording;
-#[cfg(feature = "pty")]
-pub mod remote;
-#[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
-mod render_core;
-#[cfg(feature = "render-cpu")]
-pub mod rendering;
 #[cfg(feature = "session")]
-mod scheduler;
+mod runtime;
 #[cfg(feature = "session")]
-mod session;
-#[cfg(feature = "session")]
-pub mod stream;
-#[cfg(feature = "session")]
-mod termination;
-#[cfg(feature = "session")]
-pub use termination::ProcessTermination;
+mod terminal;
 #[cfg(feature = "session")]
 pub mod transport;
-#[cfg(feature = "session")]
-mod vt;
+
+#[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
+use graphics::render_core;
 #[cfg(feature = "render-gpu")]
-pub mod wgpu_renderer;
+pub use graphics::wgpu_renderer;
+#[cfg(feature = "render-cpu")]
+pub use graphics::{headless, rendering};
+#[cfg(feature = "accessibility")]
+pub use observation::accessibility;
+#[cfg(feature = "recognition")]
+pub use observation::recognition;
+#[cfg(feature = "recording")]
+pub use observation::recording;
+#[cfg(feature = "session")]
+use runtime::{scheduler, session, termination};
+#[cfg(feature = "session")]
+use terminal::{delta, images, input, vt};
+#[cfg(feature = "session")]
+pub use termination::ProcessTermination;
+#[cfg(feature = "pty")]
+use transport::pty;
+#[cfg(feature = "pty")]
+pub use transport::remote;
+#[cfg(feature = "session")]
+pub use transport::stream;
 
 #[cfg(feature = "session")]
 pub use delta::*;
@@ -135,6 +140,6 @@ pub use libghostty_vt::offscreen::{
 };
 
 #[cfg(feature = "native-offscreen")]
-pub mod gpu;
-#[cfg(feature = "native-offscreen")]
 pub use gpu::egl::Device as EglDevice;
+#[cfg(feature = "native-offscreen")]
+pub use graphics::gpu;

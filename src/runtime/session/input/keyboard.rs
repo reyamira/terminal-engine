@@ -60,7 +60,7 @@ impl Session {
         Ok(())
     }
 
-    pub(in crate::session) fn encode_key(&mut self, input: KeyInput) -> Result<()> {
+    pub(in crate::runtime::session) fn encode_key(&mut self, input: KeyInput) -> Result<()> {
         self.prepare_key(input)?;
         self.encoded.clear();
         self.encoder

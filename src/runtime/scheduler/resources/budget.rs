@@ -33,7 +33,7 @@ impl ManagedResources {
 }
 
 impl Scheduler {
-    pub(in crate::scheduler) fn rebalance_session_resources(
+    pub(in crate::runtime::scheduler) fn rebalance_session_resources(
         &mut self,
         id: SessionId,
     ) -> Result<()> {
@@ -53,7 +53,7 @@ impl Scheduler {
         error.map_or(Ok(()), Err)
     }
 
-    pub(in crate::scheduler) fn rebalance_resources(&mut self) -> Result<()> {
+    pub(in crate::runtime::scheduler) fn rebalance_resources(&mut self) -> Result<()> {
         let policy = self.effective_resource_policy();
         let pressure = self.memory_pressure;
         if !policy.has_shared_budgets() {

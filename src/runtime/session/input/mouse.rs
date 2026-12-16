@@ -91,7 +91,7 @@ impl Session {
         self.check_reply()
     }
 
-    pub(in crate::session) fn prepare_mouse(
+    pub(in crate::runtime::session) fn prepare_mouse(
         &mut self,
         request: MouseInput,
         buttons: u8,
@@ -158,7 +158,7 @@ impl Session {
         })
     }
 
-    pub(in crate::session) fn encode_mouse(&mut self) -> Result<()> {
+    pub(in crate::runtime::session) fn encode_mouse(&mut self) -> Result<()> {
         self.encoded.clear();
         self.mouse_encoder
             .encode_to_vec(&self.mouse_event, &mut self.encoded)?;

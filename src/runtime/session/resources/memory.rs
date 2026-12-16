@@ -95,7 +95,7 @@ pub enum ScrollbackCompression {
 impl ScrollbackCompression {
     /// Visit each terminal once. Any pending work needs another scheduler turn,
     /// even when another terminal cannot compress its history.
-    pub(in crate::session) fn include(
+    pub(in crate::runtime::session) fn include(
         &mut self,
         terminal: &mut libghostty_vt::Terminal<'_, '_>,
     ) -> Result<()> {
@@ -113,7 +113,7 @@ impl ScrollbackCompression {
     }
 }
 
-pub(in crate::session) fn frame_capacity_bytes(frame: &Frame) -> usize {
+pub(in crate::runtime::session) fn frame_capacity_bytes(frame: &Frame) -> usize {
     let mut bytes = frame.preedit.capacity().saturating_add(
         frame
             .placements

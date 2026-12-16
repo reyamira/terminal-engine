@@ -278,7 +278,7 @@ mod pinned {
         process::Command,
     };
 
-    pub(in crate::pty) struct DirectExec {
+    pub(in crate::transport::pty) struct DirectExec {
         executable: File,
         _argv: Vec<CString>,
         _env: Vec<CString>,
@@ -291,7 +291,7 @@ mod pinned {
     unsafe impl Sync for DirectExec {}
 
     impl DirectExec {
-        pub(in crate::pty) fn new(
+        pub(in crate::transport::pty) fn new(
             program: crate::ResumeProgram,
             command: &Command,
         ) -> io::Result<Self> {
@@ -342,7 +342,7 @@ mod pinned {
             })
         }
 
-        pub(in crate::pty) fn exec(&self) -> io::Error {
+        pub(in crate::transport::pty) fn exec(&self) -> io::Error {
             // nix::execveat allocates argument arrays after fork. Prepare them
             // before fork instead. No PATH lookup or ENOEXEC shell fallback.
             unsafe {

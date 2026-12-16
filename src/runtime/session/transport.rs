@@ -113,7 +113,10 @@ impl Session {
         self.send(bytes).map(|()| None)
     }
 
-    pub(in crate::session) fn submit_tracked(&self, bytes: &[u8]) -> Result<Option<InputReceipt>> {
+    pub(in crate::runtime::session) fn submit_tracked(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Option<InputReceipt>> {
         self.check_reply()?;
         self.outbound.submit_tracked(bytes).map(|range| {
             range.map(|(start, end)| InputReceipt {

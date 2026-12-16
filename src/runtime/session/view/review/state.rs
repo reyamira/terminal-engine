@@ -27,7 +27,7 @@ struct Metadata {
     screen: Screen,
 }
 
-pub(in crate::session::view) struct ReviewState {
+pub(in crate::runtime::session::view) struct ReviewState {
     top: Option<TrackedGridRef>,
     selection: Option<TrackedSelection>,
     search: Search<'static>,

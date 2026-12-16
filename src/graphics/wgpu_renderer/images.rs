@@ -103,7 +103,7 @@ impl ImageResources {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native Kitty image shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("images.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/images.wgsl").into()),
         });
         let attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
         let texture_entry = || wgpu::BindGroupLayoutEntry {

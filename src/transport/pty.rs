@@ -121,7 +121,7 @@ impl Pty {
         spawn::resume(_program, _size, _token, identity)
     }
 
-    pub(super) fn resume_source(&self) -> ResumeSource {
+    pub(crate) fn resume_source(&self) -> ResumeSource {
         ResumeSource {
             master: self.master.clone(),
             pid: self.pid,
@@ -130,7 +130,7 @@ impl Pty {
     }
 
     /// Observe only on request. Do not read command arguments or the environment.
-    pub(super) fn foreground(&self) -> Option<ForegroundProcess> {
+    pub(crate) fn foreground(&self) -> Option<ForegroundProcess> {
         if self.exit.load(Ordering::Acquire) != -1 {
             return None;
         }
@@ -154,38 +154,38 @@ impl Pty {
     pub fn check_error(&self) -> crate::Result<()> {
         self.input.check_error()
     }
-    pub(super) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+    pub(crate) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
         self.input.set_waker(waker.clone());
         self.output.set_waker(waker);
     }
-    pub(super) fn begin_output(&self) -> usize {
+    pub(crate) fn begin_output(&self) -> usize {
         self.output.begin_service()
     }
-    pub(super) fn output_bytes(&self) -> usize {
+    pub(crate) fn output_bytes(&self) -> usize {
         self.output.bytes()
     }
-    pub(super) fn output_stats(&self) -> crate::session::resources::OutputBufferStats {
+    pub(crate) fn output_stats(&self) -> crate::session::resources::OutputBufferStats {
         self.output.stats()
     }
-    pub(super) fn set_output_max_bytes(&self, max: Option<std::num::NonZeroUsize>) {
+    pub(crate) fn set_output_max_bytes(&self, max: Option<std::num::NonZeroUsize>) {
         self.output.set_max_bytes(max);
     }
-    pub(super) fn output_max_bytes(&self) -> Option<std::num::NonZeroUsize> {
+    pub(crate) fn output_max_bytes(&self) -> Option<std::num::NonZeroUsize> {
         self.output.max_bytes()
     }
-    pub(super) fn take_output(&self) -> Option<output::Chunk> {
+    pub(crate) fn take_output(&self) -> Option<output::Chunk> {
         self.output.take()
     }
-    pub(super) fn recycle_output(&self, chunk: output::Chunk) {
+    pub(crate) fn recycle_output(&self, chunk: output::Chunk) {
         self.output.recycle(chunk);
     }
-    pub(super) fn output_drained(&self) -> bool {
+    pub(crate) fn output_drained(&self) -> bool {
         self.output.finished()
     }
-    pub(super) fn take_delivery(&self, enabled: bool) -> u64 {
+    pub(crate) fn take_delivery(&self, enabled: bool) -> u64 {
         self.output.take_delivery(enabled)
     }
-    pub(super) fn wake(&self) {
+    pub(crate) fn wake(&self) {
         self.output.wake();
     }
 

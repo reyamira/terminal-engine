@@ -162,7 +162,11 @@ impl GpuRenderer {
             });
         let mut pipelines = Vec::with_capacity(shaders.len());
         for source in shaders {
-            let code = format!("{}\n{}", include_str!("effects.wgsl"), source.source);
+            let code = format!(
+                "{}\n{}",
+                include_str!("shaders/effects.wgsl"),
+                source.source
+            );
             let module = self
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {

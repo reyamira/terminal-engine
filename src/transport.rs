@@ -4,7 +4,11 @@
 //! Backend selection applies only to synchronous spawns on the calling thread.
 
 #[cfg(feature = "pty")]
-use crate::pty;
+pub(crate) mod pty;
+#[cfg(feature = "pty")]
+pub mod remote;
+pub mod stream;
+
 use crate::{Result, termination::ProcessTermination};
 #[cfg(feature = "pty")]
 use std::sync::{

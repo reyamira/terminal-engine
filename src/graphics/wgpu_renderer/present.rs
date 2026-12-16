@@ -106,7 +106,7 @@ impl GpuRenderer {
         let pipeline = presentation.entry(target.format()).or_insert_with(|| {
             resources::pipeline(
                 device,
-                include_str!("present.wgsl"),
+                include_str!("shaders/present.wgsl"),
                 target.format(),
                 None,
                 false,
