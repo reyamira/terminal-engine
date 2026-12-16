@@ -7,25 +7,85 @@ use serde_json::json;
 use super::Effects;
 use crate::{Event, SemanticCapture, ShellPhase, ShellProtocol};
 
-pub(super) fn osc633(state: &mut Effects, term: &Terminal<'_, '_>, body: &[u8]) {
-    if state.semantic_capture == SemanticCapture::Disabled {
-        return;
-    }
+enum Report<'a> {
+    Marker {
+        phase: ShellPhase,
+        exit_code: Option<i32>,
+    },
+    Command {
+        reported: bool,
+        text: Cow<'a, [u8]>,
+    },
+    Property {
+        name: &'a [u8],
+        value: Cow<'a, [u8]>,
+    },
+}
+
+fn parse(body: &[u8], capture_command: bool) -> Option<Report<'_>> {
     let (action, rest) = split(body, b';');
     let phase = match action {
         b"A" if rest.is_none() => ShellPhase::PromptStart,
         b"B" if rest.is_none() => ShellPhase::InputStart,
         b"C" if rest.is_none() => ShellPhase::OutputStart,
         b"D" => ShellPhase::CommandEnd,
-        b"E" if rest.is_some() => ShellPhase::CommandLine,
-        b"P" => {
-            let Some((name, Some(value))) = rest.map(|rest| split(rest, b'=')) else {
-                return;
+        b"E" => {
+            // The optional second field is a nonce, not part of the command.
+            let (command, _) = split(rest?, b';');
+            let text = if capture_command {
+                unescape(command)?
+            } else {
+                decode(command, |_| {})?;
+                Cow::Borrowed(b"".as_slice())
             };
+            return Some(Report::Command {
+                reported: !command.is_empty(),
+                text,
+            });
+        }
+        b"P" => {
+            let (name, value) = split(rest?, b'=');
             if !matches!(name, b"Cwd" | b"IsWindows" | b"HasRichCommandDetection") {
-                return;
+                return None;
             }
-            let Some(value) = unescape(value) else { return };
+            let value = unescape(value?)?;
+            if name != b"Cwd" && !matches!(value.as_ref(), b"True" | b"False") {
+                return None;
+            }
+            return Some(Report::Property { name, value });
+        }
+        _ => return None,
+    };
+    let exit_code = match (phase, rest) {
+        (ShellPhase::CommandEnd, Some(value)) => {
+            Some(std::str::from_utf8(value).ok()?.parse::<i32>().ok()?)
+        }
+        _ => None,
+    };
+    Some(Report::Marker { phase, exit_code })
+}
+
+/// A pending command retains presence only, even when full capture is enabled.
+pub(crate) fn osc633_continuation(body: &[u8]) -> Option<Option<bool>> {
+    match parse(body, false)? {
+        Report::Command { reported, .. } => Some(Some(reported)),
+        _ => Some(None),
+    }
+}
+
+pub(super) fn osc633(state: &mut Effects, term: &Terminal<'_, '_>, body: &[u8]) {
+    if state.semantic_capture == SemanticCapture::Disabled {
+        return;
+    }
+    let Some(report) = parse(body, state.semantic_capture == SemanticCapture::Full) else {
+        return;
+    };
+    let (phase, exit_code) = match report {
+        Report::Command { reported, text } => {
+            osc633_command(state, term, reported, &text);
+            return;
+        }
+        Report::Property { name, value } => {
             state.apply_intelligence(Event::ShellProperty {
                 name,
                 value: &value,
@@ -35,37 +95,43 @@ pub(super) fn osc633(state: &mut Effects, term: &Terminal<'_, '_>, body: &[u8]) 
             }
             return;
         }
-        _ => return,
+        Report::Marker { phase, exit_code } => (phase, exit_code),
     };
-    let exit_code = if phase == ShellPhase::CommandEnd {
-        match rest {
-            Some(value) => match std::str::from_utf8(value)
-                .ok()
-                .and_then(|value| value.parse::<i32>().ok())
-            {
-                Some(code) => Some(code),
-                None => return,
-            },
-            None => None,
-        }
-    } else {
-        None
-    };
-    let command_reported = if phase == ShellPhase::CommandLine {
-        let (command, _) = split(rest.unwrap(), b';');
-        if decode(command, |_| {}).is_none() {
-            return;
-        }
-        !command.is_empty()
-    } else if phase == ShellPhase::OutputStart {
-        state.intelligence.shell_signal().is_some_and(|shell| {
+    let command_reported = phase == ShellPhase::OutputStart
+        && state.intelligence.shell_signal().is_some_and(|shell| {
             shell.protocol == ShellProtocol::Osc633
                 && shell.phase == ShellPhase::CommandLine
                 && shell.command_reported
-        })
-    } else {
-        false
-    };
+        });
+    osc633_marker(state, term, phase, command_reported, exit_code, b"");
+}
+
+pub(super) fn osc633_command(
+    state: &mut Effects,
+    term: &Terminal<'_, '_>,
+    reported: bool,
+    command: &[u8],
+) {
+    if state.semantic_capture != SemanticCapture::Disabled {
+        osc633_marker(
+            state,
+            term,
+            ShellPhase::CommandLine,
+            reported,
+            None,
+            command,
+        );
+    }
+}
+
+fn osc633_marker(
+    state: &mut Effects,
+    term: &Terminal<'_, '_>,
+    phase: ShellPhase,
+    command_reported: bool,
+    exit_code: Option<i32>,
+    command: &[u8],
+) {
     state.shell(
         term,
         Event::Shell {
@@ -81,7 +147,7 @@ pub(super) fn osc633(state: &mut Effects, term: &Terminal<'_, '_>, body: &[u8]) 
             special_key: None,
             click_events: None,
         },
-        b"",
+        command,
         b"",
     );
 }

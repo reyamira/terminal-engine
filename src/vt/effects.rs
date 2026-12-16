@@ -16,6 +16,7 @@ use std::{
 pub struct Effects {
     // Ghostty dispatches ST at ESC. Extension reports require the following '\\'.
     pub(crate) pending_extension: Vec<u8>,
+    pub(crate) pending_command_reported: Option<bool>,
     pub(crate) stream: crate::stream::Capture,
     pub(crate) applied_bytes: u64,
     events: VecDeque<SessionEvent>,
@@ -56,6 +57,7 @@ impl Effects {
     pub fn new(options: &SessionOptions) -> Result<Self> {
         Ok(Self {
             pending_extension: Vec::new(),
+            pending_command_reported: None,
             stream: Default::default(),
             applied_bytes: 0,
             events: VecDeque::new(),
@@ -275,6 +277,11 @@ pub fn write(
                 }
                 pending.clear();
                 state.pending_extension = pending;
+            }
+            if let Some(reported) = state.pending_command_reported.take()
+                && *first == b'\\'
+            {
+                super::shell::osc633_command(&mut state, terminal, reported, b"");
             }
         }
         let Some(stop) = terminal.vt_write_until(bytes, Boundary::OSC_END)? else {

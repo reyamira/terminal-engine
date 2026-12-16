@@ -134,30 +134,29 @@ fn expired_deadline_and_zero_bytes_still_finish_exit() {
 
 #[cfg(feature = "pty")]
 #[test]
-fn zero_global_time_finishes_rotating_sessions_without_parsing() {
-    let mut scheduler = Scheduler::default();
+fn expired_internal_slices_make_round_robin_progress() {
+    let mut scheduler = Scheduler::new(SchedulerConfig {
+        time_per_session: Duration::ZERO,
+        ..Default::default()
+    });
     scheduler.set_service_time_budget(Duration::ZERO);
     let ids: Vec<_> = ["first", "second", "third"]
         .into_iter()
         .map(|marker| scheduler.insert(finished_session(marker)).unwrap())
         .collect();
-    let pending: Vec<_> = ids
-        .iter()
-        .map(|id| scheduler.session(*id).unwrap().pending_output_bytes())
-        .collect();
+    let stopped = scheduler.service_while(ServiceBudget::default(), || true);
+    assert!(stopped.iter().all(|update| update.bytes_consumed == 0));
+    let mut ids = ids;
+    ids.rotate_left(1);
     for (turn, &id) in ids.iter().enumerate() {
         let updates = scheduler.service();
-        assert!(updates.iter().all(|update| update.bytes_consumed == 0));
+        let mut parsed = updates.iter().filter(|update| update.bytes_consumed > 0);
+        assert_eq!(parsed.next().unwrap().id, id);
+        assert!(parsed.next().is_none());
         assert_eq!(scheduler.session(id).unwrap().info().exit_code, Some(7));
-        assert_eq!(scheduler.service_statistics().turns, (turn + 1) as u64);
+        assert_eq!(scheduler.service_statistics().turns, (turn + 2) as u64);
     }
-    for (&id, bytes) in ids.iter().zip(pending) {
-        assert_eq!(scheduler.session(id).unwrap().pending_output_bytes(), bytes);
-    }
-    let statistics = scheduler.service_statistics();
-    assert_eq!(statistics.deferred_turns, 6);
-    assert_eq!(statistics.maximum_ready_wait_turns, 2);
-    scheduler.set_service_time_budget(Duration::from_secs(1));
+    assert!(scheduler.service_statistics().maximum_ready_wait_turns >= 2);
     for _ in 0..ids.len() {
         scheduler.service();
     }
@@ -165,6 +164,20 @@ fn zero_global_time_finishes_rotating_sessions_without_parsing() {
         ids.iter()
             .all(|id| scheduler.session(*id).unwrap().pending_output_bytes() == 0)
     );
+}
+
+#[test]
+fn short_host_slices_stop_waking_after_idle_traversal() {
+    let mut a = Session::replay(SessionOptions::default()).unwrap();
+    let mut b = Session::replay(SessionOptions::default()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut host = SessionService::default();
+    host.set_service_time_budget(Duration::ZERO);
+    host.set_waker(Arc::new(move || tx.send(()).unwrap()));
+    host.service([&mut a, &mut b]);
+    rx.try_recv().unwrap();
+    host.service([&mut a, &mut b]);
+    assert!(rx.try_recv().is_err());
 }
 
 #[cfg(feature = "pty")]

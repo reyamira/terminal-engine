@@ -2,6 +2,11 @@ use super::Session;
 use crate::{Result, automation::SynchronizationState};
 
 impl Session {
+    /// Check a received-output boundary without servicing or waiting.
+    pub(crate) fn automation_input_ready(&self) -> Result<bool> {
+        self.output_barrier_reached(self.capture_output_barrier())
+    }
+
     /// Observe native DEC synchronized output without releasing or changing it.
     pub fn synchronized_output(&self) -> Result<SynchronizationState> {
         let hold = self.terminal.render_hold();

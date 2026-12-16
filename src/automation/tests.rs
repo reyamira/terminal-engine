@@ -1043,3 +1043,146 @@ fn repeated_reports_prove_current_state_freshness_after_input() {
     feed(&mut scheduler, id, reports);
     matched(&wait, &scheduler);
 }
+
+#[cfg(all(feature = "pty", unix))]
+pub(super) fn queued_report_session() -> (Scheduler, SessionId) {
+    use std::{
+        sync::{Arc, mpsc},
+        time::Instant,
+    };
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "printf '\\033]133;D;0\\007ready'; while IFS= read -r line; do printf '\\033]133;D;0\\007'; done",
+    ]);
+    let mut session = Session::spawn_command(SessionOptions::default(), command).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    session.set_waker(Arc::new(move || {
+        let _ = sender.send(());
+    }));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while session.capture_output_barrier().received_bytes < b"\x1b]133;D;0\x07ready".len() as u64 {
+        receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+    }
+    let barrier = session.capture_output_barrier();
+    assert!(!session.output_barrier_reached(barrier).unwrap());
+    let mut scheduler = Scheduler::default();
+    let id = scheduler.insert(session).unwrap();
+    (scheduler, id)
+}
+
+#[cfg(all(feature = "pty", unix))]
+#[test]
+fn unapplied_reports_reject_synchronous_input_and_guarded_actions_without_sending() {
+    use super::{Capture, RevisionGuard, conditional_action};
+    let (mut scheduler, id) = queued_report_session();
+    let guard = RevisionGuard::capture(scheduler.session(id).unwrap());
+    let mut called = false;
+    assert!(matches!(
+        Wait::after_input(
+            &mut scheduler,
+            id,
+            Condition::VisibleText("ready".into()),
+            Duration::from_secs(1),
+            |session| {
+                called = true;
+                session.send(b"never\n")
+            },
+        ),
+        Err(Error::PendingOutput)
+    ));
+    assert!(!called);
+    assert!(matches!(
+        Capture::after_input(
+            &mut scheduler,
+            id,
+            Condition::CommandCompleted {
+                after_revision: 0,
+                exit_code: Some(0),
+            },
+            Duration::from_secs(1),
+            b"never\n",
+        ),
+        Err(Error::PendingOutput)
+    ));
+    assert_eq!(
+        RevisionGuard::capture(scheduler.session(id).unwrap()),
+        guard
+    );
+    assert!(matches!(
+        conditional_action(&mut scheduler, id, guard, |session| {
+            called = true;
+            session.send(b"never\n")
+        }),
+        Err(Error::PendingOutput)
+    ));
+    assert!(!called);
+    assert_eq!(
+        scheduler
+            .session(id)
+            .unwrap()
+            .transport_diagnostics()
+            .unwrap()
+            .accepted_input_bytes,
+        0
+    );
+}
+
+#[cfg(all(feature = "pty", unix))]
+#[test]
+fn sequence_applies_queued_reports_before_input_and_requires_a_new_report() {
+    use super::Sequence;
+    let (mut scheduler, id) = queued_report_session();
+    let mut sequence = Sequence::new(&scheduler, id, Duration::from_secs(1))
+        .unwrap()
+        .send(b"go\n".to_vec())
+        .expect(Condition::CommandCompleted {
+            after_revision: 0,
+            exit_code: Some(0),
+        });
+    let deadline = sequence.deadline();
+    assert!(matches!(
+        sequence.poll(&mut scheduler),
+        Ok(Poll::Pending { deadline: due }) if due == deadline
+    ));
+    assert_eq!(
+        scheduler
+            .session(id)
+            .unwrap()
+            .transport_diagnostics()
+            .unwrap()
+            .accepted_input_bytes,
+        0
+    );
+    let updates = scheduler.service();
+    assert!(matches!(
+        sequence.poll_updates(&mut scheduler, &updates),
+        Ok(Poll::Pending { .. })
+    ));
+    assert!(matches!(
+        sequence.poll(&mut scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    assert_eq!(
+        scheduler
+            .session(id)
+            .unwrap()
+            .transport_diagnostics()
+            .unwrap()
+            .accepted_input_bytes,
+        3
+    );
+    sequence.run(&mut scheduler, |_, _| Ok(())).unwrap();
+    assert_eq!(sequence.deadline(), deadline);
+    assert_eq!(
+        scheduler
+            .session(id)
+            .unwrap()
+            .transport_diagnostics()
+            .unwrap()
+            .accepted_input_bytes,
+        3
+    );
+}

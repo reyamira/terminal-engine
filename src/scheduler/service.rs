@@ -1,7 +1,7 @@
 use super::{Entry, Scheduler, SchedulerConfig, SessionUpdate, resources};
 use crate::{Session, SessionId};
 #[cfg(feature = "pty")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -25,7 +25,7 @@ pub struct ServiceBudget {
 #[derive(Default)]
 pub struct SessionService {
     next: usize,
-    reported: HashMap<SessionId, u64>,
+    reported: HashMap<SessionId, HostReport>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     deadline: Option<Instant>,
     waker_changed: bool,
@@ -33,7 +33,8 @@ pub struct SessionService {
 }
 
 impl SessionService {
-    /// Bound service between complete session turns. The default is four milliseconds.
+    /// Bound service between turns. Even a zero slice allows one buffer
+    /// on the first turn unless the caller stops parsing explicitly.
     pub fn set_service_time_budget(&mut self, duration: Duration) {
         self.service_time_budget = Some(duration);
     }
@@ -89,17 +90,30 @@ impl SessionService {
         let mut targets: Vec<_> = sessions
             .into_iter()
             .map(|session| {
+                let mut report = self.reported.remove(&session.id()).unwrap_or_default();
                 #[cfg(feature = "pty")]
-                if self.waker_changed || !self.reported.contains_key(&session.id()) {
+                if self.waker_changed || report.revision.is_none() {
                     if let Some(waker) = &self.waker {
-                        session.set_waker(waker.clone());
+                        let notify = waker.clone();
+                        let ready = Arc::new(AtomicBool::new(false));
+                        report.ready = Some(ready.clone());
+                        session.set_waker(Arc::new(move || {
+                            ready.store(true, Ordering::Release);
+                            notify();
+                        }));
                     }
                 }
-                let update = update(session, self.reported.get(&session.id()).copied());
+                let update = update(session, report.revision);
+                report.deferred |= update.changed;
+                #[cfg(feature = "pty")]
+                if let Some(ready) = &report.ready {
+                    report.deferred |= ready.swap(false, Ordering::AcqRel);
+                }
                 HostTarget {
                     session,
                     turn: Turn::default(),
                     update,
+                    report,
                 }
             })
             .collect();
@@ -117,10 +131,15 @@ impl SessionService {
         let mut pending = false;
         for target in &mut targets {
             finish_update(target.session, &mut target.update);
+            // Hosts supply idle sessions too. Rearming every skipped session
+            // would wake forever when one slice cannot cover the list.
+            target.report.revision = Some(target.update.revision);
+            target.report.deferred &= !target.turn.serviced;
+            let deferred = target.report.deferred;
             self.reported
-                .insert(target.update.id, target.update.revision);
+                .insert(target.update.id, std::mem::take(&mut target.report));
             if target.update.error.is_none() {
-                pending |= !target.turn.serviced || target.session.pending_output_bytes() != 0;
+                pending |= deferred || target.session.pending_output_bytes() != 0;
                 self.deadline = earliest(self.deadline, target.session.next_deadline());
             }
         }
@@ -152,10 +171,19 @@ trait Targets {
     }
 }
 
+#[derive(Default)]
+struct HostReport {
+    revision: Option<u64>,
+    deferred: bool,
+    #[cfg(feature = "pty")]
+    ready: Option<Arc<AtomicBool>>,
+}
+
 struct HostTarget<'a> {
     session: &'a mut Session,
     turn: Turn,
     update: SessionUpdate,
+    report: HostReport,
 }
 
 impl Targets for Vec<HostTarget<'_>> {
@@ -254,7 +282,7 @@ fn drive(
     let mut consumed = 0usize;
     for offset in 0..count {
         let index = (first + offset) % count;
-        // Even an already-expired call makes finish-only progress on one session.
+        // The internal slice grants one turn, but cannot override caller limits.
         if offset != 0 && deadline.is_some_and(|due| Instant::now() >= due) {
             next = index;
             break;
@@ -267,8 +295,12 @@ fn drive(
             let byte_yield = budget.bytes.is_some_and(|bytes| consumed >= bytes)
                 || limits
                     .is_some_and(|limits| update.bytes_consumed >= limits.bytes_per_session.get());
-            let time_yield = deadline.is_some_and(|due| Instant::now() >= due)
-                || limits.is_some_and(|limits| turn.elapsed >= limits.time_per_session);
+            let time_yield = if update.bytes_consumed == 0 {
+                budget.deadline.is_some_and(|due| Instant::now() >= due)
+            } else {
+                deadline.is_some_and(|due| Instant::now() >= due)
+                    || limits.is_some_and(|limits| turn.elapsed >= limits.time_per_session)
+            };
             turn.byte_yield |= byte_yield;
             turn.time_yield |= time_yield;
             if !byte_yield && !time_yield && !parsing_interrupted {

@@ -98,8 +98,8 @@ time offset in microseconds, and event kind. Byte events use padded base64.
 Call `stop_stream` to flush. This event log is not an asciicast or seekable
 recording. The host owns storage, durability and recovery of incomplete lines.
 
-Raw `Session::snapshot()` bytes contain only native VT state. For exact replay
-across a split OSC 26 or 3008 terminator, also capture `checkpoint_continuation()`
+Raw `Session::snapshot()` bytes contain only native VT state. To resume parsing
+across a split OSC 26, 3008 or 633 terminator, also capture `checkpoint_continuation()`
 at the same boundary and use `restore_with_continuation`. Recording checkpoints
 and `persistence::Checkpoint::capture` do this automatically. `applied_bytes()`
 counts parsed output, not queued output or acknowledged replies. Host replay
@@ -520,12 +520,20 @@ another status in the same read. Combine conditions with `All` or `Any`.
 `Idle` measures output inactivity, not application readiness. `Exited` requires
 both process exit and final drainage. No condition silently falls back to text.
 
+When received PTY output still needs parsing, `Wait::after_input`,
+`Capture::after_input` and guarded sends return `PendingOutput` before submitting
+input. Service the scheduler and check a new observation before acting.
+Sequences defer input under their original deadline. These checks distinguish
+queued output from new observations, not which command caused the output.
+
 `automation::Subscription` evaluates waits from scheduler updates and deadlines.
 Use `automation::Capture` to coordinate an observation with synchronized output.
 Treat a safety timeout separately from a program releasing its display hold.
 
-`Scheduler::set_service_time_budget` limits new work between turns. It cannot
-preempt a running parser or callback. The automation owner accepts 256 queued
+`Scheduler::set_service_time_budget` sets a soft limit. Even a zero slice lets
+the first session parse one buffer. Caller deadlines, cancellation and explicit
+byte limits still apply. To do finish work only, set `ServiceBudget::bytes` to
+`Some(0)`. The automation owner accepts 256 queued
 requests by default. Configure `Owner::spawn_with_config` for a different limit.
 Check `Owner::statistics` for pressure. A full mailbox is not a stopped owner.
 
@@ -533,6 +541,9 @@ For owned PTYs, set `TransportLimits` with `Session::set_transport_limits`.
 Input, spool and output byte ceilings are optional. Zero stops new admission.
 Share a `TransportBudget` across sessions with `set_transport_budget` for
 aggregate limits. Inspect `transport_diagnostics` before changing the limits.
+Spool limits count retained file lengths, including consumed prefixes. A
+session releases this capacity when it drains a segment (at most 1 MiB),
+rolls back an append or closes the spool. Filesystem block overhead is separate.
 
 Use `Session::capture_output_barrier` and `output_barrier_reached` for already
 received output, not future application responses. For an owned PTY,

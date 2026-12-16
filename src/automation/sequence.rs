@@ -57,6 +57,8 @@ enum Step {
 ///
 /// Expectations use `Wait::after_input` freshness rules from the latest input
 /// chunk. Delays and pacing never reset the total timeout.
+/// Input waits for received output to be applied before taking its baseline.
+/// This deferral uses scheduler notifications and preserves the total deadline.
 pub struct Sequence {
     wait: Wait,
     steps: VecDeque<Step>,
@@ -293,10 +295,16 @@ impl Sequence {
                             let count =
                                 remaining.min(if interval.is_zero() { available } else { 1 });
                             if count != 0 {
-                                self.wait
+                                if !self
+                                    .wait
                                     .submit_input(scheduler, *capture_text, |session| {
                                         session.send(&bytes[*offset..*offset + count])
-                                    })?;
+                                    })?
+                                {
+                                    return Ok(Poll::Pending {
+                                        deadline: self.wait.deadline,
+                                    });
+                                }
                                 *offset += count;
                                 bytes_sent += count;
                             }
@@ -314,12 +322,18 @@ impl Sequence {
                                 return Ok(Poll::Pending { deadline: now });
                             }
                             let mut submitted = None;
-                            self.wait
+                            if !self
+                                .wait
                                 .submit_input(scheduler, *capture_text, |session| {
                                     submitted = session
                                         .keyboard_with_budget(input.take().unwrap(), available)?;
                                     Ok(())
-                                })?;
+                                })?
+                            {
+                                return Ok(Poll::Pending {
+                                    deadline: self.wait.deadline,
+                                });
+                            }
                             bytes_sent +=
                                 submitted.ok_or(Error::InputExceedsBudget { limit: available })?;
                         }
@@ -328,12 +342,18 @@ impl Sequence {
                                 return Ok(Poll::Pending { deadline: now });
                             }
                             let mut submitted = None;
-                            self.wait
+                            if !self
+                                .wait
                                 .submit_input(scheduler, *capture_text, |session| {
                                     submitted = session
                                         .mouse_with_budget(input.take().unwrap(), available)?;
                                     Ok(())
-                                })?;
+                                })?
+                            {
+                                return Ok(Poll::Pending {
+                                    deadline: self.wait.deadline,
+                                });
+                            }
                             bytes_sent +=
                                 submitted.ok_or(Error::InputExceedsBudget { limit: available })?;
                         }
@@ -578,6 +598,44 @@ mod tests {
         ));
         producer.join().unwrap();
         assert_eq!(*sent.lock().unwrap(), b"answer\r");
+    }
+
+    #[cfg(all(feature = "pty", unix))]
+    #[test]
+    fn output_deferral_preserves_cancellation_and_the_total_deadline() {
+        let (mut scheduler, id) = crate::automation::tests::queued_report_session();
+        let mut cancelled = Sequence::new(&scheduler, id, Duration::from_secs(1))
+            .unwrap()
+            .send(b"never\n".to_vec());
+        let mut expired = Sequence::new(&scheduler, id, Duration::from_secs(1))
+            .unwrap()
+            .send(b"never\n".to_vec());
+        for sequence in [&mut cancelled, &mut expired] {
+            let deadline = sequence.deadline();
+            assert!(matches!(
+                sequence.poll(&mut scheduler),
+                Ok(Poll::Pending { deadline: due }) if due == deadline
+            ));
+        }
+        cancelled.cancellation_handle().cancel();
+        assert!(matches!(
+            cancelled.poll(&mut scheduler),
+            Err(Error::Cancelled)
+        ));
+        let deadline = expired.deadline();
+        assert!(matches!(
+            expired.poll_with_clock(&mut scheduler, || deadline),
+            Err(Error::TimedOut)
+        ));
+        assert_eq!(
+            scheduler
+                .session(id)
+                .unwrap()
+                .transport_diagnostics()
+                .unwrap()
+                .accepted_input_bytes,
+            0
+        );
     }
 }
 

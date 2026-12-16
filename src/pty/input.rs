@@ -3,13 +3,9 @@ use crate::session::transport::{
     Account, Kind, TransportBudget, TransportDiagnostics, TransportLimits, Wake,
 };
 use std::{
-    fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read},
     ops::{Deref, DerefMut},
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::fs::FileExt,
-    },
+    os::fd::{AsFd, BorrowedFd},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,56 +14,8 @@ use std::{
 
 const CHUNK_BYTES: usize = 64 * 1024;
 
-struct Queue {
-    spool: File,
-    read_offset: u64,
-    write_offset: u64,
-}
-
-impl Queue {
-    fn reclaim_consumed(&mut self, bounded: bool) -> io::Result<()> {
-        let unread = self.write_offset - self.read_offset;
-        if self.read_offset == 0
-            || (!bounded && (self.read_offset < unread || self.read_offset < CHUNK_BYTES as u64))
-        {
-            return Ok(());
-        }
-        let mut buffer = [0; CHUNK_BYTES];
-        let mut copied = 0;
-        while copied < unread {
-            let count = (unread - copied).min(CHUNK_BYTES as u64) as usize;
-            self.spool
-                .read_exact_at(&mut buffer[..count], self.read_offset + copied)?;
-            self.spool.write_all_at(&buffer[..count], copied)?;
-            copied += count as u64;
-        }
-        self.spool.set_len(unread)?;
-        self.read_offset = 0;
-        self.write_offset = unread;
-        Ok(())
-    }
-}
-
-struct SpoolReader<'a> {
-    file: &'a File,
-    offset: u64,
-    remaining: u64,
-}
-impl Read for SpoolReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let allowed = self.remaining.min(buffer.len() as u64) as usize;
-        if allowed == 0 {
-            return Ok(0);
-        }
-        let count = self.file.read_at(&mut buffer[..allowed], self.offset)?;
-        if count == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        self.offset += count as u64;
-        self.remaining -= count as u64;
-        Ok(count)
-    }
-}
+mod spool;
+use spool::Queue;
 
 struct Shared {
     queue: Mutex<Queue>,
@@ -98,11 +46,11 @@ impl DerefMut for QueueGuard<'_> {
 }
 impl Drop for QueueGuard<'_> {
     fn drop(&mut self) {
-        let cleared = self.shared.closed.load(Ordering::Acquire)
-            && self.queue.as_mut().unwrap().spool.set_len(0).is_ok();
         drop(self.queue.take());
-        if cleared {
-            self.shared.release_spool();
+        // Check after unlocking: close may have failed to acquire the queue
+        // immediately before this guard released it.
+        if self.shared.closed.load(Ordering::Acquire) {
+            self.shared.clear_closed_spool();
         }
         if self.shared.waiting.swap(false, Ordering::AcqRel) {
             self.shared.wake.notify();
@@ -150,13 +98,7 @@ impl Shared {
             let account_wake = account.wakes();
             drop(account);
             account_wake();
-            let cleared = self
-                .queue
-                .try_lock()
-                .is_ok_and(|queue| queue.spool.set_len(0).is_ok());
-            if cleared {
-                self.release_spool();
-            }
+            self.clear_closed_spool();
             self.wake.notify();
         }
     }
@@ -169,9 +111,18 @@ impl Shared {
         self.close();
     }
 
-    fn release_spool(&self) {
+    fn clear_closed_spool(&self) {
+        // A busy producer can be inside a user reader. Its guard retries on drop.
+        let Ok(mut queue) = self.queue.try_lock() else {
+            return;
+        };
+        queue.clear();
+        drop(queue);
         let account = self.account.lock().unwrap();
         let bytes = account.local.diagnostics().input_spool_bytes;
+        if bytes == 0 {
+            return;
+        }
         account.release(Kind::Spool, bytes);
         let wake = account.wakes();
         drop(account);
@@ -242,26 +193,14 @@ impl Input {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "PTY is closed"));
         }
-        let bounded = {
-            let account = self.shared.account.lock().unwrap();
-            account.local.limits().input_spool_bytes.is_some()
-                || account
-                    .aggregate
-                    .as_ref()
-                    .is_some_and(|budget| budget.limits().input_spool_bytes.is_some())
-        };
-        if let Err(error) = queue.reclaim_consumed(bounded) {
-            self.shared.fail(&error);
-            return Err(error);
-        }
-        let start = queue.write_offset;
-        queue.spool.seek(SeekFrom::Start(start))?;
+        let checkpoint = queue.checkpoint();
+        let was_empty = queue.len() == 0;
         let mut reserved = 0u64;
         let result = (|| {
             if let Some(bytes) = known {
                 self.shared.reserve(bytes.len() as u64)?;
                 reserved = bytes.len() as u64;
-                queue.spool.write_all(bytes)?;
+                queue.append(bytes)?;
             } else {
                 let mut buffer = [0; CHUNK_BYTES];
                 loop {
@@ -281,7 +220,7 @@ impl Input {
                     }
                     self.shared.reserve(count as u64)?;
                     reserved += count as u64;
-                    queue.spool.write_all(&buffer[..count])?;
+                    queue.append(&buffer[..count])?;
                 }
             }
             let account = self.shared.account.lock().unwrap();
@@ -292,20 +231,16 @@ impl Input {
             let end = accepted
                 .checked_add(reserved)
                 .ok_or_else(|| io::Error::other("PTY input receipt overflow"))?;
-            let spool_end = start
-                .checked_add(reserved)
-                .ok_or_else(|| io::Error::other("PTY input offset overflow"))?;
-            if reserved != 0 && start == queue.read_offset {
+            if reserved != 0 && was_empty {
                 self.shared.wake.try_notify()?;
             }
-            queue.write_offset = spool_end;
             self.shared.accepted.store(end, Ordering::Release);
             drop(account);
             Ok((accepted, end))
         })();
         match result {
             Err(error) => {
-                let truncate = queue.spool.set_len(start);
+                let truncate = queue.rollback(checkpoint);
                 let account = self.shared.account.lock().unwrap();
                 if !self.shared.closed.load(Ordering::Acquire) {
                     account.release(Kind::Input, reserved);
@@ -324,11 +259,7 @@ impl Input {
                 Err(error)
             }
             Ok(receipt) => {
-                let mut reader = SpoolReader {
-                    file: &queue.spool,
-                    offset: start,
-                    remaining: reserved,
-                };
+                let mut reader = queue.staged_reader(&checkpoint, reserved);
                 observe(&mut reader);
                 Ok(receipt)
             }
@@ -442,7 +373,7 @@ impl Consumer {
         if self.shared.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let available = queue.write_offset - queue.read_offset;
+        let available = queue.len();
         if available == 0 {
             return Ok(None);
         }
@@ -450,20 +381,15 @@ impl Consumer {
         let mut chunk = self.spare.take().unwrap_or_default();
         chunk.try_reserve_exact(count).map_err(io::Error::other)?;
         chunk.resize(count, 0);
-        queue.spool.read_exact_at(&mut chunk, queue.read_offset)?;
-        let consumed = queue.read_offset + count as u64;
-        if consumed == queue.write_offset {
-            queue.spool.set_len(0)?;
-            queue.read_offset = 0;
-            queue.write_offset = 0;
-        } else {
-            queue.read_offset = consumed;
+        queue.reader(count as u64).read_exact(&mut chunk)?;
+        let reclaimed = queue.consume(count as u64);
+        if reclaimed != 0 {
+            account.release(Kind::Spool, reclaimed);
+            let wake = account.wakes();
+            drop(account);
+            drop(queue);
+            wake();
         }
-        account.release(Kind::Spool, count as u64);
-        let wake = account.wakes();
-        drop(account);
-        drop(queue);
-        wake();
         Ok(Some(chunk))
     }
     pub(super) fn recycle(&mut self, mut chunk: Vec<u8>) {
@@ -487,11 +413,7 @@ impl Drop for Consumer {
 
 pub(crate) fn channel() -> io::Result<(Input, Consumer)> {
     let shared = Arc::new(Shared {
-        queue: Mutex::new(Queue {
-            spool: crate::session::temporary_file()?,
-            read_offset: 0,
-            write_offset: 0,
-        }),
+        queue: Mutex::new(Queue::default()),
         account: Mutex::new(Account::default()),
         error: Mutex::new(None),
         closed: AtomicBool::new(false),

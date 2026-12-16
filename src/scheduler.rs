@@ -143,8 +143,8 @@ impl Scheduler {
             service_time_budget: service::DEFAULT_SERVICE_TIME_BUDGET,
         }
     }
-    /// Limit each service call between complete session turns.
-    /// Parsing a buffer and finishing an already-started turn remain indivisible.
+    /// Limit internal work between buffers and turns. Even a zero slice
+    /// allows one buffer on the first turn. Explicit caller limits still apply.
     pub fn set_service_time_budget(&mut self, duration: Duration) {
         self.service_time_budget = duration;
     }

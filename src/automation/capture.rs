@@ -93,6 +93,7 @@ impl Capture {
 
     /// Submit literal input exactly once, with the same freshness rules as `Wait`.
     /// Delivery receipts require an owned PTY transport.
+    /// Returns `PendingOutput` without sending if pre-input output needs service.
     pub fn after_input(
         scheduler: &mut Scheduler,
         id: SessionId,

@@ -339,6 +339,7 @@ fn wait_error(error: automation::Error) -> Failure {
         automation::Error::EventGap { .. } => "event_gap",
         automation::Error::SignalGap { .. } => "signal_gap",
         automation::Error::StaleRevision { .. } => "stale_revision",
+        automation::Error::PendingOutput => "pending_output",
         _ => "engine",
     };
     Failure::new(code, error)

@@ -91,6 +91,67 @@ fn osc633_framing_properties_and_capture_policy_are_native_bounded() {
 }
 
 #[test]
+fn osc633_full_capture_decodes_only_command_text_and_keeps_history_structured() {
+    for capture in [
+        crate::SemanticCapture::Metadata,
+        crate::SemanticCapture::Full,
+    ] {
+        let mut session = Session::replay(SessionOptions {
+            semantic_capture: capture,
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        session.feed(b"\x1b]633;A\x07\x1b]633;B\x07").unwrap();
+        session
+            .feed(b"\x1b]633;E;echo\\x20secret\\x3b\\\\x41\\x0a\\xFF;nonce\\xGG\x1b")
+            .unwrap();
+        assert_eq!(
+            session.intelligence().shell.unwrap().phase,
+            ShellPhase::InputStart
+        );
+        session.feed(b"\\\x1b]633;C\x07\x1b]633;D;0\x07").unwrap();
+        let events = session.events(0).unwrap();
+        let event = events
+            .events
+            .iter()
+            .find(|event| event.kind == "command_line")
+            .unwrap();
+        assert_eq!(event.data["command_reported"], true);
+        if capture == crate::SemanticCapture::Full {
+            assert_eq!(
+                event.data["command"],
+                serde_json::json!(b"echo secret;\\x41\n\xff")
+            );
+            assert_eq!(event.data["error"], serde_json::json!([]));
+        } else {
+            assert!(event.data.get("command").is_none());
+        }
+        let history = serde_json::to_string(&session.signal_transitions(0)).unwrap();
+        let commands =
+            serde_json::to_string(&session.intelligence().last_command.unwrap()).unwrap();
+        for structured in [history, commands] {
+            assert!(!structured.contains("\"command\":"));
+            assert!(!structured.contains("secret"));
+            assert!(!structured.contains("nonce"));
+        }
+        let revision = session.intelligence().revision;
+        session.feed(b"\x1b]633;E;broken\\xGG;nonce\x07").unwrap();
+        assert_eq!(session.intelligence().revision, revision);
+        session.feed(b"\x1b]633;E;;nonce-only\x07").unwrap();
+        assert!(!session.intelligence().shell.unwrap().command_reported);
+        let events = session.events(events.next_sequence).unwrap();
+        let event = events
+            .events
+            .iter()
+            .find(|event| event.kind == "command_line")
+            .unwrap();
+        if capture == crate::SemanticCapture::Full {
+            assert_eq!(event.data["command"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
 fn native_kitty_options_use_parsed_values_without_text_capture() {
     let mut session = replay();
     session

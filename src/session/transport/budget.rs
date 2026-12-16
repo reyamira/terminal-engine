@@ -197,5 +197,5 @@ impl Account {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pty"))]
 mod tests;

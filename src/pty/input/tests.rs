@@ -1,5 +1,6 @@
 use super::*;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use std::fs::File;
 
 #[test]
 fn queued_submissions_preserve_order_and_rearm_after_consumption() {
@@ -162,7 +163,7 @@ fn closure_during_stream_staging_discards_reservations() {
 }
 
 #[test]
-fn bounded_spool_compacts_without_changing_unread_bytes() {
+fn consumed_prefix_counts_until_its_file_is_reclaimed() {
     let (input, mut consumer) = channel().unwrap();
     input.set_limits(TransportLimits {
         input_spool_bytes: Some((CHUNK_BYTES * 2) as u64),
@@ -171,44 +172,187 @@ fn bounded_spool_compacts_without_changing_unread_bytes() {
     input.submit(&vec![b'a'; CHUNK_BYTES + 17]).unwrap();
     let bytes = consumer.next_chunk().unwrap().unwrap();
     consumer.delivered(bytes.len());
-    input.submit(&vec![b'b'; CHUNK_BYTES]).unwrap();
     assert_eq!(
-        input
-            .shared
-            .queue
-            .lock()
-            .unwrap()
-            .spool
-            .metadata()
-            .unwrap()
-            .len(),
+        input.diagnostics().usage.input_spool_bytes,
         (CHUNK_BYTES + 17) as u64
     );
-    let bytes = consumer.next_chunk().unwrap().unwrap();
-    assert_eq!(&bytes[..17], &[b'a'; 17]);
-    assert!(bytes[17..].iter().all(|byte| *byte == b'b'));
+    assert_eq!(
+        input.submit(&vec![b'b'; CHUNK_BYTES]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(consumer.next_chunk().unwrap().unwrap(), &[b'a'; 17]);
+    assert_eq!(input.diagnostics().usage.input_spool_bytes, 0);
+    input.submit(&vec![b'b'; CHUNK_BYTES]).unwrap();
+    assert_eq!(
+        input.shared.queue.lock().unwrap().file_lengths(),
+        vec![CHUNK_BYTES as u64]
+    );
 }
 
 #[test]
-fn failed_spool_rollback_closes_admission_and_holds_capacity_until_file_release() {
+fn failed_spool_rollback_closes_admission_and_releases_closed_files() {
     let (input, consumer) = channel().unwrap();
     let budget = TransportBudget::new(TransportLimits {
-        input_spool_bytes: Some(1),
+        input_spool_bytes: Some(2),
         ..Default::default()
     });
     input.set_budget(budget.clone()).unwrap();
-    input.shared.queue.lock().unwrap().spool = File::open("/dev/null").unwrap();
+    input.submit(b"a").unwrap();
+    input
+        .shared
+        .queue
+        .lock()
+        .unwrap()
+        .replace_tail(File::open("/dev/null").unwrap());
     assert!(input.submit(b"x").is_err());
     assert!(input.diagnostics().input_closed);
     assert!(input.check_error().is_err());
-    assert_eq!(input.diagnostics().accepted_input_bytes, 0);
+    assert_eq!(input.diagnostics().accepted_input_bytes, 1);
     assert_eq!(
         input.submit(b"x").unwrap_err().kind(),
         io::ErrorKind::BrokenPipe
     );
     assert_eq!(budget.diagnostics().input_bytes, 0);
-    assert_eq!(budget.diagnostics().input_spool_bytes, 1);
+    assert_eq!(budget.diagnostics().input_spool_bytes, 0);
     drop(consumer);
     drop(input);
     assert_eq!(budget.diagnostics().input_spool_bytes, 0);
+}
+
+#[test]
+fn small_submissions_share_a_tail_file() {
+    let (input, mut consumer) = channel().unwrap();
+    for _ in 0..4096 {
+        input.submit(b"x").unwrap();
+    }
+    assert_eq!(
+        input.shared.queue.lock().unwrap().file_lengths(),
+        vec![4096]
+    );
+    assert_eq!(consumer.next_chunk().unwrap().unwrap(), vec![b'x'; 4096]);
+}
+
+#[test]
+fn aggregate_spool_accounts_for_retained_prefixes_across_queues() {
+    let bytes = spool::SEGMENT_BYTES as u64;
+    let budget = TransportBudget::new(TransportLimits {
+        input_spool_bytes: Some(bytes + CHUNK_BYTES as u64),
+        ..Default::default()
+    });
+    let (first, mut consumer) = channel().unwrap();
+    let (second, mut other) = channel().unwrap();
+    first.set_budget(budget.clone()).unwrap();
+    second.set_budget(budget.clone()).unwrap();
+    first
+        .submit_reader(&mut io::repeat(b'a').take(bytes))
+        .unwrap();
+    let chunk = consumer.next_chunk().unwrap().unwrap();
+    consumer.delivered(chunk.len());
+    assert_eq!(budget.diagnostics().input_spool_bytes, bytes);
+    second.submit(&vec![b'b'; CHUNK_BYTES]).unwrap();
+    assert_eq!(
+        first.submit(b"c").unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        budget.diagnostics().input_spool_bytes,
+        bytes + CHUNK_BYTES as u64
+    );
+    while let Some(chunk) = consumer.next_chunk().unwrap() {
+        assert!(chunk.iter().all(|byte| *byte == b'a'));
+        consumer.delivered(chunk.len());
+        consumer.recycle(chunk);
+    }
+    assert_eq!(budget.diagnostics().input_spool_bytes, CHUNK_BYTES as u64);
+    first.submit(b"c").unwrap();
+    assert_eq!(
+        other.next_chunk().unwrap().unwrap(),
+        vec![b'b'; CHUNK_BYTES]
+    );
+    assert_eq!(budget.diagnostics().input_spool_bytes, 1);
+}
+
+#[test]
+fn segmented_reader_rollback_and_receipts_preserve_prior_submissions() {
+    struct FailedReader;
+    impl Read for FailedReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    }
+    let (input, mut consumer) = channel().unwrap();
+    let prefix = spool::SEGMENT_BYTES as u64 - 3;
+    input
+        .submit_reader(&mut io::repeat(b'a').take(prefix))
+        .unwrap();
+    let budget = input.diagnostics().usage;
+    assert_eq!(
+        input
+            .submit_reader(&mut io::repeat(b'x').take(10).chain(FailedReader))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(input.diagnostics().usage.input_bytes, budget.input_bytes);
+    assert_eq!(
+        input.diagnostics().usage.input_spool_bytes,
+        budget.input_spool_bytes
+    );
+    assert_eq!(
+        input.shared.queue.lock().unwrap().file_lengths(),
+        vec![prefix]
+    );
+    let mut observed = Vec::new();
+    let suffix = CHUNK_BYTES as u64 + 9;
+    let receipt = input
+        .submit_reader_receipt_observed(&mut io::repeat(b'b').take(suffix), |reader| {
+            reader.read_to_end(&mut observed).unwrap();
+        })
+        .unwrap();
+    assert_eq!(receipt, (prefix, prefix + suffix));
+    assert_eq!(observed, vec![b'b'; suffix as usize]);
+    let mut delivered = Vec::new();
+    while let Some(chunk) = consumer.next_chunk().unwrap() {
+        delivered.extend_from_slice(&chunk);
+        consumer.delivered(chunk.len());
+        consumer.recycle(chunk);
+    }
+    assert_eq!(&delivered[..prefix as usize], vec![b'a'; prefix as usize]);
+    assert_eq!(&delivered[prefix as usize..], observed);
+    assert_eq!(input.diagnostics().usage.input_spool_bytes, 0);
+    assert_eq!(input.diagnostics().delivered_input_bytes, prefix + suffix);
+}
+
+#[test]
+#[ignore = "timing case: cargo test --lib pty::input::tests::small_append_with_backlog -- --ignored --nocapture"]
+fn small_append_with_backlog() {
+    use std::time::Instant;
+    const APPEND_BYTES: usize = 64;
+    const BATCHES: usize = 64;
+    for backlog in [spool::SEGMENT_BYTES, spool::SEGMENT_BYTES * 8] {
+        let (input, mut consumer) = channel().unwrap();
+        input.set_limits(TransportLimits {
+            input_spool_bytes: Some((backlog + spool::SEGMENT_BYTES) as u64),
+            ..Default::default()
+        });
+        input
+            .submit_reader(&mut io::repeat(b'a').take(backlog as u64))
+            .unwrap();
+        let start = Instant::now();
+        for _ in 0..BATCHES {
+            let chunk = consumer.next_chunk().unwrap().unwrap();
+            consumer.delivered(chunk.len());
+            consumer.recycle(chunk);
+            for _ in 0..CHUNK_BYTES / APPEND_BYTES {
+                input.submit(&[b'b'; APPEND_BYTES]).unwrap();
+            }
+        }
+        let elapsed = start.elapsed();
+        let appends = BATCHES * (CHUNK_BYTES / APPEND_BYTES);
+        eprintln!(
+            "backlog={backlog} appends={appends} elapsed={elapsed:?} ns/append={}",
+            elapsed.as_nanos() / appends as u128
+        );
+        assert_eq!(input.shared.queue.lock().unwrap().len(), backlog as u64);
+    }
 }

@@ -42,6 +42,10 @@ impl Wait {
     /// Prompt needs a new primary prompt start, not a delayed input marker.
     /// Idle starts no earlier than input. RevisionChanged excludes input changes.
     /// These boundaries establish freshness, not a causal response to the input.
+    ///
+    /// Returns `PendingOutput` without calling `input` if received output remains
+    /// unapplied. Service output before starting a new operation. This synchronous
+    /// constructor cannot defer a borrowed callback or consume host updates.
     pub fn after_input(
         scheduler: &mut Scheduler,
         id: SessionId,
@@ -51,7 +55,9 @@ impl Wait {
     ) -> crate::Result<Self, Error> {
         let mut wait = Self::new(scheduler, id, condition, timeout)?;
         let capture_text = wait.condition.needs_text();
-        wait.submit_input(scheduler, capture_text, input)?;
+        if !wait.submit_input(scheduler, capture_text, input)? {
+            return Err(Error::PendingOutput);
+        }
         Ok(wait)
     }
 
@@ -60,11 +66,14 @@ impl Wait {
         scheduler: &mut Scheduler,
         capture_text: bool,
         input: impl FnOnce(&mut Session) -> crate::Result<()>,
-    ) -> crate::Result<(), Error> {
+    ) -> crate::Result<bool, Error> {
         self.check_status(Instant::now())?;
         let session = scheduler
             .session(self.id)
             .ok_or(Error::MissingSession(self.id))?;
+        if !session.automation_input_ready().map_err(Error::Session)? {
+            return Ok(false);
+        }
         let prompt_revision = session.prompt_start_revision();
         let signal_revision = session.activity_revisions().1;
         let event_cursor = session.event_cursor();
@@ -73,6 +82,11 @@ impl Wait {
             .transpose()
             .map_err(Error::Session)?;
         self.check_status(Instant::now())?;
+        // Reading a text baseline can take time. Do not submit if more output
+        // arrived meanwhile; the next owner turn must apply it first.
+        if !session.automation_input_ready().map_err(Error::Session)? {
+            return Ok(false);
+        }
         let started = Instant::now();
         let (current, result) = scheduler
             .with_session(self.id, input)
@@ -91,7 +105,7 @@ impl Wait {
             visible_text,
         });
         self.condition.rebase_frame_revision(revision);
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn check_status(&self, now: Instant) -> crate::Result<(), Error> {

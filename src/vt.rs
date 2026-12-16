@@ -8,6 +8,7 @@ pub use callbacks::callbacks;
 pub(crate) use effects::ResumeReports;
 pub use effects::{Effects, paste, write};
 pub(crate) use render::{RenderUpdate, Renderer, SharedRows};
+pub(crate) use shell::osc633_continuation;
 
 use crate::{
     Result,

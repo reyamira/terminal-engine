@@ -14,6 +14,8 @@ pub struct CheckpointContinuation {
     version: u32,
     applied_bytes: u64,
     pending_extension: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_command_reported: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replay_state: Vec<u8>,
 }
@@ -25,6 +27,8 @@ struct WireContinuation {
     applied_bytes: u64,
     #[serde(deserialize_with = "bounded_bytes")]
     pending_extension: Vec<u8>,
+    #[serde(default)]
+    pending_command_reported: Option<bool>,
     #[serde(default, deserialize_with = "bounded_bytes")]
     replay_state: Vec<u8>,
 }
@@ -37,6 +41,7 @@ impl TryFrom<WireContinuation> for CheckpointContinuation {
             version: wire.version,
             applied_bytes: wire.applied_bytes,
             pending_extension: wire.pending_extension,
+            pending_command_reported: wire.pending_command_reported,
             replay_state: wire.replay_state,
         };
         continuation.validate()?;
@@ -74,6 +79,11 @@ impl CheckpointContinuation {
                 "checkpoint continuation exceeds 16 KiB field limit",
             ));
         }
+        if self.pending_command_reported.is_some() && !self.pending_extension.is_empty() {
+            return Err(crate::Error::data(
+                "checkpoint contains conflicting pending extensions",
+            ));
+        }
         if !self.pending_extension.is_empty() && !is_extension(&self.pending_extension) {
             return Err(crate::Error::data(
                 "checkpoint contains an unsupported pending extension",
@@ -92,16 +102,21 @@ impl CheckpointContinuation {
 
 impl Session {
     /// Capture the host-side parser state omitted by the raw native snapshot API.
-    /// Only pending OSC 26 and OSC 3008 reports are retained; resume reports are excluded.
+    /// Retains pending OSC 26, OSC 3008, and OSC 633 metadata, never command text or resume authority.
     pub fn checkpoint_continuation(&self) -> Result<CheckpointContinuation> {
         let effects = self.effects.borrow();
-        let pending_extension = if is_extension(&effects.pending_extension) {
-            if effects.pending_extension.len() > MAX_BYTES {
-                return Err(crate::Error::data(
-                    "pending checkpoint extension exceeds 16 KiB",
-                ));
-            }
-            effects.pending_extension.clone()
+        let pending = &effects.pending_extension;
+        if pending.len() > MAX_BYTES {
+            return Err(crate::Error::data(
+                "pending checkpoint extension exceeds 16 KiB",
+            ));
+        }
+        let pending_command_reported = match pending.strip_prefix(b"633;") {
+            Some(body) => crate::vt::osc633_continuation(body).flatten(),
+            None => effects.pending_command_reported,
+        };
+        let pending_extension = if is_extension(pending) {
+            pending.clone()
         } else {
             Vec::new()
         };
@@ -109,6 +124,7 @@ impl Session {
             version: VERSION,
             applied_bytes: effects.applied_bytes,
             pending_extension,
+            pending_command_reported,
             replay_state: Vec::new(),
         };
         continuation.validate()?;
@@ -129,6 +145,7 @@ impl Session {
             effects
                 .pending_extension
                 .clone_from(&continuation.pending_extension);
+            effects.pending_command_reported = continuation.pending_command_reported;
             effects.applied_bytes = continuation.applied_bytes;
         }
         Ok(session)
@@ -136,7 +153,14 @@ impl Session {
 }
 
 fn is_extension(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"26;") || bytes.starts_with(b"3008;")
+    bytes.starts_with(b"26;")
+        || bytes.starts_with(b"3008;")
+        || bytes.strip_prefix(b"633;").is_some_and(|body| {
+            crate::vt::osc633_continuation(body) == Some(None)
+                && !body
+                    .iter()
+                    .any(|byte| matches!(byte, b'\x07' | b'\x18' | b'\x1a' | b'\x1b'))
+        })
 }
 
 fn bounded_bytes<'de, D: Deserializer<'de>>(
@@ -184,6 +208,73 @@ mod tests {
         assert!(serde_json::from_value::<CheckpointContinuation>(value).is_err());
         let value = serde_json::json!({"version":1,"applied_bytes":0,"pending_extension":[],"replay_state":vec![0; MAX_BYTES + 1]});
         assert!(serde_json::from_value::<CheckpointContinuation>(value).is_err());
+    }
+
+    #[test]
+    fn shell_continuation_accepts_metadata_only_and_bounds_each_field() {
+        let wire = |pending: &[u8], reported: Option<bool>| {
+            serde_json::json!({
+                "version": VERSION,
+                "applied_bytes": 0,
+                "pending_extension": pending,
+                "pending_command_reported": reported,
+            })
+        };
+        for pending in [
+            b"633;E;secret;nonce".as_slice(),
+            b"633;E;",
+            b"633;P;Unknown=secret",
+            b"633;P;Cwd=broken\\xGG",
+            b"633;P;IsWindows=true",
+            b"633;A;secret",
+            b"633;D;bad",
+            b"633;P;Cwd=/path\x1b",
+        ] {
+            assert!(serde_json::from_value::<CheckpointContinuation>(wire(pending, None)).is_err());
+        }
+        for pending in [
+            b"633;A".as_slice(),
+            b"633;B",
+            b"633;C",
+            b"633;D;-7",
+            b"633;P;Cwd=/escaped\\x20path",
+            "633;P;Cwd=/路径".as_bytes(),
+            b"633;P;IsWindows=False",
+            b"633;P;HasRichCommandDetection=True",
+        ] {
+            assert!(serde_json::from_value::<CheckpointContinuation>(wire(pending, None)).is_ok());
+            for reported in [false, true] {
+                assert!(
+                    serde_json::from_value::<CheckpointContinuation>(wire(pending, Some(reported)))
+                        .is_err()
+                );
+            }
+        }
+        for reported in [false, true] {
+            assert!(
+                serde_json::from_value::<CheckpointContinuation>(wire(b"", Some(reported))).is_ok()
+            );
+        }
+        let mut pending = b"633;P;Cwd=".to_vec();
+        pending.resize(MAX_BYTES, b'x');
+        let continuation =
+            serde_json::from_value::<CheckpointContinuation>(wire(&pending, None)).unwrap();
+        assert!(
+            continuation
+                .clone()
+                .with_replay_state(vec![0; MAX_BYTES])
+                .is_ok()
+        );
+        assert!(
+            continuation
+                .with_replay_state(vec![0; MAX_BYTES + 1])
+                .is_err()
+        );
+        pending.push(b'x');
+        assert!(serde_json::from_value::<CheckpointContinuation>(wire(&pending, None)).is_err());
+        let session = Session::replay(SessionOptions::default()).unwrap();
+        session.effects.borrow_mut().pending_extension = pending;
+        assert!(session.checkpoint_continuation().is_err());
     }
 }
 
@@ -246,6 +337,153 @@ mod restore_tests {
                     .unwrap()
                     .contains("secret")
             );
+        }
+    }
+
+    #[test]
+    fn osc633_checkpoint_retains_split_metadata_without_publishing_early() {
+        for report in [
+            b"\x1b]633;A\x1b".as_slice(),
+            b"\x1b]633;B\x1b",
+            b"\x1b]633;C\x1b",
+            b"\x1b]633;D;-7\x1b",
+            b"\x1b]633;P;Cwd=/private\\x20dir\\x0a\x1b",
+            "\x1b]633;P;Cwd=/路径\x1b".as_bytes(),
+            b"\x1b]633;P;IsWindows=False\x1b",
+            b"\x1b]633;P;HasRichCommandDetection=True\x1b",
+        ] {
+            let mut source = Session::replay(SessionOptions::default()).unwrap();
+            source.feed(report).unwrap();
+            assert!(source.signal_transitions(0).transitions.is_empty());
+            let snapshot = source.snapshot().unwrap();
+            let continuation = serde_json::from_slice::<CheckpointContinuation>(
+                &serde_json::to_vec(&source.checkpoint_continuation().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let mut restored = Session::restore_with_continuation(
+                &snapshot,
+                &continuation,
+                SessionOptions::default(),
+            )
+            .unwrap();
+            assert!(restored.signal_transitions(0).transitions.is_empty());
+            restored.feed(b"\\").unwrap();
+            source.feed(b"\\").unwrap();
+            let expected = source.intelligence();
+            let actual = restored.intelligence();
+            assert_eq!(actual.shell, expected.shell);
+            assert_eq!(actual.shell_properties, expected.shell_properties);
+            assert_eq!(actual.cwd, expected.cwd);
+            if report.starts_with(b"\x1b]633;P;Cwd=/private") {
+                assert_eq!(actual.cwd.as_ref().unwrap().text, "/private dir");
+                assert_eq!(
+                    actual.shell_properties.as_ref().unwrap().cwd.as_deref(),
+                    Some("/private dir")
+                );
+            }
+            assert_eq!(
+                actual.capabilities.osc633,
+                crate::CapabilityEvidence::Observed
+            );
+            let revision = actual.revision;
+            restored.feed(b"\\").unwrap();
+            assert_eq!(restored.intelligence().revision, revision);
+
+            let mut cancelled = Session::restore_with_continuation(
+                &snapshot,
+                &continuation,
+                SessionOptions::default(),
+            )
+            .unwrap();
+            cancelled.feed(b"x\\").unwrap();
+            assert!(cancelled.signal_transitions(0).transitions.is_empty());
+        }
+    }
+
+    #[test]
+    fn pending_command_checkpoints_retain_presence_but_no_command_or_nonce() {
+        for capture in [
+            crate::SemanticCapture::Metadata,
+            crate::SemanticCapture::Full,
+        ] {
+            for command in [b"private-command\\x3bvalue".as_slice(), b""] {
+                let mut source = Session::replay(SessionOptions {
+                    semantic_capture: capture,
+                    ..SessionOptions::default()
+                })
+                .unwrap();
+                source.feed(b"\x1b]633;E;").unwrap();
+                source.feed(command).unwrap();
+                source.feed(b";private-nonce\x1b").unwrap();
+                let snapshot = source.snapshot().unwrap();
+                let continuation = source.checkpoint_continuation().unwrap();
+                assert!(continuation.pending_extension.is_empty());
+                assert_eq!(
+                    continuation.pending_command_reported,
+                    Some(!command.is_empty())
+                );
+                let wire = serde_json::to_value(&continuation).unwrap();
+                assert_eq!(wire["pending_extension"], serde_json::json!([]));
+                assert_eq!(wire["pending_command_reported"], !command.is_empty());
+                let continuation = serde_json::from_value(wire).unwrap();
+                let mut restored = Session::restore_with_continuation(
+                    &snapshot,
+                    &continuation,
+                    SessionOptions {
+                        semantic_capture: capture,
+                        ..SessionOptions::default()
+                    },
+                )
+                .unwrap();
+                assert!(restored.signal_transitions(0).transitions.is_empty());
+                // A second checkpoint must retain the redacted pending indication.
+                let continuation = restored.checkpoint_continuation().unwrap();
+                assert_eq!(
+                    continuation.pending_command_reported,
+                    Some(!command.is_empty())
+                );
+                restored.feed(b"\\\x1b]633;C\x07").unwrap();
+                assert_eq!(
+                    restored.intelligence().shell.unwrap().command_reported,
+                    !command.is_empty()
+                );
+                assert!(restored.last_command().is_some());
+                let events = restored.events(0).unwrap();
+                let event = events
+                    .events
+                    .iter()
+                    .find(|event| event.kind == "command_line")
+                    .unwrap();
+                assert_eq!(event.data["command_reported"], !command.is_empty());
+                if capture == crate::SemanticCapture::Full {
+                    assert_eq!(event.data["command"], serde_json::json!([]));
+                } else {
+                    assert!(event.data.get("command").is_none());
+                }
+                let revision = restored.intelligence().revision;
+                restored.feed(b"\\").unwrap();
+                assert_eq!(restored.intelligence().revision, revision);
+
+                let mut cancelled = Session::restore_with_continuation(
+                    &snapshot,
+                    &continuation,
+                    SessionOptions::default(),
+                )
+                .unwrap();
+                cancelled.feed(b"x\\").unwrap();
+                assert!(cancelled.signal_transitions(0).transitions.is_empty());
+                let mut disabled = Session::restore_with_continuation(
+                    &snapshot,
+                    &continuation,
+                    SessionOptions {
+                        semantic_capture: crate::SemanticCapture::Disabled,
+                        ..SessionOptions::default()
+                    },
+                )
+                .unwrap();
+                disabled.feed(b"\\").unwrap();
+                assert!(disabled.signal_transitions(0).transitions.is_empty());
+            }
         }
     }
 }

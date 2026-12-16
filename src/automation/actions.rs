@@ -31,6 +31,8 @@ impl RevisionGuard {
 /// Check and execute on the scheduler owner thread, without an intervening service turn.
 /// A rejected guard never calls `action`. An action error may have delivered a prefix.
 /// The caller must not retry input after an uncertain delivery failure.
+/// Received but unapplied output rejects the action with `PendingOutput`,
+/// even when every supplied revision still matches.
 pub fn conditional_action<T>(
     scheduler: &mut Scheduler,
     id: SessionId,
@@ -42,6 +44,9 @@ pub fn conditional_action<T>(
             let actual = RevisionGuard::capture(session);
             if !expected.matches(actual) {
                 return Err(Error::StaleRevision { expected, actual });
+            }
+            if !session.automation_input_ready().map_err(Error::Session)? {
+                return Err(Error::PendingOutput);
             }
             action(session).map_err(Error::Session)
         })

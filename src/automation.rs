@@ -155,6 +155,9 @@ pub enum Error {
     TimedOut,
     AlreadyCompleted,
     DeadlineOverflow,
+    /// Received output must be applied before establishing an input boundary.
+    /// No input was submitted by the rejected operation.
+    PendingOutput,
     /// An encoded keyboard or mouse action cannot fit in one poll's byte budget.
     InputExceedsBudget {
         limit: usize,
@@ -183,6 +186,9 @@ impl fmt::Display for Error {
             Self::TimedOut => f.write_str("automation wait timed out"),
             Self::AlreadyCompleted => f.write_str("automation capture already completed"),
             Self::DeadlineOverflow => f.write_str("automation timeout exceeds the clock range"),
+            Self::PendingOutput => {
+                f.write_str("automation input requires service of pending output")
+            }
             Self::InputExceedsBudget { limit } => {
                 write!(f, "automation input exceeds the {limit}-byte poll budget")
             }
