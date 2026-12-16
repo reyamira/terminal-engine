@@ -26,7 +26,14 @@ trap 'rm -rf -- "$stage"' EXIT
 bundle=$stage/terminal-engine
 mkdir -p "$bundle"
 cd "$root"
-for package in . crates/native/libghostty-vt-sys crates/native/libghostty-vt crates/native/render-interop crates/vendor/glyphon crates/bindings crates/operations; do
+packages=$(cargo metadata --locked --offline --no-deps --format-version 1 | python3 -c '
+import json, sys
+from pathlib import Path
+workspace = json.load(sys.stdin)
+for package in workspace["packages"]:
+    print(Path(package["manifest_path"]).parent.relative_to(workspace["workspace_root"]))
+')
+while IFS= read -r package; do
   files=$(cargo package --manifest-path "$package/Cargo.toml" --list --allow-dirty --offline)
   while IFS= read -r file; do
     # Cargo lists generated registry metadata too. Keep the original workspace manifests.
@@ -34,7 +41,7 @@ for package in . crates/native/libghostty-vt-sys crates/native/libghostty-vt cra
     mkdir -p -- "$bundle/$package/$(dirname -- "$file")"
     cp -- "$package/$file" "$bundle/$package/$file"
   done <<< "$files"
-done
+done <<< "$packages"
 cp Cargo.lock "$bundle/Cargo.lock"
 cp -R scripts docs "$bundle/"
 if [[ $native == true ]]; then

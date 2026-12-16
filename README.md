@@ -61,55 +61,9 @@ the optional Linux transport uses `terminal-engine-render-interop`.
 Exact dependency versions prevent accidental substitution with upstream packages.
 Rust import names stay unchanged. Consumers need no workspace `[patch]`.
 
-Create a complete source workspace with `bash scripts/package-source.sh`.
-The archive includes all local dependencies, licenses and the Cargo lockfile.
-To include native source inputs, set `GHOSTTY_SOURCE_ARCHIVE` and
-`GHOSTTY_ZIG_SYSTEM_DIR`, then add `--native-inputs`.
-The archive preserves the Zig package sources and their license notices.
-It does not include Rust dependency sources, Zig, system libraries or fonts.
-Use `cargo vendor --locked` separately when Rust dependencies must be offline.
-
-After extraction, use the included native inputs with:
-
-```sh
-export GHOSTTY_SOURCE_ARCHIVE="$PWD/native-inputs/ghostty.tar.gz"
-export GHOSTTY_ZIG_SYSTEM_DIR="$PWD/native-inputs/deps"
-bash scripts/check-external-consumer.sh --source "$PWD"
-```
-
-This command builds a separate locked consumer with CPU, GPU, automation and
-Linux interop support. It does not use root patches or run GPU hardware.
-Use `--features ""` for pure Rust or `--features pty` for dedicated PTYs.
-Use `--features shared-io` to check shared PTY transport.
-Cargo must already have the required Rust dependencies.
-
-Run `bash scripts/check-external-consumer.sh --source "$PWD" --acceptance all`
-from the extracted workspace for the independent Gizmo-style and Terma-style
-checks. They exercise engine contracts, not the applications themselves.
-The checks require `/bin/sh` and `stty`. By default they need no display.
-Use `--acceptance gizmo --gpu required` to require GPU coverage.
-
-Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
-archives offline. Omit `--package-only` to build an independent consumer from
-the local registry with the native inputs above. Neither command uploads crates.
-The full rehearsal runs a replay session and checks the GPU and interop
-dependencies. It does not verify registry ownership or publish permissions.
-
-Run `python3 scripts/check-licenses.py` with Python 3.11+ and cached Cargo
-sources. Review changes with `--inventory`. A matching inventory detects
-drift, not license compatibility. See `resources/ghostty/NOTICE-dependencies.txt`
-before redistributing binaries.
-
-Before a registry release, review package names, licenses and native source notices.
-Bump the local packages together and update every exact local dependency.
-Use a minor version bump for incompatible changes before version `1.0`.
-Publish `terminal-engine-vt-sys`, `terminal-engine-glyphon` and
-`terminal-engine-render-interop` first. Then publish `terminal-engine-vt`,
-`terminal-engine` and `terminal-engine-operations`, in that order.
-The UniFFI host remains a source-only workspace package.
-Rehearse the selected packages with `cargo publish --dry-run` before uploading.
-No package is published by the source or consumer commands.
-
+See the [distribution guide](https://github.com/reyamira/terminal-engine/blob/main/docs/distribution.md)
+for offline builds, source archives, consumer checks and registry releases.
+Commands that use `scripts/` require a repository checkout or extracted source bundle.
 
 ### Capture and playback
 
@@ -392,7 +346,7 @@ Face overrides, fallback order, weights, thickening and emoji preferences
 depend on the available fonts. Set `cell_width`, `cell_height` and `baseline`
 on the render options and `offset_x` on the typography settings.
 
-See the [rendering parity audit](docs/rendering-parity.md) before replacing
+See the [rendering parity audit](https://github.com/reyamira/terminal-engine/blob/main/docs/rendering-parity.md) before replacing
 the native renderer.
 
 ### Rendering checks
@@ -476,7 +430,7 @@ It does not export arbitrary WGPU textures. The consumer waits on the producer's
 If all slots are busy, `try_publish` returns `None` instead of blocking.
 
 Use the same physical GPU and a trusted peer. The
-[interop guide](crates/native/render-interop/README.md) covers ownership, queue
+[interop guide](https://github.com/reyamira/terminal-engine/blob/main/crates/native/render-interop/README.md) covers ownership, queue
 serialization and the `vulkan_process`, `vulkan_export` and `vulkan_ghostty` examples.
 
 ### Portable display behavior
@@ -755,9 +709,9 @@ exit batch and owner teardown. CPU and memory exclude child processes.
 
 Memory cases use fresh processes with 16 sessions each. Linux RSS includes allocator and shared-page effects. `accounted_bytes()` counts selected native allocations, view replicas, frame buffers and active recording storage. It is not an RSS estimate. A stopped recording belongs to the caller.
 
-The `native-offscreen` feature requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See `crates/native/libghostty-vt-sys/README.md` for build and redistribution requirements.
+The `native-offscreen` feature requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See the [native build guide](https://github.com/reyamira/terminal-engine/blob/main/crates/native/libghostty-vt-sys/README.md) for build and redistribution requirements.
 
-The engine adapts Gizmo's terminal core and native bindings. Keep the original `UPSTREAM`, `LICENSE`, native notices, and `resources/ghostty/NOTICE.txt` with their sources. The license below applies to the standalone intelligence package, not every bundled component.
+The engine adapts Gizmo's terminal core and native bindings. Keep the original `UPSTREAM`, `LICENSE`, native notices, and `resources/ghostty/NOTICE.txt` with their sources. Bundled components retain their own licenses.
 
 ## Terminal intelligence
 
@@ -801,6 +755,6 @@ Terminal reports are untrusted. Never use them as permission, verified identity,
 
 Snapshots support Serde. Enable `schema` for `schemars::JsonSchema`.
 
-## Intelligence code license
+## Terminal Engine code license
 
 Licensed under either the MIT license or Apache License, Version 2.0, at your option.
