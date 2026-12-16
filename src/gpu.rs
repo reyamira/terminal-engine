@@ -1,4 +1,5 @@
-//! Owner-thread Ghostty producer. No window, Rune, socket, or consumer GPU state.
+//! Owner-thread Ghostty producer. No window, socket, or consumer GPU state.
+pub(crate) mod egl;
 mod pools;
 
 use crate::{

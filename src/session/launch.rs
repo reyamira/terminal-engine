@@ -37,7 +37,7 @@ impl Session {
     ) -> Result<Self> {
         let shell = match &options.shell {
             Some(shell) => shell.clone(),
-            None => crate::shell::default_shell()?,
+            None => pty::shell::default_shell()?,
         };
         pty::validate_shell(&shell)?;
         Self::start(options, handler, |options, size, token| {

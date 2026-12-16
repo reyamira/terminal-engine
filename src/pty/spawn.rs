@@ -141,7 +141,7 @@ fn spawn_command(
         command.env("LANG", "C.UTF-8");
     }
     let resources = shell
-        .map(|(shell, integration)| crate::shell::configure(&mut command, shell, integration))
+        .map(|(shell, integration)| super::shell::configure(&mut command, shell, integration))
         .transpose()?
         .flatten();
     #[cfg(target_os = "linux")]

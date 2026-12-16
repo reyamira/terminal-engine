@@ -19,6 +19,7 @@ mod io;
 mod lifecycle;
 mod notification;
 mod output;
+pub(crate) mod shell;
 mod shutdown;
 mod spawn;
 mod worker;
@@ -58,7 +59,7 @@ pub struct Pty {
     process_gate: Arc<Mutex<bool>>,
     #[cfg(target_os = "linux")]
     group_handle: Option<std::os::fd::OwnedFd>,
-    _resources: Option<crate::shell::Resources>,
+    _resources: Option<shell::Resources>,
 }
 
 /// Own the descriptor used by synchronous report callbacks, never a borrowed fd.

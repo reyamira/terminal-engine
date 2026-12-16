@@ -49,8 +49,6 @@ pub mod rendering;
 mod scheduler;
 #[cfg(feature = "session")]
 mod session;
-#[cfg(feature = "pty")]
-mod shell;
 #[cfg(feature = "session")]
 pub mod stream;
 #[cfg(feature = "session")]
@@ -137,8 +135,6 @@ pub use libghostty_vt::offscreen::{
 };
 
 #[cfg(feature = "native-offscreen")]
-mod egl;
-#[cfg(feature = "native-offscreen")]
 pub mod gpu;
 #[cfg(feature = "native-offscreen")]
-pub use egl::Device as EglDevice;
+pub use gpu::egl::Device as EglDevice;

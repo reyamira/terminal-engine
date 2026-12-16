@@ -14,7 +14,7 @@ use std::{
 };
 
 const TERMINFO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ghostty.terminfo.bin"));
-const GHOSTTY_LICENSE: &[u8] = include_bytes!("../resources/ghostty/licenses/GHOSTTY-MIT.txt");
+const GHOSTTY_LICENSE: &[u8] = include_bytes!("../../resources/ghostty/licenses/GHOSTTY-MIT.txt");
 
 /// Respect an explicit environment shell, then consult the account database.
 /// POSIX uses /bin/sh when the account has no configured login shell.
@@ -96,7 +96,7 @@ impl Resources {
     fn install(&self, shell: Option<Shell>) -> io::Result<()> {
         self.write(
             "NOTICE.txt",
-            include_bytes!("../resources/ghostty/NOTICE.txt"),
+            include_bytes!("../../resources/ghostty/NOTICE.txt"),
         )?;
         if !TERMINFO.is_empty() {
             self.write("terminfo/x/xterm-ghostty", TERMINFO)?;
@@ -109,14 +109,14 @@ impl Resources {
             )?;
             self.write(
                 "terminfo/ghostty.terminfo",
-                include_bytes!("../resources/ghostty/terminfo/ghostty.terminfo"),
+                include_bytes!("../../resources/ghostty/terminfo/ghostty.terminfo"),
             )?;
         }
         macro_rules! install {
             ($name:literal) => {
                 self.write(
                     $name,
-                    include_bytes!(concat!("../resources/ghostty/", $name)),
+                    include_bytes!(concat!("../../resources/ghostty/", $name)),
                 )?
             };
         }
@@ -126,11 +126,11 @@ impl Resources {
         match shell {
             Some(Shell::Bash) => self.write(
                 "bash.sh",
-                include_bytes!("../resources/terminal-engine/bash.sh"),
+                include_bytes!("../../resources/terminal-engine/bash.sh"),
             )?,
             Some(Shell::Zsh) => self.write(
                 "zsh/.zshenv",
-                include_bytes!("../resources/terminal-engine/zsh/.zshenv"),
+                include_bytes!("../../resources/terminal-engine/zsh/.zshenv"),
             )?,
             Some(Shell::Fish) => {
                 install!("shell-integration/fish/vendor_conf.d/ghostty-shell-integration.fish");
