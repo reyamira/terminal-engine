@@ -3,9 +3,10 @@ set -euo pipefail
 binding_root="$(cd -P "$(dirname "$0")" && pwd)"
 usage() {
     cat <<'HELP'
-Usage: generate-bindings.sh [--out-dir DIR] [--profile debug|release] [--library FILE] LANGUAGE...
+Usage: generate-bindings.sh [--remote] [--out-dir DIR] [--profile debug|release] [--library FILE] LANGUAGE...
 Languages: python swift kotlin
 Build once, then generate each language below DIR (default: target/bindings).
+--remote includes the optional remote client API when building the library.
 --library reuses a built library and requires an existing bindgen executable.
 BINDGEN_BIN overrides the generator executable. Generated files stay outside source.
 HELP
@@ -14,9 +15,11 @@ languages=()
 profile=release
 out_dir=
 library=
+features=bindgen
 while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
+        --remote) features+=,remote; shift ;;
         --out-dir|--profile|--library)
             (($# >= 2)) || { usage >&2; exit 2; }
             case "$1" in
@@ -53,7 +56,7 @@ esac
 if [[ -z "$library" ]]; then
     build_flags=()
     [[ "$profile" != release ]] || build_flags+=(--release)
-    cargo build --manifest-path "$binding_root/Cargo.toml" --features bindgen "${build_flags[@]}" >&2
+    cargo build --manifest-path "$binding_root/Cargo.toml" --features "$features" "${build_flags[@]}" >&2
     library="$CARGO_TARGET_DIR/$profile/$library_name"
 fi
 bindgen="${BINDGEN_BIN:-$CARGO_TARGET_DIR/$profile/terminal-engine-bindgen}"

@@ -83,6 +83,8 @@ pub mod local_socket;
 pub mod mcp;
 #[cfg(all(feature = "persistent", unix))]
 pub mod persistent;
+#[cfg(feature = "remote")]
+pub mod remote;
 #[cfg(feature = "typescript")]
 pub mod typescript;
 
@@ -111,21 +113,24 @@ impl Permissions {
     }
 
     pub fn all() -> Self {
-        Self {
-            control: ["spawn", "send", "interact", "resize", "terminate"]
-                .map(String::from)
-                .into(),
-        }
+        let mut control = BTreeSet::new();
+        control.extend(["spawn", "send", "interact", "resize", "terminate"].map(String::from));
+        #[cfg(feature = "remote")]
+        control.extend(["claim", "history", "checkpoint"].map(String::from));
+        Self { control }
     }
 
     pub fn allow(mut self, operation: &str) -> Result<Self, Failure> {
-        if !matches!(
+        let allowed = matches!(
             operation,
             "spawn" | "send" | "interact" | "resize" | "terminate"
-        ) {
+        );
+        #[cfg(feature = "remote")]
+        let allowed = allowed || matches!(operation, "claim" | "history" | "checkpoint");
+        if !allowed {
             return Err(Failure::new(
                 "invalid_permission",
-                "Expected spawn, send, interact, resize, or terminate.",
+                "Unknown control operation.",
             ));
         }
         self.control.insert(operation.into());

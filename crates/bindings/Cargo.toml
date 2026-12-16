@@ -14,12 +14,15 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+remote = ["dep:terminal-engine-remote", "dep:tokio"]
 
 [dependencies]
 terminal-engine = { path = "../..", version = "=0.1.2", features = ["automation"] }
 uniffi = { version = "0.30", default-features = false }
 thiserror = "2"
 serde_json = "1"
+terminal-engine-remote = { path = "../remote", version = "=0.1.2", optional = true }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"], optional = true }
 
 [[bin]]
 name = "terminal-engine-bindgen"

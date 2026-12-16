@@ -16,6 +16,9 @@ use terminal_engine_operations::{local_socket, persistent};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "remote")]
+mod remote_cli;
+
 enum Target {
     Local(Client),
     #[cfg(all(feature = "persistent", unix))]
@@ -71,13 +74,20 @@ fn session_commands() -> Vec<Command> {
 }
 
 fn command(cli: &Cli) -> Command {
+    let allowed = vec!["spawn", "send", "interact", "resize", "terminate"];
+    #[cfg(feature = "remote")]
+    let allowed = {
+        let mut allowed = allowed;
+        allowed.extend(["claim", "history", "checkpoint"]);
+        allowed
+    };
     let command = Command::new("terminal-engine-operations")
         .about("Host-authorized terminal operations")
         .after_help("Local sessions end with this process. Control operations require --allow or --allow-control.\nConditions use native JSON, for example --condition '{\"visible_text\":\"ready\"}'.")
         .arg(Arg::new("allow-control").long("allow-control").global(true).action(ArgAction::SetTrue)
-            .help("Grant spawn, send, interact, resize, and terminate authority"))
+            .help("Grant every supported operation permission"))
         .arg(Arg::new("allow").long("allow").global(true).action(ArgAction::Append)
-            .value_parser(["spawn", "send", "interact", "resize", "terminate"])
+            .value_parser(allowed)
             .help("Grant one control operation; repeat to grant more"))
         .subcommand_required(true)
         .subcommands(cli.commands())
@@ -114,6 +124,8 @@ fn command(cli: &Cli) -> Command {
                     .default_value("mcp"),
             ),
     );
+    #[cfg(feature = "remote")]
+    let command = command.subcommand(remote_cli::command());
     command
 }
 
@@ -304,6 +316,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cancellation,
             )
             .await;
+        }
+        #[cfg(feature = "remote")]
+        if mode == "remote" {
+            return remote_cli::run(options, permissions(&matches)?, cancellation).await;
         }
         #[cfg(all(feature = "persistent", unix))]
         let (mut target, mode) = if mode == "connect" {

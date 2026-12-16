@@ -2,6 +2,11 @@
 //! Callbacks run synchronously on that thread and must return promptly.
 mod owner;
 mod records;
+#[cfg(feature = "remote")]
+mod remote;
+
+#[cfg(feature = "remote")]
+pub use remote::*;
 
 pub use records::*;
 use std::{

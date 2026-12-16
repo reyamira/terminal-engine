@@ -10,11 +10,14 @@ fn main() {
         feature = "render-gpu",
         feature = "automation",
         feature = "recording",
+        feature = "document",
         feature = "recognition",
         feature = "persistence",
         feature = "native-offscreen"
     ))]
     let _ = terminal_engine::Session::replay(terminal_engine::SessionOptions::default());
+    #[cfg(feature = "document")]
+    let _ = terminal_engine::document::Options::default();
     #[cfg(feature = "render-cpu")]
     let _ = terminal_engine::headless::Renderer::new(Default::default());
     #[cfg(feature = "render-gpu")]

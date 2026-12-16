@@ -56,7 +56,7 @@ fn observation(scheduler: &Scheduler, id: SessionId) -> Result<Observation> {
         .map(convert_observation)
 }
 
-fn convert_observation(value: automation::Observation) -> Observation {
+pub(super) fn convert_observation(value: automation::Observation) -> Observation {
     Observation {
         session_id: value.session.id.to_string(),
         text: value.visible_text,

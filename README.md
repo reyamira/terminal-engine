@@ -55,7 +55,7 @@ Attached and replay sessions return `ErrorKind::Unsupported`.
 
 ### Source distribution and release policy
 
-All seven workspace packages use version `0.1.2`. Source bundles support offline builds.
+All eight workspace packages use version `0.1.2`. Source bundles support offline builds.
 The native packages use the distinct names `terminal-engine-vt` and
 `terminal-engine-vt-sys`. The patched renderer uses `terminal-engine-glyphon`;
 the optional Linux transport uses `terminal-engine-render-interop`.
@@ -171,6 +171,78 @@ new size before relying on the change.
 The engine owns the local client process. Its exit status can indicate a
 connection failure. Closing the local PTY does not guarantee that a remote
 process stopped. Do not retry a command solely because a connection failed.
+
+### Native remote sessions (development checkout)
+
+`terminal-engine-remote` runs the PTY on the machine doing the work. It needs
+neither SSH nor a hosted networking account. A client can leave and reattach
+while the host stays alive. Stopping the host ends its PTYs. A saved checkpoint
+restores terminal state for replay, not a running process.
+
+**Pair only trusted machines.** Every allowed peer can read every hosted
+session, including live output and scrollback. A writer can run commands as
+the host user. Use separate hosts for separate trust groups. Verify endpoint
+IDs through a trusted channel before exchanging address files. A full sync
+restores a native checkpoint and requires compatible native builds.
+
+Build the host and client from the same checkout. Generate a separate key
+locally on each device. The command prints only its public ID.
+
+```sh
+cargo build --release -p terminal-engine-remote -p terminal-engine-operations --features terminal-engine-operations/remote
+terminal-engine-remote keygen device.key
+```
+
+Use the built binaries from Cargo's release directory. On the host, replace
+`CLIENT_PUBLIC_ID` with the client's ID in `host.json`:
+
+```json
+{
+  "key": "device.key",
+  "peers": {"CLIENT_PUBLIC_ID": {"write": true, "history": true}},
+  "commands": [["/bin/sh"]],
+  "history": true
+}
+```
+
+Run `terminal-engine-remote serve host.json > endpoint.json` on the host.
+Copy only `endpoint.json` to the client. Verify its host ID. Keep each private
+key on its own machine. The direct addresses in the file must be reachable.
+
+```sh
+terminal-engine-operations remote --key-file device.key --endpoint-file endpoint.json list
+terminal-engine-operations --allow claim --allow send remote --key-file device.key --endpoint-file endpoint.json --attach UUID --claim repl
+```
+
+Replace `UUID` with the listed session ID. Use `remote ... batch` for JSON
+lines or `remote ... mcp` for MCP. The client grants do not override host
+policy. The Rust API also supports live revocation with `Server::set_access`.
+To include the UniFFI client, run `bash crates/bindings/generate-bindings.sh --remote python`.
+
+Direct mode disables relays and public endpoint lookup. For a self-hosted
+[Iroh relay](https://docs.iroh.computer/concepts/relays), set `"relays":
+["https://relay.example.org"]` on the host. Supply `--relay https://relay.example.org`
+on the client. Explicit routes must use configured relays. Iroh can learn
+additional routes from peers. Enforce strict relay destinations with network
+egress controls. Refresh direct address files after address changes when no
+configured route remains usable.
+
+For optional transfers, configure `"files": {"root": "/srv/share", "max_bytes": 10485760}`
+and grant `"files": true` to selected peers. Use a dedicated private directory.
+`Client::upload` and `Client::download` accept single file names. They do not
+replace existing files. File grants do not sandbox a shell with write access.
+
+In Rust, use `Client::call` with `List`, `Attach`, then `Claim` for input.
+Use `Replica::sync` followed by `Replica::watch` until `is_complete()`.
+The host sends ordered changes or a full snapshot after a gap. A reconnect
+restores the attachment, never the writer grant. Keep the UUID of each input.
+After an uncertain write, query `Receipt` rather than sending again. Missing
+evidence does not mean the command failed. The host retains the last 4,096
+input IDs and their receipts across all sessions. Never reuse an input ID,
+even after eviction. The receipt records PTY delivery, not child consumption.
+
+Run `cargo run --release -p terminal-engine-remote --example remote_perf`
+for a local QUIC echo and reconnect measurement. It does not measure WAN latency.
 
 ### Resource budgets
 

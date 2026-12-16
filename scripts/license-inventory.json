@@ -23,6 +23,27 @@
       "0BSD OR MIT OR Apache-2.0"
     ],
     [
+      "aead",
+      "0.6.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "aes",
+      "0.9.4",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "aes-gcm",
+      "0.11.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "ahash",
       "0.8.17",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -93,6 +114,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "arc-swap",
+      "1.9.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "arrayref",
       "0.3.9",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -142,10 +170,66 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "asn1-rs",
+      "0.7.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "asn1-rs-derive",
+      "0.6.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "asn1-rs-impl",
+      "0.2.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7",
+      "MIT/Apache-2.0"
+    ],
+    [
+      "async-trait",
+      "0.1.92",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "async_io_stream",
+      "0.3.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b6d7b9decdf35d8908a7e3ef02f64c5e9b1695e230154c0e8de3969142d9b94c",
+      "Unlicense"
+    ],
+    [
+      "atomic-waker",
+      "1.1.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "autocfg",
       "1.5.2",
       "registry+https://github.com/rust-lang/crates.io-index",
       "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "backon",
+      "1.7.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b",
+      "Apache-2.0"
+    ],
+    [
+      "base16ct",
+      "1.0.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6",
       "Apache-2.0 OR MIT"
     ],
     [
@@ -154,6 +238,20 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6",
       "MIT OR Apache-2.0"
+    ],
+    [
+      "base64",
+      "0.23.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "base64ct",
+      "1.8.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06",
+      "Apache-2.0 OR MIT"
     ],
     [
       "basic-toml",
@@ -212,10 +310,24 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "blake3",
+      "1.8.9",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6",
+      "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception"
+    ],
+    [
       "block-buffer",
       "0.10.4",
       "registry+https://github.com/rust-lang/crates.io-index",
       "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "block-buffer",
+      "0.12.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7",
       "MIT OR Apache-2.0"
     ],
     [
@@ -289,6 +401,20 @@
       "MIT"
     ],
     [
+      "cc",
+      "1.14.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "cesu8",
+      "1.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c",
+      "Apache-2.0/MIT"
+    ],
+    [
       "cexpr",
       "0.6.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -308,6 +434,27 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527",
       "MIT"
+    ],
+    [
+      "chacha20",
+      "0.10.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "chrono",
+      "0.4.46",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "cipher",
+      "0.5.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c",
+      "MIT OR Apache-2.0"
     ],
     [
       "clang-sys",
@@ -345,6 +492,20 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "cmov",
+      "0.5.4",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "cobs",
+      "0.3.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "codespan-reporting",
       "0.13.1",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -356,6 +517,55 @@
       "1.0.6",
       "registry+https://github.com/rust-lang/crates.io-index",
       "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "combine",
+      "4.6.10",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22",
+      "MIT"
+    ],
+    [
+      "const-oid",
+      "0.10.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "constant_time_eq",
+      "0.6.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7",
+      "CC0-1.0 OR MIT-0 OR Apache-2.0"
+    ],
+    [
+      "convert_case",
+      "0.10.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9",
+      "MIT"
+    ],
+    [
+      "cordyceps",
+      "0.3.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "5b9ab7e0ca1d179628fa0172b2b97203c7fa0cd81be2448bd446fb9559ca9261",
+      "MIT"
+    ],
+    [
+      "core-foundation",
+      "0.10.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "core-foundation-sys",
+      "0.8.7",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b",
       "MIT OR Apache-2.0"
     ],
     [
@@ -373,6 +583,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "cpubits",
+      "0.1.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "cpufeatures",
       "0.2.17",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -380,10 +597,24 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "cpufeatures",
+      "0.3.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "crc32fast",
       "1.5.6",
       "registry+https://github.com/rust-lang/crates.io-index",
       "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "crossbeam-utils",
+      "0.8.23",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6",
       "MIT OR Apache-2.0"
     ],
     [
@@ -401,6 +632,48 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "crypto-common",
+      "0.2.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "ctr",
+      "0.10.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "ctutils",
+      "0.4.9",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "curve25519-dalek",
+      "5.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f",
+      "BSD-3-Clause"
+    ],
+    [
+      "curve25519-dalek-derive",
+      "0.1.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3",
+      "MIT/Apache-2.0"
+    ],
+    [
+      "dashmap",
+      "6.2.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e6361d5c062261c78a176addb82d4c821ae42bed6089de0e12603cd25de2059c",
+      "MIT"
+    ],
+    [
       "data-encoding",
       "2.11.1",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -408,10 +681,73 @@
       "MIT"
     ],
     [
+      "data-encoding-macro",
+      "0.1.21",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c6a127ecbb3c4632e1525380e04c0c3fcf8dcb44d32a79ea290d8a36906edcd8",
+      "MIT"
+    ],
+    [
+      "data-encoding-macro-internal",
+      "0.1.19",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead",
+      "MIT"
+    ],
+    [
+      "der",
+      "0.8.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "der-parser",
+      "10.0.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "deranged",
+      "0.5.9",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "derive_more",
+      "2.1.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134",
+      "MIT"
+    ],
+    [
+      "derive_more-impl",
+      "2.1.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb",
+      "MIT"
+    ],
+    [
+      "diatomic-waker",
+      "0.2.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ab03c107fafeb3ee9f5925686dbb7a73bc76e3932abb0d2b365cb64b169cf04c",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "digest",
       "0.10.7",
       "registry+https://github.com/rust-lang/crates.io-index",
       "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "digest",
+      "0.11.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2",
       "MIT OR Apache-2.0"
     ],
     [
@@ -422,10 +758,24 @@
       "Zlib OR Apache-2.0 OR MIT"
     ],
     [
+      "displaydoc",
+      "0.2.7",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "dlib",
       "0.5.3",
       "registry+https://github.com/rust-lang/crates.io-index",
       "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a",
+      "MIT"
+    ],
+    [
+      "dlopen2",
+      "0.8.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "5e2c5bd4158e66d1e215c49b837e11d62f3267b30c92f1d171c4d3105e3dc4d4",
       "MIT"
     ],
     [
@@ -443,6 +793,20 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "ed25519",
+      "3.0.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "ed25519-dalek",
+      "3.0.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de",
+      "BSD-3-Clause"
+    ],
+    [
       "either",
       "1.19.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -454,6 +818,27 @@
       "0.2.10",
       "registry+https://github.com/rust-lang/crates.io-index",
       "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "embedded-io",
+      "0.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "embedded-io",
+      "0.6.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "enum-assoc",
+      "1.5.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "52c6ee4845339f9e0485d1634de7c009a89b38ad3aafa87cdba74d93259fdd97",
       "MIT OR Apache-2.0"
     ],
     [
@@ -513,6 +898,27 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "fiat-crypto",
+      "0.3.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24",
+      "MIT OR Apache-2.0 OR BSD-1-Clause"
+    ],
+    [
+      "find-msvc-tools",
+      "0.1.18",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "fixedbitset",
+      "0.5.9",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "flate2",
       "1.1.11",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -525,6 +931,13 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "bc74ac4d8359ae70623506d512209619e5cf8f347124910440dbc221714b328e",
       "MIT"
+    ],
+    [
+      "fnv",
+      "1.0.7",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1",
+      "Apache-2.0 / MIT"
     ],
     [
       "foldhash",
@@ -562,6 +975,13 @@
       "MIT"
     ],
     [
+      "form_urlencoded",
+      "1.2.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "fraction",
       "0.17.1",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -581,6 +1001,13 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3",
       "MIT OR Apache-2.0"
+    ],
+    [
+      "futures-buffered",
+      "0.2.14",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1bf9d35e4228d3bef48dfd0ceb615166ee3eb869a5bfc1923d7d47340a1e5684",
+      "MIT"
     ],
     [
       "futures-channel",
@@ -611,6 +1038,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "futures-lite",
+      "2.7.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "futures-macro",
       "0.3.34",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -639,11 +1073,25 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "generator",
+      "0.8.15",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "aa83ebf2cebe8c974e052e120d354ccfd167556e0530602579f1ade5c2fae4b9",
+      "MIT/Apache-2.0"
+    ],
+    [
       "generic-array",
       "0.14.7",
       "registry+https://github.com/rust-lang/crates.io-index",
       "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a",
       "MIT"
+    ],
+    [
+      "getrandom",
+      "0.2.17",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0",
+      "MIT OR Apache-2.0"
     ],
     [
       "getrandom",
@@ -660,6 +1108,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "ghash",
+      "0.6.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "gl_generator",
       "0.14.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -671,6 +1126,13 @@
       "0.3.4",
       "registry+https://github.com/rust-lang/crates.io-index",
       "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "gloo-timers",
+      "0.4.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7",
       "MIT OR Apache-2.0"
     ],
     [
@@ -702,6 +1164,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "h2",
+      "0.4.21",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8",
+      "MIT"
+    ],
+    [
       "half",
       "2.7.1",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -714,6 +1183,13 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "9da2e5ae821f6e96664977bf974d6d6a2d6682f9ccee23e62ec1d134246845f9",
       "MIT"
+    ],
+    [
+      "hashbrown",
+      "0.14.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1",
+      "MIT OR Apache-2.0"
     ],
     [
       "hashbrown",
@@ -737,6 +1213,153 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "http",
+      "1.6.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "http-body",
+      "1.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c",
+      "MIT"
+    ],
+    [
+      "http-body-util",
+      "0.1.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c",
+      "MIT"
+    ],
+    [
+      "httparse",
+      "1.10.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "httpdate",
+      "1.0.4",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "hybrid-array",
+      "0.4.16",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "hyper",
+      "1.13.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c",
+      "MIT"
+    ],
+    [
+      "hyper-rustls",
+      "0.27.11",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9c0534eaceb2efbacd90cfc1e9263d6b58a94340cafa4f0c3f093181ff5826a1",
+      "Apache-2.0 OR ISC OR MIT"
+    ],
+    [
+      "hyper-util",
+      "0.1.22",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a",
+      "MIT"
+    ],
+    [
+      "iana-time-zone",
+      "0.1.65",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "iana-time-zone-haiku",
+      "0.1.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "icu_collections",
+      "2.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd",
+      "Unicode-3.0"
+    ],
+    [
+      "icu_locale_core",
+      "2.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0",
+      "Unicode-3.0"
+    ],
+    [
+      "icu_normalizer",
+      "2.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599",
+      "Unicode-3.0"
+    ],
+    [
+      "icu_normalizer_data",
+      "2.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc",
+      "Unicode-3.0"
+    ],
+    [
+      "icu_properties",
+      "2.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f",
+      "Unicode-3.0"
+    ],
+    [
+      "icu_properties_data",
+      "2.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf",
+      "Unicode-3.0"
+    ],
+    [
+      "icu_provider",
+      "2.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514",
+      "Unicode-3.0"
+    ],
+    [
+      "identity-hash",
+      "0.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "dfdd7caa900436d8f13b2346fe10257e0c05c1f1f9e351f4f5d57c03bd5f45da",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "idna",
+      "1.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "idna_adapter",
+      "1.2.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "indexmap",
       "2.15.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -744,10 +1367,73 @@
       "Apache-2.0 OR MIT"
     ],
     [
+      "inout",
+      "0.2.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "int-enum",
       "1.3.0",
       "registry+https://github.com/rust-lang/crates.io-index",
       "98e2fe9fba0e74e6b4cbc96a06d473ee6f2dd675f4b26ef6391a4973060c7ed1",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "ipconfig",
+      "0.3.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7abb1e07b0e8d30f90c5555a8201d19176373d6a6bad988f7a44bbe89d3877b8",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "ipnet",
+      "2.12.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "iroh",
+      "1.7.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1a77268a1eee8cc08d4379f5ec1fb141ed801e8d3b002cd2eaa339505dcb0359",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "iroh-base",
+      "1.7.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ab0fb09314c5b9f360363d7442fd8c0369e77f47bd47e8db9351e2cfd81a079e",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "iroh-dns",
+      "1.7.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1659d8230cca099eab268c83c681249f7c7d982574c4c8dbc8745ef02c9f858a",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "iroh-metrics",
+      "1.0.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e136dab0f56d67ae1e8e4de75f84e271b6b2ccf0cdbed1be79936783247c1590",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "iroh-metrics-derive",
+      "1.0.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1ae5f0c4405d1fbc9fb16ff422ca40620e93dc36c30ecaba0c2aee3992b7bd48",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "iroh-relay",
+      "1.7.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa",
       "MIT OR Apache-2.0"
     ],
     [
@@ -791,6 +1477,27 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b",
       "Unlicense OR MIT"
+    ],
+    [
+      "jni",
+      "0.21.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1a87aa2bb7d2af34197c04845522473242e1aa17c12f4935d5856491a7fb8c97",
+      "MIT/Apache-2.0"
+    ],
+    [
+      "jni",
+      "0.22.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4248e6ad2d64f22d2571c2797765524dd5b54edb4fa77179bdee2130d85baf34",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "jni-macros",
+      "0.22.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "672258ce91341391d5c8d2cea722d54890592df5f63c388d8316d01814fb38f9",
+      "MIT OR Apache-2.0"
     ],
     [
       "jni-sys",
@@ -863,6 +1570,20 @@
       "MIT"
     ],
     [
+      "keccak",
+      "0.2.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "6e02f1e37c90b7e3bbc99980de74d43c7e4c926069ab6265c66237d9b1e90fa8",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "kem",
+      "0.3.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "khronos-egl",
       "6.0.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -875,6 +1596,13 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc",
       "Apache-2.0"
+    ],
+    [
+      "lazy_static",
+      "1.5.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb",
+      "MIT OR Apache-2.0"
     ],
     [
       "libc",
@@ -926,6 +1654,13 @@
       "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
     ],
     [
+      "litemap",
+      "0.8.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae",
+      "Unicode-3.0"
+    ],
+    [
       "litrs",
       "1.1.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -947,10 +1682,66 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "loom",
+      "0.7.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f1611ddbf89dc6ae42cfbd51fc207836140130257646eab8d6d2fb16577db2d2",
+      "MIT"
+    ],
+    [
       "lru",
       "0.16.4",
       "registry+https://github.com/rust-lang/crates.io-index",
       "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39",
+      "MIT"
+    ],
+    [
+      "lru",
+      "0.18.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5",
+      "MIT"
+    ],
+    [
+      "lru",
+      "0.19.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba",
+      "MIT"
+    ],
+    [
+      "lru-slab",
+      "0.1.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f",
+      "MIT OR Apache-2.0 OR Zlib"
+    ],
+    [
+      "mac-addr",
+      "0.3.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "d3d25b0e0b648a86960ac23b7ad4abb9717601dec6f66c165f5b037f3f03065f",
+      "MIT"
+    ],
+    [
+      "manyhow",
+      "0.14.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f1704b073316272a6785b70599f91f73b49022c2e290b065591ee6b9109ed8c7",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "manyhow-macros",
+      "0.14.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "31601db71f1f5fb6f831a18aa3052d13a62528ee4f2cba7e8c9a5e258d953725",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "matchers",
+      "0.2.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9",
       "MIT"
     ],
     [
@@ -1003,6 +1794,55 @@
       "MIT"
     ],
     [
+      "ml-kem",
+      "0.3.8",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9925a4d0a6f32ee14147ecbc92a268e7caf4d763225c7c71241d2bae0ac61d4c",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "module-lattice",
+      "0.2.7",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "n0-dns-resolver",
+      "0.1.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "bab01a5201f728edcdbd7cd33120f0e71367d34025074396b836f8a76080c33a",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "n0-error",
+      "1.0.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "96c2215d16de3a55894583a539e6b151fb45236c3a6da45a18a40af73dc00636",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "n0-error-macros",
+      "1.0.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "6217fd5f567ce1e53f324744c14fab04899861e397539c5f3cc08bd7c1dcd2de",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "n0-future",
+      "0.3.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "n0-watcher",
+      "1.0.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "64bf1ecb076a87e0e3f5edcf726e7d29e788c273bb0161ba30666b53f085906c",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "naga",
       "30.0.2",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1017,10 +1857,59 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "ndk-context",
+      "0.1.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "ndk-sys",
       "0.6.0+11769913",
       "registry+https://github.com/rust-lang/crates.io-index",
       "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "netdev",
+      "0.48.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f5d2d03a8549713c9017d647eeb25c7e472c3fdb5ee35da3c2060c1b604b8ae8",
+      "MIT"
+    ],
+    [
+      "netlink-packet-core",
+      "0.9.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "2d6e2daf9a8c2e21302714706860a0e6be02e03d17294ecc66b354ea7d4059dd",
+      "MIT"
+    ],
+    [
+      "netlink-packet-route",
+      "0.33.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "59d48ffc8b73a506e1ff0878528c72668f2bfbc3d875b6be890a96be5d0d5576",
+      "MIT"
+    ],
+    [
+      "netlink-proto",
+      "0.13.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "97e03ae6247c6cdb499e8f14e98c72b83954d85822b687056e3a21150b438f2b",
+      "MIT"
+    ],
+    [
+      "netlink-sys",
+      "0.9.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c99d38e00b420df49e940fe0826e667c3dad82ac68eb4c2bbf754c1c14a83a10",
+      "MIT"
+    ],
+    [
+      "netwatch",
+      "0.20.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18",
       "MIT OR Apache-2.0"
     ],
     [
@@ -1035,6 +1924,34 @@
       "7.1.3",
       "registry+https://github.com/rust-lang/crates.io-index",
       "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a",
+      "MIT"
+    ],
+    [
+      "noq",
+      "1.7.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "89e91d0e85b20fd0d66cada5764e57c072812060005b731d4aa9513a11027753",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "noq-proto",
+      "1.7.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "noq-udp",
+      "1.7.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "644078bb3d5ba45fcc5319a86bef2edcfbfd513affa0ac0a4d81a0d7a9079684",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "nu-ansi-term",
+      "0.50.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5",
       "MIT"
     ],
     [
@@ -1056,6 +1973,13 @@
       "0.4.6",
       "registry+https://github.com/rust-lang/crates.io-index",
       "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "num-conv",
+      "0.2.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441",
       "MIT OR Apache-2.0"
     ],
     [
@@ -1085,6 +2009,20 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841",
       "MIT OR Apache-2.0"
+    ],
+    [
+      "num_enum",
+      "0.7.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "5d0bca838442ec211fa11de3a8b0e0e8f3a4522575b5c4c06ed722e005036f26",
+      "BSD-3-Clause OR MIT OR Apache-2.0"
+    ],
+    [
+      "num_enum_derive",
+      "0.7.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8",
+      "BSD-3-Clause OR MIT OR Apache-2.0"
     ],
     [
       "objc2",
@@ -1143,6 +2081,27 @@
       "Zlib OR Apache-2.0 OR MIT"
     ],
     [
+      "objc2-security",
+      "0.3.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "709fe137109bd1e8b5a99390f77a7d8b2961dafc1a1c5db8f2e60329ad6d895a",
+      "Zlib OR Apache-2.0 OR MIT"
+    ],
+    [
+      "objc2-system-configuration",
+      "0.3.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7216bd11cbda54ccabcab84d523dc93b858ec75ecfb3a7d89513fa22464da396",
+      "Zlib OR Apache-2.0 OR MIT"
+    ],
+    [
+      "oid-registry",
+      "0.8.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "once_cell",
       "1.21.4",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1171,6 +2130,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "openssl-probe",
+      "0.2.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "ordered-float",
       "5.5.1",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1183,6 +2149,20 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e",
       "MIT"
+    ],
+    [
+      "papaya",
+      "0.2.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "da2442474a9404698c42509b8967f437249dbc7b50493e83020333d3943ec0ae",
+      "MIT"
+    ],
+    [
+      "parking",
+      "2.2.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba",
+      "Apache-2.0 OR MIT"
     ],
     [
       "parking_lot",
@@ -1206,6 +2186,20 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "pem",
+      "4.0.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560",
+      "MIT"
+    ],
+    [
+      "pem-rfc7468",
+      "1.0.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "percent-encoding",
       "2.3.2",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1213,10 +2207,38 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "pharos",
+      "0.5.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e9567389417feee6ce15dd6527a8a1ecac205ef62c2932bcf3d9f6fc5b78b414",
+      "Unlicense"
+    ],
+    [
+      "pin-project",
+      "1.2.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "pin-project-internal",
+      "1.2.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "pin-project-lite",
       "0.2.19",
       "registry+https://github.com/rust-lang/crates.io-index",
       "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "pkcs8",
+      "0.11.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7",
       "Apache-2.0 OR MIT"
     ],
     [
@@ -1232,6 +2254,13 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6",
       "MIT/Apache-2.0"
+    ],
+    [
+      "plist",
+      "1.10.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "cb7a42747bbcc4374e6922a15040dccacf720e4ce48a77e668f7116b9aa19a0a",
+      "MIT"
     ],
     [
       "png",
@@ -1255,6 +2284,13 @@
       "Apache-2.0/MIT"
     ],
     [
+      "polyval",
+      "0.7.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "portable-atomic",
       "1.15.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1267,6 +2303,34 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715",
       "Apache-2.0 OR MIT"
+    ],
+    [
+      "postcard",
+      "1.2.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "postcard-derive",
+      "0.2.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "81eb7aa11a5014b132321e6abc20e2e39fb32ee149890042019f08ecfb0e17ef",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "potential_utf",
+      "0.1.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661",
+      "Unicode-3.0"
+    ],
+    [
+      "powerfmt",
+      "0.2.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958",
+      "MIT OR Apache-2.0"
     ],
     [
       "presser",
@@ -1290,6 +2354,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "proc-macro-utils",
+      "0.10.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "eeaf08a13de400bc215877b5bdc088f241b12eb42f0a548d3390dc1c56bb7071",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "proc-macro2",
       "1.0.107",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1309,6 +2380,13 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5",
       "MIT OR Apache-2.0"
+    ],
+    [
+      "quick-xml",
+      "0.42.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b",
+      "MIT"
     ],
     [
       "quote",
@@ -1339,6 +2417,27 @@
       "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
     ],
     [
+      "rand",
+      "0.10.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "rand_core",
+      "0.10.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "rand_pcg",
+      "0.10.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "range-alloc",
       "0.1.5",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1364,6 +2463,13 @@
       "1.1.0",
       "registry+https://github.com/rust-lang/crates.io-index",
       "40d213455a5f1dc59214213c7330e074ddf8114c9a42411eb890c767357ce135",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "rcgen",
+      "0.14.12",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e",
       "MIT OR Apache-2.0"
     ],
     [
@@ -1430,10 +2536,31 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "reloadable-core",
+      "0.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1dc20ac1418988b60072d783c9f68e28a173fb63493c127952f6face3b40c6e0",
+      "MIT"
+    ],
+    [
+      "reloadable-state",
+      "0.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3853ef78d45b50f8b989896304a85239539d39b7f866a000e8846b9b72d74ce8",
+      "MIT"
+    ],
+    [
       "renderdoc-sys",
       "1.1.0",
       "registry+https://github.com/rust-lang/crates.io-index",
       "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "reqwest",
+      "0.13.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029",
       "MIT OR Apache-2.0"
     ],
     [
@@ -1442,6 +2569,13 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4",
       "MIT"
+    ],
+    [
+      "ring",
+      "0.17.14",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7",
+      "Apache-2.0 AND ISC"
     ],
     [
       "rmcp",
@@ -1472,6 +2606,20 @@
       "Apache-2.0 OR MIT"
     ],
     [
+      "rustc_version",
+      "0.4.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "rusticata-macros",
+      "4.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632",
+      "MIT/Apache-2.0"
+    ],
+    [
       "rustix",
       "1.1.6",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1479,11 +2627,95 @@
       "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
     ],
     [
+      "rustls",
+      "0.23.49",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f",
+      "Apache-2.0 OR ISC OR MIT"
+    ],
+    [
+      "rustls-cert-file-reader",
+      "0.4.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "8bb47c2a50fdfdaf95b0ac8b12620fc327da1fd4adbb30d0c56d866b005873ff",
+      "MIT"
+    ],
+    [
+      "rustls-cert-read",
+      "0.3.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "dd46e8c5ae4de3345c4786a83f99ec7aff287209b9e26fa883c473aeb28f19d5",
+      "MIT"
+    ],
+    [
+      "rustls-cert-reloadable-resolver",
+      "0.7.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "fe1baa8a3a1f05eaa9fc55aed4342867f70e5c170ea3bfed1b38c51a4857c0c8",
+      "MIT"
+    ],
+    [
+      "rustls-native-certs",
+      "0.8.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4",
+      "Apache-2.0 OR ISC OR MIT"
+    ],
+    [
+      "rustls-pki-types",
+      "1.16.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "rustls-platform-verifier",
+      "0.7.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "rustls-platform-verifier-android",
+      "0.2.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "rustls-webpki",
+      "0.103.17",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5",
+      "ISC"
+    ],
+    [
       "rustversion",
       "1.0.23",
       "registry+https://github.com/rust-lang/crates.io-index",
       "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f",
       "MIT OR Apache-2.0"
+    ],
+    [
+      "ryu",
+      "1.0.23",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f",
+      "Apache-2.0 OR BSL-1.0"
+    ],
+    [
+      "same-file",
+      "1.0.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502",
+      "Unlicense/MIT"
+    ],
+    [
+      "schannel",
+      "0.1.31",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078",
+      "MIT"
     ],
     [
       "schemars",
@@ -1498,6 +2730,13 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69",
       "MIT"
+    ],
+    [
+      "scoped-tls",
+      "1.0.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294",
+      "MIT/Apache-2.0"
     ],
     [
       "scopeguard",
@@ -1521,6 +2760,27 @@
       "MIT"
     ],
     [
+      "security-framework",
+      "3.7.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "security-framework-sys",
+      "2.17.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "seize",
+      "0.5.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521",
+      "MIT"
+    ],
+    [
       "self_cell",
       "1.3.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1535,10 +2795,24 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "send_wrapper",
+      "0.6.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73",
+      "MIT/Apache-2.0"
+    ],
+    [
       "serde",
       "1.0.230",
       "registry+https://github.com/rust-lang/crates.io-index",
       "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "serde_bytes",
+      "0.11.19",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8",
       "MIT OR Apache-2.0"
     ],
     [
@@ -1577,6 +2851,27 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "serdect",
+      "0.4.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "sha1",
+      "0.11.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "sha1_smol",
+      "1.0.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d",
+      "BSD-3-Clause"
+    ],
+    [
       "sha2",
       "0.10.9",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1584,10 +2879,45 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "sha2",
+      "0.11.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "sha3",
+      "0.12.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "shake",
+      "0.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "sharded-slab",
+      "0.1.7",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6",
+      "MIT"
+    ],
+    [
       "shlex",
       "1.3.0",
       "registry+https://github.com/rust-lang/crates.io-index",
       "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "shlex",
+      "2.0.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba",
       "MIT OR Apache-2.0"
     ],
     [
@@ -1598,11 +2928,25 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "signature",
+      "3.0.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "simd-adler32",
       "0.3.10",
       "registry+https://github.com/rust-lang/crates.io-index",
       "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea",
       "MIT"
+    ],
+    [
+      "simd_cesu8",
+      "1.2.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "51d61a816cde498a2e06c57cadc42c3f2f149eadcaf9e18ab388d4190d683873",
+      "Apache-2.0 OR MIT"
     ],
     [
       "simdutf8",
@@ -1617,6 +2961,13 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa",
       "Apache-2.0"
+    ],
+    [
+      "simple-dns",
+      "0.13.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7",
+      "MIT"
     ],
     [
       "siphasher",
@@ -1682,11 +3033,39 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "spez",
+      "0.1.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c87e960f4dca2788eeb86bbdde8dd246be8948790b7618d656e68f9b720a86e8",
+      "BSD-2-Clause"
+    ],
+    [
+      "spin",
+      "0.10.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3",
+      "MIT"
+    ],
+    [
       "spirv",
       "0.4.0+sdk-1.4.341.0",
       "registry+https://github.com/rust-lang/crates.io-index",
       "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f",
       "Apache-2.0"
+    ],
+    [
+      "spki",
+      "0.8.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "sponge-cursor",
+      "0.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620",
+      "MIT OR Apache-2.0"
     ],
     [
       "stable_deref_trait",
@@ -1731,6 +3110,13 @@
       "MIT"
     ],
     [
+      "subtle",
+      "2.6.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292",
+      "BSD-3-Clause"
+    ],
+    [
       "swash",
       "0.2.11",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1752,6 +3138,20 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "sync_wrapper",
+      "1.0.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb",
+      "Apache-2.0"
+    ],
+    [
+      "synstructure",
+      "0.13.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2",
+      "MIT"
+    ],
+    [
       "synstructure",
       "0.14.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1763,6 +3163,20 @@
       "0.3.2",
       "registry+https://github.com/rust-lang/crates.io-index",
       "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "system-configuration",
+      "0.8.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "system-configuration-sys",
+      "0.6.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4",
       "MIT OR Apache-2.0"
     ],
     [
@@ -1808,6 +3222,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "terminal-engine-remote",
+      "0.1.2",
+      null,
+      null,
+      "MIT OR Apache-2.0"
+    ],
+    [
       "terminal-engine-render-interop",
       "0.1.2",
       null,
@@ -1837,6 +3258,13 @@
     ],
     [
       "thiserror",
+      "1.0.69",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "thiserror",
       "2.0.21",
       "registry+https://github.com/rust-lang/crates.io-index",
       "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e",
@@ -1844,9 +3272,44 @@
     ],
     [
       "thiserror-impl",
+      "1.0.69",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "thiserror-impl",
       "2.0.21",
       "registry+https://github.com/rust-lang/crates.io-index",
       "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "thread_local",
+      "1.1.10",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "time",
+      "0.3.55",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "time-core",
+      "0.1.9",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "time-macros",
+      "0.2.32",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85",
       "MIT OR Apache-2.0"
     ],
     [
@@ -1878,6 +3341,13 @@
       "BSD-3-Clause"
     ],
     [
+      "tinystr",
+      "0.8.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a",
+      "Unicode-3.0"
+    ],
+    [
       "tinyvec",
       "1.13.3",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1899,6 +3369,27 @@
       "MIT"
     ],
     [
+      "tokio-rustls",
+      "0.26.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "tokio-rustls-acme",
+      "0.11.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e2e2a210c9601ec39aded15a23beba9b2a7be8a41b6615798a20892cac3562e8",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "tokio-stream",
+      "0.1.19",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b",
+      "MIT"
+    ],
+    [
       "tokio-util",
       "0.7.20",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1906,10 +3397,24 @@
       "MIT"
     ],
     [
+      "tokio-websockets",
+      "0.13.4",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9c0b2bf81da5942ea4a3754b29770ad29a37c37b87de363977814d1c8773cee8",
+      "MIT"
+    ],
+    [
       "toml",
       "0.9.12+spec-1.1.0",
       "registry+https://github.com/rust-lang/crates.io-index",
       "cf92845e79fc2e2def6a5d828f0801e29a2f8acc037becc5ab08595c7d5e9863",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "toml",
+      "1.2.3+spec-1.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073",
       "MIT OR Apache-2.0"
     ],
     [
@@ -1948,6 +3453,34 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "tower",
+      "0.5.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4",
+      "MIT"
+    ],
+    [
+      "tower-http",
+      "0.6.11",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840",
+      "MIT"
+    ],
+    [
+      "tower-layer",
+      "0.3.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e",
+      "MIT"
+    ],
+    [
+      "tower-service",
+      "0.3.3",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3",
+      "MIT"
+    ],
+    [
       "tracing",
       "0.1.45",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1966,6 +3499,27 @@
       "0.1.37",
       "registry+https://github.com/rust-lang/crates.io-index",
       "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f",
+      "MIT"
+    ],
+    [
+      "tracing-log",
+      "0.2.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3",
+      "MIT"
+    ],
+    [
+      "tracing-subscriber",
+      "0.3.24",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213",
+      "MIT"
+    ],
+    [
+      "try-lock",
+      "0.2.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b",
       "MIT"
     ],
     [
@@ -2053,6 +3607,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "unicode-xid",
+      "0.2.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "uniffi",
       "0.30.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -2109,10 +3670,45 @@
       "MPL-2.0"
     ],
     [
+      "universal-hash",
+      "0.6.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "untrusted",
+      "0.9.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1",
+      "ISC"
+    ],
+    [
+      "url",
+      "2.5.9",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "utf8_iter",
+      "1.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0",
+      "Apache-2.0 OR MIT"
+    ],
+    [
       "utf8parse",
       "0.2.2",
       "registry+https://github.com/rust-lang/crates.io-index",
       "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "utf_types",
+      "1.0.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6",
       "Apache-2.0 OR MIT"
     ],
     [
@@ -2130,6 +3726,13 @@
       "MIT"
     ],
     [
+      "valuable",
+      "0.1.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65",
+      "MIT"
+    ],
+    [
       "version_check",
       "0.9.5",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -2141,6 +3744,20 @@
       "0.8.0",
       "registry+https://github.com/rust-lang/crates.io-index",
       "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64",
+      "MIT"
+    ],
+    [
+      "walkdir",
+      "2.5.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403",
+      "Unlicense/MIT"
+    ],
+    [
+      "want",
+      "0.3.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b",
       "MIT"
     ],
     [
@@ -2193,6 +3810,13 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "wasm-streams",
+      "0.5.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "wayland-sys",
       "0.31.11",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -2205,6 +3829,27 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88",
       "MIT OR Apache-2.0"
+    ],
+    [
+      "web-time",
+      "1.1.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "webpki-root-certs",
+      "1.0.12",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585",
+      "CDLA-Permissive-2.0"
+    ],
+    [
+      "webpki-roots",
+      "1.0.12",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297",
+      "CDLA-Permissive-2.0"
     ],
     [
       "weedle2",
@@ -2270,11 +3915,39 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "widestring",
+      "1.2.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "winapi",
+      "0.3.9",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419",
+      "MIT/Apache-2.0"
+    ],
+    [
+      "winapi-i686-pc-windows-gnu",
+      "0.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6",
+      "MIT/Apache-2.0"
+    ],
+    [
       "winapi-util",
       "0.1.11",
       "registry+https://github.com/rust-lang/crates.io-index",
       "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22",
       "Unlicense OR MIT"
+    ],
+    [
+      "winapi-x86_64-pc-windows-gnu",
+      "0.4.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f",
+      "MIT/Apache-2.0"
     ],
     [
       "windows",
@@ -2320,6 +3993,13 @@
     ],
     [
       "windows-link",
+      "0.100.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows-link",
       "0.101.0",
       "registry+https://github.com/rust-lang/crates.io-index",
       "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4",
@@ -2340,10 +4020,31 @@
       "MIT OR Apache-2.0"
     ],
     [
+      "windows-registry",
+      "0.101.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows-result",
+      "0.101.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "windows-result",
       "0.4.1",
       "registry+https://github.com/rust-lang/crates.io-index",
       "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows-strings",
+      "0.101.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95",
       "MIT OR Apache-2.0"
     ],
     [
@@ -2362,9 +4063,37 @@
     ],
     [
       "windows-sys",
+      "0.45.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "75283be5efb2831d37ea142365f009c02ec203cd29a3ebecbc093d52315b66d0",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows-sys",
+      "0.52.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows-sys",
       "0.61.2",
       "registry+https://github.com/rust-lang/crates.io-index",
       "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows-targets",
+      "0.42.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "8e5180c00cd44c9b1c88adb3693291f1cd93605ded80c250a75d472756b4d071",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows-targets",
+      "0.52.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973",
       "MIT OR Apache-2.0"
     ],
     [
@@ -2372,6 +4101,111 @@
       "0.2.1",
       "registry+https://github.com/rust-lang/crates.io-index",
       "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_aarch64_gnullvm",
+      "0.42.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "597a5118570b68bc08d8d59125332c54f1ba9d9adeedeef5b99b02ba2b0698f8",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_aarch64_gnullvm",
+      "0.52.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_aarch64_msvc",
+      "0.42.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "e08e8864a60f06ef0d0ff4ba04124db8b0fb3be5776a5cd47641e942e58c4d43",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_aarch64_msvc",
+      "0.52.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_i686_gnu",
+      "0.42.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c61d927d8da41da96a81f029489353e68739737d3beca43145c8afec9a31a84f",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_i686_gnu",
+      "0.52.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_i686_gnullvm",
+      "0.52.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_i686_msvc",
+      "0.42.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "44d840b6ec649f480a41c8d80f9c65108b92d89345dd94027bfe06ac444d1060",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_i686_msvc",
+      "0.52.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_x86_64_gnu",
+      "0.42.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "8de912b8b8feb55c064867cf047dda097f92d51efad5b491dfb98f6bbb70cb36",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_x86_64_gnu",
+      "0.52.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_x86_64_gnullvm",
+      "0.42.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "26d41b46a36d453748aedef1486d5c7a85db22e56aff34643984ea85514e94a3",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_x86_64_gnullvm",
+      "0.52.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_x86_64_msvc",
+      "0.42.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "9aec5da331524158c6d1a4ac0ab1541149c0b9505fde06423b02f5ef0106b9f0",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "windows_x86_64_msvc",
+      "0.52.6",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec",
       "MIT OR Apache-2.0"
     ],
     [
@@ -2396,11 +4230,46 @@
       "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
     ],
     [
+      "wmi",
+      "0.18.4",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "7c81b85c57a57500e56669586496bf2abd5cf082b9d32995251185d105208b64",
+      "MIT OR Apache-2.0"
+    ],
+    [
+      "writeable",
+      "0.6.4",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc",
+      "Unicode-3.0"
+    ],
+    [
+      "ws_stream_wasm",
+      "0.7.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "6c173014acad22e83f16403ee360115b38846fe754e735c5d9d3803fe70c6abc",
+      "Unlicense"
+    ],
+    [
+      "x509-parser",
+      "0.18.1",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202",
+      "MIT OR Apache-2.0"
+    ],
+    [
       "xml-rs",
       "0.8.29",
       "registry+https://github.com/rust-lang/crates.io-index",
       "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7",
       "MIT"
+    ],
+    [
+      "yasna",
+      "0.6.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282",
+      "MIT OR Apache-2.0"
     ],
     [
       "yazi",
@@ -2459,6 +4328,41 @@
       "Unicode-3.0"
     ],
     [
+      "zeroize",
+      "1.9.2",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "zeroize_derive",
+      "1.5.0",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328",
+      "Apache-2.0 OR MIT"
+    ],
+    [
+      "zerotrie",
+      "0.2.5",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f",
+      "Unicode-3.0"
+    ],
+    [
+      "zerovec",
+      "0.11.9",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40",
+      "Unicode-3.0"
+    ],
+    [
+      "zerovec-derive",
+      "0.11.7",
+      "registry+https://github.com/rust-lang/crates.io-index",
+      "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a",
+      "Unicode-3.0"
+    ],
+    [
       "zlib-rs",
       "0.6.9",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -2514,6 +4418,8 @@
     "crates/native/render-interop/LICENSE-MIT": "5aee8c8a645b8d451f11826190572553465c20fe5e756c31dba07594c659daa8",
     "crates/operations/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
     "crates/operations/LICENSE-MIT": "5aee8c8a645b8d451f11826190572553465c20fe5e756c31dba07594c659daa8",
+    "crates/remote/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
+    "crates/remote/LICENSE-MIT": "5aee8c8a645b8d451f11826190572553465c20fe5e756c31dba07594c659daa8",
     "crates/vendor/glyphon/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
     "crates/vendor/glyphon/LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
     "crates/vendor/glyphon/LICENSE-ZLIB": "b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a",

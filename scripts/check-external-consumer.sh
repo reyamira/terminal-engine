@@ -7,7 +7,7 @@ features=automation,render-cpu,render-gpu,vulkan-interop
 acceptance=none
 gpu=none
 usage() {
-  printf '%s\n' 'Usage: scripts/check-external-consumer.sh [--source DIRECTORY] [--features LIST] [--acceptance gizmo|terma|all] [--gpu none|auto|required]' \
+  printf '%s\n' 'Usage: scripts/check-external-consumer.sh [--source DIRECTORY] [--features LIST] [--acceptance gizmo|terma|remote|all] [--gpu none|auto|required]' \
     'Builds an independent locked consumer without workspace patches.' \
     'Uses cached Cargo dependencies and native inputs only.' \
     'Use --features "" for the pure Rust build.' \
@@ -30,13 +30,13 @@ while (($#)); do
     *) usage >&2; exit 2 ;;
   esac
 done
-case "$acceptance" in none|gizmo|terma|all) ;; *) usage >&2; exit 2 ;; esac
+case "$acceptance" in none|gizmo|terma|remote|all) ;; *) usage >&2; exit 2 ;; esac
 case "$gpu" in none|auto|required) ;; *) usage >&2; exit 2 ;; esac
 source=$(cd -- "$source" && pwd)
 native_features=$features
 [[ $acceptance == none ]] || native_features+=,pty
 case ",$native_features," in
-  *,session,*|*,pty,*|*,shared-io,*|*,png,*|*,accessibility,*|*,render-cpu,*|*,render-gpu,*|*,automation,*|*,recording,*|*,recognition,*|*,persistence,*|*,native-offscreen,*)
+  *,session,*|*,pty,*|*,shared-io,*|*,png,*|*,accessibility,*|*,render-cpu,*|*,render-gpu,*|*,automation,*|*,recording,*|*,document,*|*,recognition,*|*,persistence,*|*,native-offscreen,*)
     [[ -n ${GHOSTTY_SOURCE_ARCHIVE:-}${GHOSTTY_SOURCE_DIR:-} && -d ${GHOSTTY_ZIG_SYSTEM_DIR:-} ]] || {
       printf 'Native features require GHOSTTY_SOURCE_ARCHIVE or GHOSTTY_SOURCE_DIR, plus GHOSTTY_ZIG_SYSTEM_DIR.\n' >&2
       exit 2
@@ -85,7 +85,7 @@ fixtures=$source/scripts/fixtures/external-consumer
 check=$consumer/check
 write_manifest "$check" terminal-engine-external-check
 printf "terminal-engine = { path = '%s', default-features = false }\n\n[features]\n" "$source" >> "$check/Cargo.toml"
-for feature in session pty shared-io png schema accessibility render-cpu render-gpu automation recording recognition persistence native-offscreen vulkan-interop; do
+for feature in session pty shared-io png schema accessibility render-cpu render-gpu automation recording document recognition persistence native-offscreen vulkan-interop; do
   printf '%s = ["terminal-engine/%s"]\n' "$feature" "$feature" >> "$check/Cargo.toml"
 done
 cp -- "$fixtures/check.rs" "$check/src/main.rs"
@@ -94,6 +94,19 @@ args=(--manifest-path "$check/Cargo.toml" --release --locked --offline)
 [[ -z $features ]] || args+=(--features "$features")
 cargo build "${args[@]}"
 printf 'External consumer built: %s\n' "${features:-pure Rust}"
+
+if [[ $acceptance == remote || $acceptance == all ]]; then
+  directory=$consumer/remote
+  write_manifest "$directory" terminal-engine-remote-consumer
+  cat >> "$directory/Cargo.toml" <<EOF
+terminal-engine = { path = '$source', default-features = false, features = ["document", "pty"] }
+terminal-engine-remote = { path = '$source/crates/remote' }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+EOF
+  cp -- "$fixtures/remote.rs" "$directory/src/main.rs"
+  lock_consumer "$directory"
+  cargo run --manifest-path "$directory/Cargo.toml" --release --locked --offline
+fi
 
 # Each application gets a separate Cargo graph. The Terma host cannot inherit
 # Gizmo's rendering features, and neither consumer inherits workspace patches.

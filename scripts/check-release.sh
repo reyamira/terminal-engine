@@ -9,9 +9,9 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$PWD/target/graphics"}
 
 # Run on a Linux native-offscreen build host with the pinned Ghostty inputs.
-# All six public packages share one version. Bindings are source-only.
-cargo hack check --locked --release --lib --each-feature -p terminal-engine -p terminal-engine-operations
-cargo semver-checks --workspace --exclude terminal-engine-bindings \
+# The remote crate has no registry baseline until its first publication.
+cargo hack check --locked --release --lib --each-feature -p terminal-engine -p terminal-engine-operations -p terminal-engine-remote
+cargo semver-checks --workspace --exclude terminal-engine-bindings --exclude terminal-engine-remote \
   --exclude terminal-engine-vt --exclude terminal-engine-vt-sys \
   --all-features --baseline-version "$1"
 # Offscreen owns its native library and cannot use link-dynamic or pkg-config.

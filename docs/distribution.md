@@ -25,13 +25,14 @@ Use `--features shared-io` to check shared PTY transport.
 Cargo must already have the required Rust dependencies.
 
 Run `bash scripts/check-external-consumer.sh --source "$PWD" --acceptance all`
-from the extracted workspace for the independent Gizmo-style and Terma-style
-checks. They exercise engine contracts, not the applications themselves.
+from the extracted workspace for independent Gizmo-style, Terma-style and
+remote client checks. Use `--acceptance remote` for only the direct QUIC and
+PTY exercise. They test engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
-All seven workspace packages use `0.1.2`, with exact local dependency versions.
-Six packages support registry publication. The UniFFI host remains source-only.
+All eight workspace packages use `0.1.2`, with exact local dependency versions.
+Seven packages support registry publication. The UniFFI host remains source-only.
 
 Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
 archives offline. Omit `--package-only` to build an independent consumer from
@@ -46,13 +47,13 @@ drift, not license compatibility. See `resources/ghostty/NOTICE-dependencies.txt
 before redistributing binaries.
 
 Before a registry release, review package names, licenses and native source notices.
-Bump all seven workspace packages together and update every exact local dependency.
+Bump all eight workspace packages together and update every exact local dependency.
 Use a minor version bump for incompatible changes before version `1.0`.
 
 Run the feature-matrix and compatibility gate against the previous registry release:
 
 ```sh
-bash scripts/check-release.sh 0.1.0
+bash scripts/check-release.sh 0.1.2
 ```
 
 The gate uses `cargo-hack` and `cargo-semver-checks`.
@@ -63,5 +64,5 @@ It does not upload packages or need registry credentials.
 
 Publish `terminal-engine-vt-sys`, `terminal-engine-glyphon` and
 `terminal-engine-render-interop` first. Then publish `terminal-engine-vt`,
-`terminal-engine` and `terminal-engine-operations`, in that order.
+`terminal-engine`, `terminal-engine-remote` and `terminal-engine-operations`, in that order.
 No package is published by the source, registry, dry-run or consumer commands.
