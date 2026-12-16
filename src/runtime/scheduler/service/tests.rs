@@ -261,3 +261,26 @@ fn byte_limited_backlog_makes_round_robin_progress_until_drained() {
     assert_eq!(progress, [marker.len() + b"\x1b[?25l".len(); 3]);
     assert!(scheduler.service_statistics().byte_budget_yields > 0);
 }
+
+#[cfg(feature = "pty")]
+#[test]
+fn contended_bulk_yields_to_interactive_output_between_buffers() {
+    let mut first = finished_session(&"x".repeat(32_000));
+    let mut second = finished_session(&"y".repeat(32_000));
+    let mut probe = finished_session("probe");
+    let mut service = SessionService::default();
+    service.set_service_time_budget(Duration::from_secs(1));
+    let updates = service.service([&mut first, &mut second, &mut probe]);
+    assert!(updates[0].bytes_consumed > 0);
+    assert_eq!(updates[1].bytes_consumed, 0);
+    assert!(probe.output_drained());
+    let mut probe = finished_session("another probe");
+    let updates = service.service([&mut first, &mut second, &mut probe]);
+    assert_eq!(updates[0].bytes_consumed, 0);
+    assert!(updates[1].bytes_consumed > 0);
+    assert!(probe.output_drained());
+    while first.pending_output_bytes() != 0 || second.pending_output_bytes() != 0 {
+        service.service([&mut first, &mut second]);
+    }
+    assert!(first.output_drained() && second.output_drained());
+}

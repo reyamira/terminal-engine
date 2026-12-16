@@ -9,6 +9,9 @@ use std::{
 };
 
 pub(super) const DEFAULT_SERVICE_TIME_BUDGET: Duration = Duration::from_millis(4);
+// Keep short responses responsive without letting them starve bulk producers.
+#[cfg(feature = "pty")]
+const SHORT_OUTPUT_BYTES: usize = 4 * 1024;
 
 /// Explicit limits for one owner turn. A transport buffer is indivisible.
 /// `None` leaves that explicit limit unrestricted; zero bytes permits finish work only.
@@ -285,6 +288,12 @@ fn drive(
     let deadline = earliest(service_deadline, budget.deadline);
     #[cfg(feature = "pty")]
     let mut parsing_interrupted = false;
+    #[cfg(feature = "pty")]
+    let mut short_output = false;
+    #[cfg(feature = "pty")]
+    let mut bulk_serviced = false;
+    #[cfg(feature = "pty")]
+    let mut first_deferred = None;
     for index in 0..count {
         let (session, turn, _) = targets.target(index);
         let wait_turns = turn.wait_turns;
@@ -295,6 +304,7 @@ fn drive(
         #[cfg(feature = "pty")]
         {
             turn.remaining = session.begin_tick();
+            short_output |= turn.remaining != 0 && turn.remaining <= SHORT_OUTPUT_BYTES;
         }
         #[cfg(not(feature = "pty"))]
         let _ = session;
@@ -309,6 +319,14 @@ fn drive(
             break;
         }
         let (session, turn, update) = targets.target(index);
+        #[cfg(feature = "pty")]
+        if short_output && turn.remaining > SHORT_OUTPUT_BYTES {
+            if bulk_serviced {
+                first_deferred.get_or_insert(index);
+                continue;
+            }
+            bulk_serviced = true;
+        }
         turn.serviced = true;
         turn.wait_turns = 0;
         #[cfg(feature = "pty")]
@@ -355,6 +373,11 @@ fn drive(
                 }
             }
             turn.elapsed += start.elapsed();
+            // One bulk buffer is enough for a mixed turn. Homogeneous output
+            // keeps its configured quantum without delaying short responses.
+            if short_output {
+                break;
+            }
         }
         #[cfg(feature = "pty")]
         {
@@ -389,6 +412,8 @@ fn drive(
             turn.wait_turns = turn.wait_turns.saturating_add(1);
         }
     }
+    #[cfg(feature = "pty")]
+    let next = first_deferred.unwrap_or(next);
     next
 }
 

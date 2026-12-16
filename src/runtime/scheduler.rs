@@ -287,7 +287,8 @@ impl Scheduler {
         self.deadlines.first().map(|&(due, _)| due)
     }
 
-    /// Service finite output snapshots, rotating the first unfinished session.
+    /// Service finite output snapshots, rotating deferred sessions.
+    /// Mixed turns service short responses and one bulk buffer.
     /// A started turn finishes even after expiry. Errors remain session-local.
     pub fn service(&mut self) -> Vec<SessionUpdate> {
         self.service_while(ServiceBudget::default(), || false)
