@@ -1,4 +1,4 @@
-use super::{ImagePlacement, RenderOptions};
+pub(super) use crate::render_core::images::Rect;
 
 /// Sorted dirty rows become contiguous pixel spans without temporary storage.
 #[derive(Clone)]
@@ -40,65 +40,6 @@ impl Iterator for DamageSpans<'_> {
             self.padding + first as u32 * self.cell_height,
             self.padding + end as u32 * self.cell_height,
         ))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Rect {
-    pub x0: u32,
-    pub y0: u32,
-    pub x1: u32,
-    pub y1: u32,
-}
-
-impl Rect {
-    pub(super) fn placement(
-        placement: &ImagePlacement,
-        options: &RenderOptions,
-        width: u32,
-        height: u32,
-    ) -> Option<Self> {
-        if placement.source_width == 0 || placement.source_height == 0 {
-            return None;
-        }
-        let padding = i64::from(options.padding);
-        let left = i64::from(placement.column) * i64::from(options.cell_width)
-            + i64::from(placement.offset_x)
-            + padding;
-        let top = i64::from(placement.row) * i64::from(options.cell_height)
-            + i64::from(placement.offset_y)
-            + padding;
-        let rect = Self {
-            x0: left.clamp(padding, i64::from(width) - padding) as u32,
-            y0: top.clamp(padding, i64::from(height) - padding) as u32,
-            x1: (left + i64::from(placement.width)).clamp(padding, i64::from(width) - padding)
-                as u32,
-            y1: (top + i64::from(placement.height)).clamp(padding, i64::from(height) - padding)
-                as u32,
-        };
-        (rect.x0 < rect.x1 && rect.y0 < rect.y1).then_some(rect)
-    }
-
-    pub(super) fn clip_y(self, (y0, y1): (u32, u32)) -> Option<Self> {
-        let rect = Self {
-            y0: self.y0.max(y0),
-            y1: self.y1.min(y1),
-            ..self
-        };
-        (rect.y0 < rect.y1).then_some(rect)
-    }
-
-    fn overlaps(self, other: Self) -> bool {
-        self.x0 < other.x1 && other.x0 < self.x1 && self.y0 < other.y1 && other.y0 < self.y1
-    }
-
-    fn union(self, other: Self) -> Self {
-        Self {
-            x0: self.x0.min(other.x0),
-            y0: self.y0.min(other.y0),
-            x1: self.x1.max(other.x1),
-            y1: self.y1.max(other.y1),
-        }
     }
 }
 

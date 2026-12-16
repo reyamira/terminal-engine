@@ -3,7 +3,10 @@ use super::{
     GpuMemoryUsage, GpuRenderer, Result,
     resources::{PAINT_FORMAT, texture},
 };
-use crate::render_core::{RenderOptions, Source, images::validate_image};
+use crate::render_core::{
+    RenderOptions, Source,
+    images::{compare_placements, has_layer, placement_origin, validate_image, validate_layers},
+};
 use crate::{Error, ErrorKind, FrameIdentity, ImagePlacement};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,21 +18,7 @@ use std::{
 mod composition;
 use composition::{DamageSpans, Draw, Rect, batch_end};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Layer {
-    BelowBackground,
-    BelowText,
-    AboveText,
-}
-impl Layer {
-    fn name(self) -> &'static str {
-        match self {
-            Self::BelowBackground => "below_background",
-            Self::BelowText => "below_text",
-            Self::AboveText => "above_text",
-        }
-    }
-}
+pub(super) use crate::render_core::images::Layer;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -252,7 +241,7 @@ impl Images {
         })
     }
     pub(super) fn has_layer(&self, layer: Layer) -> bool {
-        self.placements.iter().any(|p| p.layer == layer.name())
+        has_layer(&self.placements, layer)
     }
     pub(super) fn update(
         &mut self,
@@ -286,16 +275,7 @@ impl Images {
             options.padding,
         );
         let limits = (options.max_pixels, options.max_svg_bytes);
-        if frame
-            .placements
-            .iter()
-            .any(|p| !matches!(p.layer, "below_background" | "below_text" | "above_text"))
-        {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "unsupported terminal image layer",
-            ));
-        }
+        validate_layers(&frame.placements)?;
         if !frame.placements.is_empty() && identity.is_none() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -342,7 +322,7 @@ impl Images {
         self.placements_generation = frame.image_placements_generation;
         if placements_changed {
             self.placements.clone_from(&frame.placements);
-            self.placements.sort_by_key(|p| (p.z, p.image_id));
+            self.placements.sort_by(compare_placements);
             let active: std::collections::HashSet<_> =
                 self.placements.iter().map(|p| p.image_id).collect();
             self.textures.retain(|id, _| active.contains(id));
@@ -484,12 +464,11 @@ impl Images {
             self.vertices.clear();
             for p in &self.placements {
                 let image = &self.textures[&p.image_id].texture;
-                let left = i64::from(p.column) * i64::from(options.cell_width)
-                    + i64::from(p.offset_x)
-                    + i64::from(options.padding);
-                let top = i64::from(p.row) * i64::from(options.cell_height)
-                    + i64::from(p.offset_y)
-                    + i64::from(options.padding);
+                let (left, top) = placement_origin(
+                    p,
+                    (options.cell_width, options.cell_height),
+                    options.padding,
+                );
                 for [x, y] in [
                     [0.0, 0.0],
                     [0.0, 1.0],
@@ -587,8 +566,13 @@ impl GpuRenderer {
             if placement.layer != layer.name() {
                 continue;
             }
-            if let Some(rect) = Rect::placement(placement, options, width, height)
-                .filter(|rect| spans.clone().any(|span| rect.clip_y(span).is_some()))
+            if let Some(rect) = Rect::placement(
+                placement,
+                (options.cell_width, options.cell_height),
+                (width, height),
+                options.padding,
+            )
+            .filter(|rect| spans.clone().any(|span| rect.clip_y(span).is_some()))
             {
                 self.images.draws.push(Draw {
                     index,
