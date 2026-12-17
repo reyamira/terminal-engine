@@ -112,9 +112,9 @@ impl<C: 'static> Owner<C> {
                         std::future::poll_fn(|cx| {
                             match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
                                 Ok(result) => result,
-                                Err(_) => std::task::Poll::Ready(Err(failed(
-                                    "remote operation panicked",
-                                ))),
+                                Err(_) => {
+                                    std::task::Poll::Ready(Err(failed("remote operation panicked")))
+                                }
                             }
                         })
                         .await
@@ -185,9 +185,8 @@ mod tests {
         let owner = Owner::start("binding-panic-test", || async { Ok(()) }, |_| async {}).unwrap();
         let result: Result<()> = owner.run(|_| async { panic!("operation panic") });
         assert!(matches!(result, Err(RemoteError::Failed { .. })));
-        let result: Result<()> = owner.run(|_| -> std::future::Ready<Result<()>> {
-            panic!("operation construction panic")
-        });
+        let result: Result<()> = owner
+            .run(|_| -> std::future::Ready<Result<()>> { panic!("operation construction panic") });
         assert!(matches!(result, Err(RemoteError::Failed { .. })));
         assert_eq!(owner.run(|_| async { Ok(42) }).unwrap(), 42);
         owner.close().unwrap();
