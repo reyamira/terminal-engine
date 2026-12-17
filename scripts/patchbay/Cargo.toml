@@ -13,8 +13,8 @@ anyhow = "1"
 futures-util = "0.3"
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
 iroh-relay = { version = "1.7", default-features = false, features = ["server", "tls-ring"] }
-nix = { version = "0.30", features = ["sched", "mount"] }
-patchbay = "=0.7.0"
+nix = { version = "0.32", features = ["sched", "mount"] }
+patchbay = "=0.8.0"
 terminal-engine-remote = { path = "../../crates/remote", features = ["device"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tempfile = "3"

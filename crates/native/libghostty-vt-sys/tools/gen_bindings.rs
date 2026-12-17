@@ -151,6 +151,7 @@ fn main() {
     write_generated(&manifest_dir.join("src/bindings.rs"), bindings);
     let mut checks = syn::File {
         shebang: None,
+        frontmatter: None,
         attrs: Vec::new(),
         items: Vec::new(),
     };

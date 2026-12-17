@@ -79,16 +79,26 @@ pub async fn adapter(node: &Path) -> Result<wgpu::Adapter> {
 
 async fn device_impl(node: &Path, explicit_sync: bool) -> Result<(wgpu::Device, wgpu::Queue)> {
     let adapter = adapter(node).await?;
-    let feature = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-    if !adapter.features().contains(feature) {
-        return Err(Error::unsupported(format!(
-            "matching adapter lacks DMA-BUF import: {:?}",
-            adapter.get_info()
-        )));
+    {
+        let hal = unsafe { adapter.as_hal::<Vulkan>() }
+            .ok_or_else(|| Error::unsupported("missing Vulkan adapter"))?;
+        let capabilities = hal.physical_device_capabilities();
+        if [
+            ash::khr::external_memory_fd::NAME,
+            ash::ext::external_memory_dma_buf::NAME,
+            ash::ext::image_drm_format_modifier::NAME,
+        ]
+        .iter()
+        .any(|&extension| !capabilities.supports_extension(extension))
+        {
+            return Err(Error::unsupported(format!(
+                "matching adapter lacks DMA-BUF import extensions: {:?}",
+                adapter.get_info()
+            )));
+        }
     }
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("explicit-sync Vulkan DMA-BUF device"),
-        required_features: feature,
         // The transport creates its own device. Avoid reserving game-sized
         // allocation blocks for small compositor images.
         memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -132,7 +142,7 @@ async fn device_impl(node: &Path, explicit_sync: bool) -> Result<(wgpu::Device, 
         // Add the extension before vkCreateDevice, retaining all HAL features.
         unsafe {
             hal.open_with_callback(
-                feature,
+                descriptor.required_features,
                 &descriptor.required_limits,
                 &descriptor.memory_hints,
                 Some(Box::new(move |args| {
@@ -149,9 +159,9 @@ async fn device_impl(node: &Path, explicit_sync: bool) -> Result<(wgpu::Device, 
 /// Imports storage only; this does not wait for producer work or acquire ownership.
 ///
 /// # Safety
-/// `fd` and its metadata must describe valid single-plane AR24 storage compatible
-/// with this physical device. Retain producer storage until consumer release
-/// completion. Gate all GPU reads on the producer fence and ownership acquire.
+/// `fd` and its metadata must describe initialized single-plane AR24 storage
+/// compatible with this physical device. Retain producer storage until consumer
+/// release completion. Gate all GPU reads on the producer fence and ownership acquire.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn import_fd(
     device: &wgpu::Device,
@@ -214,6 +224,7 @@ pub unsafe fn import_fd(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
@@ -226,6 +237,7 @@ pub unsafe fn import_fd(
         mip_level_count: 1,
         sample_count: 1,
         dimension: desc.dimension,
+        texture_binding_view_dimension: desc.texture_binding_view_dimension,
         format: desc.format,
         usage: initial,
         memory_flags: wgpu::hal::MemoryFlags::empty(),
@@ -280,13 +292,15 @@ pub unsafe fn import_fd(
     }?;
     drop(hal);
     Ok((
-        unsafe { device.create_texture_from_hal::<Vulkan>(raw, &desc, initial) },
+        unsafe { device.create_texture_from_hal::<Vulkan>(raw, &desc, initial, true) },
         external_props
             .external_memory_properties
             .external_memory_features,
     ))
 }
 
+/// The submission index is absent if the queue did not start the submission.
+///
 /// # Safety
 /// All handles must share a device. The texture must be an external import in
 /// GENERAL layout for acquire, or shader-read-only layout for release. Match the
@@ -296,11 +310,13 @@ pub unsafe fn ownership(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     acquire: bool,
-) -> Result<wgpu::SubmissionIndex> {
+) -> Result<Option<wgpu::SubmissionIndex>> {
     Ok(queue.submit([ownership_command(device, texture, acquire, true)?]))
 }
 
 /// Uses QUEUE_FAMILY_EXTERNAL rather than QUEUE_FAMILY_FOREIGN_EXT.
+///
+/// The submission index is absent if the queue did not start the submission.
 ///
 /// # Safety
 /// The same requirements as `ownership` apply.
@@ -309,7 +325,7 @@ pub unsafe fn ownership_external(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     acquire: bool,
-) -> Result<wgpu::SubmissionIndex> {
+) -> Result<Option<wgpu::SubmissionIndex>> {
     Ok(queue.submit([ownership_command(device, texture, acquire, false)?]))
 }
 

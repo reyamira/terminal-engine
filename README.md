@@ -85,7 +85,7 @@ Cargo combines features requested by all dependents.
 | `png` | Adds automatic PNG decoding to `session`. |
 | `accessibility` | Adds screen-reader text and semantic navigation to `session`. |
 | `render-cpu` | CPU screenshots with cosmic-text and tiny-skia. No WGPU or display required. |
-| `render-gpu` | Portable glyphon rendering on a WGPU 30 device and queue supplied by the caller. |
+| `render-gpu` | Portable glyphon rendering on a WGPU 31 device and queue supplied by the caller. |
 | `vulkan-interop` | Linux Vulkan DMA-BUF import and export with explicit fences. No terminal session or Zig required. |
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
 | `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |

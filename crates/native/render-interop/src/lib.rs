@@ -1,4 +1,4 @@
-//! Linux Vulkan DMA-BUF transport for WGPU 30.
+//! Linux Vulkan DMA-BUF transport for WGPU.
 //!
 //! Export storage is separate from allocator-managed WGPU textures. See
 //! [`native::ExportPool`] for the ownership and queue serialization contract.

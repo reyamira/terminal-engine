@@ -109,6 +109,7 @@ impl Backend {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
+                    texture_binding_view_dimension: None,
                     format: renderer.texture_format(),
                     usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
@@ -198,7 +199,7 @@ impl Backend {
                 submitted = start.elapsed();
                 receipt.commit();
                 device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission),
+                    submission_index: submission,
                     timeout: Some(std::time::Duration::from_secs(2)),
                 })?;
             }

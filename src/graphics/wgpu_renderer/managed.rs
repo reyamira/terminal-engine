@@ -94,7 +94,8 @@ impl ManagedPressure {
 }
 
 /// The last submission covers all earlier batches on the same queue.
-/// No submission exists when no visible input was supplied.
+/// The index is absent when no visible input was supplied, submission did not start,
+/// or the backend cannot provide one.
 pub struct ManagedFrame {
     pub submission: Option<wgpu::SubmissionIndex>,
     pub rendered_views: usize,

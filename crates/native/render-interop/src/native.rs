@@ -531,7 +531,7 @@ impl ExportPool {
                 state: wgpu::TextureUses::COPY_SRC,
             }),
         );
-        // WGPU 30 forbids tracked and raw work in one encoder. One submission orders both.
+        // WGPU forbids tracked and raw work in one encoder. One submission orders both.
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("copy and release DMA-BUF"),
         });

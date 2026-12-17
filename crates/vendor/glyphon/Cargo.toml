@@ -18,7 +18,7 @@ name = "glyphon"
 # Viewport expose read-only allocation byte counts for resource budgeting.
 
 [dependencies]
-wgpu = { version = "30.0.0", default-features = false, features = ["wgsl"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["wgsl"] }
 etagere = "0.3.0"
 cosmic-text = "0.19"
 lru = { version = "0.19.2", default-features = false }

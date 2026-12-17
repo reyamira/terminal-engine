@@ -1,6 +1,6 @@
 use super::{Catalog, invalid};
 use crate::{EndpointId, Error, Result};
-use redb::{Database, ReadableDatabase, TableDefinition, backends::FileBackend};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, backends::FileBackend};
 use std::{
     fs::File,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -38,7 +38,7 @@ impl Cache {
             }
             let db = Database::builder()
                 .set_cache_size(2 * 1024 * 1024)
-                .create_with_backend(FileBackend::new(file).map_err(invalid)?)
+                .create_with_backend(FileBackend::new(file))
                 .map_err(invalid)?;
             let txn = db.begin_write().map_err(invalid)?;
             txn.open_table(RECORDS).map_err(invalid)?;

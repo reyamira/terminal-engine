@@ -118,7 +118,7 @@ pub async fn prepare() -> Result<Topology> {
             .context("client interface")?
             .set_condition(LinkCondition::new().latency_ms(1), LinkDirection::Both)
             .await?;
-        // Patchbay 0.7 logs some tc failures without returning an error.
+        // Patchbay logs some tc failures without returning an error.
         // Read kernel state so missing sch_netem produces an explicit skip.
         client.run_sync(|| {
             let output = Command::new("tc")

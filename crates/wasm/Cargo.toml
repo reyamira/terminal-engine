@@ -17,7 +17,7 @@ crate-type = ["cdylib", "rlib"]
 libghostty-vt-sys = { package = "terminal-engine-vt-sys", path = "../native/libghostty-vt-sys" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-wasm-bindgen = "=0.2.106"
+wasm-bindgen = "=0.2.130"
 
 [profile.release]
 lto = true

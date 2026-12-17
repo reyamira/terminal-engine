@@ -102,6 +102,13 @@ Dropping it releases the lock immediately, including during a fork.
 
 ### Changes after `0.8.0`
 
+For GPU integrations, use WGPU 31 with the engine and its rendering crates.
+Queue submission can succeed without a submission index. Do not interpret a missing index as failure.
+
+The engine now uses redb 5. Existing redb 4.6 history, delivery, directory and execution databases use compatible schemas.
+This does not establish compatibility for custom tables. Back up databases before changing versions.
+Blob transfers use Iroh Blobs 0.105. Iroh Docs 0.101 still uses Blobs 0.103 internally.
+
 `terminal_engine_vt_sys::sized!` requires `Default` to initialize the object before setting its size.
 Keep backing bytes alive for raw VT strings. Pass `bytes.as_slice()` rather than moving a vector into the conversion.
 Operations can convert typed engine, automation and workflow errors to `contract::Failure` with `From`.

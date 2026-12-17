@@ -58,7 +58,7 @@ impl Store {
         }
         let db = Database::builder()
             .set_cache_size(4 << 20)
-            .create_with_backend(FileBackend::new(file).map_err(database_error)?)
+            .create_with_backend(FileBackend::new(file))
             .map_err(database_error)?;
         let store = Self { db, limits };
         store.append(&[])?;

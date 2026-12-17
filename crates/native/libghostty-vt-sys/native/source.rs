@@ -164,9 +164,11 @@ fn verify_archive(path: &Path) {
         }
         digest.update(&buffer[..count]);
     }
+    let expected: [u8; 32] =
+        std::array::from_fn(|i| u8::from_str_radix(&ARCHIVE_SHA256[2 * i..2 * i + 2], 16).unwrap());
     assert_eq!(
-        format!("{:x}", digest.finalize()),
-        ARCHIVE_SHA256,
+        digest.finalize().as_slice(),
+        expected,
         "Ghostty source archive checksum mismatch: {}",
         path.display()
     );

@@ -1,4 +1,4 @@
-//! Real Ghostty EGL -> linear DMA-BUF -> WGPU 30 Vulkan sampled composition.
+//! Real Ghostty EGL -> linear DMA-BUF -> WGPU Vulkan sampled composition.
 //! No normal WGPU texture export is implemented or implied by this probe.
 //! Arguments: render-node columns rows iterations. All dimensions are terminal cells.
 mod sample;
@@ -151,7 +151,7 @@ fn main() -> Result<()> {
         let start = Instant::now();
         let release = unsafe { vulkan::ownership(&device, &queue, &texture, false) }?;
         device.poll(wgpu::PollType::Wait {
-            submission_index: Some(release),
+            submission_index: release,
             timeout: Some(Duration::from_secs(5)),
         })?;
         totals[6] += start.elapsed().as_secs_f64();

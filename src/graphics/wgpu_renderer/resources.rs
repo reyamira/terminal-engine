@@ -295,7 +295,7 @@ pub(super) fn pipeline(
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some(if !vertices && format.is_srgb() {
+            entry_point: Some(if !vertices && format.has_srgb_suffix() {
                 "fs_srgb"
             } else {
                 "fs_main"
@@ -329,6 +329,7 @@ pub(super) fn texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format: FORMAT,
         usage,
         view_formats: if usage.intersects(

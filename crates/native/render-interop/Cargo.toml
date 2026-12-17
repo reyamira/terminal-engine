@@ -12,7 +12,7 @@ include = ["Cargo.toml", "src/**", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
 name = "render_interop"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
 ash = "0.38"
 libc = "0.2"
 rustix = { version = "1.1.6", features = ["net", "fs", "event", "process"] }

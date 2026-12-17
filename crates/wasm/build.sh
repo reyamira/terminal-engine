@@ -10,6 +10,6 @@ if [[ -d "$repo/target/sources/deps" ]]; then
   export GHOSTTY_ZIG_SYSTEM_DIR=${GHOSTTY_ZIG_SYSTEM_DIR:-$repo/target/sources/deps}
 fi
 cargo build --locked --release --target wasm32-unknown-unknown --manifest-path "$here/Cargo.toml"
-# Install the matching tool with: cargo install wasm-bindgen-cli --version 0.2.106 --locked
-wasm-bindgen --target web --out-dir "$here/example/pkg" --out-name terminal_engine_wasm \
+# Install with: cargo install wasm-bindgen-cli --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
+"$repo/target/wasm-bindgen-0.2.130/bin/wasm-bindgen" --target web --out-dir "$here/example/pkg" --out-name terminal_engine_wasm \
   "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/terminal_engine_wasm.wasm"

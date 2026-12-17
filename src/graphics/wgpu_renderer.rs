@@ -63,6 +63,7 @@ pub(crate) fn gpu_error(error: impl std::error::Error + Send + Sync + 'static) -
             kind = match error {
                 wgpu::PollError::Timeout => ErrorKind::Timeout,
                 wgpu::PollError::WrongSubmissionIndex(..) => ErrorKind::InvalidInput,
+                wgpu::PollError::CantWait => ErrorKind::Unsupported,
             };
             break;
         }
@@ -242,7 +243,11 @@ impl GpuRenderer {
     }
 
     /// Update and submit terminal commands without a GPU wait or readback.
-    pub fn render<'a>(&mut self, source: impl Into<Source<'a>>) -> Result<wgpu::SubmissionIndex> {
+    /// The index is absent if submission did not start or the backend cannot provide one.
+    pub fn render<'a>(
+        &mut self,
+        source: impl Into<Source<'a>>,
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
         if let Some(error) = self.device_loss() {
             return Err(error);
         }

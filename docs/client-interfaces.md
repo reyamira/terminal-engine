@@ -10,7 +10,7 @@ With the [native inputs](distribution.md#source-bundles-and-offline-consumers) a
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.106 --locked
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
 crates/wasm/build.sh
 node crates/wasm/checks/replay.mjs
 python3 -m http.server 8179 --bind 127.0.0.1 --directory crates/wasm

@@ -56,6 +56,7 @@ impl Sample {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
+            texture_binding_view_dimension: None,
             format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
@@ -70,7 +71,7 @@ impl Sample {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         source: &wgpu::Texture,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("imported terminal source"),
             layout: &self.pipeline.get_bind_group_layout(0),

@@ -83,7 +83,7 @@ impl ManagedRenderer {
                 batch.encode(entry.renderer.as_mut().unwrap(), source)?;
                 entry.last_used = self.clock;
             }
-            submission = Some(batch.submit()?);
+            submission = batch.submit()?;
         }
         let pressure = self.reclaim()?;
         Ok(ManagedFrame {

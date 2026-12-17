@@ -272,6 +272,26 @@ async fn exercise() -> Result<()> {
     println!(
         "authorization=authenticated-peer+host-owned-session-hash-binding+real-device-grant-history+exclusive-expiry; revoke-generation-invalidates-existing-requests; bytes-already-sent-cannot-be-recalled"
     );
+    #[cfg(feature = "directory")]
+    {
+        // Docs still uses Blobs 0.103. Verify its decoder against the 0.105 provider.
+        let docs_store = iroh_docs_blobs::store::fs::FsStore::load(root.path().join("docs-compatible"))
+            .await?;
+        let docs_hash = iroh_docs_blobs::Hash::from(*hash.as_bytes());
+        let stats = docs_store.remote().fetch(connection.clone(), docs_hash).await?;
+        ensure!(
+            stats.payload_bytes_read == fixture.manifest.size,
+            "Docs-compatible transfer did not fetch the complete recording"
+        );
+        let mut destination = tempfile::tempfile()?;
+        let mut reader = docs_store.reader(docs_hash);
+        let mut file = tokio::fs::File::from_std(destination.try_clone()?);
+        tokio::io::copy(&mut reader, &mut file).await?;
+        file.sync_all().await?;
+        bench::verify_file(&mut destination, &fixture.manifest)?;
+        docs_store.shutdown().await?;
+        println!("docs_blobs_compatibility provider=0.105 receiver=0.103 verified=true");
+    }
 
     bench::compare(&fixture, &connection, hash).await?;
     connection.close(0u32.into(), b"lab finished");

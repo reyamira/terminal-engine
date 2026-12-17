@@ -341,7 +341,7 @@ fn foreground_name(group: i32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn foreground_name(group: i32) -> Option<String> {
-    let executable = libproc::libproc::proc_pid::pidpath(group).ok()?;
+    let executable = libproc::proc_pid::pidpath(group).ok()?;
     Some(Path::new(&executable).file_name()?.to_str()?.to_owned())
 }
 

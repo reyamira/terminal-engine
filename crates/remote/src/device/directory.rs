@@ -106,7 +106,7 @@ impl Catalog {
         self.signed.verify(&()).map_err(invalid)?;
         let bytes = self.entry.content()?;
         if self.signed.content_len() != bytes.len() as u64
-            || self.signed.content_hash() != Hash::new(bytes)
+            || self.signed.content_hash().as_bytes() != Hash::new(bytes).as_bytes()
             || self.entry.expires > now() + 2 * MINUTE
         {
             return Err(Error::Denied);
@@ -147,7 +147,8 @@ impl Runtime {
         if query.known == Some(hash) {
             return Ok(Reply::Unchanged);
         }
-        let record = Record::new_current(hash, content.len() as u64);
+        // Docs 0.101 uses Blobs 0.103; keep its hash type at the signed-record boundary.
+        let record = Record::new_current((*hash.as_bytes()).into(), content.len() as u64);
         Ok(Reply::Changed(Catalog::sign(
             self.endpoint.secret_key(),
             recipient,
@@ -190,7 +191,7 @@ impl Directory {
             .as_ref()
             .filter(|record| record.entry.expires > now());
         let query = Query {
-            known: fresh.map(|record| record.signed.content_hash()),
+            known: fresh.map(|record| (*record.signed.content_hash().as_bytes()).into()),
         };
         let result = if cached {
             Reply::Unchanged

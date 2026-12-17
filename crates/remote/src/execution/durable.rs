@@ -64,7 +64,7 @@ impl Journal {
                 "execution journal must be a private regular file without hard links",
             ));
         }
-        let backend = FileBackend::new(file).map_err(storage)?;
+        let backend = FileBackend::new(file);
         #[cfg(test)]
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(test)]

@@ -3,8 +3,8 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{Stream, TryStreamExt};
 use iroh::{Endpoint, EndpointId, SecretKey, protocol::Router};
-use iroh_blobs::{BlobsProtocol, api::blobs::BlobStatus, store::fs::FsStore};
 use iroh_docs::{AuthorId, api::Doc, engine::LiveEvent, protocol::Docs};
+use iroh_docs_blobs::{BlobsProtocol, api::blobs::BlobStatus, store::fs::FsStore};
 use iroh_gossip::{api::GossipReceiver, net::Gossip};
 use terminal_engine_iroh_lab::{address, endpoint};
 
@@ -31,7 +31,7 @@ impl Peer {
             .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
             .await?;
         let router = Router::builder(endpoint.clone())
-            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&blobs, None))
+            .accept(iroh_docs_blobs::ALPN, BlobsProtocol::new(&blobs, None))
             .accept(iroh_gossip::ALPN, gossip.clone())
             .accept(iroh_docs::ALPN, docs.clone())
             .spawn();
@@ -56,7 +56,7 @@ pub async fn publish(
     author: AuthorId,
     signed: &SignedCatalog,
     opted_in: bool,
-) -> Result<Option<iroh_blobs::Hash>> {
+) -> Result<Option<iroh_docs_blobs::Hash>> {
     if !opted_in {
         return Ok(None);
     }
@@ -134,7 +134,7 @@ pub async fn receive_hint(hints: &mut GossipReceiver, expected: &[u8]) -> Result
 /// The outsider is allowed to dial. Target endpoint hooks must reject its identity,
 /// even when it knows the namespace, topic, content hash, and direct socket.
 pub async fn assert_outsider(outsider: &Endpoint, target: &Endpoint) -> Result<()> {
-    for alpn in [iroh_gossip::ALPN, iroh_docs::ALPN, iroh_blobs::ALPN] {
+    for alpn in [iroh_gossip::ALPN, iroh_docs::ALPN, iroh_docs_blobs::ALPN] {
         tokio::time::timeout(Duration::from_secs(3), async {
             if let Ok(connection) = outsider.connect(address(target), alpn).await {
                 connection.closed().await;

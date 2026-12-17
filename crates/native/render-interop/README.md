@@ -166,7 +166,7 @@ The Ghostty example uses bounded diagnostic fence waits.
 
 ## Constraints
 
-This library targets Linux, Vulkan, and WGPU 30. It does not export arbitrary allocator-managed WGPU textures.
+This library targets Linux, Vulkan, and WGPU 31. It does not export arbitrary allocator-managed WGPU textures.
 
 It requires single-plane `DRM_FORMAT_ARGB8888`, modifier `LINEAR`, dedicated device-local memory, and matching physical devices.
 

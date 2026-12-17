@@ -10,7 +10,7 @@ publish = false
 
 [features]
 blobs = ["dep:iroh-blobs", "terminal-engine-remote/blobs"]
-directory = ["blobs", "dep:iroh-docs", "dep:iroh-gossip"]
+directory = ["blobs", "dep:iroh-docs", "dep:iroh-docs-blobs", "dep:iroh-gossip"]
 
 [[bin]]
 name = "blobs"
@@ -27,8 +27,10 @@ anyhow = "1"
 blake3 = "1"
 futures-util = "0.3"
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
-iroh-blobs = { version = "=0.103.1", default-features = false, features = ["fs-store"], optional = true }
+iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"], optional = true }
 iroh-docs = { version = "=0.101.0", default-features = false, features = ["fs-store"], optional = true }
+# Docs 0.101 still exposes 0.103 store and hash types.
+iroh-docs-blobs = { package = "iroh-blobs", version = "=0.103.1", default-features = false, features = ["fs-store"], optional = true }
 iroh-gossip = { version = "=0.101.0", default-features = false, features = ["net"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

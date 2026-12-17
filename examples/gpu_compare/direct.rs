@@ -115,6 +115,7 @@ impl Backend {
                         mip_level_count: 1,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
+                        texture_binding_view_dimension: None,
                         format: renderer.texture_format(),
                         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
                         view_formats: &[],
@@ -195,7 +196,7 @@ impl Backend {
                     for (view, observer) in chunk.iter_mut().zip(sources) {
                         batch.render_damage(&mut view.renderer, observer, &view.target)?;
                     }
-                    last = Some(batch.submit()?);
+                    last = batch.submit()?;
                 }
                 device.poll(wgpu::PollType::Wait {
                     submission_index: last,

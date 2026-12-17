@@ -7,7 +7,10 @@ fn catalog(host: &SecretKey, recipient: EndpointId) -> Catalog {
         expires: now() + MINUTE,
     };
     let bytes = entry.content().unwrap();
-    let record = Record::new_current(Hash::new(&bytes), bytes.len() as u64);
+    let record = Record::new_current(
+        (*blake3::hash(&bytes).as_bytes()).into(),
+        bytes.len() as u64,
+    );
     Catalog::sign(host, recipient, entry, record)
 }
 

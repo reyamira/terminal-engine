@@ -176,7 +176,7 @@ impl Store {
         }
         let db = Database::builder()
             .set_cache_size(2 * 1024 * 1024)
-            .create_with_backend(FileBackend::new(file).map_err(storage)?)
+            .create_with_backend(FileBackend::new(file))
             .map_err(storage)?;
         let txn = db.begin_write().map_err(storage)?;
         {

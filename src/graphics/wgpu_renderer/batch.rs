@@ -118,7 +118,8 @@ impl<'a> GpuBatch<'a> {
     }
 
     /// Submit all commands once. This does not wait for GPU completion.
-    pub fn submit(mut self) -> Result<wgpu::SubmissionIndex> {
+    /// The index is absent if submission did not start or the backend cannot provide one.
+    pub fn submit(mut self) -> Result<Option<wgpu::SubmissionIndex>> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }

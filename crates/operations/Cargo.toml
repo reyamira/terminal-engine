@@ -50,8 +50,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["macros", "sync"] }
 tokio-util = { version = "0.7", optional = true, default-features = false }
-shlex = { version = "1", optional = true }
-nix = { version = "0.30", optional = true, features = ["user", "signal", "process"] }
+shlex = { version = "2", optional = true }
+nix = { version = "0.32", optional = true, features = ["user", "signal", "process"] }
 terminal-engine-remote = { path = "../remote", version = "=0.8.0", optional = true }
 
 [dev-dependencies]

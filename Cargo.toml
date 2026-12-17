@@ -51,18 +51,18 @@ qwertty-term-sprite = { version = "0.4", optional = true }
 unicode-segmentation = { version = "1.12", optional = true }
 # This derivative preserves the shader fix in downstream registry builds.
 glyphon = { package = "terminal-engine-glyphon", path = "crates/vendor/glyphon", version = "=0.8.0", optional = true }
-wgpu = { version = "30", optional = true }
+wgpu = { version = "31.0.1", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
-similar = { version = "2", optional = true }
+similar = { version = "3.3", optional = true }
 asciicast-rs = { version = "0.4.4", optional = true, default-features = false }
-base64 = "0.22.1"
+base64 = "0.23.1"
 flate2 = { version = "1", optional = true }
 linkify = { version = "0.12", optional = true }
 regex = { version = "1", optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = { version = "0.11.3", optional = true }
 libghostty-vt = { package = "terminal-engine-vt", path = "crates/native/libghostty-vt", version = "=0.8.0", optional = true, default-features = false, features = ["kitty-graphics", "osc-context"] }
-redb = { version = "4.1", optional = true }
-nix = { version = "0.30.1", optional = true, features = ["term", "process", "signal", "event", "fs", "poll", "user"] }
+redb = { version = "5.0.1", optional = true }
+nix = { version = "0.32", optional = true, features = ["term", "process", "signal", "event", "fs", "poll", "user"] }
 rustix = { version = "1.1.6", optional = true, features = ["process", "termios"] }
 mio = { version = "1.2.5", optional = true, features = ["os-poll", "os-ext"] }
 tempfile = { version = "3.27", optional = true }
@@ -73,11 +73,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
-pollster = "0.4"
+pollster = "1"
 serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-glow = "0.17"
+glow = "0.18"
 rustix = { version = "1.1.6", features = ["time"] }
 khronos-egl = { version = "6", features = ["dynamic"] }
 
@@ -85,7 +85,7 @@ khronos-egl = { version = "6", features = ["dynamic"] }
 render-interop = { package = "terminal-engine-render-interop", path = "crates/native/render-interop", version = "=0.8.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libproc = { version = "0.14", optional = true }
+libproc = { version = "0.15", optional = true }
 
 [[test]]
 name = "host"

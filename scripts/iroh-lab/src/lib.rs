@@ -76,6 +76,9 @@ pub async fn terminal_endpoint(
     peers: impl IntoIterator<Item = EndpointId>,
 ) -> anyhow::Result<Endpoint> {
     let host = endpoint(key, peers).await?;
-    host.set_alpns(vec![terminal_engine_remote::TERMINAL_ALPN.to_vec()]);
+    host.set_alpns(vec![
+        terminal_engine_remote::NEGOTIATION_ALPN.to_vec(),
+        terminal_engine_remote::TERMINAL_ALPN.to_vec(),
+    ]);
     Ok(host)
 }

@@ -46,6 +46,7 @@ pub(super) fn target(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
+        texture_binding_view_dimension: None,
         format,
         usage,
         view_formats: &[],
@@ -328,5 +329,9 @@ fn gpu_errors_retain_recovery_category_and_source() {
     assert_eq!(
         gpu_error(wgpu::PollError::WrongSubmissionIndex(2, 1)).kind(),
         ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        gpu_error(wgpu::PollError::CantWait).kind(),
+        ErrorKind::Unsupported
     );
 }
