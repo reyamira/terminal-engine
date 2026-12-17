@@ -3,14 +3,14 @@
 use crate::GpuEglContext;
 use std::{
     collections::BTreeMap,
-    ffi::{CStr, CString, c_char, c_int, c_void},
+    ffi::{CStr, c_char, c_int, c_void},
     marker::PhantomData,
     ptr,
     rc::Rc,
     sync::Mutex,
 };
 
-use crate::Result;
+use crate::{Error, ErrorKind, Result};
 
 #[link(name = "EGL")]
 unsafe extern "C" {
@@ -99,20 +99,22 @@ impl Device {
         type Name = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
         type Display = unsafe extern "C" fn(u32, *mut c_void, *const c_int) -> *mut c_void;
 
-        unsafe fn function<T: Copy>(name: &str) -> Result<T> {
-            let name = CString::new(name).map_err(|e| crate::Error::invalid(e.to_string()))?;
+        unsafe fn function<T: Copy>(name: &CStr) -> Result<T> {
             let pointer = unsafe { eglGetProcAddress(name.as_ptr()) };
             if pointer.is_null() {
-                return Err(format!("missing {}", name.to_string_lossy()).into());
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("missing {}", name.to_string_lossy()),
+                ));
             }
             // SAFETY: Each private call supplies the exact named EGL extension signature.
             Ok(unsafe { std::mem::transmute_copy(&pointer) })
         }
 
         // SAFETY: Published EGL extension signatures, used only on this owner thread.
-        let query: Query = unsafe { function("eglQueryDevicesEXT")? };
-        let name: Name = unsafe { function("eglQueryDeviceStringEXT")? };
-        let display: Display = unsafe { function("eglGetPlatformDisplayEXT")? };
+        let query: Query = unsafe { function(c"eglQueryDevicesEXT")? };
+        let name: Name = unsafe { function(c"eglQueryDeviceStringEXT")? };
+        let display: Display = unsafe { function(c"eglGetPlatformDisplayEXT")? };
         let requested = std::fs::canonicalize(node)?;
         let mut count = 0;
         if unsafe { query(0, ptr::null_mut(), &mut count) } == 0 {
@@ -174,7 +176,10 @@ impl Device {
             }
             return Ok(owner);
         }
-        Err(format!("no EGL device matches {node}").into())
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("no EGL device matches {node}"),
+        ))
     }
 
     /// Borrowed handles, valid until this host closes on its owner thread.
@@ -198,8 +203,33 @@ impl Device {
     }
 }
 
-fn error(message: &str) -> String {
-    format!("{message}: EGL {:#x}", unsafe { eglGetError() })
+#[derive(Debug)]
+struct EglError {
+    operation: String,
+    code: c_int,
+}
+impl std::fmt::Display for EglError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: EGL {:#x}", self.operation, self.code)
+    }
+}
+impl std::error::Error for EglError {}
+
+fn error(message: &str) -> Error {
+    let code = unsafe { eglGetError() };
+    let kind = match code {
+        0x300e => ErrorKind::DeviceLost,  // EGL_CONTEXT_LOST
+        0x3003 => ErrorKind::OutOfMemory, // EGL_BAD_ALLOC
+        0x3001 | 0x3005 | 0x3009 => ErrorKind::Unsupported,
+        _ => ErrorKind::Native,
+    };
+    Error::with_source(
+        kind,
+        EglError {
+            operation: message.into(),
+            code,
+        },
+    )
 }
 
 impl Drop for Device {

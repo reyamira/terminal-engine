@@ -39,7 +39,7 @@ impl ConnectionState<'_> {
                 }
                 Ok(()) => self.host_call(request).await,
             };
-            reply(&mut wire, result).await?;
+            reply(&mut wire, result, self.engine_errors()).await?;
         }
     }
 
@@ -79,7 +79,7 @@ impl ConnectionState<'_> {
                 _ => Err(Error::Invalid("use the ordered command stream".into())),
             },
         };
-        reply(&mut wire, result).await
+        reply(&mut wire, result, self.engine_errors()).await
     }
 
     #[cfg(feature = "blobs")]
@@ -111,9 +111,9 @@ impl ConnectionState<'_> {
         };
         let _permit = match prepare() {
             Ok(permit) => permit,
-            Err(error) => return reply(&mut wire, Err(error)).await,
+            Err(error) => return reply(&mut wire, Err(error), self.engine_errors()).await,
         };
-        reply(&mut wire, Ok(Response::Ok)).await?;
+        reply(&mut wire, Ok(Response::Ok), self.engine_errors()).await?;
         crate::blobs::send(
             &mut wire,
             &transfer,
@@ -134,13 +134,27 @@ impl ConnectionState<'_> {
         )
         .await
     }
+
+    fn engine_errors(&self) -> bool {
+        self.engine_errors
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
-pub(crate) async fn reply(wire: &mut network::Wire, result: Result<Response>) -> Result<()> {
-    let value = result.unwrap_or_else(|error| match error {
-        Error::Uncertain(message) => Response::Uncertain(message),
-        other => Response::Failure(other.to_string()),
-    });
+pub(crate) async fn reply(
+    wire: &mut network::Wire,
+    result: Result<Response>,
+    engine_errors: bool,
+) -> Result<()> {
+    let value = match result {
+        Ok(Response::EngineFailure(failure)) if !engine_errors => {
+            Response::Failure(failure.message())
+        }
+        Ok(response) => response,
+        Err(Error::Uncertain(message)) => Response::Uncertain(message),
+        Err(Error::Engine(error)) if engine_errors => Response::EngineFailure(error.into()),
+        Err(other) => Response::Failure(other.to_string()),
+    };
     timeout(REPLY, network::send(wire, &value))
         .await
         .map_err(|_| Error::Busy)?

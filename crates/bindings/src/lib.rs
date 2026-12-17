@@ -48,6 +48,10 @@ pub enum EngineErrorCategory {
     Rejected,
     Io,
     Native,
+    DeviceLost,
+    RecoveryRequired,
+    OutOfMemory,
+    Timeout,
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -106,6 +110,10 @@ fn engine(error: terminal_engine::Error) -> BindingError {
         ErrorKind::Rejected => EngineErrorCategory::Rejected,
         ErrorKind::Io(_) => EngineErrorCategory::Io,
         ErrorKind::Native => EngineErrorCategory::Native,
+        ErrorKind::DeviceLost => EngineErrorCategory::DeviceLost,
+        ErrorKind::RecoveryRequired => EngineErrorCategory::RecoveryRequired,
+        ErrorKind::OutOfMemory => EngineErrorCategory::OutOfMemory,
+        ErrorKind::Timeout => EngineErrorCategory::Timeout,
         _ => return internal(error),
     };
     BindingError::Engine {

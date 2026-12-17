@@ -108,6 +108,9 @@ def main():
         (args.destination / "native-target.json").write_text(json.dumps(target, indent=2) + "\n")
         print(args.destination.resolve())
         return
+    shutil.copytree(
+        args.generated / "uniffi-source", args.destination / "notices/uniffi"
+    )
     declarations = {
         node.name
         for node in ast.parse(module.read_text()).body

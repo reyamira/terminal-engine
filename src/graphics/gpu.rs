@@ -90,15 +90,21 @@ pub struct GpuProducer {
 impl GpuProducer {
     pub fn new(node: &str, font: &GpuFontOptions, options: ExportOptions) -> Result<Self> {
         if options.concurrency == 0 || options.byte_budget == 0 {
-            return Err("export concurrency and byte budget must be positive".into());
+            return Err(crate::Error::invalid(
+                "export concurrency and byte budget must be positive",
+            ));
         }
-        options
-            .concurrency
-            .checked_add(2)
-            .ok_or("export slot representation exhausted")?;
+        options.concurrency.checked_add(2).ok_or_else(|| {
+            crate::Error::new(
+                crate::ErrorKind::LimitExceeded,
+                "export slot representation exhausted",
+            )
+        })?;
         let metadata = std::fs::metadata(node)?;
         if !metadata.file_type().is_char_device() {
-            return Err("render node must be a character device".into());
+            return Err(crate::Error::invalid(
+                "render node must be a character device",
+            ));
         }
         let device = EglDevice::new(node)?;
         // SAFETY: This object closes pools and renderer before its EGL device.
@@ -122,7 +128,10 @@ impl GpuProducer {
             .iter()
             .any(|word| graphics.to_ascii_lowercase().contains(word))
         {
-            return Err(format!("hardware OpenGL required: {graphics}").into());
+            return Err(crate::Error::new(
+                crate::ErrorKind::Unsupported,
+                format!("hardware OpenGL required: {graphics}"),
+            ));
         }
         owner.renderer.set_visible(false);
         Ok(owner)

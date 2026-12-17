@@ -28,6 +28,8 @@ class ComparisonTests(unittest.TestCase):
             latency_percent=15, latency_floor=100,
             throughput_percent=15, throughput_floor=1,
             memory_percent=10, memory_floor=1024, noise_multiplier=3,
+            cpu_percent=15, cpu_floor=100,
+            resources_percent=0, resources_floor=0,
         )
 
     def compare(self, before, after):
@@ -98,6 +100,65 @@ class ComparisonTests(unittest.TestCase):
         del incomplete["nul_mib_s"]
         with self.assertRaisesRegex(ValueError, "missing fields"):
             self.compare([self.record] * 3, [incomplete] * 3)
+
+    def v2_record(self):
+        record = dict(self.record, schema_version=2, backend=-1)
+        record.update(dict.fromkeys(perf["SCHEMA_METRICS"][2], 1000))
+        record.update(dict.fromkeys(perf["V2_WORKLOAD_FIELDS"], 4))
+        record.update(dict.fromkeys(perf["MIXED_OUTPUT_FIELDS"], 65536))
+        return record
+
+    def test_v2_variable_bulk_volume_matches_but_workload_changes_do_not(self):
+        before = self.v2_record()
+        after = dict(before, mixed_bytes=131072, mixed_probe_window_busy_bytes=98304,
+                     mixed_busy_completions=2)
+        status, output = self.compare([before] * 3, [after] * 3)
+        self.assertEqual(status, 0)
+        self.assertIn("default, schema=2", output)
+        self.assertIn("Bulk activity: mixed_probe_window_busy_bytes", output)
+        for changed in ({"mixed_windows": 8}, {"half_busy_busy_peers": 2},
+                        {"printable_mixed_rounds": 8}, {"escape_mixed_samples": 8},
+                        {"nul_bytes": 42}):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "no matching cases"):
+                self.compare([before] * 3, [dict(before, **changed)] * 3)
+
+    def test_v2_new_latency_throughput_and_cpu_metrics_detect_regressions(self):
+        before = self.v2_record()
+        after = dict(before, printable_mixed_p95_us=1500, escape_mixed_mib_s=500,
+                     mixed_cpu_us=1500)
+        status, output = self.compare([before] * 3, [after] * 3)
+        self.assertEqual(status, 1)
+        for metric in ("printable_mixed_p95_us", "escape_mixed_mib_s", "mixed_cpu_us"):
+            self.assertIn(f"REGRESSION: {metric}", output)
+
+    def test_v1_and_v2_workloads_never_match(self):
+        v2 = dict(self.v2_record(), backend=6)
+        with self.assertRaisesRegex(ValueError, "no matching cases"):
+            self.compare([self.record] * 3, [v2] * 3)
+        with self.assertRaisesRegex(ValueError, "finite nonnegative"):
+            self.compare([dict(self.record, backend=-1)] * 3, [v2] * 3)
+
+    def test_v2_requires_new_metrics_and_workload_fields(self):
+        for field in ("printable_mixed_p95_us", "mixed_windows", "escape_mixed_probe_window_busy_bytes"):
+            record = self.v2_record()
+            del record[field]
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "missing fields"):
+                self.compare([record] * 3, [record] * 3)
+
+    def test_v2_retention_keeps_ordered_cycle_series(self):
+        record = self.v2_record()
+        record.update(endurance_cycles=2, malloc_trim=0)
+        for suffix in ("rss_kib", "anonymous_rss_kib", "malloc_in_use_kib", "malloc_free_kib", "threads", "fds"):
+            record[f"final_{suffix}"] = 100
+        records = [dict(record, endurance_cycle=cycle) for cycle in range(2)]
+        Path(self.args.baseline).write_text("".join(json.dumps(item) + "\n" for item in records))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = perf["retention"](SimpleNamespace(capture=self.args.baseline, window=4))
+        self.assertEqual(status, 0)
+        summary = json.loads(output.getvalue())
+        self.assertEqual(summary["schema_version"], 2)
+        self.assertEqual(summary["last_rss_kib"], 100)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ pub mod collaboration;
 pub mod delivery;
 #[cfg(feature = "device")]
 pub mod device;
+mod engine_error;
 pub mod execution;
 mod files;
 mod host;
@@ -32,6 +33,7 @@ mod validation;
 pub mod workspace;
 
 pub use client::*;
+pub use engine_error::EngineFailure;
 pub use files::Files;
 pub use host::{EmbeddedHost, Host, HostedSessions, Launch};
 pub use identity::{generate_key, read_key};
@@ -50,6 +52,7 @@ pub use uuid::Uuid;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("invalid remote request: {0}")]
     Invalid(String),
@@ -63,12 +66,19 @@ pub enum Error {
     Remote(String),
     #[error("remote service is busy")]
     Busy,
+    /// A local or host engine failure, not a connection failure to retry.
+    #[error(transparent)]
+    Engine(#[from] terminal_engine::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
-impl From<terminal_engine::Error> for Error {
-    fn from(err: terminal_engine::Error) -> Self {
-        Self::Remote(err.to_string())
+impl From<terminal_engine::automation::Error> for Error {
+    fn from(error: terminal_engine::automation::Error) -> Self {
+        use terminal_engine::automation::Error as AutomationError;
+        match error {
+            AutomationError::Session(error) | AutomationError::Driver(error) => error.into(),
+            other => Self::Remote(other.to_string()),
+        }
     }
 }

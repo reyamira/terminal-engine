@@ -216,6 +216,10 @@ fn native_gpu_textures_pixels_views_and_device_loss_policy() {
         "unified GPU: {}",
         renderer.gpu().unwrap().graphics_info().unwrap()
     );
+    let no_frame = renderer.gpu_mut().unwrap().readback().unwrap_err();
+    assert_eq!(no_frame.kind(), crate::GpuErrorKind::NoFrame);
+    assert!(std::error::Error::source(&no_frame).is_some());
+    assert!(!renderer.gpu().unwrap().is_poisoned());
     let (cw, ch) = renderer.cell_size();
     let mut session = make_session(&renderer);
     let mut host = renderer.gpu().unwrap().create_host().unwrap();
@@ -237,11 +241,17 @@ fn native_gpu_textures_pixels_views_and_device_loss_policy() {
     renderer.render_rgba(&mut session).unwrap();
     host.close().unwrap();
     renderer.gpu().unwrap().notify_device_loss().unwrap();
-    assert!(renderer.render_texture(&mut session).is_err());
+    assert_eq!(
+        renderer.render_texture(&mut session).err().unwrap().kind(),
+        ErrorKind::DeviceLost
+    );
     assert_eq!(renderer.backend(), Backend::Gpu);
     let fallback = renderer.render_rgba(&mut session).unwrap();
     assert_eq!(renderer.backend(), Backend::Cpu);
-    assert!(renderer.fallback_reason().is_some());
+    assert_eq!(
+        renderer.fallback_reason().unwrap().kind(),
+        ErrorKind::DeviceLost
+    );
     assert_eq!(pixel(&fallback, 5, 5), &[201, 32, 48, 255]);
     fallback.save_png("target/unified-cpu.png").unwrap();
     assert_eq!(
@@ -253,6 +263,9 @@ fn native_gpu_textures_pixels_views_and_device_loss_policy() {
     let mut session = make_session(&strict);
     drop(strict.render_texture(&mut session).unwrap());
     strict.gpu().unwrap().notify_device_loss().unwrap();
-    assert!(strict.render_rgba(&mut session).is_err());
+    assert_eq!(
+        strict.render_rgba(&mut session).err().unwrap().kind(),
+        ErrorKind::DeviceLost
+    );
     assert_eq!(strict.backend(), Backend::Gpu);
 }

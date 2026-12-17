@@ -15,6 +15,25 @@ pub use writer::{JournalHandle, JournalWriter};
 
 const MAGIC: &[u8; 8] = b"TEJNL001";
 
+/// File-worker synchronization policy. Startup, explicit flush, and stop always
+/// synchronize accepted frames, regardless of this policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JournalDurability {
+    /// Synchronize each frame before the worker writes the next frame.
+    #[default]
+    EveryFrame,
+    /// Synchronize a bounded group of frames already available to the worker.
+    /// The worker never waits to fill a group and uses no timer.
+    GroupCommit {
+        max_frames: usize,
+        /// Maximum group bytes. A larger individual frame gets its own group.
+        max_bytes: usize,
+    },
+    /// Write frames immediately, but synchronize only at flush, stop, or drop.
+    /// A crash can lose every frame after the last successful explicit barrier.
+    OnFlush,
+}
+
 /// Separate consent for client input and automatic/host terminal replies.
 #[derive(Clone, Copy, Debug)]
 pub struct JournalOptions {
@@ -22,7 +41,9 @@ pub struct JournalOptions {
     pub record_replies: bool,
     /// Maximum encoded frame size, including the initial native snapshot.
     pub max_frame_bytes: usize,
-    /// Durable files only: encoded bytes pending write/sync, including in-flight data.
+    /// File-worker synchronization policy. Generic writers still flush each frame.
+    pub durability: JournalDurability,
+    /// Durable files only: queued bytes plus the worker's current write/sync group.
     /// Capture stops with a sticky WouldBlock error instead of blocking the owner.
     pub max_pending_bytes: usize,
     /// Durable files only: maximum queued frames, excluding the worker's active frame.
@@ -36,6 +57,7 @@ impl Default for JournalOptions {
             max_frame_bytes: 64 * 1024 * 1024,
             max_pending_bytes: 64 * 1024 * 1024 + 4,
             max_pending_frames: 128,
+            durability: JournalDurability::EveryFrame,
         }
     }
 }

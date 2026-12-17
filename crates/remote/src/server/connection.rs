@@ -60,6 +60,7 @@ pub(super) async fn serve(
                     let _active = ActiveGuard { service: &service, id };
                     let session = ConnectionState {
                         id, peer, grant: &grant, service: &service,
+                        engine_errors: std::sync::atomic::AtomicBool::new(false),
                         #[cfg(feature = "blobs")]
                         attachment: tokio::sync::RwLock::new(()),
                         #[cfg(feature = "blobs")]
@@ -174,6 +175,12 @@ impl ConnectionState<'_> {
                     Err(_) => crate::protocol::NegotiationReply::Unsupported,
                 };
                 network::send(wire, &reply).await?;
+                self.engine_errors.store(
+                    result
+                        .as_ref()
+                        .is_ok_and(|protocol| protocol.capabilities.supports("engine_errors")),
+                    std::sync::atomic::Ordering::Release,
+                );
                 result?;
                 network::receive::<network::Opening>(wire).await?
             }

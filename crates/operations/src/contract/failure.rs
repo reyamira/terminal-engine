@@ -55,6 +55,10 @@ impl From<terminal_engine::Error> for Failure {
             }
             ErrorKind::Io(_) => "io",
             ErrorKind::Native => "native",
+            ErrorKind::DeviceLost => "device_lost",
+            ErrorKind::RecoveryRequired => "recovery_required",
+            ErrorKind::OutOfMemory => "out_of_memory",
+            ErrorKind::Timeout => "timeout",
             _ => "engine",
         };
         Self::new(code, error)
@@ -108,7 +112,7 @@ impl From<WorkflowError> for Failure {
 impl From<terminal_engine_remote::Error> for Failure {
     fn from(error: terminal_engine_remote::Error) -> Self {
         use terminal_engine_remote::Error;
-        let code = match &error {
+        let code = match error {
             Error::Denied => "permission_denied",
             Error::Invalid(_) => "invalid_arguments",
             Error::Disconnected(_) => "disconnected",
@@ -116,6 +120,8 @@ impl From<terminal_engine_remote::Error> for Failure {
             Error::Busy => "busy",
             Error::Io(_) => "io_error",
             Error::Remote(_) => "remote_error",
+            Error::Engine(error) => return Self::from(error),
+            _ => "remote_error",
         };
         Self::new(code, error)
     }
@@ -137,6 +143,10 @@ mod tests {
         for (kind, code) in [
             (ErrorKind::Rejected, "rejected"),
             (ErrorKind::Unsupported, "unsupported"),
+            (ErrorKind::DeviceLost, "device_lost"),
+            (ErrorKind::RecoveryRequired, "recovery_required"),
+            (ErrorKind::OutOfMemory, "out_of_memory"),
+            (ErrorKind::Timeout, "timeout"),
             (
                 ErrorKind::Io(std::io::ErrorKind::BrokenPipe),
                 "input_closed",
@@ -151,6 +161,14 @@ mod tests {
                 let failure = Failure::from(error);
                 assert_eq!(failure.code, code);
                 assert_eq!(failure.message, "transport diagnostic");
+                #[cfg(feature = "remote")]
+                {
+                    let failure = Failure::from(terminal_engine_remote::Error::Engine(
+                        terminal_engine::Error::new(kind, "transport diagnostic"),
+                    ));
+                    assert_eq!(failure.code, code);
+                    assert_eq!(failure.message, "transport diagnostic");
+                }
             }
         }
     }

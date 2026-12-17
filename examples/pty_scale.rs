@@ -1,8 +1,8 @@
 //! Real PTY transport comparison: `pty_scale <backend> <count> [shards]`.
 //! One flat numeric JSON record; CPU and resources exclude child processes.
-//! Backend IDs: dedicated=0, sharded=6.
-//! Keep 64 KiB bursts, 12 probe rounds, four NUL
-//! throughput rounds, and a 100 ms idle window comparable to the old benchmark.
+//! Backend IDs: default=-1, dedicated=0, sharded=6.
+//! Keep 64 KiB bursts, 12 probe rounds, four NUL throughput rounds,
+//! and a 100 ms idle window comparable to the old benchmark.
 #[path = "pty_scale/metrics.rs"]
 mod metrics;
 #[path = "pty_scale/workload.rs"]
@@ -20,11 +20,12 @@ use terminal_engine::{
 };
 use workload::{Pending, Request};
 
-fn backend(name: &str) -> Result<(Backend, u32)> {
+fn backend(name: &str) -> Result<(Option<Backend>, i32)> {
     Ok(match name {
-        "dedicated" => (Backend::Dedicated, 0),
-        "sharded" => (Backend::Sharded, 6),
-        _ => return Err("expected dedicated or sharded".into()),
+        "default" => (None, -1),
+        "dedicated" => (Some(Backend::Dedicated), 0),
+        "sharded" => (Some(Backend::Sharded), 6),
+        _ => return Err("expected default, dedicated or sharded".into()),
     })
 }
 
@@ -64,10 +65,15 @@ fn scenario(
     Ok(())
 }
 
-fn benchmark(backend: Backend, backend_id: u32, count: usize, trim: bool) -> Result<Metrics> {
+fn benchmark(
+    backend: Option<Backend>,
+    backend_id: i32,
+    count: usize,
+    trim: bool,
+) -> Result<Metrics> {
     let executable = std::env::current_exe()?;
     let mut metrics = Metrics::default();
-    metrics.number("schema_version", 1);
+    metrics.number("schema_version", 2);
     metrics.number("backend", backend_id);
     metrics.number("sessions", count as f64);
     metrics.number("burst_bytes", workload::BURST as f64);
@@ -82,9 +88,11 @@ fn benchmark(backend: Backend, backend_id: u32, count: usize, trim: bool) -> Res
         let mut command = Command::new(&executable);
         command.arg("--child");
         let sent = Instant::now();
-        let id = transport::with_backend(backend, || {
-            scheduler.spawn_command(SessionOptions::default(), command)
-        })?;
+        let spawn = || scheduler.spawn_command(SessionOptions::default(), command);
+        let id = match backend {
+            Some(backend) => transport::with_backend(backend, spawn),
+            None => spawn(),
+        }?;
         ids.push(id);
         pending.insert(
             id,
@@ -130,38 +138,47 @@ fn benchmark(backend: Backend, backend_id: u32, count: usize, trim: bool) -> Res
         |_| Some(Request::Probe),
     )?;
     let busy_peers = usize::from(count > 1);
-    metrics.number("mixed_busy_peers", busy_peers as f64);
-    scenario(
-        &mut scheduler,
-        &mut ids,
-        &mut metrics,
-        "mixed",
-        12,
-        true,
-        |index| {
-            Some(if index < busy_peers {
-                Request::Nul
-            } else {
-                Request::Probe
-            })
-        },
-    )?;
-    let half = count / 2;
-    scenario(
-        &mut scheduler,
-        &mut ids,
-        &mut metrics,
-        "half_busy",
-        4,
-        true,
-        |index| {
-            Some(if index < half {
-                Request::Nul
-            } else {
-                Request::Probe
-            })
-        },
-    )?;
+    for (prefix, busy, bulk, rounds, windows) in [
+        ("mixed", busy_peers, Request::Nul, 12, 3),
+        ("half_busy", count / 2, Request::Nul, 4, 2),
+        ("printable_mixed", busy_peers, Request::Printable, 12, 3),
+        ("escape_mixed", busy_peers, Request::Escape, 12, 3),
+    ] {
+        let before = Usage::read()?;
+        let active = Instant::now();
+        let mut bytes = 0;
+        let mut busy_bytes = 0;
+        let mut busy_completions = 0;
+        let mut probes = Vec::with_capacity(rounds * (count - busy));
+        for _ in 0..windows {
+            let result = workload::mixed(&mut scheduler, &ids, busy, bulk, rounds / windows)?;
+            bytes += result.round.bytes;
+            busy_bytes += result.busy_bytes;
+            busy_completions += result.busy_completions;
+            probes.extend(result.round.probes);
+            // Exercise different shard placements without changing live owners.
+            ids.rotate_left(count.div_ceil(windows) % count);
+        }
+        let wall = active.elapsed();
+        metrics.usage(prefix, before, Usage::read()?, wall);
+        metrics.number(&format!("{prefix}_busy_peers"), busy as f64);
+        metrics.number(&format!("{prefix}_rounds"), rounds as f64);
+        metrics.number(&format!("{prefix}_windows"), windows as f64);
+        metrics.number(&format!("{prefix}_bytes"), bytes as f64);
+        metrics.number(
+            &format!("{prefix}_mib_s"),
+            bytes as f64 / 1_048_576.0 / wall.as_secs_f64(),
+        );
+        metrics.number(
+            &format!("{prefix}_probe_window_busy_bytes"),
+            busy_bytes as f64,
+        );
+        metrics.number(
+            &format!("{prefix}_busy_completions"),
+            busy_completions as f64,
+        );
+        metrics.latencies(prefix, &mut probes);
+    }
     scenario(
         &mut scheduler,
         &mut ids,
@@ -230,10 +247,10 @@ fn main() -> Result<()> {
         .transpose()?;
     if count == 0
         || args.next().is_some()
-        || limit.is_some_and(|n| !(1..=64).contains(&n) || backend != Backend::Sharded)
+        || limit.is_some_and(|n| !(1..=64).contains(&n) || backend == Some(Backend::Dedicated))
     {
         return Err(
-            "usage: pty_scale <dedicated|sharded> <positive count> [shards: 1..64 for sharded]"
+            "usage: pty_scale <default|dedicated|sharded> <positive count> [shards: 1..64 for default/sharded]"
                 .into(),
         );
     }

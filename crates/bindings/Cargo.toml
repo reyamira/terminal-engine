@@ -20,7 +20,7 @@ directory = ["device", "terminal-engine-remote/directory"]
 
 [dependencies]
 terminal-engine = { path = "../..", version = "=0.8.0", features = ["automation", "document"] }
-uniffi = { version = "0.30", default-features = false }
+uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
 thiserror = "2"
 serde_json = "1"
 terminal-engine-remote = { path = "../remote", version = "=0.8.0", optional = true }

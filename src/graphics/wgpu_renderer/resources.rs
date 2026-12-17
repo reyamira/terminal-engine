@@ -151,7 +151,7 @@ impl DeviceLossNotifier {
             .0
             .error
             .set(crate::Error::new(
-                crate::ErrorKind::Native,
+                crate::ErrorKind::DeviceLost,
                 format!("portable GPU device lost ({reason:?}): {}", message.into()),
             ))
             .is_ok()

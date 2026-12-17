@@ -423,3 +423,46 @@ fn durable_file_is_private_and_cannot_replace_files_or_follow_final_symlinks() {
     );
     assert_eq!(fs::read(path).unwrap(), original);
 }
+
+#[test]
+fn durability_policies_preserve_flush_stop_and_torn_tail_recovery() {
+    for durability in [
+        JournalDurability::EveryFrame,
+        JournalDurability::GroupCommit {
+            max_frames: 2,
+            max_bytes: 128,
+        },
+        JournalDurability::OnFlush,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("policy.journal");
+        let mut source = Session::replay(options()).unwrap();
+        let handle = source
+            .start_durable_recording(
+                &path,
+                JournalOptions {
+                    durability,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        source.feed(b"A").unwrap();
+        source.feed(b"B").unwrap();
+        handle.flush().unwrap();
+        let opened = read(&std::fs::read(&path).unwrap());
+        assert_eq!(opened.status, RecoveryStatus::Open);
+        let mut playback = Playback::new(opened.recording, options()).unwrap();
+        playback.seek(playback.duration()).unwrap();
+        assert_eq!(playback.session().read("screen", "plain").unwrap(), "AB");
+        source.feed(b"C").unwrap();
+        source.stop_stream().unwrap();
+        handle.check().unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(read(&bytes).status, RecoveryStatus::Complete);
+        let recovered = read(&bytes[..bytes.len() - 1]);
+        assert_eq!(recovered.status, RecoveryStatus::IncompleteTail);
+        let mut playback = Playback::new(recovered.recording, options()).unwrap();
+        playback.seek(playback.duration()).unwrap();
+        assert_eq!(playback.session().read("screen", "plain").unwrap(), "ABC");
+    }
+}

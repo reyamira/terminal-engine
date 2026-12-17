@@ -68,7 +68,7 @@ impl<S: HostedSessions> HostOwner<S> {
         let result = match result {
             Ok(Some(receipt)) => Ok(receipt),
             Ok(None) => return Err(invalid("encoded key exceeds MAX_INPUT")),
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(error),
         };
         let record = InputRecord {
             fingerprint,

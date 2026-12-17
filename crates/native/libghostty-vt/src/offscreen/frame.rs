@@ -1,7 +1,7 @@
 //! Exclusive texture leases, completion fences, and borrowed diagnostic pixels.
 
-use super::ffi::{NativePixels, gizmo_gpu_present_egl, gizmo_gpu_release};
-use super::{GpuEglContext, GpuRenderer, Result};
+use super::ffi::{NativePixels, gizmo_gpu_present_egl, gizmo_gpu_release, native_error};
+use super::{GpuEglContext, GpuError, GpuErrorKind, GpuRenderer, Result};
 use std::ffi::c_void;
 
 /// OpenGL texture metadata. Only the associated EGL share group can use it.
@@ -72,7 +72,7 @@ impl GpuFrame<'_> {
         } != 0
         {
             self.renderer.poisoned = true;
-            return Err("external EGL presentation failed".into());
+            return Err(native_error("external EGL presentation failed"));
         }
         self.consumed = true;
         Ok(())
@@ -90,7 +90,9 @@ impl GpuFrame<'_> {
         if unsafe { gizmo_gpu_release(self.renderer.raw()?, self.completion) } != 0 {
             self.renderer.orphaned_completion = Some(self.completion);
             self.renderer.poisoned = true;
-            return Err("GPU lease release failed; recover or close before reuse".into());
+            return Err(native_error(
+                "GPU lease release failed; recover or close before reuse",
+            ));
         }
         Ok(())
     }
@@ -115,7 +117,10 @@ pub struct GpuPixels<'a> {
 }
 pub(super) unsafe fn pixels<'a>(out: NativePixels) -> Result<GpuPixels<'a>> {
     if out.data.is_null() || out.len != out.width as usize * out.height as usize * 4 {
-        return Err("invalid native pixel dimensions".into());
+        return Err(GpuError::new(
+            GpuErrorKind::InvalidData,
+            "invalid native pixel dimensions",
+        ));
     }
     // SAFETY: Only callers owning an exclusive renderer/host borrow invoke this.
     Ok(GpuPixels {

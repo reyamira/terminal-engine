@@ -18,6 +18,11 @@ use tokio::time::timeout;
 // Local apps can receive the same versioned continuations as remote clients.
 const LOCAL: &[u8] = b"terminal-engine/control/2";
 const TYPED_LOCAL: &[u8] = b"terminal-engine/control/2/errors/1";
+const ENGINE_LOCAL: &[u8] = b"terminal-engine/control/2/errors/2";
+
+pub(super) fn engine_errors(conn: &Connection) -> bool {
+    conn.alpn() == ENGINE_LOCAL
+}
 const DEADLINE: Duration = Duration::from_secs(15);
 const PART: usize = 256 * 1024;
 const MAX_REPLY: usize = crate::MAX_FRAME + PART;
@@ -62,10 +67,13 @@ enum Part {
     Invalid(String),
     Disconnected(String),
     Io(String),
+    // Appended only after ENGINE_LOCAL negotiation.
+    Engine(crate::EngineFailure),
 }
 
 impl Part {
-    fn failure(error: Error, typed: bool) -> Self {
+    fn failure(error: Error, alpn: &[u8]) -> Self {
+        let typed = alpn == TYPED_LOCAL || alpn == ENGINE_LOCAL;
         match error {
             Error::Denied => Self::Denied,
             Error::Busy => Self::Busy,
@@ -73,6 +81,7 @@ impl Part {
             Error::Invalid(message) if typed => Self::Invalid(message),
             Error::Disconnected(message) if typed => Self::Disconnected(message),
             Error::Io(error) if typed => Self::Io(error.to_string()),
+            Error::Engine(error) if alpn == ENGINE_LOCAL => Self::Engine(error.into()),
             // Legacy clients keep their original Failure text. Remote strings
             // are never parsed as typed errors, even on the new protocol.
             other => Self::Failure(other.to_string()),
@@ -133,7 +142,11 @@ pub(super) async fn loopback(key: SecretKey) -> Result<Endpoint> {
         .clear_address_lookup()
         .portmapper_config(PortmapperConfig::Disabled)
         .net_report_config(NetReportConfig::minimal())
-        .alpns(vec![TYPED_LOCAL.to_vec(), LOCAL.to_vec()])
+        .alpns(vec![
+            ENGINE_LOCAL.to_vec(),
+            TYPED_LOCAL.to_vec(),
+            LOCAL.to_vec(),
+        ])
         .bind()
         .await
         .map_err(lost)
@@ -193,10 +206,7 @@ impl DeviceClient {
     }
 
     pub(super) async fn register(&self, sessions: Vec<SessionId>) -> Result<Connection> {
-        let conn = timeout(DEADLINE, self.endpoint.connect(self.local_addr(), LOCAL))
-            .await
-            .map_err(lost)?
-            .map_err(lost)?;
+        let conn = self.connect_local().await?;
         let rpc = irpc::Client::<LocalProtocol>::boxed(conn.clone());
         if !timeout(DEADLINE, rpc.rpc(Publish(sessions)))
             .await
@@ -207,6 +217,21 @@ impl DeviceClient {
             return Err(Error::Denied);
         }
         Ok(conn)
+    }
+
+    async fn connect_local(&self) -> Result<Connection> {
+        let options =
+            ConnectOptions::new().with_additional_alpns(vec![TYPED_LOCAL.to_vec(), LOCAL.to_vec()]);
+        timeout(DEADLINE, async {
+            self.endpoint
+                .connect_with_opts(self.local_addr(), ENGINE_LOCAL, options)
+                .await
+                .map_err(lost)?
+                .await
+                .map_err(lost)
+        })
+        .await
+        .map_err(lost)?
     }
 
     /// Calls are never replayed. A watch may remain pending until a change or revocation.
@@ -227,17 +252,7 @@ impl DeviceClient {
         command: Control,
         reply_deadline: Duration,
     ) -> Result<T> {
-        let options = ConnectOptions::new().with_additional_alpns(vec![LOCAL.to_vec()]);
-        let conn = timeout(DEADLINE, async {
-            self.endpoint
-                .connect_with_opts(self.local_addr(), TYPED_LOCAL, options)
-                .await
-                .map_err(lost)?
-                .await
-                .map_err(lost)
-        })
-        .await
-        .map_err(lost)??;
+        let conn = self.connect_local().await?;
         let _exchange = LocalExchange(conn.clone());
         let rpc = irpc::Client::<LocalProtocol>::boxed(conn);
         let watch = match &command {
@@ -306,6 +321,7 @@ impl DeviceClient {
                     Part::Denied => return Err(Error::Denied),
                     Part::Busy => return Err(Error::Busy),
                     Part::Uncertain(e) => return Err(Error::Uncertain(e)),
+                    Part::Engine(failure) => return Err(failure.into_error()),
                     Part::Data(data) | Part::End(data) => data,
                 };
                 if bytes.len() + data.len() > MAX_REPLY {
@@ -352,7 +368,6 @@ pub(super) async fn local(
     data: &std::sync::Arc<Semaphore>,
 ) {
     let peer = conn.remote_id();
-    let typed = conn.alpn() == TYPED_LOCAL;
     let Ok(Ok(Some(message))) = timeout(DEADLINE, read_request::<LocalProtocol>(&conn)).await
     else {
         return;
@@ -450,8 +465,8 @@ pub(super) async fn local(
                 }
                 Part::End(chunks.remainder().to_vec())
             }
-            Ok(_) => Part::failure(invalid("reply exceeds device limit"), typed),
-            Err(error) => Part::failure(error, typed),
+            Ok(_) => Part::failure(invalid("reply exceeds device limit"), conn.alpn()),
+            Err(error) => Part::failure(error, conn.alpn()),
         };
         let _ = tx.send(last).await;
         drop(tx);

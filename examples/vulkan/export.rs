@@ -8,11 +8,13 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-use terminal_engine::dmabuf::{Result, native::ExportPool, sync_file::SyncFile, vulkan};
+use terminal_engine::dmabuf::{native::ExportPool, sync_file::SyncFile, vulkan};
 use terminal_engine::{
     Session, SessionOptions,
     wgpu_renderer::{GpuResources, RenderOptions},
 };
+
+type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 
 fn finish_diagnostics(device: &wgpu::Device) -> Result<()> {
     device.poll(wgpu::PollType::Wait {

@@ -7,7 +7,7 @@ Usage: package-python.sh [VERIFICATION_OPTIONS] [GENERATOR_OPTIONS...]
 Generate bindings, build a platform wheel, and verify its installed local PTY API
 in a temporary environment outside the checkout. No publishing occurs.
 Generator options include --remote, --device, --directory, --features, --profile,
---out-dir, and --library. Requires Python 3.10+, build, setuptools>=77, wheel>=0.45,
+--out-dir, and --library. Requires Python 3.11+, build, setuptools>=77, wheel>=0.45,
 and venv with ensurepip. Use PYTHON to select a prepared build environment.
 --remote-proof runs the real direct-host remote_python fixture with the installed
 remote wheel. Pass its release executable, built with the remote feature.

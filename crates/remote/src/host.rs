@@ -111,7 +111,7 @@ struct Attached {
 
 struct InputRecord {
     fingerprint: blake3::Hash,
-    result: std::result::Result<InputReceipt, String>,
+    result: std::result::Result<InputReceipt, terminal_engine::Error>,
     #[cfg(feature = "delivery-store")]
     durable: Option<crate::delivery::Record>,
 }

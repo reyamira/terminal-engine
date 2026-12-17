@@ -117,6 +117,13 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
             (Error::Denied, "denied"),
             (Error::Uncertain("input was sent".into()), "uncertain"),
             (Error::Remote(spoofed.clone()), "remote"),
+            (
+                Error::Engine(terminal_engine::Error::new(
+                    terminal_engine::ErrorKind::Io(std::io::ErrorKind::NotConnected),
+                    spoofed.clone(),
+                )),
+                "engine",
+            ),
         ] {
             let call = client.call(Control::Hosts);
             let answer = async {
@@ -126,8 +133,12 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
                 else {
                     panic!("expected management request");
                 };
-                assert_eq!(conn.alpn(), TYPED_LOCAL);
-                message.tx.send(Part::failure(error, true)).await.unwrap();
+                assert_eq!(conn.alpn(), ENGINE_LOCAL);
+                message
+                    .tx
+                    .send(Part::failure(error, conn.alpn()))
+                    .await
+                    .unwrap();
                 conn.closed().await;
             };
             let (result, ()) = tokio::join!(call, answer);
@@ -138,6 +149,13 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
                 | ("denied", Err(Error::Denied))
                 | ("uncertain", Err(Error::Uncertain(_))) => {}
                 ("remote", Err(Error::Remote(message))) => assert_eq!(message, spoofed),
+                ("engine", Err(Error::Engine(error))) => {
+                    assert_eq!(
+                        error.kind(),
+                        terminal_engine::ErrorKind::Io(std::io::ErrorKind::NotConnected)
+                    );
+                    assert_eq!(error.to_string(), spoofed);
+                }
                 (_, other) => panic!("lost {kind} error classification: {other:?}"),
             }
         }
@@ -169,7 +187,7 @@ async fn legacy_local_failures_stay_remote_and_never_replay() {
             };
             message
                 .tx
-                .send(Part::failure(Error::Remote(spoofed.into()), false))
+                .send(Part::failure(Error::Remote(spoofed.into()), conn.alpn()))
                 .await
                 .unwrap();
             conn.closed().await;
@@ -178,9 +196,19 @@ async fn legacy_local_failures_stay_remote_and_never_replay() {
         assert!(matches!(result, Err(Error::Remote(message)) if message == spoofed));
         // A new daemon also keeps the old client's error representation.
         assert!(matches!(
-            Part::failure(Error::Disconnected("offline".into()), false),
+            Part::failure(Error::Disconnected("offline".into()), LOCAL),
             Part::Failure(_)
         ));
+        for alpn in [LOCAL, TYPED_LOCAL] {
+            assert!(matches!(
+                Part::failure(
+                    terminal_engine::Error::new(terminal_engine::ErrorKind::Rejected, "rejected")
+                        .into(),
+                    alpn
+                ),
+                Part::Failure(_)
+            ));
+        }
         client.close().await;
         server.close().await;
     })

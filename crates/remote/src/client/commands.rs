@@ -111,7 +111,10 @@ impl Client {
             .await;
         match result {
             Ok(response) => {
-                if matches!(response, Response::Failure(_) | Response::Uncertain(_)) {
+                if matches!(
+                    response,
+                    Response::Failure(_) | Response::Uncertain(_) | Response::EngineFailure(_)
+                ) {
                     exchange.complete();
                     self.record_response(previous, request, &response);
                     return response_result(response);
@@ -184,7 +187,10 @@ impl Client {
         };
         match self.until_closed(work).await {
             Ok(response) => {
-                if matches!(response, Response::Failure(_) | Response::Uncertain(_)) {
+                if matches!(
+                    response,
+                    Response::Failure(_) | Response::Uncertain(_) | Response::EngineFailure(_)
+                ) {
                     if let Some(guard) = &mut exchange {
                         guard.complete();
                     }
@@ -239,7 +245,7 @@ impl Client {
             if let Some(input) = &mut evidence.input {
                 input.state = match response {
                     Response::Input(crate::InputStatus::Accepted { .. }) => DeliveryState::Accepted,
-                    Response::Failure(_) => DeliveryState::Rejected,
+                    Response::Failure(_) | Response::EngineFailure(_) => DeliveryState::Rejected,
                     _ => DeliveryState::Uncertain,
                 };
             }
@@ -268,6 +274,7 @@ pub(super) fn response_result(response: Response) -> Result<Response> {
     match response {
         Response::Failure(message) => Err(Error::Remote(message)),
         Response::Uncertain(message) => Err(Error::Uncertain(message)),
+        Response::EngineFailure(failure) => Err(failure.into_error()),
         other => Ok(other),
     }
 }

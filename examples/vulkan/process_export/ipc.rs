@@ -1,3 +1,4 @@
+use crate::Result;
 use std::{
     io::{Read, Write},
     os::{
@@ -7,10 +8,7 @@ use std::{
     process::{Child, Command},
     time::Duration,
 };
-use terminal_engine::dmabuf::{
-    Result,
-    transport::{Channel, Limits, wait_readable},
-};
+use terminal_engine::dmabuf::transport::{Channel, Limits, wait_readable};
 pub const LIMIT: Duration = Duration::from_secs(5);
 pub fn limits(width: u32, height: u32) -> Limits {
     Limits {

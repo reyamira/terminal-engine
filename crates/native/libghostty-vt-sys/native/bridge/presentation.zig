@@ -87,7 +87,7 @@ export fn gizmo_gpu_host_new(self: *producer.Context, out: *?*Host) u32 {
     egl.requireDevice(self.device) catch |err| return egl.failure(err);
     if (self.resources_released) return egl.failure(error.CleanupPending);
     if (self.poisoned) return egl.failure(error.Poisoned);
-    const host = alloc.create(Host) catch return 1;
+    const host = alloc.create(Host) catch return egl.failure(error.OutOfMemory);
     host.device = self.device;
     host.source_identity = self.identity;
     host.pixels = &.{};

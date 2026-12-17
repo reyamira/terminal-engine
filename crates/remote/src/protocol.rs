@@ -29,6 +29,7 @@ impl Capabilities {
             "semantic_snapshot",
             "semantic_subscription",
             "collaboration",
+            "engine_errors",
             "controlled_attachments",
         ]
         .into_iter()
@@ -65,6 +66,7 @@ impl NegotiatedProtocol {
                 capabilities.operations.remove("semantic_subscription");
                 capabilities.operations.remove("collaboration");
                 capabilities.operations.remove("controlled_attachments");
+                capabilities.operations.remove("engine_errors");
                 capabilities
             },
         }
@@ -110,6 +112,9 @@ impl NegotiatedProtocol {
 pub(crate) struct Negotiation {
     pub minimum: u16,
     pub maximum: u16,
+    /// Both peers must opt in before sending appended engine-error response tags.
+    #[serde(default)]
+    pub engine_errors: bool,
 }
 
 impl Negotiation {
@@ -117,10 +122,14 @@ impl Negotiation {
         Self {
             minimum: PROTOCOL_VERSION,
             maximum: PROTOCOL_VERSION,
+            engine_errors: true,
         }
     }
 
-    pub(crate) fn select(&self, capabilities: Capabilities) -> crate::Result<NegotiatedProtocol> {
+    pub(crate) fn select(
+        &self,
+        mut capabilities: Capabilities,
+    ) -> crate::Result<NegotiatedProtocol> {
         if self.minimum > self.maximum
             || self.minimum > PROTOCOL_VERSION
             || self.maximum < PROTOCOL_VERSION
@@ -128,6 +137,9 @@ impl Negotiation {
             return Err(crate::Error::Invalid(
                 "incompatible remote protocol; upgrade the older peer".into(),
             ));
+        }
+        if !self.engine_errors {
+            capabilities.operations.remove("engine_errors");
         }
         Ok(NegotiatedProtocol {
             version: PROTOCOL_VERSION,
@@ -172,6 +184,7 @@ impl Access {
 // published order and append new variants; JSON names do not pin these tags.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum Request {
     List,
     Attach {
@@ -275,6 +288,7 @@ impl Request {
 // Keep published Postcard identifiers stable, as for Request above.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Response {
     Sessions(Vec<SessionId>),
     Attached(SessionId),
@@ -306,6 +320,8 @@ pub enum Response {
     },
     SemanticUpdate(SemanticUpdate),
     Collaboration(crate::collaboration::Snapshot),
+    /// Sent only when both peers negotiated `engine_errors`.
+    EngineFailure(crate::EngineFailure),
 }
 
 /// Semantic revisions are independent of output, frame and signal revisions.

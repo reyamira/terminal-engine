@@ -89,7 +89,7 @@ impl GpuHost {
         } != 0
         {
             frame.renderer.poisoned = true;
-            return Err("shared EGL texture consumption failed".into());
+            return Err(native_error("shared EGL texture consumption failed"));
         }
         frame.consumed = true;
         self.presentations += 1;
@@ -108,7 +108,7 @@ impl GpuHost {
         let mut out = NativePixels::default();
         // SAFETY: Pixel storage belongs to the exclusively borrowed host.
         if unsafe { gizmo_gpu_host_readback(self.raw()?, &mut out) } != 0 {
-            return Err("consumer diagnostic readback failed".into());
+            return Err(native_error("consumer diagnostic readback failed"));
         }
         self.readbacks += 1;
         // SAFETY: Returned storage remains owned by this exclusive host borrow.
@@ -142,7 +142,7 @@ impl GpuRenderer {
         let mut out = std::ptr::null_mut();
         // SAFETY: The native host retains its shared device independently.
         if unsafe { gizmo_gpu_host_new(self.raw()?, &mut out) } != 0 {
-            return Err("cannot create shared EGL consumer context".into());
+            return Err(native_error("cannot create shared EGL consumer context"));
         }
         Ok(GpuHost {
             context: NonNull::new(out),

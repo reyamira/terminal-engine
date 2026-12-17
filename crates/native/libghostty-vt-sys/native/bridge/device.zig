@@ -171,11 +171,26 @@ pub const Current = struct {
     }
 };
 pub threadlocal var last_error: [:0]const u8 = "none";
+pub threadlocal var last_error_kind: u32 = 0;
+export fn gizmo_gpu_error_kind() u32 {
+    return last_error_kind;
+}
 export fn gizmo_gpu_error() [*:0]const u8 {
     return last_error.ptr;
 }
 pub fn failure(err: anyerror) u32 {
     last_error = @errorName(err);
+    last_error_kind = switch (err) {
+        error.ContextLost, error.DeviceGroupLost, error.ReplacementHostRequired => 1,
+        error.Poisoned, error.CleanupPending, error.FenceFailed => 2,
+        error.OutOfMemory, error.BadAlloc => 3,
+        error.NonuniformDpiUnsupported, error.FontNotFound => 4,
+        error.InvalidSize, error.InvalidFontSize, error.InvalidDpi, error.InvalidColor, error.InvalidAppearance, error.NullDisplay, error.NullTerminal, error.NullSnapshot, error.IncompatibleHost, error.IncompatibleHostContext => 5,
+        error.DpiNotRepresentable, error.FontSizeNotRepresentable, error.RenderSizeExceedsDeviceLimits, error.Overflow => 6,
+        error.NoFrame => 7,
+        error.IncompatibleDeviceGeneration, error.IncompatibleFrame, error.WrongSearchTerminal => 8,
+        else => 0,
+    };
     std.log.err("Ghostty GPU adapter: {s}", .{@errorName(err)});
     return 1;
 }

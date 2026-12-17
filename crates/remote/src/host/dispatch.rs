@@ -409,7 +409,7 @@ impl<S: HostedSessions> HostOwner<S> {
         let receipt = *record
             .result
             .as_ref()
-            .map_err(|message| Error::Uncertain(message.clone()))?;
+            .map_err(|error| Error::Engine(error.clone()))?;
         let delivery = self
             .scheduler
             .session(session)

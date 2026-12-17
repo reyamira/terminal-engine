@@ -47,7 +47,9 @@ dist = distribution('terminal-engine-bindings')
 files = {str(file) for file in dist.files}
 for suffix in ('LICENSE-MIT', 'LICENSE-APACHE', 'notices/native/NOTICE',
                'notices/resources/GHOSTTY-MIT.txt', 'notices/REDISTRIBUTION.txt',
-               'notices/license-inventory.json'):
+               'notices/license-inventory.json', 'notices/uniffi/MPL-2.0',
+               'notices/uniffi/NOTICE', 'notices/uniffi/upstream.crate',
+               'notices/uniffi/uniffi-bulk.patch'):
     assert any(file.endswith('.dist-info/licenses/' + suffix) for file in files), suffix
 print(json.dumps({'installed_package': str(root), **info}))
 """
@@ -107,7 +109,9 @@ def main():
             parser.error("Native library does not match its build input digest")
         for suffix in ("LICENSE-MIT", "LICENSE-APACHE", "notices/native/NOTICE",
                        "notices/resources/GHOSTTY-MIT.txt", "notices/REDISTRIBUTION.txt",
-                       "notices/license-inventory.json"):
+                       "notices/license-inventory.json", "notices/uniffi/MPL-2.0",
+                       "notices/uniffi/NOTICE", "notices/uniffi/upstream.crate",
+                       "notices/uniffi/uniffi-bulk.patch"):
             if dist_info + "/licenses/" + suffix not in names:
                 parser.error("Missing redistribution notice: " + suffix)
         record_path = dist_info + "/RECORD"
@@ -162,6 +166,13 @@ def main():
             environment,
         )
         run([str(python), "-I", "-c", INSTALLED_CHECK], directory, environment)
+        bulk_proof = directory / "bulk-buffer-proof.py"
+        shutil.copyfile(Path(__file__).with_name("bulk-buffer-proof.py"), bulk_proof)
+        run(
+            [str(python), "-I", str(bulk_proof)],
+            directory,
+            environment,
+        )
         run(
             [str(python), "-I", "-m", "terminal_engine_bindings.example", "local"],
             directory,

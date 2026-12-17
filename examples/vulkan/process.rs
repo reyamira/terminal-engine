@@ -9,7 +9,6 @@ use diagnostic::Snapshot;
 use process_export::ipc::{LIMIT, Running, finish, limits, read_u64, write_u64};
 use std::{io::Write, os::fd::AsFd, path::Path, time::Instant};
 use terminal_engine::dmabuf::{
-    Result,
     native::{ConsumerFrame, ExportPool},
     transport::{Channel, Consumer, Producer},
     vulkan,
@@ -18,6 +17,8 @@ use terminal_engine::{
     Session, SessionOptions,
     wgpu_renderer::{GpuResources, RenderOptions},
 };
+
+type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);

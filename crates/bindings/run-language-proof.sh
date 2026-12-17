@@ -6,7 +6,7 @@ usage() {
 Usage: run-language-proof.sh python|swift|kotlin [GENERATOR_OPTIONS...]
 Run packaged native clients against a real local PTY. --remote also runs a private
 direct-host integration with typed input, receipts, semantic watches and permissions.
-Swift requires swift and swiftc. Kotlin requires kotlinc, java, jar, and JNA_JAR.
+Swift requires swift. Kotlin requires kotlinc, java, and JNA_JAR.
 No dependency is downloaded. Proofs require /bin/sh and POSIX PTYs.
 GENERATOR_OPTIONS include --library FILE, --out-dir DIR, and --profile debug|release.
 --remote passes through to generation and requires Cargo to build the host fixture.
@@ -20,11 +20,10 @@ esac
 require() { command -v "$1" >/dev/null || { echo "Missing required tool: $1" >&2; exit 2; }; }
 case "$language" in
     python) require python3 ;;
-    swift) require swift; require swiftc ;;
+    swift) require swift ;;
     kotlin)
         require kotlinc
         require java
-        require jar
         [[ -f "${JNA_JAR:-}" ]] || { echo "Set JNA_JAR to an existing JNA runtime jar required by UniFFI Kotlin." >&2; exit 2; }
         [[ "$JNA_JAR" == /* ]] || export JNA_JAR="$PWD/$JNA_JAR"
         ;;
@@ -46,7 +45,7 @@ run_remote() {
     if [[ -z "${GHOSTTY_ZIG_SYSTEM_DIR:-}" && -d "$workspace/target/sources/deps" ]]; then
         export GHOSTTY_ZIG_SYSTEM_DIR="$workspace/target/sources/deps"
     fi
-    cargo build --release --manifest-path "$binding_root/Cargo.toml" --features remote,bindgen --example remote_python
+    cargo build --locked --release --manifest-path "$binding_root/Cargo.toml" --features remote,bindgen --example remote_python
     # Do not inherit Cargo's loader paths into the foreign client.
     "$CARGO_TARGET_DIR/release/examples/remote_python" "$@"
 }

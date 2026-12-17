@@ -1,3 +1,4 @@
+use super::JournalDurability;
 use std::{
     io::{self, Write},
     sync::{
@@ -43,6 +44,7 @@ impl JournalFileWriter {
         writer: W,
         max_pending_frames: usize,
         max_pending_bytes: usize,
+        durability: JournalDurability,
         sync: fn(&mut W) -> io::Result<()>,
     ) -> io::Result<Self> {
         if max_pending_frames == 0 || max_pending_bytes == 0 {
@@ -51,13 +53,23 @@ impl JournalFileWriter {
                 "journal queue limits must be nonzero",
             ));
         }
+        if matches!(
+            durability,
+            JournalDurability::GroupCommit { max_frames: 0, .. }
+                | JournalDurability::GroupCommit { max_bytes: 0, .. }
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal group limits must be nonzero",
+            ));
+        }
         let (sender, receiver) = mpsc::sync_channel(max_pending_frames);
         let status = Arc::new(Mutex::new(Status::default()));
         let worker_status = status.clone();
         thread::Builder::new()
             .name("terminal-journal".into())
             .spawn(move || {
-                run(writer, receiver, worker_status, sync);
+                run(writer, receiver, worker_status, durability, sync);
             })?;
         Ok(Self {
             sender,
@@ -143,19 +155,58 @@ fn run<W: Write>(
     mut writer: W,
     receiver: Receiver<Message>,
     status: Arc<Mutex<Status>>,
+    durability: JournalDurability,
     sync: fn(&mut W) -> io::Result<()>,
 ) {
     let mut failed_io = false;
-    for message in receiver {
+    let mut deferred = None;
+    while let Some(message) = deferred.take().or_else(|| receiver.recv().ok()) {
         match message {
-            Message::Frame(bytes) => {
-                if !failed_io {
-                    if let Err(error) = writer.write_all(&bytes).and_then(|()| sync(&mut writer)) {
+            Message::Frame(mut bytes) => {
+                let mut group_frames = 0;
+                let mut group_bytes = 0;
+                loop {
+                    group_frames += 1;
+                    group_bytes += bytes.len();
+                    if !failed_io {
+                        if let Err(error) = writer.write_all(&bytes) {
+                            status.lock().unwrap().fail(&error);
+                            failed_io = true;
+                        }
+                    }
+                    // Release each frame before receiving another; grouping never
+                    // copies payloads or retains a second buffer of encoded data.
+                    drop(bytes);
+                    let JournalDurability::GroupCommit {
+                        max_frames,
+                        max_bytes,
+                    } = durability
+                    else {
+                        break;
+                    };
+                    if failed_io || group_frames >= max_frames || group_bytes >= max_bytes {
+                        break;
+                    }
+                    match receiver.try_recv() {
+                        Ok(Message::Frame(next))
+                            if next.len() <= max_bytes.saturating_sub(group_bytes) =>
+                        {
+                            bytes = next;
+                        }
+                        Ok(next) => {
+                            deferred = Some(next);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if !failed_io && durability != JournalDurability::OnFlush {
+                    if let Err(error) = sync(&mut writer) {
                         status.lock().unwrap().fail(&error);
                         failed_io = true;
                     }
                 }
-                status.lock().unwrap().pending_bytes -= bytes.len();
+                status.lock().unwrap().pending_bytes -= group_bytes;
             }
             Message::Flush(reply) => {
                 if let Err(error) = sync(&mut writer) {
@@ -175,6 +226,142 @@ fn run<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Trace {
+        bytes: Vec<u8>,
+        synced: Arc<Mutex<Vec<Vec<u8>>>>,
+        fail_sync: bool,
+    }
+    impl Write for Trace {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.synced.lock().unwrap().push(self.bytes.clone());
+            if self.fail_sync {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+    }
+    #[test]
+    fn policies_bound_groups_and_preserve_flush_and_disconnect_barriers() {
+        for (durability, expected) in [
+            (
+                JournalDurability::EveryFrame,
+                vec![
+                    "a",
+                    "ab",
+                    "abcc",
+                    "abccdddd",
+                    "abccdddd",
+                    "abccdddde",
+                    "abccdddde",
+                ],
+            ),
+            (
+                JournalDurability::GroupCommit {
+                    max_frames: 2,
+                    max_bytes: 64,
+                },
+                vec!["ab", "abccdddd", "abccdddd", "abccdddde", "abccdddde"],
+            ),
+            (
+                JournalDurability::GroupCommit {
+                    max_frames: 64,
+                    max_bytes: 3,
+                },
+                vec![
+                    "ab",
+                    "abcc",
+                    "abccdddd",
+                    "abccdddd",
+                    "abccdddde",
+                    "abccdddde",
+                ],
+            ),
+            (JournalDurability::OnFlush, vec!["abccdddd", "abccdddde"]),
+        ] {
+            let (sender, receiver) = mpsc::channel();
+            for bytes in [b"a".as_slice(), b"b", b"cc", b"dddd"] {
+                sender.send(Message::Frame(bytes.to_vec())).unwrap();
+            }
+            let (reply, flushed) = mpsc::channel();
+            sender.send(Message::Flush(reply)).unwrap();
+            sender.send(Message::Frame(b"e".to_vec())).unwrap();
+            drop(sender);
+            let status = Arc::new(Mutex::new(Status {
+                pending_bytes: 9,
+                failure: None,
+            }));
+            let synced = Arc::new(Mutex::new(Vec::new()));
+            run(
+                Trace {
+                    bytes: Vec::new(),
+                    synced: synced.clone(),
+                    fail_sync: false,
+                },
+                receiver,
+                status.clone(),
+                durability,
+                Write::flush,
+            );
+            flushed.recv().unwrap().unwrap();
+            assert_eq!(
+                *synced.lock().unwrap(),
+                expected
+                    .iter()
+                    .map(|value| value.as_bytes().to_vec())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(status.lock().unwrap().pending_bytes, 0);
+        }
+    }
+    #[test]
+    fn synchronization_failure_is_sticky_and_never_writes_past_the_failed_barrier() {
+        for durability in [
+            JournalDurability::EveryFrame,
+            JournalDurability::GroupCommit {
+                max_frames: 64,
+                max_bytes: 1024,
+            },
+            JournalDurability::OnFlush,
+        ] {
+            let (sender, receiver) = mpsc::channel();
+            let mut replies = Vec::new();
+            for byte in [b'a', b'b'] {
+                sender.send(Message::Frame(vec![byte])).unwrap();
+                let (reply, flushed) = mpsc::channel();
+                sender.send(Message::Flush(reply)).unwrap();
+                replies.push(flushed);
+            }
+            drop(sender);
+            let status = Arc::new(Mutex::new(Status {
+                pending_bytes: 2,
+                failure: None,
+            }));
+            let synced = Arc::new(Mutex::new(Vec::new()));
+            run(
+                Trace {
+                    bytes: Vec::new(),
+                    synced: synced.clone(),
+                    fail_sync: true,
+                },
+                receiver,
+                status.clone(),
+                durability,
+                Write::flush,
+            );
+            for reply in replies {
+                assert_eq!(
+                    reply.recv().unwrap().unwrap_err().kind(),
+                    io::ErrorKind::StorageFull
+                );
+            }
+            assert!(synced.lock().unwrap().iter().all(|bytes| bytes == b"a"));
+            assert_eq!(status.lock().unwrap().pending_bytes, 0);
+        }
+    }
     struct Blocked {
         entered: mpsc::Sender<()>,
         release: Receiver<()>,
@@ -197,7 +384,68 @@ mod tests {
     }
     #[test]
     fn queue_retention_is_nonblocking_sticky_and_flush_drains_the_accepted_prefix() {
-        for byte_limit in [true, false] {
+        for durability in [
+            JournalDurability::EveryFrame,
+            JournalDurability::GroupCommit {
+                max_frames: 64,
+                max_bytes: 1024,
+            },
+            JournalDurability::OnFlush,
+        ] {
+            for byte_limit in [true, false] {
+                let (entered, ready) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let bytes = Arc::new(Mutex::new(Vec::new()));
+                let mut queue = JournalFileWriter::spawn(
+                    Blocked {
+                        entered,
+                        release: resume,
+                        bytes: bytes.clone(),
+                        fail: false,
+                    },
+                    1,
+                    if byte_limit { 1 } else { 32 },
+                    durability,
+                    Write::flush,
+                )
+                .unwrap();
+                queue.enqueue(&mut b"a".to_vec()).unwrap();
+                ready.recv().unwrap();
+                if !byte_limit {
+                    queue.enqueue(&mut b"b".to_vec()).unwrap();
+                }
+                assert_eq!(
+                    queue.enqueue(&mut b"c".to_vec()).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert_eq!(queue.check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                release.send(()).unwrap();
+                if !byte_limit {
+                    ready.recv().unwrap();
+                    release.send(()).unwrap();
+                }
+                assert_eq!(queue.flush().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                assert_eq!(
+                    &*bytes.lock().unwrap(),
+                    if byte_limit {
+                        b"a".as_slice()
+                    } else {
+                        b"ab".as_slice()
+                    }
+                );
+            }
+        }
+    }
+    #[test]
+    fn worker_write_failure_reaches_explicit_flush_without_retry() {
+        for durability in [
+            JournalDurability::EveryFrame,
+            JournalDurability::GroupCommit {
+                max_frames: 64,
+                max_bytes: 1024,
+            },
+            JournalDurability::OnFlush,
+        ] {
             let (entered, ready) = mpsc::channel();
             let (release, resume) = mpsc::channel();
             let bytes = Arc::new(Mutex::new(Vec::new()));
@@ -206,67 +454,26 @@ mod tests {
                     entered,
                     release: resume,
                     bytes: bytes.clone(),
-                    fail: false,
+                    fail: true,
                 },
-                1,
-                if byte_limit { 1 } else { 32 },
+                2,
+                32,
+                durability,
                 Write::flush,
             )
             .unwrap();
-            queue.enqueue(&mut b"a".to_vec()).unwrap();
+            queue.enqueue(&mut b"lost".to_vec()).unwrap();
             ready.recv().unwrap();
-            if !byte_limit {
-                queue.enqueue(&mut b"b".to_vec()).unwrap();
-            }
-            assert_eq!(
-                queue.enqueue(&mut b"c".to_vec()).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-            assert_eq!(queue.check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
             release.send(()).unwrap();
-            if !byte_limit {
-                ready.recv().unwrap();
-                release.send(()).unwrap();
-            }
-            assert_eq!(queue.flush().unwrap_err().kind(), io::ErrorKind::WouldBlock);
             assert_eq!(
-                &*bytes.lock().unwrap(),
-                if byte_limit {
-                    b"a".as_slice()
-                } else {
-                    b"ab".as_slice()
-                }
+                queue.flush().unwrap_err().kind(),
+                io::ErrorKind::StorageFull
             );
+            assert_eq!(
+                queue.enqueue(&mut b"retry".to_vec()).unwrap_err().kind(),
+                io::ErrorKind::StorageFull
+            );
+            assert!(bytes.lock().unwrap().is_empty());
         }
-    }
-    #[test]
-    fn worker_write_failure_reaches_explicit_flush_without_retry() {
-        let (entered, ready) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let mut queue = JournalFileWriter::spawn(
-            Blocked {
-                entered,
-                release: resume,
-                bytes: bytes.clone(),
-                fail: true,
-            },
-            2,
-            32,
-            Write::flush,
-        )
-        .unwrap();
-        queue.enqueue(&mut b"lost".to_vec()).unwrap();
-        ready.recv().unwrap();
-        release.send(()).unwrap();
-        assert_eq!(
-            queue.flush().unwrap_err().kind(),
-            io::ErrorKind::StorageFull
-        );
-        assert_eq!(
-            queue.enqueue(&mut b"retry".to_vec()).unwrap_err().kind(),
-            io::ErrorKind::StorageFull
-        );
-        assert!(bytes.lock().unwrap().is_empty());
     }
 }

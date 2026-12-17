@@ -8,8 +8,8 @@ use super::ffi::{
     gizmo_gpu_search, gizmo_gpu_stats, native_error,
 };
 use super::{
-    GpuAppearance, GpuDeviceState, GpuEglContext, GpuFontOptions, GpuFrame, GpuFrameInfo,
-    GpuPixels, Result, frame::pixels,
+    GpuAppearance, GpuDeviceState, GpuEglContext, GpuError, GpuErrorKind, GpuFontOptions, GpuFrame,
+    GpuFrameInfo, GpuPixels, Result, frame::pixels,
 };
 use crate::{Terminal, render::RenderState};
 use std::{
@@ -157,7 +157,10 @@ impl GpuRenderer {
         group: u64,
     ) -> Result<Self> {
         if host.display.is_null() || host.context.is_null() || group == 0 {
-            return Err("EGL host needs a display, context, and group key".into());
+            return Err(GpuError::new(
+                GpuErrorKind::InvalidInput,
+                "EGL host needs a display, context, and group key",
+            ));
         }
         Self::create(family, points, Some(host), group)
     }
@@ -228,6 +231,21 @@ impl GpuRenderer {
         self.context
             .map(NonNull::as_ptr)
             .ok_or("renderer is closed".into())
+    }
+    fn require_renderable(&self) -> Result<()> {
+        if self.device_state()?.is_lost() {
+            return Err(GpuError::new(
+                GpuErrorKind::DeviceLost,
+                "GPU device group is lost; explicit recovery is required",
+            ));
+        }
+        if self.poisoned {
+            return Err(GpuError::new(
+                GpuErrorKind::RecoveryRequired,
+                "renderer is poisoned; recover or close it",
+            ));
+        }
+        Ok(())
     }
     /// Attach an independent observer, retaining its context, font, and appearance.
     /// Changing terminal identity clears old content, highlights, and composition.
@@ -339,7 +357,7 @@ impl GpuRenderer {
             return Err("renderer belongs to another terminal; detach first".into());
         }
         let handle = match search {
-            Some(search) => search.gpu_handle(terminal).map_err(|e| e.to_string())?,
+            Some(search) => search.gpu_handle(terminal)?,
             None => std::ptr::null_mut(),
         };
         // SAFETY: Validated canonical handles live through the synchronous native copy.
@@ -364,7 +382,7 @@ impl GpuRenderer {
         if !self.visible {
             return Ok(None);
         }
-        state.update(terminal).map_err(|e| e.to_string())?;
+        state.update(terminal)?;
         let mut rect = GpuImeRect::default();
         let mut visible = false;
         // SAFETY: Both canonical handles live through this synchronous read.
@@ -382,7 +400,7 @@ impl GpuRenderer {
         // SAFETY: Immutable native string lives until exclusive close.
         unsafe { CStr::from_ptr(gizmo_gpu_info(self.raw()?)) }
             .to_str()
-            .map_err(|e| e.to_string())
+            .map_err(|error| GpuError::with_source(GpuErrorKind::InvalidData, error))
     }
     /// Observed adapter counters.
     pub fn stats(&self) -> Result<GpuStats> {
@@ -479,9 +497,7 @@ impl GpuRenderer {
         blinking: bool,
         revision: u64,
     ) -> Result<Option<GpuFrame<'a>>> {
-        if self.poisoned {
-            return Err("renderer is poisoned; recover or close it".into());
-        }
+        self.require_renderable()?;
         if self.terminal_id.is_some_and(|id| id != terminal.id) {
             return Err("renderer belongs to another terminal; detach first".into());
         }
@@ -490,26 +506,16 @@ impl GpuRenderer {
         if unsafe { gizmo_gpu_hold_state(terminal.inner.as_raw(), &mut hold) } != 0 {
             return Err(native_error("cannot read native presentation hold"));
         }
-        self.observe_synchronized_output(
-            terminal
-                .mode(crate::mode::Mode::SYNC_OUTPUT)
-                .map_err(|e| e.to_string())?,
-            hold,
-        );
+        self.observe_synchronized_output(terminal.mode(crate::mode::Mode::SYNC_OUTPUT)?, hold);
         if self.synchronized_output.active && self.synchronized_output.timed_out {
-            terminal
-                .set_mode(crate::mode::Mode::SYNC_OUTPUT, false)
-                .map_err(|e| e.to_string())?;
+            terminal.set_mode(crate::mode::Mode::SYNC_OUTPUT, false)?;
             self.synchronized_output.active = false;
         }
         self.terminal_id = Some(terminal.id);
         // Ensures a caller cannot pair a stale capture with another terminal.
         // The native coordinator preserves lazy agent dirty bits and advances
         // row generations only for newly captured changes.
-        state.update(terminal).map_err(|e| e.to_string())?;
-        if self.device_state()?.is_lost() {
-            return Err("GPU device group is lost; explicit recovery is required".into());
-        }
+        state.update(terminal)?;
         if !self.visible || self.synchronized_output.deadline.is_some() {
             return Ok(None);
         }
@@ -546,9 +552,7 @@ impl GpuRenderer {
     /// Use this after export backpressure, following a normal render attempt.
     /// A new lease has the same exclusive lifetime and completion rules.
     pub fn lease_latest(&mut self) -> Result<Option<GpuFrame<'_>>> {
-        if self.poisoned {
-            return Err("renderer is poisoned; recover or close it".into());
-        }
+        self.require_renderable()?;
         let mut info = GpuFrameInfo::default();
         // SAFETY: Native retains the current target until another exclusive render call.
         if unsafe { gizmo_gpu_lease_latest(self.raw()?, &mut info) } != 0 {
@@ -565,9 +569,7 @@ impl GpuRenderer {
     /// Optional diagnostic readback of the latest completed producer frame.
     /// Missing the first frame leaves the renderer usable for later presentation.
     pub fn readback(&mut self) -> Result<GpuPixels<'_>> {
-        if self.poisoned {
-            return Err("renderer is poisoned; recover or close it".into());
-        }
+        self.require_renderable()?;
         let mut out = NativePixels::default();
         // SAFETY: Pixels belong to this renderer and exclusive borrow.
         let status = unsafe { gizmo_gpu_readback(self.raw()?, &mut out) };
@@ -591,7 +593,10 @@ impl GpuRenderer {
     /// Old hosts belong to the old context identity and must be recreated.
     pub fn recover(&mut self) -> Result<()> {
         if self.external.is_some() && self.device_state()?.is_lost() {
-            return Err("lost borrowed EGL group needs recover_from_egl with a live replacement host context".into());
+            return Err(GpuError::new(
+                GpuErrorKind::DeviceLost,
+                "lost borrowed EGL group needs recover_from_egl with a live replacement host context",
+            ));
         }
         self.replace(self.external)
     }
@@ -606,7 +611,10 @@ impl GpuRenderer {
             return Err("owned renderer does not accept a borrowed replacement".into());
         }
         if host.display.is_null() || host.context.is_null() {
-            return Err("replacement EGL host needs a display and context".into());
+            return Err(GpuError::new(
+                GpuErrorKind::InvalidInput,
+                "replacement EGL host needs a display and context",
+            ));
         }
         self.replace(Some(host))
     }
@@ -649,7 +657,7 @@ impl GpuRenderer {
             if let Some(completion) = self.orphaned_completion {
                 // SAFETY: This is the completion fence retained after failed release.
                 if unsafe { gizmo_gpu_release(context.as_ptr(), completion) } != 0 {
-                    return Err("cannot release outstanding GPU frame".into());
+                    return Err(native_error("cannot release outstanding GPU frame"));
                 }
                 self.orphaned_completion = None;
             }

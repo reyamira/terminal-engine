@@ -11,6 +11,9 @@ import shutil
 import subprocess
 import sys
 
+sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
+import api_surface
+
 
 ROOT = Path(__file__).resolve().parents[1]
 VT = {"terminal-engine-vt", "terminal-engine-vt-sys"}
@@ -102,6 +105,7 @@ def compare(version):
     for name in sorted(current):
         print(f"\nPublic API changes: {name} since {version}", flush=True)
         public = f"{name}.public.json"
+        api_surface.report(baseline / public, reports / public, reports / f"{name}.surface.json")
         diff = subprocess.check_output([*CARGO, "public-api", "--color", "never", "--omit", "blanket-impls",
                                         "diff", baseline / public, reports / public])
         (reports / f"{name}.txt").write_bytes(diff)

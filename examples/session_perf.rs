@@ -8,7 +8,30 @@ fn main() -> terminal_engine::Result<()> {
     use std::{hint::black_box, time::Instant};
     use terminal_engine::{Result, Session, SessionOptions, recording};
 
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--journal-comparison") {
+        args.next();
+        let directory = args
+            .next()
+            .ok_or("journal comparison requires a directory")?;
+        let frames = args
+            .next()
+            .map(|value| value.parse().map_err(|_| "invalid frame count"))
+            .transpose()?
+            .unwrap_or(512);
+        let payload_bytes = args
+            .next()
+            .map(|value| value.parse().map_err(|_| "invalid payload size"))
+            .transpose()?
+            .unwrap_or(256);
+        if args.next().is_some() {
+            return Err(
+                "usage: session_perf --journal-comparison DIRECTORY [frames] [payload_bytes]"
+                    .into(),
+            );
+        }
+        return journal_comparison(std::path::Path::new(&directory), frames, payload_bytes);
+    }
     let mut next = |default: usize| -> Result<usize> {
         let value = args
             .next()
@@ -23,11 +46,25 @@ fn main() -> terminal_engine::Result<()> {
     let cycles = next(3)?;
     let lines = next(512)?;
     let views = next(4)?;
-    let per_cycle = match args.next().as_deref() {
-        None => false,
-        Some("--per-cycle") if args.next().is_none() => true,
-        _ => return Err("usage: session_perf [cycles] [lines] [views] [--per-cycle]".into()),
-    };
+    let mut per_cycle = false;
+    let mut durability = recording::JournalDurability::EveryFrame;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--per-cycle" => per_cycle = true,
+            "--journal-policy" => {
+                durability = match args.next().as_deref() {
+                    Some("every-frame") => recording::JournalDurability::EveryFrame,
+                    Some("group-commit") => recording::JournalDurability::GroupCommit {
+                        max_frames: 64,
+                        max_bytes: 256 * 1024,
+                    },
+                    Some("on-flush") => recording::JournalDurability::OnFlush,
+                    _ => return Err("invalid journal policy: every-frame, group-commit, or on-flush".into()),
+                };
+            }
+            _ => return Err("usage: session_perf [cycles] [lines] [views] [--per-cycle] [--journal-policy POLICY]".into()),
+        }
+    }
     let trim = metrics::trim_requested()?;
     let history_limit = lines.checked_add(24).ok_or("line count overflow")?;
     let options = SessionOptions {
@@ -48,6 +85,7 @@ fn main() -> terminal_engine::Result<()> {
             metrics.number("cycles", cycles as f64);
             metrics.number("lines", lines as f64);
             metrics.number("views", views as f64);
+            metrics.number("journal_policy", policy_id(durability));
             metrics.number("malloc_trim", u32::from(trim));
             metrics.resources("baseline", Resources::read()?);
         }
@@ -72,6 +110,7 @@ fn main() -> terminal_engine::Result<()> {
                 &path,
                 recording::JournalOptions {
                     max_pending_frames: lines + 1,
+                    durability,
                     ..Default::default()
                 },
             )?;
@@ -134,5 +173,105 @@ fn main() -> terminal_engine::Result<()> {
     metrics.latencies("scrollback_search", &mut search_samples);
     metrics.latencies("torn_journal_recovery", &mut recovery_samples);
     metrics.resources("final", Resources::read()?);
+    metrics.print()
+}
+
+fn policy_id(policy: terminal_engine::recording::JournalDurability) -> u32 {
+    use terminal_engine::recording::JournalDurability;
+    match policy {
+        JournalDurability::EveryFrame => 0,
+        JournalDurability::GroupCommit { .. } => 1,
+        JournalDurability::OnFlush => 2,
+    }
+}
+
+/// Compare the same bounded burst on a caller-selected filesystem, not `/tmp`.
+fn journal_comparison(
+    directory: &std::path::Path,
+    frames: usize,
+    payload_bytes: usize,
+) -> terminal_engine::Result<()> {
+    use std::time::Instant;
+    use terminal_engine::{Session, SessionOptions, recording};
+    if frames == 0 || payload_bytes == 0 {
+        return Err("journal comparison work counts must be positive".into());
+    }
+    let pending_frames = frames.checked_add(1).ok_or("frame count overflow")?;
+    let pending_bytes = frames
+        .checked_mul(
+            payload_bytes
+                .checked_mul(4)
+                .and_then(|bytes| bytes.checked_add(256))
+                .ok_or("payload size overflow")?,
+        )
+        .and_then(|bytes| bytes.checked_add(64 * 1024 * 1024 + 4))
+        .ok_or("pending byte count overflow")?;
+    let directory = tempfile::tempdir_in(directory)?;
+    let mut payload = vec![b'x'; payload_bytes];
+    *payload.last_mut().unwrap() = b'\n';
+    let options = SessionOptions {
+        scrollback_max_lines: Some(32),
+        event_retention: Some(0),
+        ..Default::default()
+    };
+    let mut metrics = metrics::Metrics::default();
+    metrics.number("schema_version", 1);
+    metrics.number("journal_comparison", 1);
+    metrics.number("journal_frames", frames as f64);
+    metrics.number("journal_payload_bytes", payload_bytes as f64);
+    for (name, durability) in [
+        ("every_frame", recording::JournalDurability::EveryFrame),
+        (
+            "group_commit",
+            recording::JournalDurability::GroupCommit {
+                max_frames: 64,
+                max_bytes: 256 * 1024,
+            },
+        ),
+        ("on_flush", recording::JournalDurability::OnFlush),
+    ] {
+        let path = directory.path().join(name);
+        let mut session = Session::replay(options.clone())?;
+        let start = Instant::now();
+        let handle = session.start_durable_recording(
+            &path,
+            recording::JournalOptions {
+                durability,
+                max_pending_frames: pending_frames,
+                max_pending_bytes: pending_bytes,
+                ..Default::default()
+            },
+        )?;
+        let feed = Instant::now();
+        for _ in 0..frames {
+            session.feed(&payload)?;
+        }
+        metrics.duration(&format!("{name}_feed_us"), feed.elapsed());
+        let flush = Instant::now();
+        handle.flush()?;
+        metrics.duration(&format!("{name}_flush_us"), flush.elapsed());
+        session.stop_stream()?;
+        metrics.duration(&format!("{name}_elapsed_us"), start.elapsed());
+        let encoded = std::fs::read(path)?;
+        metrics.number(&format!("{name}_journal_bytes"), encoded.len() as f64);
+        // Each policy must preserve complete frames even with a torn final stop.
+        for (bytes, status) in [
+            (encoded.as_slice(), recording::RecoveryStatus::Complete),
+            (
+                &encoded[..encoded.len() - 1],
+                recording::RecoveryStatus::IncompleteTail,
+            ),
+        ] {
+            let recovered =
+                recording::JournalRecovery::read(bytes, recording::JournalReadLimits::default())?;
+            assert_eq!(recovered.status, status);
+            let mut playback = recording::Playback::new(recovered.recording, options.clone())?;
+            playback.seek(playback.duration())?;
+            assert_eq!(
+                playback.session().read("screen", "plain")?,
+                session.read("screen", "plain")?
+            );
+        }
+    }
     metrics.print()
 }

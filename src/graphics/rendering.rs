@@ -183,7 +183,14 @@ impl Renderer {
             Ok(()) => {}
             Err(error)
                 if self.policy == RenderPolicy::Auto
-                    && matches!(error.kind(), ErrorKind::Native | ErrorKind::Unsupported) =>
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::Native
+                            | ErrorKind::Unsupported
+                            | ErrorKind::DeviceLost
+                            | ErrorKind::RecoveryRequired
+                            | ErrorKind::OutOfMemory
+                    ) =>
             {
                 self.fallback = Some(FallbackDiagnostic {
                     gpu_backend,
@@ -381,6 +388,6 @@ fn no_texture() -> Error {
 }
 
 #[cfg(feature = "native-offscreen")]
-fn native_error(message: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Native, message)
+fn native_error(error: crate::GpuError) -> Error {
+    error.into()
 }

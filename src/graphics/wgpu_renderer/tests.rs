@@ -305,3 +305,28 @@ fn image_layers_reappear_and_resize_without_stale_pixels() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn gpu_errors_retain_recovery_category_and_source() {
+    use std::error::Error as _;
+    let lost = gpu_error(wgpu::hal::DeviceError::Lost);
+    assert_eq!(lost.kind(), ErrorKind::DeviceLost);
+    assert!(lost.source().unwrap().is::<wgpu::hal::DeviceError>());
+    let memory = gpu_error(wgpu::hal::DeviceError::OutOfMemory);
+    assert_eq!(memory.kind(), ErrorKind::OutOfMemory);
+    let timeout = gpu_error(wgpu::PollError::Timeout);
+    assert_eq!(timeout.kind(), ErrorKind::Timeout);
+    assert!(timeout.source().unwrap().is::<wgpu::PollError>());
+    assert_eq!(
+        gpu_error(glyphon::PrepareError::AtlasFull).kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        gpu_error(glyphon::RenderError::ScreenResolutionChanged).kind(),
+        ErrorKind::State
+    );
+    assert_eq!(
+        gpu_error(wgpu::PollError::WrongSubmissionIndex(2, 1)).kind(),
+        ErrorKind::InvalidInput
+    );
+}

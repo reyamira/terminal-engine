@@ -60,7 +60,7 @@ impl State {
         if let Some(error) = self.renderer.device_loss() {
             return Err(error);
         }
-        poll.map_err(|error| Error::new(ErrorKind::Native, error.to_string()))?;
+        poll.map_err(wgpu_renderer::gpu_error)?;
         self.renderer.render(source.portable())?;
         if let Some(error) = self.renderer.device_loss() {
             return Err(error);

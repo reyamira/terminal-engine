@@ -16,14 +16,19 @@ fn loopback(endpoint: &Endpoint) -> EndpointAddr {
 fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
     for (minimum, maximum) in [(3, 4), (0, 1), (3, 2)] {
         assert!(
-            Negotiation { minimum, maximum }
-                .select(crate::Capabilities::native(false))
-                .is_err()
+            Negotiation {
+                minimum,
+                maximum,
+                engine_errors: true
+            }
+            .select(crate::Capabilities::native(false))
+            .is_err()
         );
     }
     let selected = Negotiation {
         minimum: 1,
         maximum: 3,
+        engine_errors: true,
     }
     .select(crate::Capabilities::native(false))
     .unwrap();
@@ -69,6 +74,25 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
     let capabilities: crate::Capabilities =
         serde_json::from_str(r#"{"operations":["future_extension","physical_key"]}"#).unwrap();
     assert!(capabilities.supports("future_extension"));
+    let old: Negotiation = serde_json::from_str(r#"{"minimum":2,"maximum":2}"#).unwrap();
+    assert!(
+        !old.select(crate::Capabilities::native(false))
+            .unwrap()
+            .capabilities
+            .supports("engine_errors")
+    );
+    assert!(
+        Negotiation::current()
+            .select(crate::Capabilities::native(false))
+            .unwrap()
+            .capabilities
+            .supports("engine_errors")
+    );
+    assert!(
+        !crate::NegotiatedProtocol::legacy()
+            .capabilities
+            .supports("engine_errors")
+    );
 }
 
 #[tokio::test]
@@ -292,4 +316,77 @@ async fn candidate_lists_reject_cross_peer_and_unbounded_routes_before_binding()
             Err(Error::Invalid(_))
         ));
     }
+}
+
+#[tokio::test]
+async fn engine_io_failure_is_not_retried_and_keeps_the_command_stream() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
+        let address = loopback(&endpoint);
+        let accepting = endpoint.clone();
+        let peer = tokio::spawn(async move {
+            let connection = accept(accepting.accept().await.unwrap()).await.unwrap();
+            let mut wire = accept_stream(&connection).await.unwrap();
+            let Opening::Negotiate { negotiate } = receive::<Opening>(&mut wire).await.unwrap()
+            else {
+                panic!("expected negotiation");
+            };
+            let selected = negotiate
+                .select(crate::Capabilities::native(false))
+                .unwrap();
+            assert!(selected.capabilities.supports("engine_errors"));
+            send(
+                &mut wire,
+                &crate::protocol::NegotiationReply::Supported(selected),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                receive::<Request>(&mut wire).await.unwrap(),
+                Request::List
+            ));
+            send(&mut wire, &Response::Sessions(vec![])).await.unwrap();
+            assert!(matches!(
+                receive::<Request>(&mut wire).await.unwrap(),
+                Request::List
+            ));
+            send(
+                &mut wire,
+                &Response::EngineFailure(
+                    terminal_engine::Error::new(
+                        terminal_engine::ErrorKind::Io(std::io::ErrorKind::NotConnected),
+                        "engine transport closed",
+                    )
+                    .into(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                receive::<Request>(&mut wire).await.unwrap(),
+                Request::List
+            ));
+            send(&mut wire, &Response::Sessions(vec![])).await.unwrap();
+            connection.closed().await;
+        });
+        let client = Client::connect(Network::direct(SecretKey::generate()), address)
+            .await
+            .unwrap();
+        let Err(Error::Engine(error)) = client.call(Request::List).await else {
+            panic!("engine I/O failure must remain an application result");
+        };
+        assert_eq!(
+            error.kind(),
+            terminal_engine::ErrorKind::Io(std::io::ErrorKind::NotConnected)
+        );
+        assert!(matches!(
+            client.call(Request::List).await.unwrap(),
+            Response::Sessions(_)
+        ));
+        client.close().await;
+        peer.await.unwrap();
+        endpoint.close().await;
+    })
+    .await
+    .expect("engine errors must not start transport recovery");
 }

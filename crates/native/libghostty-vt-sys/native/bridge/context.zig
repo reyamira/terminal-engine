@@ -103,7 +103,7 @@ export fn gizmo_gpu_new(family: [*:0]const u8, points: f32, dpi_x: u32, dpi_y: u
     runtime.share_context = if (external) |host| @ptrCast(host.context) else null;
     defer runtime.share_context = null;
     validateFont(std.mem.span(family), points, dpi_x, dpi_y) catch |err| return egl.failure(err);
-    const self = alloc.create(Context) catch return 1;
+    const self = alloc.create(Context) catch return egl.failure(error.OutOfMemory);
     self.io = .init_single_threaded;
     runtime.enter(self.io.io());
     defer runtime.leave();

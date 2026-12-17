@@ -90,6 +90,7 @@ impl Expected {
         match response {
             Response::Failure(message) => return Err(Error::Remote(message)),
             Response::Uncertain(message) => return Err(Error::Uncertain(message)),
+            Response::EngineFailure(failure) => return Err(failure.into_error()),
             _ => {}
         }
         let valid = match (&self, &response) {

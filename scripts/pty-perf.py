@@ -34,6 +34,25 @@ METRICS = {
     **{f"{prefix}_mib_s": "throughput" for prefix in ("nul", "printable", "escape")},
     **{f"{prefix}_{kind}_kib": "memory" for prefix in ("idle", "active") for kind in ("rss", "vm")},
 }
+MIXED_PREFIXES = ("mixed", "half_busy", "printable_mixed", "escape_mixed")
+SCHEMA_METRICS = {
+    1: METRICS,
+    2: {
+        **METRICS,
+        **{f"{prefix}_{percentile}_us": "latency" for prefix in ("printable_mixed", "escape_mixed") for percentile in ("p50", "p95", "p99")},
+        **{f"{prefix}_mib_s": "throughput" for prefix in MIXED_PREFIXES},
+        **{f"{prefix}_cpu_us": "cpu" for prefix in MIXED_PREFIXES},
+    },
+}
+# Sustained bulk volume depends on service speed; it is measured, not configured.
+MIXED_OUTPUT_FIELDS = {
+    f"{prefix}_{suffix}" for prefix in MIXED_PREFIXES
+    for suffix in ("bytes", "probe_window_busy_bytes", "busy_completions")
+}
+V2_WORKLOAD_FIELDS = {
+    f"{prefix}_{suffix}" for prefix in MIXED_PREFIXES
+    for suffix in ("rounds", "windows", "busy_peers", "samples")
+}
 # Older flat records may not include process CPU and resource counts.
 OPTIONAL_METRICS = {
     **{f"{prefix}_cpu_us": "cpu" for prefix in ("idle", "active", "shutdown")},
@@ -45,8 +64,13 @@ LEGACY_DEFAULTS = {"endurance_cycle": 0, "endurance_cycles": 1, "malloc_trim": 0
 
 
 def case_key(record):
-    # Work amounts and sample counts must match, not just the backend/session pair.
-    fields = set(IDENTITY) | {key for key in record if key.endswith(("_rounds", "_bytes", "_samples", "_cycles", "_cycle"))}
+    # Configured work and probe counts must match. Schema 2 bulk output varies.
+    measured = MIXED_OUTPUT_FIELDS if record["schema_version"] == 2 else set()
+    fields = set(IDENTITY) | {
+        key for key in record
+        if key.endswith(("_rounds", "_bytes", "_samples", "_cycles", "_cycle", "_windows", "_busy_peers"))
+        and key not in measured
+    }
     fields.update(LEGACY_DEFAULTS)
     context = record.get("_perf_context")
     if context is not None and "allocator_environment" not in context:
@@ -65,19 +89,25 @@ def validate_numbers(record, source):
             if not isinstance(value, dict):
                 raise ValueError(f"{source}: invalid capture context")
             continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-            raise ValueError(f"{source}: {key} must be a finite nonnegative number")
+        default_backend = key == "backend" and value == -1 and record.get("schema_version") == 2
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (value < 0 and not default_backend):
+            raise ValueError(f"{source}: {key} must be a finite nonnegative number (schema 2 backend may be -1)")
     return record
 
 
 def validate(record, source):
     validate_numbers(record, source)
-    missing = (set(IDENTITY) | set(METRICS)) - record.keys()
+    version = record.get("schema_version")
+    if version not in SCHEMA_METRICS:
+        raise ValueError(f"{source}: unsupported schema_version {version}")
+    required = set(IDENTITY) | set(SCHEMA_METRICS[version])
+    if version == 2:
+        required |= V2_WORKLOAD_FIELDS | MIXED_OUTPUT_FIELDS
+    missing = required - record.keys()
     if missing:
         raise ValueError(f"{source}: missing fields: {', '.join(sorted(missing))}")
-    if record["schema_version"] != 1:
-        raise ValueError(f"{source}: unsupported schema_version {record['schema_version']}")
-    if record["backend"] not in (0, 6) or record["sessions"] < 1 or record["cpus"] < 1:
+    backends = (0, 6) if version == 1 else (-1, 0, 6)
+    if record["backend"] not in backends or record["sessions"] < 1 or record["cpus"] < 1:
         raise ValueError(f"{source}: invalid backend, sessions or CPU count")
     return record
 
@@ -98,10 +128,10 @@ def read_cases(path):
 def describe(key):
     context, fields = key
     fields = dict(fields)
-    backend = "dedicated" if fields["backend"] == 0 else "sharded"
+    backend = {-1: "default", 0: "dedicated", 6: "sharded"}[fields["backend"]]
     host = json.loads(context)
     host = f", host={host.get('host', '?')}" if host else ", unrecorded host"
-    return f"{backend}, sessions={fields['sessions']:g}, shards={fields['shard_limit']:g}, cpus={fields['cpus']:g}{host}"
+    return f"{backend}, schema={fields['schema_version']:g}, sessions={fields['sessions']:g}, shards={fields['shard_limit']:g}, cpus={fields['cpus']:g}{host}"
 
 
 def capture(args):
@@ -128,7 +158,7 @@ def capture(args):
         for backend in args.backend or ("dedicated", "sharded"):
             for count in args.sessions:
                 command = [binary, backend, str(count)]
-                if backend == "sharded" and args.shards:
+                if backend != "dedicated" and args.shards:
                     command.append(str(args.shards))
                 for run in range(args.warmups + args.runs):
                     environment = dict(os.environ, PTY_SCALE_CYCLES=str(args.cycles))
@@ -139,8 +169,8 @@ def capture(args):
                     if len(records) != args.cycles:
                         raise ValueError("pty_scale returned a different cycle count")
                     for cycle, record in enumerate(records):
-                        expected_backend = 0 if backend == "dedicated" else 6
-                        expected_shards = args.shards if backend == "sharded" else 0
+                        expected_backend = {"default": -1, "dedicated": 0, "sharded": 6}[backend]
+                        expected_shards = args.shards if backend != "dedicated" else 0
                         if (record["backend"], record["sessions"], record["shard_limit"]) != (expected_backend, count, expected_shards):
                             raise ValueError("pty_scale returned a different case from the requested case")
                         if args.cycles > 1 and (record.get("endurance_cycle"), record.get("endurance_cycles")) != (cycle, args.cycles):
@@ -182,7 +212,14 @@ def compare(args):
         before, after = baseline[key], candidate[key]
         print(f"Case: {describe(key)}; runs={len(before)}/{len(after)}")
         case_regressions = 0
-        for metric, kind in chain(METRICS.items(), OPTIONAL_METRICS.items()):
+        if before[0]["schema_version"] == 2:
+            for prefix in MIXED_PREFIXES:
+                for suffix in ("probe_window_busy_bytes", "busy_completions"):
+                    metric = f"{prefix}_{suffix}"
+                    old = statistics.median(record[metric] for record in before)
+                    new = statistics.median(record[metric] for record in after)
+                    print(f"  Bulk activity: {metric}: {old:g} -> {new:g} (observed volume, not a regression gate)")
+        for metric, kind in chain(SCHEMA_METRICS[before[0]["schema_version"]].items(), OPTIONAL_METRICS.items()):
             if any(metric not in record for records in (before, after) for record in records):
                 print(f"  Skipped: {metric}: absent from one or more records.")
                 continue
@@ -215,18 +252,20 @@ def retention(args):
             record = json.loads(line)
             source = f"{args.capture}:{line_number}"
             validate_numbers(record, source)
-            if record.get("schema_version") != 1:
+            if record.get("schema_version") not in SCHEMA_METRICS:
                 raise ValueError(f"{source}: unsupported schema_version")
             if "sessions" in record:
                 validate(record, source)
                 prefix = "final"
                 count = record.get("endurance_cycles")
             else:
+                if record["schema_version"] != 1:
+                    raise ValueError(f"{source}: unsupported session schema_version")
                 prefix = "cycle_released"
                 if any(record.get(field, 0) < 1 for field in ("lines", "views", "cycles")):
                     raise ValueError(f"{source}: expected session --per-cycle records")
                 count = record.get("cycles")
-            fields = ("backend", "sessions", "shard_limit", "cpus", "cycles", "endurance_cycles", "lines", "views", "malloc_trim")
+            fields = ("schema_version", "backend", "sessions", "shard_limit", "cpus", "cycles", "endurance_cycles", "lines", "views", "malloc_trim")
             identity = tuple((field, record[field]) for field in fields if field in record)
             key = json.dumps(record.get("_perf_context"), sort_keys=True), identity, prefix
             series = cases[key]
@@ -284,9 +323,9 @@ def main():
     record = commands.add_parser("record", help="run an existing release pty_scale binary; never build")
     record.add_argument("--binary", required=True)
     record.add_argument("--output", required=True, help="new JSONL file; must not exist")
-    record.add_argument("--backend", action="append", choices=("dedicated", "sharded"), help="repeat to select backends; default: both")
+    record.add_argument("--backend", action="append", choices=("default", "dedicated", "sharded"), help="repeat to select backends; default: dedicated and sharded")
     record.add_argument("--sessions", nargs="+", type=positive_int, default=[1, 4, 16, 64, 256])
-    record.add_argument("--shards", type=int, choices=range(65), default=0, metavar="0..64", help="sharded limit; zero means adaptive")
+    record.add_argument("--shards", type=int, choices=range(65), default=0, metavar="0..64", help="default/sharded limit; zero means adaptive")
     record.add_argument("--runs", type=positive_int, default=5)
     record.add_argument("--warmups", type=int, choices=range(101), default=1, metavar="0..100")
     record.add_argument("--timeout", type=positive_int, default=30, help="seconds per benchmark process")

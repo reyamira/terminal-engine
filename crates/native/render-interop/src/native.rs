@@ -3,7 +3,7 @@
 //! No method waits for GPU completion. Call `reclaim` after a completion FD becomes
 //! readable, or before publishing new work. Dropped, unfinished leases quarantine
 //! their slot. Pool destruction waits for retained local devices, only at shutdown.
-use crate::{Result, sync_file::SyncFile, vulkan};
+use crate::{Error, ErrorKind, Result, sync_file::SyncFile, vulkan};
 use ash::vk;
 use std::{
     os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd},
@@ -62,7 +62,8 @@ struct Allocation {
 
 impl Allocation {
     fn new(device: &wgpu::Device, width: u32, height: u32, slot: usize) -> Result<Self> {
-        let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan producer")?;
+        let hal = unsafe { device.as_hal::<Vulkan>() }
+            .ok_or_else(|| Error::unsupported("missing Vulkan producer"))?;
         let instance = hal.shared_instance().raw_instance();
         let physical = hal.raw_physical_device();
         for extension in [
@@ -72,7 +73,9 @@ impl Allocation {
             ash::khr::external_semaphore_fd::NAME,
         ] {
             if !hal.enabled_device_extensions().contains(&extension) {
-                return Err(format!("WGPU device did not enable {extension:?}").into());
+                return Err(Error::unsupported(format!(
+                    "WGPU device did not enable {extension:?}"
+                )));
             }
         }
         let usage = vk::ImageUsageFlags::TRANSFER_DST
@@ -107,7 +110,9 @@ impl Allocation {
             || width > max_extent.width
             || height > max_extent.height
         {
-            return Err("linear BGRA8 DMA-BUF export/import is unsupported at this extent".into());
+            return Err(Error::unsupported(
+                "linear BGRA8 DMA-BUF export/import is unsupported at this extent",
+            ));
         }
         let modifiers = [0u64];
         let mut modifier_list =
@@ -161,7 +166,7 @@ impl Allocation {
                         .property_flags
                         .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             })
-            .ok_or("no device-local export memory type")?;
+            .ok_or_else(|| Error::unsupported("no device-local export memory type"))?;
         let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
         let memory_info = vk::MemoryAllocateInfo::default()
@@ -342,7 +347,10 @@ impl ExportPool {
         slots: usize,
     ) -> Result<Self> {
         if width == 0 || height == 0 || slots == 0 {
-            return Err("export extent and slot count must be positive".into());
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "export extent and slot count must be positive",
+            ));
         }
         let mut allocations = Vec::with_capacity(slots);
         for index in 0..slots {
@@ -430,10 +438,10 @@ impl ExportPool {
                 || source.dimension() != wgpu::TextureDimension::D2
                 || !source.usage().contains(wgpu::TextureUsages::COPY_SRC)
             {
-                return Err(
-                    "export source must be single-sample BGRA8 COPY_SRC with the pool extent"
-                        .into(),
-                );
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "export source must be single-sample BGRA8 COPY_SRC with the pool extent",
+                ));
             }
             reclaim(&mut inner)?;
             let Some(index) = inner
@@ -468,9 +476,11 @@ impl ExportPool {
             .allocation
             .as_mut()
             .expect("reserved allocation");
-        let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan producer")?;
+        let hal = unsafe { device.as_hal::<Vulkan>() }
+            .ok_or_else(|| Error::unsupported("missing Vulkan producer"))?;
         let source_image = {
-            let source_hal = unsafe { source.as_hal::<Vulkan>() }.ok_or("missing Vulkan source")?;
+            let source_hal = unsafe { source.as_hal::<Vulkan>() }
+                .ok_or_else(|| Error::unsupported("missing Vulkan source"))?;
             unsafe { source_hal.raw_handle() }
         };
         let api = ash::khr::external_semaphore_fd::Device::new(
@@ -572,7 +582,7 @@ impl ExportPool {
             });
         }
         if !encoded {
-            return Err("cannot encode native export".into());
+            return Err(Error::unsupported("cannot encode native export"));
         }
         drop(hal);
         let dmabuf = allocation
@@ -584,7 +594,8 @@ impl ExportPool {
             unsafe { release.import(&api, allocation.wait) }?;
         }
         {
-            let queue_hal = unsafe { queue.as_hal::<Vulkan>() }.ok_or("missing Vulkan queue")?;
+            let queue_hal = unsafe { queue.as_hal::<Vulkan>() }
+                .ok_or_else(|| Error::unsupported("missing Vulkan queue"))?;
             if allocation.initialized {
                 queue_hal.add_wait_semaphore(
                     allocation.wait,
@@ -717,7 +728,9 @@ impl ExportLease {
             .device
             .clone();
         if vulkan::device_uuid(&producer_device)? != vulkan::device_uuid(device)? {
-            return Err("cross-physical-device import is unsupported".into());
+            return Err(Error::unsupported(
+                "cross-physical-device import is unsupported",
+            ));
         }
         let imported = unsafe { ConsumerFrame::acquire(descriptor, device, queue) }?;
         Ok(ImportedLease {
@@ -774,12 +787,15 @@ impl ConsumerFrame {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<Self> {
-        let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan consumer")?;
+        let hal = unsafe { device.as_hal::<Vulkan>() }
+            .ok_or_else(|| Error::unsupported("missing Vulkan consumer"))?;
         if !hal
             .enabled_device_extensions()
             .contains(&ash::khr::external_semaphore_fd::NAME)
         {
-            return Err("consumer lacks external semaphore FD extension".into());
+            return Err(Error::unsupported(
+                "consumer lacks external semaphore FD extension",
+            ));
         }
         let info = descriptor.info;
         let texture = unsafe {
@@ -820,8 +836,8 @@ impl ConsumerFrame {
         unsafe { descriptor.acquire.import(&api, resources.wait) }?;
         drop(hal);
         {
-            let queue_hal =
-                unsafe { queue.as_hal::<Vulkan>() }.ok_or("missing Vulkan consumer queue")?;
+            let queue_hal = unsafe { queue.as_hal::<Vulkan>() }
+                .ok_or_else(|| Error::unsupported("missing Vulkan consumer queue"))?;
             queue_hal.add_wait_semaphore(
                 resources.wait,
                 None,
@@ -848,8 +864,8 @@ impl ConsumerFrame {
     /// unavailable until that fence signals and the pool reclaims it.
     pub fn release(mut self) -> Result<ReleasedFrame> {
         let resources = self.resources.as_ref().ok_or("import already released")?;
-        let hal =
-            unsafe { resources.device.as_hal::<Vulkan>() }.ok_or("missing Vulkan consumer")?;
+        let hal = unsafe { resources.device.as_hal::<Vulkan>() }
+            .ok_or_else(|| Error::unsupported("missing Vulkan consumer"))?;
         let api = ash::khr::external_semaphore_fd::Device::new(
             hal.shared_instance().raw_instance(),
             &resources.raw,
@@ -872,8 +888,8 @@ impl ConsumerFrame {
         );
         let ownership = vulkan::release_command(&resources.device, &resources.texture)?;
         {
-            let queue_hal =
-                unsafe { self.queue.as_hal::<Vulkan>() }.ok_or("missing Vulkan consumer queue")?;
+            let queue_hal = unsafe { self.queue.as_hal::<Vulkan>() }
+                .ok_or_else(|| Error::unsupported("missing Vulkan consumer queue"))?;
             queue_hal.add_signal_semaphore(resources.signal, None);
         }
         self.queue.submit([transition.finish(), ownership]);

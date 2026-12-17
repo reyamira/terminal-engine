@@ -14,7 +14,7 @@ use std::{
 };
 use terminal_engine::{Session, SessionOptions, Theme};
 
-type Result<T> = terminal_engine::dmabuf::Result<T>;
+type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 const COLUMNS: u32 = 80;
 const ROWS: u32 = 24;
 const CASES: [&str; 4] = ["sparse", "scroll", "full_repaint", "unicode_graphics"];

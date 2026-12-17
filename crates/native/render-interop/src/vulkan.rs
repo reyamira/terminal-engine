@@ -5,7 +5,7 @@
 //! devices or processes. External export needs explicitly exportable allocation,
 //! format/modifier negotiation, queue ownership and producer/consumer completion.
 //! The native export probe uses this importer on an independent logical device.
-use super::Result;
+use super::{Error, ErrorKind, Result};
 use ash::vk;
 use std::{
     os::{fd::BorrowedFd, unix::fs::MetadataExt},
@@ -15,7 +15,8 @@ use wgpu::hal::api::Vulkan;
 
 /// Stable identity across Vulkan instances and processes.
 pub fn device_uuid(device: &wgpu::Device) -> Result<[u8; 16]> {
-    let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan device")?;
+    let hal = unsafe { device.as_hal::<Vulkan>() }
+        .ok_or_else(|| Error::unsupported("missing Vulkan device"))?;
     let mut id = vk::PhysicalDeviceIDProperties::default();
     let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
     unsafe {
@@ -49,7 +50,8 @@ pub async fn adapter(node: &Path) -> Result<wgpu::Adapter> {
         }
         // Match Linux dev_t, not adapter name or ordering, on this multi-GPU machine.
         let matches = {
-            let hal = unsafe { adapter.as_hal::<Vulkan>() }.ok_or("missing Vulkan adapter")?;
+            let hal = unsafe { adapter.as_hal::<Vulkan>() }
+                .ok_or_else(|| Error::unsupported("missing Vulkan adapter"))?;
             let raw = hal.shared_instance().raw_instance();
             let physical = hal.raw_physical_device();
             let extensions = unsafe { raw.enumerate_device_extension_properties(physical) }?;
@@ -69,18 +71,20 @@ pub async fn adapter(node: &Path) -> Result<wgpu::Adapter> {
             return Ok(adapter);
         }
     }
-    Err(format!("no hardware Vulkan adapter matches {}", node.display()).into())
+    Err(Error::unsupported(format!(
+        "no hardware Vulkan adapter matches {}",
+        node.display()
+    )))
 }
 
 async fn device_impl(node: &Path, explicit_sync: bool) -> Result<(wgpu::Device, wgpu::Queue)> {
     let adapter = adapter(node).await?;
     let feature = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
     if !adapter.features().contains(feature) {
-        return Err(format!(
+        return Err(Error::unsupported(format!(
             "matching adapter lacks DMA-BUF import: {:?}",
             adapter.get_info()
-        )
-        .into());
+        )));
     }
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("explicit-sync Vulkan DMA-BUF device"),
@@ -94,13 +98,16 @@ async fn device_impl(node: &Path, explicit_sync: bool) -> Result<(wgpu::Device, 
         return Ok(adapter.request_device(&descriptor).await?);
     }
     let opened = {
-        let hal = unsafe { adapter.as_hal::<Vulkan>() }.ok_or("missing Vulkan adapter")?;
+        let hal = unsafe { adapter.as_hal::<Vulkan>() }
+            .ok_or_else(|| Error::unsupported("missing Vulkan adapter"))?;
         let extension = ash::khr::external_semaphore_fd::NAME;
         if !hal
             .physical_device_capabilities()
             .supports_extension(extension)
         {
-            return Err("matching adapter lacks VK_KHR_external_semaphore_fd".into());
+            return Err(Error::unsupported(
+                "matching adapter lacks VK_KHR_external_semaphore_fd",
+            ));
         }
         let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
@@ -118,7 +125,9 @@ async fn device_impl(node: &Path, explicit_sync: bool) -> Result<(wgpu::Device, 
             vk::ExternalSemaphoreFeatureFlags::IMPORTABLE
                 | vk::ExternalSemaphoreFeatureFlags::EXPORTABLE,
         ) {
-            return Err("matching adapter cannot import/export sync_file semaphores".into());
+            return Err(Error::unsupported(
+                "matching adapter cannot import/export sync_file semaphores",
+            ));
         }
         // Add the extension before vkCreateDevice, retaining all HAL features.
         unsafe {
@@ -155,7 +164,10 @@ pub unsafe fn import_fd(
     modifier_value: u64,
 ) -> Result<(wgpu::Texture, vk::ExternalMemoryFeatureFlags)> {
     if fourcc != u32::from_le_bytes(*b"AR24") || modifier_value != 0 {
-        return Err("expected single-plane linear ARGB8888".into());
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "expected single-plane linear ARGB8888",
+        ));
     }
     let limit = device.limits().max_texture_dimension_2d;
     if width == 0
@@ -166,17 +178,31 @@ pub unsafe fn import_fd(
         || stride % 4 != 0
         || offset % 4 != 0
     {
-        return Err("invalid external frame extent or stride".into());
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid external frame extent or stride",
+        ));
     }
     let minimum = u64::from(offset)
         .checked_add(u64::from(stride) * u64::from(height))
-        .ok_or("external frame storage size overflow")?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::LimitExceeded,
+                "external frame storage size overflow",
+            )
+        })?;
     let stat = rustix::fs::fstat(fd)?;
     if stat.st_size > 0 && (stat.st_size as u64) < minimum {
-        return Err("external frame allocation is undersized".into());
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "external frame allocation is undersized",
+        ));
     }
     if rustix::fs::seek(fd, rustix::fs::SeekFrom::End(0))? < minimum {
-        return Err("external DMA-BUF allocation is undersized".into());
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "external DMA-BUF allocation is undersized",
+        ));
     }
     let desc = wgpu::TextureDescriptor {
         label: Some("terminal exported DMA-BUF"),
@@ -205,7 +231,8 @@ pub unsafe fn import_fd(
         memory_flags: wgpu::hal::MemoryFlags::empty(),
         view_formats: Vec::new(),
     };
-    let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan device")?;
+    let hal = unsafe { device.as_hal::<Vulkan>() }
+        .ok_or_else(|| Error::unsupported("missing Vulkan device"))?;
     let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
         .drm_format_modifier(modifier_value)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
@@ -236,7 +263,9 @@ pub unsafe fn import_fd(
             .external_memory_features
             .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
     {
-        return Err("driver cannot import this external format and extent".into());
+        return Err(Error::unsupported(
+            "driver cannot import this external format and extent",
+        ));
     }
     // Import owns a duplicate FD. The caller retains storage and establishes
     // producer synchronization before any consumer GPU use.
@@ -297,8 +326,10 @@ fn ownership_command(
     acquire: bool,
     allow_foreign: bool,
 ) -> Result<wgpu::CommandBuffer> {
-    let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("missing Vulkan device")?;
-    let texture_hal = unsafe { texture.as_hal::<Vulkan>() }.ok_or("missing imported texture")?;
+    let hal = unsafe { device.as_hal::<Vulkan>() }
+        .ok_or_else(|| Error::unsupported("missing Vulkan device"))?;
+    let texture_hal = unsafe { texture.as_hal::<Vulkan>() }
+        .ok_or_else(|| Error::unsupported("missing imported texture"))?;
     let foreign = allow_foreign
         && hal
             .enabled_device_extensions()
@@ -392,7 +423,7 @@ fn ownership_command(
         });
     }
     if !encoded {
-        return Err("cannot record Vulkan ownership barrier".into());
+        return Err(Error::unsupported("cannot record Vulkan ownership barrier"));
     }
     drop(hal);
     Ok(encoder.finish())

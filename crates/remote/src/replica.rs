@@ -44,8 +44,7 @@ impl Replica {
     /// The restored session has its own local identity. Use `cursor` for source identity.
     /// Terminal text and child-reported intelligence remain untrusted data.
     pub fn observation(&self) -> Result<terminal_engine::automation::Observation> {
-        terminal_engine::automation::Observation::capture(self.session()?)
-            .map_err(|error| Error::Remote(error.to_string()))
+        terminal_engine::automation::Observation::capture(self.session()?).map_err(Error::from)
     }
 
     /// Request retained changes. A journal gap automatically yields a full checkpoint.

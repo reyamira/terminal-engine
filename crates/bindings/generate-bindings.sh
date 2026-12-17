@@ -10,9 +10,10 @@ Build once, then generate each language below DIR (default: target/bindings).
 --device includes the typed local application client; --directory also includes directory lookup.
 --features accepts a comma-separated Cargo feature list in addition to bindgen.
 --library reuses a built library and requires an existing bindgen executable.
-BINDGEN_BIN overrides the generator executable. Generated files stay outside source.
-Fresh builds require Python 3 and reject Cargo target configurations that change
-the host artifact directory. Use --library and BINDGEN_BIN for explicit reuse.
+BINDGEN_BIN overrides the Swift/Kotlin generator. Generated files stay outside source.
+Python builds an isolated, patched generator from the locked UniFFI source archive.
+It requires patch and Python 3.11+; the native library keeps its upstream UniFFI version.
+Fresh builds reject Cargo target configurations that change the host artifact directory.
 HELP
 }
 languages=()
@@ -92,10 +93,23 @@ fi
 bindgen="${BINDGEN_BIN:-${generated_bindgen:-$CARGO_TARGET_DIR/$profile/terminal-engine-bindgen}}"
 [[ -x "$bindgen" && -f "$library" ]] || { echo "Missing bindgen executable or shared library; build without --library first." >&2; exit 2; }
 mkdir -p "$out_dir"
+python_bindgen=
+if [[ " ${languages[*]} " == *" python "* ]]; then
+    python_bindgen="$("${PYTHON:-python3}" "$binding_root/python/build-bindgen.py" --target-dir "$CARGO_TARGET_DIR")"
+fi
 for language in "${languages[@]}"; do
     destination="$out_dir/$language"
     mkdir -p "$destination"
-    "$bindgen" generate --library "$library" --language "$language" --no-format --out-dir "$destination" >&2
+    language_bindgen="$bindgen"
+    [[ "$language" != python ]] || language_bindgen="$python_bindgen"
+    "$language_bindgen" generate --library "$library" --language "$language" --no-format --out-dir "$destination" >&2
+    if [[ "$language" == python ]]; then
+        mkdir -p "$destination/uniffi-source"
+        cp "${python_bindgen%/*}/upstream.crate" "$destination/uniffi-source/"
+        cp "$binding_root/python/uniffi-bulk.patch" "$destination/uniffi-source/"
+        cp "$binding_root/python/uniffi-NOTICE" "$destination/uniffi-source/NOTICE"
+        cp "$binding_root/../native/libghostty-vt-sys/licenses/MPL-2.0" "$destination/uniffi-source/"
+    fi
     ln -sfn "$library" "$destination/$library_name"
 done
 printf '%s\n' "$out_dir"

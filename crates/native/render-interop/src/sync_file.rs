@@ -1,5 +1,5 @@
 //! Owned Linux sync_file fences. `None` represents Vulkan's already-signalled FD -1.
-use crate::Result;
+use crate::{Error, ErrorKind, Result};
 use ash::vk;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 
@@ -38,7 +38,10 @@ impl SyncFile {
             return Err(std::io::Error::last_os_error().into());
         }
         if info.status < 0 {
-            return Err(format!("sync_file reports fence error {}", info.status).into());
+            return Err(Error::with_source(
+                ErrorKind::RecoveryRequired,
+                std::io::Error::from_raw_os_error(-info.status),
+            ));
         }
         Ok(info.status > 0)
     }

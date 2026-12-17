@@ -1,0 +1,23 @@
+--- a/src/bindings/python/templates/RustBufferTemplate.py
++++ b/src/bindings/python/templates/RustBufferTemplate.py
+@@ -270,6 +270,8 @@
+                 ctypes.memmove(ctypes.addressof(self.rbuf.data.contents) + self.rbuf.len, packed, size)
+     
+     def write(self, value):
++        if type(value) is not bytes:
++            value = memoryview(value).tobytes()
+         length = len(value)
+         with self._reserve(length):
+             if length > 0:
+--- a/src/bindings/python/templates/builtins/Bytes.py
++++ b/src/bindings/python/templates/builtins/Bytes.py
+@@ -15,5 +15,9 @@
+ 
+     @staticmethod
+     def write(value, buf):
++        # Snapshot buffers before allocation or FFI releases the GIL. Exact
++        # bytes also prevents subclass __len__ overrides from changing bounds.
++        if type(value) is not bytes:
++            value = memoryview(value).tobytes()
+         buf.write_i32(len(value))
+         buf.write(value)

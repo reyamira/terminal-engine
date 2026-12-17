@@ -58,6 +58,7 @@ pub(super) struct NativeExportStats {
 }
 
 unsafe extern "C" {
+    fn gizmo_gpu_error_kind() -> u32;
     pub(super) fn gizmo_gpu_new(
         family: *const c_char,
         points: f32,
@@ -155,10 +156,15 @@ unsafe extern "C" {
     pub(super) fn gizmo_gpu_host_readback(host: *mut c_void, out: *mut NativePixels) -> u32;
     pub(super) fn gizmo_gpu_host_free(host: *mut c_void) -> u32;
 }
-pub(super) fn native_error(operation: &str) -> String {
-    // SAFETY: Native returns a static thread-local diagnostic string.
-    format!(
-        "{operation}: {}",
-        unsafe { CStr::from_ptr(gizmo_gpu_error()) }.to_string_lossy()
-    )
+pub(super) fn native_error(operation: &str) -> super::GpuError {
+    // SAFETY: Both values describe the latest native failure on this thread.
+    let (kind, name) = unsafe {
+        (
+            gizmo_gpu_error_kind(),
+            CStr::from_ptr(gizmo_gpu_error())
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    super::GpuError::native(operation, kind, name)
 }

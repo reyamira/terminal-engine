@@ -157,9 +157,9 @@ pub struct ResumeProgram {
 #[cfg(feature = "native-offscreen")]
 pub use libghostty_vt::offscreen::{
     GpuAppearance, GpuColor, GpuDeviceState, GpuDmabuf, GpuDmabufLease, GpuDmabufPool,
-    GpuDmabufStats, GpuEglContext, GpuFontOptions, GpuFrame, GpuFrameInfo, GpuHost, GpuImeRect,
-    GpuMetrics, GpuPendingDmabuf, GpuPendingSnapshot, GpuPixels, GpuRenderLimits, GpuRenderer,
-    GpuStats, GpuSynchronizedOutput,
+    GpuDmabufStats, GpuEglContext, GpuError, GpuErrorKind, GpuFontOptions, GpuFrame, GpuFrameInfo,
+    GpuHost, GpuImeRect, GpuMetrics, GpuPendingDmabuf, GpuPendingSnapshot, GpuPixels,
+    GpuRenderLimits, GpuRenderer, GpuStats, GpuSynchronizedOutput,
 };
 
 #[cfg(feature = "native-offscreen")]

@@ -1,6 +1,6 @@
 //! Validated native font and renderer appearance settings.
 
-use super::{Result, ffi::NativeAppearance};
+use super::{GpuError, GpuErrorKind, Result, ffi::NativeAppearance};
 use std::ffi::CString;
 
 /// Native font discovery and rasterization settings.
@@ -28,23 +28,37 @@ impl Default for GpuFontOptions {
 impl GpuFontOptions {
     pub(super) fn validate(&self) -> Result<CString> {
         if !self.points.is_finite() || self.points <= 0.0 {
-            return Err("font points must be finite and positive".into());
+            return Err(GpuError::new(
+                GpuErrorKind::InvalidInput,
+                "font points must be finite and positive",
+            ));
         }
         if self.dpi_x == 0 || self.dpi_y == 0 {
-            return Err("font DPI must be positive".into());
+            return Err(GpuError::new(
+                GpuErrorKind::InvalidInput,
+                "font DPI must be positive",
+            ));
         }
         if u16::try_from(self.dpi_x).is_err() || u16::try_from(self.dpi_y).is_err() {
-            return Err("font DPI exceeds the native u16 representation".into());
+            return Err(GpuError::new(
+                GpuErrorKind::LimitExceeded,
+                "font DPI exceeds the native u16 representation",
+            ));
         }
         if self.dpi_x != self.dpi_y {
-            return Err(
-                "the native font backend requires equal horizontal and vertical DPI".into(),
-            );
+            return Err(GpuError::new(
+                GpuErrorKind::Unsupported,
+                "the native font backend requires equal horizontal and vertical DPI",
+            ));
         }
         if self.family.is_empty() {
-            return Err("font family must not be empty".into());
+            return Err(GpuError::new(
+                GpuErrorKind::InvalidInput,
+                "font family must not be empty",
+            ));
         }
-        CString::new(self.family.as_str()).map_err(|_| "font family contains NUL".into())
+        CString::new(self.family.as_str())
+            .map_err(|error| GpuError::with_source(GpuErrorKind::InvalidInput, error))
     }
 }
 /// Renderer style color, resolved against each native terminal cell.
@@ -117,10 +131,16 @@ impl GpuAppearance {
             || !self.cursor_opacity.is_finite()
             || !(0.0..=1.0).contains(&self.cursor_opacity)
         {
-            return Err("renderer opacity must be finite and within 0..=1".into());
+            return Err(GpuError::new(
+                GpuErrorKind::InvalidInput,
+                "renderer opacity must be finite and within 0..=1",
+            ));
         }
         if !self.minimum_contrast.is_finite() || !(1.0..=21.0).contains(&self.minimum_contrast) {
-            return Err("minimum contrast must be finite and within 1..=21".into());
+            return Err(GpuError::new(
+                GpuErrorKind::InvalidInput,
+                "minimum contrast must be finite and within 1..=21",
+            ));
         }
         Ok(NativeAppearance {
             background_opacity: self.background_opacity,

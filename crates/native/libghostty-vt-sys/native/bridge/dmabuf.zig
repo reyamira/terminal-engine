@@ -27,6 +27,7 @@ extern fn gizmo_dmabuf_pool_copy(pool: *anyopaque, index: u32, idle: [*]const u8
 extern fn gizmo_dmabuf_pool_stats(pool: *anyopaque, out: *ExportStats) void;
 extern fn gizmo_dmabuf_pool_free(pool: *anyopaque, lost: c_int) void;
 extern fn gizmo_dmabuf_error() [*:0]const u8;
+extern fn gizmo_dmabuf_error_kind() u32;
 
 const ExportPool = struct {
     device: *egl.SharedDevice,
@@ -72,6 +73,7 @@ export fn gizmo_gpu_dmabuf_pool_new(self: *producer.Context, node: [*:0]const u8
         alloc.destroy(pool);
         if (status == 2) return egl.deviceFailure(self.device, error.ContextLost);
         egl.last_error = std.mem.span(gizmo_dmabuf_error());
+        egl.last_error_kind = gizmo_dmabuf_error_kind();
         return 1;
     }
     egl.retainDevice(pool.device);
@@ -114,6 +116,7 @@ export fn gizmo_gpu_dmabuf_pool_copy(pool: *ExportPool, self: *producer.Context,
     };
     if (status != 0) {
         egl.last_error = std.mem.span(gizmo_dmabuf_error());
+        egl.last_error_kind = gizmo_dmabuf_error_kind();
         return 1;
     }
     return 0;

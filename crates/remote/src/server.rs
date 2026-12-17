@@ -360,6 +360,7 @@ struct ConnectionState<'a> {
     peer: EndpointId,
     grant: &'a Grant,
     service: &'a Service,
+    engine_errors: std::sync::atomic::AtomicBool,
     #[cfg(feature = "blobs")]
     attachment: tokio::sync::RwLock<()>,
     #[cfg(feature = "blobs")]

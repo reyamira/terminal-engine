@@ -107,6 +107,27 @@ Keep backing bytes alive for raw VT strings. Pass `bytes.as_slice()` rather than
 Operations can convert typed engine, automation and workflow errors to `contract::Failure` with `From`.
 Remote error conversion requires the `remote` feature. Use the code for decisions, not the message.
 
+Include a fallback arm when matching `SignalProtocol` and `ShellIntegration`.
+Use `SIGNAL_PROTOCOLS` to enumerate the current decoders. A new Rust variant still needs a compatible wire representation.
+
+Remote `Error`, `Request` and `Response` also require fallback arms.
+Peers negotiate `engine_errors` before sending typed engine failures. Earlier peers retain string failures.
+Local control prefers `terminal-engine/control/2/errors/2` and accepts the two previous protocols.
+Do not retry a command merely because an engine error reports I/O failure. It is not a transport disconnect.
+
+Use `Error::kind()` for GPU recovery decisions. Device loss, recovery required, out-of-memory and timeout are distinct.
+Inspect `std::error::Error::source()` for diagnostic causes when available.
+Regenerate bindings with the native library to receive the new categories.
+The generator and runtime now use UniFFI 0.33. Regenerate Python, Kotlin and Swift together.
+Python generation needs Python 3.11+ with tar extraction filters, `patch`, and the locked Cargo registry archives.
+The Python template patch normalizes buffer inputs before UniFFI's bulk copy. Review it before any generator upgrade.
+For existing `JournalOptions` literals, set `durability` to `JournalDurability::EveryFrame` to preserve per-frame synchronization.
+
+Review `<crate>.surface.json` beside each release API diff for open and closed enums and external type references.
+The report uses public rustdoc signatures and re-exports, not private implementation dependencies.
+It can miss macro-generated references and indirect bounds. It does not replace semver checks.
+Treat WGPU, Cosmic Text, Iroh and Opcon upgrades as API reviews when their types cross public boundaries.
+
 ### Historical migration from `0.3.0` to `0.4.0`
 
 Published `0.3.0` contains source revision `68ba1208b694872a5d9c03d3ce81288a62328cd0`.

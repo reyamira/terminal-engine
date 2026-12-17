@@ -150,6 +150,7 @@ impl JournalWriter<JournalFileWriter> {
             file,
             options.max_pending_frames,
             options.max_pending_bytes,
+            options.durability,
             |file| {
                 file.flush()?;
                 file.sync_data()

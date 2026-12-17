@@ -29,6 +29,21 @@ Do not increase the production queue to hide a sustained write deficit.
 PTY comparisons include CPU time, thread counts and descriptor counts when both records provide them.
 Compare pooled workers after warmup. Stable retained workers are different from growth across repeated cycles.
 
+## Comparing non-PTY workloads
+
+Build both revisions with matching features. Capture each on the same idle machine, using different output files:
+
+```sh
+python3 scripts/perf.py record --workload session --label release,recording \
+  --output before.jsonl -- target/graphics/release/examples/session_perf 2 64 4
+python3 scripts/perf.py compare before.jsonl after.jsonl
+```
+
+See `python3 scripts/perf.py record --help` for journal, remote, rendering and custom metrics.
+Use `import` only for archived output. Do not compare imported data with fresh captures.
+The comparison uses medians, absolute floors and observed variation. By default, regressions are advisory.
+Use `--fail-on-regression` for matched environments. Exit status 2 indicates invalid or incomparable inputs.
+
 ## Reproduce
 
 Use Linux, an idle host, and the same compiler, features, CPU settings, and build profile for comparisons.

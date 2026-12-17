@@ -5,7 +5,7 @@ use super::ffi::{
     gizmo_gpu_dmabuf_pool_free, gizmo_gpu_dmabuf_pool_new, gizmo_gpu_dmabuf_pool_stats,
     native_error,
 };
-use super::{GpuFrame, GpuRenderer, Result};
+use super::{GpuError, GpuErrorKind, GpuFrame, GpuRenderer, Result};
 use std::{
     ffi::{CString, c_void},
     marker::PhantomData,
@@ -67,7 +67,7 @@ impl GpuDmabufLease {
     }
     /// Retain the same read-only frame and its storage reuse guard.
     pub fn try_clone(&self) -> Result<Self> {
-        let fd = self.fd.try_clone().map_err(|e| e.to_string())?;
+        let fd = self.fd.try_clone()?;
         self.slot
             .leases
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -127,7 +127,10 @@ impl GpuPendingDmabuf {
                 Ok(None)
             }
             1 => Ok(self.frame.take()),
-            _ => Err("cannot poll producer DMA-BUF native fence".into()),
+            status => Err(GpuError::with_source(
+                GpuErrorKind::RecoveryRequired,
+                std::io::Error::from_raw_os_error(-status),
+            )),
         }
     }
 }
@@ -145,7 +148,7 @@ impl GpuPendingSnapshot {
             .map(|frame| {
                 // The one-shot pool has closed, so no producer can ever overwrite this FD.
                 Ok(GpuDmabuf {
-                    fd: frame.fd.try_clone().map_err(|e| e.to_string())?,
+                    fd: frame.fd.try_clone()?,
                     width: frame.width,
                     height: frame.height,
                     stride: frame.stride,
@@ -209,20 +212,21 @@ impl GpuDmabufPool {
         byte_budget: u64,
     ) -> Result<Self> {
         if slots == 0 || byte_budget == 0 {
-            return Err("export pool requires positive slots and a positive byte budget".into());
+            return Err(GpuError::new(
+                GpuErrorKind::InvalidInput,
+                "export pool requires positive slots and a positive byte budget",
+            ));
         }
         let count = usize::try_from(slots)
-            .map_err(|_| "export slot count exceeds the native representation")?;
+            .map_err(|error| GpuError::with_source(GpuErrorKind::LimitExceeded, error))?;
         let mut storage = Vec::new();
-        storage
-            .try_reserve_exact(count)
-            .map_err(|e| format!("cannot allocate export slots: {e}"))?;
+        storage.try_reserve_exact(count)?;
         let mut idle = Vec::new();
-        idle.try_reserve_exact(count)
-            .map_err(|e| format!("cannot allocate export slot state: {e}"))?;
+        idle.try_reserve_exact(count)?;
         storage.extend((0..count).map(|_| (std::sync::Arc::new(ExportSlot::default()), 0)));
         idle.resize(count, 0);
-        let node = CString::new(render_node).map_err(|_| "render node contains NUL")?;
+        let node = CString::new(render_node)
+            .map_err(|error| GpuError::with_source(GpuErrorKind::InvalidInput, error))?;
         let mut native = std::ptr::null_mut();
         // SAFETY: Native retains the existing device group and creates its own shared context.
         if unsafe {

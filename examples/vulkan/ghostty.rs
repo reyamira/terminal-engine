@@ -2,7 +2,7 @@
 //! No normal WGPU texture export is implemented or implied by this probe.
 //! Arguments: render-node columns rows iterations. All dimensions are terminal cells.
 mod sample;
-use terminal_engine::dmabuf::{Result, vulkan};
+use terminal_engine::dmabuf::vulkan;
 
 use std::{
     os::fd::AsRawFd,
@@ -13,6 +13,8 @@ use terminal_engine::{
     EglDevice, GpuDmabufLease, GpuDmabufPool, GpuPendingDmabuf, GpuRenderer, Session,
     SessionOptions, wgpu_renderer::Readback,
 };
+
+type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 
 fn ready(pending: &mut GpuPendingDmabuf) -> Result<GpuDmabufLease> {
     let mut fd = libc::pollfd {

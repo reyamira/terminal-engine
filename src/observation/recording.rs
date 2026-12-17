@@ -11,8 +11,8 @@ mod validation;
 
 pub use asciicast::{AsciicastExportOptions, AsciicastImportOptions, AsciicastVersion};
 pub use journal::{
-    JournalFileWriter, JournalHandle, JournalOptions, JournalReadLimits, JournalRecovery,
-    JournalSideEvent, JournalSideEventKind, JournalWriter, RecoveryStatus,
+    JournalDurability, JournalFileWriter, JournalHandle, JournalOptions, JournalReadLimits,
+    JournalRecovery, JournalSideEvent, JournalSideEventKind, JournalWriter, RecoveryStatus,
 };
 pub use playback::Playback;
 pub(crate) use recorder::SessionRecorder;

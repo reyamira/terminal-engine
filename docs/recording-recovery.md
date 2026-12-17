@@ -33,6 +33,17 @@ time offset in microseconds, and event kind. Byte events use padded base64.
 Call `stop_stream` to flush. This event log is not an asciicast or seekable
 recording. The host owns storage, durability and recovery of incomplete lines.
 
+Choose `JournalOptions::durability` for file recordings:
+
+- `EveryFrame` (default): the worker synchronizes each frame before writing another.
+- `GroupCommit { max_frames, max_bytes }`: synchronize frames already queued together, without waiting for more.
+  An individual frame larger than the group byte limit gets its own group.
+- `OnFlush`: synchronize only at explicit barriers or closure. A crash can lose all writes since the last successful barrier.
+
+Queue admission never proves durability. A crash can lose queued frames under every policy.
+Use a successful explicit flush or stop before reporting that data is durable.
+Changing the policy does not change the file format or increase queue limits.
+
 For crash recovery, `start_durable_recording` writes a new private journal.
 Its bounded queue stops on overflow instead of blocking terminal work.
 Check the returned handle for failures. `flush` waits for durability;

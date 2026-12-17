@@ -43,8 +43,50 @@ use targets::TARGET_USAGE;
 fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
 }
-fn gpu_error(error: impl std::fmt::Display) -> Error {
-    Error::new(ErrorKind::Native, error.to_string())
+pub(crate) fn gpu_error(error: impl std::error::Error + Send + Sync + 'static) -> Error {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    let mut kind = ErrorKind::Native;
+    while let Some(source) = cause {
+        if source.is::<wgpu::RequestAdapterError>() {
+            kind = ErrorKind::Unsupported;
+            break;
+        }
+        if source.is::<glyphon::PrepareError>() {
+            kind = ErrorKind::LimitExceeded;
+            break;
+        }
+        if source.is::<glyphon::RenderError>() {
+            kind = ErrorKind::State;
+            break;
+        }
+        if let Some(error) = source.downcast_ref::<wgpu::PollError>() {
+            kind = match error {
+                wgpu::PollError::Timeout => ErrorKind::Timeout,
+                wgpu::PollError::WrongSubmissionIndex(..) => ErrorKind::InvalidInput,
+            };
+            break;
+        }
+        if let Some(error) = source.downcast_ref::<wgpu::hal::DeviceError>() {
+            kind = match error {
+                wgpu::hal::DeviceError::Lost => ErrorKind::DeviceLost,
+                wgpu::hal::DeviceError::OutOfMemory => ErrorKind::OutOfMemory,
+                _ => ErrorKind::Native,
+            };
+            break;
+        }
+        if let Some(error) = source.downcast_ref::<wgpu::Error>() {
+            kind = match error {
+                wgpu::Error::OutOfMemory { .. } => ErrorKind::OutOfMemory,
+                wgpu::Error::Validation { .. } => ErrorKind::InvalidInput,
+                _ => ErrorKind::Native,
+            };
+            if kind != ErrorKind::Native {
+                break;
+            }
+        }
+        cause = source.source();
+    }
+    Error::with_source(kind, error)
 }
 
 /// A retained terminal texture and per-terminal rendering state.

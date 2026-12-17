@@ -241,6 +241,13 @@ async fn response_identifiers_preserve_published_68ba120_tags() {
                 }),
             }),
         ),
+        (
+            16,
+            Response::EngineFailure(
+                terminal_engine::Error::new(terminal_engine::ErrorKind::Rejected, "rejected")
+                    .into(),
+            ),
+        ),
     ];
     for (identifier, response) in responses {
         assert_identifier(identifier, response).await;

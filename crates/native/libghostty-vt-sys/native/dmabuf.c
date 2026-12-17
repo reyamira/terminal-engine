@@ -4,6 +4,7 @@
 #include <EGL/eglext.h>
 #include <GL/glcorearb.h>
 #include <gbm.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <limits.h>
@@ -37,10 +38,19 @@ struct export_pool {
 };
 typedef void (*ImageTargetTexture)(GLenum, void *);
 static _Thread_local char error_text[256];
+static _Thread_local uint32_t error_kind;
+uint32_t gizmo_dmabuf_error_kind(void) { return error_kind; }
 const char *gizmo_dmabuf_error(void) { return error_text; }
 static int fail(const char *message) {
-    snprintf(error_text, sizeof error_text, "%s (EGL %#x)", message, eglGetError());
+    EGLint error = eglGetError();
+    error_kind = error == EGL_CONTEXT_LOST ? 1 : error == EGL_BAD_ALLOC ? 3 : 0;
+    snprintf(error_text, sizeof error_text, "%s (EGL %#x)", message, error);
     return 1;
+}
+static int fail_kind(uint32_t kind, const char *message) {
+    int result = fail(message);
+    if (!error_kind) error_kind = kind;
+    return result;
 }
 static int gl_error(void) {
     PFNGLGETERRORPROC get = (PFNGLGETERRORPROC)eglGetProcAddress("glGetError");
@@ -54,15 +64,18 @@ static int gl_error(void) {
     }
     if (first == GL_NO_ERROR) return 0;
     snprintf(error_text, sizeof error_text, "DMA-BUF GL error %#x", first);
+    error_kind = first == GL_CONTEXT_LOST ? 1 : first == GL_OUT_OF_MEMORY ? 3 : 2;
     return first == GL_CONTEXT_LOST ? 2 : 1;
 }
-#define LOAD(type, name) type name = (type)eglGetProcAddress(#name); if (!name) return fail("missing " #name)
+#define LOAD(type, name) type name = (type)eglGetProcAddress(#name); if (!name) return fail_kind(4, "missing " #name)
 
 // Zero timeout only. A sync_file is independent of EGL and remains pollable after teardown.
 int gizmo_dmabuf_poll(int fd) {
     struct pollfd p = { .fd = fd, .events = POLLIN };
     int ready = poll(&p, 1, 0);
-    if (ready < 0 || (p.revents & (POLLERR | POLLNVAL))) return -1;
+    if (ready < 0) return errno == EINTR ? 0 : -errno;
+    if (p.revents & POLLNVAL) return -EBADF;
+    if (p.revents & POLLERR) return -EIO;
     return ready && (p.revents & POLLIN) ? 1 : 0;
 }
 static int extension(const char *list, const char *name) {
@@ -102,12 +115,12 @@ void gizmo_dmabuf_pool_free(struct export_pool *pool, int lost) {
 }
 int gizmo_dmabuf_pool_new(const char *node, uint32_t count, uint64_t budget, struct export_pool **out) {
     *out = NULL; error_text[0] = 0;
-    if (!count || !budget) return fail("export pool requires positive slots and a positive byte budget");
+    if (!count || !budget) return fail_kind(5, "export pool requires positive slots and a positive byte budget");
     if (count > (SIZE_MAX - sizeof(struct export_pool)) / sizeof(struct slot))
-        return fail("export pool allocation size overflows size_t");
+        return fail_kind(6, "export pool allocation size overflows size_t");
     EGLDisplay display = eglGetCurrentDisplay();
     const char *extensions = eglQueryString(display, EGL_EXTENSIONS);
-    if (!extension(extensions, "EGL_ANDROID_native_fence_sync")) return fail("EGL_ANDROID_native_fence_sync is required; no blocking fallback");
+    if (!extension(extensions, "EGL_ANDROID_native_fence_sync")) return fail_kind(4, "EGL_ANDROID_native_fence_sync is required; no blocking fallback");
     LOAD(PFNEGLQUERYDISPLAYATTRIBEXTPROC, eglQueryDisplayAttribEXT);
     LOAD(PFNEGLQUERYDEVICESTRINGEXTPROC, eglQueryDeviceStringEXT);
     // Check all entry points before allocating resources.
@@ -129,9 +142,9 @@ int gizmo_dmabuf_pool_new(const char *node, uint32_t count, uint64_t budget, str
     const char *producer = eglQueryDeviceStringEXT((EGLDeviceEXT)device, EGL_DRM_RENDER_NODE_FILE_EXT);
     struct stat a, b;
     if (!producer || stat(producer, &a) || stat(node, &b) || a.st_rdev != b.st_rdev)
-        return fail("producer EGL device and requested DRM render node differ");
+        return fail_kind(5, "producer EGL device and requested DRM render node differ");
     struct export_pool *pool = calloc(1, sizeof *pool + count * sizeof(struct slot));
-    if (!pool) return fail("cannot allocate export pool");
+    if (!pool) return fail_kind(3, "cannot allocate export pool");
     pool->display = display; pool->count = count; pool->budget = budget; pool->render_fd = -1;
     pool->max_texture = max_texture;
     for (uint32_t i = 0; i < count; ++i) pool->slots[i].fd = pool->slots[i].fence = -1;
@@ -168,24 +181,24 @@ static int allocate_slot(struct export_pool *pool, struct slot *s, uint32_t widt
     if (minimum_bytes > pool->budget - pool->stats.allocated_bytes)
         reclaim_idle(pool, s, idle);
     if (minimum_bytes > pool->budget) {
-        fail("one export frame exceeds the pool byte capacity"); return 4;
+        fail_kind(6, "one export frame exceeds the pool byte capacity"); return 4;
     }
     if (minimum_bytes > pool->budget - pool->stats.allocated_bytes) return 3;
     const uint64_t modifier = 0;
     s->bo = gbm_bo_create_with_modifiers2(pool->gbm, width, height, GBM_FORMAT_ARGB8888, &modifier, 1, GBM_BO_USE_RENDERING);
-    if (!s->bo) return fail("cannot allocate linear ARGB8888 GPU buffer");
+    if (!s->bo) return fail_kind(errno == ENOMEM ? 3 : 0, "cannot allocate linear ARGB8888 GPU buffer");
     if (gbm_bo_get_modifier(s->bo) != 0 || gbm_bo_get_plane_count(s->bo) != 1)
-        return fail("GBM did not allocate single-plane linear storage");
+        return fail_kind(4, "GBM did not allocate single-plane linear storage");
     const uint32_t stride = gbm_bo_get_stride(s->bo);
     const uint32_t offset = gbm_bo_get_offset(s->bo, 0);
     if (stride > INT_MAX || offset > INT_MAX)
-        return fail("GBM stride or offset exceeds EGLint representation");
+        return fail_kind(6, "GBM stride or offset exceeds EGLint representation");
     const uint64_t bytes = (uint64_t)stride * height;
     if (bytes > pool->budget - pool->stats.allocated_bytes) reclaim_idle(pool, s, idle);
     if (bytes > pool->budget - pool->stats.allocated_bytes) {
         int oversized = bytes > pool->budget;
         gbm_bo_destroy(s->bo); s->bo = NULL;
-        if (oversized) { fail("one export frame's actual GBM stride exceeds the pool byte capacity"); return 4; }
+        if (oversized) { fail_kind(6, "one export frame's actual GBM stride exceeds the pool byte capacity"); return 4; }
         return 3;
     }
     // UINT64_MAX is the uncapped mode; the subtraction above also prevents overflow.
@@ -214,12 +227,12 @@ void gizmo_dmabuf_pool_stats(struct export_pool *pool, struct export_stats *out)
 int gizmo_dmabuf_pool_copy(struct export_pool *pool, uint32_t index, const uint8_t *idle, uint32_t source, uint32_t width, uint32_t height, struct gizmo_dmabuf *out) {
     memset(out, 0, sizeof *out); out->fd = out->fence = -1;
     error_text[0] = 0;
-    if (pool->poisoned || index >= pool->count) return fail("invalid or poisoned export pool");
-    if (!idle || !idle[index]) return fail("export slot still has active leases");
+    if (pool->poisoned || index >= pool->count) return fail_kind(pool->poisoned ? 2 : 5, "invalid or poisoned export pool");
+    if (!idle || !idle[index]) return fail_kind(8, "export slot still has active leases");
     if (!width || !height || width > INT_MAX || height > INT_MAX)
-        return fail("export dimensions exceed GLsizei representation");
+        return fail_kind(6, "export dimensions exceed GLsizei representation");
     if (width > (uint32_t)pool->max_texture || height > (uint32_t)pool->max_texture)
-        return fail("export dimensions exceed GL_MAX_TEXTURE_SIZE");
+        return fail_kind(6, "export dimensions exceed GL_MAX_TEXTURE_SIZE");
     struct slot *s = &pool->slots[index];
     if (s->fence >= 0) {
         pool->stats.reuse_polls += 1;

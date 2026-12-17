@@ -220,17 +220,22 @@ fn receipt_expiry_is_unknown_and_does_not_permanently_block_input() {
             durable: None,
         },
     );
+    let rejected = Uuid::new_v4();
     assert!(matches!(
         dispatch(
             &mut host,
             connection,
             Request::Input {
-                id: Uuid::new_v4(),
+                id: rejected,
                 bytes: vec![1]
             },
             None
         ),
-        Err(Error::Uncertain(_))
+        Err(Error::Engine(error)) if error.kind() == terminal_engine::ErrorKind::Unsupported
+    ));
+    assert!(matches!(
+        dispatch(&mut host, connection, Request::Receipt { id: rejected }, None),
+        Err(Error::Engine(error)) if error.kind() == terminal_engine::ErrorKind::Unsupported
     ));
     assert!(matches!(
         dispatch(

@@ -5,7 +5,7 @@
 //! No wire validation can prove that a peer submitted the work it claims.
 //! Disconnect drops outstanding producer leases into quarantine, never reuse.
 use crate::{
-    Result,
+    Error, ErrorKind, Result,
     native::{ExportLease, FrameDescriptor, FrameInfo},
     sync_file::SyncFile,
 };
@@ -98,11 +98,16 @@ fn wait(fd: BorrowedFd<'_>, events: PollFlags, deadline: Instant) -> Result<()> 
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
-            .ok_or("transport deadline exceeded")?;
+            .ok_or_else(|| Error::new(ErrorKind::Timeout, "transport deadline exceeded"))?;
         let timeout = Timespec::try_from(remaining)?;
         let mut fds = [PollFd::new(&fd, events)];
         match poll(&mut fds, Some(&timeout)) {
-            Ok(0) => return Err("transport deadline exceeded".into()),
+            Ok(0) => {
+                return Err(Error::new(
+                    ErrorKind::Timeout,
+                    "transport deadline exceeded",
+                ));
+            }
             Ok(_) => return Ok(()), // recv/send reports EOF or socket error precisely.
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => return Err(error.into()),
@@ -199,7 +204,10 @@ impl Channel {
                 Err(rustix::io::Errno::AGAIN) => wait(self.fd(), PollFlags::OUT, deadline)?,
                 Err(rustix::io::Errno::INTR) => {
                     if Instant::now() >= deadline {
-                        return Err("transport deadline exceeded".into());
+                        return Err(Error::new(
+                            ErrorKind::Timeout,
+                            "transport deadline exceeded",
+                        ));
                     }
                 }
                 Err(error) => return Err(error.into()),
@@ -225,7 +233,10 @@ impl Channel {
                 }
                 Err(rustix::io::Errno::INTR) => {
                     if Instant::now() >= deadline {
-                        return Err("transport deadline exceeded".into());
+                        return Err(Error::new(
+                            ErrorKind::Timeout,
+                            "transport deadline exceeded",
+                        ));
                     }
                     continue;
                 }
@@ -510,7 +521,7 @@ mod tests {
         assert!(Consumer::new(receiver).receive().is_err());
         let (_sender, receiver) = pair();
         let start = Instant::now();
-        assert!(receiver.receive().is_err());
+        assert_eq!(receiver.receive().err().unwrap().kind(), ErrorKind::Timeout);
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 

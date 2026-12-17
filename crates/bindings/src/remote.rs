@@ -22,6 +22,11 @@ type ReplicaOwner = Rc<SharedReplica>;
 pub enum RemoteError {
     #[error("invalid remote configuration: {detail}")]
     Invalid { detail: String },
+    #[error("remote engine operation failed: {detail}")]
+    Engine {
+        category: crate::EngineErrorCategory,
+        detail: String,
+    },
     #[error("remote operation failed: {detail}")]
     Failed { detail: String },
     /// Input might have reached the host. Query its UUID; do not send it again automatically.
@@ -44,6 +49,12 @@ pub(crate) fn failed(error: impl std::fmt::Display) -> RemoteError {
 pub(crate) fn remote(error: terminal_engine_remote::Error) -> RemoteError {
     match error {
         terminal_engine_remote::Error::Uncertain(detail) => RemoteError::Uncertain { detail },
+        terminal_engine_remote::Error::Engine(error) => match crate::engine(error) {
+            crate::BindingError::Engine { category, detail } => {
+                RemoteError::Engine { category, detail }
+            }
+            error => failed(error),
+        },
         error => failed(error),
     }
 }
@@ -370,7 +381,7 @@ pub(crate) fn replica_observation(replica: &mut Replica) -> Result<RemoteObserva
         .ok_or_else(|| failed("missing remote cursor"))?;
     let native =
         terminal_engine::automation::Observation::capture(replica.session().map_err(remote)?)
-            .map_err(failed)?;
+            .map_err(|error| remote(error.into()))?;
     let mut observation = convert_observation(native);
     observation.session_id = session.to_string();
     observation.alive = !replica.is_exited();

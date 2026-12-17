@@ -1,5 +1,5 @@
 use super::ipc::{LIMIT, configure, finish, limits, read_u64, write_u64};
-use crate::{diagnostic::Snapshot, sample::Sample};
+use crate::{Result, diagnostic::Snapshot, sample::Sample};
 use std::{
     io::Read,
     os::{
@@ -9,7 +9,6 @@ use std::{
     path::Path,
 };
 use terminal_engine::dmabuf::{
-    Result,
     native::{ConsumerFrame, ExportPool},
     transport::{Channel, Consumer, Producer},
     vulkan,

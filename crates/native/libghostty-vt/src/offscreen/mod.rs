@@ -15,6 +15,7 @@
 //! handles require the explicit unsafe lifetime/share-group contract.
 
 mod dmabuf;
+mod error;
 mod ffi;
 mod frame;
 mod host;
@@ -24,6 +25,7 @@ mod renderer;
 pub use dmabuf::{
     GpuDmabuf, GpuDmabufLease, GpuDmabufPool, GpuDmabufStats, GpuPendingDmabuf, GpuPendingSnapshot,
 };
+pub use error::{GpuError, GpuErrorKind};
 pub use frame::{GpuFrame, GpuFrameInfo, GpuPixels};
 pub use host::{GpuDeviceState, GpuEglContext, GpuHost};
 pub use options::{GpuAppearance, GpuColor, GpuFontOptions};
@@ -31,7 +33,7 @@ pub use renderer::{
     GpuImeRect, GpuMetrics, GpuRenderLimits, GpuRenderer, GpuStats, GpuSynchronizedOutput,
 };
 
-type Result<T, E = String> = std::result::Result<T, E>;
+type Result<T, E = GpuError> = std::result::Result<T, E>;
 
 /// Whether the terminal's effective native mode reports motion without a button.
 /// This reads the same tracking state as the encoder, without changing its history.

@@ -142,12 +142,12 @@ fn supplied_gpu_presents_views_and_recovers_from_real_device_loss() {
             .err()
             .unwrap()
             .kind(),
-        ErrorKind::Native
+        ErrorKind::DeviceLost
     );
     assert_eq!(renderer.backend(), Backend::Gpu);
     assert_eq!(
         strict.render_rgba(&mut session).err().unwrap().kind(),
-        ErrorKind::Native
+        ErrorKind::DeviceLost
     );
     assert_eq!(strict.backend(), Backend::Gpu);
     let fallback = renderer.render_rgba(&mut session).unwrap();
@@ -155,7 +155,7 @@ fn supplied_gpu_presents_views_and_recovers_from_real_device_loss() {
     assert_eq!(renderer.gpu_backend(), None);
     assert_eq!(
         renderer.fallback_reason().unwrap().kind(),
-        ErrorKind::Native
+        ErrorKind::DeviceLost
     );
     let diagnostic = renderer.fallback_diagnostic().unwrap();
     assert_eq!(diagnostic.gpu_backend, GpuBackend::Portable);
@@ -175,11 +175,11 @@ fn supplied_gpu_presents_views_and_recovers_from_real_device_loss() {
             .err()
             .unwrap()
             .kind(),
-        ErrorKind::Native
+        ErrorKind::DeviceLost
     );
     assert_eq!(
         renderer.rebind_gpu(&resources).err().unwrap().kind(),
-        ErrorKind::Native
+        ErrorKind::DeviceLost
     );
     assert_eq!(renderer.backend(), Backend::Cpu);
     assert!(renderer.fallback_reason().is_some());
