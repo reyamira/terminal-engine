@@ -34,6 +34,8 @@ Send `RecoveryEvent::Wake` after platform resume. Send `RecoveryEvent::NetworkCh
 
 The direct transport automatically retries safe reads with bounded reconnect attempts. If transport recovery fails, the driver reports `Offline` and waits for a platform event or explicit retry. Permission and protocol errors stop the driver. Completed sessions stop after final output drains.
 
+For device targets, interrupted reads also report `Offline`. Writes with uncertain outcomes never restart automatically. After a local daemon restart, obtain its new public address through trusted local IPC. Call `DeviceClient::replace_local_addr(address)`, then notify `RecoveryEvent::Retry`. Existing calls keep their original endpoint. This does not change the session owner's identity or restore writer authority.
+
 Cancellation interrupts idle waits and recovery. The driver retains its cached replica. Cancellation does not claim or release a writer. Use `target_mut()` between runs for explicit actions, then resume synchronization. Drop performs no asynchronous release; close the target when finished.
 
 ## Writer handoff

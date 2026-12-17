@@ -106,6 +106,7 @@ struct Disconnect {
 struct Attached {
     handle: Attachment,
     writer: Option<WriterLease>,
+    control_expires: Option<u64>,
 }
 
 struct InputRecord {

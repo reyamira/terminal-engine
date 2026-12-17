@@ -8,6 +8,7 @@ pub(crate) enum Expected {
     Sessions,
     Attached(SessionId),
     Ok,
+    DetachIdle,
     Update(Option<Cursor>),
     Input(Option<u64>),
     Key,
@@ -26,7 +27,10 @@ impl Expected {
     pub(crate) fn new(session: Option<SessionId>, request: &Request) -> Result<Self> {
         let expected = match request {
             Request::List => Self::Sessions,
-            Request::Attach { session: attached } => {
+            Request::Attach { session: attached }
+            | Request::AttachControlled {
+                session: attached, ..
+            } => {
                 if session.is_some_and(|session| session != *attached) {
                     return Err(Error::Invalid(
                         "attachment does not match selected session".into(),
@@ -35,6 +39,7 @@ impl Expected {
                 Self::Attached(*attached)
             }
             Request::Claim | Request::Release | Request::Resize { .. } => Self::Ok,
+            Request::DetachIdle => Self::DetachIdle,
             Request::Sync { since } | Request::View { since } => Self::Update(*since),
             Request::Watch { since } | Request::ViewWatch { since } => Self::Update(Some(*since)),
             Request::Input { bytes, .. } => Self::Input(Some(bytes.len() as u64)),
@@ -93,6 +98,8 @@ impl Expected {
             | (Self::History, Response::History(_))
             | (Self::Checkpoint, Response::Checkpoint(_)) => true,
             (Self::Attached(expected), Response::Attached(actual)) => expected == actual,
+            (Self::DetachIdle, Response::Ok) => true,
+            (Self::DetachIdle, Response::Attached(actual)) => session == Some(*actual),
             (Self::Collaboration(since), Response::Collaboration(snapshot)) => {
                 session == Some(snapshot.cursor.session)
                     && snapshot.participants.len() <= crate::collaboration::MAX_PARTICIPANTS

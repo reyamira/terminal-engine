@@ -50,7 +50,6 @@ async fn cached_attach_preserves_live_writers_but_never_restores_disconnected_le
                 columns: 91,
                 rows: 24,
             },
-            Request::Release,
         ] {
             assert!(matches!(
                 f.call(f.app, session, request).await,
@@ -66,6 +65,8 @@ async fn cached_attach_preserves_live_writers_but_never_restores_disconnected_le
         };
         assert_eq!(update.cursor.session, session);
         f.call(f.other, session, Request::Claim).await.unwrap();
+        // A stale wrapper can release safely without disturbing the new writer.
+        f.call(f.app, session, Request::Release).await.unwrap();
         f.call(
             f.other,
             session,

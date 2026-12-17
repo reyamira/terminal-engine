@@ -342,6 +342,16 @@ async fn collaboration_requests_round_trip_through_local_rpc_encoding() {
         },
     )
     .await;
+    assert_identifier(
+        23,
+        Request::AttachControlled {
+            session: session(),
+            write: false,
+            expires: Some(123),
+        },
+    )
+    .await;
+    assert_identifier(24, Request::DetachIdle).await;
     let id = Uuid::from_u128(4);
     let point = Point { row: 1, column: 2 };
     let selection = Selection {

@@ -104,7 +104,7 @@ pub fn callbacks(
     })?;
     // Ghostty owns framing, cancellation and ordering with all other effects.
     // Its limit includes the OSC number and first separator.
-    terminal.set_unknown_max_bytes(16 * 1024)?;
+    terminal.set_unknown_max_bytes(crate::intelligence::OSC_CONTENT_LIMIT)?;
     let reports = effects.clone();
     terminal.on_unknown_sequence(move |term, sequence| {
         let UnknownSequence::Osc {

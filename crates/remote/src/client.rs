@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Error, Request, Result, SessionId,
+    Error, Request, Result,
     network::{self, Wire},
 };
 
@@ -114,7 +114,7 @@ struct Inner {
 #[derive(Default)]
 struct State {
     live: Option<Live>,
-    attachment: Option<SessionId>,
+    attachment: Option<Request>,
     binding: Option<network::Binding>,
     routes: Vec<EndpointAddr>,
 }
@@ -167,7 +167,7 @@ impl Client {
         let state = self.lock().await?;
         let live = state.live.as_ref().ok_or_else(disconnected)?;
         if live.connection.close_reason().is_some() {
-            return Err(disconnected());
+            return Err(network::connection_error(&live.connection, disconnected()));
         }
         Ok(live.connection.clone())
     }

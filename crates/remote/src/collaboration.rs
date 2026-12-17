@@ -199,6 +199,18 @@ impl Room {
             self.event(EventKind::WriterChanged(writer));
         }
     }
+    pub(crate) fn restrict_control(&mut self, id: Uuid, write: bool) {
+        let participant = self.participants.get_mut(&id).unwrap();
+        if participant.can_control && !write {
+            participant.can_control = false;
+            self.requests.retain(|_, request| request.participant != id);
+            self.event(EventKind::Presence(id));
+        }
+    }
+
+    pub(crate) fn can_control(&self, id: Uuid) -> bool {
+        self.participants.get(&id).is_some_and(|p| p.can_control)
+    }
     pub(crate) fn target(&self, actor: Uuid, target: Uuid) -> Result<()> {
         if self.writer != Some(actor) {
             return Err(Error::Denied);

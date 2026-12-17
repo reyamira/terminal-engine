@@ -20,6 +20,11 @@ pub const ALPN: &[u8] = b"terminal-engine/remote/2";
 /// Optional application negotiation, with the unchanged version-2 ALPN as fallback.
 pub const NEGOTIATION_ALPN: &[u8] = b"terminal-engine/remote/2/capabilities/1";
 
+// Authenticated application close codes. Existing peers still see a normal QUIC
+// application close; new clients distinguish permanent rejection from an outage.
+pub(crate) const DENIED_CLOSE: u32 = 2;
+pub(crate) const INVALID_CLOSE: u32 = 3;
+
 pub(crate) fn is_terminal_alpn(alpn: &[u8]) -> bool {
     alpn == ALPN || alpn == NEGOTIATION_ALPN
 }
@@ -227,7 +232,7 @@ async fn dial_on(endpoint: &Endpoint, addr: EndpointAddr, device: bool) -> Resul
             .connect_with_opts(addr, NEGOTIATION_ALPN, options)
             .await
             .map_err(disconnected)?;
-        connecting.await.map_err(disconnected)
+        connecting.await.map_err(connecting_error)
     })
     .await
     .map_err(|_| Error::Disconnected("connection handshake timed out".into()))?
@@ -267,13 +272,10 @@ pub(crate) struct Wire {
 }
 
 impl Wire {
-    fn new(send: SendStream, receive: RecvStream, client: bool) -> Self {
+    fn new(send: SendStream, receive: RecvStream, client: bool, receive_limit: usize) -> Self {
         Self {
             send: FramedWrite::new(send, codec(MAX_FRAME)),
-            receive: FramedRead::new(
-                receive,
-                codec(if client { MAX_FRAME } else { REQUEST_FRAME }),
-            ),
+            receive: FramedRead::new(receive, codec(receive_limit)),
             reset_on_drop: client,
         }
     }
@@ -317,13 +319,20 @@ fn codec(limit: usize) -> LengthDelimitedCodec {
 
 pub(crate) async fn open(connection: &Connection) -> Result<Wire> {
     let (send, receive) = connection.open_bi().await.map_err(disconnected)?;
-    Ok(Wire::new(send, receive, true))
+    Ok(Wire::new(send, receive, true, MAX_FRAME))
 }
 
 pub(crate) async fn accept_stream(connection: &Connection) -> Result<Wire> {
+    accept_stream_with_limit(connection, REQUEST_FRAME).await
+}
+
+pub(crate) async fn accept_stream_with_limit(
+    connection: &Connection,
+    request_limit: usize,
+) -> Result<Wire> {
     // QUIC only announces the stream after the peer sends data on it.
     let (send, receive) = connection.accept_bi().await.map_err(disconnected)?;
-    Ok(Wire::new(send, receive, false))
+    Ok(Wire::new(send, receive, false, request_limit))
 }
 
 pub(crate) async fn send<T: Serialize>(wire: &mut Wire, value: &T) -> Result<()> {
@@ -346,6 +355,47 @@ pub(crate) async fn receive<T: DeserializeOwned>(wire: &mut Wire) -> Result<T> {
 
 fn disconnected(error: impl std::fmt::Display) -> Error {
     Error::Disconnected(error.to_string())
+}
+
+fn rejection(error: &iroh::endpoint::ConnectionError) -> Option<Error> {
+    match error {
+        iroh::endpoint::ConnectionError::ApplicationClosed(close)
+            if close.error_code == DENIED_CLOSE.into() =>
+        {
+            Some(Error::Denied)
+        }
+        iroh::endpoint::ConnectionError::ApplicationClosed(close)
+            if close.error_code == INVALID_CLOSE.into() =>
+        {
+            Some(Error::Invalid("peer rejected the remote protocol".into()))
+        }
+        _ => None,
+    }
+}
+
+fn connecting_error(error: impl std::error::Error + 'static) -> Error {
+    let mut source: &dyn std::error::Error = &error;
+    loop {
+        if let Some(error) = source.downcast_ref::<iroh::endpoint::ConnectionError>()
+            && let Some(rejection) = rejection(error)
+        {
+            return rejection;
+        }
+        match source.source() {
+            Some(next) => source = next,
+            None => return disconnected(error),
+        }
+    }
+}
+
+pub(crate) fn connection_error(connection: &Connection, error: Error) -> Error {
+    if matches!(error, Error::Disconnected(_) | Error::Io(_))
+        && let Some(reason) = connection.close_reason()
+        && let Some(rejection) = rejection(&reason)
+    {
+        return rejection;
+    }
+    error
 }
 
 fn wire_error(error: io::Error) -> Error {

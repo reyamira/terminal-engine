@@ -43,7 +43,7 @@ pub(super) async fn serve(
                     }
                     let peer=conn.remote_id();
                     let Some(grant)=peers.borrow().get(&peer).filter(|grant| grant.valid()).cloned() else {
-                        conn.close(1u32.into(),b"unpaired or expired");return;
+                        conn.close(network::DENIED_CLOSE.into(),b"unpaired or expired");return;
                     };
                     let id = Uuid::new_v4();
                     let end = grant.end.child_token();
@@ -66,16 +66,22 @@ pub(super) async fn serve(
                         blob_bytes: std::sync::atomic::AtomicU64::new(0),
                     };
                     // Drop all dispatch futures before releasing leases and staged files.
-                    tokio::select! {
+                    let failure = tokio::select! {
                         biased;
-                        _=stop.cancelled()=>{},
-                        _=end.cancelled()=>{},
-                        _=grant.expired()=>{},
-                        _=conn.closed()=>{},
-                        _=session.run(&conn)=>{},
-                    }
+                        _=stop.cancelled()=>None,
+                        _=end.cancelled()=>None,
+                        _=grant.expired()=>Some(Error::Denied),
+                        _=conn.closed()=>None,
+                        result=session.run(&conn)=>result.err(),
+                    };
                     end.cancel();
-                    conn.close(0u32.into(),b"closed");
+                    if !grant.valid() || matches!(failure, Some(Error::Denied)) {
+                        conn.close(network::DENIED_CLOSE.into(), b"access denied");
+                    } else if matches!(failure, Some(Error::Invalid(_))) {
+                        conn.close(network::INVALID_CLOSE.into(), b"incompatible protocol");
+                    } else {
+                        conn.close(0u32.into(), b"closed");
+                    }
                     #[cfg(feature = "device")]
                     session.detach_provider().await;
                     service.host.disconnect(id).await;

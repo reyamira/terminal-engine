@@ -351,6 +351,35 @@ fn explicit_agent_reports_round_trip_without_control_injection() {
     assert!(state.snapshot().agent.unwrap().task_progress_revision > progress_revision);
 }
 
+#[cfg(feature = "session")]
+#[test]
+fn agent_report_limit_matches_native_osc_capture() {
+    let limit = crate::intelligence::OSC_CONTENT_LIMIT - "26;Version=1;CodeAgent=".len();
+    let name = "a".repeat(limit + 3);
+    let report = AgentReport {
+        code_agent: &name[..limit],
+        session_id: None,
+        status: None,
+        task_progress: None,
+        detail: None,
+    };
+    let mut session = crate::Session::replay(Default::default()).unwrap();
+    session
+        .feed(report.encode_osc26().unwrap().as_bytes())
+        .unwrap();
+    assert_eq!(
+        session.intelligence().agent.unwrap().code_agent,
+        report.code_agent
+    );
+    for extra in 1..=3 {
+        let oversized = AgentReport {
+            code_agent: &name[..limit + extra],
+            ..report
+        };
+        assert_eq!(oversized.encode_osc26(), Err(AgentReportError::TooLarge));
+    }
+}
+
 #[test]
 fn protocol_discovery_does_not_invent_child_support() {
     let mut state = Intelligence::default();

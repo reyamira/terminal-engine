@@ -412,12 +412,14 @@ impl TargetClient {
         }
     }
 
-    /// Reject further work, then release any acknowledged or uncertain writer.
+    /// Reject further work, then release this application's writer, including a handoff.
     /// This never closes the shared raw client or another target's endpoint.
     /// Call again after failure to retry release. Drop does not perform network work.
     pub async fn close(&mut self) -> Result<()> {
         self.closed = true;
         if self.target.kind() == TargetKind::Device {
+            // A host handoff can grant authority without changing this handle's evidence.
+            self.lease = LeaseState::Uncertain;
             return self.release().await;
         }
         self.lease = LeaseState::Uncertain;

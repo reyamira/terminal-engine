@@ -8,6 +8,9 @@ use std::{
 use super::*;
 use crate::{Access, Host, SecretKey, target::LeaseState};
 
+#[cfg(feature = "device")]
+mod device;
+
 fn host() -> Result<Arc<Host>> {
     Ok(Arc::new(Host::from_commands(
         &[vec!["/bin/cat".into()]],

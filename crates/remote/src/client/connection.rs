@@ -17,7 +17,7 @@ use super::{
     Client, CommandEvidence, Inner, Lifecycle, Live, REQUEST_TIMEOUT, State, WriterEvidence,
     deadline, disconnected,
 };
-use crate::{Error, Network, Request, Response, Result, SessionId, network};
+use crate::{Error, Network, Request, Response, Result, network};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_DELAYS: [Duration; 3] = [
@@ -145,7 +145,7 @@ impl Client {
             for addr in &state.routes {
                 match self
                     .until_closed(deadline(
-                        self.establish(addr.clone(), state.attachment, state.binding),
+                        self.establish(addr.clone(), state.attachment.as_ref(), state.binding),
                         DIAL_TIMEOUT,
                     ))
                     .await
@@ -174,7 +174,7 @@ impl Client {
     async fn establish(
         &self,
         addr: EndpointAddr,
-        attachment: Option<SessionId>,
+        attachment: Option<&Request>,
         previous: Option<network::Binding>,
     ) -> Result<Live> {
         #[cfg(feature = "device")]
@@ -185,52 +185,59 @@ impl Client {
         };
         #[cfg(not(feature = "device"))]
         let connection = network::dial(&self.inner.endpoint, addr).await?;
-        let mut exchange = Exchange::new(&connection);
-        let mut wire = network::open(&connection).await?;
-        let protocol = if connection.alpn() == network::NEGOTIATION_ALPN {
-            network::send(
-                &mut wire,
-                &network::Opening::Negotiate {
-                    negotiate: crate::protocol::Negotiation::current(),
-                },
-            )
-            .await?;
-            match network::receive::<crate::protocol::NegotiationReply>(&mut wire).await? {
-                crate::protocol::NegotiationReply::Supported(protocol)
-                    if protocol.version == crate::PROTOCOL_VERSION && !protocol.legacy =>
-                {
-                    protocol
+        let setup = async {
+            let mut exchange = Exchange::new(&connection);
+            let mut wire = network::open(&connection).await?;
+            let protocol = if connection.alpn() == network::NEGOTIATION_ALPN {
+                network::send(
+                    &mut wire,
+                    &network::Opening::Negotiate {
+                        negotiate: crate::protocol::Negotiation::current(),
+                    },
+                )
+                .await?;
+                match network::receive::<crate::protocol::NegotiationReply>(&mut wire).await? {
+                    crate::protocol::NegotiationReply::Supported(protocol)
+                        if protocol.version == crate::PROTOCOL_VERSION && !protocol.legacy =>
+                    {
+                        protocol
+                    }
+                    _ => {
+                        return Err(Error::Invalid(
+                            "incompatible remote protocol; upgrade the older peer".into(),
+                        ));
+                    }
                 }
-                _ => {
-                    return Err(Error::Invalid(
-                        "incompatible remote protocol; upgrade the older peer".into(),
-                    ));
-                }
+            } else {
+                crate::NegotiatedProtocol::legacy()
+            };
+            // Establish the ordered command stream before any independent stream.
+            if let (Some(_), Some(predecessor)) = (attachment, previous)
+                && protocol.capabilities.supports("connection_replacement")
+            {
+                network::send(&mut wire, &network::Opening::Replace { predecessor }).await?;
+            } else {
+                network::send(&mut wire, &Request::List).await?;
             }
-        } else {
-            crate::NegotiatedProtocol::legacy()
-        };
-        // Establish the ordered command stream before any independent stream.
-        if let (Some(_), Some(predecessor)) = (attachment, previous)
-            && protocol.capabilities.supports("connection_replacement")
-        {
-            network::send(&mut wire, &network::Opening::Replace { predecessor }).await?;
-        } else {
-            network::send(&mut wire, &Request::List).await?;
-        }
-        match response_result(network::receive(&mut wire).await?)? {
-            Response::Sessions(_) => {}
-            _ => return Err(Error::Invalid("unexpected initialization response".into())),
-        }
-        if let Some(session) = attachment {
-            network::send(&mut wire, &Request::Attach { session }).await?;
             match response_result(network::receive(&mut wire).await?)? {
-                Response::Attached(attached) if attached == session => {}
-                _ => return Err(Error::Invalid("unexpected attachment response".into())),
+                Response::Sessions(_) => {}
+                _ => return Err(Error::Invalid("unexpected initialization response".into())),
             }
+            if let Some(attachment) = attachment {
+                protocol.preflight(attachment)?;
+                network::send(&mut wire, attachment).await?;
+                match response_result(network::receive(&mut wire).await?)? {
+                    Response::Attached(attached) if Some(attached) == attachment.attachment() => {}
+                    _ => return Err(Error::Invalid("unexpected attachment response".into())),
+                }
+            }
+            exchange.complete();
+            self.inner.evidence.lock().unwrap().attached = attachment.is_some();
+            Ok((wire, protocol))
         }
-        exchange.complete();
-        self.inner.evidence.lock().unwrap().attached = attachment.is_some();
+        .await;
+        let (wire, protocol) =
+            setup.map_err(|error| network::connection_error(&connection, error))?;
         Ok(Live {
             connection,
             wire,

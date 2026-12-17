@@ -51,6 +51,9 @@ impl<S: HostedSessions> HostOwner<S> {
             .connections
             .get(&connection)
             .ok_or_else(|| invalid("attach a session first"))?;
+        if !self.collaboration[&attached.handle.session_id()].can_control(connection) {
+            return Err(Error::Denied);
+        }
         let writer = attached
             .writer
             .as_ref()
@@ -92,6 +95,7 @@ impl<S: HostedSessions> HostOwner<S> {
                 return Ok(Reply::Response(Response::Ok));
             }
             HostRequest::Writer(session) => {
+                self.expire_control(*session)?;
                 if self.attachments.state(*session).is_none() {
                     return Err(invalid("unknown shared session"));
                 }
@@ -126,7 +130,7 @@ impl<S: HostedSessions> HostOwner<S> {
                     self.attachments.sessions().collect(),
                 )));
             }
-            Request::Attach { session } => {
+            Request::Attach { session } | Request::AttachControlled { session, .. } => {
                 // Validate the replacement before revoking the current attachment.
                 if self.attachments.state(*session).is_none() {
                     return Err(invalid("unknown session"));
@@ -163,6 +167,7 @@ impl<S: HostedSessions> HostOwner<S> {
                         Attached {
                             handle,
                             writer: None,
+                            control_expires: None,
                         },
                     );
                     self.collaboration.entry(*session).or_default().join(
@@ -170,6 +175,29 @@ impl<S: HostedSessions> HostOwner<S> {
                         call.peer,
                         call.access,
                     )?;
+                }
+                if let Request::AttachControlled { write, expires, .. } = &*request {
+                    let attached = self.connections.get_mut(&connection).unwrap();
+                    attached.control_expires = match (attached.control_expires, *expires) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    self.collaboration
+                        .get_mut(session)
+                        .unwrap()
+                        .restrict_control(connection, *write);
+                    if !self.collaboration[session].can_control(connection) {
+                        if let Some(writer) =
+                            self.connections.get_mut(&connection).unwrap().writer.take()
+                        {
+                            self.attachments.release_writer(&writer).map_err(remote)?;
+                            self.collaboration
+                                .get_mut(session)
+                                .unwrap()
+                                .set_writer(None);
+                        }
+                    }
+                    self.expire_control(*session)?;
                 }
                 return Ok(Reply::Response(Response::Attached(*session)));
             }
@@ -180,9 +208,13 @@ impl<S: HostedSessions> HostOwner<S> {
         }
         let handle = self.attached(connection)?;
         let session = handle.session_id();
+        self.expire_control(session)?;
         let visible_only = matches!(&*request, Request::View { .. } | Request::ViewWatch { .. });
         let response = match request {
             Request::Claim => {
+                if !self.collaboration[&session].can_control(connection) {
+                    return Err(Error::Denied);
+                }
                 let lease = self.attachments.claim_writer(&handle).map_err(remote)?;
                 self.connections.get_mut(&connection).unwrap().writer = Some(lease);
                 self.collaboration
@@ -202,6 +234,22 @@ impl<S: HostedSessions> HostOwner<S> {
                     }),
                 );
                 Response::Ok
+            }
+            Request::DetachIdle => {
+                if self.connections[&connection].writer.is_some() {
+                    Response::Attached(session)
+                } else {
+                    let attached = self.connections.remove(&connection).unwrap();
+                    self.attachments
+                        .disconnect(&attached.handle)
+                        .map_err(remote)?;
+                    self.collaboration
+                        .get_mut(&session)
+                        .unwrap()
+                        .leave(connection);
+                    self.notify(session);
+                    Response::Ok
+                }
             }
             Request::Collaboration => Response::Collaboration(
                 self.collaboration[&session].snapshot(session, connection, None)?,

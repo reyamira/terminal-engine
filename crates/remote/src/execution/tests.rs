@@ -43,6 +43,87 @@ async fn started(service: &Service, id: Uuid) {
 }
 
 #[tokio::test]
+async fn queued_work_wakes_an_idle_worker_while_another_worker_runs() {
+    use futures_util::FutureExt;
+    use std::{
+        future::Future,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Wake, Waker},
+    };
+
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut policy = Policy::default();
+    policy.limits.workers = 2;
+    policy.operations.insert(
+        "hold".into(),
+        operation("exec /bin/sleep 30", directory.path()),
+    );
+    policy.operations.insert(
+        "finish".into(),
+        Operation::new("/bin/true", directory.path()),
+    );
+    let mut server = Server::start(policy).await.unwrap();
+    // Drive the two workers explicitly so their registration order is fixed.
+    for worker in server.workers.drain(..) {
+        worker.abort();
+        let _ = worker.await;
+    }
+    let service = server.service();
+    let owner = peer();
+    service
+        .set_grant(owner, grant(&["hold", "finish"]))
+        .unwrap();
+    let first = Command::new("hold", 1);
+    service.submit(owner, first.clone()).unwrap();
+    // Model a queue item whose notification was already claimed by a worker.
+    assert!(service.shared.wake.notified().now_or_never().is_some());
+    let mut busy = Box::pin(worker(service.shared.clone()));
+    assert!(futures_util::poll!(&mut busy).is_pending());
+    assert_eq!(
+        service.status(owner, first.id).unwrap().status,
+        Status::Running
+    );
+
+    let mut idle = Box::pin(worker(service.shared.clone()));
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(woken.clone());
+    assert!(
+        idle.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    let second = Command::new("finish", 2);
+    service.submit(owner, second.clone()).unwrap();
+    assert!(
+        woken.0.load(Ordering::SeqCst),
+        "idle worker lost the queue wakeup"
+    );
+
+    server.workers.push(tokio::spawn(busy));
+    server.workers.push(tokio::spawn(idle));
+    assert_eq!(
+        service
+            .wait(owner, second.id, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .status,
+        Status::Succeeded
+    );
+    assert_eq!(
+        service.status(owner, first.id).unwrap().status,
+        Status::Running
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn named_policy_isolation_queue_cancellation_and_replay() {
     let directory = tempfile::tempdir().unwrap();
     let mut policy = Policy::default();
@@ -409,6 +490,74 @@ async fn authenticated_network_runs_named_tasks_and_preserves_background_ownersh
         stranger_endpoint.close(),
         default_endpoint.close()
     );
+}
+
+#[tokio::test]
+async fn network_accepts_maximum_allowlisted_json_escaped_parameters() {
+    let directory = tempfile::tempdir().unwrap();
+    let name = "m".repeat(64);
+    let value = "\u{1}".repeat(1024);
+    let mut command = Command::new(&name, u64::MAX);
+    command.timeout_ms = Some(3_600_000);
+    let mut op = Operation::new("/bin/printf", directory.path());
+    op.timeout = Duration::from_secs(3600);
+    op.arguments.push(Argument::Literal("%s".into()));
+    for index in 0..32 {
+        let key = format!("{index:064}");
+        op.parameters
+            .insert(key.clone(), [value.clone()].into_iter().collect());
+        op.arguments.push(Argument::Parameter(key.clone()));
+        command.parameters.insert(key, value.clone());
+    }
+    // All bytes need six-byte JSON escaping, beyond the terminal request cap.
+    assert!(serde_json::to_vec(&command).unwrap().len() > 128 * 1024);
+    let mut policy = Policy::default();
+    policy.operations.insert(name.clone(), op);
+    let server = Server::start(policy).await.unwrap();
+    let service = server.service();
+    let host = Network::direct(crate::SecretKey::generate())
+        .bind_execution()
+        .await
+        .unwrap();
+    let device = Network::direct(crate::SecretKey::generate())
+        .bind_execution()
+        .await
+        .unwrap();
+    service.set_grant(device.id(), grant(&[&name])).unwrap();
+    let port = host
+        .bound_sockets()
+        .into_iter()
+        .find(|addr| addr.is_ipv4())
+        .unwrap()
+        .port();
+    let address =
+        crate::EndpointAddr::from(host.id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+    let stop = CancellationToken::new();
+    let listener = {
+        let service = service.clone();
+        let host = host.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            service.serve(&host, stop).await.unwrap();
+        })
+    };
+    let client = Client::connect(&device, address).await.unwrap();
+    assert_eq!(client.submit(command.clone()).await.unwrap().id, command.id);
+    assert_eq!(
+        client
+            .wait(command.id, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .status,
+        Status::Succeeded
+    );
+    let result = client.result(command.id).await.unwrap().unwrap();
+    assert_eq!(result.stdout.bytes, vec![1; 32 * 1024]);
+    assert!(!result.stdout.truncated);
+    stop.cancel();
+    listener.await.unwrap();
+    server.shutdown().await;
+    tokio::join!(host.close(), device.close());
 }
 
 #[tokio::test]

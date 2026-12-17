@@ -87,7 +87,7 @@ async fn cancelled_client_stream_interrupts_the_server_request_direction() {
 }
 
 #[tokio::test]
-async fn oversized_request_is_rejected_before_payload_decoding() {
+async fn request_frame_boundaries_remain_protocol_specific() {
     let server = Network::direct(SecretKey::generate()).bind().await.unwrap();
     let client = Network::direct(SecretKey::generate()).bind().await.unwrap();
     let (outgoing, incoming) = pair(
@@ -96,16 +96,34 @@ async fn oversized_request_is_rejected_before_payload_decoding() {
         EndpointAddr::from(server.id()).with_ip_addr(loopback(&server)),
     )
     .await;
-    let mut request = open(&outgoing).await.unwrap();
-    let payload = "x".repeat(REQUEST_FRAME);
-    // Its JSON string delimiters push this frame over the request cap.
-    send(&mut request, &payload).await.unwrap();
-    let mut response = accept_stream(&incoming).await.unwrap();
-    assert!(matches!(
-        receive::<String>(&mut response).await,
-        Err(Error::Invalid(_))
-    ));
-    drop((request, response));
+    tokio::time::timeout(TEST_DEADLINE, async {
+        for execution in [false, true] {
+            let limit = if execution {
+                crate::execution::REQUEST_FRAME
+            } else {
+                REQUEST_FRAME
+            };
+            for extra in [0, 1] {
+                let mut request = open(&outgoing).await.unwrap();
+                // Include both JSON string delimiters in the exact frame length.
+                let payload = "x".repeat(limit - 2 + extra);
+                send(&mut request, &payload).await.unwrap();
+                let mut response = if execution {
+                    accept_stream_with_limit(&incoming, limit).await.unwrap()
+                } else {
+                    accept_stream(&incoming).await.unwrap()
+                };
+                let result = receive::<String>(&mut response).await;
+                if extra == 0 {
+                    assert_eq!(result.unwrap(), payload);
+                } else {
+                    assert!(matches!(result, Err(Error::Invalid(_))));
+                }
+            }
+        }
+    })
+    .await
+    .expect("request frame boundary deadline");
     outgoing.close(0u32.into(), b"done");
     tokio::join!(server.close(), client.close());
 }

@@ -29,7 +29,8 @@ const HOST_SLOTS: usize = 16;
 /// App identities and grants must come from the authenticated local control service.
 pub struct Broker {
     endpoint: iroh::Endpoint,
-    state: StdMutex<State>,
+    state: Arc<StdMutex<State>>,
+    admission: Arc<Mutex<()>>,
     stop: CancellationToken,
     input_key: [u8; 32],
     tasks: StdMutex<JoinSet<()>>,
@@ -40,6 +41,13 @@ struct State {
     slots: HashMap<Key, Arc<Slot>>,
     apps: HashMap<EndpointId, CancellationToken>,
     tick: u64,
+}
+
+impl State {
+    fn has_room(&self, key: Key) -> bool {
+        self.slots.contains_key(&key)
+            || self.slots.keys().filter(|(id, _, _)| *id == key.0).count() < HOST_SLOTS
+    }
 }
 
 struct Slot {
@@ -70,7 +78,8 @@ impl Broker {
         );
         Self {
             endpoint,
-            state: StdMutex::new(State::default()),
+            state: Arc::new(StdMutex::new(State::default())),
+            admission: Arc::new(Mutex::new(())),
             stop: CancellationToken::new(),
             input_key,
             tasks: StdMutex::new(JoinSet::new()),
@@ -90,25 +99,14 @@ impl Broker {
         // Presence and control belong to one app. Never merge app identities into
         // a shared terminal attachment, even when both apps have identical grants.
         let key = (host.addr.id, session, app);
-        let (slot, app_end, evicted) = {
+        // Serialize admission while the host atomically checks an eviction candidate.
+        let admission = self.admission.clone().lock_owned().await;
+        let admission = self.make_room(key, admission).await?;
+        let (slot, app_end) = {
             let mut state = self.state.lock().unwrap();
             if self.stop.is_cancelled() {
                 return Err(closed());
             }
-            let evicted = if !state.slots.contains_key(&key)
-                && state.slots.keys().filter(|(id, _, _)| *id == key.0).count() >= HOST_SLOTS
-            {
-                let idle = state
-                    .slots
-                    .iter()
-                    .filter(|((id, _, _), slot)| *id == key.0 && slot.evictable())
-                    .min_by_key(|(_, slot)| slot.last_used.load(Ordering::Relaxed))
-                    .map(|(key, _)| *key)
-                    .ok_or(Error::Busy)?;
-                state.slots.remove(&idle)
-            } else {
-                None
-            };
             let app_end = state.apps.entry(app).or_default().clone();
             state.tick = state.tick.saturating_add(1);
             let tick = state.tick;
@@ -128,8 +126,9 @@ impl Broker {
                 .clone();
             slot.last_used.store(tick, Ordering::Relaxed);
             slot.users.fetch_add(1, Ordering::Relaxed);
-            (slot, app_end, evicted)
+            (slot, app_end)
         };
+        drop(admission);
         if matches!(
             &request,
             Request::Collaboration | Request::CollaborationWatch { .. } | Request::Collaborate(_)
@@ -144,9 +143,6 @@ impl Broker {
             slot: &slot,
         };
         let work = async {
-            if let Some(evicted) = evicted {
-                close_slots(vec![evicted]).await;
-            }
             let mut initialized = false;
             let client = slot
                 .client
@@ -154,7 +150,24 @@ impl Broker {
                     let client =
                         Client::connect_on(self.endpoint.clone(), host.addr.clone()).await?;
                     if let Some(session) = session {
-                        match client.call(Request::Attach { session }).await? {
+                        let protocol = client.negotiated_protocol().await?;
+                        let attach = if protocol.capabilities.supports("controlled_attachments") {
+                            Request::AttachControlled {
+                                session,
+                                write: grant.access.write,
+                                expires: grant.expires,
+                            }
+                        } else {
+                            if protocol.capabilities.supports("collaboration")
+                                && (!grant.access.write || grant.expires.is_some())
+                            {
+                                return Err(Error::Invalid(
+                                    "peer cannot constrain app control; upgrade the peer".into(),
+                                ));
+                            }
+                            Request::Attach { session }
+                        };
+                        match client.call(attach).await? {
                             Response::Attached(id) if id == session => {}
                             _ => {
                                 return Err(Error::Invalid(
@@ -236,6 +249,84 @@ impl Broker {
             )),
             response => Ok(response),
         }
+    }
+
+    async fn make_room(
+        &self,
+        key: Key,
+        admission: OwnedMutexGuard<()>,
+    ) -> Result<OwnedMutexGuard<()>> {
+        if self.state.lock().unwrap().has_room(key) {
+            return Ok(admission);
+        }
+        let state = self.state.clone();
+        let stop = self.stop.clone();
+        let (send, receive) = oneshot::channel();
+        {
+            let mut tasks = self.tasks.lock().unwrap();
+            while tasks.try_join_next().is_some() {}
+            // A cancelled admission must drain its detach and finish removing the slot.
+            // Holding admission until then prevents another caller from reusing that slot.
+            tasks.spawn(async move {
+                let result = async {
+                    loop {
+                        if stop.is_cancelled() {
+                            return Err(closed());
+                        }
+                        let (idle, slot) = {
+                            let state = state.lock().unwrap();
+                            if state.has_room(key) {
+                                return Ok(admission);
+                            }
+                            state
+                                .slots
+                                .iter()
+                                .filter(|((id, _, _), slot)| *id == key.0 && slot.evictable())
+                                .min_by_key(|(_, slot)| slot.last_used.load(Ordering::Relaxed))
+                                .map(|(key, slot)| (*key, slot.clone()))
+                                .ok_or(Error::Busy)?
+                        };
+                        if idle.1.is_some()
+                            && let Some(client) = slot.client.get()
+                        {
+                            let protocol = client.negotiated_protocol().await?;
+                            if protocol.capabilities.supports("controlled_attachments") {
+                                // Only the host can check a handoff and detach atomically.
+                                match client.call(Request::DetachIdle).await? {
+                                    Response::Ok => {}
+                                    Response::Attached(_) => {
+                                        slot.collaboration.store(true, Ordering::Release);
+                                        continue;
+                                    }
+                                    _ => {
+                                        return Err(Error::Invalid(
+                                            "unexpected idle detach response".into(),
+                                        ));
+                                    }
+                                }
+                            } else if protocol.capabilities.supports("collaboration") {
+                                slot.collaboration.store(true, Ordering::Release);
+                                continue;
+                            }
+                        }
+                        {
+                            let mut state = state.lock().unwrap();
+                            if state
+                                .slots
+                                .get(&idle)
+                                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                            {
+                                state.slots.remove(&idle);
+                            }
+                        }
+                        close_slots(vec![slot]).await;
+                    }
+                }
+                .await;
+                let _ = send.send(result);
+            });
+        }
+        receive.await.unwrap_or_else(|_| Err(closed()))
     }
 
     /// Cancel this app's calls before releasing its leases.
@@ -454,7 +545,6 @@ async fn ordered_call(
     let needs_writer = matches!(
         &request,
         Request::Claim
-            | Request::Release
             | Request::Input { .. }
             | Request::Key { .. }
             | Request::Resize { .. }
@@ -481,8 +571,7 @@ async fn ordered_call(
         }
     }
     match &request {
-        Request::Release
-        | Request::Input { .. }
+        Request::Input { .. }
         | Request::Key { .. }
         | Request::Resize { .. }
         | Request::Collaborate(
@@ -543,6 +632,14 @@ fn authorize(
     session: Option<SessionId>,
     request: &Request,
 ) -> Result<Option<SessionId>> {
+    if matches!(
+        request,
+        Request::AttachControlled { .. } | Request::DetachIdle
+    ) {
+        return Err(Error::Invalid(
+            "the broker manages attachment control limits".into(),
+        ));
+    }
     if !grant.valid() {
         return Err(Error::Denied);
     }

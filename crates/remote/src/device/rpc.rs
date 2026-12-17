@@ -2,7 +2,7 @@ use super::{Control, PAIR_ALPN, runtime::Runtime};
 use crate::{EndpointAddr, EndpointId, Error, Request, Result, SecretKey, SessionId, read_key};
 use iroh::{
     Endpoint,
-    endpoint::{Connection, NetReportConfig, PortmapperConfig, presets},
+    endpoint::{ConnectOptions, Connection, NetReportConfig, PortmapperConfig, presets},
 };
 use irpc::{
     channel::{mpsc, oneshot},
@@ -17,6 +17,7 @@ use tokio::time::timeout;
 
 // Local apps can receive the same versioned continuations as remote clients.
 const LOCAL: &[u8] = b"terminal-engine/control/2";
+const TYPED_LOCAL: &[u8] = b"terminal-engine/control/2/errors/1";
 const DEADLINE: Duration = Duration::from_secs(15);
 const PART: usize = 256 * 1024;
 const MAX_REPLY: usize = crate::MAX_FRAME + PART;
@@ -57,6 +58,26 @@ enum Part {
     Denied,
     Uncertain(String),
     Busy,
+    // Appended tags are sent only after TYPED_LOCAL negotiation.
+    Invalid(String),
+    Disconnected(String),
+    Io(String),
+}
+
+impl Part {
+    fn failure(error: Error, typed: bool) -> Self {
+        match error {
+            Error::Denied => Self::Denied,
+            Error::Busy => Self::Busy,
+            Error::Uncertain(message) => Self::Uncertain(message),
+            Error::Invalid(message) if typed => Self::Invalid(message),
+            Error::Disconnected(message) if typed => Self::Disconnected(message),
+            Error::Io(error) if typed => Self::Io(error.to_string()),
+            // Legacy clients keep their original Failure text. Remote strings
+            // are never parsed as typed errors, even on the new protocol.
+            other => Self::Failure(other.to_string()),
+        }
+    }
 }
 
 #[rpc_requests(message=LocalMessage)]
@@ -112,7 +133,7 @@ pub(super) async fn loopback(key: SecretKey) -> Result<Endpoint> {
         .clear_address_lookup()
         .portmapper_config(PortmapperConfig::Disabled)
         .net_report_config(NetReportConfig::minimal())
-        .alpns(vec![LOCAL.to_vec()])
+        .alpns(vec![TYPED_LOCAL.to_vec(), LOCAL.to_vec()])
         .bind()
         .await
         .map_err(lost)
@@ -121,17 +142,35 @@ pub(super) async fn loopback(key: SecretKey) -> Result<Endpoint> {
 /// Authenticated application connection. Only the approved application key is needed.
 pub struct DeviceClient {
     endpoint: Endpoint,
-    addr: EndpointAddr,
+    addr: std::sync::RwLock<EndpointAddr>,
 }
 impl DeviceClient {
     pub async fn new(addr: EndpointAddr, key: SecretKey) -> Result<Self> {
+        Self::validate_local_addr(&addr)?;
+        Ok(Self {
+            endpoint: loopback(key).await?,
+            addr: std::sync::RwLock::new(addr),
+        })
+    }
+
+    fn validate_local_addr(addr: &EndpointAddr) -> Result<()> {
         if addr.addrs.len() != 1 || !addr.ip_addrs().any(|a| a.ip().is_loopback()) {
             return Err(Error::Denied);
         }
-        Ok(Self {
-            endpoint: loopback(key).await?,
-            addr,
-        })
+        Ok(())
+    }
+
+    /// Explicitly trust a replacement local daemon endpoint after its restart.
+    /// Obtain this address from the owner's private control file or authenticated IPC.
+    /// Existing calls retain their pinned endpoint. This never replays a call.
+    pub fn replace_local_addr(&self, addr: EndpointAddr) -> Result<()> {
+        Self::validate_local_addr(&addr)?;
+        *self.addr.write().unwrap() = addr;
+        Ok(())
+    }
+
+    fn local_addr(&self) -> EndpointAddr {
+        self.addr.read().unwrap().clone()
     }
     pub fn id(&self) -> EndpointId {
         self.endpoint.id()
@@ -143,7 +182,7 @@ impl DeviceClient {
     /// Read the daemon's public identity through the pinned local endpoint.
     /// Requires an approved application, publisher, or the owner key.
     pub async fn device_id(&self) -> Result<EndpointId> {
-        let conn = timeout(DEADLINE, self.endpoint.connect(self.addr.clone(), LOCAL))
+        let conn = timeout(DEADLINE, self.endpoint.connect(self.local_addr(), LOCAL))
             .await
             .map_err(lost)?
             .map_err(lost)?;
@@ -154,7 +193,7 @@ impl DeviceClient {
     }
 
     pub(super) async fn register(&self, sessions: Vec<SessionId>) -> Result<Connection> {
-        let conn = timeout(DEADLINE, self.endpoint.connect(self.addr.clone(), LOCAL))
+        let conn = timeout(DEADLINE, self.endpoint.connect(self.local_addr(), LOCAL))
             .await
             .map_err(lost)?
             .map_err(lost)?;
@@ -188,16 +227,36 @@ impl DeviceClient {
         command: Control,
         reply_deadline: Duration,
     ) -> Result<T> {
-        let conn = timeout(DEADLINE, self.endpoint.connect(self.addr.clone(), LOCAL))
-            .await
-            .map_err(lost)?
-            .map_err(lost)?;
+        let options = ConnectOptions::new().with_additional_alpns(vec![LOCAL.to_vec()]);
+        let conn = timeout(DEADLINE, async {
+            self.endpoint
+                .connect_with_opts(self.local_addr(), TYPED_LOCAL, options)
+                .await
+                .map_err(lost)?
+                .await
+                .map_err(lost)
+        })
+        .await
+        .map_err(lost)??;
         let _exchange = LocalExchange(conn.clone());
         let rpc = irpc::Client::<LocalProtocol>::boxed(conn);
         let watch = match &command {
             Control::Remote { request, .. } => request.is_subscription(),
             #[cfg(feature = "directory")]
             Control::WatchDirectory { .. } => true,
+            _ => false,
+        };
+        let safe = match &command {
+            Control::Remote { request, .. } => request.is_safe_read(),
+            Control::Status
+            | Control::Sessions
+            | Control::Hosts
+            | Control::Discover
+            | Control::Tailnet => true,
+            #[cfg(feature = "directory")]
+            Control::Directory { .. }
+            | Control::WatchDirectory { .. }
+            | Control::CachedDirectory { .. } => true,
             _ => false,
         };
         let exchange = async {
@@ -240,6 +299,9 @@ impl DeviceClient {
                 let last = matches!(part, Part::End(_));
                 let data = match part {
                     Part::Failure(e) => return Err(Error::Remote(e)),
+                    Part::Invalid(e) => return Err(Error::Invalid(e)),
+                    Part::Disconnected(e) => return Err(Error::Disconnected(e)),
+                    Part::Io(e) => return Err(Error::Io(std::io::Error::other(e))),
                     Part::Denied => return Err(Error::Denied),
                     Part::Busy => return Err(Error::Busy),
                     Part::Uncertain(e) => return Err(Error::Uncertain(e)),
@@ -266,7 +328,7 @@ impl DeviceClient {
                 .and_then(|r| r)
         };
         match result {
-            Err(Error::Disconnected(message)) => Err(Error::Uncertain(message)),
+            Err(Error::Disconnected(message)) if !safe => Err(Error::Uncertain(message)),
             other => other,
         }
     }
@@ -289,6 +351,7 @@ pub(super) async fn local(
     data: &std::sync::Arc<Semaphore>,
 ) {
     let peer = conn.remote_id();
+    let typed = conn.alpn() == TYPED_LOCAL;
     let Ok(Ok(Some(message))) = timeout(DEADLINE, read_request::<LocalProtocol>(&conn)).await
     else {
         return;
@@ -386,11 +449,8 @@ pub(super) async fn local(
                 }
                 Part::End(chunks.remainder().to_vec())
             }
-            Ok(_) => Part::Failure("reply exceeds device limit".into()),
-            Err(Error::Denied) => Part::Denied,
-            Err(Error::Busy) => Part::Busy,
-            Err(Error::Uncertain(message)) => Part::Uncertain(message),
-            Err(error) => Part::Failure(error.to_string()),
+            Ok(_) => Part::failure(invalid("reply exceeds device limit"), typed),
+            Err(error) => Part::failure(error, typed),
         };
         let _ = tx.send(last).await;
         drop(tx);

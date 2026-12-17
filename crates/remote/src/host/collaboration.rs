@@ -2,6 +2,35 @@ use super::*;
 use crate::collaboration::Command;
 
 impl<S: HostedSessions> HostOwner<S> {
+    pub(super) fn expire_control(&mut self, session: SessionId) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        while let Some(connection) = self.connections.iter().find_map(|(id, attached)| {
+            (attached.handle.session_id() == session
+                && attached
+                    .control_expires
+                    .is_some_and(|expires| expires <= now))
+            .then_some(*id)
+        }) {
+            let attached = self.connections.get_mut(&connection).unwrap();
+            if let Some(writer) = attached.writer.take() {
+                self.attachments.release_writer(&writer).map_err(remote)?;
+                self.collaboration
+                    .get_mut(&session)
+                    .unwrap()
+                    .set_writer(None);
+            }
+            attached.control_expires = None;
+            self.collaboration
+                .get_mut(&session)
+                .unwrap()
+                .restrict_control(connection, false);
+        }
+        Ok(())
+    }
+
     pub(super) fn collaborate(
         &mut self,
         actor: Uuid,

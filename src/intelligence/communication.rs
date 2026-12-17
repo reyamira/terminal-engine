@@ -41,7 +41,8 @@ impl AgentReport<'_> {
     /// Encode one ST-terminated report. This does not send it or retain its fields.
     /// Text is base64 encoded, never interpreted as terminal control sequences.
     pub fn encode_osc26(&self) -> Result<String, AgentReportError> {
-        if self.code_agent.len() > 16 * 1024 {
+        const PREFIX: &str = "26;Version=1;CodeAgent=";
+        if self.code_agent.len() > super::OSC_CONTENT_LIMIT - PREFIX.len() {
             return Err(AgentReportError::TooLarge);
         }
         if self.code_agent.is_empty()
@@ -52,10 +53,7 @@ impl AgentReport<'_> {
         {
             return Err(AgentReportError::InvalidAgent);
         }
-        let mut length = "Version=1;CodeAgent="
-            .len()
-            .checked_add(self.code_agent.len())
-            .ok_or(AgentReportError::TooLarge)?;
+        let mut length = PREFIX.len() + self.code_agent.len();
         for (key, value) in [("SessionId", self.session_id), ("Detail", self.detail)] {
             if let Some(value) = value {
                 if !is_display_text(value) {
@@ -88,11 +86,12 @@ impl AgentReport<'_> {
                 .checked_add(";TaskProgress=".len() + digits + 1)
                 .ok_or(AgentReportError::TooLarge)?;
         }
-        if length > 16 * 1024 {
+        if length > super::OSC_CONTENT_LIMIT {
             return Err(AgentReportError::TooLarge);
         }
-        let mut output = String::with_capacity(length + 7);
-        output.push_str("\x1b]26;Version=1;CodeAgent=");
+        let mut output = String::with_capacity(length + 4);
+        output.push_str("\x1b]");
+        output.push_str(PREFIX);
         output.push_str(self.code_agent);
         for (key, value) in [("SessionId", self.session_id), ("Detail", self.detail)] {
             if let Some(value) = value {

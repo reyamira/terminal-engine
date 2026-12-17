@@ -517,46 +517,51 @@ pub(super) fn empty_result(status: Status) -> TaskResult {
 
 async fn worker(shared: Arc<Shared>) {
     loop {
-        let wake = shared.wake.notified();
-        tokio::pin!(wake);
-        // Register before inspecting the queue; notify_one stores only one permit.
-        wake.as_mut().enable();
-        if shared.stop.is_cancelled() {
-            return;
-        }
-        let work = {
-            let mut state = shared.state.lock().unwrap();
-            let mut work = None;
-            while let Some(id) = state.queue.pop_front() {
-                let entry = &state.tasks[&id];
-                let reason = if state.entry(entry.owner, id).is_err() {
-                    Some(Status::Cancelled)
-                } else if Instant::now() >= entry.deadline {
-                    Some(Status::TimedOut)
-                } else {
-                    entry.reason
-                };
-                if let Some(reason) = reason {
-                    state.cancel(id, reason, &shared.policy.limits);
-                    continue;
-                }
-                let entry = state.tasks.get_mut(&id).unwrap();
-                entry.task.send_modify(|task| {
-                    task.status = Status::Running;
-                    task.started_unix_ms = Some(now_ms());
-                });
-                work = Some((
-                    id,
-                    entry.command.clone(),
-                    entry.cancel.clone(),
-                    entry.deadline,
-                ));
-                break;
+        let (id, command, cancel, deadline) = {
+            let wake = shared.wake.notified();
+            tokio::pin!(wake);
+            // Register before inspecting the queue; notify_one stores only one permit.
+            wake.as_mut().enable();
+            if shared.stop.is_cancelled() {
+                return;
             }
+            let work = {
+                let mut state = shared.state.lock().unwrap();
+                let mut work = None;
+                while let Some(id) = state.queue.pop_front() {
+                    let entry = &state.tasks[&id];
+                    let reason = if state.entry(entry.owner, id).is_err() {
+                        Some(Status::Cancelled)
+                    } else if Instant::now() >= entry.deadline {
+                        Some(Status::TimedOut)
+                    } else {
+                        entry.reason
+                    };
+                    if let Some(reason) = reason {
+                        state.cancel(id, reason, &shared.policy.limits);
+                        continue;
+                    }
+                    let entry = state.tasks.get_mut(&id).unwrap();
+                    entry.task.send_modify(|task| {
+                        task.status = Status::Running;
+                        task.started_unix_ms = Some(now_ms());
+                    });
+                    work = Some((
+                        id,
+                        entry.command.clone(),
+                        entry.cancel.clone(),
+                        entry.deadline,
+                    ));
+                    break;
+                }
+                work
+            };
+            let Some(work) = work else {
+                tokio::select! { _ = shared.stop.cancelled() => return, _ = &mut wake => continue }
+            };
+            // Drop the registered waiter before running; only idle workers may
+            // consume notifications for subsequently queued tasks.
             work
-        };
-        let Some((id, command, cancel, deadline)) = work else {
-            tokio::select! { _ = shared.stop.cancelled() => return, _ = &mut wake => continue }
         };
         let operation = &shared.policy.operations[&command.operation];
         let (result, artifacts) = process::run(

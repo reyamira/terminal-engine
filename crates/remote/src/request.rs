@@ -5,7 +5,6 @@ impl Request {
     pub(crate) fn authorize(&self, access: Access, scope: Option<SessionId>) -> Result<()> {
         let allowed = match self {
             Self::Claim
-            | Self::Release
             | Self::Input { .. }
             | Self::Key { .. }
             | Self::Receipt { .. }
@@ -22,8 +21,12 @@ impl Request {
             | Self::Export { .. }
             | Self::Artifact { .. } => access.history,
             Self::Upload { .. } | Self::Download { .. } => scope.is_none() && access.files,
-            Self::Attach { session } => scope.is_none_or(|scope| scope == *session),
+            Self::Attach { session } | Self::AttachControlled { session, .. } => {
+                scope.is_none_or(|scope| scope == *session)
+            }
             Self::List
+            | Self::Release
+            | Self::DetachIdle
             | Self::Sync { .. }
             | Self::Watch { .. }
             | Self::View { .. }

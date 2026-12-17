@@ -306,7 +306,7 @@ impl Service {
         loop {
             tokio::select! {
                 Some(_) = requests.join_next(), if !requests.is_empty() => (),
-                stream = network::accept_stream(connection), if requests.len() < self.shared.policy.limits.streams_per_connection => {
+                stream = network::accept_stream_with_limit(connection, REQUEST_FRAME), if requests.len() < self.shared.policy.limits.streams_per_connection => {
                     let Ok(mut wire) = stream else { return; };
                     let service = self.clone();
                     requests.spawn(async move {

@@ -87,15 +87,16 @@ impl Client {
 
     async fn ordered(&self, request: &Request) -> Result<Response> {
         let mut state = self.lock().await?;
-        let session = if matches!(request, Request::Attach { .. }) {
+        let previous = state.attachment.as_ref().and_then(Request::attachment);
+        let session = if request.attachment().is_some() {
             None
         } else {
-            state.attachment
+            previous
         };
         let expected = crate::validation::Expected::new(session, request)?;
         let live = state.live.as_mut().ok_or_else(disconnected)?;
         if live.connection.close_reason().is_some() {
-            return Err(disconnected());
+            return Err(network::connection_error(&live.connection, disconnected()));
         }
         live.protocol.preflight(request)?;
         let mut exchange = Exchange::command(&live.connection, &self.inner.evidence, request);
@@ -112,20 +113,27 @@ impl Client {
             Ok(response) => {
                 if matches!(response, Response::Failure(_) | Response::Uncertain(_)) {
                     exchange.complete();
-                    self.record_response(state.attachment, request, &response);
+                    self.record_response(previous, request, &response);
                     return response_result(response);
                 }
                 let response = expected
                     .validate(session, response)
                     .map_err(|error| invalid_response(request, error))?;
                 exchange.complete();
-                self.record_response(state.attachment, request, &response);
-                if let Response::Attached(session) = &response {
-                    state.attachment = Some(*session);
+                self.record_response(previous, request, &response);
+                if request.attachment().is_some() {
+                    state.attachment = Some(request.clone());
+                } else if matches!(request, Request::DetachIdle) && matches!(response, Response::Ok)
+                {
+                    state.attachment = None;
+                    self.inner.evidence.lock().unwrap().attached = false;
                 }
                 response_result(response)
             }
-            Err(error) => Err(exchange_error(request, error)),
+            Err(error) => Err(exchange_error(
+                request,
+                network::connection_error(&live.connection, error),
+            )),
         }
     }
 
@@ -145,7 +153,12 @@ impl Client {
     }
 
     async fn exchange_on(&self, connection: &Connection, request: &Request) -> Result<Response> {
-        let session = self.lock().await?.attachment;
+        let session = self
+            .lock()
+            .await?
+            .attachment
+            .as_ref()
+            .and_then(Request::attachment);
         let expected = crate::validation::Expected::new(session, request)?;
         // Read-only streams are independent. Cancelling a watch must not
         // tear down the command stream or release its writer lease.
@@ -185,7 +198,10 @@ impl Client {
                 }
                 Ok(response)
             }
-            Err(error) => Err(exchange_error(request, error)),
+            Err(error) => Err(exchange_error(
+                request,
+                network::connection_error(connection, error),
+            )),
         }
     }
 

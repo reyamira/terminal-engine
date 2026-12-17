@@ -87,6 +87,8 @@ Supply the session UUID for session operations. Use `claim` before input
 and `release` when finished. In Rust, use `device::DeviceClient` for apps
 and `device::control` for the owner. Address discovery is not authorization.
 
+After a daemon restart, Rust applications can call `DeviceClient::replace_local_addr(address)` with the new trusted loopback address. Existing calls keep their original endpoint. The method never repeats a request. Notify the mobility driver's recovery signal to refresh its replica.
+
 Owner administration has separate capacity from long-running terminal watches.
 Keep the cursor returned by `sync` or `watch` intact. A change between a
 visible-only screen and full history requires a new snapshot. The host selects

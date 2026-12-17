@@ -89,9 +89,9 @@ async fn closing_an_unclaimed_target_does_not_close_shared_device_client() {
         .unwrap()
         .id();
     let mut target = TargetClient::new(raw.clone(), device.id(), session);
-    target.close().await.unwrap();
+    assert!(matches!(target.close().await, Err(Error::Denied)));
     assert!(target.is_closed());
-    assert_eq!(target.lease(), LeaseState::Unclaimed);
+    assert_eq!(target.lease(), LeaseState::Uncertain);
     // An authenticated rejection proves the raw transport still works.
     assert!(matches!(raw.call(Control::Hosts).await, Err(Error::Denied)));
     raw.close().await;

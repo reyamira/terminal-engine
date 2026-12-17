@@ -72,7 +72,9 @@ let sequence = report.encode_osc26()?;
 # Ok::<(), terminal_engine::AgentReportError>(())
 ```
 
-The encoder does not send bytes. It rejects invalid identities, unsafe display text, invalid counts and bodies above 16 KiB. Delimiters in text become base64 data. Missing fields leave existing metadata unchanged. Empty optional strings clear their fields. Resume methods, executable commands and permission claims are not encoded.
+The encoder does not send bytes. It rejects invalid identities, unsafe display text and invalid counts.
+The 16 KiB limit includes `26;` and the encoded fields, but excludes the OSC introducer and terminator.
+Delimiters in text become base64 data. Missing fields leave existing metadata unchanged. Empty optional strings clear their fields. Resume methods, executable commands and permission claims are not encoded.
 
 
 ## Commands and relationships

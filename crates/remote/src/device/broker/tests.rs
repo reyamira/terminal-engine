@@ -145,8 +145,9 @@ async fn shared_writer_and_input_receipts_remain_app_owned() {
                 .unwrap(),
             Response::Input(InputStatus::Unknown)
         ));
+        // Release is idempotent and can affect only the caller's attachment.
+        f.call(f.other, session, Request::Release).await.unwrap();
         for request in [
-            Request::Release,
             Request::Input {
                 id,
                 bytes: b"second\n".to_vec(),

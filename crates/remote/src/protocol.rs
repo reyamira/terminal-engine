@@ -29,6 +29,7 @@ impl Capabilities {
             "semantic_snapshot",
             "semantic_subscription",
             "collaboration",
+            "controlled_attachments",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -63,6 +64,7 @@ impl NegotiatedProtocol {
                 capabilities.operations.remove("semantic_snapshot");
                 capabilities.operations.remove("semantic_subscription");
                 capabilities.operations.remove("collaboration");
+                capabilities.operations.remove("controlled_attachments");
                 capabilities
             },
         }
@@ -78,6 +80,9 @@ impl NegotiatedProtocol {
             Request::Download { .. } | Request::Upload { .. } => Some("files"),
             Request::Semantic => Some("semantic_snapshot"),
             Request::SemanticWatch { .. } => Some("semantic_subscription"),
+            Request::AttachControlled { .. } | Request::DetachIdle => {
+                Some("controlled_attachments")
+            }
             Request::Collaboration
             | Request::CollaborationWatch { .. }
             | Request::Collaborate(_) => Some("collaboration"),
@@ -242,11 +247,28 @@ pub enum Request {
         since: Option<crate::collaboration::Cursor>,
     },
     Collaborate(crate::collaboration::Command),
+    /// Attach with narrower control rights. Limits apply before presence is published.
+    /// These limits never enlarge the authenticated transport grant.
+    AttachControlled {
+        session: SessionId,
+        write: bool,
+        expires: Option<u64>,
+    },
+    /// Detach only when this connection is not the writer.
+    /// Returns `Ok` when detached, or `Attached` when writer authority prevents eviction.
+    DetachIdle,
 }
 
 impl Request {
     pub fn is_artifact(&self) -> bool {
         matches!(self, Self::Export { .. } | Self::Artifact { .. })
+    }
+
+    pub(crate) fn attachment(&self) -> Option<SessionId> {
+        match self {
+            Self::Attach { session } | Self::AttachControlled { session, .. } => Some(*session),
+            _ => None,
+        }
     }
 }
 

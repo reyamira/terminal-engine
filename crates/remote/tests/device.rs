@@ -181,18 +181,71 @@ async fn separate_local_apps_share_a_device_but_not_authority() {
         ));
         a.release(id, session).await.unwrap();
         a.claim(id, session).await.unwrap();
+        let reader = b.collaboration(id, session).await.unwrap();
+        assert!(
+            !reader
+                .participants
+                .iter()
+                .find(|p| p.id == reader.you)
+                .unwrap()
+                .can_control
+        );
+        assert!(
+            a.collaborate(
+                id,
+                session,
+                terminal_engine_remote::collaboration::Command::Handoff {
+                    participant: reader.you,
+                }
+            )
+            .await
+            .is_err()
+        );
+        let successor = std::sync::Arc::new(app(&d, &device, "handoff recipient", true).await);
+        let mut successor_target =
+            terminal_engine_remote::target::TargetClient::new(successor.clone(), id, session);
+        let presence = successor_target.collaboration().await.unwrap();
+        a.collaborate(
+            id,
+            session,
+            terminal_engine_remote::collaboration::Command::Handoff {
+                participant: presence.you,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            successor_target.lease(),
+            terminal_engine_remote::target::LeaseState::Unclaimed
+        );
+        successor_target.close().await.unwrap();
+        a.claim(id, session).await.unwrap();
+        let presence = successor.collaboration(id, session).await.unwrap();
+        a.collaborate(
+            id,
+            session,
+            terminal_engine_remote::collaboration::Command::Handoff {
+                participant: presence.you,
+            },
+        )
+        .await
+        .unwrap();
+        control(&d, Control::RevokeApp { id: successor.id() })
+            .await
+            .unwrap();
+        a.claim(id, session).await.unwrap();
+        assert_eq!(b.sessions(id).await.unwrap(), sessions);
+        let mut observer_target = terminal_engine_remote::target::TargetClient::new(
+            std::sync::Arc::new(app(&d, &device, "closing observer", false).await),
+            id,
+            session,
+        );
+        observer_target.sync().await.unwrap();
+        observer_target.close().await.unwrap();
+        a.resize(id, session, 92, 24).await.unwrap();
+        successor.close().await;
         #[cfg(feature = "directory")]
         assert!(matches!(b.directory(id).await, Err(Error::Denied)));
-        let active = control(&h, Control::Status).await.unwrap();
-        assert_eq!(
-            active["active"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|c| c["session"] == serde_json::json!(session))
-                .count(),
-            1
-        );
         control(&d, Control::RevokeApp { id: a.id() })
             .await
             .unwrap();

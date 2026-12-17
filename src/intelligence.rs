@@ -1,6 +1,9 @@
 //! Current terminal signals. Child reports are data, not proof of work or authority.
 #![forbid(unsafe_code)]
 
+/// Includes the numeric selector and separator, but not the OSC introducer or terminator.
+pub(crate) const OSC_CONTENT_LIMIT: usize = 16 * 1024;
+
 mod agent;
 mod commands;
 mod communication;

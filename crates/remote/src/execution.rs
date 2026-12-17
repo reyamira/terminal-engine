@@ -22,6 +22,10 @@ pub use transport::Client;
 pub const ALPN: &[u8] = b"terminal-engine/execution/1";
 pub const ARTIFACT_CHUNK: usize = 64 * 1024;
 
+// JSON can expand each of 32 allowlisted 1024-byte values to six bytes per byte.
+// Leave room for 64-byte parameter/operation names and the command envelope.
+pub(crate) const REQUEST_FRAME: usize = 256 * 1024;
+
 /// An argument is a host literal or an exact host-allowlisted parameter value.
 #[derive(Clone, Debug)]
 pub enum Argument {
