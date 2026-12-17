@@ -3,6 +3,9 @@
 //! Exit 77 means missing platform support when --require is supplied.
 
 #[cfg(target_os = "linux")]
+mod relay;
+
+#[cfg(target_os = "linux")]
 mod topology;
 
 fn main() -> std::process::ExitCode {
@@ -13,9 +16,13 @@ fn main() -> std::process::ExitCode {
             "--require" => require = true,
             "outage" => case = "outage",
             "migration" => case = "migration",
+            "relay" => case = "relay",
             "all" => case = "all",
             "--help" | "-h" => {
-                println!("Usage: terminal-engine-patchbay [--require] [all|outage|migration]");
+                println!(
+                    "Usage: terminal-engine-patchbay [--require] [all|outage|migration|relay]"
+                );
+                println!("relay separately tests silent and notified direct -> relay -> direct.");
                 println!("Missing Linux namespace, kernel, command, or PTY support prints SKIP.");
                 println!("--require makes a skip exit with status 77 instead of 0.");
                 return std::process::ExitCode::SUCCESS;
@@ -59,6 +66,15 @@ fn run(require: bool, case: &str) -> std::process::ExitCode {
         }
     };
     runtime.block_on(async {
+        if case == "relay" {
+            return match relay::run().await {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("FAIL relay: {error:#}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
         let lab = match topology::prepare().await {
             Ok(lab) => lab,
             Err(error) => return skip(require, format_args!("platform setup: {error:#}")),

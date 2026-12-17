@@ -344,7 +344,7 @@ async fn migration(
     Ok(())
 }
 
-async fn input(client: &Client, id: Uuid, bytes: &[u8]) -> Result<()> {
+pub(super) async fn input(client: &Client, id: Uuid, bytes: &[u8]) -> Result<()> {
     ensure!(
         matches!(
             client
@@ -360,7 +360,11 @@ async fn input(client: &Client, id: Uuid, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn expect_output(replica: &mut Replica, client: &Client, expected: &str) -> Result<()> {
+pub(super) async fn expect_output(
+    replica: &mut Replica,
+    client: &Client,
+    expected: &str,
+) -> Result<()> {
     loop {
         let screen = replica.session()?.read("screen", "plain")?;
         if screen.lines().any(|line| line.trim_end() == expected) {
@@ -374,7 +378,7 @@ async fn expect_output(replica: &mut Replica, client: &Client, expected: &str) -
     }
 }
 
-fn launch() -> Launch {
+pub(super) fn launch() -> Launch {
     let mut command = Command::new("/bin/sh");
     command.args([
         "-c",

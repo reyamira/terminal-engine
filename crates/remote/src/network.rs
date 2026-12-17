@@ -6,7 +6,7 @@ use iroh::{
     Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
     endpoint::{
         BeforeConnectOutcome, Connection, EndpointHooks, Incoming, NetReportConfig,
-        PortmapperConfig, RecvStream, SendStream, presets,
+        PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, presets,
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -20,6 +20,7 @@ pub const ALPN: &[u8] = b"terminal-engine/remote/2";
 const REQUEST_FRAME: usize = 128 * 1024;
 const BIND_DEADLINE: Duration = Duration::from_secs(3);
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+const FAILOVER_HEARTBEAT: Duration = Duration::from_secs(2);
 
 // A lost close packet must not leave a stale writer until the QUIC idle timeout.
 // This proof identifies one exact predecessor, never another tab on the same device.
@@ -79,9 +80,19 @@ impl Network {
             relays: self.relays.iter().cloned().collect(),
             device,
         };
+        let mut builder = Endpoint::builder(presets::Minimal);
         let relay_mode = if self.relays.is_empty() {
             RelayMode::Disabled
         } else {
+            // Leave time for QUIC to retransmit on a relay within the client's
+            // 10 s request deadline. Keep Iroh's three-heartbeat margin and its
+            // separate relay idle timeout. Direct-only peers need no extra pings.
+            builder = builder.transport_config(
+                QuicTransportConfig::builder()
+                    .default_path_keep_alive_interval(FAILOVER_HEARTBEAT)
+                    .default_path_max_idle_timeout(3 * FAILOVER_HEARTBEAT)
+                    .build(),
+            );
             RelayMode::custom(self.relays)
         };
         let mut reports = NetReportConfig::minimal();
@@ -97,7 +108,7 @@ impl Network {
         if device {
             alpns.push(crate::device::PAIR_ALPN.to_vec());
         }
-        Endpoint::builder(presets::Minimal)
+        builder
             .secret_key(self.secret)
             .alpns(std::mem::take(&mut alpns))
             .relay_mode(relay_mode)

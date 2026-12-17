@@ -46,6 +46,15 @@ pub(super) fn adapt(stage: &Path) {
         "    gl.finish();",
         "    if (!@import(\"../../gizmo_runtime.zig\").shared_snapshot) gl.finish();",
     );
+    // The pinned pipeline cleans up all three objects on initialization
+    // failure, but only its program on success. Release the VAO and FBO
+    // while their owning context is still current, even on shader reload.
+    replace(
+        stage,
+        "src/renderer/opengl/Pipeline.zig",
+        "    self.program.destroy();",
+        "    self.vao.destroy();\n    self.fbo.destroy();\n    self.program.destroy();",
+    );
     // EGL supplies getProcAddress, so Glad never owns a dlopen handle. Its
     // generated context must start/reset to zero before loader teardown.
     replace(

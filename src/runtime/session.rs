@@ -229,21 +229,22 @@ impl Session {
         if exit_changed && let Some(status) = termination {
             self.effects.borrow_mut().stream.exit(status);
         }
-        if self.effects.borrow().stream.active()
-            && self.mode() != SessionMode::Replay
-            && self.output_drained()
-        {
+        // Reaping the child does not end the byte stream. Closing the parser's
+        // command and context stacks early can split the last OSC 133/3008 pair.
+        // EOF can also arrive on its own, without making another frame pending.
+        let finish_reports = exit.filter(|_| self.signal_matches(|state| state.process.is_none()));
+        let streaming = self.effects.borrow().stream.active() && self.mode() != SessionMode::Replay;
+        let drained = (streaming || finish_reports.is_some()) && self.output_drained();
+        if streaming && drained {
             self.effects.borrow_mut().stream.drained();
         }
-        if !self.pending && !exit_changed {
+        if drained && let Some(code) = finish_reports {
+            self.effects
+                .borrow_mut()
+                .apply_intelligence(IntelligenceEvent::Exited(code));
+        } else if !self.pending && !exit_changed {
             self.effects.borrow_mut().stream.check()?;
             return Ok(false);
-        }
-        // Output can arrive after the exit notification. Apply the boundary again
-        // after each drain, so late active claims cannot outlive their process.
-        if let Some(code) = exit {
-            let mut state = self.effects.borrow_mut();
-            state.apply_intelligence(IntelligenceEvent::Exited(code));
         }
         if exit_changed {
             self.exit_code = exit;

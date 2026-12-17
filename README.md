@@ -4,12 +4,12 @@
 
 ## Embed the engine
 
-The latest registry release is `0.1.3`. This checkout targets `0.2.0`.
-Use a path dependency for unreleased features. Keep all engine crates on one version.
+Keep all engine crates on the same version. Use path dependencies for
+unreleased features.
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=0.1.3", features = ["automation"] }
+terminal-engine = { version = "=0.2.0", features = ["automation"] }
 ```
 
 Import `Session`, `View`, `Scheduler` and their core options from `terminal_engine`. Optional capabilities use `automation`, `recording`, `persistence` and `recognition`. Use `resources::Policy` for scheduler budgets.
@@ -207,8 +207,8 @@ For the published version:
 
 ```toml
 [dependencies]
-terminal-engine = "=0.1.3"
-terminal-engine-remote = { version = "=0.1.3", features = ["directory", "blobs"] }
+terminal-engine = "=0.2.0"
+terminal-engine-remote = { version = "=0.2.0", features = ["directory", "blobs"] }
 ```
 
 The remote crate requires neither feature for direct PTY connections.
@@ -269,6 +269,13 @@ on the client. Explicit routes must use configured relays. Iroh can learn
 additional routes from peers. Enforce strict relay destinations with network
 egress controls. Refresh direct address files after address changes when no
 configured route remains usable.
+
+In this checkout, relay-enabled endpoints use a 2-second keepalive interval
+and a 6-second idle timeout for direct paths. This costs extra idle traffic
+but gives QUIC time to switch to a working relay within the 10-second request
+deadline. Switching paths preserves the connection and writer grant. It does
+not guarantee delivery. If a write is uncertain, check its receipt instead
+of repeating it. Direct-only endpoints keep Iroh's default timers.
 
 For optional transfers, configure `"files": {"root": "/srv/share", "max_bytes": 10485760}`
 and grant `"files": true` to selected peers. Use a dedicated private directory.
@@ -536,7 +543,10 @@ check. An external policy cannot renew an expired local grant.
 
 For isolated Linux outage and NAT migration checks, run
 `cargo run --release --manifest-path scripts/patchbay/Cargo.toml -- --require`.
-This needs unprivileged user namespaces, `nft`, `tc`, netem and devpts.
+For a direct → relay → direct check, append `relay` to that command.
+The lab runs its own relay and drops UDP in a private network namespace.
+It checks input during the outage with and without a network-change notification.
+These checks need unprivileged user namespaces, `ip`, `nft`, `tc`, netem and devpts.
 Exit 77 means the platform cannot run the lab.
 
 For a live read-only check, run `cargo run -p terminal-engine-remote --features tailnet --example reliability_tailnet -- --help`.
@@ -904,6 +914,9 @@ The hooks use OSC 3008 to delimit shell and command contexts. Bash and Zsh
 also report continuation prompts. Fish closes a command scope at the next
 prompt. Remote identity and nested activity require explicit reports.
 The engine does not guess from prompt text.
+For a live PTY, `termination()` reports process exit even when output remains.
+Keep servicing the session through the final drain. Terminal intelligence then
+closes any remaining command and context after parsing the last shell reports.
 
 Shell integration emits OSC 133 markers. `Session::command_history()` borrows up to 256 commands and 256 primary prompts. Command IDs are session-local. `last_failure()` uses only explicit nonzero exit codes. `duration()` requires both start and end markers. Replay timing measures delivery, not the original process. Use `Intelligence::apply_at` for externally timed events.
 

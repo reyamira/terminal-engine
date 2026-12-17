@@ -173,7 +173,14 @@ fn child_exit_and_pty_eof_are_independent_even_at_capacity() {
                 "read -r start < \"$1\"; printf x; exit 7"
             } else if exit_first {
                 // The descendant holds the slave open until the owner observes exit.
-                "trap '' HUP; read -r start; printf early; (read -r gate < \"$1\"; printf late) & exit 7"
+                // Force the command and its explicit status through separate
+                // one-byte turns after reaping. The shell exits with another code.
+                concat!(
+                    "trap '' HUP; read -r start; ",
+                    "printf '\\033]3008;start=c;type=command\\007\\033]133;C\\007early'; ",
+                    "(read -r gate < \"$1\"; ",
+                    "printf 'late\\033]133;D;23\\007\\033]3008;end=c;status=23\\007') & exit 7"
+                )
             } else if cfg!(target_os = "macos") {
                 // Closing stdio alone does not reliably detach a Darwin
                 // controlling terminal. Revoke this child's own slave, as
@@ -247,6 +254,14 @@ sys.exit(7)
                         .unwrap()
                         .contains(if darwin_exit { "x" } else { "earlylate" })
                 );
+                if !darwin_exit {
+                    let command = session.last_completed_command().unwrap();
+                    assert!(command.started_at.is_some());
+                    assert_eq!(command.exit_code, Some(23));
+                    let state = session.intelligence();
+                    assert_eq!(state.context_exit.unwrap().status, Some(23));
+                    assert!(state.contexts.is_empty());
+                }
             }
         }
     }

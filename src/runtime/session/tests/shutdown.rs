@@ -193,12 +193,12 @@ fn shutdown_drains_already_exited_process_without_replacing_status() {
         let (mut session, rx) =
             python("import os\nos.write(1,b'final-before-exit\\n')\nos._exit(31)\n");
         let deadline = Instant::now() + LIMIT;
-        // Deliberately do not consume output before observing the independent exit event.
-        while session.termination().is_none() {
+        // Exit and the final read can wake the owner in either order. Leave
+        // those bytes queued for shutdown_and_drain, not the setup loop.
+        while session.termination().is_none() || session.pending_output_bytes() == 0 {
             rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap();
         }
-        assert!(session.pending_output_bytes() != 0);
         let outcome = session
             .shutdown_and_drain(ShutdownOptions {
                 grace_period: Duration::ZERO,
