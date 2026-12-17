@@ -158,6 +158,8 @@ impl Access {
 
 /// Requests operate on one connection's current attachment. `Input` and `Key`
 /// identifiers must be fresh for each intentional write. On uncertainty only query `Receipt`.
+// Postcard uses declaration order for local RPC identifiers. Preserve the
+// published order and append new variants; JSON names do not pin these tags.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -197,13 +199,6 @@ pub enum Request {
         limit: u32,
     },
     Checkpoint,
-    /// Host-side current reports. Requires history permission; never grants authority.
-    Semantic,
-    /// Incremental host observations on a separate stream. Requires history permission.
-    /// `None` starts at current state; a cursor resumes bounded retained evidence.
-    SemanticWatch {
-        since: Option<SemanticCursor>,
-    },
     /// Freeze an immutable export of the attached session.
     Export {
         kind: crate::artifact::Kind,
@@ -229,6 +224,13 @@ pub enum Request {
         id: Uuid,
         event: terminal_engine::KeyInput,
     },
+    /// Host-side current reports. Requires history permission; never grants authority.
+    Semantic,
+    /// Incremental host observations on a separate stream. Requires history permission.
+    /// `None` starts at current state; a cursor resumes bounded retained evidence.
+    SemanticWatch {
+        since: Option<SemanticCursor>,
+    },
 }
 
 impl Request {
@@ -237,6 +239,7 @@ impl Request {
     }
 }
 
+// Keep published Postcard identifiers stable, as for Request above.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Response {
@@ -247,15 +250,6 @@ pub enum Response {
     Input(InputStatus),
     History(History),
     Checkpoint(#[serde(with = "binary")] Vec<u8>),
-    Semantic {
-        session: SessionId,
-        intelligence: terminal_engine::TerminalIntelligence,
-        /// Selected shell command, not an inferred foreground process.
-        active_command_id: Option<u64>,
-        /// Bounded host identities and relationships, without command text or output.
-        commands: Vec<terminal_engine::SemanticCommand>,
-    },
-    SemanticUpdate(SemanticUpdate),
     Export(crate::artifact::Manifest),
     Artifact(crate::artifact::Range),
     Chunk {
@@ -269,6 +263,15 @@ pub enum Response {
     },
     Failure(String),
     Uncertain(String),
+    Semantic {
+        session: SessionId,
+        intelligence: terminal_engine::TerminalIntelligence,
+        /// Selected shell command, not an inferred foreground process.
+        active_command_id: Option<u64>,
+        /// Bounded host identities and relationships, without command text or output.
+        commands: Vec<terminal_engine::SemanticCommand>,
+    },
+    SemanticUpdate(SemanticUpdate),
 }
 
 /// Semantic revisions are independent of output, frame and signal revisions.
@@ -378,3 +381,6 @@ pub(crate) mod binary {
         STANDARD.decode(data.as_bytes()).map_err(D::Error::custom)
     }
 }
+
+#[cfg(all(test, feature = "device"))]
+mod tests;

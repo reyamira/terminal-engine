@@ -125,6 +125,8 @@ impl Effects {
         #[cfg(feature = "document")]
         let document_exit = matches!(event, IntelligenceEvent::Exited(_));
         #[cfg(feature = "document")]
+        let document_context = matches!(event, IntelligenceEvent::Context(_));
+        #[cfg(feature = "document")]
         let interrupted = document_reset
             .then(|| self.intelligence.active_command().copied())
             .flatten();
@@ -158,6 +160,22 @@ impl Effects {
                 ),
                 false,
             );
+        }
+        #[cfg(feature = "document")]
+        if document_context && let Some(document) = &mut self.document {
+            let revision = self.intelligence.revision();
+            for record in self.intelligence.commands().filter(|record| {
+                record.revision == revision
+                    && record.boundary == Some(crate::CommandBoundary::ContextExit)
+            }) {
+                document.observe(
+                    *record,
+                    crate::document::Output::Unavailable(
+                        crate::document::Unavailable::MissingCompletion,
+                    ),
+                    false,
+                );
+            }
         }
         if let Some(sequence) = self.sequence.checked_add(1) {
             self.sequence = sequence;

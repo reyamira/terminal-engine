@@ -18,6 +18,7 @@ mod launch;
 mod network;
 mod protocol;
 mod replica;
+mod request;
 mod semantic;
 mod server;
 #[cfg(feature = "device")]

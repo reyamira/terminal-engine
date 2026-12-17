@@ -644,3 +644,156 @@ fn state_lock_rejects_shared_linked_and_nonregular_files() {
     .unwrap();
     assert!(matches!(lock(&dir), Err(Error::Invalid(_))));
 }
+
+#[tokio::test]
+async fn local_semantic_grants_subscriptions_and_revocation_cross_the_broker() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let base = tempfile::tempdir().unwrap();
+        let h = base.path().join("host");
+        let d = base.path().join("client");
+        let host = start(&h, host_config()).await;
+        let device = start(&d, Config::default()).await;
+        let mut identity = approval("full device", true);
+        identity.grant.access = Access::ALL;
+        control(
+            &h,
+            Control::SetDevice {
+                id: device.id(),
+                identity: identity.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let status = control(&h, Control::Status).await.unwrap();
+        let addr = serde_json::from_value(status["address"].clone()).unwrap();
+        control(
+            &d,
+            Control::Remember {
+                id: host.id(),
+                contact: terminal_engine_remote::device::Contact {
+                    name: "host".into(),
+                    addr,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let writer = app(&d, &device, "writer", true).await;
+        let observer = app(&d, &device, "observer", false).await;
+        let session = writer.sessions(host.id()).await.unwrap()[0];
+        // The remote device has history permission. A local app must still opt in,
+        // whether its grant is broad or restricted to one session.
+        for scope in [None, Some(session)] {
+            let mut restricted = approval("no local history", false);
+            restricted.grant.session = scope;
+            control(
+                &d,
+                Control::SetApp {
+                    id: observer.id(),
+                    identity: restricted,
+                },
+            )
+            .await
+            .unwrap();
+            for request in [Request::Semantic, Request::SemanticWatch { since: None }] {
+                assert!(matches!(
+                    observer
+                        .call(Control::Remote {
+                            host: host.id(),
+                            session: Some(session),
+                            request,
+                        })
+                        .await,
+                    Err(Error::Denied)
+                ));
+            }
+        }
+        identity.name = "local history".into();
+        identity.grant.access.write = false;
+        control(
+            &d,
+            Control::SetApp {
+                id: observer.id(),
+                identity: identity,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            observer.remote(host.id(), Some(session), Request::Semantic).await.unwrap(),
+            Response::Semantic { session: id, .. } if id == session
+        ));
+        writer.claim(host.id(), session).await.unwrap();
+        let Response::SemanticUpdate(initial) = observer
+            .remote(
+                host.id(),
+                Some(session),
+                Request::SemanticWatch { since: None },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected semantic initial state")
+        };
+        {
+            let watch = observer.remote(
+                host.id(),
+                Some(session),
+                Request::SemanticWatch {
+                    since: Some(initial.cursor),
+                },
+            );
+            tokio::pin!(watch);
+            // An idle semantic subscription must not hold the shared command lock.
+            tokio::select! {
+                biased;
+                result = &mut watch => panic!("idle semantic watch completed: {result:?}"),
+                result = writer.receipt(host.id(), session, Uuid::new_v4()) => {
+                    assert!(matches!(result.unwrap(), InputStatus::Unknown));
+                }
+            }
+            // Cancelling this app's watch must preserve the other app's writer.
+        }
+        writer.resize(host.id(), session, 91, 24).await.unwrap();
+        let Response::SemanticUpdate(initial) = observer
+            .remote(
+                host.id(),
+                Some(session),
+                Request::SemanticWatch { since: None },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected current semantic state")
+        };
+        {
+            let watch = observer.remote(
+                host.id(),
+                Some(session),
+                Request::SemanticWatch {
+                    since: Some(initial.cursor),
+                },
+            );
+            tokio::pin!(watch);
+            tokio::select! {
+                biased;
+                result = &mut watch => panic!("idle semantic watch completed: {result:?}"),
+                result = writer.receipt(host.id(), session, Uuid::new_v4()) => {
+                    assert!(matches!(result.unwrap(), InputStatus::Unknown));
+                }
+            }
+            let (result, revoked) =
+                tokio::join!(watch, control(&d, Control::RevokeApp { id: observer.id() }));
+            revoked.unwrap();
+            assert!(matches!(result, Err(Error::Denied)));
+        }
+        writer.resize(host.id(), session, 92, 24).await.unwrap();
+        writer.release(host.id(), session).await.unwrap();
+        observer.close().await;
+        writer.close().await;
+        device.shutdown().await.unwrap();
+        host.shutdown().await.unwrap();
+    })
+    .await
+    .expect("local semantic authorization and revocation deadline");
+}

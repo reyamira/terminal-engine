@@ -41,6 +41,7 @@ pub struct SignalTransition {
 }
 
 /// Structured state at the observation, even if a later event in the same write replaces it.
+// Keep published Postcard identifiers stable, including the adjacent tag.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case", tag = "type", content = "data")]
@@ -62,7 +63,6 @@ pub enum SignalTransitionKind {
         exit: Option<ContextExit>,
     },
     Agent(Option<AgentMetadata>),
-    InteractiveApplication(super::InteractiveApplicationState),
     Reset,
     Acknowledge,
     Exited(i32),
@@ -70,6 +70,7 @@ pub enum SignalTransitionKind {
     Cwd,
     Bell,
     Notification,
+    InteractiveApplication(super::InteractiveApplicationState),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

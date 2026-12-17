@@ -21,6 +21,19 @@ const DEADLINE: Duration = Duration::from_secs(15);
 const PART: usize = 256 * 1024;
 const MAX_REPLY: usize = crate::MAX_FRAME + PART;
 
+#[cfg(test)]
+mod tests;
+
+// Each local call owns its connection. Dropping an idle watch must notify the
+// daemon, not leave an abandoned subscription consuming data capacity.
+struct LocalExchange(Connection);
+
+impl Drop for LocalExchange {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"local request ended");
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Manage(Vec<u8>);
 #[derive(Debug, Serialize, Deserialize)]
@@ -166,43 +179,57 @@ impl DeviceClient {
         &self,
         command: Control,
     ) -> Result<T> {
+        self.request_with_deadline(command, Duration::from_secs(45))
+            .await
+    }
+
+    async fn request_with_deadline<T: serde::de::DeserializeOwned>(
+        &self,
+        command: Control,
+        reply_deadline: Duration,
+    ) -> Result<T> {
         let conn = timeout(DEADLINE, self.endpoint.connect(self.addr.clone(), LOCAL))
             .await
             .map_err(lost)?
             .map_err(lost)?;
-        let rpc = irpc::Client::<LocalProtocol>::boxed(conn.clone());
-        let watch = matches!(
-            &command,
-            Control::Remote {
-                request: Request::Watch { .. } | Request::ViewWatch { .. },
-                ..
-            }
-        );
-        #[cfg(feature = "directory")]
-        let watch = watch || matches!(&command, Control::WatchDirectory { .. });
+        let _exchange = LocalExchange(conn.clone());
+        let rpc = irpc::Client::<LocalProtocol>::boxed(conn);
+        let watch = match &command {
+            Control::Remote { request, .. } => request.is_subscription(),
+            #[cfg(feature = "directory")]
+            Control::WatchDirectory { .. } => true,
+            _ => false,
+        };
         let exchange = async {
-            let mut parts = match command {
-                Control::Remote {
-                    host,
-                    session,
-                    request,
-                } => {
-                    rpc.server_streaming(
-                        Terminal {
-                            host,
-                            session,
-                            request,
-                        },
-                        2,
-                    )
-                    .await
-                }
-                other => {
-                    rpc.server_streaming(Manage(serde_json::to_vec(&other).map_err(invalid)?), 2)
+            let mut parts = timeout(DEADLINE, async {
+                match command {
+                    Control::Remote {
+                        host,
+                        session,
+                        request,
+                    } => {
+                        rpc.server_streaming(
+                            Terminal {
+                                host,
+                                session,
+                                request,
+                            },
+                            2,
+                        )
                         .await
+                    }
+                    other => {
+                        rpc.server_streaming(
+                            Manage(serde_json::to_vec(&other).map_err(invalid)?),
+                            2,
+                        )
+                        .await
+                    }
                 }
-            }
-            .map_err(lost)?;
+                .map_err(lost)
+            })
+            .await
+            .map_err(lost)??;
             let mut bytes = Vec::new();
             loop {
                 let part = parts
@@ -233,12 +260,11 @@ impl DeviceClient {
         let result = if watch {
             exchange.await
         } else {
-            timeout(Duration::from_secs(45), exchange)
+            timeout(reply_deadline, exchange)
                 .await
                 .map_err(lost)
                 .and_then(|r| r)
         };
-        conn.close(0u32.into(), b"complete");
         match result {
             Err(Error::Disconnected(message)) => Err(Error::Uncertain(message)),
             other => other,

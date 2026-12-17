@@ -396,3 +396,99 @@ fn cursor_return_after_output_is_not_an_empty_document_command() -> Result<()> {
     assert_eq!(commands.next().unwrap().output.text(), Some(""));
     Ok(())
 }
+
+#[test]
+fn capture_opt_in_excludes_all_existing_ancestors_even_at_an_idle_child_prompt() -> Result<()> {
+    for child_active in [false, true] {
+        let mut session = Session::replay(SessionOptions::default())?;
+        session.feed(
+            concat!(
+                "\x1b]133;C\x07root-secret\r\n",
+                "\x1b]3008;start=outer;type=shell\x07",
+                "\x1b]133;C\x07outer-secret\r\n",
+                "\x1b]3008;start=inner;type=shell\x07\x1b]133;A\x07",
+            )
+            .as_bytes(),
+        )?;
+        if child_active {
+            session.feed(b"\x1b]133;C\x07inner-secret\r\n")?;
+        }
+        session.start_document(Options::default())?;
+        if child_active {
+            session.feed(b"\x1b]133;D;0\x07")?;
+        }
+        session.feed(
+            concat!(
+                "\x1b]3008;end=inner\x07outer-after\r\n\x1b]133;D;0\x07",
+                "\x1b]3008;end=outer\x07root-after\r\n\x1b]133;D;0\x07",
+                "\r\n\x1b]133;C\x07public\x1b]133;D;0\x07",
+            )
+            .as_bytes(),
+        )?;
+        let document = session.stop_document().unwrap();
+        assert!(document.gaps().started_mid_command);
+        let entries: Vec<_> = document.commands().collect();
+        assert_eq!(entries.len(), if child_active { 4 } else { 3 });
+        for entry in &entries[..entries.len() - 1] {
+            assert_eq!(entry.output, Output::Unavailable(Unavailable::MissingStart));
+        }
+        assert_eq!(entries.last().unwrap().output.text(), Some("public"));
+        assert!(document.search("secret").next().is_none());
+        assert!(!String::from_utf8(document.to_json()?)?.contains("secret"));
+    }
+    Ok(())
+}
+
+#[test]
+fn context_closure_documents_every_unfinished_nested_command_immediately() -> Result<()> {
+    for close_outer in [false, true] {
+        let mut session = session(Options::default())?;
+        session.feed(
+            concat!(
+                "\x1b]133;C\x07root\r\n",
+                "\x1b]3008;start=outer;type=shell\x07",
+                "\x1b]133;C\x07outer\r\n",
+                "\x1b]3008;start=inner;type=shell\x07",
+                "\x1b]133;C\x07inner\r\n",
+            )
+            .as_bytes(),
+        )?;
+        let inner = session.active_command().unwrap();
+        let outer = session.command(inner.parent_id.unwrap()).unwrap();
+        let root = session.command(outer.parent_id.unwrap()).unwrap();
+        session.feed(if close_outer {
+            b"\x1b]3008;end=outer\x07"
+        } else {
+            b"\x1b]3008;end=inner\x07"
+        })?;
+        {
+            let document = session.document().unwrap();
+            let entries: Vec<_> = document.commands().collect();
+            assert_eq!(entries.len(), if close_outer { 2 } else { 1 });
+            assert!(entries.iter().any(|entry| entry.command_id == inner.id.0));
+            if close_outer {
+                assert!(entries.iter().any(|entry| entry.command_id == outer.id.0));
+            }
+            assert!(entries.iter().all(|entry| {
+                entry.boundary == Boundary::ContextExit
+                    && entry.exit_code.is_none()
+                    && entry.output == Output::Unavailable(Unavailable::MissingCompletion)
+            }));
+        }
+        assert_eq!(
+            session.active_command().unwrap().id,
+            if close_outer { root.id } else { outer.id },
+        );
+        if !close_outer {
+            session.feed(b"\x1b]3008;end=outer\x07")?;
+        }
+        session.feed(b"\x1b]133;D;7\x07")?;
+        let document = session.stop_document().unwrap();
+        assert_eq!(document.commands().len(), 3);
+        let completed = document.commands().next_back().unwrap();
+        assert_eq!(completed.command_id, root.id.0);
+        assert_eq!(completed.boundary, Boundary::Completed);
+        assert_eq!(completed.exit_code, Some(7));
+    }
+    Ok(())
+}

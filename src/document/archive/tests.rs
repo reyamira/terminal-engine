@@ -95,3 +95,41 @@ fn shared_or_redirected_history_is_rejected() -> Result<()> {
     assert_eq!(file.metadata()?.len(), 0);
     Ok(())
 }
+
+#[test]
+fn archived_capture_never_backfills_nested_ancestor_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = Archive::open(dir.path().join("history.redb"), ArchiveLimits::default())?;
+    let mut session = Session::replay(SessionOptions::default())?;
+    session.feed(
+        concat!(
+            "\x1b]133;C\x07root-secret\r\n",
+            "\x1b]3008;start=outer;type=shell\x07",
+            "\x1b]133;C\x07outer-secret\r\n",
+            "\x1b]3008;start=inner;type=shell\x07",
+            "\x1b]133;C\x07inner-secret\r\n",
+        )
+        .as_bytes(),
+    )?;
+    session.start_archived_document(Default::default(), &archive)?;
+    session.feed(
+        concat!(
+            "\x1b]133;D;0\x07\x1b]3008;end=inner\x07",
+            "outer-after\r\n\x1b]133;D;0\x07\x1b]3008;end=outer\x07",
+            "root-after\r\n\x1b]133;D;0\x07",
+            "\r\n\x1b]133;C\x07public\x1b]133;D;0\x07",
+        )
+        .as_bytes(),
+    )?;
+    archive.flush()?;
+    let entries = archive.page(0, 16)?;
+    assert_eq!(entries.len(), 4);
+    for (_, entry) in &entries[..3] {
+        assert_eq!(
+            entry.output,
+            crate::document::Output::Unavailable(crate::document::Unavailable::MissingStart),
+        );
+    }
+    assert_eq!(entries[3].1.output.text(), Some("public"));
+    Ok(())
+}

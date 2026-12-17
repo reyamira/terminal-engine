@@ -177,6 +177,7 @@ pub struct Document {
     capture: bool,
     pending_screen: Option<Reference>,
     gaps: Gaps,
+    // Highest command ID already active at opt-in, including suspended ancestors.
     initial_command: Option<u64>,
     private_through: Option<u64>,
     screens_private: bool,
@@ -311,7 +312,7 @@ impl Document {
     }
 
     pub(crate) fn started_before_capture(&self, command_id: u64) -> bool {
-        self.initial_command == Some(command_id)
+        self.initial_command.is_some_and(|id| command_id <= id)
     }
 
     pub(crate) fn output_limit(&self, command_id: u64) -> Option<usize> {
@@ -352,7 +353,7 @@ impl Document {
         let private = self.output_limit(record.id.0).is_none();
         let output = if private {
             Output::Unavailable(Unavailable::Privacy)
-        } else if self.initial_command == Some(record.id.0) {
+        } else if self.started_before_capture(record.id.0) {
             Output::Unavailable(Unavailable::MissingStart)
         } else {
             output

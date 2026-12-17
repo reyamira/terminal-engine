@@ -310,39 +310,11 @@ impl Link {
         if !self.provider.valid() {
             return Err(Error::Denied);
         }
-        let request = match request {
-            Request::Claim
-            | Request::Release
-            | Request::Resize { .. }
-            | Request::Key { .. }
-            | Request::Input { .. }
-            | Request::Receipt { .. }
-                if !self.access.write =>
-            {
-                return Err(Error::Denied);
-            }
-            Request::History { .. }
-            | Request::Checkpoint
-            | Request::Semantic
-            | Request::SemanticWatch { .. }
-            | Request::Export { .. }
-            | Request::Artifact { .. }
-                if !self.access.history =>
-            {
-                return Err(Error::Denied);
-            }
-            Request::Download { .. }
-            | Request::Upload { .. }
-            | Request::Attach { .. }
-            | Request::List => return Err(Error::Denied),
-            Request::Sync { since } if !self.provider.grant.access.history => {
-                Request::View { since }
-            }
-            Request::Watch { since } if !self.provider.grant.access.history => {
-                Request::ViewWatch { since }
-            }
-            other => other,
-        };
+        request.authorize(self.access, Some(self.session))?;
+        if matches!(request, Request::Attach { .. } | Request::List) {
+            return Err(Error::Denied);
+        }
+        let request = request.project_live(!self.provider.grant.access.history);
         let response = match request {
             Request::SemanticWatch { since } => {
                 let mut wire = timeout(HANDSHAKE, async {

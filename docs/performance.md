@@ -31,6 +31,10 @@ done
 
 `record` creates a new file exclusively. Its default matrix covers 1, 4, 16, 64, and 256 PTYs, with both transport backends.
 
+The comparator treats 0.3.0 captures as one cycle without explicit heap trimming.
+Those captures did not record allocator overrides. Check the original environment
+before comparing them with current defaults. Known overrides must match.
+
 For a candidate capture, use a different output path. Compare matching workloads with this command:
 
 ```sh

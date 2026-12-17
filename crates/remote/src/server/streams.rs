@@ -34,16 +34,10 @@ impl ConnectionState<'_> {
             };
             let result = match self.grant.authorize(&request) {
                 Err(error) => Err(error),
-                Ok(()) => match request {
-                    Request::Watch { .. }
-                    | Request::ViewWatch { .. }
-                    | Request::SemanticWatch { .. }
-                    | Request::Upload { .. }
-                    | Request::Download { .. } => {
-                        Err(Error::Invalid("use a separate stream".into()))
-                    }
-                    _ => self.host_call(request).await,
-                },
+                Ok(()) if request.is_independent() => {
+                    Err(Error::Invalid("use a separate stream".into()))
+                }
+                Ok(()) => self.host_call(request).await,
             };
             reply(&mut wire, result).await?;
         }
@@ -74,9 +68,7 @@ impl ConnectionState<'_> {
         let result = match self.grant.authorize(&request) {
             Err(error) => Err(error),
             Ok(()) => match request {
-                Request::Watch { .. }
-                | Request::ViewWatch { .. }
-                | Request::SemanticWatch { .. } => tokio::select! {
+                request if request.is_subscription() => tokio::select! {
                     _=network::receive::<Request>(&mut wire)=>return Ok(()),
                     response=self.host_call(request)=>response,
                 },

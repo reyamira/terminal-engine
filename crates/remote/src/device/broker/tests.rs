@@ -3,6 +3,7 @@ use crate::{Access, Host, InputStatus, Launch, Network, SecretKey, Server};
 use std::{future::Future, process::Command, task::Poll, time::Duration};
 
 mod attachment;
+mod semantic;
 
 struct Fixture {
     broker: Broker,

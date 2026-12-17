@@ -70,10 +70,7 @@ impl Host {
         access: Access,
         request: Request,
     ) -> Result<Response> {
-        if matches!(
-            &request,
-            Request::Watch { .. } | Request::ViewWatch { .. } | Request::SemanticWatch { .. }
-        ) {
+        if request.is_subscription() {
             let mut expected = None;
             loop {
                 match self

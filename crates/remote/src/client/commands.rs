@@ -68,9 +68,9 @@ impl Client {
     /// Calls are never replayed unless they are read-only requests.
     /// A transport failure after a mutation starts returns `Error::Uncertain`.
     pub async fn call(&self, request: Request) -> Result<Response> {
-        let safe = safe_read(&request);
+        let safe = request.is_safe_read();
         for attempt in 0..2 {
-            let result = if independent(&request) {
+            let result = if request.is_independent() {
                 self.independent(&request).await
             } else {
                 self.ordered(&request).await
@@ -163,10 +163,7 @@ impl Client {
                 REQUEST_TIMEOUT,
             )
             .await?;
-            if matches!(
-                request,
-                Request::Watch { .. } | Request::ViewWatch { .. } | Request::SemanticWatch { .. }
-            ) {
+            if request.is_subscription() {
                 network::receive::<Response>(&mut wire).await
             } else {
                 deadline(network::receive::<Response>(&mut wire), REQUEST_TIMEOUT).await
@@ -234,38 +231,11 @@ impl Client {
     }
 }
 
-fn independent(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::Watch { .. }
-            | Request::ViewWatch { .. }
-            | Request::SemanticWatch { .. }
-            | Request::Download { .. }
-            | Request::Upload { .. }
-    )
-}
-fn safe_read(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::List
-            | Request::Sync { .. }
-            | Request::Watch { .. }
-            | Request::View { .. }
-            | Request::ViewWatch { .. }
-            | Request::Receipt { .. }
-            | Request::History { .. }
-            | Request::Semantic
-            | Request::SemanticWatch { .. }
-            | Request::Checkpoint
-            | Request::Download { .. }
-            | Request::Artifact { .. }
-    )
-}
 pub(super) fn transport_error(error: &Error) -> bool {
     matches!(error, Error::Disconnected(_) | Error::Io(_))
 }
 fn exchange_error(request: &Request, error: Error) -> Error {
-    if !safe_read(request) && transport_error(&error) {
+    if !request.is_safe_read() && transport_error(&error) {
         Error::Uncertain(error.to_string())
     } else {
         error
@@ -280,7 +250,7 @@ pub(super) fn response_result(response: Response) -> Result<Response> {
 }
 
 fn invalid_response(request: &Request, error: Error) -> Error {
-    if safe_read(request) {
+    if request.is_safe_read() {
         error
     } else {
         Error::Uncertain(error.to_string())

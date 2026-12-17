@@ -54,8 +54,10 @@ impl Session {
         }
         let initial_command = effects
             .intelligence
-            .active_command()
-            .map(|command| command.id.0);
+            .commands()
+            .filter(|command| command.is_active())
+            .map(|command| command.id.0)
+            .max();
         effects.document = Some(Document::new(options, initial_command)?);
         Ok(())
     }

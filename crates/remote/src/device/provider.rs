@@ -245,16 +245,9 @@ async fn handle(
                     return Ok(false);
                 }
                 while let Some(request) = network::receive::<Option<Request>>(&mut wire).await? {
-                    if matches!(
-                        request,
-                        Request::Attach { .. }
-                            | Request::List
-                            | Request::Watch { .. }
-                            | Request::ViewWatch { .. }
-                            | Request::SemanticWatch { .. }
-                            | Request::Upload { .. }
-                            | Request::Download { .. }
-                    ) {
+                    if request.is_independent()
+                        || matches!(request, Request::Attach { .. } | Request::List)
+                    {
                         return Err(Error::Denied);
                     }
                     server::reply(&mut wire, host.call(id, peer, access, request).await).await?;

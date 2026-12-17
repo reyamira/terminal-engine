@@ -28,20 +28,7 @@ impl Grant {
         if !self.valid() {
             return Err(Error::Denied);
         }
-        match request {
-            Request::Attach { session } if self.session.is_some_and(|scope| scope != *session) => {
-                Err(Error::Denied)
-            }
-            Request::Semantic | Request::SemanticWatch { .. } if !self.access.history => {
-                Err(Error::Denied)
-            }
-            Request::Upload { .. } | Request::Download { .. }
-                if self.session.is_some() || !self.access.files =>
-            {
-                Err(Error::Denied)
-            }
-            _ => Ok(()),
-        }
+        request.authorize(self.access, self.session)
     }
 
     pub(super) async fn expired(&self) {

@@ -66,6 +66,21 @@ class ComparisonTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "no matching cases"):
                 self.compare([self.record] * 3, [dict(self.record, **changed)] * 3)
 
+    def test_legacy_capture_matches_only_default_single_cycle(self):
+        for context in (None, {"host": "same"}):
+            before = self.record.copy()
+            after = dict(before, endurance_cycle=0, endurance_cycles=1, malloc_trim=0, single_p95_us=2000)
+            if context is not None:
+                before["_perf_context"] = context
+                after["_perf_context"] = dict(context, allocator_environment={})
+            status, output = self.compare([before] * 3, [after] * 3)
+            self.assertEqual(status, 1)
+            self.assertIn("REGRESSION: single_p95_us", output)
+            for change in ({"endurance_cycles": 2}, {"malloc_trim": 1},
+                           {"_perf_context": {"host": "same", "allocator_environment": {"MALLOC_ARENA_MAX": "2"}}}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "no matching cases"):
+                    self.compare([before] * 3, [dict(after, **change)] * 3)
+
     def test_unmatched_cases_and_short_runs_are_not_success(self):
         extra = dict(self.record, sessions=4)
         with self.assertRaisesRegex(ValueError, "unmatched cases"):

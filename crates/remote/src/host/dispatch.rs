@@ -102,6 +102,7 @@ impl<S: HostedSessions> HostOwner<S> {
             }
             HostRequest::Remote(request) => request,
         };
+        request.authorize(call.access, None)?;
         match &*request {
             Request::List => {
                 return Ok(Reply::Response(Response::Sessions(
@@ -145,17 +146,11 @@ impl<S: HostedSessions> HostOwner<S> {
         let visible_only = matches!(&*request, Request::View { .. } | Request::ViewWatch { .. });
         let response = match request {
             Request::Claim => {
-                if !call.access.write {
-                    return Err(Error::Denied);
-                }
                 let lease = self.attachments.claim_writer(&handle).map_err(remote)?;
                 self.connections.get_mut(&connection).unwrap().writer = Some(lease);
                 Response::Ok
             }
             Request::Release => {
-                if !call.access.write {
-                    return Err(Error::Denied);
-                }
                 if let Some(writer) = self.connections.get(&connection).unwrap().writer {
                     self.attachments.release_writer(&writer).map_err(remote)?;
                     self.connections.get_mut(&connection).unwrap().writer = None;
@@ -195,9 +190,6 @@ impl<S: HostedSessions> HostOwner<S> {
                 self.submit_input(connection, call.peer, call.access, session, request)?
             }
             Request::Receipt { id } => {
-                if !call.access.write {
-                    return Err(Error::Denied);
-                }
                 let status = self
                     .ledger
                     .peek(&(call.peer, session, *id))
@@ -223,21 +215,10 @@ impl<S: HostedSessions> HostOwner<S> {
                 Response::Ok
             }
             Request::History { after, limit } => {
-                if !call.access.history {
-                    return Err(Error::Denied);
-                }
                 Response::History(self.history(session, *after, *limit)?)
             }
-            Request::Checkpoint => {
-                if !call.access.history {
-                    return Err(Error::Denied);
-                }
-                Response::Checkpoint(self.checkpoint(session)?)
-            }
+            Request::Checkpoint => Response::Checkpoint(self.checkpoint(session)?),
             Request::Semantic => {
-                if !call.access.history {
-                    return Err(Error::Denied);
-                }
                 self.scheduler
                     .with_session(session, |source| Response::Semantic {
                         session,
@@ -253,9 +234,6 @@ impl<S: HostedSessions> HostOwner<S> {
                     .1
             }
             Request::SemanticWatch { since } => {
-                if !call.access.history {
-                    return Err(Error::Denied);
-                }
                 if call.expected.is_some_and(|expected| expected != handle) {
                     return Err(invalid("attachment changed during semantic watch"));
                 }
@@ -291,18 +269,12 @@ impl<S: HostedSessions> HostOwner<S> {
                     .1;
             }
             Request::Export { kind } => {
-                if !call.access.history {
-                    return Err(Error::Denied);
-                }
                 return Ok(Reply::Artifact(
                     self.artifact_guard(handle),
                     self.export(session, *kind)?,
                 ));
             }
             Request::Artifact { id, offset } => {
-                if !call.access.history {
-                    return Err(Error::Denied);
-                }
                 return Ok(Reply::Artifact(
                     self.artifact_guard(handle),
                     self.artifacts

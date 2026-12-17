@@ -34,15 +34,21 @@ METRICS = {
     **{f"{prefix}_{kind}_kib": "memory" for prefix in ("idle", "active") for kind in ("rss", "vm")},
 }
 IDENTITY = ("schema_version", "backend", "sessions", "shard_limit", "cpus", "burst_bytes", "mixed_busy_peers")
+# Before endurance support, every process ran one cycle without explicit trimming.
+LEGACY_DEFAULTS = {"endurance_cycle": 0, "endurance_cycles": 1, "malloc_trim": 0}
 
 
 def case_key(record):
     # Work amounts and sample counts must match, not just the backend/session pair.
     fields = set(IDENTITY) | {key for key in record if key.endswith(("_rounds", "_bytes", "_samples", "_cycles", "_cycle"))}
-    if "malloc_trim" in record:
-        fields.add("malloc_trim")
-    context = json.dumps(record.get("_perf_context"), sort_keys=True)
-    return context, tuple(sorted((key, record[key]) for key in fields))
+    fields.update(LEGACY_DEFAULTS)
+    context = record.get("_perf_context")
+    if context is not None and "allocator_environment" not in context:
+        # Legacy captures did not record allocator overrides. Never match known overrides.
+        context = dict(context, allocator_environment={})
+    return json.dumps(context, sort_keys=True), tuple(
+        (key, record[key] if key in record else LEGACY_DEFAULTS[key]) for key in sorted(fields)
+    )
 
 
 def validate_numbers(record, source):

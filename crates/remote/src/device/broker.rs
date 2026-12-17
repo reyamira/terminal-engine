@@ -86,18 +86,9 @@ impl Broker {
         request: Request,
     ) -> Result<Response> {
         let session = authorize(grant, session, &request)?;
-        let request = if grant.session.is_some() && !grant.access.history {
-            match request {
-                Request::Sync { since } => Request::View { since },
-                Request::Watch { since } => Request::ViewWatch { since },
-                other => other,
-            }
-        } else {
-            request
-        };
+        let request = request.project_live(grant.session.is_some() && !grant.access.history);
         // File staging belongs to a connection, so each app gets its own.
-        let file_app =
-            matches!(&request, Request::Download { .. } | Request::Upload { .. }).then_some(app);
+        let file_app = request.is_file().then_some(app);
         let key = (host.addr.id, session, file_app);
         let (slot, app_end, evicted) = {
             let mut state = self.state.lock().unwrap();
@@ -172,7 +163,7 @@ impl Broker {
             }
             // A slot never changes attachment. A watch needs no command lock and
             // cannot return data from another session while a writer is active.
-            if matches!(request, Request::Watch { .. } | Request::ViewWatch { .. }) {
+            if request.is_subscription() {
                 return client.call(request).await;
             }
             let ownership = slot.ordered.clone().lock_owned().await;
@@ -528,10 +519,8 @@ fn authorize(
     if !grant.valid() {
         return Err(Error::Denied);
     }
-    if matches!(request, Request::Download { .. } | Request::Upload { .. }) {
-        if grant.session.is_some() || !grant.access.files {
-            return Err(Error::Denied);
-        }
+    request.authorize(grant.access, grant.session)?;
+    if request.is_file() {
         return Ok(None);
     }
     if matches!(request, Request::List) {
@@ -549,23 +538,6 @@ fn authorize(
         _ => session.ok_or_else(|| Error::Invalid("select a session first".into()))?,
     };
     if !grant.allows(session) {
-        return Err(Error::Denied);
-    }
-    if matches!(
-        request,
-        Request::Claim
-            | Request::Release
-            | Request::Input { .. }
-            | Request::Key { .. }
-            | Request::Receipt { .. }
-            | Request::Resize { .. }
-    ) && !grant.access.write
-    {
-        return Err(Error::Denied);
-    }
-    if (matches!(request, Request::History { .. } | Request::Checkpoint) || request.is_artifact())
-        && !grant.access.history
-    {
         return Err(Error::Denied);
     }
     if let Request::Watch { since } | Request::ViewWatch { since } = request {

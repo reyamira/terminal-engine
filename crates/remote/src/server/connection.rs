@@ -111,15 +111,8 @@ impl ConnectionState<'_> {
             None
         };
         self.grant.authorize(&request)?;
-        let request = if self.grant.session.is_some() && !self.grant.access.history {
-            match request {
-                Request::Sync { since } => Request::View { since },
-                Request::Watch { since } => Request::ViewWatch { since },
-                other => other,
-            }
-        } else {
-            request
-        };
+        let request =
+            request.project_live(self.grant.session.is_some() && !self.grant.access.history);
         let mut response = if matches!(request, Request::List) {
             Response::Sessions(self.service.sessions(self.peer).await?)
         } else {
