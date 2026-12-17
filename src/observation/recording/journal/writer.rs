@@ -6,7 +6,7 @@ use crate::{
 use serde::Serialize;
 use std::{
     cell::RefCell,
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{self, Write},
     path::Path,
     rc::Rc,
@@ -163,12 +163,7 @@ impl JournalWriter<JournalFileWriter> {
             Write::flush,
             JournalFileWriter::check,
         )?;
-        // Persist the directory entry too, not just its new file's contents.
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        File::open(parent)?.sync_all()?;
+        crate::recording::sync_parent_directory(path)?;
         Ok(writer)
     }
 }

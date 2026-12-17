@@ -86,7 +86,11 @@ impl View {
         replica.check()?;
         let overscan = (options.overscan_above, options.overscan_below);
         let capture_changed = self.overscan != overscan;
-        if self.captured_revision != Some(replica.revision) || capture_changed {
+        let revision = replica.revision.wrapping_add(self.revision_offset);
+        if self.captured_revision != Some(replica.revision)
+            || self.current_frame().revision != revision
+            || capture_changed
+        {
             let replica = &mut *replica;
             let alternate = replica.terminal.active_screen()? == Screen::Alternate;
             let screen_changed = alternate != self.alternate_screen;
@@ -137,7 +141,7 @@ impl View {
                     &replica.terminal,
                     &mut replica.native_render,
                     vt::RenderUpdate {
-                        revision: replica.revision.wrapping_add(self.revision_offset),
+                        revision,
                         force: replica.force_frame || capture_changed,
                         screen_changed,
                         capture: Some(options),

@@ -32,19 +32,9 @@ impl Document {
             .initial_state_unknown = checkpoint
             .continuation()
             .is_none_or(|continuation| !continuation.has_command_state());
+        let mut exit_code = None;
         for event in &recording.events()[checkpoint.event_index()..] {
-            use crate::recording::Event;
-            match &event.kind {
-                Event::Output { bytes } => session.feed(bytes)?,
-                Event::Resize { size } => {
-                    session.resize(size.columns, size.rows, size.cell_width, size.cell_height)?
-                }
-                Event::Exited { code } => session
-                    .document_effects()
-                    .borrow_mut()
-                    .apply_intelligence(crate::Event::Exited(*code)),
-                Event::Started | Event::Stopped | Event::Input { .. } | Event::Marker { .. } => {}
-            }
+            crate::recording::apply_event(&mut session, &event.kind, &mut exit_code)?;
         }
         Ok(session.stop_document().unwrap())
     }

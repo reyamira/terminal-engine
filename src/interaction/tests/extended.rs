@@ -11,18 +11,6 @@ fn axes(horizontal: f64, vertical: f64) -> ScrollAxesEvent {
     }
 }
 
-fn key(action: KeyAction) -> KeyInput {
-    KeyInput {
-        action,
-        physical_key: PhysicalKey::A,
-        modifiers: 0,
-        consumed_modifiers: 0,
-        unshifted_codepoint: Some('a'),
-        text: String::new(),
-        composing: false,
-    }
-}
-
 #[test]
 fn fractional_axes_accumulate_independently_and_route_native_modifiers() {
     let (mut session, output) = attached();

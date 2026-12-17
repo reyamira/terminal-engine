@@ -1,0 +1,255 @@
+use super::*;
+
+impl<S: HostedSessions> HostOwner<S> {
+    pub(super) fn recording_permission(&self, session: SessionId) -> Option<Uuid> {
+        self.recording_exports
+            .as_ref()
+            .and_then(|allowed| allowed.get(&session))
+            .copied()
+    }
+
+    pub(super) fn recording_allowed(&self, session: SessionId) -> bool {
+        self.recording_exports.is_none() || self.recording_permission(session).is_some()
+    }
+
+    pub(super) fn artifact_guard(&self, handle: Attachment) -> ArtifactGuard {
+        ArtifactGuard {
+            handle,
+            recording_permission: self.recording_permission(handle.session_id()),
+        }
+    }
+    pub(super) fn drain_controls(&mut self) {
+        let controls = std::mem::take(&mut *self.controls.lock().unwrap());
+        for control in controls {
+            if let Some(attached) = self.connections.remove(&control.connection) {
+                let _ = self.attachments.disconnect(&attached.handle);
+                self.notify(attached.handle.session_id());
+            }
+            let _ = control.reply.send(());
+        }
+    }
+
+    pub(super) fn attached(&self, connection: Uuid) -> Result<Attachment> {
+        let attached = self
+            .connections
+            .get(&connection)
+            .ok_or_else(|| invalid("attach a session first"))?;
+        self.attachments
+            .validate(&attached.handle)
+            .map_err(remote)?;
+        Ok(attached.handle)
+    }
+
+    pub(super) fn writer(&self, connection: Uuid, access: Access) -> Result<SessionId> {
+        if !access.write {
+            return Err(Error::Denied);
+        }
+        let attached = self
+            .connections
+            .get(&connection)
+            .ok_or_else(|| invalid("attach a session first"))?;
+        let writer = attached
+            .writer
+            .as_ref()
+            .ok_or_else(|| invalid("claim input first"))?;
+        self.attachments.validate_writer(writer).map_err(remote)
+    }
+
+    pub(super) fn request(&mut self, mut call: Call) {
+        self.drain_controls();
+        if !call.reply.is_closed() {
+            let result = self.dispatch(&mut call);
+            let _ = call.reply.send(result);
+        }
+    }
+
+    pub(super) fn dispatch(&mut self, call: &mut Call) -> Result<Reply> {
+        let connection = call.connection;
+        let request = match &mut call.request {
+            HostRequest::ValidateArtifact(expected) => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                if self.attached(connection)? != expected.handle
+                    || self.recording_permission(expected.handle.session_id())
+                        != expected.recording_permission
+                {
+                    return Err(invalid("attachment changed during artifact work"));
+                }
+                return Ok(Reply::Response(Response::Ok));
+            }
+            HostRequest::Remote(request) => request,
+        };
+        match &*request {
+            Request::List => {
+                return Ok(Reply::Response(Response::Sessions(
+                    self.attachments.sessions().collect(),
+                )));
+            }
+            Request::Attach { session } => {
+                // Validate the replacement before revoking the current attachment.
+                if self.attachments.state(*session).is_none() {
+                    return Err(invalid("unknown session"));
+                }
+                if self
+                    .connections
+                    .get(&connection)
+                    .is_none_or(|attached| attached.handle.session_id() != *session)
+                {
+                    if let Some(previous) = self.connections.remove(&connection) {
+                        self.attachments
+                            .disconnect(&previous.handle)
+                            .map_err(remote)?;
+                        self.notify(previous.handle.session_id());
+                    }
+                    let handle = self.attachments.attach(*session).map_err(remote)?;
+                    self.connections.insert(
+                        connection,
+                        Attached {
+                            handle,
+                            writer: None,
+                        },
+                    );
+                }
+                return Ok(Reply::Response(Response::Attached(*session)));
+            }
+            Request::Download { .. } | Request::Upload { .. } => {
+                return Err(invalid("file request requires the file service"));
+            }
+            _ => {}
+        }
+        let handle = self.attached(connection)?;
+        let session = handle.session_id();
+        let visible_only = matches!(&*request, Request::View { .. } | Request::ViewWatch { .. });
+        let response = match request {
+            Request::Claim => {
+                if !call.access.write {
+                    return Err(Error::Denied);
+                }
+                let lease = self.attachments.claim_writer(&handle).map_err(remote)?;
+                self.connections.get_mut(&connection).unwrap().writer = Some(lease);
+                Response::Ok
+            }
+            Request::Release => {
+                if !call.access.write {
+                    return Err(Error::Denied);
+                }
+                if let Some(writer) = self.connections.get(&connection).unwrap().writer {
+                    self.attachments.release_writer(&writer).map_err(remote)?;
+                    self.connections.get_mut(&connection).unwrap().writer = None;
+                }
+                Response::Ok
+            }
+            Request::Sync { since } | Request::View { since } => {
+                Response::Update(if visible_only {
+                    self.visible_sync(session)?
+                } else {
+                    self.sync(session, *since)?
+                })
+            }
+            Request::Watch { since } | Request::ViewWatch { since } => {
+                if call.expected.is_some_and(|expected| expected != handle) {
+                    return Err(invalid("attachment changed during watch"));
+                }
+                let journal = self.attachments.state(session).unwrap().borrow();
+                // Subscribe before checking the cursor so an update cannot be lost.
+                let changed = journal.changed.subscribe();
+                let sequence = if visible_only {
+                    journal.sequence | journal::PROJECTED_SEQUENCE
+                } else {
+                    journal.sequence
+                };
+                if since.session == session && since.sequence == sequence {
+                    return Ok(Reply::Pending(handle, changed));
+                }
+                drop(journal);
+                Response::Update(if visible_only {
+                    self.visible_sync(session)?
+                } else {
+                    self.sync(session, Some(*since))?
+                })
+            }
+            Request::Input { .. } | Request::Key { .. } => {
+                self.submit_input(connection, call.peer, call.access, session, request)?
+            }
+            Request::Receipt { id } => {
+                if !call.access.write {
+                    return Err(Error::Denied);
+                }
+                let status = self
+                    .ledger
+                    .peek(&(call.peer, session, *id))
+                    .map(|record| self.input_status(session, record))
+                    .transpose()?
+                    .unwrap_or(InputStatus::Unknown);
+                Response::Input(status)
+            }
+            Request::Resize { columns, rows } => {
+                self.writer(connection, call.access)?;
+                let info = self
+                    .scheduler
+                    .session(session)
+                    .expect("attached session exists")
+                    .info();
+                let (cell_width, cell_height) = (info.cell_width, info.cell_height);
+                self.scheduler
+                    .with_session(session, |session| {
+                        session.resize(*columns, *rows, cell_width, cell_height)
+                    })
+                    .expect("attached session exists")
+                    .1?;
+                Response::Ok
+            }
+            Request::History { after, limit } => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                Response::History(self.history(session, *after, *limit)?)
+            }
+            Request::Checkpoint => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                Response::Checkpoint(self.checkpoint(session)?)
+            }
+            Request::Export { kind } => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                return Ok(Reply::Artifact(
+                    self.artifact_guard(handle),
+                    self.export(session, *kind)?,
+                ));
+            }
+            Request::Artifact { id, offset } => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                return Ok(Reply::Artifact(
+                    self.artifact_guard(handle),
+                    self.artifacts
+                        .range(session, *id, *offset, self.recording_allowed(session))?,
+                ));
+            }
+            _ => unreachable!("handled above"),
+        };
+        Ok(Reply::Response(response))
+    }
+
+    pub(super) fn input_status(
+        &self,
+        session: SessionId,
+        record: &InputRecord,
+    ) -> Result<InputStatus> {
+        let receipt = *record
+            .result
+            .as_ref()
+            .map_err(|message| Error::Uncertain(message.clone()))?;
+        let delivery = self
+            .scheduler
+            .session(session)
+            .expect("ledger session exists")
+            .input_delivery(receipt)?;
+        Ok(InputStatus::Accepted { receipt, delivery })
+    }
+}

@@ -1,6 +1,12 @@
 //! Local interactive and history APIs retain all native state on the session owner.
 use crate::{BindingError, EngineErrorCategory, KeyInput, Reply, Result, Session, owner};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use terminal_engine::interaction as native;
 
 mod state;
@@ -200,6 +206,8 @@ pub struct InteractionResult {
 pub struct InteractiveController {
     session: Arc<Session>,
     id: u64,
+    live: Arc<AtomicBool>,
+    cleanup: Arc<AtomicBool>,
 }
 
 /// An independent native observer. It cannot acquire input ownership.
@@ -259,12 +267,14 @@ impl Session {
         self.request(|reply| owner::Request::Local(request(reply)))
     }
     fn make_controller(&self, view: bool) -> Result<Arc<InteractiveController>> {
-        let id = self.local(|reply| Request::Create(view, reply))?;
+        let (id, live, cleanup) = self.local(|reply| Request::Create(view, reply))?;
         Ok(Arc::new(InteractiveController {
             session: Arc::new(Session {
                 owner: self.owner.clone(),
             }),
             id,
+            live,
+            cleanup,
         }))
     }
 }
@@ -352,10 +362,9 @@ impl InteractiveController {
 }
 impl Drop for InteractiveController {
     fn drop(&mut self) {
-        let _ = self
-            .session
-            .owner
-            .send(owner::Request::Local(Request::Remove(self.id)));
+        self.live.store(false, Ordering::Release);
+        self.cleanup.store(true, Ordering::Release);
+        self.session.owner.wake_handle().wake();
     }
 }
 #[uniffi::export]
@@ -419,4 +428,80 @@ fn deadline(controller: &native::InteractionController) -> Option<u64> {
             .saturating_add(1)
             .min(u128::from(u64::MAX)) as u64
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Event, EventListener};
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    struct BlockOutput {
+        entered: mpsc::SyncSender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+        blocked: AtomicBool,
+    }
+    impl EventListener for BlockOutput {
+        fn on_event(&self, _: u64, event: Event) {
+            if matches!(event, Event::Output { .. }) && !self.blocked.swap(true, Ordering::AcqRel) {
+                self.entered.send(()).unwrap();
+                self.resume.lock().unwrap().recv().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn controller_drop_cleans_up_with_saturated_owner_mailbox() {
+        let (entered, blocked) = mpsc::sync_channel(1);
+        let (resume, resumed) = mpsc::sync_channel(1);
+        let session = Session::spawn(
+            "/bin/cat".into(),
+            vec![],
+            80,
+            24,
+            Some(Box::new(BlockOutput {
+                entered,
+                resume: Mutex::new(resumed),
+                blocked: AtomicBool::new(false),
+            })),
+        )
+        .unwrap();
+        let controller = session.interactive_controller().unwrap();
+        controller.set_input_owned(true).unwrap();
+        controller.focus(true).unwrap();
+        let id = controller.id;
+        session.send(b"block\n".to_vec(), None).unwrap();
+        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        let capacity = session.owner.statistics().capacity;
+        let (reply, _results) = mpsc::sync_channel(capacity);
+        for _ in 0..capacity {
+            session
+                .owner
+                .send(owner::Request::Revision(reply.clone()))
+                .unwrap();
+        }
+        assert!(matches!(
+            session.owner.send(owner::Request::Revision(reply)),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        let (dropped, done) = mpsc::sync_channel(1);
+        let dropper = std::thread::spawn(move || {
+            drop(controller);
+            dropped.send(()).unwrap();
+        });
+        let result = done.recv_timeout(Duration::from_secs(1));
+        resume.send(()).unwrap();
+        result.unwrap();
+        dropper.join().unwrap();
+        // The first queued request must sweep the dropped controller before replying.
+        _results
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        let result =
+            session.local(|reply| Request::Dispatch(id, native::InteractionEvent::Cancel, reply));
+        assert!(matches!(result, Err(BindingError::Closed)));
+        session.shutdown().unwrap();
+    }
 }

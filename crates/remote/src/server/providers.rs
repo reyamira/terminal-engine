@@ -2,7 +2,7 @@
 //! has at most one writer and one attachment, even when switching providers.
 use super::*;
 use crate::device::{self, provider::Open};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::{sync::Mutex as AsyncMutex, time::timeout};
 
 pub(crate) struct Provider {
     conn: Connection,

@@ -7,6 +7,7 @@ use std::{
     rc::Rc,
 };
 mod extended;
+mod failures;
 
 struct CaptureTransport(Rc<RefCell<Vec<u8>>>);
 impl Write for CaptureTransport {
@@ -60,6 +61,17 @@ fn pointer(action: PointerAction, column: i32, row: i32) -> PointerEvent {
         modifiers: 0,
         click_count: 1,
         force_selection: false,
+    }
+}
+fn key(action: KeyAction) -> KeyInput {
+    KeyInput {
+        action,
+        physical_key: PhysicalKey::A,
+        modifiers: 0,
+        consumed_modifiers: 0,
+        unshifted_codepoint: Some('a'),
+        text: String::new(),
+        composing: false,
     }
 }
 fn dispatch(

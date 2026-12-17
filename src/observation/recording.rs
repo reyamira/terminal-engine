@@ -113,12 +113,16 @@ impl Checkpoint {
     }
 
     fn restore(&self, options: crate::SessionOptions) -> Result<crate::Session> {
-        match &self.continuation {
+        let session = match &self.continuation {
             Some(continuation) => {
-                crate::Session::restore_with_continuation(&self.snapshot, continuation, options)
+                crate::Session::restore_with_continuation(&self.snapshot, continuation, options)?
             }
-            None => crate::Session::restore(&self.snapshot, options),
+            None => crate::Session::restore(&self.snapshot, options)?,
+        };
+        if let Some(code) = self.exit_code {
+            session.observe_recorded_exit(code);
         }
+        Ok(session)
     }
 }
 
@@ -191,6 +195,39 @@ impl Recording {
         recording.validate()?;
         Ok(recording)
     }
+}
+
+pub(crate) fn apply_event(
+    session: &mut crate::Session,
+    event: &Event,
+    exit_code: &mut Option<i32>,
+) -> Result<()> {
+    match event {
+        Event::Output { bytes } => session.feed(bytes)?,
+        Event::Resize { size } => {
+            session.resize(size.columns, size.rows, size.cell_width, size.cell_height)?
+        }
+        Event::Exited { code } => *exit_code = Some(*code),
+        Event::Started | Event::Stopped | Event::Input { .. } | Event::Marker { .. } => {
+            return Ok(());
+        }
+    }
+    // Output can follow exit, as with a live process's final drain. Late shell
+    // reports must not leave an active command after the recorded process ended.
+    if let Some(code) = *exit_code {
+        session.observe_recorded_exit(code);
+    }
+    Ok(())
+}
+
+// File contents must reach storage before their directory entry is synchronized.
+// A bare filename belongs to the current directory, not an empty path.
+pub(crate) fn sync_parent_directory(path: &std::path::Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
 }
 
 #[cfg(test)]

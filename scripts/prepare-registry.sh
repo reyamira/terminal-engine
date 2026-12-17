@@ -159,6 +159,9 @@ terminal-engine-operations = {{ version = "={versions['terminal-engine-operation
 terminal-engine-remote = {{ version = "={versions['terminal-engine-remote']}", registry = "prepared", default-features = false }}
 [features]
 registry-device = ["terminal-engine-remote/device"]
+registry-discovery = ["registry-device", "terminal-engine-remote/discovery"]
+registry-relay = ["registry-device", "terminal-engine-remote/relay-server"]
+registry-tailnet = ["registry-device", "terminal-engine-remote/tailnet"]
 registry-directory = ["registry-device", "terminal-engine-remote/directory"]
 registry-blobs = ["terminal-engine-remote/blobs"]
 registry-history = ["terminal-engine-remote/history-store"]
@@ -170,6 +173,12 @@ fn main() -> terminal_engine::Result<()> {
     // Compile app-facing calls without contacting a device or consuming private data.
     #[cfg(feature = "registry-device")]
     let _ = device_api;
+    #[cfg(feature = "registry-discovery")]
+    let _ = terminal_engine_remote::device::discovery::Discovery::default().mdns;
+    #[cfg(feature = "registry-relay")]
+    let _ = terminal_engine_remote::device::relay::Config::spawn;
+    #[cfg(feature = "registry-tailnet")]
+    let _ = terminal_engine_remote::device::tailnet::Tailnet::peers;
     #[cfg(feature = "registry-directory")]
     let _ = directory_api;
     #[cfg(feature = "registry-blobs")]
@@ -241,7 +250,7 @@ if [[ $consumer == true ]]; then
   cd "$output/consumer"
   cargo metadata --offline --all-features --format-version 1 > "$output/consumer-metadata.json"
   cargo run --offline --locked --release
-  for feature in registry-device registry-directory registry-blobs registry-history; do
+  for feature in registry-device registry-discovery registry-relay registry-tailnet registry-directory registry-blobs registry-history; do
     cargo check --offline --locked --release --features "$feature"
   done
   cargo check --offline --locked --release --all-features

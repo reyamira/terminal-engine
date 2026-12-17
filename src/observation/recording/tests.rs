@@ -258,6 +258,130 @@ fn playback_seeks_across_native_parser_checkpoint_resize_input_and_exit() {
 }
 
 #[test]
+fn exit_replay_closes_unfinished_commands_in_linear_playback_and_seek() {
+    let mut source = Session::replay(options()).unwrap();
+    let mut recorder = recorder(&mut source, true);
+    let first = b"\x1b]133;C\x07unfinished";
+    source.feed(first).unwrap();
+    recorder.output(first);
+    recorder.exited(23);
+    // Older replay writers could checkpoint an active command after recording
+    // exit. Restoring that checkpoint must still observe its process boundary.
+    recorder.checkpoint(
+        source.snapshot().unwrap(),
+        source.checkpoint_continuation().unwrap(),
+    );
+    let late = b"\r\n\x1b]133;C\x07late";
+    source.feed(late).unwrap();
+    recorder.output(late);
+    recorder.input(b"DO NOT REPLAY INPUT");
+    recorder.checkpoint(
+        source.snapshot().unwrap(),
+        source.checkpoint_continuation().unwrap(),
+    );
+    let mut native = recorder.finish();
+    fixed_times(&mut native);
+    let mut recordings = vec![native.clone()];
+    for version in [AsciicastVersion::V2, AsciicastVersion::V3] {
+        let cast = native
+            .to_asciicast_with_options(AsciicastExportOptions {
+                version,
+                include_input: true,
+                ..Default::default()
+            })
+            .unwrap();
+        recordings.push(
+            Recording::from_asciicast_with_options(
+                cast.as_bytes(),
+                options(),
+                AsciicastImportOptions {
+                    record_input: true,
+                    checkpoint_interval: Duration::ZERO,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+    }
+    for recording in recordings {
+        #[cfg(feature = "document")]
+        {
+            let document = crate::document::Document::from_recording(
+                &recording,
+                options(),
+                Default::default(),
+            )
+            .unwrap();
+            assert_eq!(document.commands().len(), 2);
+            for command in document.commands() {
+                assert_eq!(command.boundary, crate::document::Boundary::ProcessExit);
+                assert_eq!(command.exit_code, None);
+                assert_eq!(
+                    command.output,
+                    crate::document::Output::Unavailable(
+                        crate::document::Unavailable::MissingCompletion
+                    )
+                );
+            }
+        }
+        let mut playback = Playback::new(recording, options()).unwrap();
+        playback.play();
+        playback.advance(Duration::from_secs(1)).unwrap();
+        assert!(playback.session().active_command().is_some());
+        playback.advance(Duration::from_secs(1)).unwrap();
+        let command = playback.session().last_command().unwrap();
+        assert_eq!(command.boundary, Some(crate::CommandBoundary::ProcessExit));
+        assert_eq!(command.exit_code, None);
+        assert!(command.ended_at.is_none());
+        assert!(playback.session().last_completed_command().is_none());
+        playback.advance(Duration::from_secs(3)).unwrap();
+        assert!(playback.session().active_command().is_none());
+        for position in [2, 3, 4, 5] {
+            playback.seek(Duration::from_secs(position)).unwrap();
+            if position == 2 {
+                let command = playback.session().last_command().unwrap();
+                assert_eq!(command.boundary, Some(crate::CommandBoundary::ProcessExit));
+                assert_eq!(command.exit_code, None);
+                assert!(command.ended_at.is_none());
+            }
+            assert_eq!(playback.exit_code(), Some(23));
+            assert!(playback.session().active_command().is_none());
+            assert_eq!(
+                playback.session().intelligence().process.unwrap().exit_code,
+                23
+            );
+            assert_eq!(playback.session().mode(), SessionMode::Replay);
+            assert!(!playback.session().is_alive());
+            assert_eq!(playback.session().info().pid, None);
+            assert!(
+                !playback
+                    .session()
+                    .read("screen", "plain")
+                    .unwrap()
+                    .contains("DO NOT REPLAY INPUT")
+            );
+        }
+        playback.seek(Duration::from_secs(1)).unwrap();
+        assert!(playback.session().active_command().is_some());
+        assert_eq!(playback.exit_code(), None);
+        assert!(playback.session().intelligence().process.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_sync_handles_bare_and_nested_paths_and_propagates_errors() {
+    sync_parent_directory(std::path::Path::new("capture.journal")).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    sync_parent_directory(&directory.path().join("capture.journal")).unwrap();
+    let error = sync_parent_directory(&directory.path().join("missing").join("capture.journal"))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    #[cfg(target_os = "linux")]
+    assert!(sync_parent_directory(std::path::Path::new("/proc/self/capture.journal")).is_err());
+}
+
+#[test]
 fn playback_speed_and_position_use_explicit_elapsed_time_without_sleeping() {
     let recording = Recording::from_asciicast(
         b"{\"version\":2,\"width\":20,\"height\":3,\"duration\":4}\n[1,\"o\",\"A\"]\n[3,\"o\",\"B\"]\n", options(),

@@ -3,18 +3,23 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(feature = "discovery")]
 use futures_util::StreamExt;
+#[cfg(feature = "discovery")]
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, Watcher,
-    address_lookup::{DnsAddressLookup, PkarrPublisher, memory::MemoryLookup},
+    Endpoint, EndpointAddr, EndpointId, Watcher, address_lookup::memory::MemoryLookup,
     endpoint::Builder,
 };
+#[cfg(feature = "discovery")]
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
-use crate::{Error, Result};
+#[cfg(feature = "discovery")]
+use crate::Error;
+use crate::Result;
 
 /// Discovery is private by default. Each external service requires its own opt-in.
 /// mDNS advertises the endpoint identity and addresses to the local network.
@@ -23,11 +28,14 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Discovery {
+    #[cfg(feature = "discovery")]
     #[serde(default)]
     pub mdns: bool,
+    #[cfg(feature = "discovery")]
     /// Self-hosted DNS origin domain; no built-in public origin is used.
     #[serde(default)]
     pub dns: Option<String>,
+    #[cfg(feature = "discovery")]
     /// Self-hosted pkarr publication URL; IP addresses are not published.
     #[serde(default)]
     pub publisher: Option<String>,
@@ -39,6 +47,7 @@ pub struct Discovery {
 struct State {
     memory: MemoryLookup,
     remembered: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
+    #[cfg(feature = "discovery")]
     local: Mutex<BTreeMap<EndpointId, EndpointAddr>>,
     events: broadcast::Sender<Event>,
 }
@@ -48,6 +57,7 @@ impl Default for State {
         Self {
             memory: MemoryLookup::new(),
             remembered: Mutex::default(),
+            #[cfg(feature = "discovery")]
             local: Mutex::default(),
             events: broadcast::channel(64).0,
         }
@@ -90,12 +100,15 @@ impl Discovery {
 
     /// Local mDNS results and remembered routes; neither implies authorization.
     pub fn discovered(&self) -> Vec<EndpointAddr> {
+        #[cfg(feature = "discovery")]
         let mut addresses = self
             .state
             .local
             .lock()
             .expect("discovery state poisoned")
             .clone();
+        #[cfg(not(feature = "discovery"))]
+        let mut addresses = BTreeMap::new();
         addresses.extend(
             self.state
                 .remembered
@@ -112,8 +125,17 @@ impl Discovery {
         self.state.events.subscribe()
     }
 
-    pub(crate) async fn configure(&self, mut builder: Builder, id: EndpointId) -> Result<Builder> {
-        builder = builder.address_lookup(self.state.memory.clone());
+    pub(crate) async fn configure(&self, builder: Builder, id: EndpointId) -> Result<Builder> {
+        let builder = builder.address_lookup(self.state.memory.clone());
+        #[cfg(feature = "discovery")]
+        let builder = self.external(builder, id).await?;
+        #[cfg(not(feature = "discovery"))]
+        let _ = id;
+        Ok(builder)
+    }
+
+    #[cfg(feature = "discovery")]
+    async fn external(&self, mut builder: Builder, id: EndpointId) -> Result<Builder> {
         if let Some(origin) = &self.dns {
             // Accept a DNS name, not a URL, search path, or empty implicit default.
             let domain = origin.strip_suffix('.').unwrap_or(origin);
@@ -272,10 +294,16 @@ mod tests {
         let id = SecretKey::generate().public();
         discovery.remember(EndpointAddr::from(id));
         let encoded = serde_json::to_value(&discovery).unwrap();
+        #[cfg(feature = "discovery")]
         assert_eq!(
             encoded,
             json!({ "mdns": false, "dns": null, "publisher": null })
         );
+        #[cfg(not(feature = "discovery"))]
+        {
+            assert_eq!(encoded, json!({}));
+            assert!(serde_json::from_str::<Discovery>(r#"{"mdns":true}"#).is_err());
+        }
         let restored: Discovery = serde_json::from_value(encoded).unwrap();
         assert!(restored.discovered().is_empty());
         assert!(serde_json::from_str::<Discovery>(r#"{"public_defaults":true}"#).is_err());

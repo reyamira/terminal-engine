@@ -1,4 +1,4 @@
-use super::{Event, Recording};
+use super::{Recording, apply_event};
 use crate::{Result, Session, SessionOptions};
 use std::{
     sync::Arc,
@@ -187,23 +187,5 @@ impl Playback {
             self.playing = false;
         }
         Ok(previous_index != self.event_index)
-    }
-}
-
-pub(super) fn apply_event(
-    session: &mut Session,
-    event: &Event,
-    exit_code: &mut Option<i32>,
-) -> Result<()> {
-    match event {
-        Event::Output { bytes } => session.feed(bytes),
-        Event::Resize { size } => {
-            session.resize(size.columns, size.rows, size.cell_width, size.cell_height)
-        }
-        Event::Exited { code } => {
-            *exit_code = Some(*code);
-            Ok(())
-        }
-        Event::Started | Event::Stopped | Event::Input { .. } | Event::Marker { .. } => Ok(()),
     }
 }

@@ -16,7 +16,6 @@ fn owner() -> (HostOwner, SessionId, SessionId) {
     let mut attachments = AttachmentRegistry::new(NonZeroUsize::new(1).unwrap());
     attachments.insert(first, Rc::new(RefCell::new(Journal::default())));
     attachments.insert(second, Rc::new(RefCell::new(Journal::default())));
-    let (changed, _) = watch::channel(());
     (
         HostOwner {
             scheduler,
@@ -27,7 +26,6 @@ fn owner() -> (HostOwner, SessionId, SessionId) {
             artifacts: artifacts::Worker::default(),
             recordings: HashSet::new(),
             controls: Arc::new(Mutex::new(Vec::new())),
-            changed,
             membership: watch::channel(()).0,
             subscriptions: HashMap::new(),
             recording_exports: None,
@@ -70,7 +68,7 @@ fn finish_reply(host: &mut HostOwner, connection: Uuid, reply: Reply) -> Result<
             })?;
             result
         }
-        Reply::Pending(_) => panic!("request cannot wait for screen changes"),
+        Reply::Pending(..) => panic!("request cannot wait for screen changes"),
     }
 }
 
@@ -108,7 +106,7 @@ fn switching_revokes_writer_and_invalidates_old_watch() {
     )
     .unwrap();
     dispatch(&mut host, connection, Request::Claim, None).unwrap();
-    let Reply::Pending(handle) = dispatch(
+    let Reply::Pending(handle, mut changed) = dispatch(
         &mut host,
         connection,
         Request::Watch {
@@ -129,6 +127,8 @@ fn switching_revokes_writer_and_invalidates_old_watch() {
         None,
     )
     .unwrap();
+    assert!(changed.has_changed().unwrap());
+    changed.borrow_and_update();
     assert!(host.attachments.writer(first).is_none());
     assert!(host.connections[&connection].writer.is_none());
     assert!(
@@ -385,49 +385,71 @@ async fn reconnect_receipt_lookup_and_duplicate_input_never_resend() {
     assert_eq!(next.start, first.end);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn cancelling_watch_drops_its_only_subscription() {
-    let host = Host::new(vec![Launch {
-        command: Command::new("/bin/cat"),
-        options: SessionOptions {
-            shell_integration: false,
-            ..SessionOptions::default()
-        },
-        history: None,
-    }])
-    .unwrap();
-    let connection = Uuid::new_v4();
-    let remote = peer(1);
-    let Response::Sessions(sessions) = host
-        .call(connection, remote, Access::ALL, Request::List)
-        .await
-        .unwrap()
-    else {
-        panic!("sessions");
-    };
-    let session = sessions[0];
-    host.call(connection, remote, Access::ALL, Request::Attach { session })
-        .await
-        .unwrap();
-    {
-        let watch = host.call(
+#[test]
+fn watches_receive_only_their_sessions_changes_and_revocations() {
+    let (mut host, first, second) = owner();
+    let first_connection = Uuid::new_v4();
+    let second_connection = Uuid::new_v4();
+    let mut subscribe = |connection, session| {
+        dispatch(&mut host, connection, Request::Attach { session }, None).unwrap();
+        let Reply::Pending(_, changed) = dispatch(
+            &mut host,
             connection,
-            remote,
-            Access::ALL,
             Request::Watch {
                 since: Cursor {
                     session,
                     sequence: 0,
                 },
             },
-        );
-        tokio::pin!(watch);
-        assert!(futures_util::poll!(watch.as_mut()).is_pending());
-        assert_eq!(host.changed.receiver_count(), 1);
-    }
-    assert_eq!(host.changed.receiver_count(), 0);
-    host.disconnect(connection).await;
+            None,
+        )
+        .unwrap() else {
+            panic!("watch must wait");
+        };
+        changed
+    };
+    let mut first_changed = subscribe(first_connection, first);
+    let mut second_changed = subscribe(second_connection, second);
+    host.attachments
+        .state(first)
+        .unwrap()
+        .borrow_mut()
+        .event(stream::Event {
+            sequence: 1,
+            at: Instant::now(),
+            data: stream::Data::Output(b"first"),
+        });
+    // Publication can precede delivery of the Pending reply to the caller.
+    host.publish_changes();
+    assert!(first_changed.has_changed().unwrap());
+    assert!(!second_changed.has_changed().unwrap());
+    first_changed.borrow_and_update();
+
+    dispatch(
+        &mut host,
+        first_connection,
+        Request::Attach { session: second },
+        None,
+    )
+    .unwrap();
+    assert!(first_changed.has_changed().unwrap());
+    assert!(!second_changed.has_changed().unwrap());
+    first_changed.borrow_and_update();
+
+    let (reply, mut receive) = oneshot::channel();
+    host.controls.lock().unwrap().push(Disconnect {
+        connection: second_connection,
+        reply,
+    });
+    host.drain_controls();
+    receive.try_recv().unwrap();
+    assert!(!first_changed.has_changed().unwrap());
+    assert!(second_changed.has_changed().unwrap());
+    second_changed.borrow_and_update();
+
+    assert!(host.unshare(first));
+    assert!(first_changed.has_changed().is_err());
+    assert!(!second_changed.has_changed().unwrap());
 }
 
 #[test]
@@ -492,7 +514,7 @@ fn visible_updates_drop_history_metadata_and_inactive_screen() {
             None
         )
         .unwrap(),
-        Reply::Pending(_)
+        Reply::Pending(..)
     ));
     let Reply::Response(Response::Update(update)) = dispatch(
         &mut host,

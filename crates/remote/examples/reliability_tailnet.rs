@@ -2,13 +2,13 @@
 //! Never uses a device state directory, enrolls a peer, or changes daemon policy.
 //! Run with --help for the two-host invocation and existing-policy requirements.
 
-#[cfg(not(all(unix, feature = "device")))]
+#[cfg(not(unix))]
 fn main() -> std::process::ExitCode {
-    eprintln!("reliability_tailnet requires Unix and --features device");
+    eprintln!("reliability_tailnet requires Unix");
     std::process::ExitCode::FAILURE
 }
 
-#[cfg(all(unix, feature = "device"))]
+#[cfg(unix)]
 fn main() -> std::process::ExitCode {
     match live::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -19,7 +19,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(all(unix, feature = "device"))]
+#[cfg(unix)]
 mod live {
     use std::{
         error::Error,

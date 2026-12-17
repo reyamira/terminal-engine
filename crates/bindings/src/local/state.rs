@@ -15,16 +15,16 @@ pub(crate) enum Request {
     DocumentExport(Reply<Option<String>>),
     DocumentSearch(String, u32, Reply<Vec<DocumentMatch>>),
     DocumentResolve(document::Reference, Reply<Option<String>>),
-    Create(bool, Reply<u64>),
+    Create(bool, Reply<(u64, Arc<AtomicBool>, Arc<AtomicBool>)>),
     Ownership(u64, bool, Reply<()>),
     Dispatch(u64, native::InteractionEvent, Reply<InteractionResult>),
     ReadView(u64, String, String, Reply<String>),
     ViewRevision(u64, Reply<u64>),
-    Remove(u64),
 }
 struct Target {
     controller: Controller,
     view: Option<terminal_engine::View>,
+    live: Arc<AtomicBool>,
 }
 impl Target {
     fn target<'a>(
@@ -45,6 +45,7 @@ pub(crate) struct State {
     targets: HashMap<u64, Target>,
     next_id: u64,
     stopped_document: Option<document::Document>,
+    cleanup_requested: Arc<AtomicBool>,
 }
 impl State {
     pub(crate) fn request(&mut self, scheduler: &mut Scheduler, id: SessionId, request: Request) {
@@ -157,23 +158,27 @@ impl State {
             }),
             Request::Create(view, reply) => session!(reply, |session| {
                 let target = if view {
+                    let live = Arc::new(AtomicBool::new(true));
                     let view = session.view().map_err(crate::engine)?;
                     Target {
                         controller: Controller::for_view(&view),
                         view: Some(view),
+                        live,
                     }
                 } else {
                     Target {
                         controller: Controller::for_session(session),
                         view: None,
+                        live: Arc::new(AtomicBool::new(true)),
                     }
                 };
                 self.next_id = self
                     .next_id
                     .checked_add(1)
                     .ok_or_else(|| crate::internal("controller IDs exhausted"))?;
+                let live = target.live.clone();
                 self.targets.insert(self.next_id, target);
-                Ok(self.next_id)
+                Ok((self.next_id, live, self.cleanup_requested.clone()))
             }),
             Request::Ownership(key, owned, reply) => session!(reply, |session| {
                 let target = self.targets.get_mut(&key).ok_or(BindingError::Closed)?;
@@ -218,15 +223,21 @@ impl State {
                         .ok_or(BindingError::Closed),
                 );
             }
-            Request::Remove(key) => {
-                if let Some(mut target) = self.targets.remove(&key) {
-                    scheduler.with_session(id, |session| {
-                        let (controller, target) = target.target(session);
-                        let _ = controller
-                            .set_input_ownership(target, native::InputOwnership::ReadOnly);
-                    });
-                }
-            }
         }
+    }
+    pub(crate) fn cleanup(&mut self, scheduler: &mut Scheduler, id: SessionId) {
+        if !self.cleanup_requested.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.targets.retain(|_, target| {
+            if target.live.load(Ordering::Acquire) {
+                return true;
+            }
+            scheduler.with_session(id, |session| {
+                let (controller, target) = target.target(session);
+                let _ = controller.set_input_ownership(target, native::InputOwnership::ReadOnly);
+            });
+            false
+        });
     }
 }

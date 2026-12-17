@@ -2,18 +2,18 @@
 
 use crate::{
     KeyInput, RemoteError, RemoteInputStatus, RemoteObservation,
-    remote::{input_status, invalid, owner::Owner, remote, replica_observation},
+    remote::{SharedReplica, input_status, invalid, owner::Owner, remote},
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 use terminal_engine_remote::{
-    EndpointAddr, EndpointId, Replica, SecretKey, SessionId, device::DeviceClient as NativeClient,
+    EndpointAddr, EndpointId, SecretKey, SessionId, device::DeviceClient as NativeClient,
 };
 use tokio::sync::Mutex;
 mod target;
 pub use target::*;
 
 type Result<T, E = RemoteError> = std::result::Result<T, E>;
-type Replicas = RefCell<HashMap<(EndpointId, SessionId), Rc<Mutex<Replica>>>>;
+type Replicas = RefCell<HashMap<(EndpointId, SessionId), Rc<SharedReplica>>>;
 
 /// An application's private identity, not a device or owner credential.
 #[derive(uniffi::Object)]
@@ -127,11 +127,11 @@ struct State {
 }
 
 impl State {
-    fn replica(&self, host: EndpointId, session: SessionId) -> Rc<Mutex<Replica>> {
+    fn replica(&self, host: EndpointId, session: SessionId) -> Rc<SharedReplica> {
         self.replicas
             .borrow_mut()
             .entry((host, session))
-            .or_insert_with(|| Rc::new(Mutex::new(Replica::new())))
+            .or_insert_with(|| Rc::new(SharedReplica::new(Some(session))))
             .clone()
     }
 }
@@ -318,24 +318,10 @@ impl DeviceClient {
     ) -> Result<RemoteObservation> {
         let (host, session) = session.native()?;
         self.owner.run(move |state| async move {
-            let synchronize = async {
-                let replica = state.replica(host, session);
-                let mut replica = replica.lock().await;
-                if deadline.is_some() {
-                    state
-                        .client
-                        .watch(host, session, &mut replica)
-                        .await
-                        .map_err(remote)?;
-                } else {
-                    state
-                        .client
-                        .sync(host, session, &mut replica)
-                        .await
-                        .map_err(remote)?;
-                }
-                replica_observation(&mut replica)
-            };
+            let replica = state.replica(host, session);
+            let synchronize = replica.synchronize(deadline.is_some(), |request| {
+                state.client.remote(host, Some(session), request)
+            });
             match deadline {
                 Some(deadline) => tokio::time::timeout(deadline, synchronize)
                     .await

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Change, Launch, SecretKey, device};
 use std::{path::Path, process::Command};
+use tokio::time::timeout;
 
 async fn server(peer: EndpointId, root: Option<&Path>) -> Server {
     Server::bind(

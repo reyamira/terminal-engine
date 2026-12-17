@@ -1,0 +1,62 @@
+name: Engine behavior
+
+on:
+  pull_request:
+    paths: &paths
+      - '.github/workflows/behavior.yml'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'crates/bindings/**'
+      - 'crates/operations/**'
+      - 'crates/remote/**'
+      - 'src/**'
+      - 'crates/native/libghostty-vt*/**'
+      - 'resources/terminal-engine/**'
+      - 'resources/ghostty/**'
+      - 'tests/**'
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: behavior-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
+          key: behavior-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
+      - name: Input, transport, views and durable replay
+        run: >-
+          cargo test --locked -p terminal-engine --lib --features history-store,automation --
+          interaction:: transport::pty::group:: runtime::session::view::
+          runtime::session::resources:: automation::sequence:: document:: observation::recording::
+      - name: Embedded sessions, device connections and provider isolation
+        run: |
+          cargo test --locked -p terminal-engine-remote --features device --lib -- host:: device::broker:: device::discovery:: server::
+          cargo test --locked -p terminal-engine-remote --features device --test providers --test reliability
+      - name: Local and remote language bindings
+        run: cargo test --locked -p terminal-engine-bindings --features device --lib
+      - name: Persistent socket contracts
+        run: >-
+          cargo test --locked -p terminal-engine-operations --no-default-features --features persistent --lib -- persistent::

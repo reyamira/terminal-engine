@@ -24,10 +24,12 @@ pub mod panel;
 pub(crate) mod provider;
 pub use provider::Publication;
 pub mod registry;
+#[cfg(feature = "relay-server")]
 pub mod relay;
 mod rpc;
 mod runtime;
 mod service;
+#[cfg(feature = "tailnet")]
 pub mod tailnet;
 pub mod target;
 

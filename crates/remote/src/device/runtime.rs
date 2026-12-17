@@ -5,7 +5,6 @@ use super::{
     now,
     registry::{self, Registry},
     rpc::{self, Enrollment},
-    tailnet::Tailnet,
 };
 use crate::{Access, EndpointAddr, EndpointId, Error, RelayUrl, Result, Server, SessionId};
 use iroh::{Endpoint, endpoint::Connection};
@@ -25,7 +24,8 @@ pub(super) struct Runtime {
     pub endpoint: Endpoint,
     pub relay_urls: Vec<RelayUrl>,
     pub discovery: Discovery,
-    pub tailnet: Option<Tailnet>,
+    #[cfg(feature = "tailnet")]
+    pub tailnet: Option<super::tailnet::Tailnet>,
     pub broker: Broker,
     pub registry: Arc<Registry>,
     pub stop: CancellationToken,
@@ -124,6 +124,7 @@ impl Runtime {
     pub async fn admit(&self, conn: &Connection, request: Enrollment) -> Result<bool> {
         let peer = conn.remote_id();
         // Do not serialize owner revocation behind a remote policy lookup.
+        #[cfg(feature = "tailnet")]
         let tailnet = if matches!(request, Enrollment::Tailnet) {
             Some(
                 self.tailnet
@@ -138,6 +139,9 @@ impl Runtime {
         let _guard = self.updates.lock().await;
         let approved = match request {
             Enrollment::Ticket(ticket) => self.store(move |r| r.redeem(peer, &ticket)).await?,
+            #[cfg(not(feature = "tailnet"))]
+            Enrollment::Tailnet => return Err(Error::Denied),
+            #[cfg(feature = "tailnet")]
             Enrollment::Tailnet => {
                 // The registry checks provenance, revocation and expiry atomically.
                 let grant = tailnet.ok_or(Error::Denied)?;
@@ -327,8 +331,15 @@ impl Runtime {
             }
             Control::Discover => return encode(self.discovery.discovered()),
             Control::Sessions => return encode(self.server.sessions().await?),
+            #[cfg(feature = "tailnet")]
             Control::Tailnet => {
                 return encode(self.tailnet.as_ref().ok_or(Error::Denied)?.peers().await?);
+            }
+            #[cfg(not(feature = "tailnet"))]
+            Control::Tailnet => {
+                return Err(Error::Invalid(
+                    "build the service with --features tailnet".into(),
+                ));
             }
             Control::Disconnect { id } => return encode(self.server.disconnect(id)),
             Control::Redeem { ticket, name } => {

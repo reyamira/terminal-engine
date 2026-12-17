@@ -119,6 +119,57 @@ fn shared_captures_preserve_sparse_row_revisions() {
 }
 
 #[test]
+fn passive_operations_refresh_shared_frame_revisions_without_output() {
+    let mut owner = session(12, 2);
+    owner.feed(b"first\r\nsecond\r\nthird").unwrap();
+    let mut first = owner.view().unwrap();
+    let mut second = owner.view().unwrap();
+    let rows: Vec<_> = first
+        .frame()
+        .unwrap()
+        .lines
+        .iter()
+        .map(|row| row.revision)
+        .collect();
+    second.frame().unwrap();
+    assert!(Rc::ptr_eq(
+        first.shared_frame.as_ref().unwrap(),
+        second.shared_frame.as_ref().unwrap()
+    ));
+    let owner_revision = owner.revision();
+    for bottom in [false, true] {
+        let previous = first.revision();
+        for view in [&mut first, &mut second] {
+            if bottom {
+                view.scroll(ScrollNavigation::Bottom).unwrap();
+            } else {
+                view.clear_selection().unwrap();
+            }
+            let revision = view.revision();
+            assert_eq!(revision, previous.wrapping_add(1));
+            let frame = view.frame().unwrap();
+            assert_eq!(frame.revision, revision);
+            assert_eq!(
+                frame
+                    .lines
+                    .iter()
+                    .map(|row| row.revision)
+                    .collect::<Vec<_>>(),
+                rows
+            );
+            assert_eq!(view.viewport_offset().unwrap(), 0);
+            assert_eq!(view.selection_text().unwrap(), "");
+        }
+        assert!(Rc::ptr_eq(&first.replica, &second.replica));
+        assert!(Rc::ptr_eq(
+            first.shared_frame.as_ref().unwrap(),
+            second.shared_frame.as_ref().unwrap()
+        ));
+    }
+    assert_eq!(owner.revision(), owner_revision);
+}
+
+#[test]
 fn shared_captures_keep_different_overscan_requests() {
     let mut owner = session(12, 2);
     owner.feed(b"first\r\nsecond\r\nthird").unwrap();

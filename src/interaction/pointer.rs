@@ -68,7 +68,14 @@ impl InteractionController {
                 session.reset_mouse_capture();
                 self.normalize_pointer = false;
             }
-            session.mouse(MouseInput {
+            let releasing = matches!(event.action, PointerAction::Release(_));
+            if releasing {
+                // A failed write may already have sent this release.
+                self.capture = (buttons != 0).then_some(Capture::Application(buttons));
+                self.pointer = Some(event);
+                self.autoscroll_due = None;
+            }
+            let sent = session.mouse(MouseInput {
                 action: action.into(),
                 button: button.into(),
                 column: event.column.clamp(0, size.columns as i32 - 1) as u32,
@@ -76,7 +83,12 @@ impl InteractionController {
                 column_fraction: event.column_fraction,
                 row_fraction: event.row_fraction,
                 modifiers: event.modifiers,
-            })?;
+            });
+            if releasing && sent.is_err() {
+                session.reset_mouse_capture();
+                let _ = self.lose_focus(target);
+            }
+            sent?;
             self.capture = (buttons != 0).then_some(Capture::Application(buttons));
             self.pointer = Some(event);
             self.autoscroll_due = None;
@@ -99,6 +111,11 @@ impl InteractionController {
             }
             _ => return Ok(InteractionEffect::Ignored(IgnoreReason::NoCapture)),
         };
+        if action == "release" {
+            self.capture = None;
+            self.pointer = None;
+            self.autoscroll_due = None;
+        }
         let text = target.gesture(self.token_namespace, Self::gesture_input(event, action))?;
         self.pointer = Some(event);
         if action == "release" {

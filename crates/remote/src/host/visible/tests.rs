@@ -23,7 +23,6 @@ fn owner() -> (HostOwner, SessionId) {
     let session = scheduler.insert(source).unwrap();
     let mut attachments = AttachmentRegistry::new(NonZeroUsize::new(1).unwrap());
     attachments.insert(session, journal);
-    let (changed, _) = watch::channel(());
     (
         HostOwner {
             scheduler,
@@ -34,7 +33,6 @@ fn owner() -> (HostOwner, SessionId) {
             artifacts: artifacts::Worker::default(),
             recordings: HashSet::new(),
             controls: Arc::new(Mutex::new(Vec::new())),
-            changed,
             membership: watch::channel(()).0,
             subscriptions: HashMap::new(),
             recording_exports: None,
@@ -144,7 +142,7 @@ fn projected_cursor_requires_full_normal_sync_and_watch_before_resuming_deltas()
                 since: projected.cursor
             }
         ),
-        Reply::Pending(_)
+        Reply::Pending(..)
     ));
     let mut replicas = Vec::new();
     for request in [

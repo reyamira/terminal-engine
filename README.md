@@ -354,6 +354,13 @@ Use `terminal-engine-device` from the release directory. Each machine runs one
 service. A service can host PTYs, connect to other hosts, or do both. The two
 roles are independent: adding a host never authorizes it to connect back.
 
+`device` includes private routes, enrollment, the local broker and connections
+through configured relays. Enable `discovery` for mDNS, DNS or pkarr,
+`relay-server` to host a TLS relay, or `tailnet` for LocalAPI policy checks.
+Each feature enables `device`. To build all three services together, use
+`--features discovery,relay-server,tailnet`. Configuration for an unavailable
+service is rejected, not silently ignored.
+
 On the host, save `{"commands":[["/bin/sh"]],"history":true}` in `host.json`.
 Keep configuration, app credentials and backups outside the private state directory.
 Run these commands with a new directory name. The parent directory must exist.
@@ -504,18 +511,18 @@ apps and clients. Restarting the host does not restore running processes.
 #### Optional private infrastructure
 
 The `serve` JSON accepts `relays` and `files` as above. Discovery defaults
-to a private in-memory directory. Set `discovery.mdns` to `true` only on
+to a private in-memory directory. With `discovery`, set `discovery.mdns` to `true` only on
 trusted LANs. Set `discovery.dns` to your DNS origin and `discovery.publisher`
 to your own pkarr URL for signed relay publication. No public lookup is required.
 Use `discover` to inspect addresses; `remember` saves a verified host.
 
-`terminal-engine-device relay relay.json` runs a separate TLS relay. Set
+With `relay-server`, `terminal-engine-device relay relay.json` runs a separate TLS relay. Set
 `enabled` to true, `http_bind` and `https_bind` to socket addresses, and
 `certificate` and `private_key` to PEM paths. Set `approved` to an array of
 allowed endpoint IDs. Restart after editing the list. Relay permission does
 not grant terminal access.
 
-For Tailscale or Headscale, opt in with `tailnet.enabled` and the absolute
+For Tailscale or Headscale, build the host with `tailnet`. Opt in with `tailnet.enabled` and the absolute
 `tailnet.socket` path to the trusted Tailscale LocalAPI. Use `tailnet` in
 the panel to query peers. `join_tailnet` accepts a `contact` with `name`
 and `addr`. The host checks the direct tailnet path, device identity and
@@ -532,7 +539,7 @@ For isolated Linux outage and NAT migration checks, run
 This needs unprivileged user namespaces, `nft`, `tc`, netem and devpts.
 Exit 77 means the platform cannot run the lab.
 
-For a live read-only check, run `cargo run -p terminal-engine-remote --features device --example reliability_tailnet -- --help`.
+For a live read-only check, run `cargo run -p terminal-engine-remote --features tailnet --example reliability_tailnet -- --help`.
 `status` checks one LocalAPI socket without contacting peers. `listen` and
 `dial` require two nodes with preconfigured test keys and capability grants.
 Neither mode enrolls devices or changes policy.

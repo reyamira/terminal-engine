@@ -54,19 +54,17 @@ impl Pool {
             }
         };
         node.live.assign(&client.live);
-        let client = match client.commands.send(node) {
+        let client = match client.send(node) {
             Ok(()) => client,
-            Err(error) => {
-                // A failed reactor leaves a disconnected channel, not a dead
-                // slot that would reject every future session assigned here.
+            Err(mut node) => {
+                // A failed reactor rejects admission before draining its channel.
+                // Replace the slot so future sessions can use a fresh reactor.
                 *slot = None;
-                let mut node = error.0;
                 node.live.unassign();
                 let client = Client::launch(index)?;
                 *slot = Some(client.clone());
                 node.live.assign(&client.live);
                 client
-                    .commands
                     .send(node)
                     .map_err(|_| stdio::Error::other("PTY process group stopped"))?;
                 client
@@ -81,6 +79,7 @@ struct Client {
     commands: Sender<Node>,
     wake: mio::Waker,
     live: Arc<AtomicUsize>,
+    accepting: Arc<Mutex<bool>>,
 }
 
 impl Client {
@@ -88,14 +87,26 @@ impl Client {
         let (commands, receiver) = mpsc::channel();
         let poll = mio::Poll::new()?;
         let wake = mio::Waker::new(poll.registry(), kernel::WAKE)?;
+        let accepting = Arc::new(Mutex::new(true));
+        let reactor_accepting = accepting.clone();
         thread::Builder::new()
             .name(format!("pty-shard-{index}"))
-            .spawn(move || kernel::run(poll, receiver))?;
+            .spawn(move || kernel::run(poll, receiver, reactor_accepting))?;
         Ok(Arc::new(Self {
             commands,
             wake,
             live: Arc::new(AtomicUsize::new(0)),
+            accepting,
         }))
+    }
+
+    fn send(&self, node: Node) -> Result<(), Node> {
+        // Failure closes admission before draining accepted commands.
+        let accepting = self.accepting.lock().unwrap();
+        if !*accepting {
+            return Err(node);
+        }
+        self.commands.send(node).map_err(|error| error.0)
     }
 
     fn notify(&self) -> stdio::Result<()> {

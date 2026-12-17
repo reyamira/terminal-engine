@@ -147,6 +147,7 @@ impl Broker {
             if let Some(evicted) = evicted {
                 close_slots(vec![evicted]).await;
             }
+            let mut initialized = false;
             let client = slot
                 .client
                 .get_or_try_init(|| async {
@@ -162,10 +163,11 @@ impl Broker {
                             }
                         }
                     }
+                    initialized = true;
                     Ok::<_, Error>(client)
                 })
                 .await?;
-            if matches!(request, Request::Attach { .. }) {
+            if initialized && matches!(request, Request::Attach { .. }) {
                 return Ok(Response::Attached(session.unwrap()));
             }
             // A slot never changes attachment. A watch needs no command lock and
@@ -419,6 +421,31 @@ async fn ordered_call(
     request: Request,
 ) -> Result<Response> {
     ownership.refresh(&client);
+    // A cached session ID does not prove that its remote attachment still exists.
+    // View validates the attachment without claiming input or changing a healthy link.
+    let validated_attachment = if let Request::Attach { session } = &request {
+        let validation = client.call(Request::View { since: None }).await;
+        ownership.refresh(&client);
+        match validation {
+            Ok(Response::Update(update)) if update.cursor.session == *session => Some(*session),
+            Ok(_) => {
+                return Err(Error::Invalid(
+                    "unexpected attachment validation response".into(),
+                ));
+            }
+            Err(Error::Remote(_)) => {
+                // A failed probe cannot prove whether the remote still owns a writer.
+                // Retire that connection before restoring its attachment, never its lease.
+                let restored = client.reconnect().await;
+                ownership.refresh(&client);
+                restored?;
+                Some(*session)
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     if ownership
         .writer
         .as_ref()
@@ -459,7 +486,10 @@ async fn ordered_call(
         Request::Upload { name, finish, .. } => Some((name.clone(), *finish)),
         _ => None,
     };
-    let response = client.call(request).await;
+    let response = match validated_attachment {
+        Some(session) => Ok(Response::Attached(session)),
+        None => client.call(request).await,
+    };
     // Reads can reconnect. Neither a writer nor staging survives that transport.
     ownership.refresh(&client);
     if let Some((name, finish)) = upload {

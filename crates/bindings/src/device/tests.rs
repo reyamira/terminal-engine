@@ -124,6 +124,34 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
         let second = &sessions[1];
         let initial = client.watch(first.clone(), 4_000).unwrap();
         assert_eq!(initial.cursor.session_id, first.session_id);
+        let watcher = idle_watch(&client, first, None);
+        let concurrent = client.clone();
+        let watched = first.clone();
+        let (done, result) = mpsc::sync_channel(1);
+        let reader = thread::spawn(move || done.send(concurrent.sync(watched)).unwrap());
+        let synchronized = result.recv_timeout(Duration::from_secs(2));
+        if synchronized.is_err() {
+            client.close().unwrap();
+        }
+        assert_eq!(
+            synchronized.unwrap().unwrap().cursor.session_id,
+            first.session_id
+        );
+        reader.join().unwrap();
+        assert!(
+            !watcher.is_finished(),
+            "sync must finish without waking the idle watch"
+        );
+        client.claim(first.clone()).unwrap();
+        client
+            .input(
+                first.clone(),
+                remote_input_id(),
+                b"raw-concurrent\n".to_vec(),
+            )
+            .unwrap();
+        assert!(watcher.join().unwrap().is_ok());
+        client.release(first.clone()).unwrap();
         #[cfg(feature = "directory")]
         {
             let entry = client.directory(host.id().to_string()).unwrap();
@@ -188,6 +216,77 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
                 .is_err()
         );
 
+        let target = client.target(second.clone()).unwrap();
+        let same_target = client.target(second.clone()).unwrap();
+        let initial_target = target.sync().unwrap();
+        target.claim().unwrap();
+        let watcher = idle_watch(&client, second, Some(target.clone()));
+        let concurrent = target.clone();
+        let (done, result) = mpsc::sync_channel(1);
+        let reader = thread::spawn(move || done.send(concurrent.sync()).unwrap());
+        let synchronized = result.recv_timeout(Duration::from_secs(2));
+        if synchronized.is_err() {
+            client.close().unwrap();
+        }
+        assert_eq!(
+            synchronized.unwrap().unwrap().cursor.sequence,
+            initial_target.cursor.sequence
+        );
+        reader.join().unwrap();
+        assert!(
+            !watcher.is_finished(),
+            "target sync must not wake the idle watch"
+        );
+        assert!(matches!(
+            same_target.lease().unwrap(),
+            DeviceLeaseState::Held
+        ));
+        target
+            .input(remote_input_id(), b"target-concurrent\n".to_vec())
+            .unwrap();
+        let mut observed = watcher.join().unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while observed
+            .observation
+            .text
+            .matches("target-concurrent")
+            .count()
+            < 2
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "missing echo and child output");
+            observed = target.watch(remaining.as_millis().max(1) as u32).unwrap();
+        }
+        assert!(matches!(target.watch(1), Err(RemoteError::TimedOut)));
+        assert!(matches!(
+            same_target.lease().unwrap(),
+            DeviceLeaseState::Uncertain
+        ));
+        assert!(
+            target
+                .input(remote_input_id(), b"uncertain\n".to_vec())
+                .is_err()
+        );
+        target.claim().unwrap();
+        assert!(matches!(
+            same_target.lease().unwrap(),
+            DeviceLeaseState::Held
+        ));
+        let watcher = idle_watch(&client, second, Some(target.clone()));
+        target.release().unwrap();
+        target.close().unwrap();
+        assert!(matches!(watcher.join().unwrap(), Err(RemoteError::Closed)));
+        assert!(matches!(same_target.sync(), Err(RemoteError::Closed)));
+        let fresh = client.target(second.clone()).unwrap();
+        assert!(matches!(
+            fresh.lease().unwrap(),
+            DeviceLeaseState::Unclaimed
+        ));
+        fresh.claim().unwrap();
+        target.close().unwrap();
+        assert!(matches!(fresh.lease().unwrap(), DeviceLeaseState::Held));
+        fresh.close().unwrap();
+
         // A second app has no writer authority, even on the same local broker.
         let observer = DeviceClient::connect(endpoint(&device), DeviceAppKey::generate()).unwrap();
         let mut observer_identity = identity(false);
@@ -196,7 +295,7 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
             &app_dir,
             Control::SetApp {
                 id: observer.id().parse().unwrap(),
-                identity: observer_identity,
+                identity: observer_identity.clone(),
             },
         )
         .await
@@ -226,6 +325,45 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
                 .text
                 .contains("typed-device")
         );
+        // Keep the same app connection and replica through both grant changes.
+        let observer_id = observer.id().parse().unwrap();
+        let cursor = |observation: RemoteObservation| terminal_engine_remote::Cursor {
+            session: observer_identity.grant.session.unwrap(),
+            sequence: observation.cursor.sequence,
+        };
+        assert!(cursor(observer.sync(first.clone()).unwrap()).is_projected());
+        let mut upgraded = observer_identity.clone();
+        upgraded.grant.access.history = true;
+        control(
+            &app_dir,
+            Control::SetApp {
+                id: observer_id,
+                identity: upgraded,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!cursor(observer.sync(first.clone()).unwrap()).is_projected());
+        client.claim(first.clone()).unwrap();
+        client
+            .input(
+                first.clone(),
+                remote_input_id(),
+                b"after-upgrade\n".to_vec(),
+            )
+            .unwrap();
+        client.release(first.clone()).unwrap();
+        wait_for_text(&observer, first, "after-upgrade");
+        control(
+            &app_dir,
+            Control::SetApp {
+                id: observer_id,
+                identity: observer_identity.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(cursor(observer.sync(first.clone()).unwrap()).is_projected());
         control(
             &app_dir,
             Control::RevokeApp {
@@ -238,22 +376,25 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
         observer.close().unwrap();
 
         // Closing releases a concurrent watch caller and is idempotent.
-        let watching = client.clone();
-        let watched = second.clone();
-        let (started, waiting) = mpsc::sync_channel(1);
-        let watcher = thread::spawn(move || {
-            started.send(()).unwrap();
-            loop {
-                match watching.watch(watched.clone(), 10_000) {
-                    Ok(_) => continue,
-                    Err(RemoteError::Closed) => break,
-                    Err(error) => panic!("unexpected watch failure: {error}"),
-                }
-            }
-        });
-        waiting.recv().unwrap();
+        // The raw replica must include both echoes before an idle shutdown watch.
+        let mut drained = client.sync(second.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while drained
+            .observation
+            .text
+            .matches("target-concurrent")
+            .count()
+            < 2
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "missing complete target output");
+            drained = client
+                .watch(second.clone(), remaining.as_millis().max(1) as u32)
+                .unwrap();
+        }
+        let watcher = idle_watch(&client, second, None);
         client.close().unwrap();
-        watcher.join().unwrap();
+        assert!(matches!(watcher.join().unwrap(), Err(RemoteError::Closed)));
         assert!(matches!(
             client.sync(first.clone()),
             Err(RemoteError::Closed)
@@ -262,6 +403,40 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
         device.shutdown().await.unwrap();
         host.shutdown().await.unwrap();
     });
+}
+
+fn idle_watch(
+    client: &Arc<DeviceClient>,
+    session: &DeviceSession,
+    target: Option<Arc<DeviceTarget>>,
+) -> thread::JoinHandle<Result<RemoteObservation>> {
+    let (host, id) = session.clone().native().unwrap();
+    let (started, waiting) = mpsc::sync_channel(1);
+    let is_target = target.is_some();
+    client
+        .owner
+        .run(move |state| async move {
+            if is_target {
+                state
+                    .targets
+                    .borrow()
+                    .get(&(host, id))
+                    .unwrap()
+                    .on_wait(started);
+            } else {
+                *state.replica(host, id).waiting.borrow_mut() = Some(started);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let client = client.clone();
+    let session = session.clone();
+    let watcher = thread::spawn(move || match target {
+        Some(target) => target.watch(10_000),
+        None => client.watch(session, 10_000),
+    });
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    watcher
 }
 
 #[test]

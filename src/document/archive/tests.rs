@@ -78,6 +78,10 @@ fn archive_failure_never_interrupts_the_terminal() -> Result<()> {
 fn shared_or_redirected_history_is_rejected() -> Result<()> {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let dir = tempfile::tempdir()?;
+    assert!(Archive::open(dir.path(), ArchiveLimits::default()).is_err());
+    let missing_parent = dir.path().join("missing").join("history.redb");
+    assert!(Archive::open(&missing_parent, ArchiveLimits::default()).is_err());
+    assert!(!missing_parent.parent().unwrap().exists());
     let path = dir.path().join("history.redb");
     let file = std::fs::File::create(&path)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o644))?;

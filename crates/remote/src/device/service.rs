@@ -4,7 +4,6 @@ use super::{
     registry::Registry,
     rpc,
     runtime::{Routes, Runtime},
-    tailnet::Tailnet,
 };
 use crate::{
     Capture, EndpointAddr, EndpointId, Error, Files, Host, Network, RelayUrl, Result, SecretKey,
@@ -37,7 +36,8 @@ pub struct Config {
     pub files: Option<FileRoot>,
     pub relays: Vec<RelayUrl>,
     pub discovery: Discovery,
-    pub tailnet: Option<Tailnet>,
+    #[cfg(feature = "tailnet")]
+    pub tailnet: Option<super::tailnet::Tailnet>,
     /// Opt in to both publishing and receiving scoped directory records.
     #[cfg(feature = "directory")]
     pub directory: bool,
@@ -156,6 +156,7 @@ impl Device {
             endpoint,
             relay_urls: config.relays,
             discovery: config.discovery,
+            #[cfg(feature = "tailnet")]
             tailnet: config.tailnet,
             registry,
             stop: stop.clone(),

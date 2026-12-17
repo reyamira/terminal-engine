@@ -1,6 +1,5 @@
 use super::{AsciicastImportOptions, NativeExtension};
-use crate::recording::playback::apply_event;
-use crate::recording::{Checkpoint, Event, RecordedEvent, Recording, Size};
+use crate::recording::{Checkpoint, Event, RecordedEvent, Recording, Size, apply_event};
 use crate::{Result, Session, SessionOptions};
 use asciicast_rs::{AsciicastVersioned, v2, v3};
 use base64::{Engine as _, engine::general_purpose::STANDARD};

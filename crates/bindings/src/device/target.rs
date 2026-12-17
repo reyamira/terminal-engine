@@ -4,11 +4,11 @@ use std::cell::Cell;
 use terminal_engine_remote::device::target::{LeaseState, TargetClient};
 use tokio::sync::{MutexGuard, watch};
 
-/// Read waits own only the replica lock. They never lock writer lease operations.
+/// Read waits do not lock replica state or writer lease operations.
 pub(super) struct TargetState {
     identity: Arc<()>,
     native: Mutex<Option<TargetClient>>,
-    replica: Mutex<Option<Replica>>,
+    replica: SharedReplica,
     client: Arc<NativeClient>,
     host: EndpointId,
     session: SessionId,
@@ -21,13 +21,17 @@ impl TargetState {
         Self {
             identity: Arc::new(()),
             native: Mutex::new(Some(TargetClient::new(client.clone(), host, session))),
-            replica: Mutex::new(Some(Replica::new())),
+            replica: SharedReplica::new(Some(session)),
             client,
             host,
             session,
             closed,
             read_uncertain: Cell::new(false),
         }
+    }
+    #[cfg(test)]
+    pub(super) fn on_wait(&self, started: std::sync::mpsc::SyncSender<()>) {
+        *self.replica.waiting.borrow_mut() = Some(started);
     }
     fn check_open(&self) -> Result<()> {
         if *self.closed.borrow() {
@@ -54,23 +58,9 @@ impl TargetState {
     async fn synchronize(&self, timeout: Option<Duration>) -> Result<RemoteObservation> {
         let mut closed = self.closed.subscribe();
         self.check_open()?;
-        let synchronize = async {
-            let mut guard = self.replica.lock().await;
-            self.check_open()?;
-            let replica = guard.as_mut().ok_or(RemoteError::Closed)?;
-            if timeout.is_some() {
-                self.client
-                    .watch(self.host, self.session, replica)
-                    .await
-                    .map_err(remote)?;
-            } else {
-                self.client
-                    .sync(self.host, self.session, replica)
-                    .await
-                    .map_err(remote)?;
-            }
-            replica_observation(replica)
-        };
+        let synchronize = self.replica.synchronize(timeout.is_some(), |request| {
+            self.client.remote(self.host, Some(self.session), request)
+        });
         let read = async {
             match timeout {
                 Some(deadline) => tokio::time::timeout(deadline, synchronize)
@@ -312,8 +302,7 @@ impl DeviceTarget {
                 return Ok(());
             };
             target.closed.send_replace(true);
-            // Cancelled reads release the replica lock before this drop completes.
-            target.replica.lock().await.take();
+            target.replica.reset(Some(session));
             let mut native = target.native.lock().await;
             let result = match native.as_mut() {
                 Some(native) => native.close().await.map_err(remote),

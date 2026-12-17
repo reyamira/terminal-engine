@@ -105,7 +105,9 @@ impl InteractionController {
     }
 
     /// Grant or revoke standalone host input ownership. Changes require a fresh focus event.
-    /// Revocation cancels pending paste and IME. Views reject ownership grants.
+    /// Revocation cancels pending paste and IME, even if release reporting fails.
+    /// Failed releases are not retried. Regaining input requires fresh focus.
+    /// Views reject ownership grants.
     pub fn set_input_ownership(
         &mut self,
         mut target: InteractionTarget<'_>,
@@ -119,6 +121,7 @@ impl InteractionController {
             || ownership == InputOwnership::ReadOnly
             || !target.is_interaction_owner(self.token_namespace)
         {
+            self.ownership = InputOwnership::ReadOnly;
             self.lose_focus(&mut target)?;
         }
         if ownership == InputOwnership::Owned {
@@ -215,12 +218,13 @@ impl InteractionController {
                 .is_ok_and(|id| id == target.source());
         if !authorized {
             if self.lease_identity == Some(*lease) {
-                self.lose_focus(&mut target)?;
                 self.lease_identity = None;
+                self.lose_focus(&mut target)?;
             }
             return Ok(InteractionEffect::Ignored(IgnoreReason::ReadOnly));
         }
         if self.lease_identity != Some(*lease) {
+            self.lease_identity = None;
             self.lose_focus(&mut target)?;
             self.lease_identity = Some(*lease);
         }
@@ -255,11 +259,17 @@ impl InteractionController {
                 };
                 let released = matches!(input.action, KeyAction::Release);
                 let composing = input.composing;
-                self.input_session(&mut target)?.keyboard(input)?;
                 if released {
+                    // Delivery can fail after a partial write. Never replay this release.
                     self.held_keys
                         .retain(|key| key.physical_key != release.physical_key);
-                } else if !composing && release.physical_key != PhysicalKey::Unidentified {
+                }
+                let sent = self.input_session(&mut target)?.keyboard(input);
+                if released && sent.is_err() {
+                    let _ = self.lose_focus(&mut target);
+                }
+                sent?;
+                if !released && !composing && release.physical_key != PhysicalKey::Unidentified {
                     if let Some(held) = self
                         .held_keys
                         .iter_mut()
@@ -292,19 +302,17 @@ impl InteractionController {
                 let focused =
                     focused && (self.ownership == InputOwnership::Owned || self.binding.1);
                 if !focused {
-                    self.cancel(&mut target)?;
+                    self.lose_focus(&mut target)?;
+                    return Ok(Effect::FocusChanged);
                 }
-                let changed = self.focused != focused;
-                self.focused = focused;
-                if changed && self.ownership == InputOwnership::Owned {
-                    if let Some(session) = target.writer() {
-                        if focused {
+                if !self.focused {
+                    if self.ownership == InputOwnership::Owned {
+                        if let Some(session) = target.writer() {
                             session.claim_interaction(self.token_namespace)?;
                             session.focus(true)?;
-                        } else if session.is_interaction_owner(self.token_namespace) {
-                            session.focus(false)?;
                         }
                     }
+                    self.focused = true;
                 }
                 Ok(Effect::FocusChanged)
             }
@@ -326,7 +334,11 @@ impl InteractionController {
                     .map(Effect::SearchChanged)
             }
             Event::ClearSelection => {
-                self.cancel_drag(&mut target)?;
+                let cancelled = self.cancel_drag(&mut target);
+                if cancelled.is_err() {
+                    let _ = self.lose_focus(&mut target);
+                }
+                cancelled?;
                 target.clear_selection()?;
                 Ok(Effect::SelectionChanged(String::new()))
             }
@@ -457,7 +469,7 @@ impl InteractionController {
                         MouseButton::Eight,
                         MouseButton::Nine,
                     ];
-                    session.mouse_batch(
+                    let released = session.mouse_batch(
                         buttons
                             .into_iter()
                             .filter(|button| bits & pointer::button_bit(*button) != 0)
@@ -470,7 +482,10 @@ impl InteractionController {
                                 row_fraction: pointer.row_fraction,
                                 modifiers: pointer.modifiers,
                             }),
-                    )?;
+                    );
+                    // Forget native button state even when delivery is uncertain.
+                    session.reset_mouse_capture();
+                    released?;
                 }
                 _ => {}
             }
@@ -502,7 +517,11 @@ impl InteractionController {
         } else {
             Ok(())
         };
-        keys.and(drag).and(preedit)
+        let result = keys.and(drag).and(preedit);
+        if result.is_err() {
+            self.focused = false;
+        }
+        result
     }
 
     fn lose_focus(&mut self, target: &mut InteractionTarget<'_>) -> Result<()> {

@@ -1,6 +1,9 @@
 #[cfg(test)]
 use super::resources::FORMAT;
-use super::{GpuRenderer, GpuResources, Result, TextGroup, TextRenderer, resources::PAINT_FORMAT};
+use super::{
+    GpuRenderer, GpuResources, Result, TextGroup, TextRenderer,
+    resources::{PAINT_FORMAT, Resources},
+};
 use glyphon::TextAtlas;
 
 /// Retained resource payloads, not driver or allocator residency.
@@ -29,7 +32,7 @@ fn texture_bytes(texture: &wgpu::Texture) -> u64 {
     u64::from(texture.width()) * u64::from(texture.height()) * 4
 }
 
-fn rebuild_group(group: &mut TextGroup, shared: &super::Resources) {
+fn rebuild_group(group: &mut TextGroup, shared: &Resources) {
     group.atlas = TextAtlas::with_color_mode(
         &shared.device,
         &shared.queue,

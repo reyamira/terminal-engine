@@ -38,6 +38,71 @@ fn ready_prefix_waits_for_head_without_blocking_another_pool() -> Result<()> {
 }
 
 #[test]
+fn failed_ready_batch_releases_only_unpublished_guards() {
+    use std::rc::Rc;
+
+    for fail_at in [Some(2), Some(3), None] {
+        let published = Rc::new(());
+        let retired = Rc::new(());
+        let completed = Rc::new(());
+        let mut leases = BTreeMap::from([(0, published.clone()), (99, retired.clone())]);
+        let mut pending = VecDeque::from([1, 2, 3]);
+        let result = ready_batch(
+            &mut leases,
+            |leases, ready| {
+                while let Some((sequence, lease)) = pop_ready_front(&mut pending, |sequence| {
+                    if Some(*sequence) == fail_at {
+                        Err("controlled later batch error".into())
+                    } else {
+                        Ok(Some(completed.clone()))
+                    }
+                })? {
+                    ready.push(sequence);
+                    leases.insert(sequence, lease);
+                }
+                Err("controlled later batch error".into())
+            },
+            |leases, ready| {
+                for sequence in ready {
+                    leases.remove(&sequence);
+                }
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "controlled later batch error"
+        );
+        assert_eq!(pending.front(), fail_at.as_ref());
+        assert_eq!(leases.keys().copied().collect::<Vec<_>>(), [0, 99]);
+        assert_eq!(Rc::strong_count(&published), 2);
+        assert_eq!(Rc::strong_count(&retired), 2);
+        assert_eq!(Rc::strong_count(&completed), 1);
+    }
+}
+
+#[test]
+fn successful_ready_batch_keeps_consumer_guards() -> Result<()> {
+    use std::rc::Rc;
+
+    let guard = Rc::new(());
+    let mut leases = BTreeMap::new();
+    let ready = ready_batch(
+        &mut leases,
+        |leases, ready| {
+            ready.push(1);
+            leases.insert(1, guard.clone());
+            Ok(())
+        },
+        |_, _| panic!("successful delivery must retain its consumer guard"),
+    )?;
+    assert_eq!(ready, [1]);
+    assert_eq!(Rc::strong_count(&guard), 2);
+    leases.remove(&ready[0]);
+    assert_eq!(Rc::strong_count(&guard), 1);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an explicitly selected hardware DRM node"]
 fn retirement_error_retains_real_pool_ownership() -> Result<()> {
     let node = std::env::var("GIZMO_DRM_RENDER_NODE")

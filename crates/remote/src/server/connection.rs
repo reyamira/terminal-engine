@@ -1,0 +1,179 @@
+use super::*;
+use tokio::{task::JoinSet, time::timeout};
+
+pub(super) async fn serve(
+    endpoint: iroh::Endpoint,
+    service: Arc<Service>,
+    peers: watch::Receiver<Peers>,
+    stop: CancellationToken,
+) {
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _=stop.cancelled()=>break,
+            Some(_)=clients.join_next(), if !clients.is_empty()=>{},
+            incoming=endpoint.accept()=>{
+                let Some(incoming)=incoming else {break};
+                if clients.len()>=CLIENTS {incoming.refuse();continue;}
+                let (service,peers,stop)=(service.clone(),peers.clone(),stop.clone());
+                clients.spawn(async move {
+                    let accept = async {
+                        #[cfg(feature = "device")]
+                        if service.pair.is_some() {
+                            return network::accept_device(incoming).await;
+                        }
+                        network::accept(incoming).await
+                    };
+                    let conn=tokio::select!{
+                        _=stop.cancelled()=>return,
+                        ready=timeout(HANDSHAKE,accept)=>match ready {Ok(Ok(c))=>c,_=>return},
+                    };
+                    #[cfg(feature = "device")]
+                    if conn.alpn() == crate::device::PAIR_ALPN {
+                        if let Some(pair) = &service.pair {
+                            if let Err(error) = pair.try_send(conn) {
+                                error.into_inner().close(1u32.into(), b"pairing busy");
+                            }
+                        } else {
+                            conn.close(1u32.into(), b"pairing disabled");
+                        }
+                        return;
+                    }
+                    let peer=conn.remote_id();
+                    let Some(grant)=peers.borrow().get(&peer).filter(|grant| grant.valid()).cloned() else {
+                        conn.close(1u32.into(),b"unpaired or expired");return;
+                    };
+                    let id = Uuid::new_v4();
+                    let end = grant.end.child_token();
+                    let Ok(binding) = network::binding(&conn) else {return};
+                    let finished = CancellationToken::new();
+                    let _finished = finished.clone().drop_guard();
+                    service.active.lock().unwrap().insert(id, Live {
+                        info: Active { id, peer, access: grant.access, session: None, scope: grant.session, expires: grant.expires },
+                        binding, finished,
+                        end: end.clone(),
+                        #[cfg(feature = "device")]
+                        link: None,
+                    });
+                    let _active = ActiveGuard { service: &service, id };
+                    let session = ConnectionState {
+                        id, peer, grant: &grant, service: &service,
+                        #[cfg(feature = "blobs")]
+                        attachment: tokio::sync::RwLock::new(()),
+                        #[cfg(feature = "blobs")]
+                        blob_bytes: std::sync::atomic::AtomicU64::new(0),
+                    };
+                    // Drop all dispatch futures before releasing leases and staged files.
+                    tokio::select! {
+                        biased;
+                        _=stop.cancelled()=>{},
+                        _=end.cancelled()=>{},
+                        _=grant.expired()=>{},
+                        _=conn.closed()=>{},
+                        _=session.run(&conn)=>{},
+                    }
+                    end.cancel();
+                    conn.close(0u32.into(),b"closed");
+                    #[cfg(feature = "device")]
+                    session.detach_provider().await;
+                    service.host.disconnect(id).await;
+                    if let Some(files)=&service.files {files.disconnect(id).await;}
+                });
+            }
+        }
+    }
+    stop.cancel();
+    while clients.join_next().await.is_some() {}
+    endpoint.close().await;
+}
+
+struct ActiveGuard<'a> {
+    service: &'a Service,
+    id: Uuid,
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.service.active.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl ConnectionState<'_> {
+    pub(super) async fn host_call(&self, request: Request) -> Result<Response> {
+        #[cfg(feature = "blobs")]
+        let _attachment = if matches!(request, Request::Attach { .. }) {
+            Some(self.attachment.write().await)
+        } else {
+            None
+        };
+        self.grant.authorize(&request)?;
+        let request = if self.grant.session.is_some() && !self.grant.access.history {
+            match request {
+                Request::Sync { since } => Request::View { since },
+                Request::Watch { since } => Request::ViewWatch { since },
+                other => other,
+            }
+        } else {
+            request
+        };
+        let mut response = if matches!(request, Request::List) {
+            Response::Sessions(self.service.sessions(self.peer).await?)
+        } else {
+            #[cfg(feature = "device")]
+            let result = self.route(request).await;
+            #[cfg(not(feature = "device"))]
+            let result = self
+                .service
+                .host
+                .call(self.id, self.peer, self.grant.access, request)
+                .await;
+            result?
+        };
+        // Do not disclose a response that completed after its grant was revoked.
+        if !self.grant.valid() {
+            return Err(Error::Denied);
+        }
+        match &mut response {
+            Response::Sessions(sessions) => {
+                if let Some(scope) = self.grant.session {
+                    sessions.retain(|session| *session == scope);
+                }
+            }
+            Response::Attached(session) => {
+                if let Some(live) = self.service.active.lock().unwrap().get_mut(&self.id) {
+                    live.info.session = Some(*session);
+                }
+            }
+            _ => {}
+        }
+        Ok(response)
+    }
+
+    // Only the authenticated peer that knows the old TLS binding may retire it.
+    // Wait for owner cleanup before answering; no lease transfers to the new link.
+    pub(super) async fn opening(&self, wire: &mut network::Wire) -> Result<Request> {
+        match network::receive::<network::Opening>(wire).await? {
+            network::Opening::Command(request) => Ok(request),
+            network::Opening::Replace { predecessor } => {
+                let previous = self
+                    .service
+                    .active
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .find(|live| {
+                        live.info.peer == self.peer
+                            && live.info.id != self.id
+                            && live.binding == predecessor
+                    })
+                    .map(|live| (live.end.clone(), live.finished.clone()));
+                if let Some((end, finished)) = previous {
+                    end.cancel();
+                    finished.cancelled().await;
+                }
+                Ok(Request::List)
+            }
+        }
+    }
+}

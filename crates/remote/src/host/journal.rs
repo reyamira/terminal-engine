@@ -8,21 +8,46 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 // Keep both cursor ranges exactly representable by JSON clients using doubles.
 pub(super) const PROJECTED_SEQUENCE: u64 = 1 << 52;
 
-#[derive(Default)]
+impl Cursor {
+    /// Visible-only checkpoints and normal history have separate cursor ranges.
+    /// Compare sequence numbers only within the same session and projection.
+    pub fn is_projected(self) -> bool {
+        self.sequence & PROJECTED_SEQUENCE != 0
+    }
+}
+
 pub(super) struct Journal {
     pub sequence: u64,
     pub exit_code: Option<i32>,
     pub exited: bool,
     pub drained: bool,
     pub dirty: bool,
+    pub changed: tokio::sync::watch::Sender<()>,
     events: VecDeque<(u64, Delta)>,
     bytes: usize,
     clock: Option<Rc<Cell<u64>>>,
 }
 
+impl Default for Journal {
+    fn default() -> Self {
+        Self {
+            sequence: 0,
+            exit_code: None,
+            exited: false,
+            drained: false,
+            dirty: false,
+            changed: tokio::sync::watch::channel(()).0,
+            events: VecDeque::new(),
+            bytes: 0,
+            clock: None,
+        }
+    }
+}
+
 impl Journal {
     pub(super) fn with_clock(clock: Rc<Cell<u64>>) -> Self {
         let mut journal = Self {
+            sequence: clock.get(),
             clock: Some(clock),
             ..Default::default()
         };
@@ -80,24 +105,21 @@ impl Journal {
         self.events.push_back((self.sequence, delta));
     }
     fn advance(&mut self) {
+        // Each live journal is contiguous. The shared high-water mark only seeds
+        // a new share above all old cursors, without retaining removed session IDs.
         self.sequence = self
-            .clock
-            .as_ref()
-            .map_or(self.sequence, |clock| clock.get())
+            .sequence
             .checked_add(1)
             .filter(|sequence| *sequence < PROJECTED_SEQUENCE)
             .expect("stream sequence exhausted");
         if let Some(clock) = &self.clock {
-            clock.set(self.sequence);
+            clock.set(clock.get().max(self.sequence));
         }
     }
 
     pub fn deltas(&self, session: SessionId, since: Option<Cursor>) -> Option<Vec<Delta>> {
         let since = since?;
-        if since.session != session
-            || since.sequence & PROJECTED_SEQUENCE != 0
-            || since.sequence > self.sequence
-        {
+        if since.session != session || since.is_projected() || since.sequence > self.sequence {
             return None;
         }
         let oldest = self
@@ -127,6 +149,29 @@ fn weight(delta: &Delta) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_generations_keep_contiguous_exact_json_cursors() {
+        let clock = Rc::new(Cell::new(PROJECTED_SEQUENCE - 8));
+        let mut first = Journal::with_clock(clock.clone());
+        let first_base = first.sequence;
+        let mut second = Journal::with_clock(clock.clone());
+        first.push(Delta::Output(b"first".to_vec()));
+        second.push(Delta::Output(b"second".to_vec()));
+        first.push(Delta::Output(b"tail".to_vec()));
+        assert_eq!(first.sequence, first_base + 2);
+        let previous = first.sequence;
+        drop(first);
+        let replacement = Journal::with_clock(clock);
+        assert!(replacement.sequence > previous);
+        for sequence in [second.sequence, replacement.sequence] {
+            for sequence in [sequence, sequence | PROJECTED_SEQUENCE] {
+                let json = serde_json::to_string(&sequence).unwrap();
+                let value: f64 = serde_json::from_str(&json).unwrap();
+                assert_eq!(value as u64, sequence);
+            }
+        }
+    }
 
     #[test]
     fn oversize_gap_never_returns_a_partial_delta_tail() {

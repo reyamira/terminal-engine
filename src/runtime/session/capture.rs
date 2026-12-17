@@ -9,6 +9,13 @@ use std::{
 };
 
 impl Session {
+    // Replay observes termination without changing transport state or delivering input.
+    pub(crate) fn observe_recorded_exit(&self, code: i32) {
+        self.effects
+            .borrow_mut()
+            .apply_intelligence(crate::Event::Exited(code));
+    }
+
     /// Capture to a new owner-only file with a bounded, nonblocking file worker.
     /// Startup, handle flush, and `stop_stream` wait for durability; callbacks never wait.
     /// Initial native state and output can expose secrets, including echoed input.

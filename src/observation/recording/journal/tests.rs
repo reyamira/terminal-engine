@@ -97,6 +97,7 @@ fn journal_roundtrip_preserves_continuation_origins_pointer_privacy_and_shared_r
                 .mouse_batch([pointer("release"), pointer("press")])
                 .unwrap();
             handle.marker("review point").unwrap();
+            source.feed(b"\x1b]133;C\x07").unwrap();
             source.finish_attached(7).unwrap();
             source.tick().unwrap();
             source.stop_stream().unwrap();
@@ -169,6 +170,11 @@ fn journal_roundtrip_preserves_continuation_origins_pointer_privacy_and_shared_r
             assert_eq!(first.session().info().columns, 12);
             assert_eq!(first.exit_code(), Some(7));
             assert_eq!(first.session().mode(), SessionMode::Replay);
+            assert!(first.session().active_command().is_none());
+            let command = first.session().last_command().unwrap();
+            assert_eq!(command.boundary, Some(crate::CommandBoundary::ProcessExit));
+            assert_eq!(command.exit_code, None);
+            assert!(first.session().last_completed_command().is_none());
             second.seek(Duration::ZERO).unwrap();
             assert_eq!(second.session().info().columns, 20);
             assert_eq!(second.exit_code(), None);

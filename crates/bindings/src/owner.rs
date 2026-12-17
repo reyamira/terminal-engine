@@ -234,6 +234,7 @@ impl Handler for BindingOwner {
     }
 
     fn request(&mut self, request: Request) {
+        self.local.cleanup(&mut self.scheduler, self.id);
         let Self {
             scheduler,
             id,
@@ -318,6 +319,7 @@ impl Handler for BindingOwner {
     }
 
     fn poll(&mut self, updates: &[SessionUpdate]) -> Option<Instant> {
+        self.local.cleanup(&mut self.scheduler, self.id);
         let mut deadline = None;
         if let Some(active) = &mut self.pending {
             let polled = match &mut active.operation {

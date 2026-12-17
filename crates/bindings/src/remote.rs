@@ -9,9 +9,11 @@ use terminal_engine_remote::{
 use tokio::sync::Mutex as AsyncMutex;
 
 pub(crate) mod owner;
+mod replica;
+pub(crate) use replica::SharedReplica;
 
 type Result<T, E = RemoteError> = std::result::Result<T, E>;
-type ReplicaOwner = Rc<AsyncMutex<Replica>>;
+type ReplicaOwner = Rc<SharedReplica>;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum RemoteError {
@@ -123,7 +125,7 @@ impl RemoteClient {
             "terminal-remote-binding",
             move || async move {
                 let client = Client::connect(network, address).await.map_err(remote)?;
-                Ok((Arc::new(client), Rc::new(AsyncMutex::new(Replica::new()))))
+                Ok((Arc::new(client), Rc::new(SharedReplica::new(None))))
             },
             |state| async move { state.0.close().await },
         )?;
@@ -148,14 +150,14 @@ impl RemoteClient {
         let session =
             serde_json::from_value(serde_json::Value::String(session_id)).map_err(invalid)?;
         self.run(move |client, replica| async move {
-            let mut replica = replica.lock().await;
+            let _attachment = replica.attachment.lock().await;
             match client
                 .call(Request::Attach { session })
                 .await
                 .map_err(remote)?
             {
-                Response::Attached(_) => {
-                    *replica = Replica::new();
+                Response::Attached(session) => {
+                    replica.reset(Some(session));
                     Ok(())
                 }
                 response => Err(unexpected(response)),
@@ -200,8 +202,9 @@ impl RemoteClient {
     /// The initial full image includes retained terminal text and can contain secrets.
     pub fn observe(&self) -> Result<RemoteObservation> {
         self.run(|client, replica| async move {
-            let mut replica = replica.lock().await;
-            synchronize(&client, &mut replica, false).await
+            replica
+                .synchronize(false, |request| client.call(request))
+                .await
         })
     }
 
@@ -212,10 +215,10 @@ impl RemoteClient {
             return Err(invalid("watch timeout must be greater than zero"));
         }
         self.run(move |client, replica| async move {
-            tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), async {
-                let mut replica = replica.lock().await;
-                synchronize(&client, &mut replica, true).await
-            })
+            tokio::time::timeout(
+                Duration::from_millis(u64::from(timeout_ms)),
+                replica.synchronize(true, |request| client.call(request)),
+            )
             .await
             .map_err(|_| RemoteError::TimedOut)?
         })
@@ -314,19 +317,6 @@ pub(crate) fn input_status(status: InputStatus) -> RemoteInputStatus {
             delivery,
         },
     }
-}
-
-async fn synchronize(
-    client: &Client,
-    replica: &mut Replica,
-    watch: bool,
-) -> Result<RemoteObservation> {
-    if watch {
-        replica.watch(client).await.map_err(remote)?;
-    } else {
-        replica.sync(client).await.map_err(remote)?;
-    }
-    replica_observation(replica)
 }
 
 pub(crate) fn replica_observation(replica: &mut Replica) -> Result<RemoteObservation> {

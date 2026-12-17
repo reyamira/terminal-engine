@@ -30,23 +30,14 @@ impl Host {
         let config = OwnerConfig::default();
         let (sender, receiver) = mpsc::sync_channel(config.mailbox_capacity.get());
         let controls = Arc::new(Mutex::new(Vec::new()));
-        let (changed, _) = watch::channel(());
         let (membership, _) = watch::channel(());
         let cancellation = CancellationToken::new();
-        let state = HostOwner {
-            scheduler: (),
-            attachments: AttachmentRegistry::new(NonZeroUsize::new(1).unwrap()),
-            connections: HashMap::new(),
-            ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
-            fingerprint_key: crate::SecretKey::generate().to_bytes(),
-            artifacts: artifacts::Worker::default(),
-            recordings: HashSet::new(),
-            controls: controls.clone(),
-            changed: changed.clone(),
-            membership: membership.clone(),
-            subscriptions: HashMap::new(),
-            recording_exports: Some(HashMap::new()),
-        };
+        let state = HostOwner::new(
+            (),
+            controls.clone(),
+            membership.clone(),
+            Some(HashMap::new()),
+        );
         (
             Self {
                 owner: Mailbox::Embedded {
@@ -55,7 +46,6 @@ impl Host {
                     cancellation: cancellation.clone(),
                 },
                 controls,
-                changed,
                 membership,
             },
             EmbeddedHost {
@@ -118,7 +108,6 @@ impl EmbeddedHost {
         state.attachments.insert(id, journal);
         state.subscriptions.insert(id, subscription);
         state.membership.send_replace(());
-        state.changed.send_replace(());
         Ok(())
     }
 
@@ -167,13 +156,7 @@ impl EmbeddedHost {
         let mut budget_exhausted = true;
         for _ in 0..self.config.requests_per_turn.get() {
             match receiver.try_recv() {
-                Ok(mut call) => {
-                    state.drain_controls();
-                    if !call.reply.is_closed() {
-                        let result = state.dispatch(&mut call);
-                        let _ = call.reply.send(result);
-                    }
-                }
+                Ok(call) => state.request(call),
                 Err(mpsc::TryRecvError::Empty) => {
                     budget_exhausted = false;
                     break;
@@ -217,7 +200,6 @@ impl EmbeddedHost {
             for id in sessions {
                 state.unshare(id);
             }
-            state.changed.send_replace(());
         }
     }
 }
@@ -240,7 +222,6 @@ impl<S> HostOwner<S> {
             artifacts: self.artifacts,
             recordings: self.recordings,
             controls: self.controls,
-            changed: self.changed,
             membership: self.membership,
             subscriptions: self.subscriptions,
             recording_exports: self.recording_exports,
@@ -259,7 +240,6 @@ impl<S> HostOwner<S> {
         }
         // Keep bounded receipt evidence across unshare/re-share: a retry must not resend.
         self.membership.send_replace(());
-        self.changed.send_replace(());
         true
     }
 }

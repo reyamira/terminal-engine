@@ -1,3 +1,14 @@
+mod authorization;
+mod connection;
+mod streams;
+
+#[cfg(feature = "device")]
+pub(crate) use authorization::wait_expiry;
+use authorization::{Grant, unexpired};
+use connection::serve;
+#[cfg(feature = "device")]
+pub(crate) use streams::reply;
+
 #[cfg(feature = "device")]
 mod providers;
 #[cfg(feature = "device")]
@@ -9,19 +20,14 @@ use crate::{
     Access, EndpointAddr, EndpointId, Error, Files, Host, Network, Request, Response, Result,
     SessionId, Uuid, network,
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use iroh::endpoint::Connection;
 use serde::Serialize;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
-use tokio::{
-    sync::watch,
-    task::{JoinHandle, JoinSet},
-    time::timeout,
-};
+use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 const CLIENTS: usize = 32;
@@ -63,90 +69,6 @@ struct Live {
     finished: CancellationToken,
     #[cfg(feature = "device")]
     link: Option<Arc<providers::Link>>,
-}
-
-/// A changed grant terminates old connections even if a peer is immediately re-added.
-#[derive(Clone)]
-struct Grant {
-    access: Access,
-    session: Option<SessionId>,
-    expires: Option<u64>,
-    end: CancellationToken,
-}
-
-impl Grant {
-    fn unlimited(access: Access) -> Self {
-        Self {
-            access,
-            session: None,
-            expires: None,
-            end: CancellationToken::new(),
-        }
-    }
-
-    fn valid(&self) -> bool {
-        !self.end.is_cancelled() && unexpired(self.expires)
-    }
-
-    fn authorize(&self, request: &Request) -> Result<()> {
-        if !self.valid() {
-            return Err(Error::Denied);
-        }
-        match request {
-            Request::Attach { session } if self.session.is_some_and(|scope| scope != *session) => {
-                Err(Error::Denied)
-            }
-            Request::Upload { .. } | Request::Download { .. }
-                if self.session.is_some() || !self.access.files =>
-            {
-                Err(Error::Denied)
-            }
-            _ => Ok(()),
-        }
-    }
-
-    async fn expired(&self) {
-        wait_expiry(self.expires).await
-    }
-}
-
-pub(crate) async fn wait_expiry(expires: Option<u64>) {
-    match expires {
-        Some(expires) => {
-            let elapsed = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            let remaining = Duration::from_secs(expires).saturating_sub(elapsed);
-            match tokio::time::Instant::now().checked_add(remaining) {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                // No representable process lifetime can reach this expiry.
-                None => std::future::pending::<()>().await,
-            }
-        }
-        None => std::future::pending::<()>().await,
-    }
-}
-
-#[cfg(feature = "device")]
-impl From<crate::device::Grant> for Grant {
-    fn from(grant: crate::device::Grant) -> Self {
-        Self {
-            access: grant.access,
-            session: grant.session,
-            expires: grant.expires,
-            end: CancellationToken::new(),
-        }
-    }
-}
-
-fn unexpired(expires: Option<u64>) -> bool {
-    expires.is_none_or(|expires| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            < expires
-    })
 }
 
 type Peers = HashMap<EndpointId, Grant>;
@@ -329,104 +251,6 @@ impl Drop for Server {
     }
 }
 
-async fn serve(
-    endpoint: iroh::Endpoint,
-    service: Arc<Service>,
-    peers: watch::Receiver<Peers>,
-    stop: CancellationToken,
-) {
-    let mut clients = JoinSet::new();
-    loop {
-        tokio::select! {
-            biased;
-            _=stop.cancelled()=>break,
-            Some(_)=clients.join_next(), if !clients.is_empty()=>{},
-            incoming=endpoint.accept()=>{
-                let Some(incoming)=incoming else {break};
-                if clients.len()>=CLIENTS {incoming.refuse();continue;}
-                let (service,peers,stop)=(service.clone(),peers.clone(),stop.clone());
-                clients.spawn(async move {
-                    let accept = async {
-                        #[cfg(feature = "device")]
-                        if service.pair.is_some() {
-                            return network::accept_device(incoming).await;
-                        }
-                        network::accept(incoming).await
-                    };
-                    let conn=tokio::select!{
-                        _=stop.cancelled()=>return,
-                        ready=timeout(HANDSHAKE,accept)=>match ready {Ok(Ok(c))=>c,_=>return},
-                    };
-                    #[cfg(feature = "device")]
-                    if conn.alpn() == crate::device::PAIR_ALPN {
-                        if let Some(pair) = &service.pair {
-                            if let Err(error) = pair.try_send(conn) {
-                                error.into_inner().close(1u32.into(), b"pairing busy");
-                            }
-                        } else {
-                            conn.close(1u32.into(), b"pairing disabled");
-                        }
-                        return;
-                    }
-                    let peer=conn.remote_id();
-                    let Some(grant)=peers.borrow().get(&peer).filter(|grant| grant.valid()).cloned() else {
-                        conn.close(1u32.into(),b"unpaired or expired");return;
-                    };
-                    let id = Uuid::new_v4();
-                    let end = grant.end.child_token();
-                    let Ok(binding) = network::binding(&conn) else {return};
-                    let finished = CancellationToken::new();
-                    let _finished = finished.clone().drop_guard();
-                    service.active.lock().unwrap().insert(id, Live {
-                        info: Active { id, peer, access: grant.access, session: None, scope: grant.session, expires: grant.expires },
-                        binding, finished,
-                        end: end.clone(),
-                        #[cfg(feature = "device")]
-                        link: None,
-                    });
-                    let _active = ActiveGuard { service: &service, id };
-                    let session = ConnectionState {
-                        id, peer, grant: &grant, service: &service,
-                        #[cfg(feature = "blobs")]
-                        attachment: tokio::sync::RwLock::new(()),
-                        #[cfg(feature = "blobs")]
-                        blob_bytes: std::sync::atomic::AtomicU64::new(0),
-                    };
-                    // Drop all dispatch futures before releasing leases and staged files.
-                    tokio::select! {
-                        biased;
-                        _=stop.cancelled()=>{},
-                        _=end.cancelled()=>{},
-                        _=grant.expired()=>{},
-                        _=conn.closed()=>{},
-                        _=session.run(&conn)=>{},
-                    }
-                    end.cancel();
-                    conn.close(0u32.into(),b"closed");
-                    #[cfg(feature = "device")]
-                    session.detach_provider().await;
-                    service.host.disconnect(id).await;
-                    if let Some(files)=&service.files {files.disconnect(id).await;}
-                });
-            }
-        }
-    }
-    stop.cancel();
-    while clients.join_next().await.is_some() {}
-    endpoint.close().await;
-}
-
-struct ActiveGuard<'a> {
-    service: &'a Service,
-    id: Uuid,
-}
-
-impl Drop for ActiveGuard<'_> {
-    fn drop(&mut self) {
-        self.service.active.lock().unwrap().remove(&self.id);
-    }
-}
-
 struct ConnectionState<'a> {
     id: Uuid,
     peer: EndpointId,
@@ -436,232 +260,6 @@ struct ConnectionState<'a> {
     attachment: tokio::sync::RwLock<()>,
     #[cfg(feature = "blobs")]
     blob_bytes: std::sync::atomic::AtomicU64,
-}
-
-impl ConnectionState<'_> {
-    async fn run(&self, conn: &Connection) -> Result<()> {
-        let wire = timeout(HANDSHAKE, network::accept_stream(conn))
-            .await
-            .map_err(|_| Error::Busy)??;
-        let commands = self.commands(wire);
-        tokio::pin!(commands);
-        let mut background = FuturesUnordered::new();
-        loop {
-            tokio::select! {
-                result=&mut commands=>return result,
-                Some(_)=background.next(), if !background.is_empty()=>{},
-                stream=network::accept_stream(conn), if background.len()<AUX_STREAMS=>{
-                    background.push(self.auxiliary(stream?));
-                }
-            }
-        }
-    }
-
-    async fn host_call(&self, request: Request) -> Result<Response> {
-        #[cfg(feature = "blobs")]
-        let _attachment = if matches!(request, Request::Attach { .. }) {
-            Some(self.attachment.write().await)
-        } else {
-            None
-        };
-        self.grant.authorize(&request)?;
-        let request = if self.grant.session.is_some() && !self.grant.access.history {
-            match request {
-                Request::Sync { since } => Request::View { since },
-                Request::Watch { since } => Request::ViewWatch { since },
-                other => other,
-            }
-        } else {
-            request
-        };
-        let mut response = if matches!(request, Request::List) {
-            Response::Sessions(self.service.sessions(self.peer).await?)
-        } else {
-            #[cfg(feature = "device")]
-            let result = self.route(request).await;
-            #[cfg(not(feature = "device"))]
-            let result = self
-                .service
-                .host
-                .call(self.id, self.peer, self.grant.access, request)
-                .await;
-            result?
-        };
-        // Do not disclose a response that completed after its grant was revoked.
-        if !self.grant.valid() {
-            return Err(Error::Denied);
-        }
-        match &mut response {
-            Response::Sessions(sessions) => {
-                if let Some(scope) = self.grant.session {
-                    sessions.retain(|session| *session == scope);
-                }
-            }
-            Response::Attached(session) => {
-                if let Some(live) = self.service.active.lock().unwrap().get_mut(&self.id) {
-                    live.info.session = Some(*session);
-                }
-            }
-            _ => {}
-        }
-        Ok(response)
-    }
-
-    // Only the authenticated peer that knows the old TLS binding may retire it.
-    // Wait for owner cleanup before answering; no lease transfers to the new link.
-    async fn opening(&self, wire: &mut network::Wire) -> Result<Request> {
-        match network::receive::<network::Opening>(wire).await? {
-            network::Opening::Command(request) => Ok(request),
-            network::Opening::Replace { predecessor } => {
-                let previous = self
-                    .service
-                    .active
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .find(|live| {
-                        live.info.peer == self.peer
-                            && live.info.id != self.id
-                            && live.binding == predecessor
-                    })
-                    .map(|live| (live.end.clone(), live.finished.clone()));
-                if let Some((end, finished)) = previous {
-                    end.cancel();
-                    finished.cancelled().await;
-                }
-                Ok(Request::List)
-            }
-        }
-    }
-
-    async fn commands(&self, mut wire: network::Wire) -> Result<()> {
-        let mut first = Some(
-            timeout(HANDSHAKE, self.opening(&mut wire))
-                .await
-                .map_err(|_| Error::Busy)??,
-        );
-        loop {
-            let request = match first.take() {
-                Some(request) => request,
-                None => network::receive::<Request>(&mut wire).await?,
-            };
-            let result = match self.grant.authorize(&request) {
-                Err(error) => Err(error),
-                Ok(()) => match request {
-                    Request::Watch { .. }
-                    | Request::ViewWatch { .. }
-                    | Request::Upload { .. }
-                    | Request::Download { .. } => {
-                        Err(Error::Invalid("use a separate stream".into()))
-                    }
-                    _ => self.host_call(request).await,
-                },
-            };
-            reply(&mut wire, result).await?;
-        }
-    }
-
-    async fn auxiliary(&self, mut wire: network::Wire) -> Result<()> {
-        #[cfg(feature = "blobs")]
-        let request = {
-            let opening = timeout(
-                HANDSHAKE,
-                network::receive::<crate::blobs::Opening>(&mut wire),
-            )
-            .await
-            .map_err(|_| Error::Busy)??;
-            match opening {
-                crate::blobs::Opening::Command(request) => request,
-                crate::blobs::Opening::Blobs { artifact_blobs } => {
-                    return timeout(crate::blobs::DEADLINE, self.blobs(wire, artifact_blobs))
-                        .await
-                        .map_err(|_| Error::Busy)?;
-                }
-            }
-        };
-        #[cfg(not(feature = "blobs"))]
-        let request = timeout(HANDSHAKE, network::receive::<Request>(&mut wire))
-            .await
-            .map_err(|_| Error::Busy)??;
-        let result = match self.grant.authorize(&request) {
-            Err(error) => Err(error),
-            Ok(()) => match request {
-                Request::Watch { .. } | Request::ViewWatch { .. } => tokio::select! {
-                    _=network::receive::<Request>(&mut wire)=>return Ok(()),
-                    response=self.host_call(request)=>response,
-                },
-                Request::Upload { .. } | Request::Download { .. } => match &self.service.files {
-                    Some(files) => files.call(self.id, request).await,
-                    None => Err(Error::Denied),
-                },
-                _ => Err(Error::Invalid("use the ordered command stream".into())),
-            },
-        };
-        reply(&mut wire, result).await
-    }
-
-    #[cfg(feature = "blobs")]
-    async fn blobs(&self, mut wire: network::Wire, transfer: crate::blobs::Transfer) -> Result<()> {
-        // Freeze attachment identity, not the command stream or writer lease.
-        // A concurrent Attach resumes when this bounded transfer ends.
-        let _attachment = self.attachment.read().await;
-        let prepare = || -> Result<_> {
-            transfer.validate()?;
-            self.grant.authorize(&Request::Artifact {
-                id: transfer.id,
-                offset: 0,
-            })?;
-            if !self.grant.access.history
-                || self
-                    .service
-                    .active
-                    .lock()
-                    .unwrap()
-                    .get(&self.id)
-                    .and_then(|live| live.info.session)
-                    != Some(transfer.session)
-            {
-                return Err(Error::Denied);
-            }
-            let permit = self.service.blobs.try_acquire().map_err(|_| Error::Busy)?;
-            crate::blobs::reserve(&self.blob_bytes, transfer.bytes())?;
-            Ok(permit)
-        };
-        let _permit = match prepare() {
-            Ok(permit) => permit,
-            Err(error) => return reply(&mut wire, Err(error)).await,
-        };
-        reply(&mut wire, Ok(Response::Ok)).await?;
-        crate::blobs::send(
-            &mut wire,
-            &transfer,
-            |offset| async move {
-                match self
-                    .host_call(Request::Artifact {
-                        id: transfer.id,
-                        offset,
-                    })
-                    .await?
-                {
-                    Response::Artifact(range) => Ok(range),
-                    _ => Err(Error::Invalid("expected artifact range".into())),
-                }
-            },
-            || self.grant.valid(),
-            HANDSHAKE,
-        )
-        .await
-    }
-}
-
-pub(crate) async fn reply(wire: &mut network::Wire, result: Result<Response>) -> Result<()> {
-    let value = result.unwrap_or_else(|error| match error {
-        Error::Uncertain(message) => Response::Uncertain(message),
-        other => Response::Failure(other.to_string()),
-    });
-    timeout(REPLY, network::send(wire, &value))
-        .await
-        .map_err(|_| Error::Busy)?
 }
 
 #[cfg(all(test, feature = "device"))]

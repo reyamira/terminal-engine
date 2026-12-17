@@ -55,6 +55,7 @@ impl Store {
             .map_err(database_error)?;
         let store = Self { db, limits };
         store.append(&[])?;
+        crate::recording::sync_parent_directory(path)?;
         Ok(store)
     }
 

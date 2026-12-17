@@ -1,7 +1,17 @@
 use super::*;
+use super::{
+    framing::{SUCCESS_FRAME_OVERHEAD, response_frame},
+    state::Attached,
+    transport::{read_requests, write_reply},
+};
 use crate::Permissions;
-use std::{future::Future, task::Poll};
-use tokio::io::{AsyncReadExt, duplex};
+use serde_json::Value;
+use std::{future::Future, task::Poll, time::Duration};
+use terminal_engine::attachment::Attachment;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex},
+    sync::mpsc,
+};
 
 fn state() -> (State, Attachment) {
     let id = serde_json::from_value(json!("00000000-0000-0000-0000-000000000001")).unwrap();
@@ -99,13 +109,12 @@ async fn cancellation_releases_a_stalled_writer_without_corrupting_its_reply() {
     let shutdown = CancellationToken::new();
     let frame = response_frame(Ok(json!({"receipt":"r".repeat(128)})));
     let reply = write_reply(
-        &host,
-        &mut attached,
         &mut writer,
         &frame,
         &cancellation,
         &shutdown,
         Duration::from_secs(1),
+        host.disconnect(&mut attached),
     );
     tokio::pin!(reply);
     assert_pending(reply.as_mut()).await;
@@ -126,21 +135,15 @@ async fn cancellation_releases_a_stalled_writer_without_corrupting_its_reply() {
 
 #[tokio::test]
 async fn an_unread_reply_has_a_finite_deadline() {
-    let (state, _) = state();
-    let host = Host {
-        client: Client::new(Permissions::read_only()).unwrap(),
-        state: Mutex::new(state),
-    };
     let (mut writer, _reader) = duplex(1);
     assert!(
         !write_reply(
-            &host,
-            &mut None,
             &mut writer,
             b"a reply that cannot fit",
             &CancellationToken::new(),
             &CancellationToken::new(),
             Duration::from_millis(10),
+            async {},
         )
         .await
     );
@@ -308,29 +311,25 @@ async fn socket_validation_precedes_connection_side_effects() {
         state: Mutex::new(State::default()),
     };
     let mut attached = None;
-    let error = host
-        .call(
-            &mut attached,
-            BatchCall {
-                tool: "claim".into(),
-                arguments: json!({"extra":true}),
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, "invalid_input");
-    assert!(attached.is_none());
-    let error = host
-        .call(
-            &mut attached,
-            BatchCall {
-                tool: "claim".into(),
-                arguments: json!({}),
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, "not_attached");
+    for (frame, code) in [
+        ("{", "invalid_input"),
+        (r#"{"tool":"claim","extra":true}"#, "invalid_input"),
+        (
+            r#"{"tool":"claim","arguments":{"extra":true}}"#,
+            "invalid_input",
+        ),
+        (r#"{"tool":"unknown"}"#, "invalid_tool"),
+        (r#"{"tool":"claim"}"#, "not_attached"),
+    ] {
+        let error = host
+            .dispatch(
+                &mut attached,
+                frame.as_bytes().to_vec(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(attached.is_none());
+    }
 }

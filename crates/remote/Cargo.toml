@@ -20,12 +20,15 @@ name = "terminal-engine-device"
 path = "src/bin/terminal-engine-device.rs"
 required-features = ["device"]
 
+[[example]]
+name = "reliability_tailnet"
+required-features = ["tailnet"]
+
 [features]
-device = [
-    "dep:irpc", "dep:iroh-tickets", "dep:iroh-relay", "iroh/metrics", "dep:time",
-    "dep:iroh-mdns-address-lookup", "dep:hyper", "dep:hyper-util", "dep:http-body-util",
-    "dep:rustls", "dep:rustls-pemfile",
-]
+device = ["dep:irpc", "dep:iroh-tickets", "iroh/metrics"]
+discovery = ["device", "dep:iroh-mdns-address-lookup"]
+relay-server = ["device", "dep:iroh-relay", "dep:rustls", "dep:rustls-pemfile"]
+tailnet = ["device", "dep:time", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
 directory = ["device", "dep:iroh-docs", "dep:iroh-blobs", "dep:redb"]
 blobs = ["dep:iroh-blobs", "dep:bao-tree"]
 history-store = ["terminal-engine/history-store"]

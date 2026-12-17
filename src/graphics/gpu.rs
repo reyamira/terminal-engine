@@ -171,64 +171,86 @@ impl GpuProducer {
                 pool.retry = true;
             }
         }
-        let mut ready = Vec::new();
-        for (&generation, pool) in &mut self.pools {
-            if pool.retired {
-                continue;
-            }
-            while let Some((pending, lease)) = pop_ready_front(&mut pool.pending, |pending| {
-                pending.frame.try_complete().map_err(Into::into)
-            })? {
-                ready.push(ReadyFrame {
-                    generation,
-                    sequence: pending.sequence,
-                    revision: pending.revision,
-                    fd: lease.fd().try_clone_to_owned()?,
-                    width: lease.width,
-                    height: lease.height,
-                    stride: lease.stride,
-                    offset: lease.offset,
-                    fourcc: lease.fourcc,
-                    modifier: lease.modifier,
-                    view: pending.view,
-                });
-                pool.leases.insert(pending.sequence, lease);
-            }
-            let fits = self.latest_view.as_ref().is_some_and(|view| {
-                view.info.columns * view.info.cell_width <= pool.consumer_limit
-                    && view.info.rows * view.info.cell_height <= pool.consumer_limit
-            });
-            if pool.visible
-                && pool.retry
-                && fits
-                && pool.pending.len() < self.options.concurrency as usize
-            {
-                if let Some(mut frame) = self.renderer.lease_latest()? {
-                    let pending = frame.export_pooled_dmabuf(&mut pool.storage)?;
-                    frame.release()?;
-                    if let Some(frame) = pending {
-                        self.sequence = self
-                            .sequence
-                            .checked_add(1)
-                            .ok_or("export sequence exhausted")?;
-                        let view = self
-                            .latest_view
-                            .as_ref()
-                            .expect("leased source has metadata")
-                            .clone();
-                        let revision = view.info.revision;
-                        pool.pending.push_back(Pending {
-                            sequence: self.sequence,
-                            revision,
-                            frame,
-                            view,
+        ready_batch(
+            &mut self.pools,
+            |pools, ready| {
+                for (&generation, pool) in pools {
+                    if pool.retired {
+                        continue;
+                    }
+                    while let Some((pending, lease)) =
+                        pop_ready_front(&mut pool.pending, |pending| {
+                            pending.frame.try_complete().map_err(Into::into)
+                        })?
+                    {
+                        ready.push(ReadyFrame {
+                            generation,
+                            sequence: pending.sequence,
+                            revision: pending.revision,
+                            fd: lease.fd().try_clone_to_owned()?,
+                            width: lease.width,
+                            height: lease.height,
+                            stride: lease.stride,
+                            offset: lease.offset,
+                            fourcc: lease.fourcc,
+                            modifier: lease.modifier,
+                            view: pending.view,
                         });
-                        pool.retry = false;
+                        pool.leases.insert(pending.sequence, lease);
+                    }
+                    let fits = self.latest_view.as_ref().is_some_and(|view| {
+                        view.info.columns * view.info.cell_width <= pool.consumer_limit
+                            && view.info.rows * view.info.cell_height <= pool.consumer_limit
+                    });
+                    if pool.visible
+                        && pool.retry
+                        && fits
+                        && pool.pending.len() < self.options.concurrency as usize
+                    {
+                        if let Some(mut frame) = self.renderer.lease_latest()? {
+                            let pending = frame.export_pooled_dmabuf(&mut pool.storage)?;
+                            frame.release()?;
+                            if let Some(frame) = pending {
+                                self.sequence = self
+                                    .sequence
+                                    .checked_add(1)
+                                    .ok_or("export sequence exhausted")?;
+                                let view = self
+                                    .latest_view
+                                    .as_ref()
+                                    .expect("leased source has metadata")
+                                    .clone();
+                                let revision = view.info.revision;
+                                pool.pending.push_back(Pending {
+                                    sequence: self.sequence,
+                                    revision,
+                                    frame,
+                                    view,
+                                });
+                                pool.retry = false;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        Ok(ready)
+                Ok(())
+            },
+            |pools, ready| {
+                // None of this batch reached a consumer. Keep older consumer
+                // guards, including those in pools whose retirement failed.
+                for frame in ready {
+                    pools
+                        .get_mut(&frame.generation)
+                        .expect("completed frame pool")
+                        .leases
+                        .remove(&frame.sequence);
+                }
+                // A failed descriptor clone can discard a completion before it
+                // enters `ready`; retry that latest source as well.
+                for pool in pools.values_mut().filter(|pool| !pool.retired) {
+                    pool.retry = true;
+                }
+            },
+        )
     }
     pub fn close(&mut self) -> Result<()> {
         for pool in self.pools.values_mut() {
@@ -271,6 +293,22 @@ fn pop_ready_front<T, C>(
         pending.pop_front().expect("completed queue front"),
         completion,
     )))
+}
+
+/// Consumer guards become externally owned only when the whole batch succeeds.
+fn ready_batch<S, T>(
+    state: &mut S,
+    collect: impl FnOnce(&mut S, &mut Vec<T>) -> Result<()>,
+    discard: impl FnOnce(&mut S, Vec<T>),
+) -> Result<Vec<T>> {
+    let mut ready = Vec::new();
+    match collect(state, &mut ready) {
+        Ok(()) => Ok(ready),
+        Err(error) => {
+            discard(state, ready);
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

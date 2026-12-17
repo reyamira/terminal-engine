@@ -67,6 +67,26 @@ fn remote_control_observation_and_owner_shutdown() {
         let resized = client.observe().unwrap();
         assert_eq!((resized.observation.columns, resized.observation.rows), (91, 29));
 
+        // A parked watch cannot own the replica while another API reads or reattaches.
+        let watcher = idle_watch(&client);
+        let concurrent = client.clone();
+        let attached = session.clone();
+        let (done, result) = mpsc::sync_channel(1);
+        let reader = thread::spawn(move || {
+            let observation = concurrent.observe()?;
+            concurrent.attach(attached)?;
+            done.send(observation).unwrap();
+            Ok::<_, RemoteError>(())
+        });
+        let observed = result.recv_timeout(Duration::from_secs(2));
+        if observed.is_err() {
+            client.shutdown().unwrap();
+        }
+        assert!(observed.unwrap().cursor.sequence >= resized.cursor.sequence);
+        reader.join().unwrap().unwrap();
+        assert!(watcher.join().unwrap().is_err());
+        assert_eq!(client.observe().unwrap().cursor.session_id, session);
+
         client.reconnect().unwrap();
         assert!(client.send(remote_input_id(), b"no-lease\n".to_vec()).is_err());
         client.claim().unwrap();
@@ -82,22 +102,10 @@ fn remote_control_observation_and_owner_shutdown() {
         }).unwrap();
         wait_for_text(&client, "seen:still-connected");
 
-        let watching = client.clone();
-        let (started, waiting) = mpsc::sync_channel(1);
-        let watcher = thread::spawn(move || {
-            started.send(()).unwrap();
-            loop {
-                match watching.watch(10_000) {
-                    Ok(_) => continue,
-                    Err(RemoteError::Closed) => break,
-                    Err(error) => panic!("watch failed: {error}"),
-                }
-            }
-        });
-        waiting.recv().unwrap();
+        let watcher = idle_watch(&client);
         let shutdown = Instant::now();
         client.shutdown().unwrap();
-        watcher.join().unwrap();
+        assert!(matches!(watcher.join().unwrap(), Err(RemoteError::Closed)));
         assert!(shutdown.elapsed() < Duration::from_secs(2));
         assert!(matches!(client.observe(), Err(RemoteError::Closed)));
         client.shutdown().unwrap();
@@ -118,6 +126,21 @@ fn wait_for_text(client: &RemoteClient, text: &str) -> RemoteObservation {
         observation = client.watch(remaining.as_millis().max(1) as u32).unwrap();
     }
     observation
+}
+
+fn idle_watch(client: &Arc<RemoteClient>) -> thread::JoinHandle<Result<RemoteObservation>> {
+    let (started, waiting) = mpsc::sync_channel(1);
+    client
+        .owner
+        .run(move |state| async move {
+            *state.1.waiting.borrow_mut() = Some(started);
+            Ok(())
+        })
+        .unwrap();
+    let client = client.clone();
+    let watcher = thread::spawn(move || client.watch(10_000));
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    watcher
 }
 
 #[test]

@@ -6,7 +6,10 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     io,
     os::fd::{AsRawFd, RawFd},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver},
+    },
     time::{Duration, Instant},
 };
 
@@ -156,6 +159,13 @@ struct Reactor {
 
 impl Reactor {
     fn run(&mut self) -> io::Result<()> {
+        self.run_poll(Poll::poll)
+    }
+
+    fn run_poll(
+        &mut self,
+        mut poll: impl FnMut(&mut Poll, &mut Events, Option<Duration>) -> io::Result<()>,
+    ) -> io::Result<()> {
         loop {
             let mut commands_pending = false;
             for count in 0..COMMAND_LIMIT {
@@ -165,12 +175,12 @@ impl Reactor {
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 };
                 let id = self.next_id;
+                self.nodes.insert(id, Entry::new(node));
                 // Never reuse tokens: queued events can outlive a removed node.
                 self.next_id = id
                     .checked_add(1)
                     .filter(|next| *next <= (usize::MAX - (SOURCES - 1)) / SOURCES)
                     .ok_or_else(|| io::Error::other("PTY readiness token space exhausted"))?;
-                self.nodes.insert(id, Entry::new(node));
                 self.ready.push_back(id);
                 commands_pending = count + 1 == COMMAND_LIMIT;
             }
@@ -198,7 +208,7 @@ impl Reactor {
                     .first()
                     .map(|(at, _)| at.saturating_duration_since(Instant::now()))
             };
-            match self.poll.poll(&mut self.events, timeout) {
+            match poll(&mut self.poll, &mut self.events, timeout) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -287,9 +297,36 @@ impl Reactor {
         }
         Ok(())
     }
+
+    fn fail(&mut self, error: io::Error, accepting: &Mutex<bool>) {
+        // Serialize with sends so every accepted node receives the failure.
+        // Reject new work before taking the final command snapshot.
+        let queued: Vec<_> = {
+            let mut accepting = accepting.lock().unwrap();
+            *accepting = false;
+            self.commands.try_iter().collect()
+        };
+        let kind = error.kind();
+        let message = error.to_string();
+        for entry in self.nodes.values_mut() {
+            let _ = entry.disarm(self.poll.registry(), 0..SOURCES);
+            if let Some(state) = &mut entry.node.io {
+                state.fail(io::Error::new(kind, message.clone()));
+            }
+        }
+        let mut queued = queued;
+        for node in &mut queued {
+            if let Some(state) = &mut node.io {
+                state.fail(io::Error::new(kind, message.clone()));
+            }
+        }
+        // Publish every failure before Process drops kill and reap children.
+        self.nodes.clear();
+        drop(queued);
+    }
 }
 
-pub(super) fn run(poll: Poll, commands: Receiver<Node>) {
+pub(super) fn run(poll: Poll, commands: Receiver<Node>, accepting: Arc<Mutex<bool>>) {
     let mut reactor = Reactor {
         poll,
         events: Events::with_capacity(256),
@@ -299,6 +336,10 @@ pub(super) fn run(poll: Poll, commands: Receiver<Node>) {
         deadlines: BTreeSet::new(),
         next_id: 1,
     };
-    // Process owns rollback and reap if the readiness facility fails.
-    let _ = reactor.run();
+    if let Err(error) = reactor.run() {
+        reactor.fail(error, &accepting);
+    }
 }
+
+#[cfg(test)]
+mod tests;

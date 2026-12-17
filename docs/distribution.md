@@ -45,8 +45,9 @@ Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
 archives offline. Omit `--package-only` to build an independent consumer from
 the local registry with the native inputs above. Neither command uploads crates.
 The script rejects mixed workspace versions and non-exact local dependencies.
-The full rehearsal runs a replay session and checks published device, directory,
-blob transfer, GPU and interop APIs, including each optional remote feature alone.
+The full rehearsal runs a replay session and checks device, discovery, hosted
+relay, tailnet, directory, blob transfer, history, GPU and interop APIs. It
+builds each optional remote feature alone and all features together.
 It does not verify registry ownership or publish permissions.
 
 Run `python3 scripts/check-licenses.py` with Python 3.11+ and cached Cargo
@@ -69,7 +70,19 @@ Upgrade native dependencies together: Cargo permits only one `links = "ghostty-v
 Upgrade both ends of a remote connection together. Protocol 2 rejects older terminal
 handshakes before attachment. New readers still accept version 1 checkpoint continuations.
 
-The gate uses `cargo-hack` and `cargo-semver-checks`.
+The gate uses `cargo-hack`, `cargo-semver-checks` and `cargo-public-api`
+with a nightly Rust toolchain. Compare against a published version, not a Git ref.
+Review each package's additions, removals and signature changes under
+`$CARGO_TARGET_DIR/api-diff/0.1.3/` (default `target/graphics/api-diff/0.1.3/`).
+The reports show changes even when the version bump permits breaking changes
+and the semver checker skips compatibility lints. They compare the combined
+feature surface, not availability under individual Cargo features.
+
+For `0.2.0`, consumers that enabled `device` for external discovery, relay
+hosting or tailnet authorization must also enable the corresponding
+`discovery`, `relay-server` or `tailnet` feature. Configured relay connections
+and private remembered routes do not require any of those features.
+
 Then run `bash scripts/prepare-registry.sh --dry-run` to rehearse publication.
 The dry run skips rebuilding archives already checked by the registry consumer.
 Unlike packaging and consumer checks, publication preflight requires registry network access.

@@ -1,3 +1,4 @@
+use super::resources::{Resources, validate_texture};
 use super::*;
 
 impl GpuRenderer {
