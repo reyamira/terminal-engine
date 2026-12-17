@@ -20,6 +20,10 @@ use crate::{EndpointId, Error, Result};
 const MAX_FILE: usize = 1024 * 1024;
 const MAX_KEYS: usize = 4096;
 
+mod generation;
+mod live;
+pub use live::{Health, LiveRelay, Reload};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -173,23 +177,55 @@ async fn read_config(path: &Path) -> Result<Config> {
     })
 }
 
-/// Runs a standalone private relay until SIGINT, SIGTERM, or a server failure.
-/// This function never starts unless the JSON configuration opts in explicitly.
+/// Runs a private relay with explicit SIGHUP reload and SIGUSR1 health reporting.
+/// SIGINT and SIGTERM request graceful shutdown. Reports are JSON lines on stdout.
 pub async fn run(path: &Path) -> Result<()> {
-    let config = read_config(path).await?;
-    let mut server = config
-        .spawn(path.parent().unwrap_or(Path::new(".")))
-        .await?;
-    tokio::select! {
-        result = server.join() => {
-            result.map_err(relay_error)?.map_err(relay_error)
-        }
-        result = shutdown_signal() => {
-            let stopped = server.shutdown().await.map_err(relay_error);
-            result?;
-            stopped
+    // Install management signals before opening listeners.
+    #[cfg(unix)]
+    let mut reload = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    #[cfg(unix)]
+    let mut health = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut relay = LiveRelay::start(path).await?;
+    report(&relay.health());
+    loop {
+        tokio::select! {
+            result = relay.wait() => return result,
+            result = &mut shutdown => {
+                let stopped = relay.shutdown().await;
+                result?;
+                return stopped;
+            }
+            _ = async {
+                #[cfg(unix)]
+                { reload.recv().await; }
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            } => {
+                match relay.reload().await {
+                    Ok(report) => self::report(&report),
+                    Err(error) => eprintln!("relay reload rejected: {error}"),
+                }
+                report(&relay.health());
+            }
+            _ = async {
+                #[cfg(unix)]
+                { health.recv().await; }
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            } => report(&relay.health()),
         }
     }
+}
+
+fn report(value: &impl Serialize) {
+    use std::io::Write;
+    // stdout is only a report channel; a closed consumer must not stop the relay.
+    let mut out = std::io::stdout().lock();
+    let _ = serde_json::to_writer(&mut out, value);
+    let _ = writeln!(out);
+    let _ = out.flush();
 }
 
 async fn read_bounded(path: &Path, private: bool) -> Result<Vec<u8>> {

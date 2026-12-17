@@ -119,8 +119,10 @@ pub(super) async fn measure(workload: Workload) -> Result<()> {
     )
     .parse()?;
     let result = async {
-        for notified in [false, true] {
-            case(&url, &firewall, workload, notified).await?;
+        for fast in [false, true] {
+            for notified in [false, true] {
+                case(&url, &firewall, workload, fast, notified).await?;
+            }
         }
         Ok(())
     }
@@ -148,42 +150,60 @@ async fn case(
     url: &RelayUrl,
     firewall: &Firewall,
     workload: Workload,
+    fast: bool,
     notified: bool,
 ) -> Result<()> {
     println!(
-        "case={} recovery_window_ms={}",
+        "case={} fast_failover={fast} recovery_window_ms={}",
         if notified { "notified" } else { "silent" },
         workload.recovery_window.as_millis()
     );
     let key = SecretKey::generate();
-    let server = Server::bind(
-        Network {
-            secret: SecretKey::generate(),
-            relays: vec![url.clone()],
-        },
-        Host::new(vec![launch()])?,
+    let endpoint = bind(SecretKey::generate(), url, fast).await?;
+    let host = std::sync::Arc::new(Host::new(vec![launch()])?);
+    let server = Server::on_shared_endpoint(
+        endpoint.clone(),
+        host,
         [(key.public(), Access::ALL)].into(),
         None,
-    )
-    .await?;
+    )?;
     let result = async {
-        let client = Client::connect(
-            Network {
-                secret: key,
-                relays: vec![url.clone()],
-            },
+        let client_endpoint = bind(key, url, fast).await?;
+        let connected = Client::connect_on(
+            client_endpoint.clone(),
             iroh::EndpointAddr::from(server.addr().id).with_relay_url(url.clone()),
         )
-        .await?;
+        .await;
+        let client = match connected {
+            Ok(client) => client,
+            Err(error) => {
+                client_endpoint.close().await;
+                return Err(error.into());
+            }
+        };
         let result = exercise(&server, &client, firewall, workload, notified).await;
         client.close().await;
+        client_endpoint.close().await;
         result
     }
     .await;
     let restored = firewall.restore();
     server.shutdown().await;
+    endpoint.close().await;
     result?;
     restored
+}
+
+async fn bind(secret: SecretKey, url: &RelayUrl, fast: bool) -> Result<iroh::Endpoint> {
+    let network = Network {
+        secret,
+        relays: vec![url.clone()],
+    };
+    Ok(if fast {
+        network.bind_with_fast_failover().await?
+    } else {
+        network.bind().await?
+    })
 }
 
 async fn exercise(

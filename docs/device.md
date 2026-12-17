@@ -231,8 +231,44 @@ terminal-engine-device relay check relay.json
 ```
 
 The check does not validate DNS, certificate trust, expiry or port availability.
-Add approved endpoint IDs and set `enabled` to `true` before starting the relay
-with `terminal-engine-device relay serve relay.json`. Restart after changing the list.
+Add approved endpoint IDs and set `enabled` to `true` before starting the relay:
+
+```sh
+terminal-engine-device relay serve relay.json
+```
+
+The process prints JSON health on startup, after each reload, and on `SIGUSR1`.
+Health includes actual bound addresses, the applied generation, endpoint count and running state.
+It excludes keys and endpoint IDs. HTTPS `GET /healthz` provides the upstream network liveness probe.
+Neither report checks external reachability, certificate trust, expiry or terminal permissions.
+The HTTP listener only serves the captive-portal probe.
+
+After replacing the JSON or TLS files, send `SIGHUP` to the relay process:
+
+```sh
+kill -HUP RELAY_PID
+kill -USR1 RELAY_PID
+kill -TERM RELAY_PID
+```
+
+Reload rereads the same configuration path and both PEM files.
+Write complete files before sending the signal. Relative PEM paths stay relative to the configuration file.
+Malformed configuration, missing files, excessive file sizes, insecure key permissions and mismatched TLS keys are rejected.
+Rejected changes leave the current generation, listeners, certificate and admission policy intact.
+Listener changes require a restart. Reload cannot disable the relay; use `SIGTERM` or `SIGINT`.
+Shutdown requests upstream graceful shutdown, then stops and joins its isolated runtime to close all client and handshake tasks.
+
+TLS rotation and allowlist additions preserve existing connections.
+New TLS handshakes use the new certificate after a successful reload.
+Removing an approved ID drains and restarts the upstream relay on the same sockets.
+All relay clients must reconnect after this change, including clients that remain approved.
+Each live relay owns an isolated runtime thread.
+Removal stops and joins the old runtime before reload completes, including detached upgraded handshakes.
+No old-generation task can register a connection after a successful removal.
+Successful reload reports include `reconnect_required`; rejected reload errors go to stderr.
+For embedded services, use `device::relay::LiveRelay::{start,reload,health,wait,shutdown}`.
+Await reload and shutdown to completion. Dropping a reload during a drain can leave the relay stopped.
+
 This example binds only to loopback. For remote clients, select reachable interfaces,
 apply firewall rules and use a trusted certificate. Relay admission does not grant terminal access.
 

@@ -122,8 +122,46 @@ History pages contain metadata only and use the submitting peer's sequence as th
 Results and immutable artifact snapshots share count and byte retention ceilings.
 Eviction removes the result and artifact bytes together.
 Queues, worker counts, connections, streams, output capture, artifact capture, and registered principals have explicit bounds.
-History and replay protection last only for this supervisor process.
-This module does not persist tasks across host process or operating-system restart.
+By default, history and replay protection last only for this supervisor process.
+
+### Opt-in restart recovery
+
+With the `delivery-store` feature on Unix, use `Server::start_durable(policy, path).await`.
+The path selects a dedicated private redb file, not a delivery evidence store.
+Its parent directory must exist and remain host-controlled.
+The file must have no group or other permissions, symlinks, or hard links.
+Only one supervisor can open it.
+Release all `Service` clones after shutdown before reopening the file.
+
+The journal commits each authenticated peer, command UUID, command contents, and sequence before execution.
+It commits completed results and artifact snapshots before publishing completion.
+Grants are not persisted.
+After every restart, the host must issue current grants before any task, history, result, or artifact access.
+Ownership, operation permissions, artifact permissions, and grant expiry still apply to every request.
+
+A reservation without durable completion becomes terminal `Interrupted` on restart.
+This includes queued tasks, running tasks, and tasks whose completion did not reach disk.
+An interrupted result does not prove whether the operation caused side effects.
+Its start timestamp can be absent even when the process ran.
+Recovery never restarts or resubmits these commands.
+An identical retained submission returns the interrupted task without execution.
+Inspect the original UUID and resolve uncertain side effects outside the supervisor.
+
+Recovered results and artifacts obey the current history count and byte ceilings.
+Eviction removes their journal rows together, including when restart uses smaller limits.
+Replay sequence high-water marks survive result eviction, grant replacement, and restart.
+The journal retains at most 256 peer identities; revocation does not free their sequence slots.
+Deleting or replacing the journal discards replay protection.
+Do not restore an older journal or reuse it with a different host identity.
+
+Journal writes use immediate redb durability and can block synchronous service calls.
+Storage failures reject further submissions and prevent queued work from starting.
+A completion write failure adds an explicit result error; that completion is not guaranteed after restart.
+The default in-memory server does not create a journal.
+Retention bounds live records, not filesystem allocation or secure erasure of deleted pages.
+Use host disk quotas and protect backups because the journal contains commands, output, and artifacts.
+Recovery does not attach to or kill processes left by an unclean supervisor exit.
+Use an external service manager or sandbox for crash-time process cleanup.
 
 ### Resumable task artifact downloads
 
@@ -142,7 +180,7 @@ Keep the file exclusive throughout each call.
 Pending local file operations finish before return, even if the deadline expires.
 The method checks the current manifest and grant even when all local bytes already match.
 The host checks ownership and current artifact permission for every remote range.
-Revocation, eviction, or host restart can prevent resumption.
+Revocation or eviction can prevent resumption; a non-durable host restart also loses artifacts.
 The downloader never resubmits the task to recreate an artifact.
 
 ### Iroh Blobs fit

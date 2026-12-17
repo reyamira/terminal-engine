@@ -657,3 +657,7 @@ async fn grant_expiration_cancels_a_running_process_and_denies_reads() {
     assert!(matches!(service.environment(owner), Err(Error::Denied)));
     server.shutdown().await;
 }
+
+#[cfg(feature = "delivery-store")]
+#[path = "durable_tests.rs"]
+mod durable;

@@ -147,6 +147,53 @@ An existing local `Published` relationship remains published.
 The import cannot create a publication or grant access.
 It starts no service, listener, retry task, or polling loop.
 
+## Continuous approved-peer synchronization
+
+`workspace::sync::Sync` continuously exchanges one approved workspace with one explicitly selected peer.
+Both applications must approve that peer and supply the same exact common snapshot.
+Use `Network::bind_workspace` for its dedicated endpoint.
+It advertises the separate `terminal-engine/workspace-sync/1` ALPN alongside one-shot exchange, never terminal access.
+The caller admits incoming connections and selects the matching protocol.
+No peer discovery, public relay, automatic reconnect, or catalog-wide replication occurs.
+
+Create `Sync::new(peer_id, common, limits)` on each side.
+Pass a shared `tokio::sync::Mutex<Store>` and a `CancellationToken` to `connect` or `accept`.
+For `accept`, supply the trusted receiving endpoint's identity as `local_owner`.
+The endpoint address must identify the approved peer.
+Authentication and common-baseline comparison precede snapshot exchange.
+Wrong identities, wrong protocols, differing baselines, oversized snapshots, and invalid workspace IDs stop synchronization.
+No grants, routes, credentials, writer claims, or PTY operations cross this boundary.
+Metadata remains untrusted application data and can contain secrets unless the application removes them.
+
+Both peers can edit while synchronization runs.
+Store revision notifications and incoming stream readiness drive synchronization; there is no polling timer.
+Each round merges both captured snapshots against the acknowledged baseline.
+Imports equal to that baseline and unrelated catalog changes do not produce echo rounds.
+Edits during transfer participate in another three-way merge before writing.
+Storage locks never span network waits.
+Catalog operations remain synchronous; use an application storage runtime that permits these bounded disk operations.
+
+Each handshake and active round has a 15-second deadline.
+Idle synchronization waits without an application timer.
+Cancellation interrupts handshake, idle waits, and active transfers, then closes only that connection.
+The caller owns endpoint shutdown and cancellation while waiting for `Endpoint::accept`.
+Dropping the synchronization future does not spawn detached work or close the caller's endpoint.
+
+`Stopped::Conflicts` retains the common, local, and incoming snapshots with the conflicting fields.
+That conflicting import changes no catalog field or revision.
+Synchronization stops instead of overwriting a conflict.
+Resolve the retained versions explicitly, then establish an agreed baseline before restarting.
+Storage validation and durability errors also stop synchronization.
+
+Use `subscribe_baseline` to retain confirmed common snapshots, including explicit deletion snapshots.
+Notifications coalesce; read the latest value after each notification.
+`Sync::common` retains the last acknowledged snapshot after cancellation or failure.
+Persist it separately from catalog revisions.
+Acknowledgement does not provide a distributed transaction or crash-atomic baseline storage.
+A disconnect can follow a visible import before both peers acknowledge or persist the new baseline.
+Inspect both retained baselines and catalogs before resuming.
+If baselines differ, synchronization fails closed; it never guesses history or silently replaces either baseline.
+
 ### Iroh Docs fit
 
 The existing optional `iroh-docs` 0.101 dependency supports signed namespace entries and efficient replica synchronization.
@@ -159,7 +206,7 @@ That format describes short-lived, single-host directory data, not shared worksp
 Docs does not define this catalog's per-field three-way conflicts, explicit common snapshot, relationship rebasing, or atomic catalog validation.
 Using its live replica protocol would add service and capability management beyond this explicit offline exchange.
 This implementation therefore reuses the existing workspace store without enabling Docs, Gossip, or Blobs services.
-An application can later carry these snapshots through an approved transport without changing their reconciliation rules.
+Both workspace exchange protocols carry these snapshots without changing their reconciliation rules.
 
 ## Resource limits
 

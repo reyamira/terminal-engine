@@ -33,6 +33,7 @@ const REQUEST_FRAME: usize = 128 * 1024;
 const BIND_DEADLINE: Duration = Duration::from_secs(3);
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 const FAILOVER_HEARTBEAT: Duration = Duration::from_secs(2);
+const FAST_FAILOVER_HEARTBEAT: Duration = Duration::from_millis(500);
 
 // A lost close packet must not leave a stale writer until the QUIC idle timeout.
 // This proof identifies one exact predecessor, never another tab on the same device.
@@ -81,6 +82,21 @@ impl Network {
         Self::finish_bind(self.builder(&[NEGOTIATION_ALPN, ALPN], false)).await
     }
 
+    /// Bind terminal traffic with faster direct-to-relay failover.
+    ///
+    /// With configured relays, paths use 500 ms keepalives and direct paths use
+    /// a 1.5 s idle timeout. This increases idle traffic and sensitivity to loss.
+    /// Direct-only endpoints retain their default transport settings.
+    /// Retain and close this endpoint when shared clients and servers stop.
+    pub async fn bind_with_fast_failover(self) -> Result<Endpoint> {
+        let relay_enabled = !self.relays.is_empty();
+        let mut builder = self.builder(&[NEGOTIATION_ALPN, ALPN], false);
+        if relay_enabled {
+            builder = builder.transport_config(failover_transport(FAST_FAILOVER_HEARTBEAT));
+        }
+        Self::finish_bind(builder).await
+    }
+
     /// Bind a dedicated, explicitly enabled task-execution endpoint.
     /// Terminal and device protocols are not advertised on this endpoint.
     pub async fn bind_execution(self) -> Result<Endpoint> {
@@ -89,7 +105,14 @@ impl Network {
 
     /// Bind a dedicated endpoint for explicit workspace metadata exchanges.
     pub async fn bind_workspace(self) -> Result<Endpoint> {
-        Self::finish_bind(self.builder(&[crate::workspace::exchange::ALPN], false)).await
+        Self::finish_bind(self.builder(
+            &[
+                crate::workspace::exchange::ALPN,
+                crate::workspace::sync::ALPN,
+            ],
+            false,
+        ))
+        .await
     }
 
     /// Enable private device lookup and the pairing protocol explicitly.
@@ -121,12 +144,7 @@ impl Network {
             // Leave time for QUIC to retransmit on a relay within the client's
             // 10 s request deadline. Keep Iroh's three-heartbeat margin and its
             // separate relay idle timeout. Direct-only peers need no extra pings.
-            builder = builder.transport_config(
-                QuicTransportConfig::builder()
-                    .default_path_keep_alive_interval(FAILOVER_HEARTBEAT)
-                    .default_path_max_idle_timeout(3 * FAILOVER_HEARTBEAT)
-                    .build(),
-            );
+            builder = builder.transport_config(failover_transport(FAILOVER_HEARTBEAT));
             RelayMode::custom(self.relays)
         };
         let mut reports = NetReportConfig::minimal();
@@ -175,6 +193,13 @@ impl Network {
         }
         Ok(endpoint)
     }
+}
+
+fn failover_transport(heartbeat: Duration) -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(heartbeat)
+        .default_path_max_idle_timeout(3 * heartbeat)
+        .build()
 }
 
 #[derive(Debug)]

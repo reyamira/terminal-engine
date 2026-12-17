@@ -5,6 +5,7 @@ mod attachment;
 pub mod exchange;
 mod replication;
 mod storage;
+pub mod sync;
 
 pub use attachment::{Attachment, Batch, BatchLimits, Discovery};
 pub use replication::{Conflict, Reconcile, Snapshot};

@@ -130,23 +130,30 @@ async fn request_frame_boundaries_remain_protocol_specific() {
 
 #[tokio::test]
 async fn endpoint_refuses_unconfigured_relays_and_identity_only_lookup() {
-    let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
-    let peer = SecretKey::generate().public();
-    let relay = "http://127.0.0.1:9".parse().unwrap();
-    // Use the underlying endpoint too: callers cannot bypass the explicit
-    // relay policy merely by avoiding the module's dial helper.
-    assert!(
-        endpoint
-            .connect(EndpointAddr::from(peer).with_relay_url(relay), ALPN)
-            .await
-            .is_err()
-    );
-    assert!(matches!(
-        dial(&endpoint, EndpointAddr::from(peer)).await,
-        Err(Error::Invalid(_))
-    ));
-    assert!(endpoint.addr().relay_urls().next().is_none());
-    endpoint.close().await;
+    for fast in [false, true] {
+        let network = Network::direct(SecretKey::generate());
+        let endpoint = if fast {
+            network.bind_with_fast_failover().await
+        } else {
+            network.bind().await
+        }
+        .unwrap();
+        let peer = SecretKey::generate().public();
+        let relay = "http://127.0.0.1:9".parse().unwrap();
+        // The underlying endpoint must enforce relay policy in either mode.
+        assert!(
+            endpoint
+                .connect(EndpointAddr::from(peer).with_relay_url(relay), ALPN)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            dial(&endpoint, EndpointAddr::from(peer)).await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(endpoint.addr().relay_urls().next().is_none());
+        endpoint.close().await;
+    }
 }
 
 #[tokio::test]

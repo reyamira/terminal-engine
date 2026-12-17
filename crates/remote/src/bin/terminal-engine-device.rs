@@ -11,7 +11,7 @@ use terminal_engine_remote::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "terminal-engine-device init DIR | serve DIR [CONFIG.json] | panel DIR | control DIR\n  app-key KEY | app CONTROL.json KEY | backup DIR BACKUP | rotate DIR BACKUP | recover DIR BACKUP\n  guest [RELAYS.json] (first stdin line: share ticket; then screen, watch, request-control, reconnect, claim, release, or Request JSON)\n  relay check CONFIG.json | relay serve CONFIG.json (requires --features relay-server)\ncontrol and app read one JSON command per line on stdin";
+const USAGE: &str = "terminal-engine-device init DIR | serve DIR [CONFIG.json] | panel DIR | control DIR\n  app-key KEY | app CONTROL.json KEY | backup DIR BACKUP | rotate DIR BACKUP | recover DIR BACKUP\n  guest [RELAYS.json] (first stdin line: share ticket; then screen, watch, request-control, reconnect, claim, release, or Request JSON)\n  relay check CONFIG.json | relay serve CONFIG.json (requires --features relay-server)\n    relay serve: SIGHUP reloads config/TLS; SIGUSR1 prints health; SIGINT/SIGTERM shuts down\ncontrol and app read one JSON command per line on stdin";
 
 #[tokio::main]
 async fn main() -> Result<()> {

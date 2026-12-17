@@ -105,6 +105,43 @@ impl Snapshot {
         serde_json::to_writer(Bounded::new(std::io::sink(), limits.max_file_bytes), self)
             .map_err(invalid)
     }
+
+    /// All inputs have already passed snapshot validation and identify the same workspace.
+    pub(super) fn merge<'a>(
+        &'a self,
+        local: &'a Snapshot,
+        incoming: &'a Snapshot,
+    ) -> std::result::Result<Cow<'a, Snapshot>, Vec<Conflict>> {
+        if incoming == self || incoming == local {
+            return Ok(Cow::Borrowed(local));
+        }
+        if local == self {
+            return Ok(Cow::Borrowed(incoming));
+        }
+        let mut conflicts = Vec::new();
+        let workspace = match (&self.workspace, &local.workspace, &incoming.workspace) {
+            (Some(base), Some(local), Some(remote)) => {
+                Some(merge_workspace(base, local, remote, &mut conflicts))
+            }
+            (None, Some(_), Some(_)) => {
+                conflicts.push(Conflict::Creation);
+                None
+            }
+            _ => {
+                conflicts.push(Conflict::Deletion);
+                None
+            }
+        };
+        if conflicts.is_empty() {
+            Ok(Cow::Owned(Self {
+                version: 1,
+                id: self.id,
+                workspace,
+            }))
+        } else {
+            Err(conflicts)
+        }
+    }
 }
 
 /// Conflicting fields remain unchanged until the application supplies a resolution.
@@ -159,46 +196,18 @@ impl Store {
             return Ok(Reconcile::Unchanged);
         }
         let local = self.export_workspace(common.id)?;
-        let mut conflicts = Vec::new();
-        let merged = match choose(
-            common.workspace.as_ref(),
-            local.workspace.as_ref(),
-            incoming.workspace.as_ref(),
-        ) {
-            Ok(workspace) => workspace.map(Cow::Borrowed),
-            Err(()) => match (
-                common.workspace.as_ref(),
-                local.workspace.as_ref(),
-                incoming.workspace.as_ref(),
-            ) {
-                (Some(base), Some(local), Some(remote)) => Some(Cow::Owned(merge_workspace(
-                    base,
-                    local,
-                    remote,
-                    &mut conflicts,
-                ))),
-                (None, Some(_), Some(_)) => {
-                    conflicts.push(Conflict::Creation);
-                    None
-                }
-                _ => {
-                    conflicts.push(Conflict::Deletion);
-                    None
-                }
-            },
+        let merged = match common.merge(&local, incoming) {
+            Ok(merged) => merged,
+            Err(conflicts) => return Ok(Reconcile::Conflicts(conflicts)),
         };
-        if !conflicts.is_empty() {
-            return Ok(Reconcile::Conflicts(conflicts));
-        }
-        if merged.as_deref() == local.workspace.as_ref() {
+        if merged.as_ref() == &local {
             return Ok(Reconcile::Unchanged);
         }
         let id = common.id;
-        let Some(merged) = merged else {
+        let Some(merged) = merged.into_owned().workspace else {
             self.delete(id)?;
             return Ok(Reconcile::Applied);
         };
-        let merged = merged.into_owned();
         let published: HashSet<_> = self
             .get(id)
             .into_iter()

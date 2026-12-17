@@ -32,6 +32,19 @@ pub struct Presence {
 }
 
 impl Presence {
+    // A caller can replace the entire target through client_mut. Recheck the
+    // binding before dispatch, not only when validating the response.
+    fn validate_target(reference: SessionRef, client: &TargetClient) -> Result<()> {
+        if client.session_id() != reference.session
+            || client.host().is_some_and(|owner| owner != reference.owner)
+        {
+            return Err(Error::Invalid(
+                "collaboration target does not match room".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn reference(&self) -> SessionRef {
         self.reference
     }
@@ -102,12 +115,8 @@ impl Coordinator {
         reference: SessionRef,
         client: TargetClient,
     ) -> std::result::Result<(), InsertError> {
-        let error = if client.session_id() != reference.session
-            || client.host().is_some_and(|owner| owner != reference.owner)
-        {
-            Some(Error::Invalid(
-                "collaboration target does not match room".into(),
-            ))
+        let error = if let Err(error) = Presence::validate_target(reference, &client) {
+            Some(error)
         } else if self.rooms.iter().any(|room| room.reference == reference) {
             Some(Error::Invalid("collaboration room already selected".into()))
         } else if self.rooms.len() == self.capacity {
@@ -199,6 +208,9 @@ impl Coordinator {
             let watches = stream::iter(tail.iter_mut().chain(head.iter_mut()).enumerate())
                 .map(|(offset, room)| async move {
                     let index = (start + offset) % count;
+                    if let Err(error) = Presence::validate_target(room.reference, &room.client) {
+                        return (index, Err(error));
+                    }
                     let since = room.delivered;
                     let result = match room.client.watch_collaboration(since).await {
                         // Unshare/re-share invalidates the old room incarnation. Read
@@ -247,10 +259,13 @@ impl Coordinator {
     }
 
     fn room_mut(&mut self, reference: SessionRef) -> Result<&mut Presence> {
-        self.rooms
+        let room = self
+            .rooms
             .iter_mut()
             .find(|room| room.reference == reference)
-            .ok_or_else(|| Error::Invalid("collaboration room is not selected".into()))
+            .ok_or_else(|| Error::Invalid("collaboration room is not selected".into()))?;
+        Presence::validate_target(reference, &room.client)?;
+        Ok(room)
     }
 }
 

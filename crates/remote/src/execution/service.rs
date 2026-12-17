@@ -27,12 +27,16 @@ pub(super) struct Entry {
     artifacts: Vec<(Artifact, Vec<u8>)>,
 }
 
+#[derive(Default)]
 pub(super) struct State {
     principals: HashMap<EndpointId, Principal>,
     tasks: HashMap<Uuid, Entry>,
     queue: VecDeque<Uuid>,
     history: VecDeque<Uuid>,
     history_bytes: usize,
+    #[cfg(all(unix, feature = "delivery-store"))]
+    journal: Option<durable::Journal>,
+    journal_error: Option<String>,
 }
 
 pub(super) struct Shared {
@@ -59,19 +63,35 @@ pub struct Server {
 impl Server {
     pub async fn start(mut policy: Policy) -> Result<Self> {
         policy.validate()?;
+        Self::start_with_state(policy, State::default())
+    }
+
+    /// Opt in to restart recovery with a private, exclusively owned redb file.
+    /// Grants are never restored. Opening and recovery run on a blocking worker.
+    #[cfg(all(unix, feature = "delivery-store"))]
+    pub async fn start_durable(
+        mut policy: Policy,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self> {
+        policy.validate()?;
+        let path = path.as_ref().to_path_buf();
+        let limits = policy.limits.clone();
+        let state = tokio::task::spawn_blocking(move || {
+            State::recover(durable::Journal::open(&path)?, &limits)
+        })
+        .await
+        .map_err(|error| Error::Uncertain(format!("execution journal recovery: {error}")))??;
+        Self::start_with_state(policy, state)
+    }
+
+    fn start_with_state(policy: Policy, state: State) -> Result<Self> {
         #[cfg(not(unix))]
         return Err(invalid("execution process supervision requires Unix"));
         #[cfg(unix)]
         {
             let shared = Arc::new(Shared {
                 policy,
-                state: Mutex::new(State {
-                    principals: HashMap::new(),
-                    tasks: HashMap::new(),
-                    queue: VecDeque::new(),
-                    history: VecDeque::new(),
-                    history_bytes: 0,
-                }),
+                state: Mutex::new(state),
                 wake: Notify::new(),
                 stop: CancellationToken::new(),
                 serving: std::sync::atomic::AtomicBool::new(false),
@@ -113,7 +133,7 @@ impl Drop for Server {
 
 impl Service {
     /// Local administration only. Remote requests cannot create grants.
-    /// At most 256 identities can be registered during one supervisor lifetime.
+    /// At most 256 identities can be registered during one supervisor or journal lifetime.
     pub fn set_grant(&self, peer: EndpointId, grant: Grant) -> Result<()> {
         if !grant.valid()
             || grant
@@ -182,6 +202,9 @@ impl Service {
     pub fn submit(&self, peer: EndpointId, command: Command) -> Result<Task> {
         self.authorized(peer)?;
         let mut state = self.shared.state.lock().unwrap();
+        if let Some(error) = &state.journal_error {
+            return Err(Error::Uncertain(error.clone()));
+        }
         let principal = state.principal(peer)?;
         let grant = principal.grant.as_ref().unwrap();
         if !grant.operations.contains(&command.operation) {
@@ -210,6 +233,7 @@ impl Service {
         }
         let grant_end = principal.end.clone();
         let grant_expiry = grant.expires_unix_ms;
+        let deadline = Instant::now() + timeout;
         let task = Task {
             id: command.id,
             sequence: command.sequence,
@@ -219,8 +243,14 @@ impl Service {
             started_unix_ms: None,
             finished_unix_ms: None,
         };
+        #[cfg(all(unix, feature = "delivery-store"))]
+        if let Some(journal) = &state.journal {
+            if let Err(error) = journal.reserve(peer, &command, &task) {
+                state.journal_error = Some(error.to_string());
+                return Err(error);
+            }
+        }
         let (sender, mut receiver) = watch::channel(task.clone());
-        let deadline = Instant::now() + timeout;
         let id = command.id;
         state.principals.get_mut(&peer).unwrap().sequence = command.sequence;
         state.tasks.insert(
@@ -443,6 +473,48 @@ impl Service {
 }
 
 impl State {
+    #[cfg(all(unix, feature = "delivery-store"))]
+    fn recover(journal: durable::Journal, limits: &Limits) -> Result<Self> {
+        let recovery = journal.recover(limits)?;
+        let mut state = Self::default();
+        for (peer, sequence) in recovery.peers {
+            state.principals.insert(
+                peer,
+                Principal {
+                    grant: None,
+                    end: CancellationToken::new(),
+                    sequence,
+                },
+            );
+        }
+        for (record, artifacts) in recovery.tasks {
+            let id = record.task.id;
+            let result = record.result.unwrap();
+            state.history_bytes += result.stdout.bytes.len()
+                + result.stderr.bytes.len()
+                + artifacts
+                    .iter()
+                    .map(|(_, bytes)| bytes.len())
+                    .sum::<usize>();
+            state.history.push_back(id);
+            state.tasks.insert(
+                id,
+                Entry {
+                    owner: record.owner,
+                    command: record.command,
+                    task: watch::channel(record.task).0,
+                    cancel: CancellationToken::new(),
+                    reason: None,
+                    deadline: Instant::now(),
+                    result: Some(result),
+                    artifacts,
+                },
+            );
+        }
+        state.journal = Some(journal);
+        Ok(state)
+    }
+
     fn principal(&self, peer: EndpointId) -> Result<&Principal> {
         self.principals
             .get(&peer)
@@ -506,19 +578,20 @@ impl State {
         if let Some(reason) = entry.reason {
             result.status = reason;
         }
-        entry.task.send_modify(|task| {
-            task.status = result.status;
-            task.finished_unix_ms = Some(now_ms());
-        });
+        let mut task = entry.task.borrow().clone();
+        task.status = result.status;
+        task.finished_unix_ms = Some(now_ms());
         self.history_bytes += result.stdout.bytes.len()
             + result.stderr.bytes.len()
             + artifacts.iter().map(|(_, data)| data.len()).sum::<usize>();
         entry.result = Some(result);
         entry.artifacts = artifacts;
         self.history.push_back(id);
+        let mut evicted_ids = Vec::new();
         while self.history.len() > limits.history || self.history_bytes > limits.history_bytes {
             let oldest = self.history.pop_front().unwrap();
             let evicted = self.tasks.remove(&oldest).unwrap();
+            evicted_ids.push(oldest);
             let result = evicted.result.unwrap();
             self.history_bytes -= result.stdout.bytes.len()
                 + result.stderr.bytes.len()
@@ -528,6 +601,29 @@ impl State {
                     .map(|(_, data)| data.len())
                     .sum::<usize>();
         }
+        #[cfg(all(unix, feature = "delivery-store"))]
+        if let Some(journal) = &self.journal {
+            let entry = &self.tasks[&id];
+            if let Err(error) = journal.finish(
+                entry.owner,
+                &entry.command,
+                &task,
+                entry.result.as_ref().unwrap(),
+                &entry.artifacts,
+                &evicted_ids,
+            ) {
+                self.journal_error = Some(error.to_string());
+                self.tasks
+                    .get_mut(&id)
+                    .unwrap()
+                    .result
+                    .as_mut()
+                    .unwrap()
+                    .errors
+                    .push(format!("{error}; completion is not durable"));
+            }
+        }
+        self.tasks[&id].task.send_replace(task);
     }
 }
 
@@ -557,13 +653,14 @@ async fn worker(shared: Arc<Shared>) {
                 let mut work = None;
                 while let Some(id) = state.queue.pop_front() {
                     let entry = &state.tasks[&id];
-                    let reason = if state.entry(entry.owner, id).is_err() {
-                        Some(Status::Cancelled)
-                    } else if Instant::now() >= entry.deadline {
-                        Some(Status::TimedOut)
-                    } else {
-                        entry.reason
-                    };
+                    let reason =
+                        if state.journal_error.is_some() || state.entry(entry.owner, id).is_err() {
+                            Some(Status::Cancelled)
+                        } else if Instant::now() >= entry.deadline {
+                            Some(Status::TimedOut)
+                        } else {
+                            entry.reason
+                        };
                     if let Some(reason) = reason {
                         state.cancel(id, reason, &shared.policy.limits);
                         continue;

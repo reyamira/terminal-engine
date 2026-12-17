@@ -63,7 +63,7 @@ fn main() -> Result<()> {
     runtime.block_on(async {
         #[cfg(target_os = "linux")]
         if route_change {
-            return tokio::time::timeout(Duration::from_secs(40), routes::measure(workload))
+            return tokio::time::timeout(Duration::from_secs(55), routes::measure(workload))
                 .await?;
         }
         tokio::time::timeout(Duration::from_secs(20), measure(workload)).await?

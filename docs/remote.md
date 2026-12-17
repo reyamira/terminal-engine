@@ -146,6 +146,20 @@ deadline. Switching paths preserves the connection and writer grant. It does
 not guarantee delivery. If a write is uncertain, check its receipt instead
 of repeating it. Direct-only endpoints keep Iroh's default timers.
 
+For opt-in faster failover, use `Network::bind_with_fast_failover()` on both
+endpoints with configured relays. It uses Iroh's supported per-path settings:
+500 ms per-path keepalives and a 1.5-second direct-path idle timeout.
+The relay idle timeout, connection idle timeout, route restrictions and direct-only defaults stay unchanged.
+This requests four times as many idle per-path keepalives as normal relay mode.
+Traffic depends on open paths, acknowledgements and retransmissions. Shorter timers
+also make direct paths more sensitive to loss or pauses. Choose this policy only
+when those costs are acceptable.
+
+Pass the endpoint to `Client::connect_on` or `Server::on_shared_endpoint`.
+The owner must retain it and close it after shared clients and servers stop.
+This changes transport timing only. It does not reconnect, reclaim a writer,
+retry application commands or replay input. Keep checking receipts after uncertain writes.
+
 For optional transfers, configure `"files": {"root": "/srv/share", "max_bytes": 10485760}`
 and grant `"files": true` to selected peers. Use a dedicated private directory.
 `Client::upload` and `Client::download` accept single file names. They do not
@@ -200,14 +214,25 @@ Both use the same writer lease, UUID namespace and receipt lookup.
 Run `cargo run --release -p terminal-engine-remote --example remote_perf`
 for a local QUIC echo and reconnect measurement. It does not measure WAN latency.
 Add `-- --quick` for a small workload. On Linux, `-- --quick --route-change`
-also measures a direct-path outage with a local relay, with and without an
-explicit network-change notification. It requires `unshare`, `ip` and `nft`.
-The experiment blocks UDP only inside its private network namespace.
+compares normal and opt-in fast failover through a local relay. Each mode runs
+with and without an explicit network-change notification. It requires `unshare`,
+`ip` and `nft`. The experiment blocks UDP only inside its private network namespace.
+It checks connection identity, writer continuity, exact echoed bytes and receipts
+without replaying input. Direct and relay paths must both exist before the fault.
+With 33 echoes per phase, p99 is the largest sample.
 
-In one local run, relay selection took about six seconds in both cases.
-The connection and writer survived and the client did not replay input.
-Direct and relay paths were available together before the fault. Iroh selected
-one data path at a time. With 33 echoes per phase, p99 is the largest sample.
+A private-loopback quick run measured these times for both notification modes:
+
+| Policy | Relay selected | First fault echo |
+| --- | --- | --- |
+| Normal relay mode | 6.00 s | 6.08 s |
+| Opt-in fast failover | 1.50 s | 1.58 s |
+
+All four cases retained the connection and writer, with unchanged receipt ranges
+and exact echoes. Normal mode returned to direct routing in about 28 ms.
+Fast mode kept serving through the relay; direct recovery was not observed
+within its two-second observation window. Faster fallback does not promise faster
+direct recovery. These measurements do not include idle traffic byte counts.
 One fault per mode on one machine does not establish WAN recovery times.
 
 For resumable exports in Rust, call `Client::artifact_export` on an attached
@@ -232,8 +257,9 @@ method grants file access.
 ## Workspace exchange
 
 Use `Network::bind_workspace()` on both devices to exchange one [workspace](workspaces.md).
-This endpoint only accepts `terminal-engine/workspace/1`. It does not serve terminals,
-execute tasks or enroll devices. Use a trusted pairing channel to confirm each peer ID.
+This endpoint accepts only `terminal-engine/workspace/1` and `terminal-engine/workspace-sync/1`.
+It does not serve terminals, execute tasks or enroll devices.
+Use a trusted pairing channel to confirm each peer ID.
 Choose peers allowed to read the entire workspace, including session IDs and custom metadata.
 
 1. Retain the same common snapshot on both devices. For first import, agree on `Snapshot::absent(id)`.

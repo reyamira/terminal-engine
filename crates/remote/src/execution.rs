@@ -11,6 +11,8 @@ use std::{
 };
 
 mod artifacts;
+#[cfg(all(unix, feature = "delivery-store"))]
+mod durable;
 mod group;
 mod policy;
 mod process;
@@ -117,8 +119,8 @@ pub struct Grant {
 pub struct Command {
     /// Fresh identifier per intentional invocation.
     pub id: Uuid,
-    /// Strictly increasing per peer for this server lifetime. Replays are rejected
-    /// even after result eviction. Grant replacement does not reset this counter.
+    /// Strictly increasing per peer for this supervisor, or journal lifetime when
+    /// durable recovery is enabled. Grant replacement never resets this counter.
     pub sequence: u64,
     pub operation: String,
     pub parameters: BTreeMap<String, String>,
@@ -147,6 +149,8 @@ pub enum Status {
     Failed,
     Cancelled,
     TimedOut,
+    /// The supervisor restarted without a durable completion. Never replay it.
+    Interrupted,
 }
 
 impl Status {

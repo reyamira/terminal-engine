@@ -40,9 +40,9 @@ impl Client {
         Self::connect_inner(endpoint, routes, true).await
     }
 
-    /// Use a device endpoint without taking ownership of its lifetime.
-    /// Its registered private lookup may resolve an address containing only an ID.
-    #[cfg(feature = "device")]
+    /// Use a configured endpoint without taking ownership of its lifetime.
+    /// The owner must close it after all shared clients and servers stop.
+    /// Registered private lookup may resolve an address containing only an ID.
     pub async fn connect_on(endpoint: Endpoint, addr: EndpointAddr) -> Result<Self> {
         Self::connect_inner(endpoint, vec![addr], false).await
     }

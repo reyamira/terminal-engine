@@ -60,6 +60,24 @@ async fn real_peers_keep_rooms_identities_events_and_control_separate() {
         let mut coordinator = Coordinator::new(2).unwrap();
         coordinator.insert(references[0], first).unwrap();
         coordinator.insert(references[1], second).unwrap();
+        let mut replacement = coordinator.remove(references[1]).unwrap();
+        std::mem::swap(
+            coordinator.client_mut(references[0]).unwrap(),
+            &mut replacement,
+        );
+        let before = peer_second.collaboration().await.unwrap().cursor;
+        assert!(
+            coordinator
+                .command(references[0], Command::RequestControl)
+                .await
+                .is_err()
+        );
+        assert_eq!(peer_second.collaboration().await.unwrap().cursor, before);
+        std::mem::swap(
+            coordinator.client_mut(references[0]).unwrap(),
+            &mut replacement,
+        );
+        coordinator.insert(references[1], replacement).unwrap();
         let initial = coordinator.refresh(references[0]).await.unwrap().clone();
         let other = coordinator.refresh(references[1]).await.unwrap().clone();
         assert_ne!(initial.you, other.you);
