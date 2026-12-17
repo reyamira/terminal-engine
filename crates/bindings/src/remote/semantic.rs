@@ -144,7 +144,7 @@ impl RemoteSemanticSubscription {
     }
 
     /// Cancel this subscription and pending reads, without closing the client or session.
-    pub fn close(&self) {
+    pub fn cancel(&self) {
         self.closed.send_replace(true);
     }
 }

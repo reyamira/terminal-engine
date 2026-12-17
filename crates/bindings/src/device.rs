@@ -334,7 +334,7 @@ impl DeviceClient {
     }
 
     /// Cancel blocked watches and join the owned runtime. Safe to call repeatedly.
-    pub fn close(&self) -> Result<()> {
+    pub fn shutdown(&self) -> Result<()> {
         self.owner.close()
     }
 }

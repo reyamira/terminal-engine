@@ -36,8 +36,8 @@ impl Target for Client {
         prepared: PreparedCall,
         cancellation: CancellationToken,
     ) -> Result<serde_json::Value, Failure> {
-        // The router already prepared this call. Decode it, not the public arguments again.
-        self.dispatch(TerminalContract::decode_projected(prepared)?, cancellation)
+        // The router selects the exposure; public decoding validates the canonical request.
+        self.dispatch(TerminalContract::decode(prepared)?, cancellation)
             .await
     }
 }
@@ -51,7 +51,7 @@ impl Target for crate::remote::RemoteOperations {
         cancellation: CancellationToken,
     ) -> Result<serde_json::Value, Failure> {
         self.execute(
-            crate::remote::contract::RemoteContract::decode_projected(prepared)?,
+            crate::remote::contract::RemoteContract::decode(prepared)?,
             cancellation,
         )
         .await

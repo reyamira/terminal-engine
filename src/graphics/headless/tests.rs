@@ -262,6 +262,21 @@ fn incremental_targets_preserve_independent_views_and_redraw_padding() {
         selected.render_session(&mut session).unwrap().rgba(),
         live.screenshot().unwrap().rgba()
     );
+    for (columns, rows) in [(1, 1), (17, 5), (6, 2)] {
+        let options = renderer.options();
+        session
+            .resize(columns, rows, options.cell_width, options.cell_height)
+            .unwrap();
+        let image = live.render_session(&mut session).unwrap();
+        assert_eq!(
+            (image.width(), image.height()),
+            options.dimensions(columns, rows).unwrap()
+        );
+        assert_eq!(
+            image.rgba(),
+            renderer.render_session(&mut session).unwrap().rgba()
+        );
+    }
 }
 
 #[test]

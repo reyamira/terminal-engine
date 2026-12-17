@@ -111,7 +111,8 @@ impl PendingOperation {
                     Ok(OperationPoll::Pending { deadline })
                 }
                 automation::workflow::WorkflowPoll::Completed(output) => {
-                    Ok(OperationPoll::Complete(encode(output)?))
+                    let value = crate::workflow::checked_output(encode(output)?)?;
+                    Ok(OperationPoll::Complete(value))
                 }
             },
         }

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terminal Engine WASM Replay</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #10151b; color: #e4edf6; }
+  body { max-width: 960px; margin: 32px auto; padding: 0 20px; }
+  h1 { font-size: 28px; } p { line-height: 1.5; }
+  textarea { display: block; box-sizing: border-box; width: 100%; min-height: 150px; margin: 12px 0; font: 13px monospace; }
+  button, input { margin: 4px; } button { padding: 8px 14px; }
+  .screen { overflow: auto; border: 1px solid #435368; margin-top: 20px; }
+  canvas { display: block; } pre { white-space: pre; overflow: auto; }
+  #status { min-height: 24px; } #seek { width: min(500px, 60vw); }
+</style>
+<h1>Terminal Engine WASM Replay</h1>
+<p>Ghostty parses terminal output inside WebAssembly. Canvas draws its Unicode cells and resolved colors.
+No PTY, shell, clipboard access, native snapshots, or network transport runs in this player.</p>
+<label for="source">Asciicast v2 or portable interchange recording JSON</label>
+<textarea id="source" spellcheck="false" maxlength="8388608" disabled></textarea>
+<label>Open recording <input id="file" type="file" accept=".cast,.json,.jsonl" disabled></label>
+<button id="load" disabled>Load recording</button>
+<p id="status" role="status">Loading WebAssembly…</p>
+<div>
+  <button id="play" disabled>Play</button>
+  <button id="reset" disabled>Restart</button>
+  <label>Position <input id="seek" type="range" min="0" max="0" value="0" step="1" disabled></label>
+  <output id="time">0 ms</output>
+</div>
+<div class="screen"><canvas id="terminal" aria-label="Terminal replay"></canvas></div>
+<details><summary>Screen text</summary><pre id="text"></pre></details>
+<p>The subset draws text, RGB colors, wide cells, bold, italic, faint, inverse, invisible, and basic line decorations.
+It does not draw inline images, custom glyphs, cursor animation, or font-specific terminal shaping.</p>
+<details>
+  <summary>Build, run, and limits</summary>
+  <p>Use Rust 1.96 or later and the pinned Zig 0.17.1 compiler.</p>
+  <pre>rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.106 --locked
+crates/wasm/build.sh
+node crates/wasm/checks/replay.mjs
+python -m http.server 8179 --bind 127.0.0.1 --directory crates/wasm</pre>
+  <p>Open <code>http://127.0.0.1:8179/example/</code>.
+  Imports allow 8 MiB files, 2 MiB output, 10,000 events, 24 hours, and 32,768 cells.
+  Dimensions cannot exceed 512 columns or 256 rows. Scrollback and image storage are disabled.</p>
+  <p>The portable JSON input is <code>interchange::Recording</code>, not the exchange envelope or trusted native recording format.
+  Native initial snapshots are ignored. Asciicast input supports version 2 only.</p>
+</details>
+<script type="module" src="./replay.js"></script>
+</html>

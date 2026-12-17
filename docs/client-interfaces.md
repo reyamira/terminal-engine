@@ -1,5 +1,38 @@
 # Client interfaces
 
+## Browser replay
+
+The standalone `crates/wasm` workspace renders portable recording JSON and asciicast v2.
+It does not start a PTY, restore native checkpoints, or connect to a host.
+The Canvas example supports seeking and resize events, not images or scrollback.
+
+With the [native inputs](distribution.md#source-bundles-and-offline-consumers) available, run:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.106 --locked
+crates/wasm/build.sh
+node crates/wasm/checks/replay.mjs
+python3 -m http.server 8179 --bind 127.0.0.1 --directory crates/wasm
+```
+
+Open `http://127.0.0.1:8179/example/` and select a recording.
+
+## Host-native Swift and Kotlin
+
+Run `bash crates/bindings/package-native.sh swift --remote` for a local SwiftPM dependency.
+Keep the generated `lib` directory with the package.
+For Kotlin/JVM, set `JNA_JAR` and run `bash crates/bindings/package-native.sh kotlin --remote`.
+Include the generated jar, JNA and Kotlin standard library on the classpath.
+These packages target the build host, not iOS or Android.
+
+## Experimental Node.js and C consumers
+
+Run `bash crates/bindings/examples/interop/run-proof.sh` to exercise local PTYs from C and Node-API.
+These examples test native access without relying on UniFFI internals.
+The example header does not define a stable ABI. Do not ship it as an engine SDK.
+Use the [operation clients](#typed-operations-and-typescript) for host-managed sessions and permission checks.
+
 ## Generated Python
 
 Generate Python from the built UniFFI library with `crates/bindings/generate-bindings.sh --remote python`.
@@ -11,7 +44,7 @@ Child reports remain untrusted data.
 Call `next(timeout_ms)` for one bounded page.
 A timeout or failed read does not advance the cursor.
 Persist `cursor()` to resume later.
-Call `close()` to cancel pending subscription reads without closing the remote client.
+Call `cancel()` to cancel pending subscription reads without closing the remote client.
 
 The remote host must grant history access and negotiate semantic subscriptions.
 A local terminal replica does not provide host semantic evidence.
@@ -52,7 +85,11 @@ Use `terminalCall` for pinned CLI or socket requests and `terminalMcpCall` for M
 `TerminalResponse<T>` describes JSON-line success and failure envelopes.
 `terminalUnwrap<T>` returns the typed payload or throws an error with its native code.
 These types do not validate transport responses at runtime.
-Use a lossless JSON codec for `number | bigint`; ordinary JSON parsing can lose integer precision.
+Use `encodeWire` and `decodeWire` from `crates/operations/typescript/wire-codec.ts`
+before any other JSON conversion. The host tools archive includes this file beside the generated clients.
+The codec requires `JSON.rawJSON` and JSON reviver source text, available in Node 22+.
+It preserves wide integer tokens as `bigint` and rejects unsafe integer `number` inputs.
+`decodeWire` returns `unknown`; check the envelope and payload before unwrapping.
 
 ### Workflows
 

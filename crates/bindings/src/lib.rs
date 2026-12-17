@@ -52,15 +52,15 @@ pub enum EngineErrorCategory {
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum BindingError {
-    #[error("engine: {message}")]
+    #[error("engine: {detail}")]
     Engine {
         category: EngineErrorCategory,
-        message: String,
+        detail: String,
     },
-    #[error("internal error: {message}")]
-    Internal { message: String },
-    #[error("invalid condition: {message}")]
-    InvalidCondition { message: String },
+    #[error("internal error: {detail}")]
+    Internal { detail: String },
+    #[error("invalid condition: {detail}")]
+    InvalidCondition { detail: String },
     #[error("session is closed")]
     Closed,
     #[error("a wait is already active")]
@@ -110,13 +110,13 @@ fn engine(error: terminal_engine::Error) -> BindingError {
     };
     BindingError::Engine {
         category,
-        message: error.to_string(),
+        detail: error.to_string(),
     }
 }
 
 fn internal(error: impl std::fmt::Display) -> BindingError {
     BindingError::Internal {
-        message: error.to_string(),
+        detail: error.to_string(),
     }
 }
 
@@ -133,7 +133,7 @@ impl Condition {
     pub fn from_json(json: String) -> Result<Arc<Self>> {
         let native =
             serde_json::from_str(&json).map_err(|error| BindingError::InvalidCondition {
-                message: error.to_string(),
+                detail: error.to_string(),
             })?;
         Ok(Arc::new(Self { native }))
     }

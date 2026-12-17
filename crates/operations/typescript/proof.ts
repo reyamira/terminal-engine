@@ -8,8 +8,11 @@ import { terminalCall, terminalUnwrap, verifyTerminalContract, terminalContract,
 import { TerminalResult as RemoteResult, terminalCall as remoteCall } from "./remote";
 import { TerminalResult as SocketResult, terminalCall as socketCall } from "./socket";
 import { terminalMcpCall } from "./mcp";
+import { decodeWire, encodeWire } from "./wire-codec";
+import { proveWireContracts } from "./wire-proof";
 const { spawnSync } = require("node:child_process");
 function assert(value: unknown, message: string): asserts value { if (!value) throw new Error(message); }
+proveWireContracts();
 
 // These declarations prove that generated payloads expose actual structured fields.
 function evidence(value: RemoteResult<"semantic_snapshot">): number | bigint {
@@ -54,7 +57,7 @@ remoteCall("semantic_watch", { since: { session: "x", revision: "wrong", enabled
 const binary = process.argv[2];
 const manifest = spawnSync(binary, ["manifest", "--surface", "cli"], { encoding: "utf8", timeout: 5000 });
 assert(manifest.status === 0, manifest.stderr);
-verifyTerminalContract(JSON.parse(manifest.stdout));
+verifyTerminalContract(decodeWire(manifest.stdout));
 let mismatch = false;
 try { verifyTerminalContract({ ...terminalContract, fingerprint: "wrong" }); }
 catch (error) { mismatch = error instanceof Error && "code" in error && error.code === "contract_mismatch"; }
@@ -70,13 +73,19 @@ const calls = [
   terminalCall("document_export", { max_bytes: 8192 }),
   terminalCall("document_export", { output: true, max_bytes: 8192 }),
 ];
-// This fixture uses only small, known-safe integers. Production transports need lossless JSON.
 const execution = spawnSync(binary, ["--allow-control", "batch"], {
-  input: calls.map(call => JSON.stringify(call)).join("\n") + "\n", encoding: "utf8", timeout: 5000,
+  input: calls.map(call => encodeWire(call)).join("\n") + "\n", encoding: "utf8", timeout: 5000,
 });
 assert(execution.status === 0, execution.stderr);
-const results: unknown[] = execution.stdout.trim().split("\n").map((line: string) => JSON.parse(line));
+const results: unknown[] = execution.stdout.trim().split("\n").map((line: string) => decodeWire(line));
 assert(results.length === calls.length, "missing operation response");
+const rawSent = results[3];
+assert(rawSent !== null && typeof rawSent === "object" && "ok" in rawSent && rawSent.ok === true && "result" in rawSent, "send failed");
+const sent = rawSent.result;
+assert(sent !== null && typeof sent === "object" && "receipt" in sent, "send omitted receipt");
+const receipt = sent.receipt;
+assert(receipt !== null && typeof receipt === "object" && "start" in receipt && "end" in receipt, "invalid receipt");
+assert(receipt.start === 0 && receipt.end === 3, "real PTY admission receipt changed");
 const rawPage = results[5];
 assert(rawPage !== null && typeof rawPage === "object" && "ok" in rawPage && rawPage.ok === true && "result" in rawPage, "document page failed");
 const page = rawPage.result;
@@ -99,4 +108,4 @@ let failure = false;
 try { terminalUnwrap<"document_page">({ ok: false, error: { code: "permission_denied", message: "denied" } }); }
 catch (error) { failure = error instanceof Error && "code" in error && error.code === "permission_denied"; }
 assert(failure, "typed response lost native failure code");
-console.log("generated TypeScript client contracts passed");
+console.log("generated TypeScript client and lossless wire contracts passed");

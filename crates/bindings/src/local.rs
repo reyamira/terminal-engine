@@ -17,7 +17,7 @@ pub use documents::*;
 pub(crate) fn invalid(message: impl ToString) -> BindingError {
     BindingError::Engine {
         category: EngineErrorCategory::InvalidInput,
-        message: message.to_string(),
+        detail: message.to_string(),
     }
 }
 

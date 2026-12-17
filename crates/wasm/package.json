@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "./build.sh",
+    "check": "node checks/replay.mjs"
+  }
+}

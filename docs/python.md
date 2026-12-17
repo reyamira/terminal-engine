@@ -118,7 +118,11 @@ Generate with `--remote` for `RemoteClient`, `--device` for `DeviceClient`, or `
 These clients raise `te.RemoteError`, not `te.BindingError`.
 For uncertain remote input, retain its UUID and query `receipt`; do not replay input automatically.
 `RemoteClient.watch()` watches terminal replica updates, not the host semantic subscription.
-The Rust semantic snapshot and subscription APIs are not exposed through these generated clients.
+Use `semantic_snapshot()` or `subscribe_semantic(since)` for [host evidence](client-interfaces.md#generated-python).
+For bindings after 0.7.0, replace subscription `close()` with `cancel()`.
+Replace `DeviceClient.close()` and `DeviceTarget.close()` with `shutdown()`.
+For `BindingError` and `RemoteError` variants with a `message` field, read `detail` instead.
+This keeps the native error text separate from Kotlin's `Throwable.message`.
 With `--device`, `DeviceClient.target()` binds calls to one host and session.
 Use that target for all lease operations.
 For remote exports, retain the `ArtifactManifest` and verify chunks with `artifact_range`.

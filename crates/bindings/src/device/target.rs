@@ -448,8 +448,8 @@ impl DeviceTarget {
     }
     /// Cancel watches, release the lease, and drop native replica state.
     /// All handles for this binding become closed, including when release fails.
-    /// Repeated close is safe and cannot release a newer binding's writer lease.
-    pub fn close(&self) -> Result<()> {
+    /// Repeated shutdown is safe and cannot release a newer binding's writer lease.
+    pub fn shutdown(&self) -> Result<()> {
         let (host, session, identity) = (self.host, self.session, self.identity.clone());
         self.owner.run(move |state| async move {
             let target = state
@@ -539,6 +539,6 @@ mod diagnostic_tests {
             serde_json::from_str(&target.diagnostics_json().unwrap()).unwrap();
         assert_eq!(snapshot["native_operation_active"], false);
         assert_eq!(snapshot["target"]["lease"], "unclaimed");
-        client.close().unwrap();
+        client.shutdown().unwrap();
     }
 }

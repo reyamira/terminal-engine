@@ -65,7 +65,7 @@ def main():
         assert gap.cursor.revision > cursor.revision
         resumed = client.subscribe_semantic(subscription.cursor())
         assert resumed.cursor() == subscription.cursor()
-        resumed.close()
+        resumed.cancel()
         try:
             resumed.next(3000)
         except te.RemoteError.Closed:
@@ -84,11 +84,11 @@ def main():
         thread = threading.Thread(target=read)
         thread.start()
         assert entered.wait(2)
-        parked.close()
+        parked.cancel()
         thread.join(2)
         assert not thread.is_alive() and result == ["closed"]
         assert client.semantic_snapshot().snapshot is not None
-        subscription.close()
+        subscription.cancel()
         print("generated Python remote semantic contracts passed")
     finally:
         observer.shutdown()

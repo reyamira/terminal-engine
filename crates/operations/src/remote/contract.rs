@@ -169,12 +169,3 @@ pub trait Remote {
     #[operation(exposures = exposures)]
     fn semantic_watch(request: SemanticWatch) -> Result<SemanticResult, Failure>;
 }
-
-impl RemoteContract {
-    #[cfg(feature = "mcp")]
-    pub(crate) fn decode_projected(
-        prepared: opcon::PreparedCall,
-    ) -> Result<RemoteRequest, opcon::ContractError> {
-        Self::decode_validated(prepared)
-    }
-}

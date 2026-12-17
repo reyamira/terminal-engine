@@ -20,13 +20,13 @@ type ReplicaOwner = Rc<SharedReplica>;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum RemoteError {
-    #[error("invalid remote configuration: {message}")]
-    Invalid { message: String },
-    #[error("remote operation failed: {message}")]
-    Failed { message: String },
+    #[error("invalid remote configuration: {detail}")]
+    Invalid { detail: String },
+    #[error("remote operation failed: {detail}")]
+    Failed { detail: String },
     /// Input might have reached the host. Query its UUID; do not send it again automatically.
-    #[error("remote operation has an uncertain outcome: {message}")]
-    Uncertain { message: String },
+    #[error("remote operation has an uncertain outcome: {detail}")]
+    Uncertain { detail: String },
     #[error("remote client is closed")]
     Closed,
     #[error("remote client request queue is full")]
@@ -37,20 +37,20 @@ pub enum RemoteError {
 
 pub(crate) fn failed(error: impl std::fmt::Display) -> RemoteError {
     RemoteError::Failed {
-        message: error.to_string(),
+        detail: error.to_string(),
     }
 }
 
 pub(crate) fn remote(error: terminal_engine_remote::Error) -> RemoteError {
     match error {
-        terminal_engine_remote::Error::Uncertain(message) => RemoteError::Uncertain { message },
+        terminal_engine_remote::Error::Uncertain(detail) => RemoteError::Uncertain { detail },
         error => failed(error),
     }
 }
 
 pub(crate) fn invalid(error: impl std::fmt::Display) -> RemoteError {
     RemoteError::Invalid {
-        message: error.to_string(),
+        detail: error.to_string(),
     }
 }
 

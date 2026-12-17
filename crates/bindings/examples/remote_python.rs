@@ -1,4 +1,4 @@
-//! Run generated Python remote contracts against one private direct host.
+//! Run a generated-language client against one private direct host; Python is the default.
 use std::{collections::HashMap, process::Command};
 use terminal_engine_remote::{Access, Host, Launch, Network, SecretKey, Server};
 
@@ -33,21 +33,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "direct_addresses": address.ip_addrs().map(ToString::to_string).collect::<Vec<_>>(), "relay_url": null,
         })
     };
+    let child: Vec<_> = std::env::args_os().skip(1).collect();
+    let host_id = address.id.to_string();
+    let addresses = address
+        .ip_addrs()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hex_key = |key: &SecretKey| {
+        key.to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let writer_key = hex_key(&writer);
+    let observer_key = hex_key(&observer);
     let config =
         serde_json::json!({"writer":options(&writer),"observer":options(&observer)}).to_string();
     let status = tokio::task::spawn_blocking(move || {
-        Command::new("python3")
-            .arg(concat!(
+        let mut command = if let Some(program) = child.first() {
+            let mut command = Command::new(program);
+            command.args(&child[1..]);
+            command
+        } else {
+            let mut command = Command::new("python3");
+            command.arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/python/remote-proof.py"
-            ))
+            ));
+            command
+        };
+        command
             .env("TERMINAL_ENGINE_REMOTE_PROOF_OPTIONS", config)
+            .env("TERMINAL_ENGINE_REMOTE_PROOF_HOST_ID", host_id)
+            .env("TERMINAL_ENGINE_REMOTE_PROOF_ADDRESSES", addresses)
+            .env("TERMINAL_ENGINE_REMOTE_PROOF_WRITER_KEY", writer_key)
+            .env("TERMINAL_ENGINE_REMOTE_PROOF_OBSERVER_KEY", observer_key)
             .status()
     })
     .await??;
     server.shutdown().await;
     if !status.success() {
-        return Err("generated Python remote proof failed".into());
+        return Err("generated remote client proof failed".into());
     }
     Ok(())
 }

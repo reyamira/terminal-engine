@@ -256,7 +256,7 @@ def proof(binary):
                 assert remaining > 0, "missing complete concurrent output"
                 observed = target.watch(max(1, int(remaining * 1000)))
 
-            # Release and close must also remain available during an idle watch.
+            # Release and shutdown must also remain available during an idle watch.
             entered.clear()
             watch_errors.clear()
             waiter = threading.Thread(target=watch_target)
@@ -268,17 +268,17 @@ def proof(binary):
             def close_during_watch():
                 try:
                     target.release()
-                    target.close()
+                    target.shutdown()
                 except BaseException as error:
                     close_errors.append(error)
 
             closer = threading.Thread(target=close_during_watch)
             closer.start()
             closer.join(2)
-            assert not closer.is_alive(), "idle watch blocked release or close"
+            assert not closer.is_alive(), "idle watch blocked release or shutdown"
             assert not close_errors, close_errors
             waiter.join(2)
-            assert not waiter.is_alive(), "close did not cancel the idle watch"
+            assert not waiter.is_alive(), "shutdown did not cancel the idle watch"
             assert len(watch_errors) == 1 and isinstance(watch_errors[0], te.RemoteError.Closed), watch_errors
             denied(lambda: same_target.input(te.remote_input_id(), b"closed-target\n"))
             denied(same_target.claim)
@@ -286,13 +286,13 @@ def proof(binary):
             fresh_target = client.target(first)
             assert fresh_target.lease() == te.DeviceLeaseState.UNCLAIMED
             fresh_target.claim()
-            target.close()  # An old handle cannot release the new binding's lease.
+            target.shutdown()  # An old handle cannot release the new binding's lease.
             assert fresh_target.lease() == te.DeviceLeaseState.HELD
             fresh_target.key(te.remote_input_id(), typed_key("fresh-target"))
-            fresh_target.close()
+            fresh_target.shutdown()
             denied(same_target.claim)
             assert other_target.sync().cursor.session_id == second.session_id
-            other_target.close()
+            other_target.shutdown()
 
             reader = te.DeviceClient.connect(endpoint, te.DeviceAppKey.generate())
             clients.append(reader)
@@ -311,7 +311,7 @@ def proof(binary):
             denied(lambda: reader_target.export_artifact(te.ArtifactKind.CHECKPOINT))
             reader_snapshot = json.loads(reader_target.diagnostics_json())
             assert reader_snapshot["target"]["lease"] == "unclaimed"
-            reader_target.close()
+            reader_target.shutdown()
             if directory_enabled:
                 previous = reader.directory(host_id)
                 assert [s.session_id for s in previous.sessions] == [first.session_id]
@@ -322,13 +322,13 @@ def proof(binary):
                 assert sorted(s.session_id for s in changed.sessions) == sorted(s.session_id for s in sessions)
             control(binary, app_dir, {"op": "revoke_app", "id": reader.id()})
             denied(lambda: reader.sessions(host_id))
-            client.close()
+            client.shutdown()
             denied(lambda: client.sync(first))
-            client.close()
+            client.shutdown()
             print("generated Python device contract passed")
         finally:
             for client in clients:
-                client.close()
+                client.shutdown()
             for service in services:
                 service.terminate()
             for service in services:

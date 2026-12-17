@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Build host tools and generate clients from the exact binary being shipped.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+if (($#)); then
+  echo 'Usage: bash scripts/package-tools.sh' >&2
+  exit 2
+fi
+host=$(rustc -vV | sed -n 's/^host: //p')
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+name=terminal-engine-tools-$version-$host
+mkdir -p target/packages
+stage=$(mktemp -d target/packages/.tools.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+bundle=$stage/$name
+mkdir -p "$bundle"/{bin,clients,licenses}
+cargo build --release --locked --bins -p terminal-engine-operations -p terminal-engine-remote \
+  --features terminal-engine-operations/remote,terminal-engine-remote/directory,terminal-engine-remote/relay-server,terminal-engine-remote/blobs,terminal-engine-remote/delivery-store \
+  --message-format=json-render-diagnostics | python3 -c '
+import json, pathlib, shutil, sys
+expected = {"terminal-engine-" + suffix for suffix in ("operations", "remote", "device", "supervisor")}
+for line in sys.stdin:
+    event = json.loads(line)
+    if event["reason"] != "compiler-artifact" or not event.get("executable"):
+        continue
+    target = event["target"]["name"]
+    if target in expected:
+        shutil.copy(event["executable"], pathlib.Path(sys.argv[1]) / target)
+        expected.remove(target)
+if expected:
+    sys.exit(f"missing binaries: {sorted(expected)}")
+' "$bundle/bin"
+ops=$bundle/bin/terminal-engine-operations
+for surface in cli socket mcp; do
+  "$ops" typescript --surface "$surface" > "$bundle/clients/$surface.ts"
+  "$ops" manifest --surface "$surface" > "$bundle/clients/$surface.json"
+done
+cp crates/operations/typescript/wire-codec.ts "$bundle/clients/"
+"$ops" remote typescript --surface cli > "$bundle/clients/remote.ts"
+"$ops" remote manifest --surface cli > "$bundle/clients/remote.json"
+cp LICENSE-* scripts/license-inventory.json resources/ghostty/NOTICE*.txt resources/ghostty/licenses/* "$bundle/licenses/"
+cp -R crates/native/libghostty-vt-sys/licenses "$bundle/licenses/native"
+cp docs/{client-interfaces,device,remote,supervisor}.md "$bundle/"
+(
+  cd "$bundle"
+  find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+)
+tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner -C "$stage" -cf - "$name" | gzip -n > "$stage/$name.tar.gz"
+mv "$stage/$name.tar.gz" target/packages/
+sha256sum "target/packages/$name.tar.gz"

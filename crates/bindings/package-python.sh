@@ -3,14 +3,22 @@ set -euo pipefail
 binding_root="$(cd -P "$(dirname "$0")" && pwd)"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     cat <<'HELP'
-Usage: package-python.sh [GENERATOR_OPTIONS...]
-Generate bindings, prepare a local Python package, and build a platform wheel.
-Options match generate-bindings.sh, including --device, --directory, --profile,
---out-dir, and --library. Requires Python 3.10+, build, setuptools>=77, wheel>=0.45.
-Install those build tools in a virtual environment before running this script.
-No tool is downloaded by this script. Builds use --no-isolation.
+Usage: package-python.sh [VERIFICATION_OPTIONS] [GENERATOR_OPTIONS...]
+Generate bindings, build a platform wheel, and verify its installed local PTY API
+in a temporary environment outside the checkout. No publishing occurs.
+Generator options include --remote, --device, --directory, --features, --profile,
+--out-dir, and --library. Requires Python 3.10+, build, setuptools>=77, wheel>=0.45,
+and venv with ensurepip. Use PYTHON to select a prepared build environment.
+--remote-proof runs the real direct-host remote_python fixture with the installed
+remote wheel. Pass its release executable, built with the remote feature.
+--device-proof runs installed device contracts against real local CLI processes.
+Pass terminal-engine-device built with device or directory to match the wheel.
+No tool is downloaded. Builds use --no-isolation; verification uses --no-index.
 The package directory supports `python -m pip install --no-build-isolation PATH`.
-Wheels embed the library, not a checkout-relative symlink. No publishing occurs.
+Wheels embed the library, not a checkout-relative symlink.
+Wheel versions include +local, +remote, +device, or +directory, derived from the
+actual generated API. Variants replace each other; Python extras cannot enable
+native features. Use separate --out-dir directories for distinct variants.
 SOURCE_DATE_EPOCH defaults to the ZIP epoch for stable archive timestamps.
 The platform tag is local, not a claim of manylinux or universal macOS support.
 Reproducibility requires the same Rust/Python toolchains, native dependencies,
@@ -22,8 +30,33 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
 python="${PYTHON:-python3}"
 command -v "$python" >/dev/null || { echo 'Missing Python interpreter.' >&2; exit 2; }
 "$python" -c 'import build, setuptools, wheel' >/dev/null
-output="$("$binding_root/generate-bindings.sh" python "$@")"
+generator_options=()
+verification_options=()
+while (($#)); do
+    if [[ "$1" == --remote-proof || "$1" == --device-proof ]]; then
+        (($# >= 2)) || { echo "Missing $1 executable." >&2; exit 2; }
+        fixture="$2"
+        [[ "$fixture" == /* ]] || fixture="$PWD/$fixture"
+        verification_options+=("$1" "$fixture")
+        shift 2
+    else
+        generator_options+=("$1")
+        shift
+    fi
+done
+output="$("$binding_root/generate-bindings.sh" python "${generator_options[@]}")"
 package="$output/python-package"
 "$python" "$binding_root/python/prepare-package.py" "$output/python" "$package" >&2
 "$python" -m build --wheel --no-isolation --outdir "$output/wheels" "$package" >&2
+wheel="$("$python" -c '
+import json, pathlib, sys
+output = pathlib.Path(sys.argv[1])
+info = json.loads((output / "python-package/terminal_engine_bindings/_build.json").read_text())
+version = info["version"]
+wheels = list((output / "wheels").glob(f"terminal_engine_bindings-{version}-py3-none-*.whl"))
+if len(wheels) != 1:
+    raise SystemExit("Expected one wheel for this version and feature set; use a clean --out-dir")
+print(wheels[0])
+' "$output")"
+"$python" "$binding_root/python/verify-wheel.py" "$wheel" "${verification_options[@]}" >&2
 printf '%s\n' "$output/wheels"

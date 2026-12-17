@@ -7,32 +7,56 @@ use terminal_engine::{
 
 type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 
-fn backend() -> Result<(wgpu::Backend, wgpu::Backends)> {
+struct Args {
+    expected: wgpu::Backend,
+    backends: wgpu::Backends,
+    adapter: Option<String>,
+}
+
+fn arguments() -> Result<Args> {
     let mut args = std::env::args().skip(1);
-    let name = match args.next().as_deref() {
-        None if cfg!(target_os = "macos") => "metal".to_owned(),
-        None if cfg!(target_os = "windows") => "dx12".to_owned(),
-        None => "vulkan".to_owned(),
-        Some("--backend") => args
-            .next()
-            .ok_or("--backend requires vulkan, metal or dx12")?,
-        Some("--help" | "-h") => {
-            println!(
-                "gpu_portability [--backend vulkan|metal|dx12]\nRequires a hardware GPU. Enable render-cpu,render-gpu to also check fresh-device policy rebinding. The smoke has a 60-second deadline."
-            );
-            std::process::exit(0);
-        }
-        Some(value) => return Err(format!("unknown argument: {value}").into()),
+    let mut backend = if cfg!(target_os = "macos") {
+        "metal".to_owned()
+    } else if cfg!(target_os = "windows") {
+        "dx12".to_owned()
+    } else {
+        "vulkan".to_owned()
     };
-    if args.next().is_some() {
-        return Err("unexpected trailing argument".into());
+    let mut adapter = None;
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--backend" => {
+                backend = args
+                    .next()
+                    .ok_or("--backend requires vulkan, metal or dx12")?;
+            }
+            "--adapter" => {
+                let name = args.next().ok_or("--adapter requires a name substring")?;
+                if name.trim().is_empty() {
+                    return Err("--adapter requires a nonempty name substring".into());
+                }
+                adapter = Some(name);
+            }
+            "--help" | "-h" => {
+                println!(
+                    "gpu_portability [--backend vulkan|metal|dx12] [--adapter NAME]\nRequires a hardware GPU. NAME must uniquely match an adapter name, ignoring case. Enable render-cpu,render-gpu to also check CPU parity and fresh-device policy rebinding. The smoke has a 60-second deadline."
+                );
+                std::process::exit(0);
+            }
+            value => return Err(format!("unknown argument: {value}").into()),
+        }
     }
-    match name.as_str() {
-        "vulkan" => Ok((wgpu::Backend::Vulkan, wgpu::Backends::VULKAN)),
-        "metal" => Ok((wgpu::Backend::Metal, wgpu::Backends::METAL)),
-        "dx12" => Ok((wgpu::Backend::Dx12, wgpu::Backends::DX12)),
-        _ => Err(format!("unsupported backend: {name}").into()),
-    }
+    let (expected, backends) = match backend.as_str() {
+        "vulkan" => (wgpu::Backend::Vulkan, wgpu::Backends::VULKAN),
+        "metal" => (wgpu::Backend::Metal, wgpu::Backends::METAL),
+        "dx12" => (wgpu::Backend::Dx12, wgpu::Backends::DX12),
+        _ => return Err(format!("unsupported backend: {backend}").into()),
+    };
+    Ok(Args {
+        expected,
+        backends,
+        adapter,
+    })
 }
 
 fn target(
@@ -288,6 +312,58 @@ fn transparent_smoke(
     Ok(())
 }
 
+fn resize_smoke(
+    resources: &GpuResources,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    options: &RenderOptions,
+) -> Result<()> {
+    let mut options = options.clone();
+    options.cell_width = 9;
+    options.padding = 2;
+    options.appearance.background_opacity = 0.5;
+    options.appearance.background_opacity_cells = true;
+    let mut session = Session::replay(SessionOptions {
+        columns: 7,
+        rows: 3,
+        cell_width: options.cell_width,
+        cell_height: options.cell_height,
+        shell_integration: false,
+        ..Default::default()
+    })?;
+    session.feed(b"\x1b[?25l\x1b[48;2;20;40;180m\x1b[2J\x1b[Hresize\x1b[0m")?;
+    let mut renderer = resources.renderer(options.clone())?;
+    #[cfg(feature = "render-cpu")]
+    let mut cpu = terminal_engine::headless::Renderer::new(options.clone())?.target();
+    // Widths 67 and 256 exercise padded and aligned readback rows on each backend.
+    for (columns, rows) in [(7, 3), (28, 5), (7, 3)] {
+        session.resize(columns, rows, options.cell_width, options.cell_height)?;
+        renderer.render(&mut session)?;
+        let (width, height) = options.dimensions(columns, rows)?;
+        if (
+            renderer.native_texture().width(),
+            renderer.native_texture().height(),
+        ) != (width, height)
+        {
+            return Err("internal target did not follow resized terminal dimensions".into());
+        }
+        let mut readback = Readback::new(device, width, height)?;
+        let pixels = readback.read(device, queue, renderer.native_texture())?;
+        if pixels.len() != width as usize * height as usize * 4 {
+            return Err("resized readback retained row padding or lost pixels".into());
+        }
+        let mut fresh = resources.renderer(options.clone())?;
+        fresh.render(&mut session)?;
+        if readback.read(device, queue, fresh.native_texture())? != pixels {
+            return Err("resized retained output differs from a fresh renderer".into());
+        }
+        check_presentation(device, queue, &renderer, &mut readback, &pixels)?;
+        #[cfg(feature = "render-cpu")]
+        compare_pixels(cpu.render_session(&mut session)?.rgba(), &pixels)?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "render-cpu")]
 fn compare_pixels(cpu: &[u8], gpu: &[u8]) -> Result<()> {
     if cpu.len() != gpu.len() {
@@ -312,9 +388,7 @@ fn compare_pixels(cpu: &[u8], gpu: &[u8]) -> Result<()> {
         .max()
         .unwrap_or(0);
     if maximum > 4 {
-        return Err(
-            format!("transparent CPU/GPU fixture exceeds four byte levels: {maximum}").into(),
-        );
+        return Err(format!("CPU/GPU fixture exceeds four byte levels: {maximum}").into());
     }
     Ok(())
 }
@@ -394,20 +468,46 @@ fn rebind(
     Ok(())
 }
 
-fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
+fn smoke(args: Args) -> Result<()> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
+        backends: args.backends,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        apply_limit_buckets: false,
-    }))?;
+    let adapter = if let Some(name) = args.adapter {
+        let adapters = pollster::block_on(instance.enumerate_adapters(args.backends));
+        let names = adapters
+            .iter()
+            .map(|adapter| adapter.get_info().name)
+            .collect::<Vec<_>>();
+        let needle = name.to_lowercase();
+        let mut matches = adapters
+            .into_iter()
+            .filter(|adapter| adapter.get_info().name.to_lowercase().contains(&needle));
+        let selected = matches.next().ok_or_else(|| {
+            format!(
+                "no adapter matches {name:?}; available adapters: {}",
+                names.join(", ")
+            )
+        })?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "adapter name {name:?} is ambiguous; available adapters: {}",
+                names.join(", ")
+            )
+            .into());
+        }
+        selected
+    } else {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))?
+    };
     let info = adapter.get_info();
     eprintln!("gpu_portability adapter: {info:?}");
-    if info.backend != expected
+    if info.backend != args.expected
         || !matches!(
             info.device_type,
             wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
@@ -500,6 +600,7 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
             return Err("released scaled renderers retained shared payloads".into());
         }
     }
+    resize_smoke(&resources, &device, &queue, &options)?;
     #[cfg(feature = "render-cpu")]
     rebind(
         &adapter,
@@ -517,11 +618,15 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
             "device_type": format!("{:?}", info.device_type),
             "vendor": info.vendor,
             "device": info.device,
+            "driver": info.driver,
+            "driver_info": info.driver_info,
             "readback": true,
             "target_rebind": true,
             "presentation_formats": 4,
             "transparent_presentation_formats": 4,
             "transparent_retention": true,
+            "resize_retention": true,
+            "readback_row_layouts": ["padded", "aligned"],
             "unicode_and_decorations": true,
             "pixel_scales": [1.0, 1.5, 2.0],
             "emoji_and_complex_scripts": true,
@@ -538,7 +643,7 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let (expected, backends) = backend()?;
+    let args = arguments()?;
     // The deadline also bounds driver calls and readback waits without timeout APIs.
     let (cancel, receive) = mpsc::channel();
     let watchdog = std::thread::spawn(move || {
@@ -547,7 +652,7 @@ fn main() -> Result<()> {
             std::process::exit(124);
         }
     });
-    let result = smoke(expected, backends);
+    let result = smoke(args);
     let _ = cancel.send(());
     watchdog
         .join()

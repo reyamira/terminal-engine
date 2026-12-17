@@ -131,7 +131,7 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
         let reader = thread::spawn(move || done.send(concurrent.sync(watched)).unwrap());
         let synchronized = result.recv_timeout(Duration::from_secs(2));
         if synchronized.is_err() {
-            client.close().unwrap();
+            client.shutdown().unwrap();
         }
         assert_eq!(
             synchronized.unwrap().unwrap().cursor.session_id,
@@ -226,7 +226,7 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
         let reader = thread::spawn(move || done.send(concurrent.sync()).unwrap());
         let synchronized = result.recv_timeout(Duration::from_secs(2));
         if synchronized.is_err() {
-            client.close().unwrap();
+            client.shutdown().unwrap();
         }
         assert_eq!(
             synchronized.unwrap().unwrap().cursor.sequence,
@@ -274,7 +274,7 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
         ));
         let watcher = idle_watch(&client, second, Some(target.clone()));
         target.release().unwrap();
-        target.close().unwrap();
+        target.shutdown().unwrap();
         assert!(matches!(watcher.join().unwrap(), Err(RemoteError::Closed)));
         assert!(matches!(same_target.sync(), Err(RemoteError::Closed)));
         let fresh = client.target(second.clone()).unwrap();
@@ -283,9 +283,9 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
             DeviceLeaseState::Unclaimed
         ));
         fresh.claim().unwrap();
-        target.close().unwrap();
+        target.shutdown().unwrap();
         assert!(matches!(fresh.lease().unwrap(), DeviceLeaseState::Held));
-        fresh.close().unwrap();
+        fresh.shutdown().unwrap();
 
         // A second app has no writer authority, even on the same local broker.
         let observer = DeviceClient::connect(endpoint(&device), DeviceAppKey::generate()).unwrap();
@@ -373,7 +373,7 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
         .await
         .unwrap();
         assert!(observer.sessions(first.host_id.clone()).is_err());
-        observer.close().unwrap();
+        observer.shutdown().unwrap();
 
         // Closing releases a concurrent watch caller and is idempotent.
         // The raw replica must include both echoes before an idle shutdown watch.
@@ -393,13 +393,13 @@ fn approved_app_controls_real_device_sessions_without_owner_credentials() {
                 .unwrap();
         }
         let watcher = idle_watch(&client, second, None);
-        client.close().unwrap();
+        client.shutdown().unwrap();
         assert!(matches!(watcher.join().unwrap(), Err(RemoteError::Closed)));
         assert!(matches!(
             client.sync(first.clone()),
             Err(RemoteError::Closed)
         ));
-        client.close().unwrap();
+        client.shutdown().unwrap();
         device.shutdown().await.unwrap();
         host.shutdown().await.unwrap();
     });

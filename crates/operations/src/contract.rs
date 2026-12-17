@@ -289,15 +289,3 @@ impl TerminalRequest {
         }
     }
 }
-
-impl TerminalContract {
-    // Only registry/router-produced calls enter here. The exact opcon version is
-    // pinned; its generated decoder can consume validated calls without a second
-    // schema pass. Public callers retain `decode` for untrusted PreparedCall values.
-    #[cfg(feature = "mcp")]
-    pub(crate) fn decode_projected(
-        prepared: opcon::PreparedCall,
-    ) -> Result<TerminalRequest, opcon::ContractError> {
-        Self::decode_validated(prepared)
-    }
-}

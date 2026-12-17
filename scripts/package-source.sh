@@ -44,6 +44,10 @@ while IFS= read -r package; do
 done <<< "$packages"
 cp Cargo.lock "$bundle/Cargo.lock"
 cp -R scripts docs "$bundle/"
+# Replay has its own wasm32 lockfile. Exclude generated browser and build output.
+mkdir -p "$bundle/crates/wasm/example"
+cp -R crates/wasm/{Cargo.toml,Cargo.lock,package.json,build.sh,src,checks} "$bundle/crates/wasm/"
+cp crates/wasm/example/{index.html,replay.js} "$bundle/crates/wasm/example/"
 if [[ $native == true ]]; then
   : "${GHOSTTY_SOURCE_ARCHIVE:?Set GHOSTTY_SOURCE_ARCHIVE to the pinned source archive}"
   : "${GHOSTTY_ZIG_SYSTEM_DIR:?Set GHOSTTY_ZIG_SYSTEM_DIR to the Zig package store}"
