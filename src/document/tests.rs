@@ -440,6 +440,38 @@ fn capture_opt_in_excludes_all_existing_ancestors_even_at_an_idle_child_prompt()
 }
 
 #[test]
+fn privacy_pause_taints_suspended_commands_at_an_idle_nested_prompt() -> Result<()> {
+    let mut session = session(Options::default())?;
+    session.feed(
+        concat!(
+            "\x1b]133;C\x07root\r\n",
+            "\x1b]3008;start=outer;type=shell\x07",
+            "\x1b]133;C\x07outer\r\n",
+            "\x1b]3008;start=inner;type=shell\x07\x1b]133;A\x07",
+        )
+        .as_bytes(),
+    )?;
+    session.set_document_capture(false);
+    session.feed(b"secret\r\n")?;
+    session.set_document_capture(true);
+    session.feed(
+        concat!(
+            "\x1b]3008;end=inner\x07outer-after\r\n\x1b]133;D;0\x07",
+            "\x1b]3008;end=outer\x07root-after\r\n\x1b]133;D;0\x07",
+            "\r\n\x1b]133;C\x07public\x1b]133;D;0\x07",
+        )
+        .as_bytes(),
+    )?;
+    let document = session.stop_document().unwrap();
+    let entries: Vec<_> = document.commands().collect();
+    assert_eq!(entries[0].output, Output::Unavailable(Unavailable::Privacy));
+    assert_eq!(entries[1].output, Output::Unavailable(Unavailable::Privacy));
+    assert_eq!(entries[2].output.text(), Some("public"));
+    assert!(!String::from_utf8(document.to_json()?)?.contains("secret"));
+    Ok(())
+}
+
+#[test]
 fn context_closure_documents_every_unfinished_nested_command_immediately() -> Result<()> {
     for close_outer in [false, true] {
         let mut session = session(Options::default())?;

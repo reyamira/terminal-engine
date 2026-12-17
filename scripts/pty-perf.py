@@ -24,6 +24,7 @@ import statistics
 import subprocess
 import sys
 from collections import defaultdict
+from itertools import chain
 from pathlib import Path
 
 
@@ -32,6 +33,11 @@ METRICS = {
     **{f"{prefix}_{percentile}_us": "latency" for prefix in LATENCY_PREFIXES for percentile in ("p50", "p95", "p99")},
     **{f"{prefix}_mib_s": "throughput" for prefix in ("nul", "printable", "escape")},
     **{f"{prefix}_{kind}_kib": "memory" for prefix in ("idle", "active") for kind in ("rss", "vm")},
+}
+# Older flat records may not include process CPU and resource counts.
+OPTIONAL_METRICS = {
+    **{f"{prefix}_cpu_us": "cpu" for prefix in ("idle", "active", "shutdown")},
+    **{f"{prefix}_{kind}": "resources" for prefix in ("idle", "active", "final") for kind in ("threads", "fds")},
 }
 IDENTITY = ("schema_version", "backend", "sessions", "shard_limit", "cpus", "burst_bytes", "mixed_busy_peers")
 # Before endurance support, every process ran one cycle without explicit trimming.
@@ -176,7 +182,10 @@ def compare(args):
         before, after = baseline[key], candidate[key]
         print(f"Case: {describe(key)}; runs={len(before)}/{len(after)}")
         case_regressions = 0
-        for metric, kind in METRICS.items():
+        for metric, kind in chain(METRICS.items(), OPTIONAL_METRICS.items()):
+            if any(metric not in record for records in (before, after) for record in records):
+                print(f"  Skipped: {metric}: absent from one or more records.")
+                continue
             old, old_noise = median_and_noise(before, metric)
             new, new_noise = median_and_noise(after, metric)
             delta = old - new if kind == "throughput" else new - old
@@ -290,7 +299,13 @@ def main():
     check.add_argument("--min-runs", type=positive_int, default=3)
     check.add_argument("--allow-unmatched", action="store_true")
     check.add_argument("--details", action="store_true", help="also show metrics below the regression gates")
-    for kind, percent, floor, unit in (("latency", 15, 100, "microseconds"), ("throughput", 15, 1, "MiB/s"), ("memory", 10, 1024, "KiB")):
+    for kind, percent, floor, unit in (
+        ("latency", 15, 100, "microseconds"),
+        ("throughput", 15, 1, "MiB/s"),
+        ("memory", 10, 1024, "KiB"),
+        ("cpu", 15, 100, "CPU microseconds"),
+        ("resources", 0, 0, "threads or descriptors"),
+    ):
         check.add_argument(f"--{kind}-percent", type=nonnegative, default=percent, help=f"relative regression gate (default: {percent}%%)")
         check.add_argument(f"--{kind}-floor", type=nonnegative, default=floor, help=f"absolute regression gate in {unit} (default: {floor})")
     check.add_argument("--noise-multiplier", type=nonnegative, default=3, help="scaled MAD gate multiplier (default: 3)")

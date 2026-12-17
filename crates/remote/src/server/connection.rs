@@ -111,12 +111,16 @@ impl Drop for ActiveGuard<'_> {
 impl ConnectionState<'_> {
     pub(super) async fn host_call(&self, request: Request) -> Result<Response> {
         #[cfg(feature = "blobs")]
-        let _attachment = if matches!(request, Request::Attach { .. }) {
+        let _attachment = if matches!(
+            request,
+            Request::Attach { .. } | Request::AttachControlled { .. } | Request::DetachIdle
+        ) {
             Some(self.attachment.write().await)
         } else {
             None
         };
         self.grant.authorize(&request)?;
+        let detaching = matches!(request, Request::DetachIdle);
         let request =
             request.project_live(self.grant.session.is_some() && !self.grant.access.history);
         let mut response = if matches!(request, Request::List) {
@@ -145,6 +149,11 @@ impl ConnectionState<'_> {
             Response::Attached(session) => {
                 if let Some(live) = self.service.active.lock().unwrap().get_mut(&self.id) {
                     live.info.session = Some(*session);
+                }
+            }
+            Response::Ok if detaching => {
+                if let Some(live) = self.service.active.lock().unwrap().get_mut(&self.id) {
+                    live.info.session = None;
                 }
             }
             _ => {}

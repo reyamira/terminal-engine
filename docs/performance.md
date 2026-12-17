@@ -1,6 +1,33 @@
 # Performance and scaled endurance
 
-These checks measure real PTYs and process-free session operations. They do not measure GPU rendering or remote network transport.
+The PTY and session commands below do not measure GPU rendering or remote network transport.
+
+## Stabilization reference workloads
+
+Use these as local investigation thresholds, not portable guarantees.
+The reference host used a Ryzen 9950X3D, RX 9070 XT, Linux x86-64 and release builds.
+Repeat a flagged case in isolation before attributing a regression to the engine.
+
+| Workload | Observed | Investigate above |
+|---|---:|---:|
+| PTY single probe, 1–64 sessions, p99 | 88–106 µs | 250 µs |
+| Idle CPU per 100 ms | 6–28 µs | 100 µs |
+| Automation after input, p99 | 53–73 µs | 150 µs |
+| Local QUIC echo, p99 | 232–383 µs | 750 µs |
+| Local reattach and sync | 0.83–1.07 ms | 2 ms |
+| CPU full grid, 800×528, median | 1.09 ms | 2 ms |
+| WGPU direct, four 800×456 views, highest sampled p95 | 1.10 ms | 2 ms |
+| EGL direct, same workload | 3.15 ms | 4 ms |
+| Python revision call, median | 4.61 µs | 10 µs |
+
+GPU samples used seven frames after two warmups. They exclude pixel readback.
+Network results use loopback, not WAN. Storage results depend on filesystem and sync policy.
+The 256-frame journal example sizes its queue for the burst, unlike the default 128-frame queue.
+Measure durable stop separately: it drained in 310–333 ms on btrfs, despite feed times near 1 ms.
+Do not increase the production queue to hide a sustained write deficit.
+
+PTY comparisons include CPU time, thread counts and descriptor counts when both records provide them.
+Compare pooled workers after warmup. Stable retained workers are different from growth across repeated cycles.
 
 ## Reproduce
 

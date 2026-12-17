@@ -520,35 +520,6 @@ impl Session {
     }
 }
 
-fn dimensions(columns: u32, rows: u32) -> Result<(u16, u16)> {
-    let columns = u16::try_from(columns)
-        .ok()
-        .filter(|value| *value != 0)
-        .ok_or_else(|| crate::Error::invalid("columns must be from 1 through 65535"))?;
-    let rows = u16::try_from(rows)
-        .ok()
-        .filter(|value| *value != 0)
-        .ok_or_else(|| crate::Error::invalid("rows must be from 1 through 65535"))?;
-    Ok((columns, rows))
-}
-
-/// Validate native grid coordinates and the PTY's positive u16 pixel dimensions.
-pub fn validate_size(columns: u32, rows: u32, cell_width: u32, cell_height: u32) -> Result<()> {
-    dimensions(columns, rows)?;
-    for (cells, metric) in [(columns, cell_width), (rows, cell_height)] {
-        if metric == 0
-            || cells
-                .checked_mul(metric)
-                .is_none_or(|pixels| pixels > u32::from(u16::MAX))
-        {
-            return Err(crate::Error::invalid(
-                "cell metrics must be positive and total pixel dimensions at most 65535",
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 struct CheckedWriter {
     bytes: Vec<u8>,

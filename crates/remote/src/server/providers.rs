@@ -190,19 +190,32 @@ impl ConnectionState<'_> {
             let live = &active[&self.id];
             (live.link.clone(), live.info.session)
         };
-        let Request::Attach { session } = request else {
-            return match current {
-                Some(link) => link.call(request).await,
-                None => {
-                    self.service
-                        .host
-                        .call(self.id, self.peer, self.grant.access, request)
-                        .await
+        let session = match &request {
+            Request::Attach { session } | Request::AttachControlled { session, .. } => *session,
+            _ => {
+                let detaching = matches!(request, Request::DetachIdle);
+                let response = match &current {
+                    Some(link) => link.call(request).await?,
+                    None => {
+                        self.service
+                            .host
+                            .call(self.id, self.peer, self.grant.access, request)
+                            .await?
+                    }
+                };
+                if detaching && matches!(response, Response::Ok) {
+                    self.detach_provider().await;
                 }
-            };
+                return Ok(response);
+            }
         };
-        if previous == Some(session) && current.as_ref().is_some_and(|link| link.provider.valid()) {
-            return Ok(Response::Attached(session));
+        if previous == Some(session)
+            && let Some(link) = current.as_ref().filter(|link| link.provider.valid())
+        {
+            return match request {
+                Request::Attach { .. } => Ok(Response::Attached(session)),
+                _ => link.call(request).await,
+            };
         }
         let target = self
             .service
@@ -213,7 +226,7 @@ impl ConnectionState<'_> {
             .find(|p| p.sessions.binary_search(&session).is_ok())
             .cloned();
         let next = if let Some(provider) = target {
-            let link = Link::attach(provider, self.peer, self.grant.access, session).await?;
+            let link = Link::attach(provider, self.peer, self.grant.access, request).await?;
             if previous.is_some() && current.is_none() {
                 self.service.host.disconnect(self.id).await;
             }
@@ -255,8 +268,12 @@ impl Link {
         provider: Arc<Provider>,
         peer: EndpointId,
         access: Access,
-        session: SessionId,
+        request: Request,
     ) -> Result<Self> {
+        let session = match &request {
+            Request::Attach { session } | Request::AttachControlled { session, .. } => *session,
+            _ => unreachable!("provider attachment requires an attach request"),
+        };
         if !provider.valid() {
             return Err(Error::Denied);
         }
@@ -265,17 +282,25 @@ impl Link {
             history: access.history && provider.grant.access.history,
             files: false,
         };
+        let opening = match request {
+            Request::AttachControlled { write, expires, .. } => Open::AttachControlled {
+                session,
+                peer,
+                access: Access {
+                    write: access.write && write,
+                    ..access
+                },
+                expires,
+            },
+            _ => Open::Attach {
+                session,
+                peer,
+                access,
+            },
+        };
         let (wire, attachment) = timeout(HANDSHAKE, async {
             let mut wire = network::open(&provider.conn).await?;
-            network::send(
-                &mut wire,
-                &Open::Attach {
-                    session,
-                    peer,
-                    access,
-                },
-            )
-            .await?;
+            network::send(&mut wire, &opening).await?;
             let attachment = network::receive::<Option<Uuid>>(&mut wire)
                 .await?
                 .ok_or(Error::Denied)?;
@@ -314,6 +339,10 @@ impl Link {
         if matches!(request, Request::Attach { .. } | Request::List) {
             return Err(Error::Denied);
         }
+        let attached_reply = matches!(
+            request,
+            Request::AttachControlled { .. } | Request::DetachIdle
+        );
         let request = request.project_live(!self.provider.grant.access.history);
         let response = match request {
             Request::CollaborationWatch { since } => {
@@ -391,6 +420,9 @@ impl Link {
             return Err(Error::Denied);
         }
         match &response {
+            Response::Attached(session) if attached_reply && *session == self.session => {
+                Ok(response)
+            }
             Response::Attached(_) | Response::Sessions(_) => Err(Error::Denied),
             Response::Update(update) if update.cursor.session != self.session => Err(Error::Denied),
             Response::Semantic { session, .. } if *session != self.session => Err(Error::Denied),

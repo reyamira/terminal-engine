@@ -598,16 +598,11 @@ impl<'alloc: 'cb, 'cb> Terminal<'alloc, 'cb> {
         // case, but upstream accepts arbitrary bytes and `title` returns
         // bytes, so any value read back must be settable again as-is.
         let title = title.as_ref();
-        // The `From` impl on `ffi::String` only takes `str`, but upstream
-        // accepts arbitrary bytes, so build it from the slice by hand.
         // Upstream copies the bytes before returning, so the pointer only
         // has to live for this call. An empty slice may carry a dangling
         // (non-NULL) pointer; that's fine, since upstream reads `len` bytes
         // and clears the title for a zero length.
-        let raw = ffi::String {
-            ptr: title.as_ptr(),
-            len: title.len(),
-        };
+        let raw = ffi::String::from(title);
         self.set(Opt::TITLE, &raw)?;
         Ok(self)
     }

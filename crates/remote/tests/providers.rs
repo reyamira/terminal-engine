@@ -273,6 +273,125 @@ async fn independent_apps_publish_to_one_device_and_lose_only_their_own_routes()
 }
 
 #[tokio::test]
+async fn published_control_limits_survive_reattach_and_idle_detach() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("device");
+        registry::initialize(&dir).unwrap();
+        let node = Device::start(&dir, Config::default()).await.unwrap();
+        let owner = DeviceClient::new(
+            node.local_addr().clone(),
+            read_key(&dir.join("owner.key")).unwrap(),
+        )
+        .await
+        .unwrap();
+        let publisher = DeviceClient::new(node.local_addr().clone(), SecretKey::generate())
+            .await
+            .unwrap();
+        let host = Arc::new(
+            Host::from_commands(
+                &[vec!["/bin/cat".into()], vec!["/bin/cat".into()]],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let available = publisher.publishable_sessions(&host).await.unwrap();
+        let session = available[0];
+        owner
+            .call(Control::SetPublisher {
+                id: publisher.id(),
+                identity: identity(Access::ALL, Some(session)),
+            })
+            .await
+            .unwrap();
+        let publication = publisher.publish(host, vec![session]).await.unwrap();
+        let status = owner.call(Control::Status).await.unwrap();
+        let addr = serde_json::from_value(status["address"].clone()).unwrap();
+        let reader = remote(&owner, &addr, identity(Access::ALL, None)).await;
+        let writer = remote(&owner, &addr, identity(Access::ALL, None)).await;
+        for (client, write) in [(&reader, false), (&writer, true)] {
+            client
+                .call(Request::AttachControlled {
+                    session,
+                    write,
+                    expires: None,
+                })
+                .await
+                .unwrap();
+        }
+        let observer = reader.collaboration().await.unwrap();
+        assert!(
+            !observer
+                .participants
+                .iter()
+                .find(|p| p.id == observer.you)
+                .unwrap()
+                .can_control
+        );
+        assert!(reader.call(Request::Claim).await.is_err());
+        writer.call(Request::Claim).await.unwrap();
+        assert!(
+            writer
+                .collaborate(terminal_engine_remote::collaboration::Command::Handoff {
+                    participant: observer.you,
+                })
+                .await
+                .is_err()
+        );
+        reader
+            .call(Request::AttachControlled {
+                session,
+                write: true,
+                expires: None,
+            })
+            .await
+            .unwrap();
+        assert!(reader.call(Request::Claim).await.is_err());
+        assert!(matches!(
+            writer.call(Request::DetachIdle).await.unwrap(),
+            Response::Attached(id) if id == session
+        ));
+        writer.call(Request::Release).await.unwrap();
+        assert!(matches!(
+            writer.call(Request::DetachIdle).await.unwrap(),
+            Response::Ok
+        ));
+        assert!(writer.collaboration().await.is_err());
+        writer
+            .call(Request::AttachControlled {
+                session,
+                write: true,
+                expires: Some(0),
+            })
+            .await
+            .unwrap();
+        assert!(writer.call(Request::Claim).await.is_err());
+        assert!(
+            writer
+                .call(Request::AttachControlled {
+                    session: available[1],
+                    write: true,
+                    expires: None,
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            writer.collaboration().await.unwrap().cursor.session,
+            session
+        );
+        reader.close().await;
+        writer.close().await;
+        publication.shutdown().await.unwrap();
+        publisher.close().await;
+        owner.close().await;
+        node.shutdown().await.unwrap();
+    })
+    .await
+    .expect("published control deadline");
+}
+
+#[tokio::test]
 async fn semantic_subscription_through_publisher_keeps_commands_independent_and_enforces_history() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let root = tempfile::tempdir().unwrap();

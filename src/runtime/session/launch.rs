@@ -9,18 +9,6 @@ pub(super) enum Backend {
     Replay,
 }
 
-impl PtySize {
-    pub(super) fn new(columns: u32, rows: u32, cell_width: u32, cell_height: u32) -> Result<Self> {
-        validate_size(columns, rows, cell_width, cell_height)?;
-        Ok(Self {
-            columns: columns as u16,
-            rows: rows as u16,
-            width: (columns * cell_width) as u16,
-            height: (rows * cell_height) as u16,
-        })
-    }
-}
-
 impl Session {
     #[cfg(feature = "pty")]
     /// Start an interactive shell. Integrated Bash reads login profiles via

@@ -5,6 +5,8 @@ mod search;
 mod session;
 mod theme;
 
+pub(crate) use session::dimensions;
+
 pub use clipboard::{
     ClipboardContent, ClipboardLocation, ClipboardProvider, ClipboardReadData, ClipboardReadError,
     ClipboardRepresentation, ClipboardWriteError,
@@ -18,6 +20,6 @@ pub use input::{
 pub use search::{CellPosition, SearchMatch, SearchResult};
 pub use session::{
     DEFAULT_IMAGE_STORAGE_LIMIT, EventBatch, ReplyPolicy, SemanticCapture, SessionEvent, SessionId,
-    SessionInfo, SessionOptions, TerminalIdentity,
+    SessionInfo, SessionOptions, TerminalIdentity, validate_size,
 };
 pub use theme::{CursorDefaultStyle, CursorDefaults, Theme, ThemeReport};

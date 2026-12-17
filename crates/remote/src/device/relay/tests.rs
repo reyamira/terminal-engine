@@ -243,12 +243,15 @@ async fn preflight_rejects_missing_malformed_and_mismatched_tls_files() {
     );
 }
 
+fn test_roots() -> Vec<CertificateDer<'static>> {
+    let pem = format!("{CERTIFICATE}{OTHER_CERTIFICATE}");
+    CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<std::result::Result<_, _>>()
+        .unwrap()
+}
+
 fn test_tls() -> rustls::ClientConfig {
-    let roots = rustls_pemfile::certs(&mut Cursor::new(format!(
-        "{CERTIFICATE}{OTHER_CERTIFICATE}"
-    )))
-    .collect::<std::io::Result<Vec<_>>>()
-    .unwrap();
+    let roots = test_roots();
     iroh_relay::tls::CaTlsConfig::custom_roots(roots)
         .client_config(iroh_relay::tls::default_provider())
         .unwrap()

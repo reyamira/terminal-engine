@@ -29,6 +29,18 @@ pub struct PtySize {
     pub height: u16,
 }
 
+impl PtySize {
+    pub(crate) fn new(columns: u32, rows: u32, cell_width: u32, cell_height: u32) -> Result<Self> {
+        crate::validate_size(columns, rows, cell_width, cell_height)?;
+        Ok(Self {
+            columns: columns as u16,
+            rows: rows as u16,
+            width: (columns * cell_width) as u16,
+            height: (rows * cell_height) as u16,
+        })
+    }
+}
+
 /// An already-running transport owned by the embedding application.
 /// Writes include both user input and terminal replies, in order. Queue writes
 /// without waiting for the terminal to consume further output. A failed write

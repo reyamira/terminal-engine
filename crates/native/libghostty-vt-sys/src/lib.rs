@@ -9,27 +9,24 @@ mod bindings;
 // that last regenerated the shared declarations.
 mod layouts;
 
-use std::ops::Deref;
-
 pub use bindings::*;
 
 /// Initialize a "sized" FFI object.
 #[macro_export]
 macro_rules! sized {
     ($ty:ty) => {{
-        // SAFETY: An all-zero bit pattern is explicitly guaranteed
-        // to always be safe in libghostty's sized structs.
-        let mut t = unsafe { ::std::mem::zeroed::<$ty>() };
+        let mut t: $ty = ::core::default::Default::default();
         t.size = ::std::mem::size_of::<$ty>();
         t
     }};
 }
 
-impl<S> From<S> for bindings::String
-where
-    S: Deref<Target = [u8]>,
-{
-    fn from(value: S) -> Self {
+/// Borrow bytes for a synchronous native call without transferring ownership.
+///
+/// This raw record does not track the slice lifetime. Keep the source alive and
+/// unchanged until every native use of the record completes.
+impl From<&[u8]> for bindings::String {
+    fn from(value: &[u8]) -> Self {
         Self {
             ptr: value.as_ptr(),
             len: value.len(),
@@ -79,6 +76,26 @@ mod tests {
     }
 
     #[test]
+    fn sized_macro_preserves_valid_nonzero_defaults() {
+        struct Record {
+            size: usize,
+            value: std::num::NonZeroU8,
+        }
+        impl Default for Record {
+            fn default() -> Self {
+                Self {
+                    size: 0,
+                    value: std::num::NonZeroU8::new(7).unwrap(),
+                }
+            }
+        }
+
+        let record = crate::sized!(Record);
+        assert_eq!(record.value.get(), 7);
+        assert_eq!(record.size, std::mem::size_of::<Record>());
+    }
+
+    #[test]
     fn ffi_string_round_trips_static_str() {
         let raw = bindings::String::from("ghostty".as_bytes());
         assert_eq!(raw.len, "ghostty".len());
@@ -92,5 +109,14 @@ mod tests {
         let raw = bindings::String::from(owned.as_str().as_bytes());
         // SAFETY: `owned` outlives the conversion and contains valid UTF-8.
         assert_eq!(unsafe { raw.to_str() }, "terminal");
+    }
+
+    #[test]
+    fn ffi_string_borrows_owned_bytes_without_consuming_them() {
+        let owned = vec![0xff, 0x00, 0x7f];
+        let raw = bindings::String::from(owned.as_slice());
+        assert_eq!(raw.ptr, owned.as_ptr());
+        // SAFETY: The source stays alive and unchanged through this borrow.
+        assert_eq!(unsafe { raw.to_bytes() }, owned.as_slice());
     }
 }

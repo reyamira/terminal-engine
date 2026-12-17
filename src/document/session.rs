@@ -95,8 +95,10 @@ impl Session {
         let mut effects = self.document_effects().borrow_mut();
         let active = effects
             .intelligence
-            .active_command()
-            .map(|command| command.id.0);
+            .commands()
+            .filter(|command| command.is_active())
+            .map(|command| command.id.0)
+            .max();
         if let Some(document) = &mut effects.document {
             // A later snapshot would also retain withheld cells and scrollback.
             // Do not resume snapshots in this document after a privacy pause.
@@ -106,7 +108,8 @@ impl Session {
             if (!capture || !document.capture)
                 && let Some(id) = active
             {
-                document.private_through = Some(id);
+                document.private_through =
+                    Some(document.private_through.map_or(id, |old| old.max(id)));
             }
             document.capture = capture;
             document.notify();

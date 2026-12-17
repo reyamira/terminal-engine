@@ -103,6 +103,21 @@ sources. Review changes with `--inventory`. A matching inventory detects
 drift, not license compatibility. See `resources/ghostty/NOTICE-dependencies.txt`
 before redistributing binaries.
 
+For a dependency review, use `cargo-deny` with every workspace member and feature.
+The default package selection misses optional remote and binding dependencies.
+The standalone workspaces have independent lockfiles.
+
+```sh
+(
+  set -e
+  for dir in . crates/node crates/wasm crates/bindings/examples/interop scripts/iroh-lab scripts/patchbay; do
+    cargo deny --manifest-path "$dir/Cargo.toml" --workspace --all-features --locked check advisories sources
+  done
+)
+```
+
+Review each result. RustSec covers known Rust advisories, not native Zig sources or host libraries.
+
 ## Verification and release
 
 During development, run the tests for the changed behavior and its callers.

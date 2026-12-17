@@ -100,13 +100,16 @@ Select `device` to build `terminal-engine-supervisor`.
 `device::lock` returns a `StateLock` guard. Hold it for the entire operation.
 Dropping it releases the lock immediately, including during a fork.
 
-### Changes after published `0.3.0`
+### Changes after `0.8.0`
+
+`terminal_engine_vt_sys::sized!` requires `Default` to initialize the object before setting its size.
+Keep backing bytes alive for raw VT strings. Pass `bytes.as_slice()` rather than moving a vector into the conversion.
+Operations can convert typed engine, automation and workflow errors to `contract::Failure` with `From`.
+Remote error conversion requires the `remote` feature. Use the code for decisions, not the message.
+
+### Historical migration from `0.3.0` to `0.4.0`
 
 Published `0.3.0` contains source revision `68ba1208b694872a5d9c03d3ce81288a62328cd0`.
-This checkout includes later changes and keeps its package versions unchanged during development.
-It is not a source-compatible replacement for every published `0.3.0` caller.
-The policy above requires a minor release before publishing these incompatible changes.
-These notes describe migration toward `0.4.0`; they do not announce that release.
 
 Existing methods and feature names remain available.
 Module extractions preserve their public import paths.

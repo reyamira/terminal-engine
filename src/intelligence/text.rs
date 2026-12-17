@@ -18,16 +18,18 @@ pub(super) fn set_text(
 /// Bound display-only text and remove controls and invisible formatting,
 /// including bidi overrides/isolates. Never use display strings as identity keys.
 pub fn display_text(bytes: &[u8]) -> String {
-    let decoded = String::from_utf8_lossy(bytes);
-    let mut text = String::with_capacity(decoded.len().min(DISPLAY_BYTES));
-    for character in decoded.chars() {
-        if !display_character(character) {
-            continue;
+    let mut text = String::with_capacity(bytes.len().min(DISPLAY_BYTES));
+    for chunk in bytes.utf8_chunks() {
+        let replacement = (!chunk.invalid().is_empty()).then_some('\u{fffd}');
+        for character in chunk.valid().chars().chain(replacement) {
+            if !display_character(character) {
+                continue;
+            }
+            if text.len() + character.len_utf8() > DISPLAY_BYTES {
+                return text;
+            }
+            text.push(character);
         }
-        if text.len() + character.len_utf8() > DISPLAY_BYTES {
-            break;
-        }
-        text.push(character);
     }
     text
 }

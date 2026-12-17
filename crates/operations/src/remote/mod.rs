@@ -30,7 +30,9 @@ impl RemoteOperations {
         permissions: Permissions,
     ) -> Result<Self, Failure> {
         RemoteContract::try_registry().map_err(|error| Failure::from(error.clone()))?;
-        let client = Client::connect(network, address).await.map_err(failure)?;
+        let client = Client::connect(network, address)
+            .await
+            .map_err(Failure::from)?;
         Ok(Self::from_client(client, permissions))
     }
 
@@ -174,7 +176,7 @@ impl RemoteOperations {
         };
         let response = tokio::select! {
             biased;
-            result = self.client.call(request) => result.map_err(failure)?,
+            result = self.client.call(request) => result.map_err(Failure::from)?,
             _ = cancellation.cancelled() => {
                 // Dropping the core call closes an uncertain ordered stream. Never replay input.
                 return Err(if mutation {
@@ -206,20 +208,6 @@ fn cursor(value: contract::Cursor) -> Result<Cursor, Failure> {
 fn input_id(value: &str) -> Result<terminal_engine_remote::Uuid, Failure> {
     terminal_engine_remote::Uuid::parse_str(value)
         .map_err(|error| Failure::new("invalid_arguments", error))
-}
-
-fn failure(error: terminal_engine_remote::Error) -> Failure {
-    use terminal_engine_remote::Error;
-    let code = match &error {
-        Error::Denied => "permission_denied",
-        Error::Invalid(_) => "invalid_arguments",
-        Error::Disconnected(_) => "disconnected",
-        Error::Uncertain(_) => "uncertain",
-        Error::Busy => "busy",
-        Error::Io(_) => "io_error",
-        Error::Remote(_) => "remote_error",
-    };
-    Failure::new(code, error)
 }
 
 #[cfg(test)]

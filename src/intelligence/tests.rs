@@ -132,6 +132,15 @@ fn display_text_removes_bidi_controls_and_is_utf8_bounded() {
         "abc"
     );
     assert_eq!(display_text(b"\xffx"), "\u{fffd}x");
+    assert_eq!(display_text(b"a\xe2\x82\xff\nb"), "a\u{fffd}\u{fffd}b");
+    let invalid = vec![0xff; DISPLAY_BYTES * 4];
+    let bounded_invalid = display_text(&invalid);
+    assert_eq!(bounded_invalid.len(), DISPLAY_BYTES / 3 * 3);
+    assert!(
+        bounded_invalid
+            .chars()
+            .all(|character| character == '\u{fffd}')
+    );
     let bounded = display_text("€".repeat(DISPLAY_BYTES).as_bytes());
     assert!(bounded.len() <= DISPLAY_BYTES);
     assert!(bounded.chars().all(|character| character == '€'));

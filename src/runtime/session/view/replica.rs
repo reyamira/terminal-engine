@@ -4,8 +4,8 @@ use super::{
 };
 use crate::{
     Result,
-    model::{CursorDefaults, Theme},
-    session::{Session, dimensions, inspection::apply_cursor_defaults, resources},
+    model::{CursorDefaults, Theme, dimensions},
+    session::{Session, inspection::apply_cursor_defaults, resources},
     vt,
 };
 use libghostty_vt::{

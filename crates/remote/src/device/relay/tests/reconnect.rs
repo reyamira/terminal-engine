@@ -6,11 +6,7 @@ use crate::{
 use std::{process::Command, time::Duration};
 
 async fn relay_endpoint(key: u8, url: &crate::RelayUrl) -> iroh::Endpoint {
-    let roots = rustls_pemfile::certs(&mut Cursor::new(format!(
-        "{CERTIFICATE}{OTHER_CERTIFICATE}"
-    )))
-    .collect::<std::io::Result<Vec<_>>>()
-    .unwrap();
+    let roots = test_roots();
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(crate::SecretKey::from_bytes(&[key; 32]))
         .alpns(vec![

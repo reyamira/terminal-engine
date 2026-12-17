@@ -1,9 +1,9 @@
-use super::{CheckedWriter, Session, launch::Backend, validate_size};
+use super::{CheckedWriter, Session, launch::Backend};
 #[cfg(feature = "pty")]
 use crate::pty;
 use crate::{
     CursorDefaults, GestureOptions, KeyboardOptions, Result, SessionId, SessionMode,
-    SessionOptions, transport::Outbound, vt,
+    SessionOptions, transport::Outbound, validate_size, vt,
 };
 use libghostty_vt::{
     Terminal,

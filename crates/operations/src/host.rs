@@ -129,7 +129,7 @@ impl TerminalOperations {
                 };
                 let id = scheduler
                     .spawn_command(options, command)
-                    .map_err(engine_error)?;
+                    .map_err(Failure::from)?;
                 self.latest = Some(id);
                 encode(capture(scheduler, id)?)?
             }
@@ -150,7 +150,7 @@ impl TerminalOperations {
                     request.condition,
                     Duration::from_millis(request.timeout_ms),
                 )
-                .map_err(wait_error)?
+                .map_err(Failure::from)?
                 .with_synchronization_timeout(Duration::from_millis(
                     request.synchronization_timeout_ms,
                 ));
@@ -181,8 +181,8 @@ impl TerminalOperations {
                     Ok(receipt) => (receipt, None),
                     // An attached host write can fail after delivering a prefix.
                     // It has no owned PTY receipt and must never suggest a retry.
-                    Err(error) if attempted && !owned => (None, Some(wait_error(error))),
-                    Err(error) => return Err(wait_error(error)),
+                    Err(error) if attempted && !owned => (None, Some(Failure::from(error))),
+                    Err(error) => return Err(Failure::from(error)),
                 };
                 encode(sent(scheduler, id, receipt, failure))?
             }
@@ -193,7 +193,7 @@ impl TerminalOperations {
                 encode(
                     session
                         .input_delivery(request.receipt)
-                        .map_err(engine_error)?,
+                        .map_err(Failure::from)?,
                 )?
             }
             TerminalRequest::Wait { request } => {
@@ -205,7 +205,7 @@ impl TerminalOperations {
                     request.condition,
                     Duration::from_millis(request.timeout_ms),
                 )
-                .map_err(wait_error)?;
+                .map_err(Failure::from)?;
                 return Ok(Operation::Pending(PendingOperation {
                     task: Task::Wait(wait),
                     _permit: permit,
@@ -216,7 +216,7 @@ impl TerminalOperations {
                 let permit = self.reserve_pending()?;
                 let mut sequence =
                     Sequence::new(scheduler, id, Duration::from_millis(request.timeout_ms))
-                        .map_err(wait_error)?;
+                        .map_err(Failure::from)?;
                 if let Some(guard) = request.guard {
                     sequence = sequence.with_guard(guard);
                 }
@@ -241,8 +241,8 @@ impl TerminalOperations {
             TerminalRequest::Workflow { request } => {
                 let spec = request.into_spec()?;
                 let permit = self.reserve_pending()?;
-                let workflow = automation::workflow::Workflow::new(scheduler, spec)
-                    .map_err(crate::workflow::error)?;
+                let workflow =
+                    automation::workflow::Workflow::new(scheduler, spec).map_err(Failure::from)?;
                 return Ok(Operation::Pending(PendingOperation {
                     task: Task::Workflow(workflow),
                     _permit: permit,
@@ -262,7 +262,7 @@ impl TerminalOperations {
                     })
                     .ok_or_else(missing)?
                     .1
-                    .map_err(engine_error)?;
+                    .map_err(Failure::from)?;
                 encode(capture(scheduler, id)?)?
             }
             TerminalRequest::Terminate { request } => {
@@ -323,31 +323,13 @@ impl TerminalOperations {
 fn missing() -> Failure {
     Failure::new("missing_session", "The session does not exist.")
 }
-fn engine_error(error: terminal_engine::Error) -> Failure {
-    use terminal_engine::ErrorKind;
-    let code = match error.kind() {
-        ErrorKind::State => "invalid_state",
-        ErrorKind::InvalidInput => "invalid_input",
-        ErrorKind::InvalidData => "invalid_data",
-        ErrorKind::LimitExceeded => "limit_exceeded",
-        ErrorKind::Unsupported => "unsupported",
-        ErrorKind::Rejected => "rejected",
-        ErrorKind::Io(std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected) => {
-            "input_closed"
-        }
-        ErrorKind::Io(_) => "io",
-        ErrorKind::Native => "native",
-        _ => "engine",
-    };
-    Failure::new(code, error)
-}
 fn encode(value: impl serde::Serialize) -> Result<Value, Failure> {
     serde_json::to_value(value).map_err(|error| Failure::new("invalid_data", error))
 }
 fn capture(scheduler: &Scheduler, id: SessionId) -> Result<Snapshot, Failure> {
     automation::Observation::capture(scheduler.session(id).ok_or_else(missing)?)
         .map(Snapshot::from)
-        .map_err(wait_error)
+        .map_err(Failure::from)
 }
 
 fn sent(
@@ -360,7 +342,7 @@ fn sent(
         let result = scheduler
             .session(id)
             .ok_or_else(missing)
-            .and_then(|session| session.input_delivery(receipt).map_err(engine_error));
+            .and_then(|session| session.input_delivery(receipt).map_err(Failure::from));
         match result {
             Ok(delivery) => Some(delivery),
             Err(error) => {
@@ -382,22 +364,4 @@ fn sent(
         snapshot,
         failure,
     }
-}
-fn wait_error(error: automation::Error) -> Failure {
-    let code = match &error {
-        automation::Error::Cancelled => "cancelled",
-        automation::Error::TimedOut => "timed_out",
-        automation::Error::MissingSession(_) => "missing_session",
-        automation::Error::EventGap { .. } => "event_gap",
-        automation::Error::SignalGap { .. } => "signal_gap",
-        automation::Error::StaleRevision { .. } => "stale_revision",
-        automation::Error::PendingOutput => "pending_output",
-        automation::Error::AlreadyCompleted => "already_completed",
-        automation::Error::DeadlineOverflow => "deadline_overflow",
-        automation::Error::InputExceedsBudget { .. } => "input_exceeds_budget",
-        automation::Error::Session(error) | automation::Error::Driver(error) => {
-            return engine_error(error.clone());
-        }
-    };
-    Failure::new(code, error)
 }

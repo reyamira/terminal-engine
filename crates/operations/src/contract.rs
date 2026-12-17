@@ -1,4 +1,4 @@
-use opcon::{ContractError, Exposure, Surface};
+use opcon::{Exposure, Surface};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,39 +7,10 @@ pub use terminal_engine::{
     automation::{Condition, RevisionGuard},
 };
 
+mod failure;
 mod observation;
+pub use failure::Failure;
 pub use observation::{SessionSnapshot, Snapshot};
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct Failure {
-    pub code: String,
-    pub message: String,
-}
-
-impl Failure {
-    pub(crate) fn new(code: &str, message: impl ToString) -> Self {
-        Self {
-            code: code.into(),
-            message: message.to_string(),
-        }
-    }
-}
-
-impl From<ContractError> for Failure {
-    fn from(error: ContractError) -> Self {
-        Self {
-            code: error.code,
-            message: error.message,
-        }
-    }
-}
-
-impl std::fmt::Display for Failure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}: {}", self.code, self.message)
-    }
-}
-impl std::error::Error for Failure {}
 
 pub(crate) fn latest() -> String {
     "latest".into()

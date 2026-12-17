@@ -1,9 +1,9 @@
 //! Private TLS relay with an explicit, handshake-authenticated endpoint allowlist.
 //! This is independent of device pairing: relay admission never grants engine access.
 
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
     collections::BTreeSet,
-    io::Cursor,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -101,12 +101,14 @@ impl Config {
         let key = read_bounded(&directory.join(&self.private_key), true)
             .await
             .map_err(|err| Error::Invalid(format!("relay private key file: {err}")))?;
-        let certificates = rustls_pemfile::certs(&mut Cursor::new(cert))
-            .collect::<std::io::Result<Vec<_>>>()
+        let certificates = CertificateDer::pem_slice_iter(&cert)
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|_| {
                 Error::Invalid("relay certificate file must contain PEM certificates".into())
             })?;
-        let private_key = rustls_pemfile::private_key(&mut Cursor::new(key))
+        let private_key = PrivateKeyDer::pem_slice_iter(&key)
+            .next()
+            .transpose()
             .map_err(|_| {
                 Error::Invalid("relay private key file must contain a PEM private key".into())
             })?

@@ -50,11 +50,11 @@ pub fn to_reader<R: Read>(r: &mut R) -> ffi::Reader {
 
         match r.read(buf) {
             // SAFETY: libghostty supplies a writable out parameter.
-            Ok(len) => unsafe {
+            Ok(len) if len <= capacity => unsafe {
                 *out_read = len;
                 true
             },
-            Err(_) => false,
+            Ok(_) | Err(_) => false,
         }
     }
 
@@ -108,5 +108,35 @@ mod miri_soundness {
             // happen on every callback, not just on the first read.
             storage.write([0xa5; 9]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_rejects_counts_beyond_native_storage() {
+        struct InvalidReader;
+        impl Read for InvalidReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Ok(usize::MAX)
+            }
+        }
+
+        let mut reader = InvalidReader;
+        let callback = to_reader(&mut reader);
+        let mut storage = [0u8; 8];
+        let mut count = 0;
+        // SAFETY: Storage, output and reader remain live for the synchronous call.
+        assert!(!unsafe {
+            callback.read.unwrap()(
+                callback.userdata,
+                storage.as_mut_ptr(),
+                storage.len(),
+                &mut count,
+            )
+        });
+        assert_eq!(count, 0);
     }
 }

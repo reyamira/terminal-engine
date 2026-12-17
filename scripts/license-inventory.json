@@ -1907,13 +1907,6 @@
     ],
     [
       "lru",
-      "0.16.4",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39",
-      "MIT"
-    ],
-    [
-      "lru",
       "0.18.5",
       "registry+https://github.com/rust-lang/crates.io-index",
       "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5",
@@ -2925,13 +2918,6 @@
       "0.8.5",
       "registry+https://github.com/rust-lang/crates.io-index",
       "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4",
-      "Apache-2.0 OR ISC OR MIT"
-    ],
-    [
-      "rustls-pemfile",
-      "2.2.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50",
       "Apache-2.0 OR ISC OR MIT"
     ],
     [

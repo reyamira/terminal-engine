@@ -36,6 +36,12 @@ pub(crate) enum Open {
         attachment: Uuid,
         since: Option<crate::collaboration::Cursor>,
     },
+    AttachControlled {
+        session: SessionId,
+        peer: EndpointId,
+        access: Access,
+        expires: Option<u64>,
+    },
 }
 
 impl Runtime {
@@ -196,6 +202,10 @@ async fn handle(
     let opening = timeout(DEADLINE, network::receive::<Open>(&mut wire))
         .await
         .map_err(|_| Error::Busy)??;
+    let expires = match &opening {
+        Open::AttachControlled { expires, .. } => *expires,
+        _ => None,
+    };
     match opening {
         Open::CollaborationWatch { attachment, since } => {
             let result = tokio::select! {
@@ -242,6 +252,12 @@ async fn handle(
             session,
             peer,
             access,
+        }
+        | Open::AttachControlled {
+            session,
+            peer,
+            access,
+            ..
         } => {
             if !sessions.contains(&session) {
                 return Err(Error::Denied);
@@ -250,7 +266,16 @@ async fn handle(
             let id = Uuid::new_v4();
             let run = async {
                 let attached = host
-                    .call(id, peer, access, Request::Attach { session })
+                    .call(
+                        id,
+                        peer,
+                        access,
+                        Request::AttachControlled {
+                            session,
+                            write: access.write,
+                            expires,
+                        },
+                    )
                     .await
                     .is_ok();
                 network::send(&mut wire, &attached.then_some(id)).await?;
@@ -260,6 +285,7 @@ async fn handle(
                 while let Some(request) = network::receive::<Option<Request>>(&mut wire).await? {
                     if request.is_independent()
                         || matches!(request, Request::Attach { .. } | Request::List)
+                        || matches!(request, Request::AttachControlled { session: next, .. } if next != session)
                     {
                         return Err(Error::Denied);
                     }

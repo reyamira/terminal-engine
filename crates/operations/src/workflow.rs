@@ -4,7 +4,7 @@ use crate::contract::Failure;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use terminal_engine::automation::workflow::{self, WorkflowError, WorkflowErrorCode, WorkflowSpec};
+use terminal_engine::automation::workflow::{self, WorkflowSpec};
 pub use terminal_engine::automation::workflow::{WorkflowAction, WorkflowOutput, WorkflowStep};
 
 fn concurrency() -> usize {
@@ -72,26 +72,6 @@ impl Request {
             max_output_bytes: self.max_output_bytes,
         })
     }
-}
-
-pub(crate) fn error(error: WorkflowError) -> Failure {
-    let code = match error.code {
-        WorkflowErrorCode::InvalidSpec => "invalid_workflow",
-        WorkflowErrorCode::MissingSession => "missing_session",
-        WorkflowErrorCode::Cancelled => "cancelled",
-        WorkflowErrorCode::TimedOut => "timeout",
-        WorkflowErrorCode::AlreadyCompleted => "already_completed",
-        WorkflowErrorCode::DeadlineOverflow => "invalid_timeout",
-        WorkflowErrorCode::Session => "session_error",
-        WorkflowErrorCode::StaleRevision => "stale_revision",
-        WorkflowErrorCode::SignalGap => "signal_gap",
-        WorkflowErrorCode::EventGap => "event_gap",
-        WorkflowErrorCode::Driver => "driver_error",
-        WorkflowErrorCode::OutputLimit => "output_limit",
-        WorkflowErrorCode::DependencyFailed => "dependency_failed",
-        WorkflowErrorCode::BranchNotSelected => "branch_not_selected",
-    };
-    Failure::new(code, error)
 }
 
 #[cfg(test)]

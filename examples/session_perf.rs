@@ -65,7 +65,20 @@ fn main() -> terminal_engine::Result<()> {
                 .map(|_| session.view())
                 .collect::<Result<Vec<_>>>()?;
             let path = directory.path().join(format!("cycle-{cycle}.journal"));
-            session.start_durable_recording(&path, recording::JournalOptions::default())?;
+            let durable_start = Instant::now();
+            // Admit the complete bounded burst plus its stop frame. The default
+            // 128-frame queue measures disk backpressure instead at larger sizes.
+            session.start_durable_recording(
+                &path,
+                recording::JournalOptions {
+                    max_pending_frames: lines + 1,
+                    ..Default::default()
+                },
+            )?;
+            metrics.duration(
+                &format!("{prefix}_durable_start_us"),
+                durable_start.elapsed(),
+            );
             let feed = Instant::now();
             for _ in 0..lines {
                 session.feed(block)?;
@@ -83,7 +96,9 @@ fn main() -> terminal_engine::Result<()> {
             search_samples.push(search.elapsed());
             assert_eq!(found.total_matches, lines);
             metrics.number("search_matches", found.total_matches as f64);
+            let durable_stop = Instant::now();
             session.stop_stream()?;
+            metrics.duration(&format!("{prefix}_durable_stop_us"), durable_stop.elapsed());
             let encoded = std::fs::read(&path)?;
             metrics.number("journal_bytes", encoded.len() as f64);
             metrics.resources(&format!("{prefix}_loaded"), Resources::read()?);

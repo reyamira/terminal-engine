@@ -1,6 +1,6 @@
 //! Pending operation polling, cancellation, and result evidence.
 
-use super::{PendingPermit, capture, encode, wait_error};
+use super::{PendingPermit, capture, encode};
 use crate::contract::{self, Failure, Snapshot, TerminalContract};
 use serde_json::Value;
 use std::time::Instant;
@@ -56,7 +56,10 @@ impl PendingOperation {
         updates: &[SessionUpdate],
     ) -> Result<OperationPoll, Failure> {
         match &mut self.task {
-            Task::Wait(wait) => match wait.poll_updates(scheduler, updates).map_err(wait_error)? {
+            Task::Wait(wait) => match wait
+                .poll_updates(scheduler, updates)
+                .map_err(Failure::from)?
+            {
                 automation::Poll::Pending { deadline } => Ok(OperationPoll::Pending { deadline }),
                 automation::Poll::Matched(observation) => Ok(OperationPoll::Complete(encode(
                     Snapshot::from(observation),
@@ -71,7 +74,7 @@ impl PendingOperation {
                     Ok(automation::Poll::Matched(observation)) => {
                         (Some(Snapshot::from(observation)), None)
                     }
-                    Err(error) => (None, Some(wait_error(error))),
+                    Err(error) => (None, Some(Failure::from(error))),
                 };
                 let snapshot = observation.or_else(|| match capture(scheduler, *id) {
                     Ok(snapshot) => Some(snapshot),
@@ -89,7 +92,7 @@ impl PendingOperation {
             Task::Capture(capture) => {
                 match capture
                     .poll_updates(scheduler, updates)
-                    .map_err(wait_error)?
+                    .map_err(Failure::from)?
                 {
                     automation::CapturePoll::Pending { deadline } => {
                         Ok(OperationPoll::Pending { deadline })
@@ -105,7 +108,7 @@ impl PendingOperation {
             }
             Task::Workflow(workflow) => match workflow
                 .poll_updates(scheduler, updates)
-                .map_err(crate::workflow::error)?
+                .map_err(Failure::from)?
             {
                 automation::workflow::WorkflowPoll::Pending { deadline } => {
                     Ok(OperationPoll::Pending { deadline })

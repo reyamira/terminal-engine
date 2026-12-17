@@ -89,7 +89,10 @@ impl Limits {
 
 /// Polls once per readiness event with one absolute deadline, including EINTR.
 pub fn wait_readable(fd: BorrowedFd<'_>, timeout: Duration) -> Result<()> {
-    wait(fd, PollFlags::IN, Instant::now() + timeout)
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or("transport deadline exceeds the clock range")?;
+    wait(fd, PollFlags::IN, deadline)
 }
 fn wait(fd: BorrowedFd<'_>, events: PollFlags, deadline: Instant) -> Result<()> {
     loop {
@@ -509,5 +512,11 @@ mod tests {
         let start = Instant::now();
         assert!(receiver.receive().is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn unrepresentable_read_deadline_is_an_error() {
+        let (channel, _peer) = pair();
+        assert!(wait_readable(channel.fd(), Duration::MAX).is_err());
     }
 }

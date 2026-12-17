@@ -36,7 +36,7 @@ required-features = ["tailnet"]
 [features]
 device = ["dep:irpc", "dep:iroh-tickets", "iroh/metrics"]
 discovery = ["device", "dep:iroh-mdns-address-lookup"]
-relay-server = ["device", "dep:iroh-relay", "dep:rustls", "dep:rustls-pemfile"]
+relay-server = ["device", "dep:iroh-relay", "dep:rustls"]
 tailnet = ["device", "dep:time", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
 directory = ["device", "dep:iroh-docs", "dep:iroh-blobs", "dep:redb"]
 blobs = ["dep:iroh-blobs", "dep:bao-tree"]
@@ -58,7 +58,6 @@ hyper = { version = "1", features = ["client", "http1"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 http-body-util = { version = "0.1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-rustls-pemfile = { version = "2", optional = true }
 time = { version = "0.3", features = ["parsing"], optional = true }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "net", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }

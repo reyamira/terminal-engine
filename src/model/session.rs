@@ -3,6 +3,40 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
+pub(crate) fn dimensions(columns: u32, rows: u32) -> crate::Result<(u16, u16)> {
+    let columns = u16::try_from(columns)
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or_else(|| crate::Error::invalid("columns must be from 1 through 65535"))?;
+    let rows = u16::try_from(rows)
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or_else(|| crate::Error::invalid("rows must be from 1 through 65535"))?;
+    Ok((columns, rows))
+}
+
+/// Validate native grid coordinates and the PTY's positive u16 pixel dimensions.
+pub fn validate_size(
+    columns: u32,
+    rows: u32,
+    cell_width: u32,
+    cell_height: u32,
+) -> crate::Result<()> {
+    dimensions(columns, rows)?;
+    for (cells, metric) in [(columns, cell_width), (rows, cell_height)] {
+        if metric == 0
+            || cells
+                .checked_mul(metric)
+                .is_none_or(|pixels| pixels > u32::from(u16::MAX))
+        {
+            return Err(crate::Error::invalid(
+                "cell metrics must be positive and total pixel dimensions at most 65535",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Fresh identity for this incarnation, unrelated to a PID, title, or OSC claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -191,4 +225,35 @@ pub struct EventBatch {
     pub next_sequence: u64,
     pub oldest_sequence: u64,
     pub gap: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_size;
+
+    #[test]
+    fn size_validation_preserves_native_and_transport_bounds() {
+        validate_size(65535, 1, 1, 65535).unwrap();
+        validate_size(1, 65535, 65535, 1).unwrap();
+        for (columns, rows, cell_width, cell_height) in [
+            (0, 1, 1, 1),
+            (1, 0, 1, 1),
+            (65536, 1, 1, 1),
+            (1, 65536, 1, 1),
+            (1, 1, 0, 1),
+            (1, 1, 1, 0),
+            (2, 1, 32768, 1),
+            (1, 2, 1, 32768),
+            (65535, 1, u32::MAX, 1),
+            (1, 65535, 1, u32::MAX),
+        ] {
+            assert_eq!(
+                validate_size(columns, rows, cell_width, cell_height)
+                    .unwrap_err()
+                    .kind(),
+                crate::ErrorKind::InvalidInput,
+                "geometry: {columns}x{rows}, cell: {cell_width}x{cell_height}",
+            );
+        }
+    }
 }
