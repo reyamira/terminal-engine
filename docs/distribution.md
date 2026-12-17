@@ -31,7 +31,7 @@ PTY exercise. They test engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
-All eight workspace packages target `0.2.0`, with exact local dependency versions.
+All eight workspace packages target `0.2.1`, with exact local dependency versions.
 Seven packages support registry publication. The UniFFI host is not a registry crate.
 
 For a local Python wheel, install `build`, `setuptools>=77` and `wheel>=0.45`
@@ -62,7 +62,7 @@ Use a minor version bump for incompatible changes before version `1.0`.
 Run the feature-matrix and compatibility gate against the previous registry release:
 
 ```sh
-bash scripts/check-release.sh 0.1.3
+bash scripts/check-release.sh 0.2.0
 ```
 
 The compatibility gate includes `terminal-engine-remote` starting with the `0.1.3` baseline.
@@ -73,7 +73,7 @@ handshakes before attachment. New readers still accept version 1 checkpoint cont
 The gate uses `cargo-hack`, `cargo-semver-checks` and `cargo-public-api`
 with a nightly Rust toolchain. Compare against a published version, not a Git ref.
 Review each package's additions, removals and signature changes under
-`$CARGO_TARGET_DIR/api-diff/0.1.3/` (default `target/graphics/api-diff/0.1.3/`).
+`$CARGO_TARGET_DIR/api-diff/0.2.0/` (default `target/graphics/api-diff/0.2.0/`).
 The reports show changes even when the version bump permits breaking changes
 and the semver checker skips compatibility lints. They compare the combined
 feature surface, not availability under individual Cargo features.

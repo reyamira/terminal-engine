@@ -3,7 +3,7 @@ Revision: 7f43114dd17bfe15916127d4132ae3b981f3d5b3
 Upstream license: MIT OR Apache-2.0 OR Zlib.
 The original license files and copyright notices remain unchanged.
 
-This derivative uses package terminal-engine-glyphon version 0.2.0.
+This derivative uses package terminal-engine-glyphon version 0.2.1.
 Its library name remains glyphon. It is not an official upstream release.
 
 Local changes:

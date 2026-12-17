@@ -6,7 +6,7 @@ License: MIT OR Apache-2.0; original MIT notice preserved as LICENSE.
 Apache-2.0 terms are included as LICENSE-APACHE.
 
 Local delta:
-- Local packages use terminal-engine-vt and terminal-engine-vt-sys version 0.2.0.
+- Local packages use terminal-engine-vt and terminal-engine-vt-sys version 0.2.1.
   Registry dependencies require these exact derivative versions.
 - Rust FFI declarations and target layouts were regenerated from the VT 1.1.0 headers.
 - Cargo manifests use an exact local sys dependency; upstream attribution remains here.
@@ -38,6 +38,7 @@ The native build changes only its verified, private staged source tree:
 - The native VT root imports the renderer bridge, so both share module instances.
 - Glad's context starts and resets to zero, so external EGL proc loading cannot
   make teardown call dlclose on an uninitialized loader handle.
+- OpenGL pipeline teardown also deletes the vertex array and framebuffer.
 - The C RenderState coordinator preserves lazy agent dirty flags and records
   generations only for newly captured native row, cursor, color and image changes.
 - GPU updates borrow that canonical native snapshot, compare independent seen

@@ -36,7 +36,7 @@ def main():
     (args.destination / "pyproject.toml").write_text(
         '[build-system]\nrequires = ["setuptools>=77", "wheel>=0.45"]\n'
         'build-backend = "setuptools.build_meta"\n\n'
-        '[project]\nname = "terminal-engine-bindings"\nversion = "0.2.0"\n'
+        '[project]\nname = "terminal-engine-bindings"\nversion = "0.2.1"\n'
         'description = "Native local and remote terminal-engine Python bindings"\n'
         'requires-python = ">=3.10"\nlicense = "MIT OR Apache-2.0"\n'
         'license-files = ["LICENSE-MIT", "LICENSE-APACHE", "notices/*"]\n\n'

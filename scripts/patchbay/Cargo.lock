@@ -3687,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "asciicast-rs",
  "base64 0.22.1",
@@ -3722,7 +3722,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-remote"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3745,7 +3745,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bitflags",
  "int-enum",
@@ -3755,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt-sys"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "sha2 0.10.9",
 ]

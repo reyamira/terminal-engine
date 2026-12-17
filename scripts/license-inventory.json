@@ -3510,56 +3510,56 @@
     ],
     [
       "terminal-engine",
-      "0.2.0",
+      "0.2.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-bindings",
-      "0.2.0",
+      "0.2.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-glyphon",
-      "0.2.0",
+      "0.2.1",
       null,
       null,
       "MIT OR Apache-2.0 OR Zlib"
     ],
     [
       "terminal-engine-operations",
-      "0.2.0",
+      "0.2.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-remote",
-      "0.2.0",
+      "0.2.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-render-interop",
-      "0.2.0",
+      "0.2.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-vt",
-      "0.2.0",
+      "0.2.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-vt-sys",
-      "0.2.0",
+      "0.2.1",
       null,
       null,
       "MIT OR Apache-2.0"
@@ -4699,10 +4699,10 @@
     "crates/bindings/LICENSE-MIT": "5aee8c8a645b8d451f11826190572553465c20fe5e756c31dba07594c659daa8",
     "crates/native/libghostty-vt/LICENSE": "64afe9aa17b5a1bf58375ea0e1bcfef3503b2ef85c1cfae7e00c3f7555f29137",
     "crates/native/libghostty-vt/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
-    "crates/native/libghostty-vt/UPSTREAM": "2136b1eca26403da44bc8ee9ec69de8c4616ceae93da2957d8b71973072ac757",
+    "crates/native/libghostty-vt/UPSTREAM": "6808a18249470ca07d74b047e2a21b5b6269403066ea4af63228b56d826f6102",
     "crates/native/libghostty-vt-sys/LICENSE": "64afe9aa17b5a1bf58375ea0e1bcfef3503b2ef85c1cfae7e00c3f7555f29137",
     "crates/native/libghostty-vt-sys/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
-    "crates/native/libghostty-vt-sys/UPSTREAM": "53db271fcbcaebb0c8f4f4b86c033d782414da5223c50cd6a15dd7afff944f8e",
+    "crates/native/libghostty-vt-sys/UPSTREAM": "2d1db550e5e085b26047a431d4c98fb43c6107843677a275a6190c26ed926ef4",
     "crates/native/libghostty-vt-sys/licenses/ARO-MIT": "0dd70fe17c4cffeba2c47f45af831acf5b83a063d2f561e4495740c162b663ac",
     "crates/native/libghostty-vt-sys/licenses/ARO-UNICODE": "361d7912957842f2ce61c774b14afba41ae91df84882982e6f7e749e01c07c91",
     "crates/native/libghostty-vt-sys/licenses/CC0-1.0": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
@@ -4738,7 +4738,7 @@
     "crates/vendor/glyphon/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
     "crates/vendor/glyphon/LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
     "crates/vendor/glyphon/LICENSE-ZLIB": "b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a",
-    "crates/vendor/glyphon/UPSTREAM": "b63d23a50643431736eeda0ed166e4531bcdbb52e3cef1285017c50ee21ef364",
+    "crates/vendor/glyphon/UPSTREAM": "e7d32f8581dabd08e7cbe8f0d4332207be1d9e5347468a0a3182109dc5600527",
     "resources/ghostty/NOTICE-dependencies.txt": "a5a5be9dce2bef159c0ac930afc4b2fa7071c64300d1c401b2285b238b7475e4",
     "resources/ghostty/NOTICE.txt": "b9f18fe1086dc633286930ab78c6b142e005081873687be39f76c79964924e43",
     "resources/ghostty/licenses/GHOSTTY-MIT.txt": "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1",
