@@ -35,9 +35,9 @@ fn memory_accounts_both_screens_and_does_not_double_count_compression() {
 }
 
 #[test]
-fn attached_views_account_frames_and_release_native_storage_after_drop() {
+fn views_count_shared_frames_once_and_release_independent_frames_on_drop() {
     let mut session = Session::replay(SessionOptions {
-        columns: 12,
+        columns: 80,
         rows: 2,
         ..Default::default()
     })
@@ -45,14 +45,15 @@ fn attached_views_account_frames_and_release_native_storage_after_drop() {
     session.feed(b"first\r\nsecond\r\nthird").unwrap();
     let mut first = session.view().unwrap();
     let mut second = session.view().unwrap();
-    first.frame().unwrap();
+    let before = session.memory_usage().unwrap().views;
+    let shared_bytes = frame_capacity_bytes(first.frame().unwrap());
     second.frame().unwrap();
     let both = session.memory_usage().unwrap();
     assert_eq!(both.views.count, 2);
     assert!(both.views.native_page_resident_bytes > 0);
-    let first_frame_bytes = frame_capacity_bytes(first.frame().unwrap());
-    let second_frame_bytes = frame_capacity_bytes(second.frame().unwrap());
-    assert!(both.views.accounted_rust_capacity_bytes >= first_frame_bytes + second_frame_bytes);
+    // Allow for capture metadata, but not a second copy of the frame.
+    let added = both.views.accounted_rust_capacity_bytes - before.accounted_rust_capacity_bytes;
+    assert!((shared_bytes..2 * shared_bytes).contains(&added));
     assert_eq!(
         both.native_page_resident_bytes(),
         both.primary.page_resident_bytes
@@ -61,8 +62,11 @@ fn attached_views_account_frames_and_release_native_storage_after_drop() {
     );
 
     second.scroll(crate::ScrollNavigation::Top).unwrap();
-    second.frame().unwrap();
+    let independent_bytes = frame_capacity_bytes(second.frame().unwrap());
     let detached = session.memory_usage().unwrap();
+    let added =
+        detached.views.accounted_rust_capacity_bytes - both.views.accounted_rust_capacity_bytes;
+    assert!((independent_bytes..2 * independent_bytes).contains(&added));
     assert!(detached.views.native_page_resident_bytes > both.views.native_page_resident_bytes);
     drop(second);
     let one = session.memory_usage().unwrap();
@@ -73,14 +77,17 @@ fn attached_views_account_frames_and_release_native_storage_after_drop() {
     );
     assert!(
         detached.views.accounted_rust_capacity_bytes
-            >= one.views.accounted_rust_capacity_bytes + second_frame_bytes
+            >= one.views.accounted_rust_capacity_bytes + independent_bytes
     );
     drop(first);
     let none = session.memory_usage().unwrap();
     assert_eq!(none.views.count, 0);
     assert_eq!(none.views.native_page_resident_bytes, 0);
     assert_eq!(none.views.native_image_bytes, 0);
-    assert!(none.accounted_bytes() < one.accounted_bytes());
+    assert!(
+        one.views.accounted_rust_capacity_bytes
+            >= none.views.accounted_rust_capacity_bytes + shared_bytes
+    );
 }
 
 #[test]
