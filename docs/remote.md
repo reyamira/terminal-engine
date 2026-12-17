@@ -235,6 +235,45 @@ within its two-second observation window. Faster fallback does not promise faste
 direct recovery. These measurements do not include idle traffic byte counts.
 One fault per mode on one machine does not establish WAN recovery times.
 
+Add `--sustained` to keep input, output watches, and receipt checks active during
+the route change:
+
+```sh
+cargo run --release -p terminal-engine-remote --example remote_perf -- --quick --route-change --sustained
+```
+
+This mode uses the same private, loopback-only network namespace and local relay.
+It sends numbered 4 KiB frames at an offered rate of 200 frames per second.
+The producer submits each input once and waits for acceptance before submitting
+the next input. A concurrent consumer checks ordered output and each delivered
+receipt. A bounded queue holds up to 16 accepted frames while the consumer checks another.
+Transport stalls reduce the achieved rate; the experiment does not replay input.
+The non-quick workload uses 64 KiB frames at the same offered frame rate.
+
+The quick run checks four frames before blocking UDP, at least 33 frames while
+UDP remains blocked, and at least 33 frames after restoring UDP. It also observes
+direct recovery for up to two seconds. Frames count toward a phase only when
+their input submission starts in that phase. Each frame carries a sequence number
+and sequence-dependent payload. Receipt ranges must remain contiguous. The final
+sync must contain no extra output. Host writer authority, connection identity,
+and the pre-fault receipt must remain unchanged.
+
+A private-loopback sustained quick run measured:
+
+| Policy | Notification | Relay selected | First fault frame | Frames | Elapsed | Echo MiB/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| Normal | None | 6.005 s | 6.085 s | 70 | 6.426 s | 0.04 |
+| Normal | Explicit | 6.000 s | 6.080 s | 70 | 6.437 s | 0.04 |
+| Fast | None | 1.500 s | 1.580 s | 439 | 3.766 s | 0.46 |
+| Fast | Explicit | 1.501 s | 1.581 s | 438 | 3.776 s | 0.45 |
+
+All four cases passed ordered-byte, no-replay, delivered-receipt, connection,
+and host-writer checks. Normal mode selected direct paths about 113 ms after
+UDP restoration. Fast mode continued through the relay for the two-second
+recovery window. Frame counts differ because recovery observation keeps traffic
+active. Throughput includes the fault stall and is not a link-capacity comparison.
+These local results do not establish WAN behavior or measure idle traffic.
+
 For resumable exports in Rust, call `Client::artifact_export` on an attached
 session with history permission. Save the manifest. Call `download_artifact`
 with that manifest and a private read/write file opened without append mode. After

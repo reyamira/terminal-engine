@@ -298,3 +298,6 @@ async fn deadline<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
 fn disconnected(error: impl std::fmt::Display) -> Error {
     Error::Disconnected(error.to_string())
 }
+
+#[cfg(test)]
+mod tests;

@@ -334,6 +334,21 @@ impl Service {
     }
 
     async fn requests(&self, connection: &Connection, peer: EndpointId) {
+        self.requests_observed(
+            connection,
+            peer,
+            #[cfg(test)]
+            None,
+        )
+        .await;
+    }
+
+    async fn requests_observed(
+        &self,
+        connection: &Connection,
+        peer: EndpointId,
+        #[cfg(test)] waits: Option<tokio::sync::mpsc::Sender<Uuid>>,
+    ) {
         let mut requests = JoinSet::new();
         loop {
             tokio::select! {
@@ -341,11 +356,28 @@ impl Service {
                 stream = network::accept_stream_with_limit(connection, REQUEST_FRAME), if requests.len() < self.shared.policy.limits.streams_per_connection => {
                     let Ok(mut wire) = stream else { return; };
                     let service = self.clone();
+                    #[cfg(test)]
+                    let waits = waits.clone();
                     requests.spawn(async move {
                         let request = tokio::time::timeout(EXCHANGE, network::receive::<Request>(&mut wire)).await;
                         let Ok(Ok(request)) = request else { return; };
-                        let reply = match service.dispatch(peer, request).await {
-                            Ok(reply) => reply, Err(error) => Reply::Error(Fault::from_error(error)),
+                        #[cfg(test)]
+                        if let Request::Wait { id, .. } = &request {
+                            if let Some(waits) = waits {
+                                let _ = waits.try_send(*id);
+                            }
+                        }
+                        let result = match &request {
+                            Request::Wait { .. } => tokio::select! {
+                                biased;
+                                _ = wire.cancelled() => return,
+                                result = service.dispatch(peer, request) => result,
+                            },
+                            _ => service.dispatch(peer, request).await,
+                        };
+                        let reply = match result {
+                            Ok(reply) => reply,
+                            Err(error) => Reply::Error(Fault::from_error(error)),
                         };
                         let _ = tokio::time::timeout(EXCHANGE, network::send(&mut wire, &reply)).await;
                     });

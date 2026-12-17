@@ -299,6 +299,11 @@ impl Wire {
         }
     }
 
+    /// Observe peer cancellation without treating a request half-close as cancellation.
+    pub(crate) async fn cancelled(&self) {
+        let _ = self.send.get_ref().stopped().await;
+    }
+
     #[cfg(feature = "blobs")]
     pub(crate) fn blob_streams(&mut self) -> Result<(&mut SendStream, &mut RecvStream)> {
         // Both sides wait for the framed acknowledgement before switching.

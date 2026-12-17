@@ -53,7 +53,7 @@ async fn execution_group_keeps_host_order_and_isolates_errors() {
 
 #[tokio::test]
 async fn execution_group_cancellation_stops_active_and_queued_hosts() {
-    let mut first = Peer::start(&[("hold", operation("exec /bin/sleep 30"))]).await;
+    let mut first = Peer::start_bounded(&[("hold", operation("exec /bin/sleep 30"))], 1).await;
     let second = Peer::start(&[("echo", operation("printf unexpected"))]).await;
     let command = Command::new("hold", 1);
     let id = command.id;
@@ -78,9 +78,12 @@ async fn execution_group_cancellation_stops_active_and_queued_hosts() {
                 .unwrap()
         })
     };
-    assert_eq!(first.submissions.recv().await.unwrap(), id);
+    assert_eq!(first.waits.recv().await.unwrap(), id);
     cancel.cancel();
-    let reports = runner.await.unwrap();
+    let reports = tokio::time::timeout(Duration::from_secs(1), runner)
+        .await
+        .expect("group cancellation retained the only request slot")
+        .unwrap();
     assert!(matches!(
         &reports[0].commands[0].outcome,
         CommandOutcome::Stopped {

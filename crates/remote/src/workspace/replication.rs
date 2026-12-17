@@ -193,6 +193,7 @@ impl Store {
         common.check(self.limits)?;
         incoming.check(self.limits)?;
         if incoming == common {
+            self.storage.ensure_durable()?;
             return Ok(Reconcile::Unchanged);
         }
         let local = self.export_workspace(common.id)?;
@@ -201,6 +202,7 @@ impl Store {
             Err(conflicts) => return Ok(Reconcile::Conflicts(conflicts)),
         };
         if merged.as_ref() == &local {
+            self.storage.ensure_durable()?;
             return Ok(Reconcile::Unchanged);
         }
         let id = common.id;

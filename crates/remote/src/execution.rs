@@ -25,7 +25,8 @@ pub use service::{Server, Service};
 pub use transport::Client;
 
 /// Separate from terminal access: ordinary terminal endpoints never advertise it.
-pub const ALPN: &[u8] = b"terminal-engine/execution/1";
+/// Version 2 adds Interrupted results, which version 1 cannot decode.
+pub const ALPN: &[u8] = b"terminal-engine/execution/2";
 pub const ARTIFACT_CHUNK: usize = 64 * 1024;
 /// Maximum immutable artifact size accepted by the execution supervisor.
 pub const MAX_ARTIFACT_SIZE: u64 = 8 * 1024 * 1024;

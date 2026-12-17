@@ -1,6 +1,7 @@
 //! Local QUIC and a genuine raw echo PTY, in one client/host process.
 //! `--quick` reduces only the workload. `--route-change` adds an isolated Linux
 //! relay/UDP-blackhole experiment (requires `unshare`, `ip`, and `nft`).
+//! `--sustained` adds paced concurrent input, output, and receipt traffic to it.
 use std::{
     process::Command,
     time::{Duration, Instant},
@@ -14,6 +15,9 @@ use terminal_engine_remote::{
 #[cfg(target_os = "linux")]
 #[path = "remote_perf/routes.rs"]
 mod routes;
+#[cfg(target_os = "linux")]
+#[path = "remote_perf/traffic.rs"]
+mod traffic;
 
 type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 
@@ -28,12 +32,17 @@ struct Workload {
 fn main() -> Result<()> {
     let mut quick = false;
     let mut route_change = false;
+    let mut sustained = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--quick" => quick = true,
             "--route-change" => route_change = true,
+            "--sustained" => sustained = true,
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
+    }
+    if sustained && !route_change {
+        return Err("--sustained requires --route-change".into());
     }
     if route_change {
         #[cfg(target_os = "linux")]
@@ -63,8 +72,11 @@ fn main() -> Result<()> {
     runtime.block_on(async {
         #[cfg(target_os = "linux")]
         if route_change {
-            return tokio::time::timeout(Duration::from_secs(55), routes::measure(workload))
-                .await?;
+            return tokio::time::timeout(
+                Duration::from_secs(55),
+                routes::measure(workload, sustained),
+            )
+            .await?;
         }
         tokio::time::timeout(Duration::from_secs(20), measure(workload)).await?
     })

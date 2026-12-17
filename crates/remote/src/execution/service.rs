@@ -122,6 +122,10 @@ impl Server {
         for id in queued {
             state.cancel(id, Status::Cancelled, &shared.policy.limits);
         }
+        // Service handles and detached deadline tasks can outlive the owner.
+        // Release the exclusive journal lock before shutdown returns.
+        #[cfg(all(unix, feature = "delivery-store"))]
+        drop(state.journal.take());
     }
 }
 
@@ -202,6 +206,9 @@ impl Service {
     pub fn submit(&self, peer: EndpointId, command: Command) -> Result<Task> {
         self.authorized(peer)?;
         let mut state = self.shared.state.lock().unwrap();
+        if self.shared.stop.is_cancelled() {
+            return Err(Error::Denied);
+        }
         if let Some(error) = &state.journal_error {
             return Err(Error::Uncertain(error.clone()));
         }

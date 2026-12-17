@@ -105,7 +105,7 @@ impl Drop for Firewall {
     }
 }
 
-pub(super) async fn measure(workload: Workload) -> Result<()> {
+pub(super) async fn measure(workload: Workload, sustained: bool) -> Result<()> {
     let firewall = Firewall::new()?;
     let mut config = iroh_relay::server::ServerConfig::default();
     config.relay = Some(iroh_relay::server::RelayConfig::new((
@@ -121,7 +121,7 @@ pub(super) async fn measure(workload: Workload) -> Result<()> {
     let result = async {
         for fast in [false, true] {
             for notified in [false, true] {
-                case(&url, &firewall, workload, fast, notified).await?;
+                case(&url, &firewall, workload, fast, notified, sustained).await?;
             }
         }
         Ok(())
@@ -152,9 +152,10 @@ async fn case(
     workload: Workload,
     fast: bool,
     notified: bool,
+    sustained: bool,
 ) -> Result<()> {
     println!(
-        "case={} fast_failover={fast} recovery_window_ms={}",
+        "case={} fast_failover={fast} sustained={sustained} recovery_window_ms={}",
         if notified { "notified" } else { "silent" },
         workload.recovery_window.as_millis()
     );
@@ -163,7 +164,7 @@ async fn case(
     let host = std::sync::Arc::new(Host::new(vec![launch()])?);
     let server = Server::on_shared_endpoint(
         endpoint.clone(),
-        host,
+        host.clone(),
         [(key.public(), Access::ALL)].into(),
         None,
     )?;
@@ -181,7 +182,10 @@ async fn case(
                 return Err(error.into());
             }
         };
-        let result = exercise(&server, &client, firewall, workload, notified).await;
+        let result = exercise(
+            &server, &host, &client, firewall, workload, notified, sustained,
+        )
+        .await;
         client.close().await;
         client_endpoint.close().await;
         result
@@ -208,10 +212,12 @@ async fn bind(secret: SecretKey, url: &RelayUrl, fast: bool) -> Result<iroh::End
 
 async fn exercise(
     server: &Server,
+    host: &Host,
     client: &Client,
     firewall: &Firewall,
     workload: Workload,
     notified: bool,
+    sustained: bool,
 ) -> Result<()> {
     let mut cursor = attach(client).await?;
     let mut events = client.path_events().await?;
@@ -228,6 +234,8 @@ async fn exercise(
     let active = server.active();
     assert_eq!(active.len(), 1);
     let generation = client.diagnostics().await["generation"].clone();
+    let session = active[0].session.ok_or("active session missing")?;
+    assert_eq!(host.writer(session).await?, Some(active[0].id));
     latency(client, &mut cursor, workload.samples, "direct_before_fault").await?;
     let before = echo(client, &mut cursor, 1).await?;
     receipt(client, before).await?;
@@ -239,17 +247,28 @@ async fn exercise(
         "expected concurrent direct and relay paths"
     );
     println!("open_direct_paths={direct} open_relay_paths={relay}");
-    firewall.block_udp()?;
-    assert!(
-        client
-            .paths()
-            .await?
-            .iter()
-            .any(|path| path.direct && path.selected)
-    );
-    let fault = Instant::now();
-    // Submit a mutation before notification and before waiting for fallback. Never replay it.
-    let ((evidence, echo_us), selection_us) = tokio::time::timeout(Duration::from_secs(10), async {
+    if sustained {
+        sustained_migration(
+            client,
+            firewall,
+            workload,
+            notified,
+            &mut cursor,
+            &mut events,
+        )
+        .await?;
+    } else {
+        firewall.block_udp()?;
+        assert!(
+            client
+                .paths()
+                .await?
+                .iter()
+                .any(|path| path.direct && path.selected)
+        );
+        let fault = Instant::now();
+        // Submit a mutation before notification and before waiting for fallback. Never replay it.
+        let ((evidence, echo_us), selection_us) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::try_join!(biased;
             async {
                 let evidence = echo(client, &mut cursor, 1).await?;
@@ -266,47 +285,49 @@ async fn exercise(
             },
         )
     }).await??;
-    println!(
-        "fallback_selected_us={selection_us} fault_echo_us={echo_us} udp_dropped_packets={}",
-        firewall.dropped_packets()?
-    );
-    receipt(client, before).await?;
-    receipt(client, evidence).await?;
-    latency(client, &mut cursor, workload.samples, "relay_after_fault").await?;
-    let recovery = Instant::now();
-    firewall.restore()?;
-    let (echo_us, direct_us) = tokio::try_join!(
-        async {
-            let evidence = echo(client, &mut cursor, 1).await?;
-            let elapsed = recovery.elapsed().as_micros();
-            receipt(client, evidence).await?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(elapsed)
-        },
-        async {
-            if notified {
-                client.network_change().await?;
-            }
-            match tokio::time::timeout(workload.recovery_window, selected(&mut events, true)).await
-            {
-                Ok(result) => {
-                    result?;
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(
-                        recovery.elapsed().as_micros(),
-                    ))
+        println!(
+            "fallback_selected_us={selection_us} fault_echo_us={echo_us} udp_dropped_packets={}",
+            firewall.dropped_packets()?
+        );
+        receipt(client, before).await?;
+        receipt(client, evidence).await?;
+        latency(client, &mut cursor, workload.samples, "relay_after_fault").await?;
+        let recovery = Instant::now();
+        firewall.restore()?;
+        let (echo_us, direct_us) = tokio::try_join!(
+            async {
+                let evidence = echo(client, &mut cursor, 1).await?;
+                let elapsed = recovery.elapsed().as_micros();
+                receipt(client, evidence).await?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(elapsed)
+            },
+            async {
+                if notified {
+                    client.network_change().await?;
                 }
-                Err(_) => Ok(None),
-            }
-        },
-    )?;
-    println!(
-        "recovery_echo_us={echo_us} direct_recovery_us={} observation_window_ms={}",
-        direct_us
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "not_observed".into()),
-        workload.recovery_window.as_millis()
-    );
-    if direct_us.is_some() {
-        latency(client, &mut cursor, workload.samples, "direct_recovered").await?;
+                match tokio::time::timeout(workload.recovery_window, selected(&mut events, true))
+                    .await
+                {
+                    Ok(result) => {
+                        result?;
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(
+                            recovery.elapsed().as_micros(),
+                        ))
+                    }
+                    Err(_) => Ok(None),
+                }
+            },
+        )?;
+        println!(
+            "recovery_echo_us={echo_us} direct_recovery_us={} observation_window_ms={}",
+            direct_us
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "not_observed".into()),
+            workload.recovery_window.as_millis()
+        );
+        if direct_us.is_some() {
+            latency(client, &mut cursor, workload.samples, "direct_recovered").await?;
+        }
     }
     let after = server.active();
     assert_eq!(after.len(), 1);
@@ -315,9 +336,88 @@ async fn exercise(
     assert_eq!(after[0].session, active[0].session);
     assert_eq!(client.diagnostics().await["generation"], generation);
     assert_eq!(client.lifecycle(), Lifecycle::Connected);
+    assert_eq!(host.writer(session).await?, Some(active[0].id));
     receipt(client, before).await?;
     println!(
-        "same_connection=true receipt_ranges_unchanged=true exact_echo_bytes=true no_input_replay=true"
+        "same_connection=true same_writer=true receipt_ranges_unchanged=true exact_echo_bytes=true no_input_replay=true"
     );
+    Ok(())
+}
+
+async fn sustained_migration(
+    client: &Client,
+    firewall: &Firewall,
+    workload: Workload,
+    notified: bool,
+    cursor: &mut Cursor,
+    events: &mut PathEventStream,
+) -> Result<()> {
+    let (phase, phases) = tokio::sync::watch::channel(traffic::Phase::Direct);
+    let (progress, mut observed) = tokio::sync::watch::channel(traffic::Progress::default());
+    let migration = async {
+        observed.wait_for(|value| value.frames >= 4).await?;
+        firewall.block_udp()?;
+        assert!(
+            client
+                .paths()
+                .await?
+                .iter()
+                .any(|path| path.direct && path.selected)
+        );
+        let fault = Instant::now();
+        phase.send_replace(traffic::Phase::Fault(fault));
+        let selection_us = tokio::time::timeout(Duration::from_secs(10), async {
+            if notified {
+                let start = Instant::now();
+                client.network_change().await?;
+                println!("network_change_call_us={}", start.elapsed().as_micros());
+            }
+            selected(events, false).await?;
+            let selection_us = fault.elapsed().as_micros();
+            observed
+                .wait_for(|value| value.fault_frames >= workload.samples)
+                .await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(selection_us)
+        })
+        .await??;
+        println!(
+            "fallback_selected_us={selection_us} fault_echo_us={} udp_dropped_packets={}",
+            observed.borrow().fault_echo_us.unwrap(),
+            firewall.dropped_packets()?,
+        );
+        let recovery = Instant::now();
+        firewall.restore()?;
+        phase.send_replace(traffic::Phase::Recovery(recovery));
+        if notified {
+            client.network_change().await?;
+        }
+        let direct_us =
+            match tokio::time::timeout(workload.recovery_window, selected(events, true)).await {
+                Ok(result) => {
+                    result?;
+                    Some(recovery.elapsed().as_micros())
+                }
+                Err(_) => None,
+            };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            observed.wait_for(|value| value.recovery_frames >= workload.samples),
+        )
+        .await??;
+        println!(
+            "recovery_echo_us={} direct_recovery_us={} observation_window_ms={}",
+            observed.borrow().recovery_echo_us.unwrap(),
+            direct_us
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "not_observed".into()),
+            workload.recovery_window.as_millis(),
+        );
+        phase.send_replace(traffic::Phase::Stop);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    tokio::try_join!(
+        traffic::run(client, cursor, workload.chunk_bytes, phases, progress),
+        migration,
+    )?;
     Ok(())
 }

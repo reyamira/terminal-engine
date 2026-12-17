@@ -184,6 +184,14 @@ That conflicting import changes no catalog field or revision.
 Synchronization stops instead of overwriting a conflict.
 Resolve the retained versions explicitly, then establish an agreed baseline before restarting.
 Storage validation and durability errors also stop synchronization.
+A failure before replacement preserves that store's previous catalog and revision.
+After replacement, `Error::Uncertain` reports a visible import and its revision notification has been sent.
+Neither failure confirms a new baseline on the failing peer.
+The other peer can already have imported the merged snapshot, so inspect both catalogs before restarting.
+An explicit retry uses the retained common snapshot, not the visible imported snapshot as a new baseline.
+Unchanged imports retry pending directory synchronization before they can confirm a baseline.
+Reopened stores also synchronize the directory before confirming an unchanged import.
+If that synchronization fails again, the store reports `Error::Uncertain` without changing its revision.
 
 Use `subscribe_baseline` to retain confirmed common snapshots, including explicit deletion snapshots.
 Notifications coalesce; read the latest value after each notification.

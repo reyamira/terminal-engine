@@ -8,7 +8,10 @@ It does not accept remote executables, shell text, environment entries, or worki
 
 Create an `execution::Server` and bind a dedicated endpoint with `Network::bind_execution()`.
 Ordinary `Network::bind()` and device endpoints do not advertise or dial the execution protocol.
-The execution ALPN is `terminal-engine/execution/1`.
+The execution ALPN is `terminal-engine/execution/2`. Upgrade both execution peers together.
+Version 1 cannot represent `Interrupted` after supervisor recovery. Mixed versions
+reject the handshake before submission, even when persistence is disabled.
+Terminal sessions use a separate protocol and are unaffected.
 The endpoint retains the existing explicit-address and relay allowlist rules.
 No public relay or discovery service is enabled automatically.
 

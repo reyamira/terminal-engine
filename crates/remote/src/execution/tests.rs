@@ -476,6 +476,20 @@ async fn authenticated_network_runs_named_tasks_and_preserves_background_ownersh
         other.artifact(exported.id, "result", 0).await,
         Err(Error::Denied)
     ));
+    // Bypass the current client's outbound policy to exercise server negotiation.
+    let legacy = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    service.set_grant(legacy.id(), grant(&["echo"])).unwrap();
+    assert!(
+        legacy
+            .connect(address.clone(), b"terminal-engine/execution/1")
+            .await
+            .is_err()
+    );
+    legacy.close().await;
     let default_endpoint = Network::direct(crate::SecretKey::generate())
         .bind()
         .await

@@ -1,6 +1,9 @@
 use super::*;
 use iroh_relay::http::ProtocolVersion;
 
+#[cfg(unix)]
+mod reconnect;
+
 fn endpoint(byte: u8) -> EndpointId {
     crate::SecretKey::from_bytes(&[byte; 32]).public()
 }
@@ -365,9 +368,13 @@ async fn network_health(address: SocketAddr) -> Vec<u8> {
     .unwrap()
 }
 
+// Don't rebind another live relay during the closed-listener checks.
+static LIVE_RELAY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_relay_reload_rotates_tls_revokes_admission_and_preserves_invalid_changes() {
     use futures_util::StreamExt;
+    let _exclusive = LIVE_RELAY.lock().await;
     tokio::time::timeout(std::time::Duration::from_secs(8), async {
         let (dir, path, mut config) = preflight_fixture();
         config["http_bind"] = "127.0.0.1:0".into();

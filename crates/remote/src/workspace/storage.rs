@@ -12,6 +12,17 @@ pub(super) struct Storage {
     path: PathBuf,
     directory: File,
     lock: File,
+    directory_dirty: bool,
+    #[cfg(test)]
+    failure: Option<SaveFailure>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveFailure {
+    FileSync,
+    Replace,
+    DirectorySync,
 }
 
 impl Drop for Storage {
@@ -60,6 +71,10 @@ impl Storage {
             path: path.to_path_buf(),
             directory,
             lock,
+            // A reopened visible catalog can follow an uncertain replacement.
+            directory_dirty: true,
+            #[cfg(test)]
+            failure: None,
         })
     }
 
@@ -87,17 +102,55 @@ impl Storage {
     }
 
     /// A returned error precedes replacement. A returned optional error follows it.
-    pub(super) fn save(&self, catalog: &Catalog, limit: u64) -> Result<Option<std::io::Error>> {
+    pub(super) fn save(&mut self, catalog: &Catalog, limit: u64) -> Result<Option<std::io::Error>> {
         let mut temporary = tempfile::NamedTempFile::new_in(&self.path)?;
         {
             let mut writer = Bounded::new(&mut temporary, limit);
             serde_json::to_writer(&mut writer, catalog).map_err(invalid)?;
         }
+        #[cfg(test)]
+        self.fail_save(SaveFailure::FileSync)?;
         temporary.as_file().sync_all()?;
+        #[cfg(test)]
+        self.fail_save(SaveFailure::Replace)?;
         temporary
             .persist(self.path.join("workspaces.json"))
             .map_err(|error| error.error)?;
-        Ok(self.directory.sync_all().err())
+        self.directory_dirty = true;
+        Ok(self.sync_directory().err())
+    }
+
+    pub(super) fn ensure_durable(&mut self) -> Result<()> {
+        if self.directory_dirty {
+            self.sync_directory().map_err(|error| {
+                Error::Uncertain(format!(
+                    "workspace replacement is visible, but directory synchronization failed: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn sync_directory(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        self.fail_save(SaveFailure::DirectorySync)?;
+        self.directory.sync_all()?;
+        self.directory_dirty = false;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_save(&mut self, failure: SaveFailure) {
+        self.failure = Some(failure);
+    }
+
+    #[cfg(test)]
+    fn fail_save(&mut self, stage: SaveFailure) -> std::io::Result<()> {
+        if self.failure == Some(stage) {
+            self.failure = None;
+            return Err(std::io::Error::other(format!("injected {stage:?} failure")));
+        }
+        Ok(())
     }
 }
 

@@ -15,6 +15,7 @@ pub(in crate::execution) struct Peer {
     pub device: Endpoint,
     pub client: Client,
     pub submissions: mpsc::Receiver<Uuid>,
+    pub waits: mpsc::Receiver<Uuid>,
     /// 0: normal; 1: interrupt after a range; 2: corrupt range; 3: lose submit reply.
     pub behavior: Arc<AtomicUsize>,
     stop: CancellationToken,
@@ -33,12 +34,23 @@ pub(in crate::execution) fn operation(script: &str) -> Operation {
 
 impl Peer {
     pub async fn start(operations: &[(&str, Operation)]) -> Self {
+        Self::start_inner(operations, None).await
+    }
+
+    pub async fn start_bounded(operations: &[(&str, Operation)], streams: usize) -> Self {
+        Self::start_inner(operations, Some(streams)).await
+    }
+
+    async fn start_inner(operations: &[(&str, Operation)], streams: Option<usize>) -> Self {
         let policy = Policy {
             operations: operations
                 .iter()
                 .map(|(name, operation)| ((*name).into(), operation.clone()))
                 .collect(),
-            ..Policy::default()
+            limits: Limits {
+                streams_per_connection: streams.unwrap_or(Limits::default().streams_per_connection),
+                ..Limits::default()
+            },
         };
         let server = Server::start(policy).await.unwrap();
         let host = Network::direct(crate::SecretKey::generate())
@@ -72,6 +84,7 @@ impl Peer {
         let behavior = Arc::new(AtomicUsize::new(0));
         let ranges = Arc::new(AtomicUsize::new(0));
         let (submitted, submissions) = mpsc::channel(32);
+        let (waiting, waits) = mpsc::channel(32);
         let listener = {
             let host = host.clone();
             let stop = stop.clone();
@@ -87,9 +100,14 @@ impl Peer {
                             let behavior = behavior.clone();
                             let ranges = ranges.clone();
                             let submitted = submitted.clone();
+                            let waiting = waiting.clone();
                             connections.spawn(async move {
                                 let Ok(connection) = incoming.await else { return };
                                 let peer = connection.remote_id();
+                                if streams.is_some() {
+                                    service.requests_observed(&connection, peer, Some(waiting)).await;
+                                    return;
+                                }
                                 let mut requests = JoinSet::new();
                                 loop {
                                     tokio::select! {
@@ -143,6 +161,7 @@ impl Peer {
             device,
             client,
             submissions,
+            waits,
             behavior,
             stop,
             listener,
@@ -168,4 +187,33 @@ impl Peer {
         self.server.shutdown().await;
         tokio::join!(self.host.close(), self.device.close());
     }
+}
+
+#[tokio::test]
+async fn execution_abandoned_wait_releases_only_stream_without_cancelling_task() {
+    let mut peer = Peer::start_bounded(&[("hold", operation("exec /bin/sleep 30"))], 1).await;
+    let id = Command::new("hold", 1);
+    let id = peer.client.submit(id).await.unwrap().id;
+    let waiter = {
+        let client = peer.client.clone();
+        tokio::spawn(async move { client.wait(id, policy::MAX_WAIT).await })
+    };
+    assert_eq!(peer.waits.recv().await.unwrap(), id);
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    let task = tokio::time::timeout(Duration::from_secs(1), peer.client.status(id))
+        .await
+        .expect("abandoned wait retained the only request slot")
+        .unwrap();
+    assert!(!task.status.finished());
+    peer.client.cancel(id).await.unwrap();
+    assert_eq!(
+        peer.client
+            .wait(id, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .status,
+        Status::Cancelled
+    );
+    peer.shutdown().await;
 }

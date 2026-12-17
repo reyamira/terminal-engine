@@ -269,6 +269,11 @@ Successful reload reports include `reconnect_required`; rejected reload errors g
 For embedded services, use `device::relay::LiveRelay::{start,reload,health,wait,shutdown}`.
 Await reload and shutdown to completion. Dropping a reload during a drain can leave the relay stopped.
 
+A relay drain closes relay connections, not host PTYs. QUIC can recover after relay registration returns.
+If the terminal connection fails, call `Client::reconnect` to restore its authenticated attachment.
+Reconnection does not restore the writer lease or repeat input. Sync the existing `Replica`, query uncertain
+input receipts, then claim explicitly before sending new input. TLS rotation alone preserves the active terminal connection.
+
 This example binds only to loopback. For remote clients, select reachable interfaces,
 apply firewall rules and use a trusted certificate. Relay admission does not grant terminal access.
 

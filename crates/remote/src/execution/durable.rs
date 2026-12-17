@@ -11,7 +11,13 @@ const PEERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("execution-pee
 const TASKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("execution-tasks-v1");
 const ARTIFACTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("execution-artifacts-v1");
 
-pub(super) struct Journal(Database);
+#[cfg(test)]
+mod fault;
+
+pub(super) struct Journal(
+    Database,
+    #[cfg(test)] std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
 
 #[derive(Deserialize)]
 pub(super) struct Record {
@@ -58,9 +64,14 @@ impl Journal {
                 "execution journal must be a private regular file without hard links",
             ));
         }
+        let backend = FileBackend::new(file).map_err(storage)?;
+        #[cfg(test)]
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(test)]
+        let backend = fault::Backend::new(backend, failed.clone());
         let db = Database::builder()
             .set_cache_size(2 * 1024 * 1024)
-            .create_with_backend(FileBackend::new(file).map_err(storage)?)
+            .create_with_backend(backend)
             .map_err(storage)?;
         let txn = db.begin_write().map_err(storage)?;
         {
@@ -70,7 +81,16 @@ impl Journal {
         }
         txn.commit().map_err(storage)?;
         directory.sync_all()?;
-        Ok(Self(db))
+        Ok(Self(
+            db,
+            #[cfg(test)]
+            failed,
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn fail_writes(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Recovery never queues commands. A reservation without a terminal result
@@ -116,7 +136,8 @@ impl Journal {
                 {
                     return Err(storage("task identity or reservation mismatch"));
                 }
-                if !record.task.status.finished() {
+                let interrupted = !record.task.status.finished();
+                if interrupted {
                     record.task.status = Status::Interrupted;
                     record.task.finished_unix_ms = Some(now_ms());
                     let mut result = service::empty_result(Status::Interrupted);
@@ -125,11 +146,11 @@ impl Journal {
                     );
                     record.result = Some(result);
                 }
-                records.push(record);
+                records.push((record, interrupted));
             }
             records
         };
-        records.sort_by_key(|record| {
+        records.sort_by_key(|(record, _)| {
             (
                 record.task.finished_unix_ms,
                 record.task.submitted_unix_ms,
@@ -140,7 +161,7 @@ impl Journal {
         let mut bytes = 0usize;
         let mut evicted = Vec::new();
         // Select newest records before allocating artifact payloads.
-        for record in records.into_iter().rev() {
+        for (record, interrupted) in records.into_iter().rev() {
             let result = record.result.as_ref().unwrap();
             let size = payload_bytes(result)?;
             if retained.len() >= limits.history || size > limits.history_bytes.saturating_sub(bytes)
@@ -148,14 +169,18 @@ impl Journal {
                 evicted.push(record.task.id);
             } else {
                 bytes += size;
-                retained.push(record);
+                retained.push((record, interrupted));
             }
         }
         retained.reverse();
         let mut tasks = Vec::with_capacity(retained.len());
+        let mut interrupted_indices = Vec::new();
         {
             let table = txn.open_table(ARTIFACTS).map_err(storage)?;
-            for record in retained {
+            for (record, interrupted) in retained {
+                if interrupted {
+                    interrupted_indices.push(tasks.len());
+                }
                 let mut artifacts = Vec::new();
                 for (index, artifact) in
                     record.result.as_ref().unwrap().artifacts.iter().enumerate()
@@ -176,13 +201,14 @@ impl Journal {
                 tasks.push((record, artifacts));
             }
         }
-        {
+        if !evicted.is_empty() || !interrupted_indices.is_empty() {
             let mut table = txn.open_table(TASKS).map_err(storage)?;
             let mut artifacts = txn.open_table(ARTIFACTS).map_err(storage)?;
             for id in evicted {
                 remove(&mut table, &mut artifacts, id)?;
             }
-            for (record, _) in &tasks {
+            for index in interrupted_indices {
+                let (record, _) = &tasks[index];
                 let bytes = encode(
                     record.owner,
                     &record.command,
@@ -193,8 +219,10 @@ impl Journal {
                     .insert(record.task.id.as_bytes().as_slice(), bytes.as_slice())
                     .map_err(storage)?;
             }
+            drop(artifacts);
+            drop(table);
+            txn.commit().map_err(storage)?;
         }
-        txn.commit().map_err(storage)?;
         Ok(Recovery { peers, tasks })
     }
 
