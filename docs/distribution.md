@@ -31,7 +31,7 @@ PTY exercise. They test engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
-All eight workspace packages target `0.2.1`, with exact local dependency versions.
+All eight workspace packages target `0.3.0`, with exact local dependency versions.
 Seven packages support registry publication. The UniFFI host is not a registry crate.
 
 For a local Python wheel, install `build`, `setuptools>=77` and `wheel>=0.45`
