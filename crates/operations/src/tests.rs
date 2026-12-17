@@ -112,6 +112,69 @@ async fn authority_is_independent_of_surface() {
 }
 
 #[tokio::test]
+async fn workflow_authority_checks_each_input_action_before_submission() {
+    for (workflow, send) in [(true, false), (true, true), (false, true)] {
+        let mut permissions = Permissions::read_only().allow("spawn").unwrap();
+        if workflow {
+            permissions = permissions.allow("workflow").unwrap();
+        }
+        if send {
+            permissions = permissions.allow("send").unwrap();
+        }
+        let client = Client::new(permissions).unwrap();
+        let call =
+            |tool, arguments| client.call(Surface::Rust, tool, arguments, CancellationToken::new());
+        let spawned = call(
+            "spawn",
+            json!({"program":"/bin/sh","args":["-c","stty -echo; printf ready; cat >/dev/null"]}),
+        )
+        .await
+        .unwrap();
+        let id = &spawned["session"]["id"];
+        call(
+            "wait",
+            json!({"condition":{"visible_text":"ready"},"timeout_ms":2000}),
+        )
+        .await
+        .unwrap();
+        for action in [
+            json!({"type":"capture"}),
+            json!({"type":"input","bytes":[120],"guard":{}}),
+            json!({"type":"input_from","bytes":[121],"step":"observation"}),
+        ] {
+            let has_input = action["type"] != "capture";
+            let steps = if action["type"] == "input_from" {
+                json!([
+                    {"id":"observation","session":id,"action":{"type":"capture"}},
+                    {"id":"action","session":id,"action":action}
+                ])
+            } else {
+                json!([{"id":"action","session":id,"action":action}])
+            };
+            let result = call("workflow", json!({"steps":steps})).await;
+            if workflow && (!has_input || send) {
+                let result = result.unwrap();
+                assert_eq!(result["status"], "succeeded", "{result}");
+                if has_input {
+                    assert_eq!(
+                        result["steps"].as_array().unwrap().last().unwrap()["result"]["bytes"],
+                        1
+                    );
+                }
+            } else {
+                assert_eq!(result.unwrap_err().code, "permission_denied");
+            }
+        }
+        let diagnostics = call("diagnostics", json!({})).await.unwrap();
+        assert_eq!(
+            diagnostics["pty"]["accepted_input_bytes"],
+            if workflow && send { 2 } else { 0 },
+            "{diagnostics}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn real_sessions_keep_serving_during_wait_and_cancel() {
     let client = Client::new(Permissions::all()).unwrap();
     let call = |tool: &'static str, arguments| {

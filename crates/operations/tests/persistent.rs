@@ -769,7 +769,16 @@ fn socket_pins_guard_ownership_and_terminal_mutations_after_reconnect() {
 
 #[test]
 fn socket_workflow_enforces_attachment_permissions_and_input_lease() {
-    let mut host = Host::start(&["--allow-control"]);
+    let mut host = Host::start(&[
+        "--allow",
+        "spawn",
+        "--allow",
+        "workflow",
+        "--allow",
+        "send",
+        "--allow",
+        "terminate",
+    ]);
     let mut writer = Connection::new(&host.socket);
     let spawned = writer.call("spawn", json!({"executable":"/bin/sh","args":["-c","read value; printf 'socket-flow:%s\\n' \"$value\"; read hold"]}));
     let id = &spawned["session"]["id"];
@@ -789,6 +798,13 @@ fn socket_workflow_enforces_attachment_permissions_and_input_lease() {
     assert_eq!(result["status"], "succeeded", "{result}");
     assert_eq!(result["steps"][0]["result"]["bytes"], 3);
     assert!(result["steps"][0]["result"]["receipt"].is_object());
+    let triggered = writer.call("workflow", json!({"steps":[
+        {"id":"observation","session":id,"action":{"type":"capture"}},
+        {"id":"triggered","session":id,"action":{"type":"input_from","bytes":[120],"step":"observation"}}
+    ]}));
+    assert_eq!(triggered["status"], "succeeded", "{triggered}");
+    assert_eq!(triggered["steps"][1]["result"]["bytes"], 1);
+    assert!(triggered["steps"][1]["result"]["receipt"].is_object());
     let other = Connection::new(&host.socket).call(
         "spawn",
         json!({"executable":"/bin/sh","args":["-c","read hold"]}),
@@ -815,7 +831,7 @@ fn socket_workflow_enforces_attachment_permissions_and_input_lease() {
     reader.call("claim", json!({}));
     assert_eq!(
         reader.call("diagnostics", json!({}))["pty"]["accepted_input_bytes"],
-        3
+        4
     );
     reader.call("terminate", json!({}));
     host.stop();
@@ -827,8 +843,56 @@ fn socket_workflow_enforces_attachment_permissions_and_input_lease() {
         json!({"executable":"/bin/sh","args":["-c","read hold"]}),
     );
     connection.call("claim", json!({}));
-    connection.denied("workflow", json!({"steps":[
-        {"id":"input","session":spawned["session"]["id"],"action":{"type":"input","bytes":[120],"guard":{}}}
-    ]}), "permission_denied");
+    for action in [
+        json!({"type":"input","bytes":[120],"guard":{}}),
+        json!({"type":"input_from","bytes":[120],"step":"observation"}),
+    ] {
+        connection.denied(
+            "workflow",
+            json!({"steps":[
+                {"id":"observation","session":spawned["session"]["id"],"action":{"type":"capture"}},
+                {"id":"input","session":spawned["session"]["id"],"action":action}
+            ]}),
+            "permission_denied",
+        );
+    }
+    let observed = connection.call(
+        "workflow",
+        json!({"steps":[
+            {"id":"observation","session":spawned["session"]["id"],"action":{"type":"capture"}}
+        ]}),
+    );
+    assert_eq!(observed["status"], "succeeded", "{observed}");
+    assert_eq!(
+        connection.call("diagnostics", json!({}))["pty"]["accepted_input_bytes"],
+        0
+    );
+    host.stop();
+
+    let mut host = Host::start(&["--allow", "spawn", "--allow", "send"]);
+    let mut connection = Connection::new(&host.socket);
+    let spawned = connection.call(
+        "spawn",
+        json!({"executable":"/bin/sh","args":["-c","read hold"]}),
+    );
+    connection.call("claim", json!({}));
+    for action in [
+        json!({"type":"capture"}),
+        json!({"type":"input","bytes":[120],"guard":{}}),
+        json!({"type":"input_from","bytes":[120],"step":"observation"}),
+    ] {
+        connection.denied(
+            "workflow",
+            json!({"steps":[
+                {"id":"observation","session":spawned["session"]["id"],"action":{"type":"capture"}},
+                {"id":"action","session":spawned["session"]["id"],"action":action}
+            ]}),
+            "permission_denied",
+        );
+    }
+    assert_eq!(
+        connection.call("diagnostics", json!({}))["pty"]["accepted_input_bytes"],
+        0
+    );
     host.stop();
 }

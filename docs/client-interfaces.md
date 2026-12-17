@@ -72,6 +72,9 @@ Each condition allows 1,024 nodes and depth 32.
 Each input action must fit the per-poll byte budget.
 The host rejects invalid workflows before executing any step.
 Use `max_concurrency`, `max_steps_per_poll`, and `max_input_bytes_per_poll` to reduce work budgets.
+`max_output_bytes` limits the combined UTF-8 text retained by workflow observations.
+The default is 4 MiB, and the maximum is 16 MiB. This does not increase transport frame limits.
+An observation that exceeds the remaining budget fails instead of returning partial text.
 Use `input_from` to send with a guard from a preceding wait, subscription, or capture.
 Its `step` field names the observation source and creates an implicit dependency.
 

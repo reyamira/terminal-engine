@@ -160,6 +160,7 @@ Both reject unknown dependencies, cycles, duplicate IDs, invalid observation sou
 | Concurrent running steps | 16 | 1024 |
 | Step advances per poll | 64 | 1024 |
 | Input bytes per poll | 64 KiB | 1 MiB |
+| Aggregate retained visible text (`max_output_bytes`) | 4 MiB | 16 MiB |
 | Total input bytes | Caller supplies input | 1 MiB |
 | Subscription deliveries per step | Caller supplies count | 1024 |
 | Condition nodes per step | Caller supplies condition | 1024 |
@@ -169,7 +170,15 @@ Both reject unknown dependencies, cycles, duplicate IDs, invalid observation sou
 
 Each input action must fit one poll's byte budget.
 The workflow does not split an input action or repeat its guard check across chunks.
+Each poll charges the full input attempt before submission, including failed partial writes and flush errors.
 Owner service costs and synchronous host transport callbacks remain outside these workflow work limits.
+
+The output limit counts UTF-8 visible text bytes across all step results, including active subscriptions.
+Replacing a subscription observation releases its previous byte charge.
+Zero allows only empty observations.
+An observation that exceeds the remaining limit fails its step with `output_limit` and structured byte counts.
+The workflow preserves earlier evidence and continues independent steps.
+It does not truncate text.
 
 The default timeout is 30 seconds.
 One absolute deadline starts in `Workflow::new` and never resets.

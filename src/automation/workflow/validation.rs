@@ -16,6 +16,9 @@ impl WorkflowSpec {
                 "workflow limits must be nonzero and within hard bounds",
             ));
         }
+        if self.max_output_bytes > MAX_OUTPUT_BYTES {
+            return Err(invalid(None, "retained output limit exceeds 16 MiB"));
+        }
         let mut ids = HashMap::with_capacity(self.steps.len());
         let mut input_bytes = 0usize;
         let mut condition_bytes = SizeLimit(4 * MAX_INPUT_BYTES);

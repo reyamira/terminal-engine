@@ -37,9 +37,7 @@ impl Target for Client {
         cancellation: CancellationToken,
     ) -> Result<serde_json::Value, Failure> {
         // The router already prepared this call. Decode it, not the public arguments again.
-        self.permissions.authorize(&prepared.operation)?;
-        self.connection
-            .call(TerminalContract::decode_projected(prepared)?, cancellation)
+        self.dispatch(TerminalContract::decode_projected(prepared)?, cancellation)
             .await
     }
 }

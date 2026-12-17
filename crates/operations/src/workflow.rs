@@ -16,6 +16,9 @@ fn poll_steps() -> usize {
 fn poll_bytes() -> usize {
     workflow::DEFAULT_MAX_INPUT_BYTES_PER_POLL
 }
+fn output_bytes() -> usize {
+    workflow::DEFAULT_MAX_OUTPUT_BYTES
+}
 
 /// A workflow uses explicit session UUIDs, including on CLI and MCP surfaces.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -36,6 +39,10 @@ pub struct Request {
     #[serde(default = "poll_bytes")]
     #[schemars(range(min = 1, max = workflow::MAX_INPUT_BYTES))]
     pub max_input_bytes_per_poll: usize,
+    /// Aggregate UTF-8 bytes retained across workflow observations.
+    #[serde(default = "output_bytes")]
+    #[schemars(range(min = 0, max = workflow::MAX_OUTPUT_BYTES))]
+    pub max_output_bytes: usize,
 }
 
 impl Request {
@@ -62,6 +69,7 @@ impl Request {
             max_concurrency: self.max_concurrency,
             max_steps_per_poll: self.max_steps_per_poll,
             max_input_bytes_per_poll: self.max_input_bytes_per_poll,
+            max_output_bytes: self.max_output_bytes,
         })
     }
 }
@@ -79,6 +87,7 @@ pub(crate) fn error(error: WorkflowError) -> Failure {
         WorkflowErrorCode::SignalGap => "signal_gap",
         WorkflowErrorCode::EventGap => "event_gap",
         WorkflowErrorCode::Driver => "driver_error",
+        WorkflowErrorCode::OutputLimit => "output_limit",
         WorkflowErrorCode::DependencyFailed => "dependency_failed",
         WorkflowErrorCode::BranchNotSelected => "branch_not_selected",
     };

@@ -18,6 +18,8 @@ use std::{
 
 pub const MAX_STEPS: usize = 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 pub const DEFAULT_MAX_STEPS_PER_POLL: usize = 64;
 pub const DEFAULT_MAX_INPUT_BYTES_PER_POLL: usize = 64 * 1024;
@@ -32,6 +34,9 @@ pub struct WorkflowSpec {
     pub max_concurrency: usize,
     pub max_steps_per_poll: usize,
     pub max_input_bytes_per_poll: usize,
+    /// Aggregate retained visible text, including active subscription evidence.
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: usize,
 }
 
 impl Default for WorkflowSpec {
@@ -42,8 +47,13 @@ impl Default for WorkflowSpec {
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             max_steps_per_poll: DEFAULT_MAX_STEPS_PER_POLL,
             max_input_bytes_per_poll: DEFAULT_MAX_INPUT_BYTES_PER_POLL,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         }
     }
+}
+
+fn default_max_output_bytes() -> usize {
+    DEFAULT_MAX_OUTPUT_BYTES
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -192,6 +202,7 @@ pub enum WorkflowErrorCode {
     Driver,
     DependencyFailed,
     BranchNotSelected,
+    OutputLimit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +237,11 @@ pub enum WorkflowErrorDetails {
     Dependency {
         step: String,
     },
+    OutputLimit {
+        limit_bytes: usize,
+        retained_bytes: usize,
+        observation_bytes: usize,
+    },
 }
 
 impl fmt::Display for WorkflowError {
@@ -257,6 +273,7 @@ pub struct Workflow {
     max_concurrency: usize,
     max_steps_per_poll: usize,
     max_input_bytes_per_poll: usize,
+    output_budget: runtime::OutputBudget,
     cursor: usize,
     completed: bool,
 }

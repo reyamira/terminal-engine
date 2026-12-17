@@ -18,6 +18,11 @@ pub(super) struct Step {
     started: Option<Instant>,
 }
 
+pub(super) struct OutputBudget {
+    limit: usize,
+    retained: usize,
+}
+
 enum Active {
     Wait {
         wait: Wait,
@@ -112,6 +117,10 @@ impl Workflow {
             max_concurrency: spec.max_concurrency,
             max_steps_per_poll: spec.max_steps_per_poll,
             max_input_bytes_per_poll: spec.max_input_bytes_per_poll,
+            output_budget: OutputBudget {
+                limit: spec.max_output_bytes,
+                retained: 0,
+            },
             cursor: 0,
             completed: false,
         })
@@ -216,16 +225,23 @@ impl Workflow {
                     continue;
                 }
             }
-            if let Some(Active::Input { bytes: input, .. }) = &step.active
-                && input.len() > self.max_input_bytes_per_poll - bytes
-            {
-                yielded = true;
-                continue;
+            if let Some(Active::Input { bytes: input, .. }) = &step.active {
+                if input.len() > self.max_input_bytes_per_poll - bytes {
+                    yielded = true;
+                    continue;
+                }
+                // Charge the whole attempt before transport calls: writes and flushes
+                // can fail after delivering bytes, without a successful result.
+                bytes += input.len();
             }
             attempts += 1;
-            match step.advance(scheduler, self.deadline, &self.cancel) {
-                Ok(sent) => bytes += sent,
-                Err(error) => step.fail(error),
+            if let Err(error) = step.advance(
+                scheduler,
+                self.deadline,
+                &self.cancel,
+                &mut self.output_budget,
+            ) {
+                step.fail(error);
             }
             if terminal(step.result.status) {
                 running -= 1;
@@ -408,13 +424,14 @@ impl Step {
         }
     }
 
-    /// Returns submitted bytes. Failed writes are never retried, even with partial delivery.
+    /// Failed writes are never retried, even with partial delivery.
     fn advance(
         &mut self,
         scheduler: &mut Scheduler,
         deadline: Instant,
         cancel: &Cancel,
-    ) -> Result<usize, Error> {
+        output_budget: &mut OutputBudget,
+    ) -> Result<(), Error> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -424,7 +441,6 @@ impl Step {
         let session = scheduler
             .session(self.result.session)
             .ok_or(Error::MissingSession(self.result.session))?;
-        let mut sent = 0;
         let value = match self.active.as_mut().expect("running step action") {
             Active::Wait { wait, key, next } => {
                 let current = EvaluationKey::capture(session);
@@ -433,7 +449,7 @@ impl Step {
                 match polled {
                     Poll::Pending { deadline } => {
                         *next = deadline;
-                        return Ok(0);
+                        return Ok(());
                     }
                     Poll::Matched(observation) => WorkflowValue::Observation {
                         observation: observation.into(),
@@ -448,7 +464,7 @@ impl Step {
             } => match subscription.poll(scheduler)? {
                 Poll::Pending { deadline } => {
                     *next = deadline;
-                    return Ok(0);
+                    return Ok(());
                 }
                 Poll::Matched(observation) => {
                     *matches += 1;
@@ -458,8 +474,8 @@ impl Step {
                         observation: observation.into(),
                     };
                     if *matches < *target {
-                        self.result.result = Some(value);
-                        return Ok(0);
+                        self.retain(value, output_budget);
+                        return Ok(());
                     }
                     value
                 }
@@ -475,12 +491,11 @@ impl Step {
                     match conditional_action(scheduler, self.result.session, *guard, |session| {
                         session.send_tracked(bytes)
                     }) {
-                        Err(Error::PendingOutput) => return Ok(0),
+                        Err(Error::PendingOutput) => return Ok(()),
                         result => result?,
                     };
-                sent = bytes.len();
                 WorkflowValue::Input {
-                    bytes: sent,
+                    bytes: bytes.len(),
                     receipt,
                 }
             }
@@ -488,9 +503,33 @@ impl Step {
                 observation: Observation::capture(session)?.into(),
             },
         };
+        if self.retain(value, output_budget) {
+            self.finish(WorkflowStepStatus::Succeeded);
+        }
+        Ok(())
+    }
+
+    fn retain(&mut self, value: WorkflowValue, budget: &mut OutputBudget) -> bool {
+        let observation_bytes = visible_bytes(&value);
+        let previous_bytes = self.result.result.as_ref().map_or(0, visible_bytes);
+        let retained = budget.retained - previous_bytes + observation_bytes;
+        if retained > budget.limit {
+            self.result.diagnostic = Some(WorkflowError {
+                code: WorkflowErrorCode::OutputLimit,
+                message: "observation exceeds the aggregate retained output limit".into(),
+                step: Some(self.result.id.clone()),
+                details: Some(WorkflowErrorDetails::OutputLimit {
+                    limit_bytes: budget.limit,
+                    retained_bytes: budget.retained,
+                    observation_bytes,
+                }),
+            });
+            self.finish(WorkflowStepStatus::Failed);
+            return false;
+        }
+        budget.retained = retained;
         self.result.result = Some(value);
-        self.finish(WorkflowStepStatus::Succeeded);
-        Ok(sent)
+        true
     }
 
     fn finish(&mut self, status: WorkflowStepStatus) {
@@ -527,6 +566,14 @@ fn terminal(status: WorkflowStepStatus) -> bool {
         status,
         WorkflowStepStatus::Pending | WorkflowStepStatus::Running
     )
+}
+
+fn visible_bytes(value: &WorkflowValue) -> usize {
+    match value {
+        WorkflowValue::Observation { observation }
+        | WorkflowValue::Subscription { observation, .. } => observation.visible_text.len(),
+        WorkflowValue::Branch { .. } | WorkflowValue::Input { .. } => 0,
+    }
 }
 
 impl From<Observation> for WorkflowObservation {

@@ -452,3 +452,104 @@ fn mcp_workflow_cancellation_does_not_send_dependent_input() {
     );
     process.tool(7, "terminate", json!({"id":id}));
 }
+
+#[cfg(feature = "mcp")]
+#[test]
+fn cli_and_mcp_workflow_authority_checks_each_input_action() {
+    for mode in ["batch", "mcp"] {
+        for (workflow, send) in [(true, false), (true, true), (false, true)] {
+            let mut arguments = vec!["--allow", "spawn"];
+            if workflow {
+                arguments.extend(["--allow", "workflow"]);
+            }
+            if send {
+                arguments.extend(["--allow", "send"]);
+            }
+            arguments.push(mode);
+            let mut process = Process::new(&arguments);
+            if mode == "mcp" {
+                process.initialize();
+            }
+            let mut invoke = |tool: &str, arguments: Value| -> Result<Value, Value> {
+                if mode == "mcp" {
+                    let result =
+                        process.rpc(2, "tools/call", json!({"name":tool,"arguments":arguments}));
+                    if result["isError"] == true {
+                        Err(result["structuredContent"].clone())
+                    } else {
+                        Ok(result["structuredContent"].clone())
+                    }
+                } else {
+                    process.send(json!({"tool":tool,"arguments":arguments}));
+                    let result = process.read();
+                    if result["ok"] == true {
+                        Ok(result["result"].clone())
+                    } else {
+                        Err(result["error"].clone())
+                    }
+                }
+            };
+            let program = if mode == "mcp" {
+                "program"
+            } else {
+                "executable"
+            };
+            let spawned = invoke(
+                "spawn",
+                json!({program:"/bin/sh","args":["-c","stty -echo; printf ready; cat >/dev/null"]}),
+            )
+            .unwrap();
+            let id = &spawned["session"]["id"];
+            invoke(
+                "wait",
+                json!({"condition":{"visible_text":"ready"},"timeout_ms":2000}),
+            )
+            .unwrap();
+            for action in [
+                json!({"type":"capture"}),
+                json!({"type":"input","bytes":[120],"guard":{}}),
+                json!({"type":"input_from","bytes":[121],"step":"observation"}),
+            ] {
+                let has_input = action["type"] != "capture";
+                let steps = if action["type"] == "input_from" {
+                    json!([
+                        {"id":"observation","session":id,"action":{"type":"capture"}},
+                        {"id":"action","session":id,"action":action}
+                    ])
+                } else {
+                    json!([{"id":"action","session":id,"action":action}])
+                };
+                let result = invoke("workflow", json!({"steps":steps}));
+                if workflow && (!has_input || send) {
+                    let result = result.unwrap();
+                    assert_eq!(result["status"], "succeeded", "{mode}: {result}");
+                    if has_input {
+                        assert_eq!(
+                            result["steps"].as_array().unwrap().last().unwrap()["result"]["bytes"],
+                            1
+                        );
+                    }
+                } else {
+                    assert_eq!(result.unwrap_err()["code"], "permission_denied", "{mode}");
+                }
+            }
+            if workflow {
+                let limited = invoke(
+                    "workflow",
+                    json!({"max_output_bytes":0,"steps":[
+                        {"id":"limited","session":id,"action":{"type":"capture"}}
+                    ]}),
+                )
+                .unwrap();
+                assert_eq!(limited["status"], "failed", "{mode}: {limited}");
+                assert_eq!(limited["steps"][0]["diagnostic"]["code"], "output_limit");
+            }
+            let diagnostics = invoke("diagnostics", json!({})).unwrap();
+            assert_eq!(
+                diagnostics["pty"]["accepted_input_bytes"],
+                if workflow && send { 2 } else { 0 },
+                "{mode}: {diagnostics}"
+            );
+        }
+    }
+}
