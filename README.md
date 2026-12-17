@@ -44,7 +44,7 @@ Keep all engine packages on the same version:
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=0.5.0", features = ["automation"] }
+terminal-engine = { version = "=0.6.0", features = ["automation"] }
 ```
 
 Import `Session`, `View`, `Scheduler`, and their core options from `terminal_engine`.
@@ -122,7 +122,7 @@ See the [compatibility policy](https://github.com/reyamira/terminal-engine/blob/
 
 ## Source distribution and releases
 
-All eight workspace packages target `0.5.0`. Source bundles support offline builds.
+All eight workspace packages target `0.6.0`. Source bundles support offline builds.
 The native packages use `terminal-engine-vt` and `terminal-engine-vt-sys`.
 The patched renderer uses `terminal-engine-glyphon`; the optional Linux transport uses `terminal-engine-render-interop`.
 Exact sibling versions prevent accidental substitution. Rust import names stay unchanged.
