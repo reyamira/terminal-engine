@@ -130,6 +130,7 @@ impl SupervisorClient {
                 if status.instance != self.discovery.instance
                     || status.publisher != self.discovery.publisher
                     || status.device != self.discovery.device
+                    || status.local != self.discovery.local
                 {
                     return Err(invalid("supervisor response identity mismatch"));
                 }

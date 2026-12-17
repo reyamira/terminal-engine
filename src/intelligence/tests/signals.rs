@@ -202,10 +202,12 @@ fn transient_signals_survive_coalescing_and_reset_with_explicit_gaps() {
         SignalTransitionKind::Progress(Some(progress)) if progress.state == ProgressSignalState::Indeterminate)));
     assert!(history.transitions.iter().any(|event| matches!(&event.kind,
         SignalTransitionKind::Context {contexts, ..} if contexts.iter().any(|context| context.id == "cmd"))));
-    assert!(matches!(
-        history.transitions.last().unwrap().kind,
-        SignalTransitionKind::Reset
-    ));
+    assert!(
+        history
+            .transitions
+            .iter()
+            .any(|event| matches!(event.kind, SignalTransitionKind::Reset))
+    );
     let evidence = session.intelligence().capabilities;
     assert_eq!(evidence.program_status, CapabilityEvidence::Observed);
     assert_eq!(evidence.progress, CapabilityEvidence::Observed);

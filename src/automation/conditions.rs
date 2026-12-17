@@ -59,6 +59,11 @@ pub enum SignalCondition {
         id: Option<String>,
         reason: Option<ContextExitReason>,
     },
+    /// Explicit TAP status only. Approval and input reports do not grant permission.
+    AgentStatus {
+        code_agent: Option<String>,
+        status: crate::AgentStatus,
+    },
 }
 
 fn context_matches(
@@ -138,6 +143,14 @@ impl SignalCondition {
                 id.as_ref().is_none_or(|id| exit.context_id == *id)
                     && reason.is_none_or(|reason| exit.reason == Some(reason))
             }
+            (Self::AgentStatus { code_agent, status }, SignalTransitionKind::Agent(agent)) => {
+                let agent = agent.as_ref()?;
+                let actual = agent.status?;
+                code_agent
+                    .as_ref()
+                    .is_none_or(|expected| *expected == agent.code_agent)
+                    && actual == *status
+            }
             _ => return None,
         })
     }
@@ -191,6 +204,14 @@ impl SignalCondition {
                 id.as_ref().is_none_or(|id| exit.context_id == *id)
                     && reason.is_none_or(|reason| exit.reason == Some(reason))
             }
+            Self::AgentStatus { code_agent, status } => {
+                let agent = signals.agent.as_ref()?;
+                agent.status?;
+                code_agent
+                    .as_ref()
+                    .is_none_or(|expected| *expected == agent.code_agent)
+                    && agent.status == Some(*status)
+            }
         })
     }
 
@@ -227,12 +248,56 @@ impl SignalCondition {
                 Some(after_revision),
             ));
         }
-        observed_after(session, after_revision, |kind| self.inspect(kind))
+        observed_after(session, after_revision, |kind| {
+            if matches!(self, Self::AgentStatus { .. })
+                && matches!(kind, SignalTransitionKind::Agent(Some(agent))
+                    if agent.status_revision <= after_revision)
+            {
+                None
+            } else {
+                self.inspect(kind)
+            }
+        })
     }
 
     fn after_current(&self, session: &Session, after_revision: u64) -> Result<Option<bool>, Error> {
         if matches!(self, Self::IdentifiedCommandCompleted { .. }) {
             return self.after(session, after_revision);
+        }
+        if matches!(
+            self,
+            Self::AgentStatus { .. } | Self::Progress { .. } | Self::ProgressCompleted
+        ) {
+            let mut result = Ok(None);
+            session.signal_matches(|state| {
+                result = observed_after(session, after_revision, |kind| {
+                    // Restoring an ancestor is not a fresh report from that ancestor.
+                    let same_reporter = match kind {
+                        SignalTransitionKind::Agent(Some(observed)) => {
+                            state.agent.as_ref().is_some_and(|current| {
+                                current.context_id == observed.context_id
+                                    && current.code_agent == observed.code_agent
+                                    && current.session_id == observed.session_id
+                                    && observed.status_revision > after_revision
+                            })
+                        }
+                        SignalTransitionKind::Progress(Some(observed)) => state
+                            .progress
+                            .as_ref()
+                            .is_some_and(|current| current.context_id == observed.context_id),
+                        SignalTransitionKind::Progress(None) => state.progress.is_none(),
+                        _ => false,
+                    };
+                    if same_reporter {
+                        self.inspect(kind)
+                    } else {
+                        None
+                    }
+                })
+                .map(|observed| observed.and(self.inspect_current(state)));
+                false
+            });
+            return result;
         }
         let current = self.current(session);
         let observed = observed_after(session, after_revision, |kind| self.inspect(kind))?;

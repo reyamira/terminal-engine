@@ -304,6 +304,11 @@ impl Registry {
         }
         let mut candidate = current.clone();
         let result = apply(&mut candidate)?;
+        self.commit(&mut current, candidate)?;
+        Ok(result)
+    }
+
+    fn commit(&self, current: &mut State, candidate: State) -> Result<()> {
         candidate.validate()?;
         if let Err(error) = storage::save(&self.dir, &candidate) {
             if matches!(&error, Error::Uncertain(_)) {
@@ -312,7 +317,7 @@ impl Registry {
             return Err(error);
         }
         *current = candidate;
-        Ok(result)
+        Ok(())
     }
 
     /// Mint a bearer ticket. Its destination is an Iroh endpoint ticket; only a
@@ -609,14 +614,26 @@ impl Registry {
 
     /// Record consent to request control without changing the guest's authority.
     pub fn request_guest_control(&self, id: EndpointId) -> Result<()> {
-        self.change(|state| {
-            let guest = state.snapshot.guests.get_mut(&id).ok_or(Error::Denied)?;
-            if !guest.identity.grant.valid() || !guest.control_allowed {
-                return Err(Error::Denied);
-            }
-            guest.control_requested = true;
-            Ok(())
-        })
+        let mut current = self.state.lock().map_err(|_| Error::Denied)?;
+        if self.unusable.load(Ordering::Acquire) {
+            return Err(Error::Denied);
+        }
+        let guest = current.snapshot.guests.get(&id).ok_or(Error::Denied)?;
+        if !guest.identity.grant.valid() || !guest.control_allowed {
+            return Err(Error::Denied);
+        }
+        // A guest can retry consent requests, but cannot force repeated disk commits.
+        if guest.control_requested {
+            return Ok(());
+        }
+        let mut candidate = current.clone();
+        candidate
+            .snapshot
+            .guests
+            .get_mut(&id)
+            .expect("validated guest")
+            .control_requested = true;
+        self.commit(&mut current, candidate)
     }
 
     /// Change input permission only. Other guest writers lose input first.

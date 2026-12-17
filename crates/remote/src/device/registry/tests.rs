@@ -2,7 +2,7 @@ use super::*;
 use crate::{Access, read_key};
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
 };
 
 fn identity(name: &str) -> Identity {
@@ -175,6 +175,22 @@ fn backup_rotation_and_recovery_do_not_restore_revoked_grants() {
     let app = SecretKey::generate().public();
     registry.device(approved, Some(identity("phone"))).unwrap();
     registry.app(app, Some(identity("editor"))).unwrap();
+    let publisher = SecretKey::generate().public();
+    registry
+        .publisher(publisher, identity("publisher"))
+        .unwrap();
+    let pending = SecretKey::generate().public();
+    let pending_ticket = registry
+        .invite(address.clone(), identity("pending"), 60, false)
+        .unwrap();
+    registry.redeem(pending, &pending_ticket).unwrap();
+    let guest = SecretKey::generate().public();
+    let mut temporary = identity("guest");
+    temporary.grant.session =
+        Some(serde_json::from_str("\"00000000-0000-0000-0000-000000000001\"").unwrap());
+    temporary.grant.expires = Some(u64::MAX);
+    let share = registry.share(address.clone(), temporary, 60).unwrap();
+    registry.redeem_guest(guest, &share).unwrap();
     registry
         .host(
             address.id,
@@ -194,6 +210,15 @@ fn backup_rotation_and_recovery_do_not_restore_revoked_grants() {
     assert_ne!(new_id, address.id);
     let rotated = Registry::open(&dir).unwrap();
     assert!(rotated.snapshot().devices.contains_key(&approved));
+    assert!(rotated.snapshot().apps.contains_key(&app));
+    assert!(rotated.snapshot().publishers.contains_key(&publisher));
+    assert!(rotated.snapshot().pending.is_empty());
+    assert!(rotated.snapshot().guests.is_empty());
+    assert!(!rotated.terminal_grants().contains_key(&guest));
+    assert!(matches!(
+        rotated.redeem_guest(SecretKey::generate().public(), &share),
+        Err(Error::Denied)
+    ));
     assert!(rotated.is_revoked(revoked_before));
     // This tombstone is absent from the older backup.
     let revoked_later = SecretKey::generate().public();
@@ -209,6 +234,8 @@ fn backup_rotation_and_recovery_do_not_restore_revoked_grants() {
     let restored = Registry::open(&dir).unwrap();
     assert!(restored.snapshot().devices.is_empty());
     assert!(restored.snapshot().apps.is_empty());
+    assert!(restored.snapshot().publishers.is_empty());
+    assert!(restored.snapshot().guests.is_empty());
     assert!(restored.snapshot().pending.is_empty());
     assert!(restored.is_revoked(approved));
     assert!(restored.is_revoked(revoked_later));
@@ -666,5 +693,85 @@ fn incomplete_current_revocation_state_is_rejected() {
         serde_json::to_vec(&incomplete).unwrap(),
     )
     .unwrap();
+    assert!(Registry::open(&dir).is_err());
+}
+
+#[test]
+fn guest_capacity_preserves_unconsumed_tickets_and_repeated_requests_do_not_write() {
+    let (_root, dir, registry, address) = setup();
+    let mut guest = identity("guest");
+    guest.grant.session =
+        Some(serde_json::from_str("\"00000000-0000-0000-0000-000000000001\"").unwrap());
+    guest.grant.expires = Some(u64::MAX);
+    guest.grant.access.write = true;
+    let mut peers = Vec::new();
+    for byte in 1..=32 {
+        let peer = SecretKey::from_bytes(&[byte; 32]).public();
+        let ticket = registry.share(address.clone(), guest.clone(), 60).unwrap();
+        registry.redeem_guest(peer, &ticket).unwrap();
+        peers.push(peer);
+    }
+    registry.request_guest_control(peers[0]).unwrap();
+    let inode = fs::metadata(dir.join("registry.json")).unwrap().ino();
+    registry.request_guest_control(peers[0]).unwrap();
+    assert_eq!(
+        fs::metadata(dir.join("registry.json")).unwrap().ino(),
+        inode
+    );
+
+    let waiting = SecretKey::from_bytes(&[33; 32]).public();
+    let ticket = registry.share(address, guest, 60).unwrap();
+    assert!(matches!(
+        registry.redeem_guest(waiting, &ticket),
+        Err(Error::Busy)
+    ));
+    registry.revoke_guest(peers[0]).unwrap();
+    assert!(registry.redeem_guest(waiting, &ticket).unwrap());
+    let reopened = Registry::open(&dir).unwrap();
+    assert!(reopened.terminal_grants().contains_key(&waiting));
+    assert!(!reopened.terminal_grants().contains_key(&peers[0]));
+    assert!(reopened.request_guest_control(peers[0]).is_err());
+
+    registry
+        .change(|state| {
+            state
+                .snapshot
+                .guests
+                .get_mut(&peers[1])
+                .unwrap()
+                .identity
+                .grant
+                .expires = Some(0);
+            Ok(())
+        })
+        .unwrap();
+    let replacement = SecretKey::from_bytes(&[34; 32]).public();
+    let ticket = registry
+        .share(
+            EndpointAddr::new(read_key(&dir.join("device.key")).unwrap().public()),
+            reopened.snapshot().guests[&waiting].identity.clone(),
+            60,
+        )
+        .unwrap();
+    assert!(registry.redeem_guest(replacement, &ticket).unwrap());
+    let snapshot = Registry::open(&dir).unwrap().snapshot();
+    assert!(snapshot.guests.contains_key(&replacement));
+    assert!(!snapshot.guests.contains_key(&peers[1]));
+}
+
+#[test]
+fn registry_rejects_linked_and_malformed_key_files() {
+    let (root, dir, _registry, _address) = setup();
+    let key = dir.join("device.key");
+    let linked = root.path().join("linked-key");
+    fs::hard_link(&key, &linked).unwrap();
+    assert!(Registry::open(&dir).is_err());
+    fs::remove_file(&linked).unwrap();
+    let bytes = fs::read(&key).unwrap();
+    fs::write(&key, &bytes[..31]).unwrap();
+    assert!(Registry::open(&dir).is_err());
+    fs::write(&key, bytes).unwrap();
+    fs::rename(&key, &linked).unwrap();
+    symlink(&linked, &key).unwrap();
     assert!(Registry::open(&dir).is_err());
 }

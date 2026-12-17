@@ -1,0 +1,266 @@
+# Remote and container terminals
+
+Use this path when a terminal runs on another machine or inside a container.
+Choose an adapter for an installed SSH or container client.
+Choose native remote sessions for authenticated replicas, writer leases, and reconnection.
+
+## Choose a remote owner
+
+| Need | Start path |
+| --- | --- |
+| Existing SSH, Docker, or Podman setup | [Process adapters](#remote-and-container-terminals) |
+| One authenticated host and client | [Native remote sessions](#native-remote-sessions) |
+| Shared routing, approved applications, or enrollment | [Device service](device.md) |
+| Shells independent of an application and device restart | [Supervisor](supervisor.md) |
+| Export and state recovery | [Recording and recovery](recording-recovery.md) |
+
+The engine does not connect to external peers until you configure and start that connection.
+Pair only authorized machines. A writer can run commands as the host user.
+
+## Remote and container terminals
+
+With `pty`, use `remote::Ssh` for OpenSSH or `remote::Container` for Docker
+and Podman. Use `spawn` for an interactive session or pass the adapter's
+`command()?` result to structured execution. Install the selected client
+separately. OpenSSH ignores SSH configuration files and requires a trusted
+host key and noninteractive login. Remote commands require POSIX shell quoting.
+Container clients inherit their configured runtime and connection settings.
+Resize delivery is asynchronous. Wait for the remote program to report its
+new size before relying on the change.
+
+The engine owns the local client process. Its exit status can indicate a
+connection failure. Closing the local PTY does not guarantee that a remote
+process stopped. Do not retry a command solely because a connection failed.
+
+## Native remote sessions
+
+`terminal-engine-remote` runs the PTY on the machine doing the work. It needs
+neither SSH nor a hosted networking account. A client can leave and reattach
+while the host stays alive. Stopping a standalone host ends its PTYs.
+An embedded application retains its own sessions. A saved checkpoint
+restores terminal state for replay, not a running process.
+
+This checkout negotiates a common protocol version and capabilities with
+new peers. It also accepts `terminal-engine/remote/2` peers with a limited
+feature set. This does not extend to 0.1.3 endpoints or make arbitrary native
+checkpoints portable. The local broker and applications must agree on
+`terminal-engine/control/2`. New readers accept version 1 parser continuations.
+
+For one fixed session, choose a `terminal_engine_remote::target::Target`:
+
+- `Target::local(Arc<Host>, access)` uses the host mailbox without a network
+  listener. Only trusted host code may assign access. Keep driving an embedded
+  scheduler and pumping its owner while requests are pending.
+- `Target::remote(network, address).await?` connects to an authenticated server.
+- `Target::device(client, host_id)` uses an approved application key. It handles
+  device-owned sessions and sessions published by other applications.
+
+```rust,ignore
+let mut terminal = target.attach(session_id).await?;
+let initial = terminal.observation()?;
+terminal.claim().await?;
+let (id, status) = terminal.send("pwd\n").await?;
+terminal.resize(120, 40).await?;
+let current = terminal.observe().await?;
+terminal.close().await?;
+```
+
+Use `target.sessions().await?` for discovery before attaching. Attachment
+loads a replica, not writer authority. `observation()` reads the local copy;
+`observe()` refreshes it first. Use `watch()` for the next change. For recovery
+across client crashes, save your own UUID before calling `input(id, bytes)`.
+`send` generates an ID and keeps the last unconfirmed ID in `diagnostics()`.
+Never infer command execution from an input acknowledgement.
+
+For the published version:
+
+```toml
+[dependencies]
+terminal-engine = "=0.3.0"
+terminal-engine-remote = { version = "=0.3.0", features = ["directory", "blobs"] }
+```
+
+The remote crate requires neither feature for direct PTY connections.
+`directory` includes `device`. Use `device` alone to omit the directory database.
+`blobs` enables the streaming export path independently.
+
+With the optional `history-store` feature, set `"history": true` and
+`"history_store": "/private/path/history.redb"` in the standalone host config.
+Keep this file outside all shared directories. A device service can use
+`Device::start_with_host` with `Host::with_archive` instead. Neither live
+session access nor a remote history grant exposes earlier sessions.
+
+**Pair only trusted machines.** A `serve` configuration gives each allowed
+peer every hosted session, including live output and scrollback. The optional
+device service below supports narrower grants. A writer can run commands as
+the host user. Verify endpoint
+IDs through a trusted channel before exchanging address files. A full sync
+restores a native checkpoint and requires compatible native builds.
+
+Build the host and client from the same checkout. Generate a separate key
+locally on each device. The command prints only its public ID.
+
+```sh
+cargo build --release -p terminal-engine-remote -p terminal-engine-operations --features terminal-engine-operations/remote
+terminal-engine-remote keygen device.key
+```
+
+Use the built binaries from Cargo's release directory. On the host, replace
+`CLIENT_PUBLIC_ID` with the client's ID in `host.json`:
+
+```json
+{
+  "key": "device.key",
+  "peers": {"CLIENT_PUBLIC_ID": {"write": true, "history": true}},
+  "commands": [["/bin/sh"]],
+  "history": true
+}
+```
+
+Run `terminal-engine-remote serve host.json > endpoint.json` on the host.
+Copy only `endpoint.json` to the client. Verify its host ID. Keep each private
+key on its own machine. The direct addresses in the file must be reachable.
+
+```sh
+terminal-engine-operations remote --key-file device.key --endpoint-file endpoint.json list
+terminal-engine-operations --allow claim --allow send remote --key-file device.key --endpoint-file endpoint.json --attach UUID --claim repl
+```
+
+Replace `UUID` with the listed session ID. Use `remote ... batch` for JSON
+lines or `remote ... mcp` for MCP. The client grants do not override host
+policy. The Rust API also supports live revocation with `Server::set_access`.
+To include the UniFFI client, run `bash crates/bindings/generate-bindings.sh --remote python`.
+
+Direct mode disables relays and public endpoint lookup. For a self-hosted
+[Iroh relay](https://docs.iroh.computer/concepts/relays), set `"relays":
+["https://relay.example.org"]` on the host. Supply `--relay https://relay.example.org`
+on the client. Explicit routes must use configured relays. Iroh can learn
+additional routes from peers. Enforce strict relay destinations with network
+egress controls. Refresh direct address files after address changes when no
+configured route remains usable.
+
+In this checkout, relay-enabled endpoints use a 2-second keepalive interval
+and a 6-second idle timeout for direct paths. This costs extra idle traffic
+but gives QUIC time to switch to a working relay within the 10-second request
+deadline. Switching paths preserves the connection and writer grant. It does
+not guarantee delivery. If a write is uncertain, check its receipt instead
+of repeating it. Direct-only endpoints keep Iroh's default timers.
+
+For optional transfers, configure `"files": {"root": "/srv/share", "max_bytes": 10485760}`
+and grant `"files": true` to selected peers. Use a dedicated private directory.
+`Client::upload` and `Client::download` accept single file names. They do not
+replace existing files. File grants do not sandbox a shell with write access.
+
+In Rust, use `Client::call` with `List`, `Attach`, then `Claim` for input.
+Use `Replica::sync` followed by `Replica::watch` until `is_complete()`.
+The host sends ordered changes or a full snapshot after a gap. A reconnect
+restores the attachment, never the writer grant. Keep the UUID of each input.
+After an uncertain write, query `Receipt` rather than sending again. Missing
+evidence does not mean the command failed. The host tracks up to 4,096 inputs
+across all sessions. A pending durable receipt keeps its slot until the host
+queues the final update. If all slots are pending, new submissions return
+`Busy`. Never reuse an input ID, even after eviction. The receipt records
+PTY delivery, not child consumption.
+
+`Client::negotiated_protocol().await?` reports implementation support, not
+permissions. Legacy peers do not advertise optional blob streams. For network
+changes use `network_change()`; on platform wake use `resume()`. To replace
+the route explicitly, call `reconnect_via` with the same peer ID. Subscribe
+to `subscribe_route_health()` again after the connection ends. Path migration
+does not require a new claim. A replacement connection does.
+Iroh 1.7 tracks multiple paths and selects one for application data.
+Its default policy prefers direct paths and uses relay paths as backups.
+The engine does not stripe terminal traffic or duplicate writes across links.
+If an endpoint owner confirms a failed home relay, it can use
+`Server::withdraw_failed_relay` to trigger a fresh selection. Keep the returned
+configuration for `restore_relay`. Serialize changes to a shared endpoint.
+Advertise a replacement route only after the host registers with that relay.
+An owner can query `Host::writer(session).await?` and match the connection
+UUID against `Server::active()`. Never treat a client's cached lease as authority.
+
+For opt-in recovery, enable `delivery-store` and open a private
+`delivery::Store` outside the owner thread. Use `Host::with_delivery` and
+retain a store handle. `Store::get(peer, id)` returns evidence across host
+restarts, not a way to send more input to a dead process. Records include
+process and sharing generations, receipt status and recovery cursors, not
+raw input or checkpoint contents. Protect the file as sensitive metadata.
+Receipt and recovery metadata each default to 4,096 records and seven days.
+Checkpoints update recovery metadata for the corresponding process and share
+generation, not every receipt. The host keeps the input fingerprint key in
+memory only. Opening an older journal removes the old key entry but does not
+securely erase old database pages. A pending reservation after a crash can
+mean that the PTY already received the input. Never replay it.
+For trusted local callers, `Target::local_as` uses a stable application key
+instead of a fresh identity for every attachment.
+
+Use `Client::key(id, event)` for physical keyboard events. The host encodes
+`KeyInput` against the live terminal modes. Keep `Input` for pre-encoded bytes.
+Both use the same writer lease, UUID namespace and receipt lookup.
+
+Run `cargo run --release -p terminal-engine-remote --example remote_perf`
+for a local QUIC echo and reconnect measurement. It does not measure WAN latency.
+
+For resumable exports in Rust, call `Client::artifact_export` on an attached
+session with history permission. Save the manifest. Call `download_artifact`
+with that manifest and a private read/write file opened without append mode. After
+reconnection, reuse both. The client checks existing ranges and verifies
+the final BLAKE3 digest. The host can evict exports and loses them on restart.
+Set `"recording":true` on the machine hosting the PTY to enable recording
+exports. This setting is independent of command
+history. The first recording export seals capture without stopping the PTY.
+Even without raw input capture, echoed secrets can appear in recorded output.
+
+With `blobs` enabled on both ends, `Client::download_artifact_blobs` accepts
+the same manifest and destination. It streams missing ranges over an authenticated
+terminal connection. It reuses the bounded export cache, without a separate
+filesystem store, worker runtime or public hash listener. It permits four concurrent
+transfers per server and two per client. Each connection can request 256 MiB
+of payload, including failed attempts. Each transfer has a 120-second network
+deadline. The default `download_artifact` method remains available. Neither
+method grants file access.
+
+## Share an existing session
+
+Use this option inside the trusted process that owns the scheduler. Pass a
+`Host` to `Server::bind` or to `Device::start_with_host`. Do not distribute the
+service's private state to client applications.
+
+```rust,ignore
+let (host, mut owner) = terminal_engine_remote::Host::embedded(&scheduler);
+owner.share(&mut scheduler, existing_session)?;
+let device = Device::start_with_host(state_dir, config, host).await?;
+```
+
+Leave `commands` empty and disable `history` and `recording` in this device
+configuration. The application controls capture on its own sessions.
+Remote requests wake the existing scheduler. After `scheduler.service()`,
+call `owner.pump(&mut scheduler)?` before the next wait. Keep servicing
+requests while the network service shuts down. Never block that thread on
+a remote operation that needs the same scheduler.
+
+If the application already uses `SessionService`, pass its event-loop waker
+to `Host::embedded_with_waker` instead. Call `share` and `pump` on the
+application's `HashMap<SessionId, Session>` or implement `HostedSessions` for
+its own container. Keep `SessionService` responsible for processing PTY output.
+
+Call `owner.unshare(id)` to stop sharing without closing the local PTY.
+An embedded host does not export an application's recording by default.
+`owner.allow_recording_export(id, true)?` permits a remote history reader
+to seal the application's recording. This includes any input the application
+chose to record. Review capture settings before granting access.
+
+With the `device` feature, `device::managed::ManagedHost::with_scheduler`
+starts networking on a separate thread. Use `with_waker` for direct owners.
+Keep the same owner-side share, service and pump loop. Startup, failure and
+shutdown wake the owner. Read `status()` or `subscribe()` for the result.
+Call `begin_shutdown()` on the owner before waiting for network cleanup.
+This releases remote attachments, not the application's local terminals.
+
+## Device services and independent owners
+
+See the [device guide](device.md) for enrollment, application keys, publication, private directories, and optional infrastructure.
+See the [supervisor guide](supervisor.md) for live process ownership across application exits.
+
+## Related guidance
+
+See [diagnostics and errors](diagnostics.md), [compatibility and stability](compatibility.md), and the [capability index](../README.md).

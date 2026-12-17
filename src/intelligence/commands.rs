@@ -23,6 +23,8 @@ pub enum CommandBoundary {
     CommandEnd,
     PromptStart,
     ProcessExit,
+    /// The explicitly reported shell scope ended without a command-end marker.
+    ContextExit,
 }
 
 /// Timing is local to this process, including when events come from replay.
@@ -33,6 +35,8 @@ pub struct CommandRecord {
     /// Protocol that supplied the first boundary for this command.
     pub protocol: ShellProtocol,
     pub prompt_id: Option<PromptId>,
+    /// Active command in an explicit ancestor shell. No process-tree inference.
+    pub parent_id: Option<CommandId>,
     /// Revision of the latest observation affecting this record.
     pub revision: u64,
     /// Explicit output-start marker, not the start of user input.
@@ -81,6 +85,13 @@ pub struct CommandHistory {
     prompts: VecDeque<PromptRecord>,
     next_command: u64,
     next_prompt: u64,
+    root: ShellScope,
+    scopes: Vec<ShellScope>,
+}
+
+#[derive(Default, Debug)]
+struct ShellScope {
+    id: Option<String>,
     active: Option<CommandId>,
     pending_prompt: Option<PromptId>,
 }
@@ -124,13 +135,11 @@ impl CommandHistory {
     }
 
     pub fn latest_command(&self) -> Option<&CommandRecord> {
-        self.commands.back()
+        self.commands.iter().max_by_key(|command| command.revision)
     }
 
     pub fn active_command(&self) -> Option<&CommandRecord> {
-        self.commands
-            .back()
-            .filter(|command| Some(command.id) == self.active)
+        self.scope().active.and_then(|id| self.command(id))
     }
 
     #[cfg(feature = "session")]
@@ -142,12 +151,15 @@ impl CommandHistory {
     pub fn last_completed_command(&self) -> Option<&CommandRecord> {
         self.commands
             .iter()
-            .rev()
-            .find(|command| command.boundary == Some(CommandBoundary::CommandEnd))
+            .filter(|command| command.boundary == Some(CommandBoundary::CommandEnd))
+            .max_by_key(|command| command.revision)
     }
 
     pub fn last_failure(&self) -> Option<&CommandRecord> {
-        self.commands.iter().rev().find(|command| command.failed())
+        self.commands
+            .iter()
+            .filter(|command| command.failed())
+            .max_by_key(|command| command.revision)
     }
 
     pub fn prompt(&self, id: PromptId) -> Option<&PromptRecord> {
@@ -163,6 +175,57 @@ impl CommandHistory {
     pub fn next_prompt(&self, id: PromptId) -> Option<&PromptRecord> {
         self.prompts.iter().find(|prompt| prompt.id > id)
     }
+    fn scope(&self) -> &ShellScope {
+        self.scopes.last().unwrap_or(&self.root)
+    }
+
+    fn scope_mut(&mut self) -> &mut ShellScope {
+        self.scopes.last_mut().unwrap_or(&mut self.root)
+    }
+
+    pub(super) fn sync_contexts(
+        &mut self,
+        contexts: &[super::ExecutionContext],
+        revision: u64,
+        at: Instant,
+    ) -> bool {
+        let mut changed = false;
+        let mut common = 0;
+        for context in contexts
+            .iter()
+            .filter(|context| context.kind == Some(super::ExecutionContextKind::Shell))
+        {
+            if self
+                .scopes
+                .get(common)
+                .and_then(|scope| scope.id.as_deref())
+                == Some(&context.id)
+            {
+                common += 1;
+                continue;
+            }
+            while self.scopes.len() > common {
+                let scope = self.scopes.pop().expect("nested shell");
+                if let Some(id) = scope.active {
+                    self.close_id(id, CommandBoundary::ContextExit, None, revision, at);
+                }
+            }
+            changed = true;
+            self.scopes.push(ShellScope {
+                id: Some(context.id.clone()),
+                ..Default::default()
+            });
+            common += 1;
+        }
+        while self.scopes.len() > common {
+            let scope = self.scopes.pop().expect("nested shell");
+            changed = true;
+            if let Some(id) = scope.active {
+                self.close_id(id, CommandBoundary::ContextExit, None, revision, at);
+            }
+        }
+        changed
+    }
 
     pub(super) fn shell(
         &mut self,
@@ -175,7 +238,7 @@ impl CommandHistory {
             ShellPhase::PromptStart
                 if matches!(signal.prompt_kind, None | Some(ShellPromptKind::Primary)) =>
             {
-                if repeated && self.active.is_none() {
+                if repeated && self.scope().active.is_none() {
                     return false;
                 }
                 self.close(CommandBoundary::PromptStart, None, revision, at);
@@ -194,15 +257,21 @@ impl CommandHistory {
                     at,
                     kind: signal.prompt_kind,
                 });
-                self.pending_prompt = Some(id);
+                self.scope_mut().pending_prompt = Some(id);
                 true
             }
-            ShellPhase::OutputStart if self.active.is_none() => {
-                self.push_command(Some(at), revision, signal.protocol);
+            ShellPhase::OutputStart => {
+                if let Some(id) = self.scope().active
+                    && let Some(command) = self.commands.iter_mut().find(|command| command.id == id)
+                {
+                    command.revision = revision;
+                } else {
+                    self.push_command(Some(at), revision, signal.protocol);
+                }
                 true
             }
             ShellPhase::CommandEnd => {
-                if self.active.is_none() {
+                if self.scope().active.is_none() {
                     self.push_command(None, revision, signal.protocol);
                 }
                 self.close(CommandBoundary::CommandEnd, signal.exit_code, revision, at)
@@ -212,16 +281,26 @@ impl CommandHistory {
     }
 
     pub(super) fn exited(&mut self, revision: u64, at: Instant) -> bool {
-        self.pending_prompt = None;
-        self.close(CommandBoundary::ProcessExit, None, revision, at)
+        self.root.pending_prompt = None;
+        let mut changed = false;
+        if let Some(id) = self.root.active.take() {
+            changed |= self.close_id(id, CommandBoundary::ProcessExit, None, revision, at);
+        }
+        for index in 0..self.scopes.len() {
+            self.scopes[index].pending_prompt = None;
+            if let Some(id) = self.scopes[index].active.take() {
+                changed |= self.close_id(id, CommandBoundary::ProcessExit, None, revision, at);
+            }
+        }
+        changed
     }
 
     pub(super) fn reset(&mut self) -> bool {
         let changed = !self.commands.is_empty() || !self.prompts.is_empty();
         self.commands.clear();
         self.prompts.clear();
-        self.active = None;
-        self.pending_prompt = None;
+        self.root = ShellScope::default();
+        self.scopes.clear();
         changed
     }
 
@@ -237,12 +316,32 @@ impl CommandHistory {
             .expect("command IDs exhausted");
         let id = CommandId(self.next_command);
         if self.commands.len() == COMMAND_HISTORY_LIMIT {
-            self.commands.pop_front();
+            // At most 33 reported shell scopes can be active. Keep their evidence
+            // while evicting the oldest closed command, rather than losing a parent.
+            let oldest_closed = self
+                .commands
+                .iter()
+                .position(|command| !command.is_active())
+                .expect("bounded shell depth leaves closed history");
+            self.commands.remove(oldest_closed);
         }
+        let parent_id = self
+            .scopes
+            .iter()
+            .rev()
+            .skip(1)
+            .find_map(|scope| scope.active)
+            .or_else(|| {
+                (!self.scopes.is_empty())
+                    .then_some(self.root.active)
+                    .flatten()
+            });
+        let prompt_id = self.scope_mut().pending_prompt.take();
         self.commands.push_back(CommandRecord {
             id,
             protocol,
-            prompt_id: self.pending_prompt.take(),
+            prompt_id,
+            parent_id,
             revision,
             started_at,
             ended_at: None,
@@ -250,7 +349,7 @@ impl CommandHistory {
             boundary: None,
             exit_code: None,
         });
-        self.active = Some(id);
+        self.scope_mut().active = Some(id);
     }
 
     fn close(
@@ -260,14 +359,23 @@ impl CommandHistory {
         revision: u64,
         at: Instant,
     ) -> bool {
-        let Some(id) = self.active.take() else {
+        let Some(id) = self.scope_mut().active.take() else {
             return false;
         };
-        let command = self
-            .commands
-            .back_mut()
-            .expect("active command is retained");
-        debug_assert_eq!(command.id, id);
+        self.close_id(id, boundary, exit_code, revision, at)
+    }
+
+    fn close_id(
+        &mut self,
+        id: CommandId,
+        boundary: CommandBoundary,
+        exit_code: Option<i32>,
+        revision: u64,
+        at: Instant,
+    ) -> bool {
+        let Some(command) = self.commands.iter_mut().find(|command| command.id == id) else {
+            return false;
+        };
         command.revision = revision;
         command.ended_at = (boundary == CommandBoundary::CommandEnd).then_some(at);
         command.boundary_at = Some(at);

@@ -66,6 +66,7 @@ impl State {
                     .map(|entry| CommandInfo {
                         id: entry.id.0,
                         prompt_id: entry.prompt_id.map(|id| id.0),
+                        parent_id: entry.parent_id.map(|id| id.0),
                         revision: entry.revision,
                         protocol: entry.protocol,
                         boundary: entry.boundary.map(|boundary| match boundary {
@@ -75,6 +76,9 @@ impl State {
                             }
                             terminal_engine::CommandBoundary::ProcessExit => {
                                 CommandEnd::ProcessExit
+                            }
+                            terminal_engine::CommandBoundary::ContextExit => {
+                                CommandEnd::ContextExit
                             }
                         }),
                         exit_code: entry.exit_code,

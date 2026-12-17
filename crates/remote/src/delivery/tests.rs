@@ -95,6 +95,22 @@ fn bounded_retention_pins_in_flight_reservations_and_never_resurrects_evicted_ro
 }
 
 #[test]
+fn updates_cannot_replace_another_share_generations_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("delivery.redb"), Options::default()).unwrap();
+    let pending = record(peer(1));
+    store.reserve(&pending).unwrap();
+    let mut other_share = pending.clone();
+    other_share.evidence.share_generation = Uuid::new_v4();
+    delivered(&mut other_share);
+    store.update(&other_share).unwrap();
+    assert_eq!(
+        store.get(peer(1), pending.evidence.id).unwrap().unwrap(),
+        pending.evidence,
+    );
+}
+
+#[test]
 fn expiry_and_generation_changes_cannot_be_reported_as_current_acceptance() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(

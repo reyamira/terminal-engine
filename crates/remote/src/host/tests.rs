@@ -761,3 +761,72 @@ fn busy_artifact_worker_preserves_capture_and_revokes_in_flight_results() {
         terminal_engine::recording::Event::Output { bytes } if bytes == b"after-busy"
     )));
 }
+
+#[test]
+fn semantic_snapshot_uses_host_evidence_and_requires_history_permission() {
+    let (mut host, session, _) = owner();
+    let connection = Uuid::new_v4();
+    respond(&mut host, connection, Request::Attach { session }).unwrap();
+    host.scheduler
+        .with_session(session, |source| {
+            source
+                .feed(
+                    concat!(
+                        "\x1b]3008;start=remote;type=remote;targethost=server\x07",
+                        "\x1b]133;C\x07\x1b]9;4;1;40\x07\x1b[?1049h",
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        })
+        .unwrap();
+    let expected = host
+        .scheduler
+        .session(session)
+        .unwrap()
+        .activity_intelligence();
+    let expected_command = host
+        .scheduler
+        .session(session)
+        .unwrap()
+        .active_command()
+        .unwrap()
+        .id
+        .0;
+    let Response::Semantic {
+        session: actual,
+        intelligence,
+        active_command_id,
+        commands,
+    } = respond(&mut host, connection, Request::Semantic).unwrap()
+    else {
+        panic!("semantic snapshot")
+    };
+    assert_eq!(actual, session);
+    assert_eq!(intelligence, expected);
+    assert!(intelligence.application.unwrap().alternate_screen);
+    assert_eq!(
+        intelligence
+            .remote_context()
+            .unwrap()
+            .target_host
+            .as_deref(),
+        Some("server")
+    );
+    assert_eq!(active_command_id, Some(expected_command));
+    assert!(commands.iter().any(|command| command.id == expected_command
+        && command.start_observed
+        && !command.completion_observed));
+    let (reply, _) = oneshot::channel();
+    assert!(matches!(
+        host.dispatch(&mut Call {
+            connection,
+            peer: peer(1),
+            access: Access::READ_ONLY,
+            request: HostRequest::Remote(Request::Semantic),
+            expected: None,
+            reply,
+        }),
+        Err(Error::Denied)
+    ));
+}

@@ -62,6 +62,9 @@ pub struct TerminalIntelligence {
     /// The latest command end survives a following prompt. A full reset clears it.
     #[serde(default)]
     pub last_command: Option<CommandCompletion>,
+    /// Current native VT modes, sampled after an output batch. Not application identity.
+    #[serde(default)]
+    pub application: Option<InteractiveApplicationState>,
     pub progress: Option<ProgressSignal>,
     pub bell: Option<BellSignal>,
     pub notification: Option<NotificationSignal>,

@@ -213,3 +213,48 @@ fn application_state_uses_native_modes_not_visible_text() {
         })
     ));
 }
+
+#[cfg(feature = "session")]
+#[test]
+fn application_evidence_does_not_require_history_or_accept_screen_text() {
+    let mut session = replay();
+    session.feed(b"vim awaiting input").unwrap();
+    let before = session.activity_intelligence();
+    assert!(!before.application.unwrap().alternate_screen);
+    session.feed(b"\x1b[?1049h\x1b[?1003h").unwrap();
+    let after = session.activity_intelligence();
+    assert!(after.application.unwrap().alternate_screen);
+    assert!(after.revision > before.revision);
+    assert!(
+        session
+            .signal_transitions(before.revision)
+            .transitions
+            .iter()
+            .any(|transition| {
+                matches!(transition.kind, SignalTransitionKind::InteractiveApplication(application)
+            if application.alternate_screen && application.mouse_tracking)
+            })
+    );
+    assert!(!session.semantic_timeline(0).enabled);
+}
+
+#[test]
+fn child_progress_cannot_clear_or_outlive_parent_progress() {
+    let mut state = Intelligence::default();
+    state.apply(Event::Progress {
+        state: ProgressSignalState::Set,
+        progress: Some(20),
+    });
+    state.apply(Event::Context(b"start=child;type=app"));
+    state.apply(Event::ClearProgress);
+    assert_eq!(state.snapshot().progress.unwrap().progress, Some(20));
+    state.apply(Event::Progress {
+        state: ProgressSignalState::Set,
+        progress: Some(100),
+    });
+    assert_eq!(state.snapshot().progress.unwrap().progress, Some(100));
+    state.apply(Event::Context(b"end=child"));
+    assert_eq!(state.snapshot().progress.unwrap().progress, Some(20));
+    state.apply(Event::Exited(0));
+    assert!(state.snapshot().progress.is_none());
+}

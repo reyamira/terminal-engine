@@ -104,7 +104,7 @@ fn transparent_smoke(
     options.appearance.background_opacity_cells = true;
     let mut session = Session::replay(SessionOptions {
         columns: 24,
-        rows: 4,
+        rows: 7,
         cell_width: options.cell_width,
         cell_height: options.cell_height,
         shell_integration: false,
@@ -116,11 +116,13 @@ fn transparent_smoke(
             "\x1b[38;2;245;230;210m\x1b[4:1mA\x1b[4:2mB\x1b[4:3mC\x1b[4:4mD\x1b[4:5mE",
             "\x1b[0m\x1b[2;1H\x1b[1;3;9;53;48;2;30;70;110mffi e\u{301}",
             "\x1b[0m\x1b[3;1Hالعربية 日本 ❤\u{fe0e}",
-            "\x1b[4;1H\x1b[2;4:3mretained",
+            "\x1b[0m\x1b[4;1H❤\u{fe0f} 👩\u{200d}💻 👍🏽",
+            "\x1b[0m\x1b[5;1Hनमस्ते क्षि",
+            "\x1b[0m\x1b[7;1H\x1b[2;4:3mretained",
         )
         .as_bytes(),
     )?;
-    let (width, height) = options.dimensions(24, 4)?;
+    let (width, height) = options.dimensions(24, 7)?;
     let mut renderer = resources.renderer(options.clone())?;
     let mut readback = Readback::new(device, width, height)?;
     renderer.render(&mut session)?;
@@ -130,14 +132,26 @@ fn transparent_smoke(
             "transparent fixture did not contain background alpha and foreground coverage".into(),
         );
     }
+    // Require ink in each script row, not just somewhere in the complete frame.
+    // Missing-glyph boxes can pass this probe; font coverage needs separate review.
+    for row in 0..5 {
+        let start = ((options.padding + row * options.cell_height) * width * 4) as usize;
+        let end = start + (options.cell_height * width * 4) as usize;
+        if !baseline[start..end]
+            .chunks_exact(4)
+            .any(|pixel| pixel[3] > 128)
+        {
+            return Err(format!("Unicode fixture row {row} has no visible ink").into());
+        }
+    }
     renderer.render(&mut session)?;
     if readback.read(device, queue, renderer.native_texture())? != baseline {
         return Err("unchanged transparent fixture changed retained output".into());
     }
-    session.feed(b"\x1b[0m\x1b[4;1H\x1b[2K\x1b[38;2;40;220;90mupdated")?;
+    session.feed(b"\x1b[0m\x1b[7;1H\x1b[2K\x1b[38;2;40;220;90mupdated")?;
     renderer.render(&mut session)?;
     let updated = readback.read(device, queue, renderer.native_texture())?;
-    let unchanged_end = ((options.padding + 3 * options.cell_height) * width * 4) as usize;
+    let unchanged_end = ((options.padding + 6 * options.cell_height) * width * 4) as usize;
     if updated == baseline || updated[..unchanged_end] != baseline[..unchanged_end] {
         return Err("transparent sparse update changed unchanged rows or missed its update".into());
     }
@@ -148,6 +162,9 @@ fn transparent_smoke(
     }
     drop(fresh);
     resources.trim_caches()?;
+    if resources.memory_usage().cache_bytes != 0 {
+        return Err("shared cache trimming retained CPU cache payloads".into());
+    }
     renderer.render(&mut session)?;
     if readback.read(device, queue, renderer.native_texture())? != updated {
         return Err("glyph cache trimming changed transparent output".into());
@@ -251,11 +268,20 @@ fn rebind(
     let mut renderer = Renderer::new_with_gpu(
         RenderPolicy::Gpu,
         terminal_engine::rendering::RenderOptions {
-            cpu: options,
+            cpu: options.clone(),
             ..Default::default()
         },
         resources,
     )?;
+    let policy = terminal_engine::rendering::RenderOptions {
+        cpu: options,
+        ..Default::default()
+    };
+    let mut auto = Renderer::new_with_gpu(RenderPolicy::Auto, policy.clone(), resources)?;
+    let mut cpu = Renderer::new(RenderPolicy::Cpu, policy)?;
+    if auto.gpu_backend() != Some(GpuBackend::Portable) {
+        return Err("Auto policy did not start on the hardware GPU".into());
+    }
     if renderer.render_rgba(&mut *session)?.rgba() != baseline {
         return Err("policy readback differs from direct rendering".into());
     }
@@ -263,7 +289,7 @@ fn rebind(
     let (send, receive) = mpsc::sync_channel(1);
     device.set_device_lost_callback(move |reason, message| {
         notifier.notify(reason, message);
-        let _ = send.send(());
+        let _ = send.try_send(());
     });
     device.destroy();
     // A destroyed device may return an error while delivering its loss callback.
@@ -275,14 +301,29 @@ fn rebind(
     {
         return Err("destroyed device was not rejected".into());
     }
+    if auto.render_portable_texture(&mut *session).is_ok() {
+        return Err("Auto texture request hid device loss".into());
+    }
+    let fallback = auto.render_rgba(&mut *session)?;
+    if auto.backend() != terminal_engine::rendering::Backend::Cpu
+        || auto.fallback_reason().is_none()
+        || fallback.rgba() != cpu.render_rgba(&mut *session)?.rgba()
+        || auto.rebind_gpu(resources).is_ok()
+    {
+        return Err("Auto fallback or stale-device rejection failed".into());
+    }
     let (fresh_device, fresh_queue) =
         pollster::block_on(adapter.request_device(&GpuResources::recommended_device_descriptor()))?;
     let fresh = GpuResources::new(&fresh_device, &fresh_queue);
     fresh.install_device_lost_callback();
     renderer.rebind_gpu(&fresh)?;
+    auto.rebind_gpu(&fresh)?;
     if renderer.gpu_backend() != Some(GpuBackend::Portable)
         || renderer.fallback_reason().is_some()
         || renderer.render_rgba(&mut *session)?.rgba() != baseline
+        || auto.gpu_backend() != Some(GpuBackend::Portable)
+        || auto.fallback_reason().is_some()
+        || auto.render_rgba(&mut *session)?.rgba() != baseline
     {
         return Err("fresh-device rebind did not restore unchanged terminal pixels".into());
     }
@@ -383,7 +424,18 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
     check_presentation(&device, &queue, &renderer, &mut readback, &baseline)?;
     drop(renderer);
     drop(readback);
-    transparent_smoke(&resources, &device, &queue, &options)?;
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let mut scaled = options.clone();
+        scaled.font_size *= scale;
+        scaled.baseline *= scale;
+        scaled.cell_width = (scaled.cell_width as f32 * scale).round() as u32;
+        scaled.cell_height = (scaled.cell_height as f32 * scale).round() as u32;
+        scaled.padding = (scaled.padding as f32 * scale).round() as u32;
+        transparent_smoke(&resources, &device, &queue, &scaled)?;
+        if resources.memory_usage().total_bytes() != 0 {
+            return Err("released scaled renderers retained shared payloads".into());
+        }
+    }
     #[cfg(feature = "render-cpu")]
     rebind(
         &adapter,
@@ -407,10 +459,14 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
             "transparent_presentation_formats": 4,
             "transparent_retention": true,
             "unicode_and_decorations": true,
+            "pixel_scales": [1.0, 1.5, 2.0],
+            "emoji_and_complex_scripts": true,
+            "released_shared_payloads": true,
             "cache_trim": true,
             "cpu_parity": cfg!(feature = "render-cpu"),
             "rich_ime_parity": cfg!(feature = "render-cpu"),
             "fresh_device_rebind": cfg!(feature = "render-cpu"),
+            "auto_cpu_fallback": cfg!(feature = "render-cpu"),
         })
     );
     Ok(())

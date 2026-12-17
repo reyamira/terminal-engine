@@ -45,6 +45,7 @@ mod storage;
 
 use crate::device::{DeviceClient, Publication, StateLock};
 use crate::{EndpointAddr, EndpointId, Error, Host, Result, SessionId, Uuid};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -249,7 +250,13 @@ impl PreparedSupervisor {
             device: identity.device,
             local: local.as_ref().map(|local| local.address.clone()),
         };
-        storage::save_discovery(&directory, &discovery)?;
+        if let Err(error) = storage::save_discovery(&directory, &discovery) {
+            if let Some(local) = local {
+                local.shutdown().await;
+            }
+            endpoint.close().await;
+            return Err(error);
+        }
         let stop = CancellationToken::new();
         let (tx, rx) = mpsc::channel(8);
         let service_stop = stop.clone();
@@ -272,8 +279,13 @@ impl PreparedSupervisor {
                 deadline,
                 rx,
                 &actor_stop,
-            )
-            .await;
+            );
+            // A failed actor must still release local servers, credentials, and the
+            // directory lock. Keep cleanup outside its unwind boundary.
+            let result = std::panic::AssertUnwindSafe(result)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(Error::Disconnected("supervisor actor panicked".into())));
             if let Some(local) = local {
                 local.shutdown().await;
             }

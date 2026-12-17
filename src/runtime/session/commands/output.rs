@@ -232,7 +232,7 @@ impl OutputMarks {
                 });
             }
             ShellPhase::CommandEnd => {
-                let Some(mark) = self.commands.back_mut().filter(|m| m.id == record.id) else {
+                let Some(mark) = self.commands.iter_mut().find(|mark| mark.id == record.id) else {
                     return Ok(());
                 };
                 mark.closed = true;

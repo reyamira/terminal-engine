@@ -14,7 +14,7 @@ use serde::Deserialize;
 use std::{
     fs::File,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -74,8 +74,14 @@ pub fn lock(dir: &Path) -> Result<StateLock> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(dir.with_file_name(name))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 || metadata.nlink() != 1 {
+        return Err(Error::Invalid(
+            "state lock must be a private regular file without hard links".into(),
+        ));
+    }
     file.try_lock().map_err(|e| match e {
         std::fs::TryLockError::WouldBlock => Error::Busy,
         std::fs::TryLockError::Error(e) => Error::Io(e),

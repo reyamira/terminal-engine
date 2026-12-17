@@ -280,7 +280,7 @@ impl Session {
         let alternate = self.terminal.active_screen()? == Screen::Alternate;
         let screen_changed = alternate != self.alternate_screen;
         self.alternate_screen = alternate;
-        if self.semantic_timeline_capacity() != 0 {
+        if self.effects.borrow().semantic_capture != crate::SemanticCapture::Disabled {
             let modes = self.input_modes()?;
             self.effects
                 .borrow_mut()
@@ -461,6 +461,13 @@ impl Session {
 
     /// True when native shell integration places the cursor at a prompt or its input.
     pub fn at_prompt(&self) -> Result<bool> {
+        if self.signal_matches(|state| {
+            state.shell.is_none()
+                && (state.capabilities.osc133 == crate::CapabilityEvidence::Observed
+                    || state.capabilities.osc633 == crate::CapabilityEvidence::Observed)
+        }) {
+            return Ok(false);
+        }
         if let Some(shell) = self.effects.borrow().intelligence.shell_signal()
             && shell.protocol == crate::ShellProtocol::Osc633
         {

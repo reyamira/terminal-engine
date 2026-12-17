@@ -169,7 +169,7 @@ Upstream renderer support does not imply engine API support. The native bridge c
 | Measurements | Comparison harness separates readback and direct GPU-complete batches and records adapter/CPU/memory data. [V3] | Do not substitute submission timing for GPU completion, or readback latency for presentation latency. |
 | Effects trust and retention | Shader replacement validates WGSL before replacing a working chain. An empty chain releases effect state; scratch textures are reused and accounted. [P22] | Validation is not a runtime-cost or termination guarantee. Reject terminal/remote/document shader input and preserve premultiplied output. |
 
-### Portable source changes awaiting acceptance
+### Portable font and cache contracts
 
 The current source honors explicit text/emoji variation selectors under `EmojiPresentation::Auto`.
 It discovers system presentation families only when a run requests a presentation.
@@ -188,10 +188,10 @@ FIFO eviction does not invalidate retained screenshots or shaped rows.
 An oversized raster serves its current draw without remaining cached.
 Font databases, rasterizer scratch space, output pixels, and transient rasters remain outside this cache limit.
 
-The hardware smoke now adds transparent Unicode and decoration fixtures.
-It checks sparse retention, fresh-render agreement, shared-cache trimming, external replacement, and four transparent presentation formats.
-With `render-cpu`, it also compares CPU/GPU premultiplied bytes with a four-level maximum tolerance.
-These new checks have not run as part of the measured acceptance below.
+The hardware smoke checks transparent Unicode, emoji, complex scripts, decorations, and rich composition at pixel scales `1.0`, `1.5`, and `2.0`.
+It checks sparse retention, fresh-render agreement, shared-cache trimming, released shared payloads, external replacement, and four transparent presentation formats.
+With `render-cpu`, it compares CPU/GPU premultiplied bytes with a four-level maximum tolerance.
+The current results appear under “Post-0.3.0 focused acceptance” below.
 
 ### Measured Linux acceptance
 
@@ -295,6 +295,47 @@ Kitty and stability used existing release examples; their SHA-256 values were:
 
 Direct artifact runs used the existing GPU-native `libghostty-vt.so` through `LD_LIBRARY_PATH`.
 Its SHA-256 is `e8f831bde1b556d74b3fef53cd22d0a9ab78890d401397fa121e85711dff1472`.
+
+### Post-0.3.0 focused acceptance
+
+The expanded `gpu_portability --backend vulkan` passed on 2026-12-17 with both physical adapters listed above.
+Adapter reports confirmed Vulkan, RADV Mesa `26.3.2-arch3.2`, and the expected discrete/integrated device identities.
+The integrated run used `DRI_PRIME=pci-0000_7b_00_0!`.
+RADV printed its non-conformance warning on both devices.
+No check opened a host window or used an external connection.
+
+Each adapter passed the following checks:
+
+- Straight-alpha CPU output matched premultiplied GPU output within four byte levels at pixel scales `1.0`, `1.5`, and `2.0`.
+- Fixtures included combining accents, Arabic, Japanese, Devanagari, VS15/VS16 hearts, ZWJ emoji, skin-tone modifiers, and decorations.
+- Each script row contained visible ink. This does not reject missing-glyph boxes or establish correct linguistic shaping.
+- Sparse updates preserved other rows. Fresh rendering, cache trimming, and external target replacement preserved output.
+- Shared CPU cache payloads reached zero after trimming. Shared accounted payloads reached zero after each scaled fixture released its renderers.
+- Rich IME paint and candidate rectangles matched CPU output. Cancellation restored the original GPU pixels at each scale.
+- Four opaque and four transparent RGBA/BGRA Unorm/sRGB presentation paths preserved their expected bytes.
+- Logical-device destruction rejected strict rendering, stale-device rebinding, and Auto texture requests.
+- Auto pixel requests fell back to explicit CPU output. A fresh device restored strict and Auto GPU output without source changes.
+
+The release build used `--locked --offline --no-default-features --features render-cpu,render-gpu`.
+The exact library filter `render_core::shaping::tests::` passed 13 tests in `0.27` seconds, excluding compilation.
+These checks covered real fallback font selection, blocked/configured fallback, variation-selector raster content, cell anchors, and typography controls.
+
+The bounded `gpu_stability` checks used `render-cpu,render-gpu,native-offscreen,vulkan-interop` on the RX 9070 XT.
+Both used four batches, one warmup batch, and a 20-second deadline:
+
+| Workload | Configuration | Result |
+| --- | --- | --- |
+| `portable` | `--rounds 1 --views 2 --resize-steps 2` | Passed in `113.6` ms; all FD/RSS/VRAM growth checks passed. |
+| `loss` | Existing owner/view fallback and recovery fixture | Passed in `305.5` ms; all resource-growth checks passed. |
+
+Reports are `/tmp/terminal-engine-graphics-portable.jsonl` and `/tmp/terminal-engine-graphics-loss.jsonl`.
+Both were freshly built with the pinned offline environment described above.
+
+These checks establish bounded cache reclamation, not actual out-of-memory handling or a hard process-memory limit.
+Scaled pixels do not establish OS HiDPI events, compositor scaling, or runtime monitor transitions.
+Rendered IME rectangles do not establish OS candidate-window placement.
+Device destruction is controlled logical-device loss, not a physical reset or hang.
+Metal remains unavailable and unverified.
 
 ### Remote Metal availability
 

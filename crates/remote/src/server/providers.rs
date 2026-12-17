@@ -323,6 +323,7 @@ impl Link {
             }
             Request::History { .. }
             | Request::Checkpoint
+            | Request::Semantic
             | Request::Export { .. }
             | Request::Artifact { .. }
                 if !self.access.history =>
@@ -385,6 +386,7 @@ impl Link {
         match &response {
             Response::Attached(_) | Response::Sessions(_) => Err(Error::Denied),
             Response::Update(update) if update.cursor.session != self.session => Err(Error::Denied),
+            Response::Semantic { session, .. } if *session != self.session => Err(Error::Denied),
             _ => Ok(response),
         }
     }

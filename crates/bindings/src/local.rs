@@ -23,6 +23,7 @@ pub(crate) fn invalid(message: impl ToString) -> BindingError {
 pub struct CommandInfo {
     pub id: u64,
     pub prompt_id: Option<u64>,
+    pub parent_id: Option<u64>,
     pub revision: u64,
     pub protocol: crate::ShellProtocol,
     pub boundary: Option<CommandEnd>,
@@ -37,6 +38,7 @@ pub enum CommandEnd {
     CommandEnd,
     PromptStart,
     ProcessExit,
+    ContextExit,
 }
 
 /// Capture is disabled until start_document is called. Screen capture is a separate opt-in.

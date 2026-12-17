@@ -1,0 +1,119 @@
+# Build and focused development checks
+
+Use a source checkout or extracted source bundle for commands that use `scripts/` or `crates/`.
+Start with [distribution](distribution.md) for offline inputs, registry archives, and release preparation.
+Run only checks for the changed behavior and its callers during development.
+Keep hardware and network checks separate from compilation proof.
+
+## Build and examples
+
+Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.1, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
+Set `ZIG_GLOBAL_CACHE_DIR` to an absolute path to reuse Zig's cache across
+workspaces. Keep this cache separate from the pinned release inputs.
+
+```sh
+cargo run -p terminal-engine --example replay
+cargo run -p terminal-engine --example live
+cargo run -p terminal-engine --no-default-features --features render-cpu --example headless
+cargo run --release --locked -p terminal-engine --features recording,recognition,persistence,automation --example ingest
+cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- dedicated 32
+cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- sharded 32
+EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features native-offscreen --example gpu
+```
+
+The `ingest` example measures parsing, views, frame updates, recognition and snapshots. Add `-- --timing` or `-- --memory` to run one group. Compare the same release profile, hardware and workloads. This does not measure PTY or presentation latency.
+
+With `native-offscreen`, keep one `GpuRenderer` per view. Call `View::render_gpu`
+for a frame lease or `capture_gpu` for readback. Continue servicing the owner
+and honor each `gpu_deadline`, even while hidden. `View::set_gpu_font` and
+`set_gpu_appearance` affect presentation only. The session owns the terminal
+grid and PTY size. Scrolling, selection and search stay local to each view.
+
+The default `shared-io` transport uses adaptive Mio shards. Each shard handles
+both I/O and process supervision. Wake callbacks must not block: one blocked
+callback stalls the whole shard.
+
+For a dedicated I/O worker and supervisor per PTY, set `default-features = false`
+and `features = ["pty", "png", "schema"]`. Cargo unifies features across
+dependencies. If another dependency enables `shared-io`, use
+`transport::with_backend(Backend::Dedicated, || ...)` around
+the spawn to select dedicated workers for that session.
+
+Selection is thread-local and does not move existing sessions. The sharded
+backend grows the shard limit by one per 16 active PTYs, capped at available
+parallelism or four, whichever is smaller. Workers start on demand.
+Use `transport::with_shard_limit` to override placement for new sessions (1–64).
+
+For example, run `pty_scale sharded 128 4` with four shards or omit the last
+argument for adaptive placement. A limit of one runs a unified reactor.
+The benchmark records zero for an unspecified limit.
+
+`pty_scale` reports one JSON line per Linux run. It measures batched startup,
+idle CPU over 100 ms, one interactive peer, concurrent probes, one busy peer,
+half busy peers and all-peer bursts (NUL, printable and escape-heavy output).
+Each burst is 64 KiB. Exit latency starts at the individual quit request
+and ends at the scheduler's exit notification. Shutdown includes the whole
+exit batch and owner teardown. CPU and memory exclude child processes.
+
+Memory cases use fresh processes with 16 sessions each. Linux RSS includes allocator and shared-page effects. `accounted_bytes()` counts selected native allocations, view replicas, frame buffers and active recording storage. It is not an RSS estimate. A stopped recording belongs to the caller.
+
+The `native-offscreen` feature requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See the [native build guide](https://github.com/reyamira/terminal-engine/blob/main/crates/native/libghostty-vt-sys/README.md) for build and redistribution requirements.
+
+The engine adapts Gizmo's terminal core and native bindings. Keep the original `UPSTREAM`, `LICENSE`, native notices, and `resources/ghostty/NOTICE.txt` with their sources. Bundled components retain their own licenses.
+
+## Performance measurements
+
+See the [performance guide](performance.md) for PTY recording, comparison, and measurement limits.
+
+## Remote reliability checks
+
+For isolated Linux outage and NAT migration checks, run
+`cargo run --release --manifest-path scripts/patchbay/Cargo.toml -- --require`.
+For a direct → relay → direct check, append `relay` to that command.
+The lab runs its own relay and drops UDP in a private network namespace.
+It checks input during the outage with and without a network-change notification.
+These checks need unprivileged user namespaces, `ip`, `nft`, `tc`, netem and devpts.
+Exit 77 means the platform cannot run the lab.
+Append `shaped` to test migration with delay, loss and a rate cap. Use
+`multi-relay` to exercise the loss of successive self-hosted relays. Neither
+test crosses a real WAN. For two authorized machines, follow the [wan_pair
+example](../crates/remote/examples/wan_pair.rs). Use separate test identities.
+
+For a live read-only check, run `cargo run -p terminal-engine-remote --features tailnet --example reliability_tailnet -- --help`.
+`status` checks one LocalAPI socket without contacting peers. `listen` and
+`dial` require two nodes with preconfigured test keys and capability grants.
+Neither mode enrolls devices or changes policy.
+
+To exercise writer turnover with two long-lived devices and a live PTY, run
+`cargo test -p terminal-engine-remote --features device --test device device_soak -- --ignored`.
+Set `TERMINAL_ENGINE_SOAK_ROUNDS` for the desired number of revocation cycles.
+
+## Private Iroh experiments
+
+These standalone experiments use local test identities and loopback sockets.
+They do not change the engine's dependencies, enrollment or discovery defaults.
+
+```sh
+cargo run --release --locked --manifest-path scripts/iroh-lab/Cargo.toml --features blobs --bin blobs
+cargo run --release --locked --manifest-path scripts/iroh-lab/Cargo.toml --features directory --bin directory
+```
+
+The benchmark compares one export through the default transfer, a separate
+Iroh filesystem store and the integrated `blobs` feature. Loopback timings
+do not predict performance over a WAN. The experimental directory uses Docs for
+replicated metadata and Gossip for hints. The host remains responsible for
+permissions. Revocation cannot erase metadata a peer has already copied.
+
+On Linux, compare larger transfers with network delay and packet loss:
+
+```sh
+cargo build --release --locked --manifest-path scripts/iroh-lab/Cargo.toml --features blobs --bin blobs
+scripts/iroh-lab/transfer-bench.sh "${CARGO_TARGET_DIR:-scripts/iroh-lab/target}/release/blobs"
+```
+
+This requires unprivileged user and network namespaces, `ip`, `tc`, `ethtool`
+and `ping`. The experiment changes only the isolated loopback interface.
+
+## Related guidance
+
+See [diagnostics and errors](diagnostics.md), [compatibility and stability](compatibility.md), and the [capability index](../README.md).

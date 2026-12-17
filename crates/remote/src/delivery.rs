@@ -152,6 +152,12 @@ impl Store {
         if options.max_records.get() > MAX_RECORDS || options.max_age.as_millis() == 0 {
             return Err(Error::Invalid("invalid delivery retention limits".into()));
         }
+        let path = path.as_ref();
+        let directory = File::open(
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
         let file = File::options()
             .read(true)
             .write(true)
@@ -186,6 +192,8 @@ impl Store {
             txn.open_table(RECOVERY_ORDER).map_err(storage)?;
         }
         txn.commit().map_err(storage)?;
+        // Durable rows also need a durable filename when this open creates the file.
+        directory.sync_all()?;
         let store = Self {
             db: Arc::new(db),
             options,
@@ -419,6 +427,7 @@ impl Store {
                 && existing.evidence.created_at_millis == record.evidence.created_at_millis
                 && existing.evidence.process_generation == record.evidence.process_generation
                 && existing.evidence.session == record.evidence.session
+                && existing.evidence.share_generation == record.evidence.share_generation
                 && existing.fingerprint == record.fingerprint
             {
                 let bytes = serde_json::to_vec(record).map_err(storage)?;

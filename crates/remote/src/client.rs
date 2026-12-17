@@ -636,7 +636,7 @@ impl Client {
                 state.live.as_ref().map(|live| serde_json::json!({
                     "version": live.protocol.version,
                     "legacy": live.protocol.legacy,
-                    "capabilities": (["physical_key", "artifacts", "visible_view", "connection_replacement", "files", "artifact_blobs"]
+                    "capabilities": (["physical_key", "artifacts", "visible_view", "connection_replacement", "files", "artifact_blobs", "semantic_snapshot"]
                         .into_iter().filter(|name| live.protocol.capabilities.supports(name)).collect::<Vec<_>>()),
                 })),
                 state.live.as_ref().map(|live| route_snapshot(&self.inner.endpoint, &live.connection)),
@@ -868,6 +868,7 @@ fn safe_read(request: &Request) -> bool {
             | Request::ViewWatch { .. }
             | Request::Receipt { .. }
             | Request::History { .. }
+            | Request::Semantic
             | Request::Checkpoint
             | Request::Download { .. }
             | Request::Artifact { .. }

@@ -23,6 +23,9 @@ pub struct AgentMetadata {
     pub work_tree: Option<String>,
     pub mode: Option<String>,
     pub status: Option<AgentStatus>,
+    /// Signal revision of the latest explicit status report, not another metadata patch.
+    #[serde(default)]
+    pub status_revision: u64,
     pub detail: Option<String>,
     pub task_list: Option<Vec<String>>,
     pub task_progress: Option<AgentTaskProgress>,
@@ -67,6 +70,7 @@ impl AgentMetadata {
             work_tree: None,
             mode: None,
             status: None,
+            status_revision: 0,
             detail: None,
             task_list: None,
             task_progress: None,
@@ -90,7 +94,7 @@ struct Patch {
 }
 
 /// Apply one atomic v1 patch. Unknown and invalid fields do not change state.
-pub(super) fn update(agent: &mut Option<AgentMetadata>, payload: &[u8]) -> bool {
+pub(super) fn update(agent: &mut Option<AgentMetadata>, payload: &[u8], revision: u64) -> bool {
     let mut patch = Patch::default();
     let mut version = "1";
     for field in payload.split(|byte| *byte == b';') {
@@ -141,6 +145,7 @@ pub(super) fn update(agent: &mut Option<AgentMetadata>, payload: &[u8]) -> bool 
     if matches!(patch.code_agent, Some(None)) {
         return agent.take().is_some();
     }
+    let status_reported = patch.status.is_some();
 
     let code_changed = patch
         .code_agent
@@ -165,14 +170,21 @@ pub(super) fn update(agent: &mut Option<AgentMetadata>, payload: &[u8]) -> bool 
         let Some(code) = code else { return false };
         let mut next = AgentMetadata::new(code);
         apply(&mut next, patch);
+        if status_reported {
+            next.status_revision = revision;
+        }
         let changed = agent.as_ref() != Some(&next);
         *agent = Some(next);
-        return changed;
+        return changed || status_reported;
     }
     let Some(agent) = agent.as_mut() else {
         return false;
     };
-    apply(agent, patch)
+    let changed = apply(agent, patch);
+    if status_reported {
+        agent.status_revision = revision;
+    }
+    changed || status_reported
 }
 
 fn apply(agent: &mut AgentMetadata, patch: Patch) -> bool {

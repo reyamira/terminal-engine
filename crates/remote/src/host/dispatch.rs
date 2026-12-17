@@ -234,6 +234,24 @@ impl<S: HostedSessions> HostOwner<S> {
                 }
                 Response::Checkpoint(self.checkpoint(session)?)
             }
+            Request::Semantic => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                self.scheduler
+                    .with_session(session, |source| Response::Semantic {
+                        session,
+                        intelligence: source.activity_intelligence(),
+                        active_command_id: source.active_command().map(|command| command.id.0),
+                        commands: source
+                            .command_history()
+                            .commands()
+                            .map(terminal_engine::SemanticCommand::from)
+                            .collect(),
+                    })
+                    .expect("attached session exists")
+                    .1
+            }
             Request::Export { kind } => {
                 if !call.access.history {
                     return Err(Error::Denied);

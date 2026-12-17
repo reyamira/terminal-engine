@@ -26,6 +26,7 @@ impl Capabilities {
             "artifacts",
             "visible_view",
             "connection_replacement",
+            "semantic_snapshot",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -57,6 +58,7 @@ impl NegotiatedProtocol {
             capabilities: {
                 let mut capabilities = Capabilities::native(true);
                 capabilities.operations.remove("artifact_blobs");
+                capabilities.operations.remove("semantic_snapshot");
                 capabilities
             },
         }
@@ -70,6 +72,7 @@ impl NegotiatedProtocol {
             Request::Export { .. } | Request::Artifact { .. } => Some("artifacts"),
             Request::View { .. } | Request::ViewWatch { .. } => Some("visible_view"),
             Request::Download { .. } | Request::Upload { .. } => Some("files"),
+            Request::Semantic => Some("semantic_snapshot"),
             _ => None,
         };
         if let Some(operation) = operation {
@@ -191,6 +194,8 @@ pub enum Request {
         limit: u32,
     },
     Checkpoint,
+    /// Host-side current reports. Requires history permission; never grants authority.
+    Semantic,
     /// Freeze an immutable export of the attached session.
     Export {
         kind: crate::artifact::Kind,
@@ -234,6 +239,14 @@ pub enum Response {
     Input(InputStatus),
     History(History),
     Checkpoint(#[serde(with = "binary")] Vec<u8>),
+    Semantic {
+        session: SessionId,
+        intelligence: terminal_engine::TerminalIntelligence,
+        /// Selected shell command, not an inferred foreground process.
+        active_command_id: Option<u64>,
+        /// Bounded host identities and relationships, without command text or output.
+        commands: Vec<terminal_engine::SemanticCommand>,
+    },
     Export(crate::artifact::Manifest),
     Artifact(crate::artifact::Range),
     Chunk {

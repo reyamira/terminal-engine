@@ -1,5 +1,10 @@
 //! Terminal operations on a scheduler supplied by the embedding host.
 
+mod pending;
+
+use pending::Task;
+pub use pending::{OperationPoll, PendingOperation};
+
 use crate::{
     Permissions,
     contract::{self, Failure, Snapshot, TerminalContract, TerminalRequest},
@@ -12,10 +17,10 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use terminal_engine::{
-    Scheduler, SessionId, SessionOptions, SessionUpdate,
+    Scheduler, SessionId, SessionOptions,
     automation::{self, Sequence, Subscription},
 };
 
@@ -27,107 +32,10 @@ pub enum Operation {
     Pending(PendingOperation),
 }
 
-pub enum OperationPoll {
-    Pending { deadline: Instant },
-    Complete(Value),
-}
-
-enum Task {
-    Wait(Subscription),
-    Interact { id: SessionId, sequence: Sequence },
-    Capture(automation::Capture),
-}
-
 struct PendingPermit(Arc<AtomicUsize>);
 impl Drop for PendingPermit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// Pending work never owns, services, or blocks the host's scheduler.
-/// Drop it to stop execution. Already submitted input is not undone or retried.
-pub struct PendingOperation {
-    task: Task,
-    _permit: PendingPermit,
-}
-
-impl PendingOperation {
-    pub fn cancellation_handle(&self) -> automation::Cancel {
-        match &self.task {
-            Task::Wait(wait) => wait.cancellation_handle(),
-            Task::Interact { sequence, .. } => sequence.cancellation_handle(),
-            Task::Capture(capture) => capture.cancellation_handle(),
-        }
-    }
-
-    pub fn deadline(&self) -> Instant {
-        match &self.task {
-            Task::Wait(wait) => wait.deadline(),
-            Task::Interact { sequence, .. } => sequence.deadline(),
-            Task::Capture(capture) => capture.deadline(),
-        }
-    }
-
-    /// Poll after host mutations and scheduler service, forwarding the same update batch.
-    /// Drop this operation after completion to release its admission slot.
-    /// The returned deadline is the only timer needed for this operation.
-    pub fn poll_updates(
-        &mut self,
-        scheduler: &mut Scheduler,
-        updates: &[SessionUpdate],
-    ) -> Result<OperationPoll, Failure> {
-        let result = match &mut self.task {
-            Task::Wait(wait) => wait.poll_updates(scheduler, updates),
-            Task::Interact { id, sequence } => {
-                let result = sequence.poll_updates(scheduler, updates);
-                let (observation, mut failure) = match result {
-                    Ok(automation::Poll::Pending { deadline }) => {
-                        return Ok(OperationPoll::Pending { deadline });
-                    }
-                    Ok(automation::Poll::Matched(observation)) => {
-                        (Some(Snapshot::from(observation)), None)
-                    }
-                    Err(error) => (None, Some(wait_error(error))),
-                };
-                let snapshot = observation.or_else(|| match capture(scheduler, *id) {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                        None
-                    }
-                });
-                return Ok(OperationPoll::Complete(encode(contract::Interaction {
-                    receipts: sequence.input_receipts().to_vec(),
-                    snapshot,
-                    failure,
-                })?));
-            }
-            Task::Capture(capture) => {
-                return match capture
-                    .poll_updates(scheduler, updates)
-                    .map_err(wait_error)?
-                {
-                    automation::CapturePoll::Pending { deadline } => {
-                        Ok(OperationPoll::Pending { deadline })
-                    }
-                    automation::CapturePoll::Complete(outcome) => {
-                        Ok(OperationPoll::Complete(encode(crate::capture::Captured {
-                            status: outcome.status.into(),
-                            snapshot: outcome.observation.into(),
-                            evidence: outcome.evidence.into(),
-                        })?))
-                    }
-                };
-            }
-        }
-        .map_err(wait_error)?;
-        match result {
-            automation::Poll::Pending { deadline } => Ok(OperationPoll::Pending { deadline }),
-            automation::Poll::Matched(observation) => Ok(OperationPoll::Complete(encode(
-                Snapshot::from(observation),
-            )?)),
-        }
     }
 }
 

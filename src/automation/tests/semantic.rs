@@ -240,3 +240,94 @@ fn progress_removal_does_not_prove_completion_or_negated_completion() {
     feed(&mut scheduler, id, b"\x1b]9;4;1;100\x07");
     matched(&current, &scheduler);
 }
+
+#[test]
+fn agent_input_wait_needs_fresh_explicit_status_not_idle_or_visible_text() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]26;CodeAgent=codex;Status=awaiting-input\x07",
+    );
+    let wait = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalState(SignalCondition::AgentStatus {
+            code_agent: Some("codex".into()),
+            status: crate::AgentStatus::AwaitingInput,
+        }),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    feed(&mut scheduler, id, b"awaiting-input");
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\x1b]26;Status=running\x07");
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]26;Status=awaiting-input\x07\x1b]26;Status=running\x07",
+    );
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\x1b]26;Status=awaiting-input\x07");
+    matched(&wait, &scheduler);
+}
+
+#[test]
+fn restored_parent_reports_do_not_satisfy_fresh_interactive_waits() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(
+        &mut scheduler,
+        id,
+        concat!(
+            "\x1b]26;CodeAgent=parent;Status=awaiting-input\x07",
+            "\x1b]9;4;1;100\x07",
+        )
+        .as_bytes(),
+    );
+    let agent = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalState(SignalCondition::AgentStatus {
+            code_agent: Some("parent".into()),
+            status: crate::AgentStatus::AwaitingInput,
+        }),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    let progress = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalState(SignalCondition::ProgressCompleted),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    feed(
+        &mut scheduler,
+        id,
+        concat!(
+            "\x1b]3008;start=child;type=app\x07",
+            "\x1b]26;CodeAgent=child;Status=running\x07",
+            "\x1b]9;4;1;100\x07\x1b]9;4;0\x07",
+            "\x1b]3008;end=child\x07",
+        )
+        .as_bytes(),
+    );
+    assert!(matches!(agent.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(
+        progress.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]26;Status=awaiting-input\x07\x1b]9;4;1;100\x07",
+    );
+    matched(&agent, &scheduler);
+    matched(&progress, &scheduler);
+}

@@ -1,5 +1,5 @@
 use super::{State, VERSION};
-use crate::{EndpointId, Error, Result, SecretKey, read_key};
+use crate::{EndpointId, Error, Result, SecretKey};
 use rustix::fs::{Mode, OFlags, open};
 use serde::Serialize;
 use std::{
@@ -49,9 +49,13 @@ fn private_file(path: &Path) -> Result<File> {
 }
 
 fn key(dir: &Path, name: &str) -> Result<SecretKey> {
-    // In addition to read_key's checks, reject hard links to secret material.
-    private_file(&dir.join(name))?;
-    read_key(&dir.join(name))
+    let mut file = private_file(&dir.join(name))?;
+    if file.metadata()?.len() != 32 {
+        return Err(invalid("expected a private 32-byte key file (mode 0600)"));
+    }
+    let mut bytes = [0; 32];
+    file.read_exact(&mut bytes)?;
+    Ok(SecretKey::from_bytes(&bytes))
 }
 
 pub(super) fn load(dir: &Path) -> Result<State> {

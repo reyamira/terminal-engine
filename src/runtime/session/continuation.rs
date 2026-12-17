@@ -313,6 +313,21 @@ mod tests {
 mod restore_tests {
     use super::*;
 
+    fn assert_no_protocol_reports(session: &Session) {
+        assert!(
+            session
+                .signal_transitions(0)
+                .transitions
+                .iter()
+                .all(|transition| {
+                    matches!(
+                        transition.kind,
+                        crate::SignalTransitionKind::InteractiveApplication(_)
+                    )
+                })
+        );
+    }
+
     #[test]
     fn continuation_waits_for_backslash_and_drops_resume_authority() {
         for report in [
@@ -385,7 +400,7 @@ mod restore_tests {
         ] {
             let mut source = Session::replay(SessionOptions::default()).unwrap();
             source.feed(report).unwrap();
-            assert!(source.signal_transitions(0).transitions.is_empty());
+            assert_no_protocol_reports(&source);
             let snapshot = source.snapshot().unwrap();
             let continuation = serde_json::from_slice::<CheckpointContinuation>(
                 &serde_json::to_vec(&source.checkpoint_continuation().unwrap()).unwrap(),
@@ -397,7 +412,7 @@ mod restore_tests {
                 SessionOptions::default(),
             )
             .unwrap();
-            assert!(restored.signal_transitions(0).transitions.is_empty());
+            assert_no_protocol_reports(&restored);
             restored.feed(b"\\").unwrap();
             source.feed(b"\\").unwrap();
             let expected = source.intelligence();
@@ -427,7 +442,7 @@ mod restore_tests {
             )
             .unwrap();
             cancelled.feed(b"x\\").unwrap();
-            assert!(cancelled.signal_transitions(0).transitions.is_empty());
+            assert_no_protocol_reports(&cancelled);
         }
     }
 
@@ -466,7 +481,7 @@ mod restore_tests {
                     },
                 )
                 .unwrap();
-                assert!(restored.signal_transitions(0).transitions.is_empty());
+                assert_no_protocol_reports(&restored);
                 // A second checkpoint must retain the redacted pending indication.
                 let continuation = restored.checkpoint_continuation().unwrap();
                 assert_eq!(
@@ -502,7 +517,7 @@ mod restore_tests {
                 )
                 .unwrap();
                 cancelled.feed(b"x\\").unwrap();
-                assert!(cancelled.signal_transitions(0).transitions.is_empty());
+                assert_no_protocol_reports(&cancelled);
                 let mut disabled = Session::restore_with_continuation(
                     &snapshot,
                     &continuation,

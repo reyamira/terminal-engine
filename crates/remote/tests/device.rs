@@ -611,3 +611,36 @@ async fn device_soak() {
     device.shutdown().await.unwrap();
     host.shutdown().await.unwrap();
 }
+
+#[test]
+fn state_lock_rejects_shared_linked_and_nonregular_files() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+    use terminal_engine_remote::device::lock;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("device");
+    let path = root.path().join("device.lock");
+    let guard = lock(&dir).unwrap();
+    assert!(matches!(lock(&dir), Err(Error::Busy)));
+    drop(guard);
+    let linked = root.path().join("linked-lock");
+    fs::hard_link(&path, &linked).unwrap();
+    assert!(matches!(lock(&dir), Err(Error::Invalid(_))));
+    fs::remove_file(&linked).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(matches!(lock(&dir), Err(Error::Invalid(_))));
+    fs::remove_file(&path).unwrap();
+    symlink(&linked, &path).unwrap();
+    assert!(lock(&dir).is_err());
+    fs::remove_file(&path).unwrap();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &path,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    assert!(matches!(lock(&dir), Err(Error::Invalid(_))));
+}

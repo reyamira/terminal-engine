@@ -16,9 +16,10 @@ pub struct Intelligence {
     timeline: super::timeline::SemanticTimeline,
     // Input markers carry primary evidence only within the same shell protocol.
     primary_prompt: Option<ShellProtocol>,
-    application: Option<super::InteractiveApplicationState>,
     // At most one report per live ancestor, bounded by the context depth.
     suspended_agents: Vec<super::AgentMetadata>,
+    // One progress report per explicit scope, including the root.
+    progress_reports: Vec<ProgressSignal>,
     pub(super) program_contexts: Vec<Option<String>>,
 }
 
@@ -31,9 +32,17 @@ impl Intelligence {
     /// Opt in to bounded semantic retention. Zero disables and releases stored data.
     /// Increasing capacity does not recover previously omitted observations.
     pub fn set_semantic_timeline_capacity(&mut self, capacity: usize) {
+        let was_enabled = self.timeline.capacity() != 0;
         self.timeline.set_capacity(capacity);
-        if self.timeline.capacity() == 0 {
-            self.application = None;
+        if !was_enabled
+            && self.timeline.capacity() != 0
+            && let Some(application) = self.state.application
+        {
+            self.timeline.host(
+                IntelligenceSource::TerminalModes,
+                super::SemanticEvent::InteractiveApplication(application),
+                &self.state,
+            );
         }
     }
 
@@ -47,14 +56,21 @@ impl Intelligence {
 
     /// Record explicit VT modes only. This does not infer what application is running.
     pub fn observe_application_state(&mut self, application: super::InteractiveApplicationState) {
-        if self.timeline.capacity() != 0 && self.application != Some(application) {
-            self.application = Some(application);
-            self.timeline.host(
-                IntelligenceSource::TerminalModes,
-                super::SemanticEvent::InteractiveApplication(application),
-                &self.state,
-            );
+        if self.state.application == Some(application) {
+            return;
         }
+        self.state.application = Some(application);
+        self.state.revision = self.state.revision.saturating_add(1);
+        self.signals.push_observation(super::SignalTransition {
+            revision: self.state.revision,
+            source: IntelligenceSource::TerminalModes,
+            kind: super::SignalTransitionKind::InteractiveApplication(application),
+        });
+        self.timeline.observe(
+            self.signals.latest().expect("observed modes"),
+            &self.state,
+            &self.commands,
+        );
     }
 
     /// Supply host lifecycle evidence when capture starts, not a child process claim.
@@ -211,6 +227,7 @@ impl Intelligence {
             Event::Progress { state, progress } if progress.is_none_or(|value| value <= 100) => {
                 self.progress(Some(ProgressSignal {
                     source: IntelligenceSource::Progress,
+                    context_id: self.state.contexts.last().map(|context| context.id.clone()),
                     state,
                     progress,
                 }))
@@ -224,7 +241,7 @@ impl Intelligence {
             Event::Bell => self.bell(),
             Event::Notification { title, body } => self.notification(title, body),
             Event::Context(body) => {
-                body.len() <= 16 * 1024 && self.context(body, &mut context_exit_reported)
+                body.len() <= 16 * 1024 && self.context(body, &mut context_exit_reported, now())
             }
             Event::Agent(body) => body.len() <= 16 * 1024 && self.agent(body),
             Event::Reset => self.reset(),
@@ -317,13 +334,29 @@ impl Intelligence {
         state
     }
 
-    fn context(&mut self, payload: &[u8], exit_reported: &mut bool) -> bool {
+    fn context(&mut self, payload: &[u8], exit_reported: &mut bool, at: Instant) -> bool {
         let state = &mut self.state;
         let update = context::update(&mut state.contexts, payload, &mut state.context_exit);
         *exit_reported = update.exit_reported;
         if !update.changed {
             return false;
         }
+        if self
+            .commands
+            .sync_contexts(&state.contexts, state.revision.saturating_add(1), at)
+        {
+            // A nested shell's last prompt says nothing about its surviving parent.
+            self.primary_prompt = None;
+            state.shell = None;
+            state.shell_properties = None;
+        }
+        self.progress_reports.retain(|progress| {
+            progress
+                .context_id
+                .as_ref()
+                .is_none_or(|id| state.contexts.iter().any(|context| context.id == *id))
+        });
+        state.progress = self.progress_reports.last().cloned();
         self.suspended_agents.retain(|agent| {
             agent
                 .context_id
@@ -345,6 +378,7 @@ impl Intelligence {
 
     fn agent(&mut self, payload: &[u8]) -> bool {
         let active = self.state.contexts.last().map(|context| &context.id);
+        let revision = self.state.revision.saturating_add(1);
         let current = &mut self.state.agent;
         if current
             .as_ref()
@@ -352,14 +386,14 @@ impl Intelligence {
         {
             // A child cannot patch the parent's report. Require a fresh identity.
             let mut fresh = None;
-            if !agent::update(&mut fresh, payload) {
+            if !agent::update(&mut fresh, payload, revision) {
                 return false;
             }
             if let Some(parent) = current.take() {
                 self.suspended_agents.push(parent);
             }
             *current = fresh;
-        } else if !agent::update(current, payload) {
+        } else if !agent::update(current, payload, revision) {
             return false;
         }
         if let Some(agent) = current
@@ -384,6 +418,11 @@ impl Intelligence {
     }
 
     fn shell(&mut self, next: ShellSignal, at: Instant) -> bool {
+        self.commands.sync_contexts(
+            &self.state.contexts,
+            self.state.revision.saturating_add(1),
+            at,
+        );
         self.primary_prompt = match next.phase {
             ShellPhase::PromptStart
                 if matches!(next.prompt_kind, None | Some(ShellPromptKind::Primary)) =>
@@ -424,7 +463,24 @@ impl Intelligence {
     }
 
     fn progress(&mut self, next: Option<ProgressSignal>) -> bool {
-        self.state.progress = next;
+        let active = self
+            .state
+            .contexts
+            .last()
+            .map(|context| context.id.as_str());
+        let position = self
+            .progress_reports
+            .iter()
+            .position(|progress| progress.context_id.as_deref() == active);
+        match (position, next) {
+            (Some(position), Some(progress)) => self.progress_reports[position] = progress,
+            (Some(position), None) => {
+                self.progress_reports.remove(position);
+            }
+            (None, Some(progress)) => self.progress_reports.push(progress),
+            (None, None) => {}
+        }
+        self.state.progress = self.progress_reports.last().cloned();
         true
     }
 
@@ -472,6 +528,8 @@ impl Intelligence {
         let changed = self.state.process.as_ref() != Some(&next);
         self.state.process = Some(next);
         let programs = self.clear_active_programs();
+        self.progress_reports.clear();
+        self.state.progress = None;
         let agent = self.state.agent.take();
         self.suspended_agents.clear();
         let had_context = !self.state.contexts.is_empty();
@@ -493,6 +551,7 @@ impl Intelligence {
         self.commands.reset();
         self.suspended_agents.clear();
         self.program_contexts.clear();
+        self.progress_reports.clear();
         self.state = TerminalIntelligence {
             revision: self.state.revision,
             capabilities: std::mem::take(&mut self.state.capabilities),

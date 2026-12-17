@@ -94,7 +94,9 @@ pub(super) fn save_discovery(directory: &Path, discovery: &Discovery) -> Result<
 }
 
 pub(super) fn remove_discovery(directory: &Path) -> Result<()> {
+    let root = private_directory(directory)?;
     fs::remove_file(directory.join("supervisor.json"))?;
+    root.sync_all()?;
     Ok(())
 }
 

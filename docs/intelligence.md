@@ -1,0 +1,106 @@
+# Terminal intelligence
+
+The engine records explicit protocol and host evidence. It does not classify applications from screen text, silence, titles or command names.
+
+Use one `Intelligence` per session. Map complete terminal callbacks to `Event` values in stream order. Read `snapshot()` when `apply()` returns `true`, or compare `revision()` after a batch.
+
+`Session` does this automatically. Both `Intelligence::snapshot()` and `Session::intelligence()` return `TerminalIntelligence`. Only a session sets `replay` and queries the current foreground process. Use `Session::activity_intelligence()` to omit that process query.
+
+When migrating from the standalone crate, import the types from `terminal_engine` instead of `terminal_intelligence`.
+
+## Evidence sources
+
+| Source | Recorded evidence | Limits |
+| --- | --- | --- |
+| OSC 133 | Prompt kinds, input/output boundaries, explicit command status, prompt metadata | A new prompt does not prove command completion. |
+| OSC 633 | A/B/C/D boundaries, E command presence, Cwd/IsWindows/HasRichCommandDetection properties | Command text needs full capture. Properties are child reports, not host configuration. |
+| OSC 7 | Reported working-directory text | A path or hostname does not establish process identity or a remote connection. |
+| OSC 3008 | Explicit ordered execution scopes, scope metadata and command-context exits | Scopes are not an OS process tree or an authorization chain. |
+| OSC 7501 | Program state, blocked reason, progress and display metadata | These are program claims, not verified work results. |
+| OSC 9;4 | Progress state and percentage | Removal, pause and error are not successful completion. |
+| OSC 26 | Agent identity claims, status, task list and task progress | Reports cannot approve actions or establish trusted identity. |
+| Native VT modes | Alternate screen, mouse tracking, bracketed paste, focus reports, cursor keys and keypad modes | Modes describe negotiated behavior, not application identity or readiness. |
+| Host lifecycle | Session mode, process exit and on-demand foreground group | Process exit does not supply a shell command result. |
+
+The bundled Bash and Zsh integrations emit shell, command, prompt and directory reports. The Fish supplement adds OSC 3008 scopes to Ghostty's Fish integration. Existing systemd Bash context hooks remain in place to avoid duplicate scopes. The engine does not inspect command arguments for these reports.
+
+Nested shells and remote applications need their own explicit reports. Starting `ssh`, changing a title, or entering the alternate screen does not create a remote context.
+
+## What the snapshot means
+
+- `shell` is the latest shell marker in the current reported shell scope. `last_command` retains the latest explicit command end until another end or a reset.
+- `programs` contains at most 256 decoded OSC 7501 reports. Each report replaces its record. Missing application names inherit from the nearest reported ancestor.
+- Clearing a program ID clears its subtree. A full table evicts the least recently updated program.
+- `progress` tracks OSC 9;4 separately. `context_id` identifies its explicit execution scope. Ending a child scope removes its progress and restores a retained ancestor report.
+- `application` contains the latest native VT mode sample. It does not require timeline retention. Samples can combine changes within one output batch.
+- `contexts` contains explicit OSC 3008 scopes, from outermost to active. `active_context()`, `context(id)` and `remote_context()` inspect those reports without inference.
+- `agent` contains the effective OSC 26 report. Nested reports cannot patch their ancestor's metadata. Closing a child scope restores retained ancestor metadata.
+- `agent.status_revision` identifies the latest explicit status report. Repeated valid status reports remain observable. A title or detail patch does not refresh status evidence.
+- `capabilities` records accepted protocol observations for the session lifetime. `Unknown` means no evidence; it does not mean unsupported.
+- `Acknowledge` clears completed and failed program reports, bells and notifications. It does not clear an active task.
+- `Exited` is a host process observation. A reset preserves this observation, protocol evidence and the execution-context stack. Use a new instance for a replacement session.
+
+`Context` and `Agent` accept complete OSC bodies without the introducer or terminator. Discard truncated or cancelled sequences before calling `apply()`. The library rejects bodies over 16 KiB.
+
+All reports remain untrusted. Never use them as permissions, verified identity, or proof that an external action succeeded. Display fields, paths and identifiers can contain sensitive information.
+
+Snapshots support Serde. Enable `schema` for `schemars::JsonSchema`.
+
+## Commands and relationships
+
+`command_history()` retains bounded command and primary-prompt metadata. It does not retain command lines, output, directory text or titles.
+
+A command has a session-local `CommandId`. Its optional `prompt_id` links an observed primary prompt. Its optional `parent_id` links an active command in an explicitly reported ancestor shell. Missing shell scopes never produce guessed relationships.
+
+Nested shell markers update the nested shell's command. They do not complete the parent command. When the nested shell ends, `active_command()` selects the surviving parent command.
+
+`CommandBoundary::CommandEnd` records an explicit completion. `PromptStart`, `ContextExit` and `ProcessExit` close incomplete records without inventing an exit status. `duration()` requires explicit start and end markers in monotonic order.
+
+`latest_command()` and `last_completed_command()` follow observation order. Command navigation follows ID order. A parent can complete after a later-created child.
+
+History retains at most 256 commands and 256 primary prompts. IDs are not reused after reset. Related records can be evicted, so an ID is not a promise of permanent retention.
+
+Use `Session::command_output(id)` for retained native output anchors. Output is unavailable when the required screen data or boundaries are missing. A parent shell command's output can include its nested application's terminal output.
+
+## Structured history
+
+Call `session.set_semantic_timeline_capacity(256)` before processing output to retain a local semantic timeline. Zero disables capture and releases retained entries. The hard limit is `SEMANTIC_TIMELINE_LIMIT`.
+
+Read `session.semantic_timeline(0)`, then retain `next_revision` for the next read. Entries contain sources, explicit context IDs, command relationships and structured observations. They do not contain command lines or output bytes. Reports can still contain sensitive metadata.
+
+The timeline cursor is independent of signal and frame revisions. `gap` means observations were disabled, cleared or evicted. Increasing capacity cannot recover omitted evidence.
+
+`signal_transitions(after_revision)` retains a separate bounded signal journal. It includes transient protocol reports and native mode samples. Consumers must handle retention gaps.
+
+Native modes are sampled after output batches. Intermediate mode changes within one batch may not appear separately. Neither timeline capture nor a VT checkpoint creates missing lifecycle evidence.
+
+## Interactive waits
+
+Automation waits use scheduler notifications and deadlines, not periodic discovery.
+
+- Use `SignalCondition::IdentifiedCommandCompleted` for one command with explicit start and end evidence.
+- Use `FreshPrompt` for a primary prompt. An input-start marker can preserve primary-prompt evidence, but cannot create it after a continuation prompt.
+- Use `ProgressCompleted` for a normal, explicit 100-percent report. Clearing progress does not complete it.
+- Use `ProgramStatus` with `Blocked` and an explicit blocked kind for reported permission, question or authentication waits.
+- Use `AgentStatus` with `AwaitingInput` or `AwaitingApproval` for explicit OSC 26 status. `code_agent` optionally selects an exact agent kind.
+- Use `Condition::Mode` for exact current VT modes. Do not interpret an alternate screen or mouse tracking as an input request.
+
+`SignalState` checks current evidence. `SignalAfter` can match a transient retained observation. `Wait::after_input` requires relevant fresh evidence rather than a stale pre-input report. A transient matching status followed by a different current status cannot satisfy a current-state wait.
+
+Unknown evidence remains unknown under negation. A signal-history gap is an error, not a successful match. Freshness does not prove that input caused a report. An approval report never grants permission.
+
+## Remote evidence
+
+Native peers negotiate the optional `semantic_snapshot` operation. `Request::Semantic` returns `Response::Semantic` with:
+
+- The host session identity and current `TerminalIntelligence`.
+- The selected host `active_command_id`, when observed.
+- Bounded host command identities, prompt links, parent links and explicit start/completion evidence.
+
+This operation requires history permission, including for unscoped peers. It does not expose retained semantic metadata to visible-only grants. Legacy peers fail capability preflight before the request is sent. Existing synchronization messages and permissions remain unchanged.
+
+Use the authenticated host response as a separate observation. Do not substitute a replica's replay metadata for host process evidence. Validate the session identity before associating the response with a terminal. Host command IDs do not identify replica-local commands.
+
+The operation returns a point-in-time snapshot. It does not subscribe to semantic history or recover transitions lost between requests. Native output synchronization can replay protocol bytes, but a full VT checkpoint does not restore semantic history. Query host evidence after attachment or resynchronization when the negotiated operation and grant permit it.
+
+No network connection is needed to inspect or produce local semantic evidence.

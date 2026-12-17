@@ -62,6 +62,7 @@ pub enum SignalTransitionKind {
         exit: Option<ContextExit>,
     },
     Agent(Option<AgentMetadata>),
+    InteractiveApplication(super::InteractiveApplicationState),
     Reset,
     Acknowledge,
     Exited(i32),
@@ -168,7 +169,8 @@ impl SignalHistory {
                     .clone()
                     .expect("applied shell property"),
             ),
-            Event::Progress { .. } | Event::ClearProgress => Kind::Progress(state.progress.clone()),
+            Event::Progress { .. } => Kind::Progress(state.progress.clone()),
+            Event::ClearProgress => Kind::Progress(None),
             Event::Context(_) => Kind::Context {
                 contexts: state.contexts.clone(),
                 exit: if context_exit_reported {
@@ -186,13 +188,17 @@ impl SignalHistory {
             Event::Bell => Kind::Bell,
             Event::Notification { .. } => Kind::Notification,
         };
-        if self.0.len() == SIGNAL_HISTORY_LIMIT {
-            self.0.pop_front();
-        }
-        self.0.push_back(SignalTransition {
+        self.push_observation(SignalTransition {
             revision: state.revision,
             source: event.source(),
             kind,
         });
+    }
+
+    pub(super) fn push_observation(&mut self, observation: SignalTransition) {
+        if self.0.len() == SIGNAL_HISTORY_LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back(observation);
     }
 }

@@ -168,6 +168,9 @@ pub enum ProgressSignalState {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProgressSignal {
     pub source: IntelligenceSource,
+    /// Explicit execution scope at the report, or the root when absent.
+    #[serde(default)]
+    pub context_id: Option<String>,
     pub state: ProgressSignalState,
     pub progress: Option<u8>,
 }

@@ -105,6 +105,7 @@ pub enum Boundary {
     Prompt,
     ProcessExit,
     Reset,
+    ContextExit,
 }
 
 #[derive(Debug, Serialize)]
@@ -344,6 +345,7 @@ impl Document {
             match record.boundary {
                 Some(CommandBoundary::CommandEnd) => Boundary::Completed,
                 Some(CommandBoundary::ProcessExit) => Boundary::ProcessExit,
+                Some(CommandBoundary::ContextExit) => Boundary::ContextExit,
                 _ => Boundary::Prompt,
             }
         };

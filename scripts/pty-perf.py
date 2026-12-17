@@ -16,6 +16,7 @@ or incomparable input. Nothing runs automatically in CI.
 """
 
 import argparse
+import os
 import json
 import math
 import platform
@@ -37,7 +38,7 @@ IDENTITY = ("schema_version", "backend", "sessions", "shard_limit", "cpus", "bur
 
 def case_key(record):
     # Work amounts and sample counts must match, not just the backend/session pair.
-    fields = set(IDENTITY) | {key for key in record if key.endswith(("_rounds", "_bytes", "_samples"))}
+    fields = set(IDENTITY) | {key for key in record if key.endswith(("_rounds", "_bytes", "_samples", "_cycles", "_cycle"))}
     context = json.dumps(record.get("_perf_context"), sort_keys=True)
     return context, tuple(sorted((key, record[key]) for key in fields))
 
@@ -106,16 +107,22 @@ def capture(args):
                 if backend == "sharded" and args.shards:
                     command.append(str(args.shards))
                 for run in range(args.warmups + args.runs):
-                    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=args.timeout)
-                    record = validate(json.loads(result.stdout), "pty_scale stdout")
-                    expected_backend = 0 if backend == "dedicated" else 6
-                    expected_shards = args.shards if backend == "sharded" else 0
-                    if (record["backend"], record["sessions"], record["shard_limit"]) != (expected_backend, count, expected_shards):
-                        raise ValueError("pty_scale returned a different case from the requested case")
-                    if run >= args.warmups:
-                        record["_perf_context"] = context
-                        output.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
-                        output.flush()
+                    environment = dict(os.environ, PTY_SCALE_CYCLES=str(args.cycles))
+                    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=args.timeout, env=environment)
+                    records = [validate(json.loads(line), "pty_scale stdout") for line in result.stdout.splitlines()]
+                    if len(records) != args.cycles:
+                        raise ValueError("pty_scale returned a different cycle count")
+                    for cycle, record in enumerate(records):
+                        expected_backend = 0 if backend == "dedicated" else 6
+                        expected_shards = args.shards if backend == "sharded" else 0
+                        if (record["backend"], record["sessions"], record["shard_limit"]) != (expected_backend, count, expected_shards):
+                            raise ValueError("pty_scale returned a different case from the requested case")
+                        if args.cycles > 1 and (record.get("endurance_cycle"), record.get("endurance_cycles")) != (cycle, args.cycles):
+                            raise ValueError("pty_scale returned different endurance cycle metadata")
+                        if run >= args.warmups:
+                            record["_perf_context"] = context
+                            output.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+                            output.flush()
                 print(f"Recorded {args.runs} runs: {backend}, sessions={count}", file=sys.stderr)
     return 0
 
@@ -190,11 +197,12 @@ def main():
     record.add_argument("--binary", required=True)
     record.add_argument("--output", required=True, help="new JSONL file; must not exist")
     record.add_argument("--backend", action="append", choices=("dedicated", "sharded"), help="repeat to select backends; default: both")
-    record.add_argument("--sessions", nargs="+", type=positive_int, default=[1, 16])
+    record.add_argument("--sessions", nargs="+", type=positive_int, default=[1, 4, 16, 64, 256])
     record.add_argument("--shards", type=int, choices=range(65), default=0, metavar="0..64", help="sharded limit; zero means adaptive")
     record.add_argument("--runs", type=positive_int, default=5)
     record.add_argument("--warmups", type=int, choices=range(101), default=1, metavar="0..100")
     record.add_argument("--timeout", type=positive_int, default=30, help="seconds per benchmark process")
+    record.add_argument("--cycles", type=positive_int, default=1, help="spawn/work/release cycles in each benchmark process")
     record.set_defaults(action=capture)
     check = commands.add_parser("compare", help="compare matching cases from two JSONL captures")
     check.add_argument("baseline")

@@ -1,9 +1,6 @@
 use crate::contract::Failure;
 
-use super::{
-    Result, failure,
-    framing::{CountBytes, fits_response},
-};
+use super::{Result, failure, framing::fits_response};
 use serde::Serialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroUsize};
@@ -68,9 +65,7 @@ impl State {
                 remove,
                 bytes: 0,
             };
-            let mut counter = CountBytes(0);
-            serde_json::to_writer(&mut counter, &patch).expect("snapshot patch JSON");
-            patch.bytes = counter.0;
+            patch.bytes = crate::serialization::json_size(&patch).expect("snapshot patch JSON");
             self.attachments
                 .publish(id, snapshot.clone(), patch)
                 .map_err(attachment_error)?;

@@ -95,6 +95,10 @@ name = "live"
 required-features = ["pty"]
 
 [[example]]
+name = "execute"
+required-features = ["pty", "automation"]
+
+[[example]]
 name = "replay"
 required-features = ["session"]
 
@@ -166,3 +170,7 @@ required-features = ["render-gpu", "vulkan-interop"]
 [[example]]
 name = "pty_scale"
 required-features = ["shared-io"]
+
+[[example]]
+name = "session_perf"
+required-features = ["shared-io", "recording"]

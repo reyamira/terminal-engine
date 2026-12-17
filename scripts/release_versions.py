@@ -40,15 +40,20 @@ def prepare(version):
         edits[path] = tomlkit.dumps(data)
 
     # Change only the current engine version, not historical or upstream versions.
-    for relative in ("README.md", "docs/distribution.md", "crates/native/libghostty-vt/README.md",
-                     "crates/native/libghostty-vt-sys/README.md"):
-        path = ROOT / relative
+    documentation = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md")),
+                     ROOT / "crates/native/libghostty-vt/README.md",
+                     ROOT / "crates/native/libghostty-vt-sys/README.md"]
+    for path in documentation:
         text = re.sub(r'All eight workspace packages target `' + VERSION + r'`',
                       f'All eight workspace packages target `{version}`', path.read_text())
         text = re.sub(r'(`terminal-engine-(?:glyphon|vt|vt-sys)` )' + VERSION + r'\b',
                       lambda match: match[1] + version, text)
-        edits[path] = re.sub(r'(?m)^(.*terminal-engine.*?"=)' + VERSION + '"',
-                             lambda match: match[1] + version + '"', text)
+        text = re.sub(r'(?m)^(.*terminal-engine.*?"=)' + VERSION + '"',
+                      lambda match: match[1] + version + '"', text)
+        # Release examples name the candidate first. Keep historical baselines intact.
+        edits[path] = re.sub(
+            r'(python3 scripts/release\.py (?:prepare|publish|verify) )' + VERSION + r'\b',
+            lambda match: match[1] + version, text)
 
     # The reviewed inventory changes only for local versions, never new licenses or notices.
     path = ROOT / "scripts/license-inventory.json"

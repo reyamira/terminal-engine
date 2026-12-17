@@ -99,6 +99,7 @@ pub mod persistent;
 pub mod projection;
 #[cfg(feature = "remote")]
 pub mod remote;
+mod serialization;
 #[cfg(feature = "typescript")]
 pub mod typescript;
 
@@ -121,36 +122,36 @@ pub struct Permissions {
 }
 
 impl Permissions {
+    const CONTROL_OPERATIONS: &[&str] = &[
+        "spawn",
+        "send",
+        "interact",
+        "resize",
+        "terminate",
+        "document",
+        #[cfg(feature = "remote")]
+        "claim",
+        #[cfg(feature = "remote")]
+        "history",
+        #[cfg(feature = "remote")]
+        "checkpoint",
+    ];
+
     pub fn read_only() -> Self {
         Self::default()
     }
 
     pub fn all() -> Self {
-        let mut control = BTreeSet::new();
-        control.extend(
-            [
-                "spawn",
-                "send",
-                "interact",
-                "resize",
-                "terminate",
-                "document",
-            ]
-            .map(String::from),
-        );
-        #[cfg(feature = "remote")]
-        control.extend(["claim", "history", "checkpoint"].map(String::from));
-        Self { control }
+        Self {
+            control: Self::CONTROL_OPERATIONS
+                .iter()
+                .map(|operation| (*operation).to_owned())
+                .collect(),
+        }
     }
 
     pub fn allow(mut self, operation: &str) -> Result<Self, Failure> {
-        let allowed = matches!(
-            operation,
-            "spawn" | "send" | "interact" | "resize" | "terminate" | "document"
-        );
-        #[cfg(feature = "remote")]
-        let allowed = allowed || matches!(operation, "claim" | "history" | "checkpoint");
-        if !allowed {
+        if !Self::CONTROL_OPERATIONS.contains(&operation) {
             return Err(Failure::new(
                 "invalid_permission",
                 "Unknown control operation.",

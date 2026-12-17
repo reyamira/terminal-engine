@@ -198,7 +198,7 @@ fn remote_lookup_requires_an_explicit_type_and_retains_missing_metadata() {
 
 #[cfg(feature = "session")]
 #[test]
-fn native_nested_reports_keep_parent_tasks_and_global_progress_without_private_commands() {
+fn native_nested_reports_retire_child_evidence_without_private_commands() {
     let mut session = replay();
     let reports = concat!(
         "\x1b]3008;start=remote;type=remote;targethost=server;cmdline=private-command\x07",
@@ -225,11 +225,7 @@ fn native_nested_reports_keep_parent_tasks_and_global_progress_without_private_c
     assert_eq!(agent.status, Some(AgentStatus::Running));
     assert_eq!(agent.task_progress.unwrap().percent(), Some(50));
     assert_eq!(state.programs[0].id, "parent");
-    assert_eq!(state.progress.as_ref().unwrap().progress, None);
-    assert_eq!(
-        state.progress.as_ref().unwrap().source,
-        IntelligenceSource::Progress
-    );
+    assert!(state.progress.is_none());
     assert_eq!(
         state.capabilities.agent_metadata,
         CapabilityEvidence::Observed

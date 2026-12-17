@@ -28,6 +28,14 @@
 //! lookup, accepts arbitrary shell commands, or changes a system interface.
 //! Trust the pinned peer: native QUIC can learn its additional direct routes.
 //! Do not use a production host or an existing terminal session as the target.
+//!
+//! Physical WAN prerequisites: two disposable machines on separate authorized
+//! networks, explicit approval from both network owners, compatible builds,
+//! reachable UDP routes or a controlled HTTPS relay, and a trusted key exchange.
+//! Record the network topology and selected paths with the result. A local NAT
+//! namespace, loopback pair, or tailnet address cannot establish physical WAN
+//! coverage. Route changes and packet loss require separate operator approval;
+//! this example never changes firewall rules, interfaces, or relay policy.
 
 use std::{
     net::IpAddr,

@@ -29,11 +29,27 @@ pub struct InteractiveApplicationState {
 pub struct SemanticCommand {
     pub id: u64,
     pub prompt_id: Option<u64>,
+    /// Active command in an explicitly reported ancestor shell, never inferred from text.
+    #[serde(default)]
+    pub parent_id: Option<u64>,
     /// An explicit output-start was observed. End-only reports remain unverified.
     pub start_observed: bool,
     /// Only a shell command-end report proves completion, not prompt or process exit.
     pub completion_observed: bool,
     pub exit_code: Option<i32>,
+}
+
+impl From<&super::CommandRecord> for SemanticCommand {
+    fn from(command: &super::CommandRecord) -> Self {
+        Self {
+            id: command.id.0,
+            prompt_id: command.prompt_id.map(|id| id.0),
+            parent_id: command.parent_id.map(|id| id.0),
+            start_observed: command.started_at.is_some(),
+            completion_observed: command.boundary == Some(super::CommandBoundary::CommandEnd),
+            exit_code: command.exit_code,
+        }
+    }
 }
 
 /// One sourced observation. Child reports remain untrusted data.
@@ -164,18 +180,16 @@ impl SemanticTimeline {
             SignalTransitionKind::Notification => {
                 SemanticEvent::Notification(state.notification.clone())
             }
+            SignalTransitionKind::InteractiveApplication(application) => {
+                SemanticEvent::InteractiveApplication(*application)
+            }
             _ => SemanticEvent::Signal(signal.kind.clone()),
         };
         let command = commands
             .latest_command()
-            .filter(|command| command.revision == signal.revision || command.is_active())
-            .map(|command| SemanticCommand {
-                id: command.id.0,
-                prompt_id: command.prompt_id.map(|id| id.0),
-                start_observed: command.started_at.is_some(),
-                completion_observed: command.boundary == Some(super::CommandBoundary::CommandEnd),
-                exit_code: command.exit_code,
-            });
+            .filter(|command| command.revision == signal.revision)
+            .or_else(|| commands.active_command())
+            .map(SemanticCommand::from);
         let prompt_id = match &signal.kind {
             SignalTransitionKind::Shell(shell)
                 if shell.phase == ShellPhase::PromptStart

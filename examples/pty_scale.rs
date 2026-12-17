@@ -233,12 +233,24 @@ fn main() -> Result<()> {
                 .into(),
         );
     }
-    let run = || benchmark(backend, backend_id, count);
-    let mut result = match limit {
-        Some(n) => transport::with_shard_limit(n, run),
-        None => run(),
-    }?;
-    result.number("shard_limit", limit.unwrap_or(0) as f64);
-    result.number("cpus", std::thread::available_parallelism()?.get() as f64);
-    result.print()
+    let cycles = std::env::var("PTY_SCALE_CYCLES")
+        .map(|value| value.parse::<usize>())
+        .unwrap_or(Ok(1))
+        .map_err(|_| "invalid PTY_SCALE_CYCLES")?;
+    if cycles == 0 {
+        return Err("PTY_SCALE_CYCLES must be positive".into());
+    }
+    for cycle in 0..cycles {
+        let run = || benchmark(backend, backend_id, count);
+        let mut result = match limit {
+            Some(n) => transport::with_shard_limit(n, run),
+            None => run(),
+        }?;
+        result.number("shard_limit", limit.unwrap_or(0) as f64);
+        result.number("cpus", std::thread::available_parallelism()?.get() as f64);
+        result.number("endurance_cycles", cycles as f64);
+        result.number("endurance_cycle", cycle as f64);
+        result.print()?;
+    }
+    Ok(())
 }

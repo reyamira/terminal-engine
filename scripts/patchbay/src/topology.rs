@@ -157,7 +157,7 @@ pub async fn run(topology: &Topology, selection: &str) -> Result<()> {
             .await
             .context("outage and recovery")?;
         println!(
-            "PASS outage: attachment recovered, sibling lease isolated, no input replay, active transfer"
+            "PASS outage: attachment recovered, sibling lease isolated, no input replay, active transfer, read-only observer"
         );
     }
     if selection == "all" || selection == "migration" {
@@ -165,7 +165,7 @@ pub async fn run(topology: &Topology, selection: &str) -> Result<()> {
             .await
             .context("NAT path migration")?;
         println!(
-            "PASS migration: new NAT path, isolated sibling lease, exact PTY input count, active transfer"
+            "PASS migration: new NAT path, isolated sibling lease, exact PTY input count, active transfer, read-only observer"
         );
     }
     if selection == "all" || selection == "shaped" {
@@ -173,7 +173,7 @@ pub async fn run(topology: &Topology, selection: &str) -> Result<()> {
             .await
             .context("shaped direct address migration")?;
         println!(
-            "PASS shaped: simulated delay/loss/rate cap, changed source address, same connection/generation, exact PTY count, byte-exact transfer"
+            "PASS shaped: simulated delay/loss/rate cap, changed source address, same connection/generation, exact PTY count, byte-exact transfer, read-only observer"
         );
     }
     Ok(())
@@ -196,6 +196,8 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
         .await?;
     let key = SecretKey::generate();
     let peer = key.public();
+    let observer_key = SecretKey::generate();
+    let observer_peer = observer_key.public();
     let shared = tempfile::tempdir()?;
     let root = shared.path().to_owned();
     let server = topology
@@ -205,7 +207,18 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
             Server::bind(
                 Network::direct(SecretKey::generate()),
                 host,
-                [(peer, Access::ALL)].into(),
+                [
+                    (peer, Access::ALL),
+                    (
+                        observer_peer,
+                        Access {
+                            write: false,
+                            history: true,
+                            files: false,
+                        },
+                    ),
+                ]
+                .into(),
                 Some(Files::new(root, (CHUNK * 3) as u64)?),
             )
             .await
@@ -223,7 +236,8 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
             .build()?
             .block_on(async move {
                 let client = Client::connect(Network::direct(key.clone()), addr.clone()).await?;
-                let sibling = Client::connect(Network::direct(key), addr).await?;
+                let sibling = Client::connect(Network::direct(key), addr.clone()).await?;
+                let observer = Client::connect(Network::direct(observer_key), addr).await?;
                 let active = server_identity(&client).await?;
                 if scenario == Scenario::Shaped {
                     shape(&device).await?;
@@ -236,6 +250,14 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
                     let session = sessions[0];
                     client.call(Request::Attach { session }).await?;
                     client.call(Request::Claim).await?;
+                    observer.call(Request::Attach { session }).await?;
+                    ensure!(
+                        matches!(observer.call(Request::Claim).await, Err(Error::Remote(_))),
+                        "read-only observer acquired writer authority"
+                    );
+                    let mut observed = Replica::new();
+                    observed.sync(&observer).await?;
+                    expect_output(&mut observed, &observer, "READY").await?;
                     // A second tab uses the same device key but a separate lease.
                     sibling
                         .call(Request::Attach {
@@ -268,7 +290,14 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
                     let mut sibling_replica = Replica::new();
                     sibling_replica.sync(&sibling).await?;
                     expect_output(&mut sibling_replica, &sibling, "W=1").await?;
-                    transfer(&client, &mut replica).await?;
+                    observer.network_change().await?;
+                    // The read-only connection retains its attachment across the
+                    // same fault while a writer, file streams, and sibling run.
+                    tokio::try_join!(
+                        transfer(&client, &mut replica),
+                        expect_output(&mut observed, &observer, "W=3"),
+                    )?;
+                    expect_output(&mut observed, &observer, "REPORT=3").await?;
                     ensure!(
                         !replica
                             .session()?
@@ -291,6 +320,7 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
                 .and_then(|result| result);
                 client.close().await;
                 sibling.close().await;
+                observer.close().await;
                 result
             })
     })?;

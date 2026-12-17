@@ -2,11 +2,11 @@
 pub use terminal_engine::{
     AgentMetadata, AgentStatus, AgentTaskProgress, BellSignal, BlockedKind, CapabilityEvidence,
     CommandCompletion, ContextExit, ContextExitReason, ExecutionContext, ExecutionContextKind,
-    ForegroundProcess, InputDelivery, InputDeliveryState, IntelligenceSource, NotificationSignal,
-    ProcessSignal, ProgramIntelligence, ProgramState, ProgressSignal, ProgressSignalState,
-    ShellClickEvents, ShellClickMode, ShellPhase, ShellPromptKind, ShellProperties, ShellProtocol,
-    ShellRedraw, ShellSignal, SignalCapabilities, TerminalIntelligence, TextSignal,
-    automation::RevisionGuard,
+    ForegroundProcess, InputDelivery, InputDeliveryState, IntelligenceSource,
+    InteractiveApplicationState, NotificationSignal, ProcessSignal, ProgramIntelligence,
+    ProgramState, ProgressSignal, ProgressSignalState, ShellClickEvents, ShellClickMode,
+    ShellPhase, ShellPromptKind, ShellProperties, ShellProtocol, ShellRedraw, ShellSignal,
+    SignalCapabilities, TerminalIntelligence, TextSignal, automation::RevisionGuard,
 };
 
 #[uniffi::remote(Record)]
@@ -161,6 +161,7 @@ pub enum ProgressSignalState {
 #[uniffi::remote(Record)]
 pub struct ProgressSignal {
     pub source: IntelligenceSource,
+    pub context_id: Option<String>,
     pub state: ProgressSignalState,
     pub progress: Option<u8>,
 }
@@ -269,6 +270,7 @@ pub struct AgentMetadata {
     pub work_tree: Option<String>,
     pub mode: Option<String>,
     pub status: Option<AgentStatus>,
+    pub status_revision: u64,
     pub detail: Option<String>,
     pub task_list: Option<Vec<String>>,
     pub task_progress: Option<AgentTaskProgress>,
@@ -297,6 +299,16 @@ pub struct ForegroundProcess {
 }
 
 #[uniffi::remote(Record)]
+pub struct InteractiveApplicationState {
+    pub alternate_screen: bool,
+    pub mouse_tracking: bool,
+    pub bracketed_paste: bool,
+    pub focus_events: bool,
+    pub application_cursor_keys: bool,
+    pub application_keypad: bool,
+}
+
+#[uniffi::remote(Record)]
 pub struct TerminalIntelligence {
     pub revision: u64,
     pub replay: bool,
@@ -310,6 +322,7 @@ pub struct TerminalIntelligence {
     pub shell_properties: Option<ShellProperties>,
     pub capabilities: SignalCapabilities,
     pub last_command: Option<CommandCompletion>,
+    pub application: Option<InteractiveApplicationState>,
     pub progress: Option<ProgressSignal>,
     pub bell: Option<BellSignal>,
     pub notification: Option<NotificationSignal>,

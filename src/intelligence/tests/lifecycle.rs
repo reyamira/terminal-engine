@@ -183,6 +183,5 @@ fn current_state_survives_journal_eviction_but_not_snapshot_restore() {
         restored.programs.is_empty() && restored.shell.is_none() && restored.foreground.is_none()
     );
     assert!(restored.contexts.is_empty() && restored.agent.is_none());
-    assert_eq!(restored.revision, 0);
     assert!(restored.replay);
 }

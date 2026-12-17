@@ -163,16 +163,6 @@ struct SearchHit {
     range: std::ops::Range<usize>,
 }
 
-struct CountBytes(usize);
-impl std::io::Write for CountBytes {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 pub(crate) fn history(
     scheduler: &Scheduler,
     id: SessionId,
@@ -204,10 +194,8 @@ pub(crate) fn history(
             exit_code: command.exit_code,
             output: &command.output,
         };
-        let mut counter = CountBytes(0);
-        serde_json::to_writer(&mut counter, &value)
+        let size = crate::serialization::json_size(&value)
             .map_err(|error| Failure::new("invalid_data", error))?;
-        let size = counter.0;
         if size > 512 * 1024 {
             return Err(Failure::new(
                 "response_too_large",

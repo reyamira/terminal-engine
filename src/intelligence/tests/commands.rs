@@ -113,3 +113,99 @@ fn command_history_is_bounded_navigable_and_reset_does_not_reuse_ids() {
     assert!(state.latest_command().unwrap().id > latest);
     assert!(state.prompts().next().unwrap().id > last.id);
 }
+
+#[cfg(feature = "session")]
+#[test]
+fn nested_shells_preserve_parent_command_identity_status_and_output() {
+    let mut session = replay();
+    session.set_semantic_timeline_capacity(64);
+    session
+        .feed(
+            concat!(
+                "\x1b]3008;start=outer;type=shell\x07\x1b]133;A\x07",
+                "\x1b]3008;start=outer-command;type=command\x07\x1b]133;C\x07outer-before\r\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let parent = session.active_command().unwrap().id;
+    session
+        .feed(
+            concat!(
+                "\x1b]3008;start=inner;type=shell\x07\x1b]133;A\x07",
+                "\x1b]3008;start=inner-command;type=command\x07\x1b]133;C\x07child\r\n",
+                "\x1b]133;D;7\x07\x1b]3008;end=inner-command;status=7\x07",
+                "\x1b]133;A\x07\x1b]3008;end=inner\x07",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let child = session.last_completed_command().unwrap();
+    assert_eq!(child.parent_id, Some(parent));
+    assert_eq!(child.exit_code, Some(7));
+    assert_eq!(session.active_command().unwrap().id, parent);
+    assert!(!session.at_prompt().unwrap());
+    assert_eq!(session.command(parent).unwrap().boundary, None);
+    session
+        .feed(
+            concat!(
+                "outer-after\r\n\x1b]133;D;0\x07",
+                "\x1b]3008;end=outer-command;status=0\x07\x1b]133;A\x07",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(session.last_completed_command().unwrap().id, parent);
+    assert_eq!(session.command(parent).unwrap().exit_code, Some(0));
+    assert_eq!(session.command(child.id).unwrap().exit_code, Some(7));
+    let output = session.command_output(parent).unwrap().unwrap();
+    assert!(output.contains("outer-before") && output.contains("outer-after"));
+    assert_eq!(
+        session.command_output(child.id).unwrap().unwrap().trim(),
+        "child"
+    );
+    assert!(session.semantic_timeline(0).entries.iter().any(|entry| {
+        entry
+            .command
+            .as_ref()
+            .is_some_and(|command| command.id == child.id.0 && command.parent_id == Some(parent.0))
+    }));
+}
+
+#[test]
+fn closing_shell_scope_never_completes_its_unfinished_command() {
+    let mut state = Intelligence::default();
+    state.apply(Event::Context(b"start=outer;type=shell"));
+    state.apply(shell(ShellPhase::OutputStart, None));
+    let parent = state.active_command().unwrap().id;
+    state.apply(Event::Context(b"start=inner;type=shell"));
+    state.apply(shell(ShellPhase::OutputStart, None));
+    let child = state.active_command().unwrap().id;
+    state.apply(Event::Context(b"end=inner"));
+    assert_eq!(
+        state.command(child).unwrap().boundary,
+        Some(CommandBoundary::ContextExit)
+    );
+    assert_eq!(state.command(child).unwrap().exit_code, None);
+    assert_eq!(state.active_command().unwrap().id, parent);
+    assert!(state.last_completed_command().is_none());
+}
+
+#[test]
+fn nested_history_eviction_keeps_active_parent_evidence() {
+    let mut state = Intelligence::default();
+    state.apply(Event::Context(b"start=outer;type=shell"));
+    state.apply(shell(ShellPhase::OutputStart, None));
+    let parent = state.active_command().unwrap().id;
+    state.apply(Event::Context(b"start=inner;type=shell"));
+    for _ in 0..=COMMAND_HISTORY_LIMIT {
+        state.apply(shell(ShellPhase::OutputStart, None));
+        assert_eq!(state.active_command().unwrap().parent_id, Some(parent));
+        state.apply(shell(ShellPhase::CommandEnd, Some(0)));
+    }
+    state.apply(Event::Context(b"end=inner"));
+    assert_eq!(state.active_command().unwrap().id, parent);
+    state.apply(shell(ShellPhase::CommandEnd, Some(7)));
+    assert_eq!(state.command(parent).unwrap().exit_code, Some(7));
+    assert_eq!(state.commands().len(), COMMAND_HISTORY_LIMIT);
+}

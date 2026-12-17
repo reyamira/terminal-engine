@@ -1,0 +1,158 @@
+# Performance and scaled endurance
+
+These checks measure real PTYs and process-free session operations. They do not measure GPU rendering or remote network transport.
+
+## Reproduce
+
+Use Linux, an idle host, and the same compiler, features, CPU settings, and build profile for comparisons.
+
+```sh
+export CARGO_TARGET_DIR=$PWD/target/graphics
+export GHOSTTY_SOURCE_ARCHIVE=$PWD/target/sources/ghostty.tar.gz
+export GHOSTTY_ZIG_SYSTEM_DIR=$PWD/target/sources/deps
+export CARGO_NET_OFFLINE=true
+cargo build --release --example pty_scale --example session_perf --features recording
+
+python3 scripts/pty-perf.py record \
+  --binary target/graphics/release/examples/pty_scale \
+  --output target/pty-baseline.jsonl \
+  --sessions 1 4 16 64 256 --runs 3 --warmups 0
+
+python3 scripts/pty-perf.py record \
+  --binary target/graphics/release/examples/pty_scale \
+  --output target/pty-endurance.jsonl \
+  --sessions 16 64 --runs 1 --warmups 0 --cycles 3
+
+for views in 1 4 64 256; do
+  target/graphics/release/examples/session_perf 3 512 "$views" \
+    > "target/session-views-${views}.json"
+done
+```
+
+`record` creates a new file exclusively. Its default matrix covers 1, 4, 16, 64, and 256 PTYs, with both transport backends.
+
+For a candidate capture, use a different output path. Compare matching workloads with this command:
+
+```sh
+python3 scripts/pty-perf.py compare target/pty-baseline.jsonl target/pty-candidate.jsonl
+```
+
+The comparison uses per-case medians, relative and absolute floors, and scaled median absolute deviation. These are review signals, not statistical proof.
+
+Rerun flagged cases before changing code. Exit codes are 0 for no flagged regressions, 1 for regressions, and 2 for invalid inputs.
+
+The runner records host, kernel, architecture, and CPU model. Record compiler, features, binary hashes, and CPU settings with each published result.
+
+Legacy flat JSONL records have no host context. Do not mix legacy and captured records, different work amounts, or different endurance cycles.
+
+For explicit shard limits, use `--backend sharded --shards 4`. Zero selects the adaptive limit.
+
+For direct same-process cycles, set `PTY_SCALE_CYCLES=3` before running `pty_scale sharded 64`. Each cycle emits one JSON record.
+
+## Measurement boundaries
+
+`pty_scale` uses child copies of its own executable. Each child switches its PTY to raw mode and answers fixed requests.
+
+Startup ends after every ready byte reaches the terminal parser. Probe latency starts before queuing input and ends after its output reaches the parser.
+
+Single-user probes keep other PTYs idle. Parallel probes address every PTY. Mixed probes compete with one 64 KiB NUL producer.
+
+Half-busy rounds assign NUL bursts to half the PTYs. Work rotates between rounds to avoid a fixed preferred peer.
+
+Throughput measures aggregate bytes delivered to terminal parsers, including transport and scheduling. It is not child write throughput or rendered frame rate.
+
+Each PTY receives four 64 KiB NUL bursts, one printable burst, and one escape-heavy burst. Probe scenarios use twelve rounds; half-busy uses four.
+
+The idle window lasts 100 ms. CPU time, RSS, virtual memory, threads, descriptors, and context switches cover the benchmark process only.
+
+Child memory and CPU are excluded. RSS samples are checkpoints, not peak allocation measurements. Virtual memory includes reserved mappings and thread stacks.
+
+Exit latency includes successful child termination observation. Final resources follow scheduler destruction, while benchmark result storage remains alive.
+
+Repeated cycles recreate and release the scheduler in one process. This exposes retained process resources that independent benchmark invocations would hide.
+
+`session_perf [cycles] [lines] [views]` creates independent views over one replay session. It disables retained session events and bounds scrollback.
+
+Each cycle records repeated output to a durable journal, captures every view, and searches the complete scrollback for a known literal.
+
+Recorded feed time excludes recording startup and final durable synchronization. View capture includes a screen-text equality check and frame capture for each view.
+
+Recovery removes one byte from the final stop frame. It decodes the usable prefix, restores playback, and seeks through every retained output event.
+
+The example checks the recovery status, expected search match count, and restored screen. Recovery time excludes file reading and screen comparison.
+
+Every cycle releases views, playback, recording data, session, and journal file before collecting released resources. The temporary directory remains until process exit.
+
+## Recorded baseline: 2026-12-17
+
+Host: Linux `7.3.9-2-cachyos`, x86-64, AMD Ryzen 9 9950X3D, 32 available logical CPUs.
+
+Compiler: `rustc 1.100.1 (20ddd0171 2026-11-25)`. Build: release, default features plus `recording`, no CPU pinning.
+
+Binary SHA-256:
+
+```text
+pty_scale    9f155d1d944ec3a56f7ec63b2f3c16fe398097c17fe64e5c61fb7fb94569ea87
+session_perf 0e34439648a13e87ecc67dcb2778234646e680310b8e6b8be4fb0bdcc73f08e1
+```
+
+Raw local captures: `target/pty-baseline-20261217.jsonl`, `target/pty-endurance-20261217.jsonl`, and `target/session-*-20261217.json`.
+
+The PTY table reports medians of three fresh-process runs, without discarded warmups. Latency columns are medians of each run's p95.
+
+| Backend | PTYs | Idle RSS KiB | Threads | Idle CPU µs/100 ms | Single p95 µs | Mixed p95 µs | NUL MiB/s | Printable MiB/s | Escape MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dedicated | 1 | 5448 | 3 | 6.82 | 97.07 | 27.49 | 342.85 | 265.52 | 115.09 |
+| Dedicated | 4 | 6568 | 9 | 7.79 | 100.38 | 152.85 | 848.03 | 377.89 | 147.84 |
+| Dedicated | 16 | 9592 | 33 | 13.43 | 100.57 | 258.81 | 886.92 | 353.09 | 143.08 |
+| Dedicated | 64 | 20428 | 129 | 25.48 | 110.73 | 599.55 | 1195.97 | 452.62 | 180.50 |
+| Dedicated | 256 | 58340 | 513 | 60.16 | 103.45 | 1254.91 | 1231.59 | 439.63 | 180.21 |
+| Sharded | 1 | 5452 | 2 | 9.01 | 89.23 | 23.25 | 426.99 | 267.94 | 162.91 |
+| Sharded | 4 | 6276 | 2 | 13.41 | 95.62 | 158.65 | 666.16 | 416.53 | 161.34 |
+| Sharded | 16 | 8152 | 2 | 13.27 | 107.62 | 200.89 | 782.89 | 438.31 | 170.84 |
+| Sharded | 64 | 17088 | 5 | 18.52 | 138.08 | 520.61 | 1139.89 | 443.01 | 156.83 |
+| Sharded | 256 | 50380 | 5 | 19.26 | 112.19 | 1228.34 | 1154.21 | 443.68 | 178.76 |
+
+At one PTY, mixed has no busy peer. These values cannot establish a mixed-load latency penalty.
+
+The following table records released resources after three cycles in one process. RSS includes allocator and process-global retention.
+
+| Backend | PTYs | Released RSS KiB, cycles 1 / 2 / 3 | Final threads | Final descriptors |
+| --- | ---: | --- | ---: | ---: |
+| Dedicated | 16 | 10544 / 11892 / 12480 | 1 | 3 |
+| Dedicated | 64 | 21864 / 24584 / 25604 | 1 | 3 |
+| Sharded | 16 | 10012 / 10416 / 10476 | 2 | 5 |
+| Sharded | 64 | 24536 / 25832 / 25836 | 5 | 11 |
+
+Dedicated workers and PTY descriptors returned to baseline. Sharded resources remained at fixed counts across the three cycles.
+
+RSS did not return to initial process values. These short runs do not establish a leak, a retention cause, or a long-run memory bound.
+
+The session table reports medians across three same-process cycles, with 512 output lines and 512 expected search matches.
+
+| Shared views | Recorded feed µs/512 lines | All-view capture µs | Search µs | Torn journal recovery µs | First loaded RSS KiB | Released RSS KiB, cycles 1 / 2 / 3 |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 1840.19 | 110.27 | 969.22 | 1056.94 | 8172 | 7700 / 7980 / 8068 |
+| 4 | 2053.99 | 153.47 | 1395.73 | 1489.06 | 8444 | 7668 / 8004 / 8036 |
+| 64 | 1909.48 | 295.50 | 1101.14 | 1069.30 | 8448 | 7668 / 8000 / 8028 |
+| 256 | 1862.63 | 865.57 | 1123.14 | 1071.03 | 8624 | 7660 / 8108 / 8140 |
+
+Each session run ended with one thread and three descriptors. All search and recovery assertions passed.
+
+The 4-view run briefly overlapped the first PTY capture. Treat differences between view counts as descriptive, not controlled comparisons.
+
+The PTY capture took 8.32 seconds. Same-process PTY capture and comparator self-check took 3.26 seconds together.
+
+The comparator matched ten cases against the same capture and reported zero regressions. This checks comparison operation, not a product improvement.
+
+## Limits
+
+These scaled runs cover short workload and ownership cycles, not hours of endurance or all intermediate PTY counts.
+
+The session fixture uses literal ASCII search and small scrollback. It does not establish Unicode-search performance or large-history memory bounds.
+
+Torn journal recovery covers an incomplete final frame, not malformed complete frames, disk failure, or host restart.
+
+No GPU, remote host, external connection, network latency, or physical-device endurance check ran for this baseline.
+
+Use the same commands with larger explicit work counts when a separate measurement requires them. Keep routine checks scaled and scoped.
