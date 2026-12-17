@@ -25,8 +25,7 @@ Commands that use `scripts/`, `crates/`, or examples require a checkout or extra
 
 ## Build a multi-device environment
 
-The following guides cover the unreleased 0.5 API. Start with the smallest
-capability that fits your application.
+Start with the smallest capability that fits your application.
 
 - [Session mobility](https://github.com/reyamira/terminal-engine/blob/main/docs/session-mobility.md) reconnects to a live session. A reference identifies a session, not a credential.
 - [Workspaces](https://github.com/reyamira/terminal-engine/blob/main/docs/workspaces.md) group references across hosts. Keep pane layout in the application.
@@ -43,7 +42,7 @@ Keep all engine packages on the same version:
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=0.4.0", features = ["automation"] }
+terminal-engine = { version = "=0.5.0", features = ["automation"] }
 ```
 
 Import `Session`, `View`, `Scheduler`, and their core options from `terminal_engine`.
@@ -112,7 +111,7 @@ See the [compatibility policy](https://github.com/reyamira/terminal-engine/blob/
 
 ## Source distribution and releases
 
-All eight workspace packages target `0.4.0`. Source bundles support offline builds.
+All eight workspace packages target `0.5.0`. Source bundles support offline builds.
 The native packages use `terminal-engine-vt` and `terminal-engine-vt-sys`.
 The patched renderer uses `terminal-engine-glyphon`; the optional Linux transport uses `terminal-engine-render-interop`.
 Exact sibling versions prevent accidental substitution. Rust import names stay unchanged.
