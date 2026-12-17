@@ -31,8 +31,15 @@ PTY exercise. They test engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
-All eight workspace packages use `0.1.3`, with exact local dependency versions.
-Seven packages support registry publication. The UniFFI host remains source-only.
+All eight workspace packages target `0.2.0`, with exact local dependency versions.
+Seven packages support registry publication. The UniFFI host is not a registry crate.
+
+For a local Python wheel, install `build`, `setuptools>=77` and `wheel>=0.45`
+in a virtual environment. Run `bash crates/bindings/package-python.sh --directory`.
+The output under `target/bindings/wheels` includes the native library. Install the
+wheel in a clean environment and run `python crates/bindings/python/contracts.py`.
+The platform tag describes this build host. It does not certify portability.
+Review native dependencies and their redistribution terms before sharing a binary.
 
 Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
 archives offline. Omit `--package-only` to build an independent consumer from
@@ -54,11 +61,13 @@ Use a minor version bump for incompatible changes before version `1.0`.
 Run the feature-matrix and compatibility gate against the previous registry release:
 
 ```sh
-bash scripts/check-release.sh 0.1.2
+bash scripts/check-release.sh 0.1.3
 ```
 
-The remote package has no registry baseline before its initial `0.1.3` publication.
-The gate excludes it from compatibility comparisons, but checks each feature.
+The compatibility gate includes `terminal-engine-remote` starting with the `0.1.3` baseline.
+Upgrade native dependencies together: Cargo permits only one `links = "ghostty-vt"` source.
+Upgrade both ends of a remote connection together. Protocol 2 rejects older terminal
+handshakes before attachment. New readers still accept version 1 checkpoint continuations.
 
 The gate uses `cargo-hack` and `cargo-semver-checks`.
 Then run `bash scripts/prepare-registry.sh --dry-run` to rehearse publication.

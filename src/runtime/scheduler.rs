@@ -1,7 +1,10 @@
 mod resources;
 pub use resources::*;
+mod presentation;
 mod service;
 mod wake;
+pub use presentation::PresentationSchedule;
+pub use service::{SchedulerShutdown, SchedulerShutdownStatus};
 pub use service::{ServiceBudget, SessionService};
 
 #[cfg(any(feature = "pty", test))]
@@ -100,6 +103,7 @@ struct Entry {
 /// Call `service` after `wait`, and process host requests before waiting again.
 /// Finished sessions stay available for inspection until explicitly removed.
 /// No timer runs unless native animation, inactive compression, or a caller timeout requires it.
+/// Use [`PresentationSchedule`] and `wait_for_presentation` for renderer deadlines.
 ///
 /// Use [`SessionService`] instead when the host must retain direct session ownership.
 /// Never move sessions into notification callbacks. Send host requests through a
@@ -265,6 +269,7 @@ impl Scheduler {
         let mutation = Mutation {
             scheduler: self,
             id,
+            presentation_revision: None,
         };
         let session = &mut mutation.scheduler.sessions.get_mut(&id).unwrap().session;
         let result = mutate(session);
@@ -283,6 +288,7 @@ impl Scheduler {
 
     /// Earliest native animation or inactive compression deadline. Host mutations requeue their session,
     /// so callers must service ready work before relying on this deadline alone.
+    /// Use `presentation_deadline` to include a renderer's deadline.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.deadlines.first().map(|&(due, _)| due)
     }
@@ -343,6 +349,7 @@ impl Drop for Scheduler {
 struct Mutation<'a> {
     scheduler: &'a mut Scheduler,
     id: SessionId,
+    presentation_revision: Option<u64>,
 }
 
 impl Drop for Mutation<'_> {
@@ -361,12 +368,20 @@ impl Drop for Mutation<'_> {
         } else {
             #[cfg(feature = "pty")]
             {
-                entry.suspended = false;
-                entry.wake.pending.store(true, Ordering::Release);
-                entry.wake.active.store(true, Ordering::Release);
-                entry.session.set_waker(entry.callback.clone());
+                if self
+                    .presentation_revision
+                    .is_none_or(|revision| revision != entry.session.revision())
+                {
+                    entry.suspended = false;
+                    entry.wake.pending.store(true, Ordering::Release);
+                    entry.wake.active.store(true, Ordering::Release);
+                    entry.session.set_waker(entry.callback.clone());
+                }
             }
-            if !entry.queued {
+            let changed = self
+                .presentation_revision
+                .is_none_or(|revision| revision != entry.session.revision());
+            if changed && !entry.queued {
                 entry.queued = true;
                 self.scheduler.ready.push_back(self.id);
             }
@@ -380,7 +395,29 @@ impl Drop for Mutation<'_> {
         if resource_limits_changed {
             let _ = self.scheduler.rebalance_session_resources(current_id);
         }
-        self.scheduler.host.notify_owner();
+        if replaced
+            || self.presentation_revision.is_none_or(|revision| {
+                self.scheduler.sessions[&current_id].session.revision() != revision
+            })
+        {
+            self.scheduler.host.notify_owner();
+        } else {
+            // Presentation can advance native animation timing without a VT mutation.
+            let entry = self.scheduler.sessions.get_mut(&current_id).unwrap();
+            if let Some(due) = entry.deadline.take() {
+                self.scheduler.deadlines.remove(&(due, current_id));
+            }
+            #[cfg(feature = "pty")]
+            let healthy = !entry.suspended;
+            #[cfg(not(feature = "pty"))]
+            let healthy = true;
+            if healthy {
+                entry.deadline = resources::entry_deadline(entry);
+                if let Some(due) = entry.deadline {
+                    self.scheduler.deadlines.insert((due, current_id));
+                }
+            }
+        }
     }
 }
 

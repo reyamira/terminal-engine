@@ -26,7 +26,11 @@
 //! # }
 //! ```
 
+#[cfg(feature = "history-store")]
+mod archive;
 mod capture;
+#[cfg(feature = "history-store")]
+pub use archive::{Archive, ArchiveLimits, ArchivedCommand};
 mod session;
 #[cfg(test)]
 mod tests;
@@ -175,6 +179,8 @@ pub struct Document {
     initial_command: Option<u64>,
     private_through: Option<u64>,
     screens_private: bool,
+    #[cfg(feature = "history-store")]
+    archive: Option<(crate::SessionId, Archive)>,
 }
 
 impl Document {
@@ -197,6 +203,8 @@ impl Document {
             initial_command,
             private_through: None,
             screens_private: false,
+            #[cfg(feature = "history-store")]
+            archive: None,
         })
     }
 
@@ -378,6 +386,12 @@ impl Document {
             || self.retained_bytes > self.options.max_bytes - command.bytes()
         {
             self.evict();
+        }
+        #[cfg(feature = "history-store")]
+        if let Some((source, archive)) = &self.archive
+            && !private
+        {
+            archive.enqueue(*source, &command);
         }
         self.retained_bytes += command.bytes();
         self.commands.push_back(command);

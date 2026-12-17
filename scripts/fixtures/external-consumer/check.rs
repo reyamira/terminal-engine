@@ -11,13 +11,27 @@ fn main() {
         feature = "automation",
         feature = "recording",
         feature = "document",
+        feature = "history-store",
         feature = "recognition",
         feature = "persistence",
         feature = "native-offscreen"
     ))]
-    let _ = terminal_engine::Session::replay(terminal_engine::SessionOptions::default());
-    #[cfg(feature = "document")]
-    let _ = terminal_engine::document::Options::default();
+    {
+        let session =
+            terminal_engine::Session::replay(terminal_engine::SessionOptions::default()).unwrap();
+        assert_eq!(session.mode(), terminal_engine::SessionMode::Replay);
+        #[cfg(any(feature = "document", feature = "history-store"))]
+        {
+            let mut session = session;
+            session.start_document(Default::default()).unwrap();
+            session
+                .feed(b"\x1b]133;C\x07archived\x1b]133;D;0\x07\r\x1b[2Knew")
+                .unwrap();
+            let document = session.document().unwrap();
+            let hit = document.search("archived").next().unwrap();
+            assert_eq!(document.resolve(hit.reference), Some("archived"));
+        }
+    }
     #[cfg(feature = "render-cpu")]
     let _ = terminal_engine::headless::Renderer::new(Default::default());
     #[cfg(feature = "render-gpu")]

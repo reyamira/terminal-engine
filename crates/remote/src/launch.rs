@@ -10,8 +10,9 @@ pub struct Capture {
     pub recording: bool,
 }
 
-impl Host {
-    pub fn from_commands(commands: &[Vec<String>], capture: Capture) -> Result<Self> {
+impl Capture {
+    /// Resolve local launch policy before starting any processes.
+    pub fn launches(&self, commands: &[Vec<String>]) -> Result<Vec<Launch>> {
         let mut launches = Vec::with_capacity(commands.len());
         for argv in commands {
             let (program, args) = argv
@@ -27,9 +28,16 @@ impl Host {
                     image_storage_limit: 4 << 20,
                     ..Default::default()
                 },
-                history: capture.history.then(document::Options::default),
+                history: self.history.then(document::Options::default),
             });
         }
+        Ok(launches)
+    }
+}
+
+impl Host {
+    pub fn from_commands(commands: &[Vec<String>], capture: Capture) -> Result<Self> {
+        let launches = capture.launches(commands)?;
         if capture.recording {
             Self::with_recording(launches)
         } else {

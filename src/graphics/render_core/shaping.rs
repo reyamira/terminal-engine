@@ -31,6 +31,7 @@ struct FontChoice {
     family: String,
     font: Arc<cosmic_text::Font>,
     weight: Weight,
+    shape_weight: Weight,
     color: bool,
 }
 
@@ -86,7 +87,7 @@ pub(crate) struct TextResources {
     raster_exhausted: bool,
     options: RenderOptions,
     faces: [Vec<FontChoice>; 4],
-    presentation_families: Vec<(String, bool)>,
+    presentation_families: Option<Vec<(String, bool)>>,
     shapes: HashMap<u64, Vec<Rc<CachedRun>>>,
     recent: VecDeque<Rc<CachedRun>>,
     cached_bytes: usize,
@@ -188,28 +189,6 @@ impl TextResources {
             .and_then(|id| fonts.get_font(id, Weight(options.typography.normal_weight)))
             .ok_or_else(|| Error::invalid("rendering font could not be loaded"))?;
         let grid_metrics = grid_metrics(primary.metrics(), options);
-        // Inspect source tables once; load and shape a presentation face only when needed.
-        let mut presentation_families = Vec::new();
-        if options.typography.system_fallback
-            && options.typography.emoji_presentation != EmojiPresentation::Auto
-        {
-            for face in fonts.db().faces() {
-                if let Some((name, _)) = face.families.first() {
-                    let color = fonts
-                        .db()
-                        .with_face_data(face.id, |data, index| {
-                            swash::FontRef::from_index(data, index as usize).is_some_and(|font| {
-                                font.color_palettes().next().is_some()
-                                    || font.color_strikes().next().is_some()
-                            })
-                        })
-                        .unwrap_or(false);
-                    presentation_families.push((name.clone(), color));
-                }
-            }
-            presentation_families.sort_unstable();
-            presentation_families.dedup();
-        }
         let faces = std::array::from_fn(|index| {
             let bold = index & 1 != 0;
             let italic = index & 2 != 0;
@@ -253,7 +232,7 @@ impl TextResources {
             fonts,
             #[cfg(feature = "render-gpu")]
             empty: Buffer::new_empty(Metrics::new(options.font_size, options.cell_height as f32)),
-            swash: TextRasterizer::new(&options.typography),
+            swash: TextRasterizer::new(options),
             grid_metrics,
             #[cfg(feature = "render-gpu")]
             rasters: Vec::new(),
@@ -271,7 +250,7 @@ impl TextResources {
             raster_exhausted: false,
             options: retained_options,
             faces,
-            presentation_families,
+            presentation_families: None,
             shapes: HashMap::new(),
             recent: VecDeque::new(),
             cached_bytes: 0,
@@ -298,6 +277,34 @@ impl TextResources {
         }) {
             return cached.run.clone();
         }
+        let has_presentation_selector = text.contains(['\u{fe0e}', '\u{fe0f}']);
+        // Selectors also apply under Auto. Discover system presentation faces
+        // only when a run actually requests a text or emoji presentation.
+        if self.options.typography.system_fallback
+            && self.presentation_families.is_none()
+            && (self.options.typography.emoji_presentation != EmojiPresentation::Auto
+                || has_presentation_selector)
+        {
+            let mut families = Vec::new();
+            for face in self.fonts.db().faces() {
+                if let Some((name, _)) = face.families.first() {
+                    let color = self
+                        .fonts
+                        .db()
+                        .with_face_data(face.id, |data, index| {
+                            swash::FontRef::from_index(data, index as usize).is_some_and(|font| {
+                                font.color_palettes().next().is_some()
+                                    || font.color_strikes().next().is_some()
+                            })
+                        })
+                        .unwrap_or(false);
+                    families.push((name.clone(), color));
+                }
+            }
+            families.sort_unstable();
+            families.dedup();
+            self.presentation_families = Some(families);
+        }
         let typography = &self.options.typography;
         let mut features = FontFeatures::new();
         for (tag, value) in &typography.features {
@@ -317,8 +324,10 @@ impl TextResources {
             .font_features(features);
         let mut attrs = AttrsList::new(&base_attrs);
         for pair in anchors.windows(2).filter(|_| {
-            !typography.fallback_families.is_empty()
+            primary.shape_weight != primary.weight
+                || !typography.fallback_families.is_empty()
                 || typography.emoji_presentation != EmojiPresentation::Auto
+                || has_presentation_selector
         }) {
             let range = pair[0].0..pair[1].0;
             let cell = &text[range.clone()];
@@ -345,6 +354,7 @@ impl TextResources {
                 if emoji && presentation != EmojiPresentation::Auto && preferred.is_none() {
                     self.presentation_families
                         .iter()
+                        .flatten()
                         .filter(|(_, color)| *color == (presentation == EmojiPresentation::Emoji))
                         .filter_map(|(name, _)| {
                             font_choice(
@@ -362,17 +372,19 @@ impl TextResources {
                 } else {
                     None
                 };
-            let choice = preferred
+            if let Some(choice) = preferred
                 .or(discovered.as_ref())
                 .or_else(|| choices.iter().find(|choice| choice.supports(cell)))
-                .unwrap_or(primary);
-            if !std::ptr::eq(choice, primary) {
+                .filter(|choice| {
+                    !std::ptr::eq(*choice, primary) || choice.shape_weight != primary.weight
+                })
+            {
                 attrs.add_span(
                     range,
                     &base_attrs
                         .clone()
                         .family(family(&choice.family))
-                        .weight(choice.weight),
+                        .weight(choice.shape_weight),
                 );
             }
         }
@@ -421,6 +433,9 @@ impl TextResources {
                 .or_insert(glyph.x);
         }
         for glyph in &mut glyphs {
+            // Face matching can use a nearby static weight. Keep the requested
+            // weight for variable-font rasterization and synthetic bold.
+            glyph.font_weight = primary.weight;
             let anchor = anchors
                 .partition_point(|(byte, _)| *byte <= glyph.start)
                 .saturating_sub(1);
@@ -501,7 +516,7 @@ impl TextResources {
         self.rasters = Vec::new();
         self.raster_ids = HashMap::new();
         self.raster_bytes = 0;
-        self.swash = TextRasterizer::new(&self.options.typography);
+        self.swash = TextRasterizer::new(&self.options);
         self.raster_epoch = self.raster_epoch.wrapping_add(1);
         self.prepared_runs = Vec::new();
         self.has_unused_rasters = false;
@@ -632,15 +647,20 @@ fn font_choice(
     let face_weight = fonts.db().face(id)?.weight;
     let font = fonts.get_font(id, weight)?;
     let swash = font.as_swash();
-    let variable = swash
+    let color = swash.color_palettes().next().is_some() || swash.color_strikes().next().is_some();
+    // Cosmic's default-family iterator skips static faces at nearby weights.
+    // Match that face at its real weight, but retain the requested raster weight.
+    let shape_weight = swash
         .variations()
         .find_by_tag(u32::from_be_bytes(*b"wght"))
-        .is_some();
-    let color = swash.color_palettes().next().is_some() || swash.color_strikes().next().is_some();
+        .map_or(face_weight, |axis| {
+            Weight(f32::from(weight.0).clamp(axis.min_value(), axis.max_value()) as u16)
+        });
     Some(FontChoice {
-        family: name.to_owned(),
+        family: fonts.db().family_name(&family(name)).to_owned(),
         font,
-        weight: if variable { weight } else { face_weight },
+        weight,
+        shape_weight,
         color,
     })
 }

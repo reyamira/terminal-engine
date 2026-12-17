@@ -60,9 +60,12 @@ pub struct WriterLease {
 
 /// A position in one session incarnation's state journal, not an input capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SyncCursor {
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     host: Uuid,
     session: SessionId,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     incarnation: Uuid,
     sequence: u64,
 }

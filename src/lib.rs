@@ -86,7 +86,8 @@ pub use model::*;
 pub use render_interop as dmabuf;
 #[cfg(feature = "session")]
 pub use scheduler::{
-    Scheduler, SchedulerConfig, SchedulerWake, ServiceBudget, SessionService, SessionUpdate,
+    PresentationSchedule, Scheduler, SchedulerConfig, SchedulerShutdown, SchedulerShutdownStatus,
+    SchedulerWake, ServiceBudget, SessionService, SessionUpdate,
 };
 /// Shared budgets, per-session limits and diagnostic reports.
 #[cfg(feature = "session")]
@@ -107,7 +108,7 @@ pub use session::view::{
 #[cfg(feature = "session")]
 pub use session::{CheckpointContinuation, Session, validate_size};
 #[cfg(feature = "session")]
-pub use session::{ShutdownOptions, ShutdownOutcome};
+pub use session::{ShutdownOptions, ShutdownOutcome, ShutdownSignalMode};
 #[cfg(feature = "session")]
 pub use transport::{HostTransport, PtySize};
 

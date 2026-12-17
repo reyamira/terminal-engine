@@ -3,7 +3,9 @@ use crate::{Result, SessionOptions};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::fmt;
 
-const VERSION: u32 = 1;
+// V1 readers predating command boundaries reject the added shell field.
+// Accept both V1 forms (including 0.1.3); new checkpoints identify the change.
+const VERSION: u32 = 2;
 const MAX_BYTES: usize = 16 * 1024;
 
 /// Parser continuation and host-owned replay metadata, never live session authority.
@@ -86,7 +88,7 @@ impl CheckpointContinuation {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.version != VERSION {
+        if !(1..=VERSION).contains(&self.version) {
             return Err(crate::Error::data(
                 "unsupported checkpoint continuation version",
             ));
@@ -232,7 +234,8 @@ mod tests {
                 serde_json::json!({"version":1,"applied_bytes":0,"pending_extension":pending});
             assert!(serde_json::from_value::<CheckpointContinuation>(value).is_err());
         }
-        let value = serde_json::json!({"version":2,"applied_bytes":0,"pending_extension":[]});
+        let value =
+            serde_json::json!({"version":VERSION + 1,"applied_bytes":0,"pending_extension":[]});
         assert!(serde_json::from_value::<CheckpointContinuation>(value).is_err());
         let value = serde_json::json!({"version":1,"applied_bytes":0,"pending_extension":[],"replay_state":vec![0; MAX_BYTES + 1]});
         assert!(serde_json::from_value::<CheckpointContinuation>(value).is_err());

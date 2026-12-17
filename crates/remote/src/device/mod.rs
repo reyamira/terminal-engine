@@ -1,5 +1,17 @@
 //! Optional device service. A device credential never crosses the application API.
 //! The host checks device grants. The local broker separately checks application grants.
+//!
+//! To host sessions from several local processes, give each publisher its own
+//! application key and the public [`Device::local_addr`]. Approve its public ID
+//! with [`Control::SetPublisher`] or `grant publisher ID` in the owner panel.
+//! This dedicated key cannot also act as a device or a broker client.
+//!
+//! Each app selects existing sessions with [`DeviceClient::publish`] and retains
+//! its [`Publication`]. The daemon routes terminal requests back over the same
+//! authenticated loopback connection. It never dials an app-supplied target.
+//! A publisher without history permission offers visible text only. Remote
+//! peers still need their own device grant and must claim the session to write.
+//! Use [`Control::RevokeApp`] to withdraw a publisher and revoke its key.
 pub mod broker;
 mod client;
 #[cfg(feature = "directory")]
@@ -7,13 +19,17 @@ mod directory;
 #[cfg(feature = "directory")]
 pub use directory::DirectoryEntry;
 pub mod discovery;
+pub mod managed;
 pub mod panel;
+pub(crate) mod provider;
+pub use provider::Publication;
 pub mod registry;
 pub mod relay;
 mod rpc;
 mod runtime;
 mod service;
 pub mod tailnet;
+pub mod target;
 
 use crate::{Access, EndpointAddr, EndpointId, Request, SessionId, Uuid};
 pub use rpc::{DeviceClient, control};
@@ -115,6 +131,13 @@ pub enum Control {
         identity: Identity,
     },
     SetApp {
+        id: EndpointId,
+        identity: Identity,
+    },
+    /// Approve a dedicated local publishing key, not a remote client or device.
+    /// The grant caps the sessions, expiry, writes and history the app can offer.
+    /// Files are never routed to a publisher. Revoke with `RevokeApp`.
+    SetPublisher {
         id: EndpointId,
         identity: Identity,
     },

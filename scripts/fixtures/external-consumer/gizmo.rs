@@ -3,7 +3,7 @@ mod common;
 use common::{CHILD, Result, TIMEOUT};
 use std::process::Command;
 use terminal_engine::{
-    Scheduler, Session, SessionId, SessionOptions,
+    PresentationSchedule, Scheduler, Session, SessionId, SessionOptions,
     automation::{Condition, Observation, RevisionGuard, Wait, conditional_action},
     rendering::{Backend, RenderPolicy, Renderer},
     wgpu_renderer::{GpuResources, wgpu},
@@ -123,6 +123,13 @@ fn main() -> Result {
         Condition::VisibleText("fixture-ready".into()),
     )?;
     let untouched_revision = second.revision();
+    let mut schedule = PresentationSchedule::new(id);
+    let (width, height) = scheduler.present(&mut schedule, |session| {
+        let frame = first_renderer.render_rgba(session)?;
+        Ok(((frame.width(), frame.height()), None))
+    })?;
+    assert!(width > 0 && height > 0);
+    assert!(!scheduler.presentation_ready(&schedule, std::time::Instant::now())?);
     first.search("fixture-ready", None)?;
     assert_eq!(second.revision(), untouched_revision);
 
@@ -156,6 +163,7 @@ fn main() -> Result {
         ]),
     )?;
     assert_final(&final_state);
+    assert!(scheduler.presentation_ready(&schedule, std::time::Instant::now())?);
     let delivery = scheduler.session(id).unwrap().input_delivery(receipt)?;
     assert_eq!(delivery.accepted_bytes, b"consumer raw\r".len() as u64);
     assert_eq!(delivery.delivered_bytes, delivery.accepted_bytes);

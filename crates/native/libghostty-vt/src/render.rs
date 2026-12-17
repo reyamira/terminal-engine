@@ -746,7 +746,9 @@ pub struct ImageIteration<'alloc, 's> {
 
 impl<'alloc> RenderState<'alloc> {
     #[cfg(feature = "offscreen")]
-    pub(crate) fn gpu_handle(&self) -> ffi::RenderState { self.0.as_raw() }
+    pub(crate) fn gpu_handle(&self) -> ffi::RenderState {
+        self.0.as_raw()
+    }
     /// Create a new render state instance.
     pub fn new() -> Result<Self> {
         // SAFETY: A NULL allocator is always valid

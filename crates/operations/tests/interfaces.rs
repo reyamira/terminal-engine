@@ -259,3 +259,29 @@ fn mcp_stdio_runs_operations_and_cancels_wait() {
     let terminated = process.tool(9, "terminate", json!({"id":id}));
     assert_eq!(terminated["session_id"], id);
 }
+
+#[cfg(all(feature = "persistent", unix))]
+#[test]
+fn socket_schema_is_explicit_and_connect_help_uses_its_projection() {
+    let output = Command::new(env!("CARGO_BIN_EXE_terminal-engine-operations"))
+        .args(["schema", "--surface", "socket"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let tools: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "attach")
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_terminal-engine-operations"))
+        .args(["connect", "--socket", "/unused/private/host.sock", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("document_start"));
+    assert!(help.contains("attach"));
+}

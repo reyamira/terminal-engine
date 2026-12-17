@@ -19,6 +19,11 @@ if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then
 fi
 
 [[ -o interactive ]] || return 0
+(( ${+_terminal_engine_zsh_loaded} )) && return 0
+typeset -g _terminal_engine_zsh_loaded=1
+typeset -g _terminal_engine_zsh_context="terminal-engine-zsh-$$"
+typeset -g _terminal_engine_zsh_command_context="$_terminal_engine_zsh_context-command"
+builtin printf '\033]3008;start=%s;type=shell;pid=%s;comm=zsh\007' "$_terminal_engine_zsh_context" "$$"
 
 # Keep private options local and retain the user's prompt and hook functions.
 function _terminal_engine_zsh_cwd {
@@ -43,8 +48,11 @@ function _terminal_engine_zsh_preexec {
     builtin emulate -L zsh
     # Give commands and the next user precmd hook the original prompt.
     PROMPT=${PROMPT%"$_terminal_engine_zsh_input_marker"}
+    PROMPT2=${PROMPT2%"$_terminal_engine_zsh_input_marker"}
+    PROMPT2=${PROMPT2#"$_terminal_engine_zsh_continuation_marker"}
     _terminal_engine_zsh_running=1
     # Never inspect or transmit the preexec command-text arguments.
+    builtin printf '\033]3008;start=%s;type=command\007' "$_terminal_engine_zsh_command_context"
     builtin printf '\033]133;C\007'
     return 0
 }
@@ -55,7 +63,16 @@ function _terminal_engine_zsh_finish {
     if (( _terminal_engine_zsh_running )); then
         _terminal_engine_zsh_running=0
         builtin printf '\033]133;D;%d\007' "$command_status"
+        builtin printf '\033]3008;end=%s;status=%d\007' "$_terminal_engine_zsh_command_context" "$command_status"
     fi
+    return 0
+}
+
+function _terminal_engine_zsh_exit {
+    builtin local -i command_status=$?
+    builtin emulate -L zsh
+    _terminal_engine_zsh_finish "$command_status"
+    builtin printf '\033]3008;end=%s\007' "$_terminal_engine_zsh_context"
     return 0
 }
 
@@ -67,12 +84,17 @@ function _terminal_engine_zsh_precmd {
     _terminal_engine_zsh_finish "$command_status"
     # Replace our previous suffix, but retain any prompt the user changed.
     PROMPT=${PROMPT%"$_terminal_engine_zsh_input_marker"}
+    PROMPT2=${PROMPT2%"$_terminal_engine_zsh_input_marker"}
+    PROMPT2=${PROMPT2#"$_terminal_engine_zsh_continuation_marker"}
     if [[ $prompt_percent == on ]]; then
         _terminal_engine_zsh_input_marker=$'%{\033]133;B\007%}'
+        _terminal_engine_zsh_continuation_marker=$'%{\033]133;A;k=c\007%}'
     else
         _terminal_engine_zsh_input_marker=$'\033]133;B\007'
+        _terminal_engine_zsh_continuation_marker=$'\033]133;A;k=c\007'
     fi
     PROMPT+=$_terminal_engine_zsh_input_marker
+    PROMPT2=$_terminal_engine_zsh_continuation_marker${PROMPT2-}$_terminal_engine_zsh_input_marker
     _terminal_engine_zsh_cwd
     builtin printf '\033]133;A\007'
     return 0
@@ -80,9 +102,10 @@ function _terminal_engine_zsh_precmd {
 
 typeset -gi _terminal_engine_zsh_running=0
 typeset -g _terminal_engine_zsh_input_marker=''
+typeset -g _terminal_engine_zsh_continuation_marker=''
 # Hook arrays preserve direct user hooks and previously registered functions.
 # Every hook returns success so it cannot suppress the user's later hooks.
 typeset -ga precmd_functions preexec_functions zshexit_functions
 precmd_functions+=(_terminal_engine_zsh_precmd)
 preexec_functions+=(_terminal_engine_zsh_preexec)
-zshexit_functions+=(_terminal_engine_zsh_finish)
+zshexit_functions+=(_terminal_engine_zsh_exit)

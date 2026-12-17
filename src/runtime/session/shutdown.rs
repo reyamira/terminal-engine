@@ -4,6 +4,17 @@ use std::time::Duration;
 #[cfg(feature = "pty")]
 use std::time::Instant;
 
+/// Signal whole process groups by default, never a reused numeric process ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShutdownSignalMode {
+    #[default]
+    ProcessGroup,
+    /// On Linux before 6.9, signal only pinned shell and foreground leaders.
+    /// This weaker fallback cannot terminate their descendants as a group.
+    /// Other platforms reject this mode.
+    ProcessGroupWithLeaderFallback,
+}
+
 /// Deadlines for an explicit owned-session shutdown. Neither deadline discards output.
 #[derive(Clone, Copy, Debug)]
 pub struct ShutdownOptions {
@@ -35,12 +46,30 @@ fn unsupported() -> Error {
 }
 
 impl Session {
+    pub(crate) fn shutdown_complete(&self) -> bool {
+        #[cfg(feature = "pty")]
+        if self.shutdown.is_some() {
+            return false;
+        }
+        self.termination().is_some() && self.output_drained()
+    }
+
     /// Hang up the owned process groups without blocking or discarding output.
     /// Service `tick` and `next_deadline` to escalate and apply final output.
     /// Repeated requests can shorten, but never extend, the grace period.
     /// Linux requires pidfd process-group signaling (Linux 6.9 or later).
     /// On macOS, group signaling stops when the direct child is reaped.
     pub fn request_shutdown(&mut self, grace_period: Duration) -> Result<()> {
+        self.request_shutdown_with_mode(grace_period, ShutdownSignalMode::ProcessGroup)
+    }
+
+    /// Explicitly allow weaker Linux leader-only signaling on older kernels.
+    /// An existing shutdown retains its original mode; requests cannot downgrade it.
+    pub fn request_shutdown_with_mode(
+        &mut self,
+        grace_period: Duration,
+        mode: ShutdownSignalMode,
+    ) -> Result<()> {
         #[cfg(feature = "pty")]
         {
             let deadline = Instant::now()
@@ -48,9 +77,15 @@ impl Session {
                 .ok_or_else(|| Error::invalid("shutdown grace period is too large"))?;
             let pty = self.pty.as_ref().ok_or_else(unsupported)?;
             if let Some(shutdown) = &mut self.shutdown {
+                if shutdown.mode() != mode {
+                    return Err(Error::new(
+                        ErrorKind::Rejected,
+                        "shutdown signaling mode cannot change after shutdown starts",
+                    ));
+                }
                 shutdown.shorten(deadline);
             } else {
-                self.shutdown = Some(pty.request_shutdown(deadline)?);
+                self.shutdown = Some(pty.request_shutdown(deadline, mode)?);
             }
             // A deadline alone must wake an already-sleeping scheduler.
             pty.wake();
@@ -58,7 +93,7 @@ impl Session {
         }
         #[cfg(not(feature = "pty"))]
         {
-            let _ = grace_period;
+            let _ = (grace_period, mode);
             Err(unsupported())
         }
     }
@@ -68,11 +103,21 @@ impl Session {
     /// Timeout is an outcome, not cancellation: callers can continue servicing.
     /// A native parse of one already-started transport buffer is atomic.
     pub fn shutdown_and_drain(&mut self, options: ShutdownOptions) -> Result<ShutdownOutcome> {
+        self.shutdown_and_drain_with_mode(options, ShutdownSignalMode::ProcessGroup)
+    }
+
+    /// Single-session blocking drain with an explicit signaling policy.
+    /// Use scheduler coordination instead when siblings need fair owner-thread service.
+    pub fn shutdown_and_drain_with_mode(
+        &mut self,
+        options: ShutdownOptions,
+        mode: ShutdownSignalMode,
+    ) -> Result<ShutdownOutcome> {
         #[cfg(feature = "pty")]
         let deadline = Instant::now()
             .checked_add(options.timeout)
             .ok_or_else(|| Error::invalid("shutdown timeout is too large"))?;
-        self.request_shutdown(options.grace_period)?;
+        self.request_shutdown_with_mode(options.grace_period, mode)?;
         #[cfg(feature = "pty")]
         loop {
             // Subscribe before checking state, so output and exit cannot lose an edge.

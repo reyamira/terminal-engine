@@ -191,6 +191,9 @@ impl Runtime {
         }
         let grant = value.as_ref().map(|v| v.grant.clone());
         self.store(move |r| r.app(id, value)).await?;
+        if grant.is_none() {
+            self.server.revoke_publisher(id);
+        }
         let mut routes = self.routes.write().await;
         if let Some(previous) = routes.apps.remove(&id) {
             previous.end.cancel();
@@ -313,9 +316,14 @@ impl Runtime {
         match cmd {
             Control::Status => {
                 let state = self.registry.snapshot();
-                return encode(
-                    json!({"id":self.endpoint.id(),"address":self.address(),"apps":state.apps,"devices":state.devices,"hosts":state.hosts,"pending":state.pending,"active":self.server.active(),"diagnostics":discovery::diagnostics(&self.endpoint),"outbound":self.broker.status().await}),
-                );
+                return encode(json!({
+                    "id": self.endpoint.id(), "address": self.address(),
+                    "apps": state.apps, "publishers": state.publishers,
+                    "publications": self.server.publications(),
+                    "devices": state.devices, "hosts": state.hosts, "pending": state.pending,
+                    "active": self.server.active(), "diagnostics": discovery::diagnostics(&self.endpoint),
+                    "outbound": self.broker.status().await,
+                }));
             }
             Control::Discover => return encode(self.discovery.discovered()),
             Control::Sessions => return encode(self.server.sessions().await?),
@@ -402,6 +410,10 @@ impl Runtime {
                 self.apply(id);
             }
             Control::SetApp { id, identity } => self.set_app(id, Some(identity)).await?,
+            Control::SetPublisher { id, identity } => {
+                self.store(move |r| r.publisher(id, identity)).await?;
+                self.server.revoke_publisher(id);
+            }
             Control::RevokeApp { id } => self.set_app(id, None).await?,
             Control::Remember { id, contact } => self.contact(id, Some(contact)).await?,
             Control::Forget { id } => self.contact(id, None).await?,

@@ -130,6 +130,9 @@ impl Runtime {
         };
         entry.restrict(&grant);
         entry.sessions.sort_unstable();
+        if let Some(end) = self.server.publication_expiry(&entry.sessions) {
+            entry.expires = entry.expires.min(end);
+        }
         Ok((entry, grant))
     }
 

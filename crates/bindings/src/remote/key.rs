@@ -1,6 +1,4 @@
-use super::{Result, invalid};
-
-pub use terminal_engine_remote::{KeyAction, PhysicalKey};
+pub use terminal_engine::{KeyAction, PhysicalKey};
 
 #[uniffi::remote(Enum)]
 pub enum KeyAction {
@@ -208,15 +206,15 @@ pub struct KeyInput {
 }
 
 impl KeyInput {
-    pub(crate) fn native(self) -> Result<terminal_engine_remote::KeyInput> {
+    pub(crate) fn native(self) -> std::result::Result<terminal_engine::KeyInput, String> {
         let unshifted_codepoint = self
             .unshifted_codepoint
             .map(|value| {
                 char::from_u32(value)
-                    .ok_or_else(|| invalid("unshifted codepoint must be a Unicode scalar"))
+                    .ok_or_else(|| "unshifted codepoint must be a Unicode scalar".to_owned())
             })
             .transpose()?;
-        Ok(terminal_engine_remote::KeyInput {
+        Ok(terminal_engine::KeyInput {
             action: self.action,
             physical_key: self.physical_key,
             modifiers: self.modifiers,

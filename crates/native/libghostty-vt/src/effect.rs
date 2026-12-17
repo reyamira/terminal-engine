@@ -32,7 +32,9 @@ use crate::{
 #[cfg(feature = "osc-context")]
 mod shell_metadata;
 #[cfg(feature = "osc-context")]
-pub use shell_metadata::{SemanticPromptMetadata, PromptRedraw, PromptClickMode, PromptClickEvents};
+pub use shell_metadata::{
+    PromptClickEvents, PromptClickMode, PromptRedraw, SemanticPromptMetadata,
+};
 
 #[allow(unused, reason = "only referenced in docs")]
 use crate::{Terminal, mode::Mode};

@@ -2,7 +2,7 @@
 use std::{sync::mpsc, time::Duration};
 use terminal_engine::{
     Session, SessionOptions,
-    wgpu_renderer::{GpuResources, Readback, RenderOptions, wgpu},
+    wgpu_renderer::{GpuRenderer, GpuResources, Readback, RenderOptions, wgpu},
 };
 
 type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
@@ -56,6 +56,148 @@ fn target(
         usage,
         view_formats: &[],
     })
+}
+
+fn check_presentation(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &GpuRenderer,
+    readback: &mut Readback,
+    baseline: &[u8],
+) -> Result<()> {
+    for format in [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ] {
+        let consumer = target(
+            device,
+            renderer.native_texture().width(),
+            renderer.native_texture().height(),
+            format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.encode_present(&mut encoder, &consumer)?;
+        queue.submit([encoder.finish()]);
+        let pixels = readback.read(device, queue, &consumer)?;
+        if !pixels
+            .iter()
+            .zip(baseline)
+            .all(|(a, b)| a.abs_diff(*b) <= 1)
+        {
+            return Err(format!("presentation changed terminal pixels for {format:?}").into());
+        }
+    }
+    Ok(())
+}
+
+fn transparent_smoke(
+    resources: &GpuResources,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    options: &RenderOptions,
+) -> Result<()> {
+    let mut options = options.clone();
+    options.appearance.background_opacity = 0.5;
+    options.appearance.background_opacity_cells = true;
+    let mut session = Session::replay(SessionOptions {
+        columns: 24,
+        rows: 4,
+        cell_width: options.cell_width,
+        cell_height: options.cell_height,
+        shell_integration: false,
+        ..Default::default()
+    })?;
+    session.feed(
+        concat!(
+            "\x1b[?25l\x1b[0m\x1b[2J\x1b[H",
+            "\x1b[38;2;245;230;210m\x1b[4:1mA\x1b[4:2mB\x1b[4:3mC\x1b[4:4mD\x1b[4:5mE",
+            "\x1b[0m\x1b[2;1H\x1b[1;3;9;53;48;2;30;70;110mffi e\u{301}",
+            "\x1b[0m\x1b[3;1Hالعربية 日本 ❤\u{fe0e}",
+            "\x1b[4;1H\x1b[2;4:3mretained",
+        )
+        .as_bytes(),
+    )?;
+    let (width, height) = options.dimensions(24, 4)?;
+    let mut renderer = resources.renderer(options.clone())?;
+    let mut readback = Readback::new(device, width, height)?;
+    renderer.render(&mut session)?;
+    let baseline = readback.read(device, queue, renderer.native_texture())?;
+    if baseline[3] != 128 || !baseline.chunks_exact(4).any(|pixel| pixel[3] > 128) {
+        return Err(
+            "transparent fixture did not contain background alpha and foreground coverage".into(),
+        );
+    }
+    renderer.render(&mut session)?;
+    if readback.read(device, queue, renderer.native_texture())? != baseline {
+        return Err("unchanged transparent fixture changed retained output".into());
+    }
+    session.feed(b"\x1b[0m\x1b[4;1H\x1b[2K\x1b[38;2;40;220;90mupdated")?;
+    renderer.render(&mut session)?;
+    let updated = readback.read(device, queue, renderer.native_texture())?;
+    let unchanged_end = ((options.padding + 3 * options.cell_height) * width * 4) as usize;
+    if updated == baseline || updated[..unchanged_end] != baseline[..unchanged_end] {
+        return Err("transparent sparse update changed unchanged rows or missed its update".into());
+    }
+    let mut fresh = resources.renderer(options.clone())?;
+    fresh.render(&mut session)?;
+    if readback.read(device, queue, fresh.native_texture())? != updated {
+        return Err("retained transparent output differs from a fresh renderer".into());
+    }
+    drop(fresh);
+    resources.trim_caches()?;
+    renderer.render(&mut session)?;
+    if readback.read(device, queue, renderer.native_texture())? != updated {
+        return Err("glyph cache trimming changed transparent output".into());
+    }
+    let external = target(
+        device,
+        width,
+        height,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    renderer.set_target(external)?;
+    renderer.render(&mut session)?;
+    if readback.read(device, queue, renderer.native_texture())? != updated {
+        return Err("external target replacement changed transparent output".into());
+    }
+    check_presentation(device, queue, &renderer, &mut readback, &updated)?;
+    #[cfg(feature = "render-cpu")]
+    {
+        let cpu =
+            terminal_engine::headless::Renderer::new(options)?.render_session(&mut session)?;
+        // CPU screenshots are straight alpha; compare the GPU's premultiplied contract.
+        let maximum = cpu
+            .rgba()
+            .chunks_exact(4)
+            .zip(updated.chunks_exact(4))
+            .flat_map(|(cpu, gpu)| {
+                let alpha = u16::from(cpu[3]);
+                [
+                    ((u16::from(cpu[0]) * alpha + 127) / 255) as u8,
+                    ((u16::from(cpu[1]) * alpha + 127) / 255) as u8,
+                    ((u16::from(cpu[2]) * alpha + 127) / 255) as u8,
+                    cpu[3],
+                ]
+                .into_iter()
+                .zip(gpu)
+                .map(|(a, b)| a.abs_diff(*b))
+            })
+            .max()
+            .unwrap_or(0);
+        if maximum > 4 {
+            return Err(
+                format!("transparent CPU/GPU fixture exceeds four byte levels: {maximum}").into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "render-cpu")]
@@ -200,33 +342,10 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
     }
 
     // Exercise real backend shaders and RGBA/BGRA, linear/sRGB presentation.
-    for format in [
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    ] {
-        let consumer = target(
-            &device,
-            width,
-            height,
-            format,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.encode_present(&mut encoder, &consumer)?;
-        queue.submit([encoder.finish()]);
-        let pixels = readback.read(&device, &queue, &consumer)?;
-        if !pixels
-            .iter()
-            .zip(&baseline)
-            .all(|(a, b)| a.abs_diff(*b) <= 1)
-        {
-            return Err(format!("presentation changed terminal pixels for {format:?}").into());
-        }
-    }
+    check_presentation(&device, &queue, &renderer, &mut readback, &baseline)?;
     drop(renderer);
     drop(readback);
+    transparent_smoke(&resources, &device, &queue, &options)?;
     #[cfg(feature = "render-cpu")]
     rebind(
         &adapter,
@@ -247,6 +366,11 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
             "readback": true,
             "target_rebind": true,
             "presentation_formats": 4,
+            "transparent_presentation_formats": 4,
+            "transparent_retention": true,
+            "unicode_and_decorations": true,
+            "cache_trim": true,
+            "cpu_parity": cfg!(feature = "render-cpu"),
             "fresh_device_rebind": cfg!(feature = "render-cpu"),
         })
     );

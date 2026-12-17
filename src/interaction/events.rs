@@ -13,6 +13,8 @@ pub enum MouseButton {
     Left,
     Middle,
     Right,
+    Eight,
+    Nine,
 }
 impl MouseButton {
     pub(super) fn name(self) -> &'static str {
@@ -20,6 +22,8 @@ impl MouseButton {
             Self::Left => "left",
             Self::Middle => "middle",
             Self::Right => "right",
+            Self::Eight => "button_8",
+            Self::Nine => "button_9",
         }
     }
 }
@@ -58,6 +62,19 @@ pub struct ScrollEvent {
     pub force_local: bool,
 }
 
+/// Fractional cell deltas. Positive values move right and down.
+/// Fractions accumulate per route and modifiers, never across authority changes.
+/// Each axis accepts at most 256 cells per dispatch.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollAxesEvent {
+    pub horizontal: f64,
+    pub vertical: f64,
+    pub column: u32,
+    pub row: u32,
+    pub modifiers: u32,
+    pub force_local: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchDirection {
     Next,
@@ -76,6 +93,7 @@ pub enum InteractionEvent {
     Focus(bool),
     Pointer(PointerEvent),
     Scroll(ScrollEvent),
+    ScrollAxes(ScrollAxesEvent),
     Search(String),
     SearchNavigate(SearchDirection),
     ClearSelection,

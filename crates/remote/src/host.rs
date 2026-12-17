@@ -161,16 +161,39 @@ struct HostOwner<S = Scheduler> {
 
 impl Host {
     pub fn new(launches: Vec<Launch>) -> Result<Self> {
-        Self::new_inner(launches, false)
+        Self::new_inner(launches, false, terminal_engine::Session::start_document)
     }
 
     /// Opt in to bounded output recordings for all launched sessions.
     /// Output can contain echoed secrets. This never captures raw input.
     pub fn with_recording(launches: Vec<Launch>) -> Result<Self> {
-        Self::new_inner(launches, true)
+        Self::new_inner(launches, true, terminal_engine::Session::start_document)
     }
 
-    fn new_inner(launches: Vec<Launch>, recording: bool) -> Result<Self> {
+    /// Persist only the launches that explicitly enable command history.
+    /// Retain the archive handle to check `status` and `flush` after shutdown.
+    /// Archived data never enters the new live session or its peer-facing history.
+    #[cfg(feature = "history-store")]
+    pub fn with_archive(
+        launches: Vec<Launch>,
+        recording: bool,
+        archive: terminal_engine::document::Archive,
+    ) -> Result<Self> {
+        Self::new_inner(launches, recording, move |session, options| {
+            session.start_archived_document(options, &archive)
+        })
+    }
+
+    fn new_inner(
+        launches: Vec<Launch>,
+        recording: bool,
+        start_history: impl Fn(
+            &mut terminal_engine::Session,
+            terminal_engine::document::Options,
+        ) -> terminal_engine::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<Self> {
         let controls = Arc::new(Mutex::new(Vec::new()));
         let (changed, _) = watch::channel(());
         let (membership, _) = watch::channel(());
@@ -202,7 +225,7 @@ impl Host {
                     .with_session(id, |session| -> terminal_engine::Result<()> {
                         if let Some(mut options) = launch.history {
                             options.max_output_bytes = options.max_output_bytes.min(1024 * 1024);
-                            session.start_document(options)?;
+                            start_history(session, options)?;
                         }
                         if recording {
                             session.start_recording_with_limits(
@@ -243,6 +266,16 @@ impl Host {
     /// Subscribe before listing sessions, then refresh the list after each change.
     pub fn membership(&self) -> watch::Receiver<()> {
         self.membership.subscribe()
+    }
+
+    pub(crate) async fn sessions(&self, peer: EndpointId) -> Result<Vec<SessionId>> {
+        match self
+            .call(Uuid::new_v4(), peer, Access::READ_ONLY, Request::List)
+            .await?
+        {
+            Response::Sessions(ids) => Ok(ids),
+            _ => unreachable!("host list returns sessions"),
+        }
     }
 
     pub(crate) async fn call(

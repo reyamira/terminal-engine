@@ -534,3 +534,40 @@ fn client_admission_is_bounded_and_disconnect_releases_a_slot() {
     assert_eq!(replacement.call("list", json!({}))["sessions"], json!([]));
     host.stop();
 }
+
+#[test]
+fn document_capture_requires_connection_lease_and_explicit_consent() {
+    let mut host = Host::start(&["--allow-control"]);
+    let mut writer = Connection::new(&host.socket);
+    let snapshot = writer.call("spawn", json!({"executable":"/bin/sh","args":["-c","read value; printf '\\033]133;C\\007public-output\\033]133;D;0\\007'; read hold"]}));
+    let mut reader = Connection::new(&host.socket);
+    reader.call("attach", json!({"session":snapshot["session"]["id"]}));
+    reader.denied("document_history", json!({}), "document_disabled");
+    let mut consent =
+        json!({"capture_consent":true,"max_commands":4,"max_bytes":4096,"max_output_bytes":1024});
+    reader.denied("document_start", consent.clone(), "input_required");
+    writer.call("claim", json!({}));
+    consent["capture_consent"] = json!(false);
+    writer.denied("document_start", consent.clone(), "consent_required");
+    consent["capture_consent"] = json!(true);
+    writer.call("document_start", consent);
+    writer.call("send", json!({"text":"ready\n"}));
+    reader.call("wait", json!({"condition":{"command_completed":{"after_revision":0,"exit_code":0}},"timeout_ms":2000}));
+    let history = reader.call("document_history", json!({"limit":1}));
+    assert_eq!(history["commands"][0]["output"]["value"], "public-output");
+    assert!(history["commands"][0].get("screen").is_none());
+    assert_eq!(
+        reader.call("document_search", json!({"literal":"output"}))["matches"][0]["range"],
+        json!({"start":7,"end":13})
+    );
+    reader.denied("document_clear", json!({}), "input_required");
+    writer.call("document_stop", json!({}));
+    assert_eq!(
+        reader.call("document_history", json!({}))["capturing"],
+        false
+    );
+    writer.call("document_clear", json!({}));
+    reader.denied("document_history", json!({}), "document_disabled");
+    writer.call("terminate", json!({}));
+    host.stop();
+}

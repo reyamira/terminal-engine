@@ -1,3 +1,10 @@
+#[cfg(feature = "device")]
+mod providers;
+#[cfg(feature = "device")]
+pub(crate) use providers::Provider;
+#[cfg(feature = "device")]
+pub(crate) const MAX_PROVIDER_STREAMS: usize = CLIENTS * (AUX_STREAMS + 2);
+
 use crate::{
     Access, EndpointAddr, EndpointId, Error, Files, Host, Network, Request, Response, Result,
     SessionId, Uuid, network,
@@ -25,6 +32,10 @@ const REPLY: Duration = Duration::from_secs(30);
 
 struct Service {
     host: Host,
+    #[cfg(feature = "device")]
+    providers: Mutex<HashMap<EndpointId, Arc<Provider>>>,
+    #[cfg(feature = "directory")]
+    published: watch::Sender<()>,
     files: Option<Files>,
     active: Mutex<HashMap<Uuid, Live>>,
     #[cfg(feature = "blobs")]
@@ -50,6 +61,8 @@ struct Live {
     end: CancellationToken,
     binding: network::Binding,
     finished: CancellationToken,
+    #[cfg(feature = "device")]
+    link: Option<Arc<providers::Link>>,
 }
 
 /// A changed grant terminates old connections even if a peer is immediately re-added.
@@ -160,6 +173,10 @@ impl Server {
             endpoint,
             Service {
                 host,
+                #[cfg(feature = "device")]
+                providers: Mutex::default(),
+                #[cfg(feature = "directory")]
+                published: watch::channel(()).0,
                 files,
                 active: Mutex::new(HashMap::new()),
                 #[cfg(feature = "blobs")]
@@ -188,6 +205,9 @@ impl Server {
             endpoint,
             Service {
                 host,
+                providers: Mutex::default(),
+                #[cfg(feature = "directory")]
+                published: watch::channel(()).0,
                 files,
                 active: Mutex::new(HashMap::new()),
                 #[cfg(feature = "blobs")]
@@ -224,7 +244,7 @@ impl Server {
         self.endpoint.addr()
     }
 
-    #[cfg(feature = "directory")]
+    #[cfg(feature = "device")]
     pub(crate) fn membership(&self) -> watch::Receiver<()> {
         self.service.host.membership()
     }
@@ -283,20 +303,7 @@ impl Server {
 
     /// List local sessions without borrowing a remote connection's grant or attachment.
     pub async fn sessions(&self) -> Result<Vec<SessionId>> {
-        match self
-            .service
-            .host
-            .call(
-                Uuid::new_v4(),
-                self.endpoint.id(),
-                Access::READ_ONLY,
-                Request::List,
-            )
-            .await?
-        {
-            Response::Sessions(sessions) => Ok(sessions),
-            _ => Err(Error::Invalid("host did not return sessions".into())),
-        }
+        self.service.sessions(self.endpoint.id()).await
     }
 
     pub async fn shutdown(mut self) {
@@ -304,6 +311,15 @@ impl Server {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+    }
+}
+
+impl Service {
+    async fn sessions(&self, peer: EndpointId) -> Result<Vec<SessionId>> {
+        let sessions = self.host.sessions(peer).await?;
+        #[cfg(feature = "device")]
+        let sessions = self.include_providers(sessions);
+        Ok(sessions)
     }
 }
 
@@ -365,6 +381,8 @@ async fn serve(
                         info: Active { id, peer, access: grant.access, session: None, scope: grant.session, expires: grant.expires },
                         binding, finished,
                         end: end.clone(),
+                        #[cfg(feature = "device")]
+                        link: None,
                     });
                     let _active = ActiveGuard { service: &service, id };
                     let session = ConnectionState {
@@ -385,6 +403,8 @@ async fn serve(
                     }
                     end.cancel();
                     conn.close(0u32.into(),b"closed");
+                    #[cfg(feature = "device")]
+                    session.detach_provider().await;
                     service.host.disconnect(id).await;
                     if let Some(files)=&service.files {files.disconnect(id).await;}
                 });
@@ -454,11 +474,19 @@ impl ConnectionState<'_> {
         } else {
             request
         };
-        let mut response = self
-            .service
-            .host
-            .call(self.id, self.peer, self.grant.access, request)
-            .await?;
+        let mut response = if matches!(request, Request::List) {
+            Response::Sessions(self.service.sessions(self.peer).await?)
+        } else {
+            #[cfg(feature = "device")]
+            let result = self.route(request).await;
+            #[cfg(not(feature = "device"))]
+            let result = self
+                .service
+                .host
+                .call(self.id, self.peer, self.grant.access, request)
+                .await;
+            result?
+        };
         // Do not disclose a response that completed after its grant was revoked.
         if !self.grant.valid() {
             return Err(Error::Denied);
@@ -626,7 +654,7 @@ impl ConnectionState<'_> {
     }
 }
 
-async fn reply(wire: &mut network::Wire, result: Result<Response>) -> Result<()> {
+pub(crate) async fn reply(wire: &mut network::Wire, result: Result<Response>) -> Result<()> {
     let value = result.unwrap_or_else(|error| match error {
         Error::Uncertain(message) => Response::Uncertain(message),
         other => Response::Failure(other.to_string()),

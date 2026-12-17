@@ -151,7 +151,16 @@ impl Pty {
     }
 
     pub fn check_error(&self) -> crate::Result<()> {
-        self.input.check_error()
+        match self.input.check_error() {
+            // A closed write half must not suspend parsing the independent read half.
+            Err(error)
+                if self.input.is_closed()
+                    && error.kind() == crate::ErrorKind::Io(std::io::ErrorKind::BrokenPipe) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
     }
     pub(crate) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
         self.input.set_waker(waker.clone());

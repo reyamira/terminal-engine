@@ -65,6 +65,19 @@ pub(crate) fn signal_group(handle: &OwnedFd, signal: Signal) -> crate::Result<()
     Err(std::io::Error::last_os_error().into())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn signal_leader(handle: &OwnedFd, signal: Signal) -> crate::Result<()> {
+    use rustix::{
+        io::Errno,
+        process::{Signal as ProcessSignal, pidfd_send_signal},
+    };
+    let signal = ProcessSignal::from_named_raw(signal as i32).expect("named POSIX signal");
+    match pidfd_send_signal(handle, signal) {
+        Ok(()) | Err(Errno::SRCH) => Ok(()),
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
+
 fn wait_until(monitor: &OwnedFd, deadline: Instant) {
     let mut fds = [PollFd::new(monitor.as_fd(), PollFlags::POLLIN)];
     loop {

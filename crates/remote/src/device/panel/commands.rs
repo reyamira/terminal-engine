@@ -39,11 +39,17 @@ impl View {
     }
 }
 
+pub(super) enum Role {
+    App,
+    Publisher,
+    Device,
+}
+
 pub(super) enum Guide {
     Invite,
     Share(Option<SessionId>),
     Redeem,
-    Grant { app: bool, id: EndpointId },
+    Grant { role: Role, id: EndpointId },
     Remember,
 }
 
@@ -82,11 +88,15 @@ pub(super) fn parse(line: &str) -> Result<Command> {
         ("redeem", None, None, None) => Command::Guide(Guide::Redeem),
         ("remember", None, None, None) => Command::Guide(Guide::Remember),
         ("grant", Some("app"), Some(id), None) => Command::Guide(Guide::Grant {
-            app: true,
+            role: Role::App,
+            id: endpoint(id)?,
+        }),
+        ("grant", Some("publisher"), Some(id), None) => Command::Guide(Guide::Grant {
+            role: Role::Publisher,
             id: endpoint(id)?,
         }),
         ("grant", Some("device"), Some(id), None) => Command::Guide(Guide::Grant {
-            app: false,
+            role: Role::Device,
             id: endpoint(id)?,
         }),
         ("approve", Some(id), None, None) => Command::Run(Control::Approve { id: endpoint(id)? }),
@@ -140,7 +150,7 @@ pub(super) async fn guided(guide: Guide, input: &mut Input, ui: &Ui) -> Result<O
             ui.heading("CREATE AN INVITATION")?;
             ui.line("Manual approval is the default. Tickets can be used once.")?;
             let name = name(input.ask(ui, "Name for the invited device", None).await?)?;
-            let grant = grant(input, ui).await?;
+            let grant = grant(input, ui, false).await?;
             let ttl = lifetime(input, ui, "Ticket lifetime", "5m").await?;
             if ttl > 300 {
                 return Err(invalid(
@@ -193,23 +203,23 @@ pub(super) async fn guided(guide: Guide, input: &mut Input, ui: &Ui) -> Result<O
             let name = name(input.ask(ui, "Name for the saved host", None).await?)?;
             Control::Redeem { ticket, name }
         }
-        Guide::Grant { app, id } => {
-            ui.heading(if app {
-                "SET APP AUTHORIZATION"
-            } else {
-                "SET DEVICE AUTHORIZATION"
+        Guide::Grant { role, id } => {
+            ui.heading(match role {
+                Role::App => "SET APP AUTHORIZATION",
+                Role::Publisher => "AUTHORIZE A LOCAL SESSION PUBLISHER",
+                Role::Device => "SET DEVICE AUTHORIZATION",
             })?;
             ui.line("This replaces the name and full grant for this identity.")?;
             ui.line(&format!("Identity: {id}"))?;
             let name = name(input.ask(ui, "Name", None).await?)?;
             let identity = Identity {
                 name,
-                grant: grant(input, ui).await?,
+                grant: grant(input, ui, matches!(role, Role::Publisher)).await?,
             };
-            if app {
-                Control::SetApp { id, identity }
-            } else {
-                Control::SetDevice { id, identity }
+            match role {
+                Role::App => Control::SetApp { id, identity },
+                Role::Publisher => Control::SetPublisher { id, identity },
+                Role::Device => Control::SetDevice { id, identity },
             }
         }
         Guide::Remember => {
@@ -243,8 +253,12 @@ pub(super) async fn guided(guide: Guide, input: &mut Input, ui: &Ui) -> Result<O
     }
 }
 
-async fn grant(input: &mut Input, ui: &Ui) -> Result<Grant> {
-    ui.line("Unscoped read access includes the live screen and retained scrollback.")?;
+async fn grant(input: &mut Input, ui: &Ui, publisher: bool) -> Result<Grant> {
+    if publisher {
+        ui.line("This key can publish selected sessions to paired devices. Without history, only the visible screen is shared.")?;
+    } else {
+        ui.line("Unscoped read access includes the live screen and retained scrollback.")?;
+    }
     let scope = input.ask(ui, "Session UUID, or all", Some("all")).await?;
     let session = if scope == "all" {
         None
@@ -261,7 +275,7 @@ async fn grant(input: &mut Input, ui: &Ui) -> Result<Grant> {
     if session.is_some() && !history {
         ui.line("This scoped grant shows only the current visible screen, without scrollback.")?;
     }
-    let files = if session.is_none() {
+    let files = if !publisher && session.is_none() {
         input.yes(ui, "Allow host file transfers?", false).await?
     } else {
         false

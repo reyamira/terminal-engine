@@ -31,6 +31,7 @@ destination="$generated/$language"
 case "$language" in
     python)
         PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" python3 "$binding_root/python/proof.py"
+        PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" python3 "$binding_root/python/contracts.py"
         ;;
     swift)
         swiftc -parse-as-library -I "$destination" \

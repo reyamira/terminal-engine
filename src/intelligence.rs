@@ -65,5 +65,25 @@ pub struct TerminalIntelligence {
     pub foreground: Option<crate::ForegroundProcess>,
 }
 
+impl TerminalIntelligence {
+    /// Innermost explicit OSC 3008 scope, not an inferred foreground process.
+    pub fn active_context(&self) -> Option<&ExecutionContext> {
+        self.contexts.last()
+    }
+
+    /// Find an exact protocol identity, without display-text normalization.
+    pub fn context(&self, id: &str) -> Option<&ExecutionContext> {
+        self.contexts.iter().find(|context| context.id == id)
+    }
+
+    /// Nearest explicit remote ancestor. Host names alone do not imply remoteness.
+    pub fn remote_context(&self) -> Option<&ExecutionContext> {
+        self.contexts
+            .iter()
+            .rev()
+            .find(|context| context.kind == Some(ExecutionContextKind::Remote))
+    }
+}
+
 #[cfg(test)]
 mod tests;

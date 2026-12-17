@@ -5,6 +5,7 @@ use crate::{Session, SessionOptions};
 mod commands;
 #[cfg(feature = "session")]
 mod lifecycle;
+mod protocol;
 #[cfg(feature = "session")]
 mod reports;
 #[cfg(feature = "session")]

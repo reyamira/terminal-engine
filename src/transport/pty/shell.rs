@@ -135,6 +135,12 @@ impl Resources {
             )?,
             Some(Shell::Fish) => {
                 install!("shell-integration/fish/vendor_conf.d/ghostty-shell-integration.fish");
+                self.write(
+                    "shell-integration/fish/vendor_conf.d/terminal-engine.fish",
+                    include_bytes!(
+                        "../../../resources/terminal-engine/fish/vendor_conf.d/terminal-engine.fish"
+                    ),
+                )?;
             }
             None => {}
         }

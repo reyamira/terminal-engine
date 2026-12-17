@@ -3,7 +3,8 @@
 //! Native Linux x86_64 GNU only, with EGL/OpenGL 4.3+ and installed fonts:
 //! `EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features native-offscreen --example gpu`
 //! Add `LIBGL_ALWAYS_SOFTWARE=1` to select Mesa software rendering.
-use terminal_engine::{GpuRenderer, Session, SessionOptions};
+use std::time::{Duration, Instant};
+use terminal_engine::{GpuRenderer, PresentationSchedule, Scheduler, Session, SessionOptions};
 
 fn main() -> terminal_engine::Result<()> {
     let mut gpu = GpuRenderer::new("monospace", 14.0)?;
@@ -19,18 +20,21 @@ fn main() -> terminal_engine::Result<()> {
         shell_integration: false,
         ..SessionOptions::default()
     })?;
-    session.feed(b"\x1b[44;97mPublic terminal engine GPU consumer\x1b[0m\r\nHeadless EGL: render -> texture -> readback")?;
+    session.feed(b"\x1b[?25l\x1b[44;97mPublic terminal engine GPU consumer\x1b[0m\r\nHeadless EGL: render -> texture -> readback")?;
+    let mut scheduler = Scheduler::default();
+    let id = scheduler.insert(session)?;
+    let mut presentation = PresentationSchedule::new(id);
+    scheduler.service();
 
     // The consumer uses its own shared EGL context and an offscreen framebuffer.
     let mut host = gpu.create_host()?;
-    {
-        let mut frame = session
-            .render_gpu(&mut gpu)?
-            .ok_or("missing first GPU frame")?;
+    scheduler.present_gpu(&mut presentation, &mut gpu, |frame| {
+        let mut frame = frame.ok_or("missing first GPU frame")?;
         assert_ne!(frame.info().texture, 0);
         host.present(&mut frame)?;
         frame.release()?;
-    }
+        Ok(())
+    })?;
     assert_eq!(gpu.stats()?.readbacks, 0);
     assert_eq!(host.diagnostic_readbacks(), 0);
     {
@@ -53,6 +57,31 @@ fn main() -> terminal_engine::Result<()> {
             pixels.data.len()
         );
     }
+    // Measure one idle window, then the next output-to-texture turn. No periodic timer.
+    let before = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    let start = Instant::now();
+    let woke = scheduler.wait_for_presentation(&presentation, Some(Duration::from_millis(100)))?;
+    let elapsed = start.elapsed();
+    let after = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    let cpu = Duration::try_from(after - before).unwrap();
+    assert!(!woke, "idle presentation rescheduled itself");
+    let start = Instant::now();
+    scheduler
+        .with_session(id, |session| session.feed(b"\r\nnew output"))
+        .unwrap()
+        .1?;
+    scheduler.service();
+    assert!(scheduler.presentation_ready(&presentation, Instant::now())?);
+    scheduler.present_gpu(&mut presentation, &mut gpu, |frame| {
+        let mut frame = frame.ok_or("missing updated GPU frame")?;
+        host.present(&mut frame)?;
+        frame.release()?;
+        Ok(())
+    })?;
+    println!(
+        "idle={elapsed:?} owner_cpu={cpu:?} idle_wakes=0 update_to_present={:?}",
+        start.elapsed()
+    );
     println!(
         "presentations={} producer_readbacks={} consumer_readbacks={}",
         host.presentations(),

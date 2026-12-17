@@ -36,6 +36,7 @@ pub(super) enum Request {
         Reply<Arc<WaitOperation>>,
     ),
     Revision(Reply<u64>),
+    Local(super::local::Request),
 }
 
 enum Operation {
@@ -209,6 +210,7 @@ pub(super) fn start(
             scheduler,
             id,
             pending: None,
+            local: super::local::State::default(),
         })
     })
     .map_err(|error| match error {
@@ -221,6 +223,7 @@ struct BindingOwner {
     scheduler: Scheduler,
     id: SessionId,
     pending: Option<Pending>,
+    local: super::local::State,
 }
 
 impl Handler for BindingOwner {
@@ -235,9 +238,11 @@ impl Handler for BindingOwner {
             scheduler,
             id,
             pending,
+            local,
         } = self;
         let id = *id;
         match request {
+            Request::Local(request) => local.request(scheduler, id, request),
             Request::Send(bytes, guard, reply) => {
                 let result = if let Some(guard) = guard {
                     automation::conditional_action(scheduler, id, guard, |session| {

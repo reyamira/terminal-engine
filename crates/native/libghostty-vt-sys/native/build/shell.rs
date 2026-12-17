@@ -1,15 +1,25 @@
 //! Expose already-parsed OSC 133 options without changing Ghostty's frozen callback ABI.
-use std::path::Path;
 use super::staging::replace;
+use std::path::Path;
 
 pub(super) fn adapt(stage: &Path) {
-    replace(stage, "src/terminal/stream_terminal.zig",
+    replace(
+        stage,
+        "src/terminal/stream_terminal.zig",
         "    terminfo_name: ?[]const u8 = null,",
-        "    terminfo_name: ?[]const u8 = null,\n    semantic_command: ?osc.Command.SemanticPrompt = null,");
-    replace(stage, "src/terminal/stream_terminal.zig",
+        "    terminfo_name: ?[]const u8 = null,\n    semantic_command: ?osc.Command.SemanticPrompt = null,",
+    );
+    replace(
+        stage,
+        "src/terminal/stream_terminal.zig",
         "    fn semanticPrompt(self: *Handler, cmd: osc.Command.SemanticPrompt) !void {\n        try self.terminal.semanticPrompt(cmd);",
-        "    fn semanticPrompt(self: *Handler, cmd: osc.Command.SemanticPrompt) !void {\n        self.semantic_command = cmd;\n        defer self.semantic_command = null;\n        try self.terminal.semanticPrompt(cmd);");
-    replace(stage, "src/terminal/c/terminal.zig", "pub const Terminal = ?*TerminalWrapper;", r#"pub const Terminal = ?*TerminalWrapper;
+        "    fn semanticPrompt(self: *Handler, cmd: osc.Command.SemanticPrompt) !void {\n        self.semantic_command = cmd;\n        defer self.semantic_command = null;\n        try self.terminal.semanticPrompt(cmd);",
+    );
+    replace(
+        stage,
+        "src/terminal/c/terminal.zig",
+        "pub const Terminal = ?*TerminalWrapper;",
+        r#"pub const Terminal = ?*TerminalWrapper;
 
 const EngineSemanticMetadata = extern struct {
     aid: lib.String,
@@ -31,8 +41,12 @@ pub fn engineSemanticMetadata(terminal_: Terminal, out: *EngineSemanticMetadata)
     };
     return true;
 }
-"#);
-    replace(stage, "src/lib_vt.zig",
+"#,
+    );
+    replace(
+        stage,
+        "src/lib_vt.zig",
         "        const c = terminal.c_api;",
-        "        const c = terminal.c_api;\n        @export(&@import(\"terminal/c/terminal.zig\").engineSemanticMetadata, .{ .name = \"ghostty_terminal_engine_semantic_metadata\" });");
+        "        const c = terminal.c_api;\n        @export(&@import(\"terminal/c/terminal.zig\").engineSemanticMetadata, .{ .name = \"ghostty_terminal_engine_semantic_metadata\" });",
+    );
 }

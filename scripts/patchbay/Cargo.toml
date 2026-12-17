@@ -14,3 +14,4 @@ nix = { version = "0.30", features = ["sched", "mount"] }
 patchbay = "=0.7.0"
 terminal-engine-remote = { path = "../../crates/remote", features = ["device"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tempfile = "3"

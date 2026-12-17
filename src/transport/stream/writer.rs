@@ -46,6 +46,7 @@ impl<W: Write> Sink for JsonLines<W> {
         let kind = match event.data {
             Data::Output(_) => "output",
             Data::Input(..) => "input",
+            Data::Pointer(_) => "pointer",
             Data::Semantic { .. } => "semantic",
             Data::Delivered(_) => "delivered",
             Data::Reply(_) => "reply",
@@ -60,6 +61,7 @@ impl<W: Write> Sink for JsonLines<W> {
                 line.serialize_entry("data", data)?;
             }
             Data::Delivered(count) => line.serialize_entry("bytes", &count)?,
+            Data::Pointer(data) => line.serialize_entry("data", data)?,
             Data::Input(origin, bytes) => {
                 line.serialize_entry("origin", &origin)?;
                 line.serialize_entry("base64", &Bytes(bytes))?;

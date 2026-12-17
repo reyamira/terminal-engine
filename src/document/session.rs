@@ -70,6 +70,23 @@ impl Session {
         Ok(())
     }
 
+    /// Capture future command results to a private, host-owned archive as well
+    /// as this session's document. A capture pause also pauses durable storage.
+    /// Clearing the live document does not erase previously archived commands.
+    #[cfg(feature = "history-store")]
+    pub fn start_archived_document(
+        &mut self,
+        options: Options,
+        archive: &super::Archive,
+    ) -> Result<()> {
+        archive.status()?;
+        let id = self.id();
+        self.start_document(options)?;
+        let mut effects = self.document_effects().borrow_mut();
+        effects.document.as_mut().unwrap().archive = Some((id, archive.clone()));
+        Ok(())
+    }
+
     /// Borrow without copying text or screen snapshots.
     pub fn document(&self) -> Option<Ref<'_, Document>> {
         Ref::filter_map(self.document_effects().borrow(), |effects| {

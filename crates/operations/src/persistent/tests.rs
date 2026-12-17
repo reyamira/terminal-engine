@@ -239,3 +239,98 @@ async fn request_count_overload_cancels_instead_of_blocking_eof_detection() {
     drop(receiver);
     assert_eq!(budget.available_permits(), 1024);
 }
+
+#[test]
+fn socket_discovery_stays_separate_and_drives_cli_validation() {
+    let registry = contract::SocketContract::registry();
+    for surface in [
+        opcon::Surface::Cli,
+        opcon::Surface::Mcp,
+        opcon::Surface::Rust,
+    ] {
+        assert_eq!(registry.operations(surface.clone()), json!([]));
+        assert!(
+            crate::contract::TerminalContract::prepare(
+                surface,
+                "attach",
+                json!({"session":"latest"})
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        contract::SocketContract::prepare(
+            contract::surface(),
+            "claim",
+            json!({"session":"latest"})
+        )
+        .is_err()
+    );
+    assert!(contract::SocketContract::prepare(contract::surface(), "claim", Value::Null).is_err());
+    assert!(contract::SocketContract::prepare(contract::surface(), "claim", json!({})).is_ok());
+    assert!(
+        contract::SocketContract::prepare(
+            contract::surface(),
+            "sync",
+            json!({"cursor":{"sequence":1}})
+        )
+        .is_err()
+    );
+    #[cfg(feature = "cli")]
+    {
+        let cli = opcon::clap::Cli::from_metadata(
+            registry.operations(contract::surface()),
+            registry.tools(contract::surface()),
+        )
+        .unwrap();
+        let matches = clap::Command::new("socket")
+            .subcommands(cli.commands())
+            .try_get_matches_from([
+                "socket",
+                "attach",
+                "--session",
+                "00000000-0000-0000-0000-000000000001",
+            ])
+            .unwrap();
+        let call = cli.parse(&matches).unwrap();
+        assert!(matches!(
+            contract::SocketContract::prepare(contract::surface(), &call.tool, call.arguments)
+                .unwrap(),
+            contract::SocketRequest::Attach { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn socket_validation_precedes_connection_side_effects() {
+    let host = Host {
+        client: Client::new(Permissions::read_only()).unwrap(),
+        state: Mutex::new(State::default()),
+    };
+    let mut attached = None;
+    let error = host
+        .call(
+            &mut attached,
+            BatchCall {
+                tool: "claim".into(),
+                arguments: json!({"extra":true}),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_input");
+    assert!(attached.is_none());
+    let error = host
+        .call(
+            &mut attached,
+            BatchCall {
+                tool: "claim".into(),
+                arguments: json!({}),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "not_attached");
+}

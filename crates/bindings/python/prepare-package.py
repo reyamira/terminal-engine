@@ -1,0 +1,64 @@
+"""Prepare an installable package from UniFFI output and a real shared library."""
+import argparse
+from pathlib import Path
+import shutil
+import sys
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("generated", type=Path)
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    library_name = {
+        "linux": "libterminal_engine_bindings.so",
+        "darwin": "libterminal_engine_bindings.dylib",
+    }.get(sys.platform)
+    if library_name is None:
+        parser.error("Only Linux and macOS are supported")
+    module = args.generated / "terminal_engine_bindings.py"
+    library = args.generated / library_name
+    if not module.is_file() or not library.is_file():
+        parser.error("Generate Python bindings with their shared library first")
+    package = args.destination / "terminal_engine_bindings"
+    package.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(module, package / "__init__.py")
+    # Dereference the generator's symlink. Wheels must work without the checkout.
+    shutil.copyfile(library, package / library_name)
+    bindings_root = Path(__file__).resolve().parents[1]
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        shutil.copyfile(bindings_root / name, args.destination / name)
+    notices = args.destination / "notices"
+    shutil.copytree(bindings_root.parent / "native/libghostty-vt-sys/licenses", notices, dirs_exist_ok=True)
+    resources = bindings_root.parents[1] / "resources/ghostty"
+    for name in ("NOTICE.txt", "NOTICE-dependencies.txt"):
+        shutil.copyfile(resources / name, notices / name)
+    (args.destination / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=77", "wheel>=0.45"]\n'
+        'build-backend = "setuptools.build_meta"\n\n'
+        '[project]\nname = "terminal-engine-bindings"\nversion = "0.2.0"\n'
+        'description = "Native local and remote terminal-engine Python bindings"\n'
+        'requires-python = ">=3.10"\nlicense = "MIT OR Apache-2.0"\n'
+        'license-files = ["LICENSE-MIT", "LICENSE-APACHE", "notices/*"]\n\n'
+        '[tool.setuptools]\npackages = ["terminal_engine_bindings"]\n'
+        'include-package-data = false\n\n'
+        '[tool.setuptools.package-data]\nterminal_engine_bindings = ["*.so", "*.dylib"]\n'
+    )
+    # UniFFI uses ctypes, not a CPython extension. The wheel is platform-specific,
+    # but independent of the CPython minor version and ABI.
+    (args.destination / "setup.py").write_text(
+        'from setuptools import Distribution, setup\n'
+        'from setuptools.command.bdist_wheel import bdist_wheel\n'
+        'class BinaryDistribution(Distribution):\n'
+        '    def has_ext_modules(self):\n        return True\n'
+        'class CtypesWheel(bdist_wheel):\n'
+        '    def get_tag(self):\n'
+        '        _, _, platform = super().get_tag()\n'
+        '        return "py3", "none", platform\n'
+        'setup(distclass=BinaryDistribution, cmdclass={"bdist_wheel": CtypesWheel})\n'
+    )
+    print(args.destination.resolve())
+
+
+if __name__ == "__main__":
+    main()

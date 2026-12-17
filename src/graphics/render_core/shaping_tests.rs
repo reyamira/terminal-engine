@@ -165,6 +165,60 @@ fn typography_thickening_changes_outline_pixels_not_cell_geometry() {
 }
 
 #[test]
+fn missing_bold_face_synthesizes_outline() {
+    use cosmic_text::{CacheKey, CacheKeyFlags, Weight};
+    let mut resources = resources();
+    let id = resources
+        .fonts
+        .db()
+        .faces()
+        .find(|face| {
+            face.weight.0 < 600
+                && resources.fonts.db().with_face_data(face.id, |data, index| {
+                    swash::FontRef::from_index(data, index as usize).is_some_and(|font| {
+                        font.variations()
+                            .find_by_tag(u32::from_be_bytes(*b"wght"))
+                            .is_none()
+                            && font.color_palettes().next().is_none()
+                            && font.color_strikes().next().is_none()
+                            && font.charmap().map('M') != 0
+                    })
+                }) == Some(true)
+        })
+        .expect("a static monochrome font")
+        .id;
+    let font = resources.fonts.get_font(id, Weight::NORMAL).unwrap();
+    let glyph = font.as_swash().charmap().map('M');
+    let normal = CacheKey::new(
+        id,
+        glyph,
+        16.0,
+        (0.0, 0.0),
+        Weight::NORMAL,
+        CacheKeyFlags::empty(),
+    )
+    .0;
+    let bold = CacheKey {
+        font_weight: Weight::BOLD,
+        ..normal
+    };
+    let normal = resources
+        .swash
+        .get_image_uncached(&mut resources.fonts, normal)
+        .unwrap();
+    let bold = resources
+        .swash
+        .get_image_uncached(&mut resources.fonts, bold)
+        .unwrap();
+    assert_eq!(normal.content, cosmic_text::SwashContent::Mask);
+    assert_eq!(bold.content, cosmic_text::SwashContent::Mask);
+    assert!(
+        bold.data.iter().map(|&v| u64::from(v)).sum::<u64>()
+            > normal.data.iter().map(|&v| u64::from(v)).sum::<u64>()
+    );
+}
+
+#[test]
 fn typography_faces_weights_and_fallback_reach_the_shaper() {
     use crate::render_core::Typography;
     use cosmic_text::{Style, Weight, fontdb};
@@ -198,6 +252,13 @@ fn typography_faces_weights_and_fallback_reach_the_shaper() {
             .unwrap();
         let run = selected.shape("M", &[(0, 0), (1, 1)], bold, italic);
         assert_eq!(run.glyphs[0].font_id, expected);
+        assert_eq!(
+            run.glyphs[0]
+                .physical((0.0, 16.0), 1.0)
+                .cache_key
+                .font_weight,
+            Weight(if bold { 900 } else { 300 }),
+        );
     }
     let mut automatic = resources();
     let crab = automatic.shape("🦀", &[(0, 0), (4, 2)], false, false);
@@ -282,6 +343,35 @@ fn typography_emoji_preference_changes_real_raster_content() {
     let a = text.shape("1", &[(0, 0), (1, 1)], false, false);
     let b = emoji.shape("1", &[(0, 0), (1, 1)], false, false);
     assert_eq!(a.glyphs[0].font_id, b.glyphs[0].font_id);
+    // Explicit variation selectors override both Auto and the configured policy.
+    for preference in [
+        EmojiPresentation::Auto,
+        EmojiPresentation::Text,
+        EmojiPresentation::Emoji,
+    ] {
+        let mut resources = TextResources::new(&RenderOptions {
+            typography: Typography {
+                emoji_presentation: preference,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        for (cell, expected) in [
+            ("❤\u{fe0e}", cosmic_text::SwashContent::Mask),
+            ("❤\u{fe0f}", cosmic_text::SwashContent::Color),
+        ] {
+            let run = resources.shape(cell, &[(0, 0), (cell.len(), 2)], false, false);
+            let image = resources
+                .swash
+                .get_image_uncached(
+                    &mut resources.fonts,
+                    run.glyphs[0].physical((0.0, 16.0), 1.0).cache_key,
+                )
+                .unwrap();
+            assert_eq!(image.content, expected, "{preference:?}: {cell:?}");
+        }
+    }
 }
 
 #[cfg(feature = "render-cpu")]

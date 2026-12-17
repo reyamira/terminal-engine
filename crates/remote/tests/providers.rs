@@ -1,0 +1,238 @@
+#![cfg(feature = "device")]
+
+use std::{sync::Arc, time::Duration};
+use terminal_engine_remote::{
+    Access, Client, EndpointAddr, Error, Host, InputStatus, Network, Replica, Request, Response,
+    SecretKey, SessionId, Uuid,
+    device::{Config, Control, Device, DeviceClient, Grant, Identity, registry},
+    read_key,
+};
+
+fn identity(access: Access, session: Option<SessionId>) -> Identity {
+    Identity {
+        name: "test".into(),
+        grant: Grant {
+            access,
+            session,
+            expires: None,
+        },
+    }
+}
+
+async fn remote(owner: &DeviceClient, addr: &EndpointAddr, grant: Identity) -> Client {
+    let key = SecretKey::generate();
+    owner
+        .call(Control::SetDevice {
+            id: key.public(),
+            identity: grant,
+        })
+        .await
+        .unwrap();
+    Client::connect(Network::direct(key), addr.clone())
+        .await
+        .unwrap()
+}
+
+async fn sessions(client: &Client) -> Vec<SessionId> {
+    let Response::Sessions(ids) = client.call(Request::List).await.unwrap() else {
+        panic!("expected sessions")
+    };
+    ids
+}
+
+#[tokio::test]
+async fn independent_apps_publish_to_one_device_and_lose_only_their_own_routes() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("device");
+        registry::initialize(&dir).unwrap();
+        let node = Device::start(
+            &dir,
+            Config {
+                commands: vec![vec!["/bin/cat".into()]],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let endpoint = node.local_addr().clone();
+        let owner = DeviceClient::new(endpoint.clone(), read_key(&dir.join("owner.key")).unwrap())
+            .await
+            .unwrap();
+        let a = DeviceClient::new(endpoint.clone(), SecretKey::generate())
+            .await
+            .unwrap();
+        let b = DeviceClient::new(endpoint, SecretKey::generate())
+            .await
+            .unwrap();
+        let status = owner.call(Control::Status).await.unwrap();
+        let addr: EndpointAddr = serde_json::from_value(status["address"].clone()).unwrap();
+        assert_eq!(addr.id, node.id());
+        let writer = remote(&owner, &addr, identity(Access::ALL, None)).await;
+        let native = sessions(&writer).await[0];
+        let commands = [vec!["/bin/cat".into()], vec!["/bin/cat".into()]];
+        let first = Arc::new(Host::from_commands(&commands, Default::default()).unwrap());
+        let second = Arc::new(Host::from_commands(&commands[..1], Default::default()).unwrap());
+        let available = a.publishable_sessions(&first).await.unwrap();
+        let one = available[0];
+        let private = available[1];
+        let two = b.publishable_sessions(&second).await.unwrap()[0];
+        owner
+            .call(Control::SetApp {
+                id: a.id(),
+                identity: identity(Access::ALL, None),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            a.publish(first.clone(), vec![one]).await,
+            Err(Error::Denied)
+        ));
+        owner.call(Control::RevokeApp { id: a.id() }).await.unwrap();
+        let approve = Control::SetPublisher {
+            id: a.id(),
+            identity: identity(Access::ALL, Some(one)),
+        };
+        let mut expired = identity(Access::ALL, None);
+        expired.grant.expires = Some(0);
+        assert!(matches!(
+            owner
+                .call(Control::SetPublisher {
+                    id: a.id(),
+                    identity: expired
+                })
+                .await,
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            owner
+                .call(Control::SetPublisher {
+                    id: writer.id(),
+                    identity: identity(Access::ALL, None)
+                })
+                .await,
+            Err(Error::Denied)
+        ));
+        owner.call(approve.clone()).await.unwrap();
+        owner
+            .call(Control::SetPublisher {
+                id: b.id(),
+                identity: identity(Access::READ_ONLY, None),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(a.call(Control::Hosts).await, Err(Error::Denied)));
+        assert!(matches!(
+            a.publish(first.clone(), vec![one, private]).await,
+            Err(Error::Denied)
+        ));
+        let first_publication = a.publish(first.clone(), vec![one]).await.unwrap();
+        assert!(matches!(
+            b.publish(first.clone(), vec![one]).await,
+            Err(Error::Denied)
+        ));
+        let second_publication = b.publish(second.clone(), vec![two]).await.unwrap();
+        assert!(matches!(
+            b.publish(first.clone(), vec![private]).await,
+            Err(Error::Denied)
+        ));
+        let status = owner.call(Control::Status).await.unwrap();
+        assert_eq!(
+            status["publications"][a.id().to_string()],
+            serde_json::json!([one])
+        );
+        assert_eq!(
+            status["publications"][b.id().to_string()],
+            serde_json::json!([two])
+        );
+        let mut expected = [native, one, two];
+        expected.sort_unstable();
+        assert_eq!(sessions(&writer).await, expected);
+        assert!(
+            writer
+                .call(Request::Attach { session: private })
+                .await
+                .is_err()
+        );
+
+        let scoped = remote(&owner, &addr, identity(Access::ALL, Some(one))).await;
+        assert_eq!(sessions(&scoped).await, [one]);
+        assert!(scoped.call(Request::Attach { session: two }).await.is_err());
+        scoped.call(Request::Attach { session: one }).await.unwrap();
+        scoped.call(Request::Claim).await.unwrap();
+        writer.call(Request::Attach { session: one }).await.unwrap();
+        assert!(writer.call(Request::Claim).await.is_err());
+        let mut replica = Replica::new();
+        replica.sync(&writer).await.unwrap();
+        let (watched, resized) = tokio::join!(
+            replica.watch(&writer),
+            scoped.call(Request::Resize {
+                columns: 95,
+                rows: 24
+            })
+        );
+        resized.unwrap();
+        watched.unwrap();
+        assert_eq!(replica.session().unwrap().info().columns, 95);
+        scoped.call(Request::Release).await.unwrap();
+        writer.call(Request::Claim).await.unwrap();
+        // Switching providers must release the previous lease before the reply.
+        writer.call(Request::Attach { session: two }).await.unwrap();
+        scoped.call(Request::Claim).await.unwrap();
+        assert!(writer.call(Request::Claim).await.is_err());
+        assert!(writer.call(Request::Checkpoint).await.is_err());
+        let mut other = Replica::new();
+        other.sync(&writer).await.unwrap();
+        assert_eq!(other.cursor().unwrap().session, two);
+        let since = replica.cursor().unwrap();
+        let (blocked, revoked) = tokio::join!(
+            scoped.call(Request::Watch { since }),
+            owner.call(Control::RevokeApp { id: a.id() })
+        );
+        revoked.unwrap();
+        first_publication.stopped().await;
+        assert!(blocked.is_err());
+        assert!(!sessions(&writer).await.contains(&one));
+        other.sync(&writer).await.unwrap();
+        assert_eq!(other.cursor().unwrap().session, two);
+        // Retain the original PTY owner. Its old lease must no longer exclude a writer.
+        owner.call(approve).await.unwrap();
+        let again = a.publish(first.clone(), vec![one]).await.unwrap();
+        writer.call(Request::Attach { session: one }).await.unwrap();
+        writer.call(Request::Claim).await.unwrap();
+        let id = Uuid::new_v4();
+        let Response::Input(InputStatus::Accepted { receipt, .. }) = writer
+            .call(Request::Input {
+                id,
+                bytes: b"hello\n".to_vec(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected input")
+        };
+        assert_eq!(receipt.session_id, one);
+        second_publication.shutdown().await.unwrap();
+        assert!(!sessions(&writer).await.contains(&two));
+        assert!(matches!(
+            writer.call(Request::Receipt { id }).await.unwrap(),
+            Response::Input(InputStatus::Accepted { .. })
+        ));
+        writer
+            .call(Request::Attach { session: native })
+            .await
+            .unwrap();
+        writer.call(Request::Claim).await.unwrap();
+        again.shutdown().await.unwrap();
+        assert_eq!(sessions(&writer).await, [native]);
+        writer.call(Request::Release).await.unwrap();
+        scoped.close().await;
+        writer.close().await;
+        a.close().await;
+        b.close().await;
+        owner.close().await;
+        node.shutdown().await.unwrap();
+    })
+    .await
+    .expect("provider loopback deadline");
+}

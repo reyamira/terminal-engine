@@ -24,7 +24,7 @@ pub struct Options {
     pub delivery: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputOrigin {
     Raw,
@@ -50,6 +50,9 @@ pub enum Data<'a> {
     Output(&'a [u8]),
     /// Accepted by the transport, not proof the child consumed it.
     Input(InputOrigin, &'a [u8]),
+    /// Structured accepted pointer input using the serialized MouseInput schema.
+    /// Like raw input, this requires Options::input and never reaches output observers.
+    Pointer(&'a serde_json::Value),
     /// Shell integration report, redacted according to SemanticCapture.
     Semantic {
         kind: &'static str,
@@ -170,7 +173,7 @@ impl Capture {
         // even when the application's primary sink explicitly captures them.
         if !matches!(
             data,
-            Data::Input(..) | Data::Reply(..) | Data::Delivered(..)
+            Data::Input(..) | Data::Reply(..) | Data::Delivered(..) | Data::Pointer(..)
         ) {
             self.observers
                 .retain(|observer| observer.strong_count() != 0);
@@ -218,6 +221,16 @@ impl Capture {
     pub(crate) fn input(&mut self, origin: InputOrigin, bytes: &[u8]) {
         if self.options.input && !bytes.is_empty() {
             self.emit(Data::Input(origin, bytes), None);
+        }
+    }
+
+    pub(crate) fn captures_input(&self) -> bool {
+        self.options.input && self.sink.is_some()
+    }
+
+    pub(crate) fn pointer(&mut self, data: &serde_json::Value) {
+        if self.captures_input() {
+            self.emit(Data::Pointer(data), None);
         }
     }
 

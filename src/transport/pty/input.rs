@@ -320,6 +320,9 @@ impl Input {
             wake();
         }
     }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
     pub(super) fn check_error(&self) -> crate::Result<()> {
         match &*self
             .shared

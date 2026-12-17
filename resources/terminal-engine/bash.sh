@@ -49,7 +49,20 @@ unset __terminal_engine_bash_login
 # C still works, but D cannot track commands until prompt expansion is enabled.
 __terminal_engine_bash_ps1_prefix='\[\e]133;A\a\]'
 __terminal_engine_bash_ps1_suffix='\[\e]133;B\a\]'
+__terminal_engine_bash_ps2_prefix='\[\e]133;A;k=c\a\]'
 __terminal_engine_bash_ps0_suffix=$'\e]133;C\a'
+# An installed systemd OSC 3008 pair already reports richer shell and command
+# scopes. Leave its hooks in place; a second pair would nest every command twice.
+__terminal_engine_bash_context=
+__terminal_engine_bash_command_context=
+__terminal_engine_bash_command_start=
+if [[ ${PS0-} != *'$(__systemd_osc_context_ps0)'* ||
+      " ${PROMPT_COMMAND[*]-} " != *' __systemd_osc_context_precmdline '* ]]; then
+    __terminal_engine_bash_context="terminal-engine-bash-$$"
+    __terminal_engine_bash_command_context="$__terminal_engine_bash_context-command"
+    __terminal_engine_bash_command_start=$'\e]3008;start='"$__terminal_engine_bash_command_context"$';type=command\a'
+    builtin printf '\e]3008;start=%s;type=shell;pid=%s;comm=bash\a' "$__terminal_engine_bash_context" "$$"
+fi
 
 __terminal_engine_bash_encode() {
     local LC_ALL=C value=$1 slash=$2 byte hex index
@@ -74,10 +87,31 @@ __terminal_engine_bash_encode() {
 }
 
 __terminal_engine_bash_complete() {
-    local status=$?
+    local status=${1-$?}
     if [[ ${__terminal_engine_bash_active+x} ]]; then
         unset __terminal_engine_bash_active
         builtin printf '\e]133;D;%s\a' "$status"
+        if [[ -n $__terminal_engine_bash_command_context ]]; then
+            builtin printf '\e]3008;end=%s;status=%s\a' "$__terminal_engine_bash_command_context" "$status"
+        fi
+    fi
+    return "$status"
+}
+
+__terminal_engine_bash_exit() {
+    local status=$?
+    # No subsequent prompt will close the final systemd command or shell.
+    if [[ -z $__terminal_engine_bash_context ]]; then
+        if [[ ${systemd_osc_context_cmd_id-} =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            __terminal_engine_bash_command_context=$systemd_osc_context_cmd_id
+        fi
+        if [[ ${systemd_osc_context_shell_id-} =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            __terminal_engine_bash_context=$systemd_osc_context_shell_id
+        fi
+    fi
+    __terminal_engine_bash_complete "$status" && :
+    if [[ -n $__terminal_engine_bash_context ]]; then
+        builtin printf '\e]3008;end=%s\a' "$__terminal_engine_bash_context"
     fi
     return "$status"
 }
@@ -92,6 +126,9 @@ __terminal_engine_bash_prompt_begin() {
     fi
     if [[ ${PS0-} == "${__terminal_engine_bash_wrapped_ps0-}" ]]; then
         PS0=${__terminal_engine_bash_original_ps0-}
+    fi
+    if [[ ${PS2-} == "${__terminal_engine_bash_wrapped_ps2-}" ]]; then
+        PS2=${__terminal_engine_bash_original_ps2-}
     fi
     return "$status"
 }
@@ -111,14 +148,17 @@ __terminal_engine_bash_prompt_end() {
 
     __terminal_engine_bash_original_ps1=${PS1-}
     __terminal_engine_bash_original_ps0=${PS0-}
+    __terminal_engine_bash_original_ps2=${PS2-}
     PS1=$__terminal_engine_bash_ps1_prefix${PS1-}$__terminal_engine_bash_ps1_suffix
+    PS2=$__terminal_engine_bash_ps2_prefix${PS2-}$__terminal_engine_bash_ps1_suffix
     if builtin shopt -q promptvars; then
-        PS0='${__terminal_engine_bash_active=}'${PS0-}$__terminal_engine_bash_ps0_suffix
+        PS0='${__terminal_engine_bash_active=}'${PS0-}$__terminal_engine_bash_command_start$__terminal_engine_bash_ps0_suffix
     else
         PS0=${PS0-}$__terminal_engine_bash_ps0_suffix
     fi
     __terminal_engine_bash_wrapped_ps1=$PS1
     __terminal_engine_bash_wrapped_ps0=$PS0
+    __terminal_engine_bash_wrapped_ps2=$PS2
     return "$status"
 }
 
@@ -143,4 +183,4 @@ if [[ -n $__terminal_engine_bash_exit_definition ]]; then
     builtin eval "__terminal_engine_bash_exit_action=$__terminal_engine_bash_exit_definition"
 fi
 unset __terminal_engine_bash_exit_definition
-builtin trap $'__terminal_engine_bash_complete && :\n'"$__terminal_engine_bash_exit_action" EXIT
+builtin trap $'__terminal_engine_bash_exit && :\n'"$__terminal_engine_bash_exit_action" EXIT

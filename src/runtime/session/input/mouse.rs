@@ -64,6 +64,11 @@ impl Session {
         receipt: &mut Option<crate::InputReceipt>,
     ) -> Result<Option<usize>> {
         self.outbound.live()?;
+        let pointer = if self.effects.borrow().stream.captures_input() {
+            Some(serde_json::to_value(&request)?)
+        } else {
+            None
+        };
         let buttons = self.prepare_mouse(request, self.mouse_buttons)?;
         self.encode_mouse()?;
         let encoded_len = self.encoded.len();
@@ -75,6 +80,9 @@ impl Session {
             *receipt = self.submit_tracked(&self.encoded)?;
             self.observe_input(crate::stream::InputOrigin::Mouse, &self.encoded);
         }
+        if let Some(pointer) = pointer {
+            self.effects.borrow_mut().stream.pointer(&pointer);
+        }
         self.mouse_buttons = buttons;
         self.check_reply()?;
         Ok(Some(encoded_len))
@@ -85,8 +93,19 @@ impl Session {
     pub fn mouse_batch(&mut self, inputs: impl IntoIterator<Item = MouseInput>) -> Result<()> {
         self.outbound.live()?;
         let mut batch = temporary_file()?;
+        // Keep arbitrary-size batches on the existing anonymous spool path.
+        // Structured coordinates receive the same consent as raw input.
+        let mut pointers = if self.effects.borrow().stream.captures_input() {
+            Some(temporary_file()?)
+        } else {
+            None
+        };
         let mut buttons = self.mouse_buttons;
         for input in inputs {
+            if let Some(pointers) = &mut pointers {
+                serde_json::to_writer(&mut *pointers, &input)?;
+                pointers.write_all(b"\n")?;
+            }
             buttons = self.prepare_mouse(input, buttons)?;
             self.encode_mouse()?;
             batch.write_all(&self.encoded)?;
@@ -94,6 +113,24 @@ impl Session {
         batch.rewind()?;
         self.outbound.submit_reader(&mut batch)?;
         self.observe_input_batch(crate::stream::InputOrigin::Mouse, &mut batch);
+        if let Some(mut pointers) = pointers {
+            // Delivery already succeeded. Report capture failures, never resend input.
+            let capture = (|| -> std::io::Result<()> {
+                pointers.rewind()?;
+                for pointer in
+                    serde_json::Deserializer::from_reader(pointers).into_iter::<serde_json::Value>()
+                {
+                    self.effects.borrow_mut().stream.pointer(&pointer?);
+                    if !self.effects.borrow().stream.captures_input() {
+                        break;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = capture {
+                self.effects.borrow_mut().stream.fail(error);
+            }
+        }
         self.mouse_buttons = buttons;
         self.check_reply()
     }

@@ -9,6 +9,94 @@ use std::{
 };
 
 impl Session {
+    /// Capture to a new owner-only file with a bounded, nonblocking file worker.
+    /// Startup, handle flush, and `stop_stream` wait for durability; callbacks never wait.
+    /// Initial native state and output can expose secrets, including echoed input.
+    pub fn start_durable_recording(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+        options: crate::recording::JournalOptions,
+    ) -> Result<crate::recording::JournalHandle> {
+        self.prepare_journal()?;
+        let initial = self.journal_initial_state()?;
+        let writer = crate::recording::JournalWriter::create(path, &initial, options)?;
+        self.install_journal(writer, options)
+    }
+
+    /// Incremental capture to caller-owned storage. Each frame calls `Write::flush`.
+    /// Use `start_durable_recording` when file synchronization is required.
+    pub fn start_recording_to(
+        &mut self,
+        writer: impl std::io::Write + 'static,
+        options: crate::recording::JournalOptions,
+    ) -> Result<crate::recording::JournalHandle> {
+        self.prepare_journal()?;
+        let initial = self.journal_initial_state()?;
+        let writer = crate::recording::JournalWriter::new(writer, &initial, options)?;
+        self.install_journal(writer, options)
+    }
+
+    fn install_journal<W: std::io::Write + 'static>(
+        &mut self,
+        mut writer: crate::recording::JournalWriter<W>,
+        options: crate::recording::JournalOptions,
+    ) -> Result<crate::recording::JournalHandle> {
+        if let Some(code) = self.exit_code {
+            crate::stream::Sink::event(
+                &mut writer,
+                crate::stream::Event {
+                    sequence: 1,
+                    at: std::time::Instant::now(),
+                    data: crate::stream::Data::Exit(crate::ProcessTermination::Exited { code }),
+                },
+            )?;
+        }
+        let handle = writer.handle();
+        self.start_stream(Self::journal_stream_options(options), writer)?;
+        Ok(handle)
+    }
+
+    fn prepare_journal(&self) -> Result<()> {
+        let mut effects = self.effects.borrow_mut();
+        effects.stream.check()?;
+        if effects.stream.primary_active() {
+            return Err("a stream sink is already installed".into());
+        }
+        Ok(())
+    }
+
+    fn journal_stream_options(options: crate::recording::JournalOptions) -> crate::stream::Options {
+        crate::stream::Options {
+            input: options.record_input,
+            replies: options.record_replies,
+            delivery: false,
+        }
+    }
+
+    fn journal_initial_state(&mut self) -> Result<Recording> {
+        let size = PtySize::new(self.columns, self.rows, self.cell_width, self.cell_height)?;
+        let initial_viewport_row = self.recording_viewport_row()?;
+        Ok(SessionRecorder::new(
+            self.snapshot()?,
+            Some(self.checkpoint_continuation()?),
+            size,
+            Options::default(),
+            initial_viewport_row,
+        )?
+        .finish())
+    }
+
+    fn recording_viewport_row(&self) -> Result<Option<usize>> {
+        if self.terminal.viewport_active()? {
+            Ok(None)
+        } else {
+            Ok(Some(
+                usize::try_from(self.terminal.scrollbar()?.offset)
+                    .map_err(|_| "viewport offset exceeds native range")?,
+            ))
+        }
+    }
+
     /// Start with a snapshot of the current terminal. Output may include echoed
     /// input, even when explicit input capture is disabled.
     pub fn start_recording(&mut self, options: Options) -> Result<()> {
@@ -34,14 +122,7 @@ impl Session {
             return Err("session already has a recording; call stop_recording first".into());
         }
         let size = PtySize::new(self.columns, self.rows, self.cell_width, self.cell_height)?;
-        let initial_viewport_row = if self.terminal.viewport_active()? {
-            None
-        } else {
-            Some(
-                usize::try_from(self.terminal.scrollbar()?.offset)
-                    .map_err(|_| "viewport offset exceeds native range")?,
-            )
-        };
+        let initial_viewport_row = self.recording_viewport_row()?;
         let snapshot = self.snapshot()?;
         let continuation = Some(self.checkpoint_continuation()?);
         let mut recorder = match limits {

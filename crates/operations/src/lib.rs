@@ -74,6 +74,7 @@
 
 pub mod capture;
 pub mod contract;
+pub mod document;
 #[cfg(feature = "standalone")]
 mod engine;
 pub mod host;
@@ -114,7 +115,17 @@ impl Permissions {
 
     pub fn all() -> Self {
         let mut control = BTreeSet::new();
-        control.extend(["spawn", "send", "interact", "resize", "terminate"].map(String::from));
+        control.extend(
+            [
+                "spawn",
+                "send",
+                "interact",
+                "resize",
+                "terminate",
+                "document",
+            ]
+            .map(String::from),
+        );
         #[cfg(feature = "remote")]
         control.extend(["claim", "history", "checkpoint"].map(String::from));
         Self { control }
@@ -123,7 +134,7 @@ impl Permissions {
     pub fn allow(mut self, operation: &str) -> Result<Self, Failure> {
         let allowed = matches!(
             operation,
-            "spawn" | "send" | "interact" | "resize" | "terminate"
+            "spawn" | "send" | "interact" | "resize" | "terminate" | "document"
         );
         #[cfg(feature = "remote")]
         let allowed = allowed || matches!(operation, "claim" | "history" | "checkpoint");
@@ -139,6 +150,7 @@ impl Permissions {
 
     fn authorize(&self, operation: &str) -> Result<(), Failure> {
         if matches!(operation, "observe" | "wait" | "capture" | "delivery")
+            || (operation.starts_with("document_") && self.control.contains("document"))
             || self.control.contains(operation)
         {
             Ok(())
@@ -190,9 +202,17 @@ impl Client {
         arguments: serde_json::Value,
         cancellation: CancellationToken,
     ) -> Result<serde_json::Value, Failure> {
-        let prepared = TerminalContract::registry().prepare(surface, tool, arguments)?;
-        self.permissions.authorize(&prepared.operation)?;
-        let request = TerminalContract::decode(prepared)?;
+        let request = TerminalContract::prepare(surface, tool, arguments)?;
+        self.dispatch(request, cancellation).await
+    }
+
+    /// Dispatch a prepared typed request with this handle's host permissions.
+    pub(crate) async fn dispatch(
+        &self,
+        request: contract::TerminalRequest,
+        cancellation: CancellationToken,
+    ) -> Result<serde_json::Value, Failure> {
+        self.permissions.authorize(request.operation_name())?;
         self.connection.call(request, cancellation).await
     }
 }

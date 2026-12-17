@@ -1,11 +1,14 @@
 use super::{Event, Recording};
 use crate::{Result, Session, SessionOptions};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// Process-free playback. Input events are metadata and never reach a transport.
 /// The host schedules `tick` with `next_deadline`; playback creates no timer thread.
 pub struct Playback {
-    recording: Recording,
+    recording: Arc<Recording>,
     options: SessionOptions,
     session: Session,
     event_index: usize,
@@ -18,6 +21,11 @@ pub struct Playback {
 
 impl Playback {
     pub fn new(recording: Recording, options: SessionOptions) -> Result<Self> {
+        Self::from_shared(Arc::new(recording), options)
+    }
+
+    /// Independent replay state over one immutable timeline, without copying payloads.
+    pub fn from_shared(recording: Arc<Recording>, options: SessionOptions) -> Result<Self> {
         recording.validate()?;
         let session = recording.checkpoints[0].restore(options.clone())?;
         let mut playback = Self {
@@ -44,6 +52,10 @@ impl Playback {
     }
     pub fn recording(&self) -> &Recording {
         &self.recording
+    }
+    /// Share the immutable timeline with another independent playback.
+    pub fn shared_recording(&self) -> Arc<Recording> {
+        Arc::clone(&self.recording)
     }
     pub fn position(&self) -> Duration {
         self.position

@@ -40,6 +40,14 @@ impl Replica {
             .ok_or_else(|| Error::Invalid("full sync required".into()))
     }
 
+    /// Capture derived local state, not live host authority or host session identity.
+    /// The restored session has its own local identity. Use `cursor` for source identity.
+    /// Terminal text and child-reported intelligence remain untrusted data.
+    pub fn observation(&self) -> Result<terminal_engine::automation::Observation> {
+        terminal_engine::automation::Observation::capture(self.session()?)
+            .map_err(|error| Error::Remote(error.to_string()))
+    }
+
     /// Request retained changes. A journal gap automatically yields a full checkpoint.
     pub async fn sync(&mut self, client: &Client) -> Result<()> {
         self.receive(client, Request::Sync { since: self.cursor })

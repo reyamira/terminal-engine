@@ -2,13 +2,16 @@
 
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-use terminal_engine::{CommandBoundary, Session, SessionOptions, ShellPhase, ShellProtocol};
+use terminal_engine::{
+    CapabilityEvidence, CommandBoundary, ContextExitReason, ExecutionContextKind, Session,
+    SessionOptions, ShellPhase, ShellPromptKind, ShellProtocol, SignalTransitionKind,
+};
 
 const CHILD_SHELL: &str = "TERMINAL_ENGINE_TEST_SHELL";
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -16,22 +19,24 @@ const DEADLINE: Duration = Duration::from_secs(5);
 #[test]
 #[ignore = "requires Bash 4.4+ on PATH"]
 fn bash_integration() {
-    isolated_shell("bash");
+    isolated_shell("bash", "");
+    // Also exercise the engine's own OSC 3008 pair on systems with systemd hooks.
+    isolated_shell("bash", "unset PROMPT_COMMAND PS0\n");
 }
 
 #[test]
 #[ignore = "requires Zsh on PATH"]
 fn zsh_integration() {
-    isolated_shell("zsh");
+    isolated_shell("zsh", "");
 }
 
 #[test]
 #[ignore = "requires Fish on PATH"]
 fn fish_integration() {
-    isolated_shell("fish");
+    isolated_shell("fish", "");
 }
 
-fn isolated_shell(shell: &str) {
+fn isolated_shell(shell: &str, bash_setup: &str) {
     let executable = env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .map(|directory| directory.join(shell))
         .find(|path| {
@@ -57,23 +62,29 @@ fn isolated_shell(shell: &str) {
         "runtime",
         "system-config",
         "system-data",
-        "changed",
+        "changed space;%",
     ] {
         fs::create_dir(root.join(name)).unwrap();
     }
     fs::set_permissions(root.join("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
-    install_startup(shell, &root);
+    install_startup(shell, &root, bash_setup);
 
     // A separate test process avoids process-wide environment changes in parallel tests.
     // Clear inherited shell hooks, exported functions, and all real user startup paths.
-    let output = Command::new(env::current_exe().unwrap())
+    let mut child = Command::new(env::current_exe().unwrap());
+    child.env_clear();
+    // Offscreen builds link the Cargo-built shared library, including in this subprocess.
+    #[cfg(feature = "native-offscreen")]
+    if let Some(paths) = env::var_os("LD_LIBRARY_PATH") {
+        child.env("LD_LIBRARY_PATH", paths);
+    }
+    let output = child
         .args([
             "--ignored",
             "--exact",
             "shell_integration_child",
             "--nocapture",
         ])
-        .env_clear()
         .env(CHILD_SHELL, executable)
         .env("HOME", root.join("home"))
         .env("ZDOTDIR", root.join("config/zsh"))
@@ -84,7 +95,7 @@ fn isolated_shell(shell: &str) {
         .env("XDG_RUNTIME_DIR", root.join("runtime"))
         .env("XDG_CONFIG_DIRS", root.join("system-config"))
         .env("XDG_DATA_DIRS", root.join("system-data"))
-        .env("TE_CHANGED_DIRECTORY", root.join("changed"))
+        .env("TE_CHANGED_DIRECTORY", root.join("changed space;%"))
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("LANG", "C")
         .env("LC_ALL", "C")
@@ -99,12 +110,12 @@ fn isolated_shell(shell: &str) {
     );
 }
 
-fn install_startup(shell: &str, root: &Path) {
+fn install_startup(shell: &str, root: &Path, bash_setup: &str) {
     match shell {
         "bash" => {
             fs::write(
                 root.join("home/.bash_profile"),
-                "export TE_LOGIN_STARTUP=login\n. \"$HOME/.bashrc\"\n",
+                format!("{bash_setup}export TE_LOGIN_STARTUP=login\n. \"$HOME/.bashrc\"\n"),
             )
             .unwrap();
             fs::write(
@@ -145,6 +156,10 @@ fn shell_integration_child() {
     let Some(shell) = env::var_os(CHILD_SHELL) else {
         return;
     };
+    let engine_shell = matches!(
+        Path::new(&shell).file_name().and_then(|name| name.to_str()),
+        Some("bash" | "zsh")
+    );
     let initial_directory = env::current_dir().unwrap();
     let changed_directory = PathBuf::from(env::var_os("TE_CHANGED_DIRECTORY").unwrap());
     let mut session = Session::spawn(SessionOptions {
@@ -165,6 +180,15 @@ fn shell_integration_child() {
         "initial prompt and cwd",
         |session| prompt_ready(session) && cwd_is(session, &initial_directory),
     );
+    let state = session.intelligence();
+    let context = state.active_context().expect("missing shell scope");
+    assert_eq!(context.kind, Some(ExecutionContextKind::Shell));
+    assert!(context.pid.is_some());
+    assert_eq!(
+        state.capabilities.execution_context,
+        CapabilityEvidence::Observed
+    );
+    assert!(state.remote_context().is_none());
     run_command(
         &mut session,
         &receiver,
@@ -182,6 +206,32 @@ fn shell_integration_child() {
 
     run_command(&mut session, &receiver, "command sh -c 'exit 23'\r", 23);
     run_command(&mut session, &receiver, "true\r", 0);
+    if engine_shell {
+        // An empty line redraws the prompt but must not manufacture a command.
+        let previous = session.last_command().unwrap();
+        let revision = session.intelligence().revision;
+        session.send(b"\r").unwrap();
+        wait_for(&mut session, &receiver, "empty input prompt", |session| {
+            session.signal_matches(|state| state.revision > revision) && prompt_ready(session)
+        });
+        assert_eq!(session.last_command().unwrap().id, previous.id);
+
+        let revision = session.intelligence().revision;
+        session.send(b"printf '%s\\n' 'line one\r").unwrap();
+        wait_for(&mut session, &receiver, "continuation prompt", |session| {
+            session
+                .signal_transitions(revision)
+                .transitions
+                .iter()
+                .any(|transition| {
+                    matches!(&transition.kind, SignalTransitionKind::Shell(shell)
+                    if shell.phase == ShellPhase::PromptStart
+                    && shell.prompt_kind == Some(ShellPromptKind::Continuation))
+                })
+        });
+        assert_eq!(session.last_command().unwrap().id, previous.id);
+        run_command(&mut session, &receiver, "line two'\r", 0);
+    }
     run_command(
         &mut session,
         &receiver,
@@ -194,14 +244,25 @@ fn shell_integration_child() {
         "command completion must not end the shell"
     );
 
-    session.send(b"exit 0\r").unwrap();
+    session.send(b"exit 19\r").unwrap();
     wait_for(
         &mut session,
         &receiver,
         "shell exit and output drain",
         |session| session.termination().is_some() && session.output_drained(),
     );
-    assert_eq!(session.info().exit_code, Some(0));
+    assert_eq!(session.info().exit_code, Some(19));
+    if engine_shell {
+        assert_eq!(
+            session.last_completed_command().unwrap().exit_code,
+            Some(19)
+        );
+        assert!(session.intelligence().contexts.is_empty());
+        assert_eq!(
+            session.intelligence().context_exit.unwrap().status,
+            Some(19)
+        );
+    }
 }
 
 fn prompt_ready(session: &Session) -> bool {
@@ -222,13 +283,29 @@ fn cwd_is(session: &Session, expected: &Path) -> bool {
                 .strip_prefix("file://")
                 .and_then(|uri| uri.find('/').map(|slash| &uri[slash..]))
                 .unwrap_or(&cwd.text);
-            Path::new(path) == expected
+            decode_uri_path(path).is_some_and(|path| path == expected.as_os_str().as_bytes())
         })
     })
 }
 
+fn decode_uri_path(path: &str) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.as_bytes().iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            decoded.push((high * 16 + low) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Some(decoded)
+}
+
 fn run_command(session: &mut Session, receiver: &mpsc::Receiver<()>, command: &str, status: i32) {
     let previous = session.last_command().map(|record| record.id);
+    let revision = session.intelligence().revision;
     session.send(command.as_bytes()).unwrap();
     wait_for(session, receiver, command.trim(), |session| {
         session.last_command().is_some_and(|record| {
@@ -240,6 +317,40 @@ fn run_command(session: &mut Session, receiver: &mpsc::Receiver<()>, command: &s
     assert!(record.started_at.is_some(), "missing OSC 133 output start");
     assert!(record.ended_at.is_some(), "missing OSC 133 completion");
     assert_eq!(record.exit_code, Some(status), "{command:?}");
+    let state = session.intelligence();
+    assert_eq!(
+        state.contexts.len(),
+        1,
+        "command scope must close at the next prompt after {command:?}: {:?}, last exit {:?}",
+        state.contexts,
+        state.context_exit
+    );
+    // A shell may immediately refresh its context after ending the command.
+    // Inspect the explicit end report rather than assuming it is the last update.
+    let transitions = session.signal_transitions(revision);
+    let mut exits = transitions.transitions.iter().filter_map(|transition| {
+        if let SignalTransitionKind::Context { exit, .. } = &transition.kind {
+            exit.as_ref()
+        } else {
+            None
+        }
+    });
+    let end = exits
+        .next()
+        .expect("command scope ended without an exit report");
+    assert!(exits.next().is_none(), "duplicate command scope");
+    assert!(
+        end.status == Some(status as u8)
+            || (status == 0
+                && end.status.is_none()
+                && end.reason == Some(ContextExitReason::Success)),
+        "unexpected context exit {end:?} for {command:?}"
+    );
+    assert!(session.active_command().is_none());
+    assert_eq!(session.last_completed_command(), Some(record));
+    if status != 0 {
+        assert_eq!(session.last_failure(), Some(record));
+    }
 }
 
 fn wait_for(

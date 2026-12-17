@@ -356,3 +356,17 @@ fn small_append_with_backlog() {
         assert_eq!(input.shared.queue.lock().unwrap().len(), backlog as u64);
     }
 }
+
+#[test]
+fn closed_input_discards_automatic_reports_but_rejects_explicit_input() {
+    use crate::transport::Outbound;
+    use std::sync::atomic::AtomicI32;
+    let (input, consumer) = channel().unwrap();
+    let outbound = Outbound::Owned(input, Arc::new(AtomicI32::new(-1)));
+    consumer.close();
+    assert!(!outbound.report(b"\x1b[1;1R").unwrap());
+    assert_eq!(
+        outbound.submit(b"explicit").unwrap_err().kind(),
+        crate::ErrorKind::Io(io::ErrorKind::BrokenPipe),
+    );
+}

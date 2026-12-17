@@ -11,7 +11,7 @@ Do not replace the inventory without reviewing new versions and terms.
 
 Exceptions and distribution requirements
 
-The engine supplies its own MIT OR Apache-2.0 Bash and Zsh scripts.
+The engine supplies its own MIT OR Apache-2.0 Bash, Zsh and Fish context hooks.
 Ghostty's Fish integration and terminfo retain their MIT attribution.
 Keep resources/ghostty/NOTICE.txt and the included Ghostty license with them.
 

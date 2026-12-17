@@ -243,7 +243,8 @@ fn selected_peer(conn: &Connection) -> Result<SocketAddr> {
     }
 }
 
-fn is_tailnet(ip: IpAddr) -> bool {
+/// Recognize a tailnet address range, not proof of identity or authorization.
+pub fn is_tailnet(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let octets = ip.octets();

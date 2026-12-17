@@ -54,8 +54,10 @@ impl Runtime {
         // even if the owner revokes and immediately re-enrolls this peer.
         let end = self.server.grant_end(recipient)?;
         let mut membership = self.server.membership();
+        let mut published = self.server.published();
         loop {
             membership.borrow_and_update();
+            published.borrow_and_update();
             let (mut entry, grant) = self.directory_entry(recipient).await?;
             // The local app filter can narrow but cannot expand the peer's grant.
             if let Some(scope) = wait.scope {
@@ -70,6 +72,7 @@ impl Runtime {
                 _ = end.cancelled() => return Ok(()),
                 _ = crate::server::wait_expiry(grant.expires) => return Ok(()),
                 result = membership.changed() => if result.is_err() { return Ok(()); },
+                result = published.changed() => if result.is_err() { return Ok(()); },
             }
         }
     }

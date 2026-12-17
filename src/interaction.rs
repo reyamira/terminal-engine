@@ -25,6 +25,7 @@ mod target;
 mod tests;
 
 use crate::{Error, GestureInput, Result, Session, SessionId, View};
+use crate::{KeyAction, KeyInput, PhysicalKey};
 pub use events::*;
 use std::time::{Duration, Instant};
 pub use target::InteractionTarget;
@@ -62,6 +63,9 @@ pub struct InteractionController {
     autoscroll_interval: Duration,
     search: String,
     paste: Option<PendingPaste>,
+    held_keys: Vec<KeyInput>,
+    scroll_remainder: (f64, f64),
+    scroll_route: Option<(u8, u32)>,
 }
 
 impl InteractionController {
@@ -87,6 +91,9 @@ impl InteractionController {
             autoscroll_interval: Duration::from_millis(40),
             search: String::new(),
             paste: None,
+            held_keys: Vec::new(),
+            scroll_remainder: (0.0, 0.0),
+            scroll_route: None,
         }
     }
 
@@ -112,8 +119,7 @@ impl InteractionController {
             || ownership == InputOwnership::ReadOnly
             || !target.is_interaction_owner(self.token_namespace)
         {
-            self.focused = false;
-            self.cancel(&mut target)?;
+            self.lose_focus(&mut target)?;
         }
         if ownership == InputOwnership::Owned {
             target
@@ -172,8 +178,7 @@ impl InteractionController {
         self.check(&target)?;
         let owned = !self.binding.1 && authorize(target.source());
         if !owned || !target.is_interaction_owner(self.token_namespace) {
-            self.focused = false;
-            self.cancel(&mut target)?;
+            self.lose_focus(&mut target)?;
         }
         if owned {
             target
@@ -210,15 +215,13 @@ impl InteractionController {
                 .is_ok_and(|id| id == target.source());
         if !authorized {
             if self.lease_identity == Some(*lease) {
-                self.focused = false;
-                self.cancel(&mut target)?;
+                self.lose_focus(&mut target)?;
                 self.lease_identity = None;
             }
             return Ok(InteractionEffect::Ignored(IgnoreReason::ReadOnly));
         }
         if self.lease_identity != Some(*lease) {
-            self.focused = false;
-            self.cancel(&mut target)?;
+            self.lose_focus(&mut target)?;
             self.lease_identity = Some(*lease);
         }
         self.handle_authorized(target, event, now, |_| true)
@@ -232,8 +235,7 @@ impl InteractionController {
     ) -> Result<InteractionEffect> {
         self.check(&target)?;
         if self.focused && !self.binding.1 && !target.is_interaction_owner(self.token_namespace) {
-            self.focused = false;
-            self.cancel(&mut target)?;
+            self.lose_focus(&mut target)?;
         }
         use InteractionEffect as Effect;
         use InteractionEvent as Event;
@@ -242,7 +244,32 @@ impl InteractionController {
                 if let Some(reason) = self.input_denial(&target) {
                     return Ok(Effect::Ignored(reason));
                 }
+                let release = KeyInput {
+                    action: KeyAction::Release,
+                    physical_key: input.physical_key,
+                    modifiers: input.modifiers,
+                    consumed_modifiers: input.consumed_modifiers,
+                    unshifted_codepoint: input.unshifted_codepoint,
+                    text: String::new(),
+                    composing: false,
+                };
+                let released = matches!(input.action, KeyAction::Release);
+                let composing = input.composing;
                 self.input_session(&mut target)?.keyboard(input)?;
+                if released {
+                    self.held_keys
+                        .retain(|key| key.physical_key != release.physical_key);
+                } else if !composing && release.physical_key != PhysicalKey::Unidentified {
+                    if let Some(held) = self
+                        .held_keys
+                        .iter_mut()
+                        .find(|key| key.physical_key == release.physical_key)
+                    {
+                        *held = release;
+                    } else {
+                        self.held_keys.push(release);
+                    }
+                }
                 Ok(Effect::InputSent)
             }
             Event::CommitText(text) => {
@@ -250,6 +277,7 @@ impl InteractionController {
                     return Ok(Effect::Ignored(reason));
                 }
                 self.input_session(&mut target)?.commit_text(&text)?;
+                self.composing = false;
                 Ok(Effect::InputSent)
             }
             Event::Preedit(text) => {
@@ -282,6 +310,7 @@ impl InteractionController {
             }
             Event::Pointer(pointer) => self.pointer_event(&mut target, pointer, now),
             Event::Scroll(scroll) => self.scroll_event(&mut target, scroll),
+            Event::ScrollAxes(scroll) => self.scroll_axes_event(&mut target, scroll),
             Event::Search(query) => {
                 let result = target.search(&query, None)?;
                 self.search = query;
@@ -406,30 +435,86 @@ impl InteractionController {
     fn cancel_drag(&mut self, target: &mut InteractionTarget<'_>) -> Result<()> {
         self.autoscroll_due = None;
         self.normalize_pointer = true;
-        if matches!(self.capture.take(), Some(Capture::Selection))
-            && target.is_gesture_owner(self.token_namespace)
-        {
-            if let Some(pointer) = self.pointer {
-                target.gesture(
-                    self.token_namespace,
-                    Self::gesture_input(pointer, "release"),
-                )?;
+        let capture = self.capture.take();
+        let pointer = self.pointer.take();
+        if let Some(pointer) = pointer {
+            match capture {
+                Some(Capture::Selection) if target.is_gesture_owner(self.token_namespace) => {
+                    target.gesture(
+                        self.token_namespace,
+                        Self::gesture_input(pointer, "release"),
+                    )?;
+                }
+                Some(Capture::Application(bits))
+                    if target.is_interaction_owner(self.token_namespace) =>
+                {
+                    let session = target.writer().unwrap();
+                    let size = session.info();
+                    let buttons = [
+                        MouseButton::Left,
+                        MouseButton::Middle,
+                        MouseButton::Right,
+                        MouseButton::Eight,
+                        MouseButton::Nine,
+                    ];
+                    session.mouse_batch(
+                        buttons
+                            .into_iter()
+                            .filter(|button| bits & pointer::button_bit(*button) != 0)
+                            .map(|button| crate::MouseInput {
+                                action: "release".into(),
+                                button: button.name().into(),
+                                column: pointer.column.clamp(0, size.columns as i32 - 1) as u32,
+                                row: pointer.row.clamp(0, size.rows as i32 - 1) as u32,
+                                column_fraction: pointer.column_fraction,
+                                row_fraction: pointer.row_fraction,
+                                modifiers: pointer.modifiers,
+                            }),
+                    )?;
+                }
+                _ => {}
             }
         }
-        self.pointer = None;
         Ok(())
     }
 
     fn cancel(&mut self, target: &mut InteractionTarget<'_>) -> Result<()> {
         self.paste = None;
-        self.cancel_drag(target)?;
-        if self.composing {
-            if let Some(session) = target.writer() {
-                session.clear_interaction_preedit(self.token_namespace)?;
-            }
+        self.scroll_remainder = (0.0, 0.0);
+        self.scroll_route = None;
+        // A stale controller must never release a newer owner's keys.
+        let keys =
+            if target.is_interaction_owner(self.token_namespace) && !self.held_keys.is_empty() {
+                target
+                    .writer()
+                    .unwrap()
+                    .keyboard_batch(self.held_keys.drain(..))
+            } else {
+                self.held_keys.clear();
+                Ok(())
+            };
+        let drag = self.cancel_drag(target);
+        let preedit = if self.composing {
             self.composing = false;
-        }
-        Ok(())
+            target.writer().map_or(Ok(()), |session| {
+                session.clear_interaction_preedit(self.token_namespace)
+            })
+        } else {
+            Ok(())
+        };
+        keys.and(drag).and(preedit)
+    }
+
+    fn lose_focus(&mut self, target: &mut InteractionTarget<'_>) -> Result<()> {
+        let report = self.focused && target.is_interaction_owner(self.token_namespace);
+        self.focused = false;
+        let cancelled = self.cancel(target);
+        let focus = if report {
+            target.writer().unwrap().focus(false)
+        } else {
+            Ok(())
+        };
+        cancelled.and(focus)
     }
 
     fn gesture_input(pointer: PointerEvent, action: &str) -> GestureInput {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{KeyAction, KeyInput, MouseInput, PhysicalKey, ScrollNavigation};
+use crate::{MouseInput, ScrollNavigation};
 
 impl InteractionController {
     pub(super) fn pointer_event(
@@ -43,6 +43,11 @@ impl InteractionController {
             };
             if old_buttons == 0 && matches!(event.action, PointerAction::Release(_)) {
                 return Ok(InteractionEffect::Ignored(IgnoreReason::NoCapture));
+            }
+            if let PointerAction::Release(button) = event.action {
+                if old_buttons & button_bit(button) == 0 {
+                    return Ok(InteractionEffect::Ignored(IgnoreReason::NoCapture));
+                }
             }
             let (action, button, buttons) = match event.action {
                 PointerAction::Press(button) => {
@@ -148,69 +153,138 @@ impl InteractionController {
         target: &mut InteractionTarget<'_>,
         event: ScrollEvent,
     ) -> Result<InteractionEffect> {
+        self.scroll_axes_event(
+            target,
+            ScrollAxesEvent {
+                horizontal: 0.0,
+                vertical: f64::from(event.delta),
+                column: event.column,
+                row: event.row,
+                modifiers: event.modifiers,
+                force_local: event.force_local,
+            },
+        )
+    }
+
+    pub(super) fn scroll_axes_event(
+        &mut self,
+        target: &mut InteractionTarget<'_>,
+        event: ScrollAxesEvent,
+    ) -> Result<InteractionEffect> {
         if event.modifiers & !15 != 0 {
             return Err(Error::invalid("unsupported scroll modifiers"));
         }
-        if event.delta.unsigned_abs() > 256 {
+        if !event.horizontal.is_finite()
+            || !event.vertical.is_finite()
+            || event.horizontal.abs() > 256.0
+            || event.vertical.abs() > 256.0
+        {
             return Err(Error::invalid(
-                "scroll delta exceeds 256 rows; split host events",
+                "scroll axes must be finite and at most 256 cells",
             ));
         }
-        if event.delta == 0 {
+        if event.horizontal == 0.0 && event.vertical == 0.0 {
             return Ok(InteractionEffect::None);
         }
-        if !event.force_local && self.input_denial(target).is_none() {
+        let route = if !event.force_local && self.input_denial(target).is_none() {
             let session = target.writer().unwrap();
             let modes = session.input_modes()?;
-            if session.is_alive() && modes.mouse_tracking {
-                session.claim_interaction(self.token_namespace)?;
-                let button = if event.delta < 0 {
-                    "wheel_up"
-                } else {
-                    "wheel_down"
-                };
-                session.mouse_batch((0..event.delta.unsigned_abs()).map(|_| MouseInput {
-                    action: "press".into(),
-                    button: button.into(),
-                    column: event.column,
-                    row: event.row,
-                    column_fraction: 0.5,
-                    row_fraction: 0.5,
-                    modifiers: event.modifiers,
-                }))?;
-                return Ok(InteractionEffect::InputSent);
+            if !session.is_alive() {
+                0
+            } else if modes.mouse_tracking {
+                1
+            } else if modes.alternate_screen && modes.alternate_scroll {
+                2
+            } else {
+                0
             }
-            if session.is_alive() && modes.alternate_screen && modes.alternate_scroll {
-                session.claim_interaction(self.token_namespace)?;
-                let physical_key = if event.delta < 0 {
-                    PhysicalKey::ArrowUp
-                } else {
-                    PhysicalKey::ArrowDown
-                };
-                session.keyboard_batch((0..event.delta.unsigned_abs()).map(|_| KeyInput {
-                    action: KeyAction::Press,
-                    physical_key,
-                    modifiers: event.modifiers,
-                    consumed_modifiers: 0,
-                    unshifted_codepoint: None,
-                    text: String::new(),
-                    composing: false,
-                }))?;
-                return Ok(InteractionEffect::InputSent);
+        } else {
+            0
+        };
+        if route != 0 {
+            // Reject bad geometry before changing accumulated fractions.
+            let size = target.writer().unwrap().info();
+            if event.column >= size.columns || event.row >= size.rows {
+                return Err(Error::invalid("scroll position lies outside the terminal"));
             }
         }
-        target.scroll(ScrollNavigation::Delta {
-            delta: i64::from(event.delta),
-        })?;
-        Ok(InteractionEffect::Scrolled)
+        let context = (route, event.modifiers);
+        if self.scroll_route != Some(context) {
+            self.scroll_remainder = (0.0, 0.0);
+            self.scroll_route = Some(context);
+        }
+        let horizontal = self.scroll_remainder.0 + event.horizontal;
+        let vertical = self.scroll_remainder.1 + event.vertical;
+        let x = horizontal.trunc() as i32;
+        let y = vertical.trunc() as i32;
+        if x == 0 && y == 0 {
+            self.scroll_remainder = (horizontal, vertical);
+            return Ok(InteractionEffect::None);
+        }
+        let result = match route {
+            1 => {
+                let session = self.input_session(target)?;
+                let inputs = [
+                    (x, "wheel_left", "wheel_right"),
+                    (y, "wheel_up", "wheel_down"),
+                ]
+                .into_iter()
+                .flat_map(|(delta, negative, positive)| {
+                    (0..delta.unsigned_abs()).map(move |_| MouseInput {
+                        action: "press".into(),
+                        button: if delta < 0 { negative } else { positive }.into(),
+                        column: event.column,
+                        row: event.row,
+                        column_fraction: 0.5,
+                        row_fraction: 0.5,
+                        modifiers: event.modifiers,
+                    })
+                });
+                session.mouse_batch(inputs)?;
+                InteractionEffect::InputSent
+            }
+            2 => {
+                let session = self.input_session(target)?;
+                let inputs = [
+                    (x, PhysicalKey::ArrowLeft, PhysicalKey::ArrowRight),
+                    (y, PhysicalKey::ArrowUp, PhysicalKey::ArrowDown),
+                ]
+                .into_iter()
+                .flat_map(|(delta, negative, positive)| {
+                    (0..delta.unsigned_abs()).map(move |_| KeyInput {
+                        action: KeyAction::Press,
+                        physical_key: if delta < 0 { negative } else { positive },
+                        modifiers: event.modifiers,
+                        consumed_modifiers: 0,
+                        unshifted_codepoint: None,
+                        text: String::new(),
+                        composing: false,
+                    })
+                });
+                session.keyboard_batch(inputs)?;
+                InteractionEffect::InputSent
+            }
+            _ if y != 0 => {
+                target.scroll(ScrollNavigation::Delta {
+                    delta: i64::from(y),
+                })?;
+                InteractionEffect::Scrolled
+            }
+            // The terminal viewport has no horizontal scroll position.
+            _ => InteractionEffect::None,
+        };
+        self.scroll_remainder = (horizontal - f64::from(x), vertical - f64::from(y));
+        Ok(result)
     }
 }
 
-fn button_bit(button: MouseButton) -> u8 {
+pub(super) fn button_bit(button: MouseButton) -> u8 {
     match button {
         MouseButton::Left => 1,
         MouseButton::Middle => 2,
         MouseButton::Right => 4,
+        MouseButton::Eight => 8,
+        MouseButton::Nine => 16,
     }
 }
 fn pressed_button(bits: u8) -> &'static str {
@@ -220,6 +294,10 @@ fn pressed_button(bits: u8) -> &'static str {
         "middle"
     } else if bits & 4 != 0 {
         "right"
+    } else if bits & 8 != 0 {
+        "button_8"
+    } else if bits & 16 != 0 {
+        "button_9"
     } else {
         "none"
     }

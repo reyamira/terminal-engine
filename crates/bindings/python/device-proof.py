@@ -8,6 +8,7 @@ import selectors
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import terminal_engine_bindings as te
@@ -155,6 +156,108 @@ def proof(binary):
             assert (resized.columns, resized.rows) == (92, 30)
             client.release(first)
             denied(lambda: client.input(first, te.remote_input_id(), b"released\n"))
+
+            # Immutable targets share per-session lease evidence, not another session's replica.
+            target = client.target(first)
+            same_target = client.target(first)
+            other_target = client.target(second)
+            assert target.lease() == te.DeviceLeaseState.UNCLAIMED
+            denied(lambda: target.key(te.remote_input_id(), typed_key("no-claim")))
+            target.claim()
+            assert same_target.lease() == te.DeviceLeaseState.HELD
+            target_id = te.remote_input_id()
+            target.key(target_id, typed_key("target-only"))
+            target.key(te.remote_input_id(), typed_key(physical_key=te.PhysicalKey.ENTER))
+            observed = target.sync()
+            deadline = time.monotonic() + 4
+            while "target-only" not in observed.observation.text:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, "missing target output"
+                observed = target.watch(max(1, int(remaining * 1000)))
+            assert isinstance(target.receipt(target_id), te.RemoteInputStatus.ACCEPTED)
+            assert "target-only" not in other_target.sync().observation.text
+            # Both PTY echo and cat output must arrive before testing an idle watch.
+            deadline = time.monotonic() + 4
+            while observed.observation.text.count("target-only") < 2:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, "missing complete target output"
+                observed = target.watch(max(1, int(remaining * 1000)))
+
+            entered = threading.Event()
+            watched = []
+            watch_errors = []
+
+            def watch_target():
+                entered.set()
+                try:
+                    watched.append(target.watch(10000))
+                except BaseException as error:
+                    watch_errors.append(error)
+
+            waiter = threading.Thread(target=watch_target)
+            waiter.start()
+            assert entered.wait(1)
+            client.hosts()  # Independent owner/network barrier; no timed discovery.
+            writes = []
+
+            def write_during_watch():
+                try:
+                    target.input(te.remote_input_id(), b"during-watch\n")
+                except BaseException as error:
+                    writes.append(error)
+
+            writer = threading.Thread(target=write_during_watch)
+            writer.start()
+            writer.join(2)
+            assert not writer.is_alive(), "idle watch blocked input"
+            assert not writes, writes
+            waiter.join(2)
+            assert not waiter.is_alive() and not watch_errors, watch_errors
+            assert watched, "watch did not receive the written output"
+            observed = target.sync()
+            deadline = time.monotonic() + 4
+            while observed.observation.text.count("during-watch") < 2:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, "missing complete concurrent output"
+                observed = target.watch(max(1, int(remaining * 1000)))
+
+            # Release and close must also remain available during an idle watch.
+            entered.clear()
+            watch_errors.clear()
+            waiter = threading.Thread(target=watch_target)
+            waiter.start()
+            assert entered.wait(1)
+            client.hosts()
+            close_errors = []
+
+            def close_during_watch():
+                try:
+                    target.release()
+                    target.close()
+                except BaseException as error:
+                    close_errors.append(error)
+
+            closer = threading.Thread(target=close_during_watch)
+            closer.start()
+            closer.join(2)
+            assert not closer.is_alive(), "idle watch blocked release or close"
+            assert not close_errors, close_errors
+            waiter.join(2)
+            assert not waiter.is_alive(), "close did not cancel the idle watch"
+            assert len(watch_errors) == 1 and isinstance(watch_errors[0], te.RemoteError.Closed), watch_errors
+            denied(lambda: same_target.input(te.remote_input_id(), b"closed-target\n"))
+            denied(same_target.claim)
+            denied(same_target.sync)
+            fresh_target = client.target(first)
+            assert fresh_target.lease() == te.DeviceLeaseState.UNCLAIMED
+            fresh_target.claim()
+            target.close()  # An old handle cannot release the new binding's lease.
+            assert fresh_target.lease() == te.DeviceLeaseState.HELD
+            fresh_target.key(te.remote_input_id(), typed_key("fresh-target"))
+            fresh_target.close()
+            denied(same_target.claim)
+            assert other_target.sync().cursor.session_id == second.session_id
+            other_target.close()
 
             reader = te.DeviceClient.connect(endpoint, te.DeviceAppKey.generate())
             clients.append(reader)

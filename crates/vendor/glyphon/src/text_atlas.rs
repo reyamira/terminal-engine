@@ -333,8 +333,7 @@ impl TextAtlas {
 
     /// Texture payload bytes, excluding backend allocation and cache metadata.
     pub fn allocation_bytes(&self) -> u64 {
-        u64::from(self.mask_atlas.size).pow(2)
-            + u64::from(self.color_atlas.size).pow(2) * 4
+        u64::from(self.mask_atlas.size).pow(2) + u64::from(self.color_atlas.size).pow(2) * 4
     }
 
     pub fn trim(&mut self) {

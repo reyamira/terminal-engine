@@ -1,7 +1,7 @@
 //! Validated native font and renderer appearance settings.
 
-use std::ffi::CString;
 use super::{Result, ffi::NativeAppearance};
+use std::ffi::CString;
 
 /// Native font discovery and rasterization settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,15 +16,34 @@ pub struct GpuFontOptions {
     pub dpi_y: u32,
 }
 impl Default for GpuFontOptions {
-    fn default() -> Self { Self { family: "monospace".into(), points: 12.0, dpi_x: 96, dpi_y: 96 } }
+    fn default() -> Self {
+        Self {
+            family: "monospace".into(),
+            points: 12.0,
+            dpi_x: 96,
+            dpi_y: 96,
+        }
+    }
 }
 impl GpuFontOptions {
     pub(super) fn validate(&self) -> Result<CString> {
-        if !self.points.is_finite() || self.points <= 0.0 { return Err("font points must be finite and positive".into()); }
-        if self.dpi_x == 0 || self.dpi_y == 0 { return Err("font DPI must be positive".into()); }
-        if u16::try_from(self.dpi_x).is_err() || u16::try_from(self.dpi_y).is_err() { return Err("font DPI exceeds the native u16 representation".into()); }
-        if self.dpi_x != self.dpi_y { return Err("the native font backend requires equal horizontal and vertical DPI".into()); }
-        if self.family.is_empty() { return Err("font family must not be empty".into()); }
+        if !self.points.is_finite() || self.points <= 0.0 {
+            return Err("font points must be finite and positive".into());
+        }
+        if self.dpi_x == 0 || self.dpi_y == 0 {
+            return Err("font DPI must be positive".into());
+        }
+        if u16::try_from(self.dpi_x).is_err() || u16::try_from(self.dpi_y).is_err() {
+            return Err("font DPI exceeds the native u16 representation".into());
+        }
+        if self.dpi_x != self.dpi_y {
+            return Err(
+                "the native font backend requires equal horizontal and vertical DPI".into(),
+            );
+        }
+        if self.family.is_empty() {
+            return Err("font family must not be empty".into());
+        }
         CString::new(self.family.as_str()).map_err(|_| "font family contains NUL".into())
     }
 }
@@ -41,8 +60,12 @@ pub enum GpuColor {
 impl GpuColor {
     fn encode(value: Option<Self>) -> u32 {
         match value {
-            None => 0, Some(Self::CellForeground) => 1, Some(Self::CellBackground) => 2,
-            Some(Self::Rgb(r, g, b)) => 0x0100_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+            None => 0,
+            Some(Self::CellForeground) => 1,
+            Some(Self::CellBackground) => 2,
+            Some(Self::Rgb(r, g, b)) => {
+                0x0100_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+            }
         }
     }
 }
@@ -73,22 +96,43 @@ pub struct GpuAppearance {
 }
 impl Default for GpuAppearance {
     fn default() -> Self {
-        Self { background_opacity: 1.0, background_opacity_cells: false, cursor_opacity: 1.0, minimum_contrast: 1.0,
-            selection_foreground: None, selection_background: None, search_foreground: None, search_background: None,
-            search_selected_foreground: None, search_selected_background: None }
+        Self {
+            background_opacity: 1.0,
+            background_opacity_cells: false,
+            cursor_opacity: 1.0,
+            minimum_contrast: 1.0,
+            selection_foreground: None,
+            selection_background: None,
+            search_foreground: None,
+            search_background: None,
+            search_selected_foreground: None,
+            search_selected_background: None,
+        }
     }
 }
 impl GpuAppearance {
     pub(super) fn native(&self) -> Result<NativeAppearance> {
-        if !self.background_opacity.is_finite() || !(0.0..=1.0).contains(&self.background_opacity)
-            || !self.cursor_opacity.is_finite() || !(0.0..=1.0).contains(&self.cursor_opacity) {
+        if !self.background_opacity.is_finite()
+            || !(0.0..=1.0).contains(&self.background_opacity)
+            || !self.cursor_opacity.is_finite()
+            || !(0.0..=1.0).contains(&self.cursor_opacity)
+        {
             return Err("renderer opacity must be finite and within 0..=1".into());
         }
-        if !self.minimum_contrast.is_finite() || !(1.0..=21.0).contains(&self.minimum_contrast) { return Err("minimum contrast must be finite and within 1..=21".into()); }
-        Ok(NativeAppearance { background_opacity: self.background_opacity, cursor_opacity: self.cursor_opacity,
-            minimum_contrast: self.minimum_contrast, background_opacity_cells: u32::from(self.background_opacity_cells),
-            selection_foreground: GpuColor::encode(self.selection_foreground), selection_background: GpuColor::encode(self.selection_background),
-            search_foreground: GpuColor::encode(self.search_foreground), search_background: GpuColor::encode(self.search_background),
-            search_selected_foreground: GpuColor::encode(self.search_selected_foreground), search_selected_background: GpuColor::encode(self.search_selected_background) })
+        if !self.minimum_contrast.is_finite() || !(1.0..=21.0).contains(&self.minimum_contrast) {
+            return Err("minimum contrast must be finite and within 1..=21".into());
+        }
+        Ok(NativeAppearance {
+            background_opacity: self.background_opacity,
+            cursor_opacity: self.cursor_opacity,
+            minimum_contrast: self.minimum_contrast,
+            background_opacity_cells: u32::from(self.background_opacity_cells),
+            selection_foreground: GpuColor::encode(self.selection_foreground),
+            selection_background: GpuColor::encode(self.selection_background),
+            search_foreground: GpuColor::encode(self.search_foreground),
+            search_background: GpuColor::encode(self.search_background),
+            search_selected_foreground: GpuColor::encode(self.search_selected_foreground),
+            search_selected_background: GpuColor::encode(self.search_selected_background),
+        })
     }
 }

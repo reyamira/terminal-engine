@@ -104,8 +104,11 @@ impl Ui {
         self.line("  deny ENDPOINT_ID        Remove a pending request")?;
         self.line("  grant device ID         Set a device name, permissions, scope, and expiry")?;
         self.line("  grant app ID            Set an app name, permissions, scope, and expiry")?;
+        self.line(
+            "  grant publisher ID      Authorize a dedicated local app key to publish sessions",
+        )?;
         self.line("  revoke device ID        Remove device authorization")?;
-        self.line("  revoke app ID           Remove app authorization")?;
+        self.line("  revoke app ID           Remove app or publisher authorization")?;
         self.line("  disconnect UUID         Close one active connection")?;
         self.heading("HOSTS AND ADVANCED CONTROL")?;
         self.line("  remember                Save a host address; this grants no access")?;
@@ -131,7 +134,15 @@ impl Ui {
         match view {
             View::Status => self.status(value),
             View::Devices => self.identities("APPROVED DEVICES", value.get("devices")),
-            View::Apps => self.identities("APPROVED APPS", value.get("apps")),
+            View::Apps => {
+                self.identities("APPROVED APPS", value.get("apps"))?;
+                self.identities("SESSION PUBLISHERS", value.get("publishers"))?;
+                if let Some(active) = value.get("publications").filter(|v| count(Some(v)) != 0) {
+                    self.heading("PUBLISHED SESSION IDS BY APP")?;
+                    self.json(active)?;
+                }
+                Ok(())
+            }
             View::Pending => {
                 self.identities("PENDING APPROVAL", value.get("pending"))?;
                 self.line("Inspect the full identity and grant before using approve ID or deny ID.")
@@ -203,9 +214,10 @@ impl Ui {
         self.heading("OVERVIEW")?;
         self.line(&format!("  Endpoint  {}", text(value.get("id"))))?;
         self.line(&format!(
-            "  Approved  {} device(s) / {} app(s)",
+            "  Approved  {} device(s) / {} app(s) / {} publisher(s)",
             count(value.get("devices")),
-            count(value.get("apps"))
+            count(value.get("apps")),
+            count(value.get("publishers"))
         ))?;
         self.line(&format!(
             "  Activity  {} connection(s) / {} saved host(s)",

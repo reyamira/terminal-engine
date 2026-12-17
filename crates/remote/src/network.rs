@@ -14,7 +14,9 @@ use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 use crate::{Error, MAX_FRAME, Result};
 
-const ALPN: &[u8] = b"terminal-engine/remote/1";
+/// Checkpoint continuations include versioned shell state in protocol 2.
+/// Reject incompatible readers during negotiation, before opening a writer lease.
+pub const ALPN: &[u8] = b"terminal-engine/remote/2";
 const REQUEST_FRAME: usize = 128 * 1024;
 const BIND_DEADLINE: Duration = Duration::from_secs(3);
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);

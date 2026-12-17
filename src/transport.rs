@@ -220,6 +220,13 @@ impl Outbound {
             return Ok(false);
         }
         match self.submit(bytes) {
+            #[cfg(feature = "pty")]
+            Err(error)
+                if error.kind() == crate::ErrorKind::Io(io::ErrorKind::BrokenPipe)
+                    && matches!(self, Self::Owned(input, _) if input.is_closed()) =>
+            {
+                Ok(false)
+            }
             Err(_) if self.exit_code().is_some() => Ok(false),
             result => result.map(|()| true),
         }

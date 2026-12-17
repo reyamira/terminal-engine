@@ -6,6 +6,7 @@ use std::{
     num::NonZeroUsize,
     rc::Rc,
 };
+mod extended;
 
 struct CaptureTransport(Rc<RefCell<Vec<u8>>>);
 impl Write for CaptureTransport {
@@ -986,7 +987,7 @@ fn standalone_transfers_require_each_writer_to_gain_its_own_focus() {
         InteractionEffect::Ignored(IgnoreReason::Unfocused)
     ));
     dispatch(&mut second, &mut session, InteractionEvent::Focus(true));
-    assert_eq!(output.borrow().as_slice(), b"\x1b[I\x1b[I");
+    assert_eq!(output.borrow().as_slice(), b"\x1b[I\x1b[O\x1b[I");
     second
         .handle_authorized(
             InteractionTarget::Session(&mut session),
@@ -1015,7 +1016,10 @@ fn standalone_transfers_require_each_writer_to_gain_its_own_focus() {
             |_| true,
         )
         .unwrap();
-    assert_eq!(output.borrow().as_slice(), b"\x1b[I\x1b[I\x1b[I");
+    assert_eq!(
+        output.borrow().as_slice(),
+        b"\x1b[I\x1b[O\x1b[I\x1b[O\x1b[I"
+    );
 }
 
 #[test]
@@ -1053,7 +1057,7 @@ fn renewed_lease_requires_focus_and_reports_a_fresh_gain() {
             .unwrap(),
         InteractionEffect::Ignored(IgnoreReason::Unfocused)
     ));
-    assert!(output.borrow().is_empty());
+    assert_eq!(output.borrow().as_slice(), b"\x1b[O");
     controller
         .handle_with_lease(
             InteractionTarget::Session(&mut session),
@@ -1063,7 +1067,7 @@ fn renewed_lease_requires_focus_and_reports_a_fresh_gain() {
             &second,
         )
         .unwrap();
-    assert_eq!(output.borrow().as_slice(), b"\x1b[I");
+    assert_eq!(output.borrow().as_slice(), b"\x1b[O\x1b[I");
 }
 
 #[test]

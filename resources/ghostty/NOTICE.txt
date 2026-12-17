@@ -16,7 +16,7 @@ Per-file upstream license statements (paths are relative to this directory):
   terminfo/generate.zig: local generation wrapper; Terminal Engine's MIT OR Apache-2.0 terms.
 
 The Ghostty license is in licenses/GHOSTTY-MIT.txt. Preserve it with the resources.
-The Terminal Engine Bash and Zsh integrations are separate project sources.
+The Terminal Engine Bash, Zsh and Fish execution context hooks are separate project sources.
 
 Upstream license evidence:
   Ghostty MIT: https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/LICENSE

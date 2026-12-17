@@ -1,4 +1,6 @@
-use super::{Event, Intelligence, IntelligenceSource, ProgramIntelligence, display_text};
+use super::{
+    Event, Intelligence, IntelligenceSource, ProgramIntelligence, ProgramState, display_text,
+};
 
 /// Upper bound on current program records, including the root.
 pub const PROGRAM_LIMIT: usize = 256;
@@ -58,7 +60,7 @@ impl Intelligence {
         let Some(id) = program_id(id) else {
             return false;
         };
-        if !app.is_empty() && !valid_name(app) {
+        if progress.is_some_and(|value| value > 100) || (!app.is_empty() && !valid_name(app)) {
             return false;
         }
         let record = ProgramIntelligence {
@@ -79,19 +81,76 @@ impl Intelligence {
             .position(|item| item.id == record.id)
         {
             self.state.programs.remove(index);
+            self.program_contexts.remove(index);
         } else if self.state.programs.len() == PROGRAM_LIMIT {
             self.state.programs.remove(0);
+            self.program_contexts.remove(0);
         }
         self.state.programs.push(record);
+        self.program_contexts
+            .push(self.state.contexts.last().map(|context| context.id.clone()));
         true
     }
 
     pub(super) fn retain_programs(
         &mut self,
-        keep: impl FnMut(&ProgramIntelligence) -> bool,
+        mut keep: impl FnMut(&ProgramIntelligence) -> bool,
     ) -> bool {
-        let before = self.state.programs.len();
-        self.state.programs.retain(keep);
-        before != self.state.programs.len()
+        retain(
+            &mut self.state.programs,
+            &mut self.program_contexts,
+            |record, _| keep(record),
+        )
     }
+
+    pub(super) fn clear_context_programs(&mut self) -> bool {
+        let active = self
+            .state
+            .contexts
+            .last()
+            .map(|context| context.id.as_str());
+        retain(
+            &mut self.state.programs,
+            &mut self.program_contexts,
+            |record, scope| finished(record) || scope != active,
+        )
+    }
+
+    pub(super) fn prune_context_programs(&mut self) -> bool {
+        let contexts = &self.state.contexts;
+        retain(
+            &mut self.state.programs,
+            &mut self.program_contexts,
+            |record, scope| {
+                finished(record)
+                    || scope.is_none_or(|id| contexts.iter().any(|context| context.id == id))
+            },
+        )
+    }
+}
+
+fn finished(record: &ProgramIntelligence) -> bool {
+    matches!(record.state, ProgramState::Done | ProgramState::Error)
+}
+
+fn retain(
+    programs: &mut Vec<ProgramIntelligence>,
+    contexts: &mut Vec<Option<String>>,
+    mut keep: impl FnMut(&ProgramIntelligence, Option<&str>) -> bool,
+) -> bool {
+    debug_assert_eq!(programs.len(), contexts.len());
+    let before = programs.len();
+    let mut index = 0;
+    let mut retained = 0;
+    programs.retain(|record| {
+        let keep = keep(record, contexts[index].as_deref());
+        if keep {
+            contexts.swap(retained, index);
+            retained += 1;
+        }
+        index += 1;
+        keep
+    });
+    contexts.truncate(retained);
+    programs.len() != before
 }

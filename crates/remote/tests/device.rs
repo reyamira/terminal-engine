@@ -497,3 +497,83 @@ async fn owner_can_revoke_an_app_while_its_watches_fill_local_capacity() {
     .await
     .expect("owner must not queue behind application watches");
 }
+
+/// Keep both daemons and the PTY alive across repeated application turnover.
+/// Use a small round count for local acceptance and increase it for an unattended soak.
+#[tokio::test]
+#[ignore = "opt-in device soak"]
+async fn device_soak() {
+    let rounds = std::env::var("TERMINAL_ENGINE_SOAK_ROUNDS")
+        .map(|value| value.parse::<u32>().expect("positive number of rounds"))
+        .unwrap_or(1000);
+    assert!(rounds > 0);
+    let base = tempfile::tempdir().unwrap();
+    let h = base.path().join("host");
+    let d = base.path().join("client");
+    let host = start(&h, host_config()).await;
+    let device = start(&d, Config::default()).await;
+    let token = control(
+        &h,
+        Control::Invite {
+            name: "device".into(),
+            grant: approval("", true).grant,
+            ttl: 90,
+            automatic: true,
+        },
+    )
+    .await
+    .unwrap();
+    let answer = control(
+        &d,
+        Control::Redeem {
+            ticket: token.as_str().unwrap().into(),
+            name: "host".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer["approved"], true);
+    let id = host.id();
+    let observer = app(&d, &device, "observer", false).await;
+    let session = observer.sessions(id).await.unwrap()[0];
+    let mut replica = Replica::new();
+    observer.sync(id, session, &mut replica).await.unwrap();
+    for round in 0..rounds {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let writer = app(&d, &device, "writer", true).await;
+            writer.claim(id, session).await.unwrap();
+            let marker = format!("device-round-{round}.");
+            let key = Uuid::new_v4();
+            let result = writer
+                .input(id, session, key, format!("{marker}\n").into_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(result, InputStatus::Accepted { .. }));
+            while !replica
+                .session()
+                .unwrap()
+                .read("screen", "plain")
+                .unwrap()
+                .contains(&marker)
+            {
+                observer.watch(id, session, &mut replica).await.unwrap();
+            }
+            assert!(matches!(
+                writer.receipt(id, session, key).await.unwrap(),
+                InputStatus::Accepted { .. }
+            ));
+            control(&d, Control::RevokeApp { id: writer.id() })
+                .await
+                .unwrap();
+            assert!(writer.claim(id, session).await.is_err());
+            writer.close().await;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("device soak stalled at round {round}"));
+    }
+    let state = control(&d, Control::Status).await.unwrap();
+    assert_eq!(state["apps"].as_object().unwrap().len(), 1);
+    observer.close().await;
+    device.shutdown().await.unwrap();
+    host.shutdown().await.unwrap();
+}

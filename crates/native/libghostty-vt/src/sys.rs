@@ -24,7 +24,11 @@ pub(crate) static GATE: Gate = Gate(AtomicU8::new(Gate::OPEN));
 pub fn ensure_png_decoder() -> Result<()> {
     static DECODER: RustPngDecoder = RustPngDecoder::new();
     static SETUP: std::sync::LazyLock<Result<()>> = std::sync::LazyLock::new(|| {
-        if PNG_DECODER.get().is_some() { Ok(()) } else { PNG_DECODER.install(&DECODER) }
+        if PNG_DECODER.get().is_some() {
+            Ok(())
+        } else {
+            PNG_DECODER.install(&DECODER)
+        }
     });
     *SETUP
 }

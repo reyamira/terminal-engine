@@ -11,8 +11,8 @@ use nix::{
 };
 use patchbay::{Device, Lab, LinkCondition, LinkDirection, Nat, Router, RouterPreset};
 use terminal_engine_remote::{
-    Access, Client, Error, Host, InputStatus, Launch, Lifecycle, Network, Replica, Request,
-    Response, SecretKey, Server, Uuid,
+    Access, CHUNK, Client, Error, Files, Host, InputStatus, Launch, Lifecycle, Network, Replica,
+    Request, Response, SecretKey, Server, Uuid,
 };
 use tokio::time::timeout;
 
@@ -145,11 +145,15 @@ pub async fn prepare() -> Result<Topology> {
 pub async fn run(topology: &Topology, selection: &str) -> Result<()> {
     if selection == "all" || selection == "outage" {
         case(topology, false).await.context("outage and recovery")?;
-        println!("PASS outage: attachment recovered, writer reset, no input replay");
+        println!(
+            "PASS outage: attachment recovered, sibling lease isolated, no input replay, active transfer"
+        );
     }
     if selection == "all" || selection == "migration" {
         case(topology, true).await.context("NAT path migration")?;
-        println!("PASS migration: new subnet and NAT path, same writer, exact PTY input count");
+        println!(
+            "PASS migration: new NAT path, isolated sibling lease, exact PTY input count, active transfer"
+        );
     }
     Ok(())
 }
@@ -157,33 +161,17 @@ pub async fn run(topology: &Topology, selection: &str) -> Result<()> {
 async fn case(topology: &Topology, migrate: bool) -> Result<()> {
     let key = SecretKey::generate();
     let peer = key.public();
+    let shared = tempfile::tempdir()?;
+    let root = shared.path().to_owned();
     let server = topology
         .host
         .spawn(async move |_| {
-            // The shell counts effects, not transport receipts. Raw mode and no
-            // echo prevent the terminal driver from creating false evidence.
-            let mut command = Command::new("/bin/sh");
-            command.args([
-                "-c",
-                "stty raw -echo || exit; count=0; printf 'READY\\r\\n'; \
-                 while IFS= read -r line; do \
-                   case \"$line\" in \
-                     write) count=$((count + 1)); printf 'W=%s\\r\\n' \"$count\" ;; \
-                     report) printf 'REPORT=%s\\r\\n' \"$count\" ;; \
-                     *) printf 'BAD-INPUT\\r\\n' ;; \
-                   esac; \
-                 done",
-            ]);
-            let host = Host::new(vec![Launch {
-                command,
-                options: Default::default(),
-                history: None,
-            }])?;
+            let host = Host::new(vec![launch(), launch()])?;
             Server::bind(
                 Network::direct(SecretKey::generate()),
                 host,
                 [(peer, Access::ALL)].into(),
-                None,
+                Some(Files::new(root, (CHUNK * 3) as u64)?),
             )
             .await
         })?
@@ -199,15 +187,23 @@ async fn case(topology: &Topology, migrate: bool) -> Result<()> {
             .enable_all()
             .build()?
             .block_on(async move {
-                let client = Client::connect(Network::direct(key), addr).await?;
+                let client = Client::connect(Network::direct(key.clone()), addr.clone()).await?;
+                let sibling = Client::connect(Network::direct(key), addr).await?;
                 let result = timeout(CASE_DEADLINE, async {
                     let Response::Sessions(sessions) = client.call(Request::List).await? else {
                         bail!("expected session list")
                     };
-                    ensure!(sessions.len() == 1, "expected one genuine PTY");
+                    ensure!(sessions.len() == 2, "expected two genuine PTYs");
                     let session = sessions[0];
                     client.call(Request::Attach { session }).await?;
                     client.call(Request::Claim).await?;
+                    // A second tab uses the same device key but a separate lease.
+                    sibling
+                        .call(Request::Attach {
+                            session: sessions[1],
+                        })
+                        .await?;
+                    sibling.call(Request::Claim).await?;
                     let mut replica = Replica::new();
                     replica.sync(&client).await?;
                     expect_output(&mut replica, &client, "READY").await?;
@@ -219,6 +215,12 @@ async fn case(topology: &Topology, migrate: bool) -> Result<()> {
                     } else {
                         outage(&client, &device, &mut replica, seed).await?;
                     }
+                    sibling.network_change().await?;
+                    input(&sibling, Uuid::new_v4(), b"write\n").await?;
+                    let mut sibling_replica = Replica::new();
+                    sibling_replica.sync(&sibling).await?;
+                    expect_output(&mut sibling_replica, &sibling, "W=1").await?;
+                    transfer(&client, &mut replica).await?;
                     ensure!(
                         !replica
                             .session()?
@@ -240,6 +242,7 @@ async fn case(topology: &Topology, migrate: bool) -> Result<()> {
                 .context("PTY network scenario deadline")
                 .and_then(|result| result);
                 client.close().await;
+                sibling.close().await;
                 result
             })
     })?;
@@ -369,4 +372,61 @@ async fn expect_output(replica: &mut Replica, client: &Client, expected: &str) -
         );
         replica.watch(client).await?;
     }
+}
+
+fn launch() -> Launch {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "stty raw -echo || exit; count=0; printf 'READY\\r\\n'; \
+         while IFS= read -r line; do \
+           case \"$line\" in \
+             write) count=$((count + 1)); printf 'W=%s\\r\\n' \"$count\" ;; \
+             report) printf 'REPORT=%s\\r\\n' \"$count\" ;; \
+             *) printf 'BAD-INPUT\\r\\n' ;; \
+           esac; \
+         done",
+    ]);
+    Launch {
+        command,
+        options: Default::default(),
+        history: None,
+    }
+}
+
+async fn transfer(client: &Client, replica: &mut Replica) -> Result<()> {
+    let local = tempfile::tempdir()?;
+    let source = local.path().join("source");
+    let destination = local.path().join("download");
+    let payload = (0..CHUNK * 2 + 31)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    fs::write(&source, &payload)?;
+    // These futures share one authenticated QUIC connection. A blocked watch
+    // must not serialize input or either direction of the file transfer.
+    tokio::try_join!(
+        async {
+            client
+                .upload(&source, "payload")
+                .await
+                .map_err(anyhow::Error::from)
+        },
+        input(client, Uuid::new_v4(), b"write\n"),
+        expect_output(replica, client, "W=3"),
+    )?;
+    tokio::try_join!(
+        async {
+            client
+                .download("payload", &destination)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+        input(client, Uuid::new_v4(), b"report\n"),
+        expect_output(replica, client, "REPORT=3"),
+    )?;
+    ensure!(
+        fs::read(destination)? == payload,
+        "network transfer changed bytes"
+    );
+    Ok(())
 }

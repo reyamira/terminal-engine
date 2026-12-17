@@ -9,6 +9,8 @@ use terminal_engine_remote::{
     EndpointAddr, EndpointId, Replica, SecretKey, SessionId, device::DeviceClient as NativeClient,
 };
 use tokio::sync::Mutex;
+mod target;
+pub use target::*;
 
 type Result<T, E = RemoteError> = std::result::Result<T, E>;
 type Replicas = RefCell<HashMap<(EndpointId, SessionId), Rc<Mutex<Replica>>>>;
@@ -119,8 +121,9 @@ pub struct DeviceDirectoryEntry {
 }
 
 struct State {
-    client: NativeClient,
+    client: Arc<NativeClient>,
     replicas: Replicas,
+    targets: RefCell<HashMap<(EndpointId, SessionId), Rc<target::TargetState>>>,
 }
 
 impl State {
@@ -138,7 +141,7 @@ impl State {
 #[derive(uniffi::Object)]
 pub struct DeviceClient {
     id: String,
-    owner: Owner<State>,
+    owner: Arc<Owner<State>>,
 }
 
 #[uniffi::export]
@@ -152,13 +155,17 @@ impl DeviceClient {
             "terminal-device-binding",
             move || async move {
                 Ok(State {
-                    client: NativeClient::new(address, key).await.map_err(remote)?,
+                    client: Arc::new(NativeClient::new(address, key).await.map_err(remote)?),
                     replicas: RefCell::new(HashMap::new()),
+                    targets: RefCell::new(HashMap::new()),
                 })
             },
             |state| async move { state.client.close().await },
         )?;
-        Ok(Arc::new(Self { id, owner }))
+        Ok(Arc::new(Self {
+            id,
+            owner: Arc::new(owner),
+        }))
     }
 
     pub fn id(&self) -> String {
@@ -253,7 +260,7 @@ impl DeviceClient {
     ) -> Result<RemoteInputStatus> {
         let (host, session) = session.native()?;
         let id = input_id.parse().map_err(invalid)?;
-        let event = event.native()?;
+        let event = event.native().map_err(invalid)?;
         self.owner.run(move |state| async move {
             Ok(input_status(
                 state

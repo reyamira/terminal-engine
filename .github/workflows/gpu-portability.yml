@@ -51,7 +51,7 @@ on:
   workflow_dispatch:
     inputs:
       hardware:
-        description: 'Use trusted self-hosted GPU runners for real Metal and DX12 checks'
+        description: 'Run the real Metal probe on a trusted macOS GPU runner'
         type: boolean
         default: false
 
@@ -132,20 +132,12 @@ jobs:
         run: echo 'Compilation job only. See its build result. No GPU hardware was verified.' >> "$GITHUB_STEP_SUMMARY"
 
   hardware:
-    name: ${{ matrix.backend }} / real hardware smoke
-    needs: compile
+    name: metal / real hardware smoke
+    needs: source
     # Never expose trusted runners to pull requests or automatic push jobs.
     if: github.event_name == 'workflow_dispatch' && inputs.hardware
-    runs-on: ${{ fromJSON(matrix.runner) }}
+    runs-on: [self-hosted, macOS, gpu]
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - backend: metal
-            runner: '["self-hosted", "macOS", "gpu"]'
-          - backend: dx12
-            runner: '["self-hosted", "Windows", "gpu"]'
     defaults:
       run:
         shell: bash
@@ -170,7 +162,7 @@ jobs:
             gpu-native-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
       - name: Check real hardware backend
         # The smoke rejects software adapters and checks readback and rebind.
-        run: bash scripts/check-gpu-portability.sh hardware --backend ${{ matrix.backend }}
+        run: bash scripts/check-gpu-portability.sh hardware --backend metal
       - name: Report hardware coverage
         if: always()
         run: echo 'Hardware smoke requested. Check the hardware step result and adapter output.' >> "$GITHUB_STEP_SUMMARY"

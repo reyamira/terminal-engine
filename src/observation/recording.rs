@@ -3,12 +3,17 @@
 //! Input capture is disabled unless the caller explicitly enables it.
 
 mod asciicast;
+mod journal;
 mod playback;
 mod recorder;
 mod retention;
 mod validation;
 
 pub use asciicast::{AsciicastExportOptions, AsciicastImportOptions, AsciicastVersion};
+pub use journal::{
+    JournalFileWriter, JournalHandle, JournalOptions, JournalReadLimits, JournalRecovery,
+    JournalSideEvent, JournalSideEventKind, JournalWriter, RecoveryStatus,
+};
 pub use playback::Playback;
 pub(crate) use recorder::SessionRecorder;
 pub use retention::{RetentionLimit, RetentionLimits, RetentionStatus};

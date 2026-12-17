@@ -10,7 +10,7 @@ mod inspection;
 mod launch;
 mod lifecycle;
 mod shutdown;
-pub use shutdown::{ShutdownOptions, ShutdownOutcome};
+pub use shutdown::{ShutdownOptions, ShutdownOutcome, ShutdownSignalMode};
 mod render;
 pub(crate) mod resources;
 mod selection;

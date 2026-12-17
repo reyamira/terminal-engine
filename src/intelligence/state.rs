@@ -13,6 +13,9 @@ pub struct Intelligence {
     pub(super) state: TerminalIntelligence,
     commands: CommandHistory,
     signals: super::history::SignalHistory,
+    // At most one report per live ancestor, bounded by the context depth.
+    suspended_agents: Vec<super::AgentMetadata>,
+    pub(super) program_contexts: Vec<Option<String>>,
 }
 
 impl Intelligence {
@@ -44,6 +47,16 @@ impl Intelligence {
 
     pub fn shell_signal(&self) -> Option<&ShellSignal> {
         self.state.shell.as_ref()
+    }
+
+    /// Current or suspended report for an exact context; `None` selects the root.
+    /// A nested report cannot overwrite its ancestor's metadata.
+    pub fn agent_in_context(&self, id: Option<&str>) -> Option<&super::AgentMetadata> {
+        self.state
+            .agent
+            .iter()
+            .chain(self.suspended_agents.iter().rev())
+            .find(|agent| agent.context_id.as_deref() == id)
     }
 
     pub fn commands(&self) -> impl DoubleEndedIterator<Item = &CommandRecord> + ExactSizeIterator {
@@ -138,11 +151,14 @@ impl Intelligence {
                 now(),
             ),
             Event::ShellProperty { name, value } => self.shell_property(name, value),
-            Event::Progress { state, progress } => self.progress(Some(ProgressSignal {
-                source: IntelligenceSource::Progress,
-                state,
-                progress,
-            })),
+            Event::Progress { state, progress } if progress.is_none_or(|value| value <= 100) => {
+                self.progress(Some(ProgressSignal {
+                    source: IntelligenceSource::Progress,
+                    state,
+                    progress,
+                }))
+            }
+            Event::Progress { .. } => false,
             Event::ClearProgress => self.progress(None),
             Event::Title(bytes) => {
                 set_text(&mut self.state.title, IntelligenceSource::Title, bytes)
@@ -182,7 +198,7 @@ impl Intelligence {
             Event::Program { .. } | Event::ClearProgram(_) if changed => {
                 &mut capabilities.program_status
             }
-            Event::Progress { .. } | Event::ClearProgress => &mut capabilities.progress,
+            Event::Progress { .. } | Event::ClearProgress if changed => &mut capabilities.progress,
             Event::Context(_) if changed => &mut capabilities.execution_context,
             Event::Agent(_) if changed => &mut capabilities.agent_metadata,
             _ => return false,
@@ -265,16 +281,22 @@ impl Intelligence {
         if !update.changed {
             return false;
         }
-        // Starting a nested tool does not end its parent agent. Closing the
-        // reporting scope (including an implicit subtree close) does.
-        if let Some(id) = state
-            .agent
-            .as_ref()
-            .and_then(|agent| agent.context_id.as_ref())
-            && !state.contexts.iter().any(|context| context.id == *id)
-        {
+        self.suspended_agents.retain(|agent| {
+            agent
+                .context_id
+                .as_ref()
+                .is_none_or(|id| state.contexts.iter().any(|context| context.id == *id))
+        });
+        if state.agent.as_ref().is_some_and(|agent| {
+            agent
+                .context_id
+                .as_ref()
+                .is_some_and(|id| !state.contexts.iter().any(|context| context.id == *id))
+        }) {
             state.agent = None;
         }
+        self.restore_parent_agent();
+        self.prune_context_programs();
         true
     }
 
@@ -290,6 +312,9 @@ impl Intelligence {
             if !agent::update(&mut fresh, payload) {
                 return false;
             }
+            if let Some(parent) = current.take() {
+                self.suspended_agents.push(parent);
+            }
             *current = fresh;
         } else if !agent::update(current, payload) {
             return false;
@@ -299,7 +324,14 @@ impl Intelligence {
         {
             agent.context_id = active.cloned();
         }
+        self.restore_parent_agent();
         true
+    }
+
+    fn restore_parent_agent(&mut self) {
+        if self.state.agent.is_none() {
+            self.state.agent = self.suspended_agents.pop();
+        }
     }
 
     fn clear_active_programs(&mut self) -> bool {
@@ -312,7 +344,9 @@ impl Intelligence {
         let repeated = self.state.shell.as_ref() == Some(&next);
         self.commands
             .shell(&next, repeated, self.state.revision.saturating_add(1), at);
-        let boundary = matches!(next.phase, ShellPhase::PromptStart | ShellPhase::CommandEnd);
+        let boundary = next.phase == ShellPhase::CommandEnd
+            || (next.phase == ShellPhase::PromptStart
+                && matches!(next.prompt_kind, None | Some(ShellPromptKind::Primary)));
         let completed = next.phase == ShellPhase::CommandEnd;
         if completed {
             self.state.last_command = Some(CommandCompletion {
@@ -325,12 +359,13 @@ impl Intelligence {
         if !boundary {
             return true;
         }
-        self.clear_active_programs();
+        self.clear_context_programs();
         // A nested shell's prompt or command end cannot retire its parent agent.
         let active = self.state.contexts.last().map(|context| &context.id);
         self.state
             .agent
             .take_if(|agent| agent.context_id.as_ref() == active);
+        self.restore_parent_agent();
         true
     }
 
@@ -383,6 +418,7 @@ impl Intelligence {
         self.state.process = Some(next);
         let programs = self.clear_active_programs();
         let agent = self.state.agent.take();
+        self.suspended_agents.clear();
         let had_context = !self.state.contexts.is_empty();
         self.state.contexts.clear();
         changed || programs || agent.is_some() || had_context || history
@@ -399,6 +435,8 @@ impl Intelligence {
 
     fn reset(&mut self) -> bool {
         self.commands.reset();
+        self.suspended_agents.clear();
+        self.program_contexts.clear();
         self.state = TerminalIntelligence {
             revision: self.state.revision,
             capabilities: std::mem::take(&mut self.state.capabilities),

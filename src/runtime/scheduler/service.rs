@@ -1,3 +1,6 @@
+mod shutdown;
+pub use shutdown::{SchedulerShutdown, SchedulerShutdownStatus};
+
 use super::{Entry, Scheduler, SchedulerConfig, SessionUpdate, resources};
 use crate::{Session, SessionId};
 #[cfg(feature = "pty")]
@@ -25,6 +28,8 @@ pub struct ServiceBudget {
 /// Supply sessions in a stable order for fair rotation across calls.
 /// Omit failed sessions until repaired. A configured waker is installed on each
 /// supplied session and rearmed when healthy work remains after a turn.
+/// Omitting a session from the next turn revokes its callback. Dropping this
+/// service revokes all callbacks without changing the sessions' retained state.
 ///
 /// Install a waker before servicing live PTYs. Route its notification to the host
 /// event loop; service again on that thread and arm [`Self::next_deadline`].
@@ -69,7 +74,12 @@ impl SessionService {
     }
     /// The callback must schedule owner-thread service without blocking.
     /// It is installed on supplied sessions at their next service turn.
+    /// Replacing it immediately revokes the previous callback on every session.
     pub fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        #[cfg(feature = "pty")]
+        for report in self.reported.values_mut() {
+            report.ready = None;
+        }
         self.waker = Some(waker);
         self.waker_changed = true;
     }
@@ -118,12 +128,17 @@ impl SessionService {
                 #[cfg(feature = "pty")]
                 if self.waker_changed || report.revision.is_none() {
                     if let Some(waker) = &self.waker {
-                        let notify = waker.clone();
-                        let ready = Arc::new(AtomicBool::new(false));
-                        report.ready = Some(ready.clone());
+                        let ready = Arc::new(HostWake {
+                            ready: AtomicBool::new(false),
+                            notify: waker.clone(),
+                        });
+                        let weak = Arc::downgrade(&ready);
+                        report.ready = Some(ready);
                         session.set_waker(Arc::new(move || {
-                            ready.store(true, Ordering::Release);
-                            notify();
+                            if let Some(ready) = weak.upgrade() {
+                                ready.ready.store(true, Ordering::Release);
+                                (ready.notify)();
+                            }
                         }));
                     }
                 }
@@ -131,7 +146,7 @@ impl SessionService {
                 report.deferred |= update.changed;
                 #[cfg(feature = "pty")]
                 if let Some(ready) = &report.ready {
-                    report.deferred |= ready.swap(false, Ordering::AcqRel);
+                    report.deferred |= ready.ready.swap(false, Ordering::AcqRel);
                 }
                 HostTarget {
                     session,
@@ -141,6 +156,8 @@ impl SessionService {
                 }
             })
             .collect();
+        // Dropping omitted reports revokes callbacks on sessions no longer supplied.
+        self.reported.clear();
         self.next = drive(
             &mut targets,
             self.next,
@@ -150,7 +167,6 @@ impl SessionService {
             interrupted,
         );
         self.waker_changed = false;
-        self.reported.clear();
         self.deadline = None;
         let mut pending = false;
         for target in &mut targets {
@@ -200,7 +216,13 @@ struct HostReport {
     revision: Option<u64>,
     deferred: bool,
     #[cfg(feature = "pty")]
-    ready: Option<Arc<AtomicBool>>,
+    ready: Option<Arc<HostWake>>,
+}
+
+#[cfg(feature = "pty")]
+struct HostWake {
+    ready: AtomicBool,
+    notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct HostTarget<'a> {

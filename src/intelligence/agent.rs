@@ -47,6 +47,14 @@ pub struct AgentTaskProgress {
     pub total: u32,
 }
 
+impl AgentTaskProgress {
+    /// Whole reported percent, rounded down. Invalid public values remain unknown.
+    pub fn percent(self) -> Option<u8> {
+        (self.total > 0 && self.done <= self.total)
+            .then(|| ((u64::from(self.done) * 100) / u64::from(self.total)) as u8)
+    }
+}
+
 impl AgentMetadata {
     fn new(code_agent: String) -> Self {
         Self {

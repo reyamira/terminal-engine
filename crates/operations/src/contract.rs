@@ -224,4 +224,40 @@ pub trait Terminal {
     /// Remove the session and terminate its owned process through engine cleanup.
     #[operation(exposures = exposures)]
     fn terminate(request: Terminate) -> Result<Terminated, Failure>;
+    /// Begin bounded future command-output capture. Requires document permission and explicit consent. Never captures screens.
+    #[operation(exposures = exposures)]
+    fn document_start(request: crate::document::Start) -> Result<opcon::JsonValue, Failure>;
+    /// Stop future command-output capture while retaining existing history.
+    #[operation(exposures = exposures)]
+    fn document_stop(request: Observe) -> Result<opcon::JsonValue, Failure>;
+    /// Stop capture and remove retained history. Memory erasure is not guaranteed.
+    #[operation(exposures = exposures)]
+    fn document_clear(request: Observe) -> Result<opcon::JsonValue, Failure>;
+    /// Read a bounded page of explicitly captured command history. Requires document permission.
+    #[operation(exposures = exposures)]
+    fn document_history(request: crate::document::History) -> Result<opcon::JsonValue, Failure>;
+    /// Search explicitly captured command output with a case-sensitive literal. Requires document permission.
+    #[operation(exposures = exposures)]
+    fn document_search(request: crate::document::Search) -> Result<opcon::JsonValue, Failure>;
+}
+
+impl TerminalRequest {
+    pub(crate) fn operation_name(&self) -> &'static str {
+        match self {
+            Self::Spawn { .. } => "spawn",
+            Self::Observe { .. } => "observe",
+            Self::Capture { .. } => "capture",
+            Self::Send { .. } => "send",
+            Self::Delivery { .. } => "delivery",
+            Self::Wait { .. } => "wait",
+            Self::Interact { .. } => "interact",
+            Self::Resize { .. } => "resize",
+            Self::Terminate { .. } => "terminate",
+            Self::DocumentStart { .. } => "document_start",
+            Self::DocumentStop { .. } => "document_stop",
+            Self::DocumentClear { .. } => "document_clear",
+            Self::DocumentHistory { .. } => "document_history",
+            Self::DocumentSearch { .. } => "document_search",
+        }
+    }
 }

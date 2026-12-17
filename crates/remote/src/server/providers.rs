@@ -1,0 +1,391 @@
+//! Reverse streams on the authenticated local registration. A remote connection
+//! has at most one writer and one attachment, even when switching providers.
+use super::*;
+use crate::device::{self, provider::Open};
+use tokio::sync::Mutex as AsyncMutex;
+
+pub(crate) struct Provider {
+    conn: Connection,
+    grant: device::Grant,
+    sessions: Vec<SessionId>,
+    end: CancellationToken,
+}
+
+impl Provider {
+    fn valid(&self) -> bool {
+        !self.end.is_cancelled() && self.conn.close_reason().is_none() && self.grant.valid()
+    }
+}
+
+impl Server {
+    #[cfg(feature = "directory")]
+    pub(crate) fn published(&self) -> watch::Receiver<()> {
+        self.service.published.subscribe()
+    }
+
+    #[cfg(feature = "directory")]
+    pub(crate) fn publication_expiry(&self, visible: &[SessionId]) -> Option<u64> {
+        self.service
+            .providers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| {
+                p.sessions
+                    .iter()
+                    .any(|id| visible.binary_search(id).is_ok())
+            })
+            .filter_map(|p| p.grant.expires)
+            .min()
+    }
+
+    pub(crate) fn publications(&self) -> HashMap<EndpointId, Vec<SessionId>> {
+        self.service
+            .providers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.valid())
+            .map(|(id, p)| (*id, p.sessions.clone()))
+            .collect()
+    }
+
+    pub(crate) fn register_provider(
+        &self,
+        conn: Connection,
+        mut sessions: Vec<SessionId>,
+        grant: device::Grant,
+    ) -> Result<Arc<Provider>> {
+        let peer = conn.remote_id();
+        sessions.sort_unstable();
+        let mut providers = self.service.providers.lock().unwrap();
+        // Reserve capacity for non-publishing applications on the control endpoint.
+        if providers.len() >= 16
+            || providers.contains_key(&peer)
+            || sessions.windows(2).any(|pair| pair[0] == pair[1])
+            || providers.values().any(|other| {
+                sessions
+                    .iter()
+                    .any(|id| other.sessions.binary_search(id).is_ok())
+            })
+        {
+            return Err(Error::Denied);
+        }
+        let provider = Arc::new(Provider {
+            conn,
+            sessions,
+            grant,
+            end: CancellationToken::new(),
+        });
+        providers.insert(peer, provider.clone());
+        #[cfg(feature = "directory")]
+        self.service.published.send_replace(());
+        Ok(provider)
+    }
+
+    pub(crate) async fn serve_provider(
+        &self,
+        provider: &Provider,
+        mut membership: watch::Receiver<()>,
+        stop: &CancellationToken,
+    ) {
+        let collision = async {
+            while membership.changed().await.is_ok() {
+                // A session later shared by the built-in host must never be shadowed.
+                let Ok(local) = self.service.host.sessions(self.endpoint.id()).await else {
+                    break;
+                };
+                if local
+                    .iter()
+                    .any(|id| provider.sessions.binary_search(id).is_ok())
+                {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            _ = stop.cancelled() => {},
+            _ = provider.end.cancelled() => {},
+            _ = wait_expiry(provider.grant.expires) => {},
+            _ = provider.conn.closed() => {},
+            // Any further client-initiated stream withdraws this fixed registration.
+            _ = provider.conn.accept_bi() => {},
+            _ = collision => {},
+        }
+    }
+
+    pub(crate) fn revoke_publisher(&self, peer: EndpointId) {
+        let current = self.service.providers.lock().unwrap().get(&peer).cloned();
+        if let Some(provider) = current {
+            self.unregister(&provider);
+        }
+    }
+
+    pub(crate) fn unregister(&self, provider: &Arc<Provider>) {
+        let peer = provider.conn.remote_id();
+        let mut providers = self.service.providers.lock().unwrap();
+        // A late disconnect from a replaced registration must not evict its successor.
+        if !providers
+            .get(&peer)
+            .is_some_and(|p| Arc::ptr_eq(p, provider))
+        {
+            return;
+        }
+        providers.remove(&peer);
+        provider.end.cancel();
+        for live in self.service.active.lock().unwrap().values() {
+            if live
+                .link
+                .as_ref()
+                .is_some_and(|link| Arc::ptr_eq(&link.provider, provider))
+            {
+                live.end.cancel();
+            }
+        }
+        #[cfg(feature = "directory")]
+        self.service.published.send_replace(());
+        provider.conn.close(0u32.into(), b"unpublished");
+    }
+}
+
+impl Service {
+    pub(super) fn include_providers(&self, mut local: Vec<SessionId>) -> Vec<SessionId> {
+        let providers = self.providers.lock().unwrap();
+        let native = local.len();
+        for provider in providers.values().filter(|p| p.valid()) {
+            if provider
+                .sessions
+                .iter()
+                .any(|id| local[..native].contains(id))
+            {
+                provider.end.cancel();
+            } else {
+                local.extend_from_slice(&provider.sessions);
+            }
+        }
+        if local.len() != native {
+            local.sort_unstable();
+        }
+        local
+    }
+}
+
+impl ConnectionState<'_> {
+    pub(super) async fn detach_provider(&self) {
+        let link = self
+            .service
+            .active
+            .lock()
+            .unwrap()
+            .get_mut(&self.id)
+            .and_then(|live| live.link.take());
+        if let Some(link) = link {
+            link.finish().await;
+        }
+    }
+
+    pub(super) async fn route(&self, request: Request) -> Result<Response> {
+        let (current, previous) = {
+            let active = self.service.active.lock().unwrap();
+            let live = &active[&self.id];
+            (live.link.clone(), live.info.session)
+        };
+        let Request::Attach { session } = request else {
+            return match current {
+                Some(link) => link.call(request).await,
+                None => {
+                    self.service
+                        .host
+                        .call(self.id, self.peer, self.grant.access, request)
+                        .await
+                }
+            };
+        };
+        if previous == Some(session) && current.as_ref().is_some_and(|link| link.provider.valid()) {
+            return Ok(Response::Attached(session));
+        }
+        let target = self
+            .service
+            .providers
+            .lock()
+            .unwrap()
+            .values()
+            .find(|p| p.sessions.binary_search(&session).is_ok())
+            .cloned();
+        let next = if let Some(provider) = target {
+            let link = Link::attach(provider, self.peer, self.grant.access, session).await?;
+            if previous.is_some() && current.is_none() {
+                self.service.host.disconnect(self.id).await;
+            }
+            Some(Arc::new(link))
+        } else {
+            self.service
+                .host
+                .call(self.id, self.peer, self.grant.access, request)
+                .await?;
+            None
+        };
+        {
+            let mut active = self.service.active.lock().unwrap();
+            let live = active.get_mut(&self.id).unwrap();
+            // Synchronize with unregister: a removed route can never be installed later.
+            if next.as_ref().is_some_and(|link| !link.provider.valid()) {
+                live.end.cancel();
+                return Err(Error::Denied);
+            }
+            live.link = next;
+        }
+        if let Some(old) = current {
+            old.finish().await;
+        }
+        Ok(Response::Attached(session))
+    }
+}
+
+pub(super) struct Link {
+    provider: Arc<Provider>,
+    session: SessionId,
+    attachment: Uuid,
+    access: Access,
+    ordered: AsyncMutex<Option<network::Wire>>,
+}
+
+impl Link {
+    async fn attach(
+        provider: Arc<Provider>,
+        peer: EndpointId,
+        access: Access,
+        session: SessionId,
+    ) -> Result<Self> {
+        if !provider.valid() {
+            return Err(Error::Denied);
+        }
+        let access = Access {
+            write: access.write && provider.grant.access.write,
+            history: access.history && provider.grant.access.history,
+            files: false,
+        };
+        let (wire, attachment) = timeout(HANDSHAKE, async {
+            let mut wire = network::open(&provider.conn).await?;
+            network::send(
+                &mut wire,
+                &Open::Attach {
+                    session,
+                    peer,
+                    access,
+                },
+            )
+            .await?;
+            let attachment = network::receive::<Option<Uuid>>(&mut wire)
+                .await?
+                .ok_or(Error::Denied)?;
+            Ok::<_, Error>((wire, attachment))
+        })
+        .await
+        .map_err(|_| Error::Busy)??;
+        Ok(Self {
+            provider,
+            session,
+            attachment,
+            access,
+            ordered: AsyncMutex::new(Some(wire)),
+        })
+    }
+
+    async fn finish(&self) {
+        if !self.provider.valid() {
+            return;
+        }
+        let Some(mut wire) = self.ordered.lock().await.take() else {
+            return;
+        };
+        let _ = timeout(HANDSHAKE, async {
+            network::send(&mut wire, &None::<Request>).await?;
+            network::receive::<()>(&mut wire).await
+        })
+        .await;
+    }
+
+    async fn call(&self, request: Request) -> Result<Response> {
+        if !self.provider.valid() {
+            return Err(Error::Denied);
+        }
+        let request = match request {
+            Request::Claim
+            | Request::Release
+            | Request::Resize { .. }
+            | Request::Key { .. }
+            | Request::Input { .. }
+            | Request::Receipt { .. }
+                if !self.access.write =>
+            {
+                return Err(Error::Denied);
+            }
+            Request::History { .. }
+            | Request::Checkpoint
+            | Request::Export { .. }
+            | Request::Artifact { .. }
+                if !self.access.history =>
+            {
+                return Err(Error::Denied);
+            }
+            Request::Download { .. }
+            | Request::Upload { .. }
+            | Request::Attach { .. }
+            | Request::List => return Err(Error::Denied),
+            Request::Sync { since } if !self.provider.grant.access.history => {
+                Request::View { since }
+            }
+            Request::Watch { since } if !self.provider.grant.access.history => {
+                Request::ViewWatch { since }
+            }
+            other => other,
+        };
+        let response = match request {
+            Request::Watch { since } | Request::ViewWatch { since } => {
+                let visible = matches!(request, Request::ViewWatch { .. });
+                let mut wire = timeout(HANDSHAKE, async {
+                    let mut wire = network::open(&self.provider.conn).await?;
+                    network::send(
+                        &mut wire,
+                        &Open::Watch {
+                            attachment: self.attachment,
+                            since,
+                            visible,
+                        },
+                    )
+                    .await?;
+                    Ok::<_, Error>(wire)
+                })
+                .await
+                .map_err(|_| Error::Busy)??;
+                network::receive(&mut wire).await?
+            }
+            _ => {
+                // A cancelled/failed exchange discards the stream. A late reply must
+                // never be consumed by another request, especially a second write.
+                let mut ordered = self.ordered.lock().await;
+                let mut wire = ordered
+                    .take()
+                    .ok_or_else(|| Error::Disconnected("provider stream closed".into()))?;
+                let response = timeout(REPLY, async {
+                    network::send(&mut wire, &Some(request)).await?;
+                    network::receive(&mut wire).await
+                })
+                .await
+                .map_err(|e| Error::Uncertain(e.to_string()))?
+                .map_err(|e| Error::Uncertain(e.to_string()))?;
+                *ordered = Some(wire);
+                response
+            }
+        };
+        if !self.provider.valid() {
+            return Err(Error::Denied);
+        }
+        match &response {
+            Response::Attached(_) | Response::Sessions(_) => Err(Error::Denied),
+            Response::Update(update) if update.cursor.session != self.session => Err(Error::Denied),
+            _ => Ok(response),
+        }
+    }
+}

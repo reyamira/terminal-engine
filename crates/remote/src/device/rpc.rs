@@ -15,7 +15,8 @@ use std::{path::Path, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-const LOCAL: &[u8] = b"terminal-engine/control/1";
+// Local apps can receive the same versioned continuations as remote clients.
+const LOCAL: &[u8] = b"terminal-engine/control/2";
 const DEADLINE: Duration = Duration::from_secs(15);
 const PART: usize = 256 * 1024;
 const MAX_REPLY: usize = crate::MAX_FRAME + PART;
@@ -29,6 +30,8 @@ struct Terminal {
     request: Request,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct Publish(Vec<SessionId>);
 // irpc frames are smaller than a full terminal checkpoint. An explicit final
 // fragment distinguishes a complete reply from a cancelled stream.
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,6 +51,8 @@ enum LocalProtocol {
     Manage(Manage),
     #[rpc(tx=mpsc::Sender<Part>)]
     Terminal(Terminal),
+    #[rpc(tx=oneshot::Sender<bool>)]
+    Publish(Publish),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -114,6 +119,23 @@ impl DeviceClient {
     }
     pub async fn close(&self) {
         self.endpoint.close().await;
+    }
+
+    pub(super) async fn register(&self, sessions: Vec<SessionId>) -> Result<Connection> {
+        let conn = timeout(DEADLINE, self.endpoint.connect(self.addr.clone(), LOCAL))
+            .await
+            .map_err(lost)?
+            .map_err(lost)?;
+        let rpc = irpc::Client::<LocalProtocol>::boxed(conn.clone());
+        if !timeout(DEADLINE, rpc.rpc(Publish(sessions)))
+            .await
+            .map_err(lost)?
+            .map_err(lost)?
+        {
+            conn.close(0u32.into(), b"denied");
+            return Err(Error::Denied);
+        }
+        Ok(conn)
     }
 
     /// Calls are never replayed. A watch may remain pending until a change or revocation.
@@ -227,6 +249,26 @@ pub(super) async fn local(
         return;
     };
     let (tx, cmd) = match message {
+        LocalMessage::Publish(msg) => {
+            let registration = tokio::select! {
+                _ = service.stop.cancelled() => return,
+                _ = conn.closed() => return,
+                result = service.register(&conn, msg.inner.0) => result,
+            };
+            let sent = timeout(DEADLINE, msg.tx.send(registration.is_ok())).await;
+            if let Ok((provider, membership)) = registration {
+                if matches!(sent, Ok(Ok(()))) {
+                    service
+                        .server
+                        .serve_provider(&provider, membership, &service.stop)
+                        .await;
+                }
+                service.server.unregister(&provider);
+            } else {
+                let _ = timeout(DEADLINE, conn.closed()).await;
+            }
+            return;
+        }
         LocalMessage::Manage(msg) => (
             msg.tx,
             serde_json::from_slice::<Control>(&msg.inner.0).map_err(invalid),

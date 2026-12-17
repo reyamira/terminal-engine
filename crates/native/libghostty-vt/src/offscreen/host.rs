@@ -1,8 +1,11 @@
 //! EGL host contracts, shared device state, and owned GPU consumers.
 
-use std::{ffi::c_void, marker::PhantomData, ptr::NonNull, rc::Rc};
+use super::ffi::{
+    NativePixels, gizmo_gpu_host_device_lost, gizmo_gpu_host_device_state, gizmo_gpu_host_free,
+    gizmo_gpu_host_new, gizmo_gpu_host_present, gizmo_gpu_host_readback, native_error,
+};
 use super::{GpuFrame, GpuPixels, GpuRenderer, Result, frame::pixels};
-use super::ffi::{NativePixels, gizmo_gpu_host_device_lost, gizmo_gpu_host_device_state, gizmo_gpu_host_free, gizmo_gpu_host_new, gizmo_gpu_host_present, gizmo_gpu_host_readback, native_error};
+use std::{ffi::c_void, marker::PhantomData, ptr::NonNull, rc::Rc};
 
 /// Explicit Linux EGL/OpenGL 4.3 host contract, not portable GPU handles.
 ///
@@ -34,17 +37,26 @@ pub struct GpuDeviceState {
 }
 impl GpuDeviceState {
     /// Whether this generation rejects new GPU work.
-    pub fn is_lost(self) -> bool { self.loss != 0 }
+    pub fn is_lost(self) -> bool {
+        self.loss != 0
+    }
 }
 
 /// Owned shared EGL consumer. It samples via a GPU framebuffer blit.
 /// It does not own a Session or terminal, and does not read pixels when presenting.
 #[derive(Debug)]
 pub struct GpuHost {
-    context: Option<NonNull<c_void>>, presentations: u64, readbacks: u64, thread_bound: PhantomData<Rc<()>>,
+    context: Option<NonNull<c_void>>,
+    presentations: u64,
+    readbacks: u64,
+    thread_bound: PhantomData<Rc<()>>,
 }
 impl GpuHost {
-    fn raw(&self) -> Result<*mut c_void> { self.context.map(NonNull::as_ptr).ok_or("GPU host is closed".into()) }
+    fn raw(&self) -> Result<*mut c_void> {
+        self.context
+            .map(NonNull::as_ptr)
+            .ok_or("GPU host is closed".into())
+    }
     /// Current retained device generation.
     pub fn device_state(&self) -> Result<GpuDeviceState> {
         let mut out = GpuDeviceState::default();
@@ -68,22 +80,36 @@ impl GpuHost {
     }
     /// Copy the leased texture into this host's GPU target with GL fences.
     pub fn present(&mut self, frame: &mut GpuFrame<'_>) -> Result<()> {
-        if frame.consumed { return Err("frame already has a consumer".into()); }
-        // SAFETY: Native checks device/share-group identity before using texture/fence.
-        if unsafe { gizmo_gpu_host_present(self.raw()?, frame.renderer.raw()?, &mut frame.completion) } != 0 {
-            frame.renderer.poisoned = true; return Err("shared EGL texture consumption failed".into());
+        if frame.consumed {
+            return Err("frame already has a consumer".into());
         }
-        frame.consumed = true; self.presentations += 1; Ok(())
+        // SAFETY: Native checks device/share-group identity before using texture/fence.
+        if unsafe {
+            gizmo_gpu_host_present(self.raw()?, frame.renderer.raw()?, &mut frame.completion)
+        } != 0
+        {
+            frame.renderer.poisoned = true;
+            return Err("shared EGL texture consumption failed".into());
+        }
+        frame.consumed = true;
+        self.presentations += 1;
+        Ok(())
     }
     /// Successful native consumer submissions.
-    pub fn presentations(&self) -> u64 { self.presentations }
+    pub fn presentations(&self) -> u64 {
+        self.presentations
+    }
     /// Explicit diagnostic reads of the consumer target.
-    pub fn diagnostic_readbacks(&self) -> u64 { self.readbacks }
+    pub fn diagnostic_readbacks(&self) -> u64 {
+        self.readbacks
+    }
     /// Optional proof output from the consumer target, not the producer.
     pub fn readback(&mut self) -> Result<GpuPixels<'_>> {
         let mut out = NativePixels::default();
         // SAFETY: Pixel storage belongs to the exclusively borrowed host.
-        if unsafe { gizmo_gpu_host_readback(self.raw()?, &mut out) } != 0 { return Err("consumer diagnostic readback failed".into()); }
+        if unsafe { gizmo_gpu_host_readback(self.raw()?, &mut out) } != 0 {
+            return Err("consumer diagnostic readback failed".into());
+        }
         self.readbacks += 1;
         // SAFETY: Returned storage remains owned by this exclusive host borrow.
         unsafe { pixels(out) }
@@ -92,20 +118,37 @@ impl GpuHost {
     pub fn close(&mut self) -> Result<()> {
         if let Some(context) = self.context {
             // SAFETY: No borrowed pixels survive exclusive close.
-            if unsafe { gizmo_gpu_host_free(context.as_ptr()) } != 0 { return Err(native_error("cannot close EGL consumer; resources remain owned")); }
+            if unsafe { gizmo_gpu_host_free(context.as_ptr()) } != 0 {
+                return Err(native_error(
+                    "cannot close EGL consumer; resources remain owned",
+                ));
+            }
             self.context = None;
         }
         Ok(())
     }
 }
-impl Drop for GpuHost { fn drop(&mut self) { if let Err(error) = self.close() { eprintln!("{error}"); } } }
+impl Drop for GpuHost {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            eprintln!("{error}");
+        }
+    }
+}
 
 impl GpuRenderer {
     /// Create an independent surfaceless context in this renderer's share group.
     pub fn create_host(&self) -> Result<GpuHost> {
         let mut out = std::ptr::null_mut();
         // SAFETY: The native host retains its shared device independently.
-        if unsafe { gizmo_gpu_host_new(self.raw()?, &mut out) } != 0 { return Err("cannot create shared EGL consumer context".into()); }
-        Ok(GpuHost { context: NonNull::new(out), presentations: 0, readbacks: 0, thread_bound: PhantomData })
+        if unsafe { gizmo_gpu_host_new(self.raw()?, &mut out) } != 0 {
+            return Err("cannot create shared EGL consumer context".into());
+        }
+        Ok(GpuHost {
+            context: NonNull::new(out),
+            presentations: 0,
+            readbacks: 0,
+            thread_bound: PhantomData,
+        })
     }
 }

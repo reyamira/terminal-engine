@@ -154,14 +154,15 @@ edition = "2024"
 publish = false
 [workspace]
 [dependencies]
-terminal-engine = {{ version = "={versions['terminal-engine']}", registry = "prepared", default-features = false, features = ["automation", "schema"] }}
+terminal-engine = {{ version = "={versions['terminal-engine']}", registry = "prepared", default-features = false, features = ["automation", "schema", "document"] }}
 terminal-engine-operations = {{ version = "={versions['terminal-engine-operations']}", registry = "prepared", default-features = false }}
 terminal-engine-remote = {{ version = "={versions['terminal-engine-remote']}", registry = "prepared", default-features = false }}
 [features]
 registry-device = ["terminal-engine-remote/device"]
 registry-directory = ["registry-device", "terminal-engine-remote/directory"]
 registry-blobs = ["terminal-engine-remote/blobs"]
-registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop", "registry-directory", "registry-blobs"]
+registry-history = ["terminal-engine-remote/history-store"]
+registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop", "registry-directory", "registry-blobs", "registry-history"]
 ''')
 (consumer / 'src' / 'main.rs').write_text('''use terminal_engine::{Session, SessionOptions};
 use terminal_engine_operations::{Permissions, TerminalOperations};
@@ -178,14 +179,19 @@ fn main() -> terminal_engine::Result<()> {
     owner.pump(&mut scheduler).expect("service existing scheduler");
     let _operations = TerminalOperations::new(Permissions::read_only());
     let mut session = Session::replay(SessionOptions::default())?;
-    session.feed(b"registry-ready")?;
+    session.start_document(Default::default())?;
+    session.feed(b"\\x1b]133;C\\x07registry-ready\\x1b]133;D;0\\x07")?;
+    let history = session.document().unwrap();
+    let hit = history.search("registry-ready").next().unwrap();
+    assert_eq!(history.resolve(hit.reference), Some("registry-ready"));
+    drop(history);
     assert!(session.read("viewport", "plain")?.contains("registry-ready"));
     Ok(())
 }
 
 #[cfg(feature = "registry-device")]
 async fn device_api(
-    client: &terminal_engine_remote::device::DeviceClient,
+    client: &std::sync::Arc<terminal_engine_remote::device::DeviceClient>,
     host: terminal_engine_remote::EndpointId,
     session: terminal_engine_remote::SessionId,
     replica: &mut terminal_engine_remote::Replica,
@@ -193,6 +199,10 @@ async fn device_api(
 ) -> terminal_engine_remote::Result<()> {
     let _: std::collections::HashMap<terminal_engine_remote::EndpointId, String> = client.hosts().await?;
     let _: Vec<terminal_engine_remote::SessionId> = client.sessions(host).await?;
+    let mut target = terminal_engine_remote::device::target::TargetClient::new(client.clone(), host, session);
+    target.sync().await?;
+    let _observation = target.observation()?;
+    target.close().await?;
     client.sync(host, session, replica).await?;
     client.watch(host, session, replica).await?;
     client.claim(host, session).await?;
@@ -231,7 +241,7 @@ if [[ $consumer == true ]]; then
   cd "$output/consumer"
   cargo metadata --offline --all-features --format-version 1 > "$output/consumer-metadata.json"
   cargo run --offline --locked --release
-  for feature in registry-device registry-directory registry-blobs; do
+  for feature in registry-device registry-directory registry-blobs registry-history; do
     cargo check --offline --locked --release --features "$feature"
   done
   cargo check --offline --locked --release --all-features

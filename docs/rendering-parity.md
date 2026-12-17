@@ -39,7 +39,7 @@ Batch, damage, managed visibility, and resource accounting complement these disp
 | P1 | Device-loss reporting requires callback installation or forwarding. | Reject stale resources; restore content and reapply host renderer controls on a fresh device. [P4, P10] |
 | P1 gate | WGSL effects and host background images now exist. | Keep inputs trusted; check effect chains, alpha, full damage, and background ordering. [P21, P22] |
 | P1 gate | WGPU backend availability does not prove engine portability. | Run the real hardware smoke on every supported OS/backend/toolchain. [V2] |
-| P2 | Rich composition, configurable font features, and Ghostty shader-source compatibility remain absent. | Define the supported contract instead of promising full upstream application parity. [P4, P16, P22, U1] |
+| P2 | Rich composition and Ghostty shader-source compatibility remain absent. | Define the supported contract instead of promising full upstream application parity. [P4, P16, P22, U1] |
 
 ## Public API and embedding
 
@@ -85,10 +85,10 @@ These are separate contracts. Opaque fixtures cannot prove transparent compositi
 | RGB/palette colors and inverse | Implemented | Capture resolves cell colors before portable drawing. Do not apply inverse again. [P3] |
 | Faint text | Implemented alpha mechanism; exact parity unverified | New captures preserve `pre_faint_foreground`; portable appearance applies foreground/decorative alpha. Legacy display-only frames avoid a second dimming. [P3, P20, U1] |
 | Invisible text and decorations | Implemented | Portable skips text and decorations. Native also skips foreground elements. [P2, U1] |
-| Bold, italic, fallback | Implemented mechanism; visual parity unverified | Cosmic/Swash versus native font discovery/rasterization. Native also synthesizes missing styles. [P2, P4, N3] |
+| Bold, italic, fallback | Implemented mechanism; visual parity unverified | Cosmic/Swash versus native font discovery/rasterization. Portable synthesizes bold for static faces below weight 600 when the request is at least 600. [P2, P4, N3] |
 | Ligatures, combining marks, Arabic joining | Implemented mechanism; full corpus unverified | Portable advanced shaping preserves terminal cell anchors and forces physical LTR order. This is not paragraph bidi layout. [P4, V1] |
 | Wide cells and wide-tail cursor | Implemented mechanism; edge parity unverified | Portable uses captured widths and cursor wide-tail metadata. Check selection boundaries and clipped right-edge glyphs. [P2, P3] |
-| Emoji and color glyphs | Implemented color-raster path; coverage unverified | Portable accepts Swash color rasters. Font fallback and raster differences remain. [P4] |
+| Emoji and color glyphs | Implemented color-raster path; coverage unverified | Portable accepts Swash color rasters. Explicit VS15/VS16 selectors override `EmojiPresentation`, including `Auto`, when a suitable face exists. [P4] |
 | Subpixel raster input | Missing | Portable explicitly returns `Unsupported` for `SwashContent::SubpixelMask`. Native equivalence was not established. [P4] |
 | Blocks, box drawing, braille and terminal sprites | Implemented supported sprite set | Portable uses the maintained `qwertty-term-sprite` geometry, not a font for supported single scalars. Combining text stays with shaping. [P6] |
 | Single/double/curly/dotted/dashed underline | Implemented ordering; exact geometry parity unverified | Portable CPU and GPU paint underlines before font and sprite glyphs, like native. Strike, overline, and foreground cursor geometry retain their later order. [P1, P2, P6, U1] |
@@ -145,7 +145,7 @@ Upstream renderer support does not imply engine API support. The native bridge c
 | Alpha-blending mode and linear correction selection | Not exposed | Fixed pipeline choices | Missing configuration parity with upstream. [U1, P4] |
 | Window colorspace, HDR/wide gamut, blur | Not exposed as engine window controls | Not exposed | Missing or host-owned; neither path proves HDR/blur support. [U1, N5, P1] |
 | Font features and shaping boundaries | Not exposed | `Typography.features`, ligature controls, `ShapingBoundary::Cell` | Portable features depend on the font and shaper. This is not native configuration parity. |
-| Font thickening, style enable/disable, bold color | Not exposed | Portable weight, face, fallback, emoji and thickening controls | Color glyphs skip thickening. Bold color and upstream style policies still differ. |
+| Font thickening, style enable/disable, bold color | Not exposed | Portable weight, face, fallback, emoji and thickening controls | Static faces can synthesize missing bold. Color glyphs skip thickening. Bold color and upstream style policies still differ. |
 | Cursor-text color and native padding-color policy | Not exposed | `cursor_text_color`; uniform pixel padding | Cursor-text control implemented. Native padding-color policy remains absent; portable background images exclude padding. [P19, P21, U1] |
 | Vsync, refresh policy and scanout | Host-owned | Host-owned | Not established by texture render or readback timings. [N5, P1] |
 
@@ -158,7 +158,7 @@ Upstream renderer support does not imply engine API support. The native bridge c
 | Automatic fallback | `Auto` falls back to CPU for GPU initialization/loss on pixel requests. Texture requests still fail. [P10] | Match CPU geometry/fonts explicitly. Do not treat a CPU screenshot as a replacement texture. |
 | Recovery content | Native restores font, appearance, preedit and copied search. Portable policy rebind rebuilds source-derived state from configured options. [N2, P10] | Check unchanged source content. Reapply host focus, cursor visibility, effect shaders/time, and presentation targets where the host owns them. |
 | Dirty work | Native tracks capture generations. Portable tracks terminal, search, composition, cursor, image, and hold-release changes. Active effects force full repaint. [N3, P2, P16–P23] | Compare retained/fresh output after metadata-only changes, scroll, resize, rebind, holds, and abandoned encodes. |
-| Shared text resources | Portable pools share compatible fonts, shapes, rasters, and glyph atlas. Recent shapes and raster epochs support trimming. [P4] | Bound total resource use, including inactive targets and font groups; cache limits are not a process-memory cap. |
+| Shared text resources | Portable pools share compatible fonts, shapes, rasters, and glyph atlas. Recent shapes and raster epochs support trimming. CPU rasters also have entry and payload limits. [P4] | Bound total resource use, including inactive targets and font groups; cache limits are not a process-memory cap. |
 | Allocation accounting and trimming | `GpuMemoryUsage` reports texture/buffer payloads, cache estimates, and external targets separately. Renderer/pool `trim_caches()` preserves output and invalidates future scene state. [P15] | Sum shared usage once and local usage per renderer. `total_bytes()` excludes external textures, font databases, pipelines, bind groups, and driver/allocator overhead. |
 | Multi-view GPU work | `GpuBatch` retains atlas pins until one submission; a failed batch cannot submit. [P7] | Verify many distinct glyph sets, mixed formats, aborted batches, and resource-pool rejection. |
 | Presentation damage | Row-based damage and committed persistent-target baselines avoid unchanged presentation pixels. [P8] | Verify accumulated changes, discarded receipts, target replacement, and correct full fallback. |
@@ -168,6 +168,30 @@ Upstream renderer support does not imply engine API support. The native bridge c
 | Transport pressure | Native and Vulkan export pools return no slot rather than queueing unlimited frames. [N6, X1] | Retain the latest revision retry state; wait for consumer completion before storage reuse. |
 | Measurements | Comparison harness separates readback and direct GPU-complete batches and records adapter/CPU/memory data. [V3] | Do not substitute submission timing for GPU completion, or readback latency for presentation latency. |
 | Effects trust and retention | Shader replacement validates WGSL before replacing a working chain. An empty chain releases effect state; scratch textures are reused and accounted. [P22] | Validation is not a runtime-cost or termination guarantee. Reject terminal/remote/document shader input and preserve premultiplied output. |
+
+### Portable source changes awaiting acceptance
+
+The current source honors explicit text/emoji variation selectors under `EmojiPresentation::Auto`.
+It discovers system presentation families only when a run requests a presentation.
+`system_fallback = false` still restricts selection to configured families.
+Missing fonts can still prevent the requested presentation.
+
+Static faces below weight 600 synthesize requests of 600 or more with Swash outline emboldening.
+The added strength is `font_size / 24` pixels.
+Variable fonts use their weight axis instead.
+Color glyphs and terminal cell advances stay unchanged.
+This rule does not establish native pixel equality.
+
+The CPU raster cache retains at most 8192 entries, including missing glyphs.
+Its retained pixel capacity is at most the smaller of 8 MiB and `max_svg_bytes`.
+FIFO eviction does not invalidate retained screenshots or shaped rows.
+An oversized raster serves its current draw without remaining cached.
+Font databases, rasterizer scratch space, output pixels, and transient rasters remain outside this cache limit.
+
+The hardware smoke now adds transparent Unicode and decoration fixtures.
+It checks sparse retention, fresh-render agreement, shared-cache trimming, external replacement, and four transparent presentation formats.
+With `render-cpu`, it also compares CPU/GPU premultiplied bytes with a four-level maximum tolerance.
+These new checks have not run as part of the measured acceptance below.
 
 ### Measured Linux acceptance
 
@@ -275,7 +299,8 @@ Its SHA-256 is `e8f831bde1b556d74b3fef53cd22d0a9ab78890d401397fa121e85711dff1472
 ### Remote Metal availability
 
 Read-only GitHub queries found zero repository self-hosted runners.
-The workflow requires labels `self-hosted`, `macOS`, and `gpu` for hardware acceptance.
+The optional Metal job requires `self-hosted`, `macOS`, and `gpu`. It does not wait for the hosted compilation matrix.
+On a Mac outside Actions, run `bash scripts/check-gpu-portability.sh hardware --backend metal`.
 The organization runner query returned HTTP 403, so organization-level availability remains unknown.
 The configured SSH host inventory exposed no identifiable macOS acceptance host.
 
@@ -321,7 +346,7 @@ GPU image checks are explicitly ignored hardware tests. A normal test run does n
 
 Existing scene, shaping, texture-consumer, presentation-format, and retained-output checks cover additional subsets. They do not establish complete native parity. [V1]
 
-`gpu_portability` provides a bounded hardware smoke with explicit Vulkan, Metal, or DX12 selection. With `render-cpu`, it also checks device replacement. [V2]
+`gpu_portability` provides a bounded hardware smoke with explicit Vulkan, Metal, or DX12 selection. With `render-cpu`, it also checks CPU/GPU transparent output and device replacement. [V2]
 
 `gpu_compare` provides matched-source fixtures and separate readback/direct measurement paths. Its hidden cursor fixture does not establish cursor, composition, or search parity. [V3]
 
@@ -332,6 +357,8 @@ These additional commands identify available checks; only results explicitly rec
 ```sh
 cargo test --release --offline --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --lib render_core::scene::tests::
 cargo test --release --offline --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --lib wgpu_renderer::tests::
+cargo test --release --offline --no-default-features --features render-cpu,render-gpu --lib render_core::shaping::tests::
+cargo test --release --offline --no-default-features --features render-cpu --lib render_core::text_raster::tests::
 cargo run --release --offline --no-default-features --features render-cpu,render-gpu --example gpu_portability -- --backend vulkan
 cargo test --release --offline --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --lib wgpu_renderer::images::tests:: -- --ignored
 ```
@@ -376,5 +403,5 @@ Repository links refer to the inspected worktree. Symbol names are stable eviden
 - **U3:** Pinned upstream [`cell_text.v.glsl`](https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/src/renderer/shaders/glsl/cell_text.v.glsl), linear colors, minimum contrast and cursor foreground.
 - **X1:** [`render-interop/src/vulkan.rs`](../crates/native/render-interop/src/vulkan.rs), same-device/import restrictions; [`native.rs`](../crates/native/render-interop/src/native.rs), exportable allocations and explicit sync.
 - **V1:** [`graphics/wgpu_renderer/tests.rs`](../src/graphics/wgpu_renderer/tests.rs), [`graphics/render_core/scene_tests.rs`](../src/graphics/render_core/scene_tests.rs), [`graphics/render_core/shaping_tests.rs`](../src/graphics/render_core/shaping_tests.rs), [`graphics/render_core/images/tests.rs`](../src/graphics/render_core/images/tests.rs), [`graphics/render_core/grid/tests.rs`](../src/graphics/render_core/grid/tests.rs). These cover portable behavior, not complete native feature parity.
-- **V2:** [`gpu_portability/main.rs`](../examples/gpu_portability/main.rs), selected hardware backend, pixels, external targets, presentation formats, and optional recovery.
+- **V2:** [`gpu_portability/main.rs`](../examples/gpu_portability/main.rs), selected hardware backend, opaque/transparent pixels, Unicode/decorations, retained/fresh output, cache trimming, external targets, presentation formats, optional CPU comparison and recovery.
 - **V3:** [`gpu_compare/workload.rs`](../examples/gpu_compare/workload.rs), fixture and marker; [`direct.rs`](../examples/gpu_compare/direct.rs), independent view targets; [`report.rs`](../examples/gpu_compare/report.rs), CPU/completion/fidelity statistics.

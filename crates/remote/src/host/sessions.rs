@@ -66,9 +66,26 @@ impl HostedSessions for HashMap<SessionId, Session> {
         id: SessionId,
         mutate: impl FnOnce(&mut Session) -> R,
     ) -> Option<(SessionId, R)> {
-        let session = self.get_mut(&id)?;
+        let mut mutation = MapMutation {
+            session: Some(self.remove(&id)?),
+            sessions: self,
+        };
+        let session = mutation.session.as_mut().unwrap();
         let result = mutate(session);
         Some((session.id(), result))
+    }
+}
+
+// Retain the current identity even when a mutation replaces the session and unwinds.
+struct MapMutation<'a> {
+    sessions: &'a mut HashMap<SessionId, Session>,
+    session: Option<Session>,
+}
+
+impl Drop for MapMutation<'_> {
+    fn drop(&mut self) {
+        let session = self.session.take().unwrap();
+        self.sessions.insert(session.id(), session);
     }
 }
 
@@ -111,5 +128,40 @@ impl<T: HostedSessions> HostedSessions for TurnSessions<'_, T> {
             *mutated = true;
             mutate(session)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use terminal_engine::SessionOptions;
+
+    #[test]
+    fn map_reindexes_replacement_even_when_mutation_unwinds() {
+        for panic_after_replacement in [false, true] {
+            let source = Session::replay(SessionOptions::default()).unwrap();
+            let replacement = Session::replay(SessionOptions::default()).unwrap();
+            let old_id = source.id();
+            let new_id = replacement.id();
+            let mut sessions = HashMap::from([(old_id, source)]);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                sessions.with_session(old_id, |session| {
+                    *session = replacement;
+                    if panic_after_replacement {
+                        panic!("replacement callback failed");
+                    }
+                    42
+                })
+            }));
+            if panic_after_replacement {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), Some((new_id, 42)));
+            }
+            assert!(!sessions.contains_key(&old_id));
+            assert_eq!(sessions.get(&new_id).unwrap().id(), new_id);
+            assert_eq!(sessions.len(), 1);
+        }
     }
 }

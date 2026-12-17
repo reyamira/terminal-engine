@@ -21,11 +21,15 @@ mod host;
 mod options;
 mod renderer;
 
-pub use dmabuf::{GpuDmabuf, GpuDmabufLease, GpuDmabufPool, GpuDmabufStats, GpuPendingDmabuf, GpuPendingSnapshot};
+pub use dmabuf::{
+    GpuDmabuf, GpuDmabufLease, GpuDmabufPool, GpuDmabufStats, GpuPendingDmabuf, GpuPendingSnapshot,
+};
 pub use frame::{GpuFrame, GpuFrameInfo, GpuPixels};
 pub use host::{GpuDeviceState, GpuEglContext, GpuHost};
 pub use options::{GpuAppearance, GpuColor, GpuFontOptions};
-pub use renderer::{GpuImeRect, GpuMetrics, GpuRenderLimits, GpuRenderer, GpuStats, GpuSynchronizedOutput};
+pub use renderer::{
+    GpuImeRect, GpuMetrics, GpuRenderLimits, GpuRenderer, GpuStats, GpuSynchronizedOutput,
+};
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
@@ -34,8 +38,12 @@ type Result<T, E = String> = std::result::Result<T, E>;
 pub fn mouse_motion_tracking(terminal: &crate::Terminal<'_, '_>) -> Result<bool> {
     let mut enabled = false;
     // SAFETY: The terminal owns the canonical native handle through this synchronous read.
-    if unsafe { ffi::gizmo_terminal_mouse_motion_tracking(terminal.inner.as_raw(), &mut enabled) } != 0 {
-        return Err(ffi::native_error("cannot query effective mouse motion tracking"));
+    if unsafe { ffi::gizmo_terminal_mouse_motion_tracking(terminal.inner.as_raw(), &mut enabled) }
+        != 0
+    {
+        return Err(ffi::native_error(
+            "cannot query effective mouse motion tracking",
+        ));
     }
     Ok(enabled)
 }

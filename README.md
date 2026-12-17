@@ -4,8 +4,8 @@
 
 ## Embed the engine
 
-For registry builds, select the matching engine release. For development,
-use a path dependency or a Git revision containing the features you need.
+The latest registry release is `0.1.3`. This checkout targets `0.2.0`.
+Use a path dependency for unreleased features. Keep all engine crates on one version.
 
 ```toml
 [dependencies]
@@ -32,6 +32,7 @@ The default build enables `shared-io` (including `pty`), `png` and `schema`. Dis
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
 | `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |
 | `document` | Adds opt-in, bounded command history and historical output to `recording`. |
+| `history-store` | Adds private, durable command results to `document` on Unix. |
 | `recognition` | Adds content detection for text and terminal cells to `session`. |
 | `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |
 | `native-offscreen` | Adds native Ghostty EGL texture and DMA-BUF output to `png` on Linux x86-64 GNU. |
@@ -48,14 +49,20 @@ Check `timed_out`, `termination` and `output_drained` separately. A timeout
 does not discard queued bytes or cancel shutdown. Continue servicing the
 session to finish. The terminal remains available for inspection.
 
+For a whole scheduler, call `request_shutdown_all` once. Inspect `requests()`
+for individual failures, then use the normal service loop and `shutdown_status`.
+One deadline covers the original set. Missing sessions do not count as drained.
+
 This targets owned process groups, not descendants that detach into other
 sessions. Linux needs process-group signaling through pidfds (6.9 or newer).
+On older Linux kernels, `ShutdownSignalMode::ProcessGroupWithLeaderFallback`
+allows signaling the pinned leader alone. This cannot stop its whole group.
 On macOS, group signaling stops when the direct child is reaped.
 Attached and replay sessions return `ErrorKind::Unsupported`.
 
 ### Source distribution and release policy
 
-All eight workspace packages target `0.1.3`. Source bundles support offline builds.
+All eight workspace packages target `0.2.0`. Source bundles support offline builds.
 The native packages use the distinct names `terminal-engine-vt` and
 `terminal-engine-vt-sys`. The patched renderer uses `terminal-engine-glyphon`;
 the optional Linux transport uses `terminal-engine-render-interop`.
@@ -87,6 +94,17 @@ output without retaining the timeline. Each line includes a sequence, signed
 time offset in microseconds, and event kind. Byte events use padded base64.
 Call `stop_stream` to flush. This event log is not an asciicast or seekable
 recording. The host owns storage, durability and recovery of incomplete lines.
+
+For crash recovery, `start_durable_recording` writes a new private journal.
+Its bounded queue stops on overflow instead of blocking terminal work.
+Check the returned handle for failures. `flush` waits for durability;
+`stop_stream` ends the journal. Use `start_recording_to` for a synchronous
+writer of your own. Input and replies require separate consent.
+
+Read trusted files with `recording::JournalRecovery::read`. It reports a
+missing stop or an incomplete final frame separately from invalid data.
+`Playback::from_shared` lets observers share one immutable recording.
+Replay never sends captured input, pointer metadata or replies to a process.
 
 Raw `Session::snapshot()` bytes contain only native VT state. To resume parsing
 across a split OSC 26, 3008 or 633 terminator, also capture `checkpoint_continuation()`
@@ -172,7 +190,7 @@ The engine owns the local client process. Its exit status can indicate a
 connection failure. Closing the local PTY does not guarantee that a remote
 process stopped. Do not retry a command solely because a connection failed.
 
-### Native remote sessions (0.1.3 release candidate)
+### Native remote sessions
 
 `terminal-engine-remote` runs the PTY on the machine doing the work. It needs
 neither SSH nor a hosted networking account. A client can leave and reattach
@@ -180,8 +198,12 @@ while the host stays alive. Stopping a standalone host ends its PTYs.
 An embedded application retains its own sessions. A saved checkpoint
 restores terminal state for replay, not a running process.
 
-For development, point both dependencies at the same checkout. After publication,
-pin `terminal-engine` and `terminal-engine-remote` to the same release:
+Use matching versions on both ends. The `0.2.0` terminal protocol negotiates
+`terminal-engine/remote/2` before attachment. It does not connect to a `0.1.3`
+terminal endpoint. The local broker and applications must also agree on
+`terminal-engine/control/2`. New readers accept version 1 parser continuations.
+
+For the published version:
 
 ```toml
 [dependencies]
@@ -192,6 +214,12 @@ terminal-engine-remote = { version = "=0.1.3", features = ["directory", "blobs"]
 The remote crate requires neither feature for direct PTY connections.
 `directory` includes `device`. Use `device` alone to omit the directory database.
 `blobs` enables the streaming export path independently.
+
+With the optional `history-store` feature, set `"history": true` and
+`"history_store": "/private/path/history.redb"` in the standalone host config.
+Keep this file outside all shared directories. A device service can use
+`Device::start_with_host` with `Host::with_archive` instead. Neither live
+session access nor a remote history grant exposes earlier sessions.
 
 **Pair only trusted machines.** A `serve` configuration gives each allowed
 peer every hosted session, including live output and scrollback. The optional
@@ -312,6 +340,13 @@ An embedded host does not export an application's recording by default.
 to seal the application's recording. This includes any input the application
 chose to record. Review capture settings before granting access.
 
+With the `device` feature, `device::managed::ManagedHost::with_scheduler`
+starts networking on a separate thread. Use `with_waker` for direct owners.
+Keep the same owner-side share, service and pump loop. Startup, failure and
+shutdown wake the owner. Read `status()` or `subscribe()` for the result.
+Call `begin_shutdown()` on the owner before waiting for network cleanup.
+This releases remote attachments, not the application's local terminals.
+
 ### Shared device service (optional, Unix)
 
 Build `cargo build --release -p terminal-engine-remote --features device`.
@@ -383,6 +418,20 @@ Use a separate OS account or sandbox for the service if apps are untrusted.
 Never give apps access to `owner.key`, `device.key` or the registry. File
 permissions alone cannot isolate processes running as the same user.
 
+#### Publish sessions from separate local processes
+
+Run one device service. Give each publisher its own key and a separate
+owner-approved `Control::SetPublisher` grant (`grant publisher ID` in the panel).
+Client approval alone does not permit publication. Never copy the device key
+to an application. A device accepts up to 16 publishers.
+
+Give `DeviceClient::publish` an `Arc<Host>` and an explicit selection from
+`publishable_sessions`. Keep the returned `Publication` alive. Each publisher
+uses one authenticated local connection for up to 256 sessions. The device
+routes terminal streams back over it, without opening an application listener.
+If the connection ends or shared membership changes, publish again explicitly.
+Keep pumping embedded owners until `Publication::shutdown` finishes.
+
 #### Typed application clients
 
 With `terminal-engine-remote`'s `device` feature, use `DeviceClient::new`
@@ -404,6 +453,12 @@ Keep the input ID until the result is known. After an uncertain outcome,
 call `receipt(host, session, id)` instead of repeating the input.
 For keyboard events, use `client.key(host, session, id, event)` instead of `input`.
 Use one replica per host and session. `watch` waits for changes without polling.
+For an immutable target, use `device::target::TargetClient::new` with
+an `Arc<DeviceClient>`, host ID and session ID. It owns its replica.
+Claim explicitly before writing. After a cancelled or failed write, query
+the receipt and reclaim or release. `close` releases the writer without
+closing other targets. Never automatically retry uncertain input.
+
 For Python, Swift and Kotlin, use
 `crates/bindings/generate-bindings.sh --device python swift kotlin`.
 
@@ -476,6 +531,15 @@ For isolated Linux outage and NAT migration checks, run
 `cargo run --release --manifest-path scripts/patchbay/Cargo.toml -- --require`.
 This needs unprivileged user namespaces, `nft`, `tc`, netem and devpts.
 Exit 77 means the platform cannot run the lab.
+
+For a live read-only check, run `cargo run -p terminal-engine-remote --features device --example reliability_tailnet -- --help`.
+`status` checks one LocalAPI socket without contacting peers. `listen` and
+`dial` require two nodes with preconfigured test keys and capability grants.
+Neither mode enrolls devices or changes policy.
+
+To exercise writer turnover with two long-lived devices and a live PTY, run
+`cargo test -p terminal-engine-remote --features device --test device device_soak -- --ignored`.
+Set `TERMINAL_ENGINE_SOAK_ROUNDS` for the desired number of revocation cycles.
 
 ### Private Iroh experiments
 
@@ -651,6 +715,13 @@ Use `Readback` only when the host needs pixels in CPU memory.
 
 ### Multiple views and retained presentation
 
+Prefer `Scheduler` when the engine can own the terminals. Keep one
+`PresentationSchedule` per renderer and session. After `service`, check
+`presentation_ready` and use `present` or `present_gpu`. Unchanged frames do
+not schedule another turn. Use `wait_for_presentation` or arm the external
+event loop with `presentation_deadline`. Invalidate after surface changes.
+Use `SessionService` when another component must own the collection.
+
 Use `GpuBatch::new(&resources)` for views on one resource pool. Call `encode`
 for native output or `render` for a full presentation. Call `submit` once.
 Dropping a batch discards its commands and forces fresh draws next time.
@@ -805,20 +876,27 @@ redraw the entire target. Pass an empty shader slice to disable them.
 
 ### Shader compatibility
 
-The engine uses `terminal-engine-glyphon` 0.1.3, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
+The engine uses `terminal-engine-glyphon` 0.2.0, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
 The vertex shader constructs its output directly to avoid invalid SPIR-V layout
 decorations on Vulkan 1.3. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
 
 ### Commands, observations and updates
 
-Terminal Engine provides Bash and Zsh hooks under MIT OR Apache-2.0. Fish
-uses Ghostty's MIT integration. Bash integration uses `--rcfile` and reads
+Terminal Engine provides Bash, Zsh and Fish execution context hooks under
+MIT OR Apache-2.0. Fish also uses Ghostty's MIT integration. Bash uses `--rcfile` and reads
 login profiles, but Bash does not set `login_shell` or run its logout file.
 Use Bash 4.4 or later with `promptvars` enabled for completion events.
+If the Bash profile already installs systemd's OSC 3008 prompt and command
+hooks, the engine uses them instead of reporting duplicate contexts.
 To check all three shells, run `cargo test --features pty --test shell_integration -- --ignored`.
 Set `shell_integration` to `false` for unmodified login-shell startup.
 The native-input bundle includes upstream Ghostty source, not just the files
 compiled into the engine. Review that archive separately before redistribution.
+
+The hooks use OSC 3008 to delimit shell and command contexts. Bash and Zsh
+also report continuation prompts. Fish closes a command scope at the next
+prompt. Remote identity and nested activity require explicit reports.
+The engine does not guess from prompt text.
 
 Shell integration emits OSC 133 markers. `Session::command_history()` borrows up to 256 commands and 256 primary prompts. Command IDs are session-local. `last_failure()` uses only explicit nonzero exit codes. `duration()` requires both start and end markers. Replay timing measures delivery, not the original process. Use `Intelligence::apply_at` for externally timed events.
 
@@ -896,7 +974,7 @@ provider is not an empty control tree. Never infer buttons from terminal text.
 
 ### Command documents and live clients
 
-These APIs are available in the development checkout, not the `0.1.2` archives.
+`0.1.3` introduced documents, reattachment and the interaction controller.
 Enable `document` to retain output at explicit command boundaries, before later
 screen changes overwrite it. This is separate from searching the current grid.
 Use `document::Options` to bound command count, retained bytes and individual
@@ -913,6 +991,21 @@ accepts only output it can verify against fresh plain text. Cursor motion or
 formatting can make output unavailable. Screen snapshots stay off for the rest
 of that document. A pause does not erase older entries, hide the live grid,
 or pause a separate recording.
+
+For durable history, open `document::Archive` with a trusted local path and
+`document::ArchiveLimits`. Call `session.start_archived_document(options, &archive)`
+instead of `start_document`. Keep the archive handle outside the session.
+It queues command results without writing to disk on the parser thread.
+Private commands, native snapshots, raw keystrokes and writer leases are excluded.
+Output can still include echoed secrets. The database is not encrypted.
+
+Check `archive.status()` for disk failures or queue exhaustion. A failure stops
+capture on that archive, not the terminal. Call `archive.flush()` off the event
+loop before shutdown. Only committed records survive an abrupt stop.
+Reopen the archive and use `archive.page(0, 100)` to read retained records.
+Pass the last cursor to read the next page. Retention applies across sessions
+and restarts, not to each session separately. Clearing a live document does
+not delete previously saved results.
 
 With `session`, keep an `attachment::AttachmentRegistry` beside the host's
 scheduler. Disconnect clients without dropping their sessions. Authorize a
@@ -956,6 +1049,10 @@ assert!(matches!(result, InteractionEffect::Ignored(IgnoreReason::ReadOnly)));
 # }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+The controller tracks held keys, extra pointer buttons and fractional
+two-axis scrolling. Revoke input on the old controller before transferring
+ownership. An observer can select and search without writing to the session.
 
 For a persistent Unix host, use `serve --socket PATH` in a private directory.
 Run `connect --socket PATH --attach UUID sync` for the full observation.
@@ -1011,7 +1108,15 @@ advance them without changing the displayed state.
 It cannot send input. Check the condition and release evidence before using
 a snapshot: a safety timeout is not an explicit release by the application.
 
-Inspect projected arguments with `schema --surface cli` or `schema --surface mcp`.
+Opcon defines the command contracts, including connection-local socket
+commands. Inspect them with `schema --surface cli`, `schema --surface mcp`
+or `schema --surface socket`. UniFFI calls the engine directly.
+
+Grant `--allow document` separately for `document_start`, `document_history`,
+`document_search`, `document_stop` and `document_clear`. Starting capture
+requires `capture_consent: true` and explicit command and byte limits.
+On a persistent socket, claim input before changing capture. Disconnecting
+does not stop capture. History and search never appear in automatic updates.
 Generate bindings with `typescript --surface cli` or `typescript --surface mcp`.
 Use a lossless JSON codec for 64-bit revisions. The CLI uses `executable`
 and `session`; MCP uses `program` and `id`. Exposure does not grant authority.
@@ -1033,6 +1138,12 @@ Use `Condition.from_json()` with the same condition format. Python observations
 expose typed `intelligence` and revision fields. `send` returns an admission
 receipt. Check the result's `failure` field after an interaction, even if
 the call returned normally.
+Use `interactive_controller()` for local input, `observer_view()` for a
+separate read-only view and `start_document()` for opt-in command history.
+With `--device`, `DeviceClient.target()` binds calls to one host and session.
+Use that target for all lease operations. For local wheel installation, see
+[distribution](docs/distribution.md).
+
 Generate a language module with `bash crates/bindings/generate-bindings.sh python`
 from a source checkout. Substitute `swift` or `kotlin` for other languages.
 Run `bash crates/bindings/run-language-proof.sh swift` with `swiftc` installed.

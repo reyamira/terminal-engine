@@ -29,6 +29,25 @@ impl Session {
         self.effects.borrow().intelligence.latest_command().copied()
     }
 
+    /// Latest unfinished command. No text or process query is needed.
+    pub fn active_command(&self) -> Option<CommandRecord> {
+        self.effects.borrow().intelligence.active_command().copied()
+    }
+
+    /// Latest explicit command end; a prompt or process exit is not completion.
+    pub fn last_completed_command(&self) -> Option<CommandRecord> {
+        self.effects
+            .borrow()
+            .intelligence
+            .last_completed_command()
+            .copied()
+    }
+
+    /// Latest explicit nonzero command status, not a guessed output error.
+    pub fn last_failure(&self) -> Option<CommandRecord> {
+        self.effects.borrow().intelligence.last_failure().copied()
+    }
+
     pub fn command(&self, id: CommandId) -> Option<CommandRecord> {
         self.effects.borrow().intelligence.command(id).copied()
     }

@@ -50,7 +50,7 @@ def inventory():
                 paths.add(path)
     paths.add(ROOT / "crates/native/libghostty-vt-sys/native/inputs.rs")
     paths.update(ROOT / "resources/terminal-engine" / name
-                 for name in ("bash.sh", "zsh/.zshenv"))
+                 for name in ("bash.sh", "fish/vendor_conf.d/terminal-engine.fish", "zsh/.zshenv"))
     paths.add(ROOT / "resources/ghostty/shell-integration/fish/vendor_conf.d/ghostty-shell-integration.fish")
     notices = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(paths)}

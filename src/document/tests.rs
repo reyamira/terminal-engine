@@ -363,6 +363,7 @@ fn legacy_recording_checkpoint_reports_unknown_initial_command_state() -> Result
         if without_continuation {
             checkpoint.remove("continuation");
         } else {
+            checkpoint["continuation"]["version"] = serde_json::json!(1);
             checkpoint
                 .get_mut("continuation")
                 .unwrap()

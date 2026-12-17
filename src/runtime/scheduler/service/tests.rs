@@ -284,3 +284,230 @@ fn contended_bulk_yields_to_interactive_output_between_buffers() {
     }
     assert!(first.output_drained() && second.output_drained());
 }
+
+#[cfg(feature = "pty")]
+#[test]
+fn direct_service_revokes_wakers_on_removal_replacement_and_drop() {
+    use std::sync::atomic::AtomicUsize;
+    fn drained_session(marker: &str) -> Session {
+        let mut session = finished_session(marker);
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.set_waker(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            session.tick().unwrap();
+            if session.output_drained() {
+                return session;
+            }
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+        }
+    }
+    let mut session = drained_session("kept");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = wakes.clone();
+    let first: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let first_lifetime = Arc::downgrade(&first);
+    let mut service = SessionService::default();
+    service.set_waker(first);
+    service.service([&mut session]);
+    service.set_waker(Arc::new(|| {}));
+    assert!(first_lifetime.upgrade().is_none());
+
+    let count = wakes.clone();
+    let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let callback_lifetime = Arc::downgrade(&callback);
+    service.set_waker(callback);
+    service.service([&mut session]);
+    let mut old = std::mem::replace(&mut session, drained_session("replacement"));
+    service.service([&mut session]);
+    let before = wakes.load(Ordering::Relaxed);
+    old.set_transport_limits(crate::TransportLimits::default())
+        .unwrap();
+    assert_eq!(wakes.load(Ordering::Relaxed), before);
+    service.service(std::iter::empty::<&mut Session>());
+    let before = wakes.load(Ordering::Relaxed);
+    // Updating capacity notifies the installed input callback, even after output ends.
+    session
+        .set_transport_limits(crate::TransportLimits::default())
+        .unwrap();
+    assert_eq!(wakes.load(Ordering::Relaxed), before);
+    service.service([&mut session]);
+    drop(service);
+    assert!(callback_lifetime.upgrade().is_none());
+    let before = wakes.load(Ordering::Relaxed);
+    session
+        .set_transport_limits(crate::TransportLimits::default())
+        .unwrap();
+    assert_eq!(wakes.load(Ordering::Relaxed), before);
+}
+
+#[cfg(feature = "pty")]
+#[test]
+fn coordinated_shutdown_keeps_siblings_serviced_and_reports_request_failures() {
+    let mut scheduler = Scheduler::default();
+    let mut first = finished_session("FIRST FINAL");
+    let second = finished_session("SECOND FINAL");
+    // One-buffer turns exercise fair draining rather than serial shutdown loops.
+    let mut limits = first.resource_limits().unwrap();
+    limits.output_buffer_bytes = std::num::NonZeroUsize::new(8);
+    first.set_resource_limits(limits).unwrap();
+    let first_id = scheduler.insert(first).unwrap();
+    let second_id = scheduler.insert(second).unwrap();
+    let replay_id = scheduler
+        .insert(Session::replay(SessionOptions::default()).unwrap())
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    let mode = crate::ShutdownSignalMode::ProcessGroupWithLeaderFallback;
+    #[cfg(not(target_os = "linux"))]
+    let mode = crate::ShutdownSignalMode::ProcessGroup;
+    let shutdown = scheduler
+        .request_shutdown_all_with_mode(
+            crate::ShutdownOptions {
+                grace_period: Duration::ZERO,
+                timeout: Duration::from_secs(2),
+            },
+            mode,
+        )
+        .unwrap();
+    assert!(shutdown.requests().iter().any(|(id, result)| {
+        *id == replay_id && result.as_ref().unwrap_err().kind() == crate::ErrorKind::Unsupported
+    }));
+    loop {
+        let updates = scheduler.service();
+        assert!(updates.iter().all(|update| update.error.is_none()));
+        let status = scheduler.shutdown_status(&shutdown);
+        assert!(
+            !status.complete,
+            "failed requests must not appear successful"
+        );
+        if status
+            .sessions
+            .iter()
+            .all(|(_, outcome)| outcome.output_drained)
+        {
+            break;
+        }
+        assert!(!status.timed_out);
+        scheduler.wait(Some(shutdown.remaining()));
+    }
+    for (id, marker) in [(first_id, "FIRST FINAL"), (second_id, "SECOND FINAL")] {
+        assert!(
+            scheduler
+                .with_session(id, |session| {
+                    session.read("screen", "plain").unwrap().contains(marker)
+                })
+                .unwrap()
+                .1
+        );
+    }
+    scheduler.remove(second_id).unwrap();
+    assert_eq!(
+        scheduler.shutdown_status(&shutdown).missing,
+        vec![second_id]
+    );
+}
+
+#[cfg(feature = "pty")]
+#[test]
+fn coordinated_live_shutdown_drains_query_replies_and_escalates_without_serial_waits() {
+    use std::process::Command;
+    let mut scheduler = Scheduler::default();
+    scheduler.set_service_time_budget(Duration::ZERO);
+    let mut ids = Vec::new();
+    for (name, ignore_hangup) in [("graceful", false), ("forced", true)] {
+        let mut command = Command::new("python3");
+        command.args(["-u", "-c",
+            "import signal,sys\nname=sys.argv[1]\ndef done(sig,frame):\n print('\\x1b[6nFINAL '+name,flush=True)\n sys.exit(19)\nsignal.signal(signal.SIGHUP,signal.SIG_IGN if sys.argv[2]=='yes' else done)\nprint('\\x1b]2;READY\\x07',flush=True)\nwhile True: signal.pause()\n",
+            name, if ignore_hangup { "yes" } else { "no" }]);
+        let mut session = Session::spawn_command(SessionOptions::default(), command).unwrap();
+        session
+            .set_transport_limits(crate::TransportLimits {
+                output_bytes: Some(8),
+                ..Default::default()
+            })
+            .unwrap();
+        ids.push(scheduler.insert(session).unwrap());
+    }
+    let limit = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(
+            scheduler
+                .service()
+                .iter()
+                .all(|update| update.error.is_none())
+        );
+        if ids
+            .iter()
+            .all(|id| scheduler.session(*id).unwrap().info().title == "READY")
+        {
+            break;
+        }
+        assert!(Instant::now() < limit);
+        scheduler.wait(Some(limit.saturating_duration_since(Instant::now())));
+    }
+    #[cfg(target_os = "linux")]
+    let mode = crate::ShutdownSignalMode::ProcessGroupWithLeaderFallback;
+    #[cfg(not(target_os = "linux"))]
+    let mode = crate::ShutdownSignalMode::ProcessGroup;
+    let shutdown = scheduler
+        .request_shutdown_all_with_mode(
+            crate::ShutdownOptions {
+                grace_period: Duration::from_millis(100),
+                timeout: Duration::from_secs(2),
+            },
+            mode,
+        )
+        .unwrap();
+    assert!(shutdown.requests().iter().all(|(_, result)| result.is_ok()));
+    loop {
+        assert!(
+            scheduler
+                .service()
+                .iter()
+                .all(|update| update.error.is_none())
+        );
+        let status = scheduler.shutdown_status(&shutdown);
+        if status.complete {
+            assert!(!status.timed_out);
+            break;
+        }
+        assert!(!status.timed_out);
+        scheduler.wait(Some(shutdown.remaining()));
+    }
+    assert_eq!(
+        scheduler.session(ids[0]).unwrap().termination(),
+        Some(crate::ProcessTermination::Exited { code: 19 }),
+    );
+    assert!(matches!(
+        scheduler.session(ids[1]).unwrap().termination(),
+        Some(crate::ProcessTermination::Signaled {
+            signal: libc::SIGKILL,
+            ..
+        }),
+    ));
+    assert!(
+        scheduler
+            .with_session(ids[0], |session| {
+                session
+                    .read("screen", "plain")
+                    .unwrap()
+                    .contains("FINAL graceful")
+            })
+            .unwrap()
+            .1
+    );
+    assert!(
+        scheduler
+            .with_session(ids[0], |session| session.send_tracked(b"explicit"))
+            .unwrap()
+            .1
+            .is_err()
+    );
+}

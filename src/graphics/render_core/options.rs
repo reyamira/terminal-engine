@@ -32,13 +32,16 @@ pub struct Typography {
     pub fallback_families: Vec<String>,
     /// Permit other loaded fonts after the configured families.
     pub system_fallback: bool,
+    /// Requested weight. Static faces below 600 synthesize requests of 600 or more.
     pub normal_weight: u16,
+    /// Requested bold weight; terminal cell advances do not change.
     pub bold_weight: u16,
     pub bold_family: Option<String>,
     pub italic_family: Option<String>,
     pub bold_italic_family: Option<String>,
     /// Additional monochrome outline thickening in pixels; color glyphs stay unchanged.
     pub thickening: f32,
+    /// Explicit VS15/VS16 selectors override this preference when a suitable face exists.
     pub emoji_presentation: EmojiPresentation,
     /// Horizontal ink offset in pixels; cell positions and widths stay unchanged.
     pub offset_x: f32,

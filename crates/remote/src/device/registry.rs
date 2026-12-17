@@ -25,6 +25,9 @@ const MAX_TICKET: usize = 64 * 1024;
 pub struct Snapshot {
     pub devices: HashMap<EndpointId, Identity>,
     pub apps: HashMap<EndpointId, Identity>,
+    /// Dedicated publishing keys have no broker or device privileges.
+    #[serde(default)]
+    pub publishers: HashMap<EndpointId, Identity>,
     pub pending: HashMap<EndpointId, Identity>,
     pub hosts: HashMap<EndpointId, Contact>,
 }
@@ -143,6 +146,16 @@ impl State {
         for id in self.snapshot.apps.keys() {
             self.external(*id)?;
         }
+        for id in self.snapshot.publishers.keys() {
+            self.external(*id)?;
+            if self.snapshot.apps.contains_key(id)
+                || self.snapshot.devices.contains_key(id)
+                || self.snapshot.pending.contains_key(id)
+                || self.snapshot.hosts.contains_key(id)
+            {
+                return Err(Error::Denied);
+            }
+        }
         if self
             .snapshot
             .pending
@@ -210,14 +223,19 @@ impl Registry {
 
     #[cfg(feature = "directory")]
     pub(super) fn directory_grant(&self, peer: EndpointId) -> Result<super::Grant> {
+        self.grant(|snapshot| snapshot.devices.get(&peer))
+    }
+
+    pub(super) fn publisher_grant(&self, peer: EndpointId) -> Result<super::Grant> {
+        self.grant(|snapshot| snapshot.publishers.get(&peer))
+    }
+
+    fn grant(&self, lookup: impl FnOnce(&Snapshot) -> Option<&Identity>) -> Result<super::Grant> {
         let state = self.state.lock().map_err(|_| Error::Denied)?;
         if self.unusable.load(Ordering::Acquire) {
             return Err(Error::Denied);
         }
-        state
-            .snapshot
-            .devices
-            .get(&peer)
+        lookup(&state.snapshot)
             .filter(|identity| identity.grant.valid())
             .map(|identity| identity.grant.clone())
             .ok_or(Error::Denied)
@@ -231,6 +249,7 @@ impl Registry {
             || state.external(id).is_err()
             || state.revoked.contains(&id)
             || state.snapshot.apps.contains_key(&id)
+            || state.snapshot.publishers.contains_key(&id)
             || state.snapshot.pending.contains_key(&id)
             || state
                 .snapshot
@@ -448,7 +467,19 @@ impl Registry {
                 state.snapshot.apps.insert(id, identity);
             } else {
                 state.snapshot.apps.remove(&id);
+                state.snapshot.publishers.remove(&id);
             }
+            Ok(())
+        })
+    }
+
+    /// Approve publishing only. Removing an app also removes this approval.
+    pub fn publisher(&self, id: EndpointId, identity: Identity) -> Result<()> {
+        self.change(|state| {
+            if !identity.grant.valid() {
+                return Err(Error::Denied);
+            }
+            state.snapshot.publishers.insert(id, identity);
             Ok(())
         })
     }

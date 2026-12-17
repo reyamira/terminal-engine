@@ -2,7 +2,12 @@
 //! Callbacks run synchronously on that thread and must return promptly.
 #[cfg(feature = "device")]
 mod device;
+#[path = "remote/key.rs"]
+mod key;
+mod local;
 mod owner;
+pub use key::*;
+pub use local::*;
 mod records;
 #[cfg(feature = "remote")]
 mod remote;
@@ -245,7 +250,7 @@ pub struct SpawnOptions {
 
 #[derive(uniffi::Object)]
 pub struct Session {
-    owner: Owner<owner::Request>,
+    owner: Arc<Owner<owner::Request>>,
 }
 
 #[uniffi::export]
@@ -281,7 +286,7 @@ impl Session {
         listener: Option<Box<dyn EventListener>>,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            owner: owner::start(options, listener)?,
+            owner: Arc::new(owner::start(options, listener)?),
         }))
     }
 

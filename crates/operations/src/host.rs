@@ -192,17 +192,7 @@ impl TerminalOperations {
         scheduler: &mut Scheduler,
         request: TerminalRequest,
     ) -> Result<Operation, Failure> {
-        self.permissions.authorize(match &request {
-            TerminalRequest::Spawn { .. } => "spawn",
-            TerminalRequest::Observe { .. } => "observe",
-            TerminalRequest::Capture { .. } => "capture",
-            TerminalRequest::Send { .. } => "send",
-            TerminalRequest::Delivery { .. } => "delivery",
-            TerminalRequest::Wait { .. } => "wait",
-            TerminalRequest::Interact { .. } => "interact",
-            TerminalRequest::Resize { .. } => "resize",
-            TerminalRequest::Terminate { .. } => "terminate",
-        })?;
+        self.permissions.authorize(request.operation_name())?;
         let result = match request {
             TerminalRequest::Spawn { request } => {
                 let mut command = std::process::Command::new(request.program);
@@ -347,6 +337,26 @@ impl TerminalOperations {
                 encode(contract::Terminated {
                     session_id: id.to_string(),
                 })?
+            }
+            TerminalRequest::DocumentStart { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                crate::document::start(scheduler, id, request)?
+            }
+            TerminalRequest::DocumentStop { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                crate::document::stop(scheduler, id)?
+            }
+            TerminalRequest::DocumentClear { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                crate::document::clear(scheduler, id)?
+            }
+            TerminalRequest::DocumentHistory { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                crate::document::history(scheduler, id, request)?
+            }
+            TerminalRequest::DocumentSearch { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                crate::document::search(scheduler, id, request)?
             }
         };
         Ok(Operation::Complete(result))

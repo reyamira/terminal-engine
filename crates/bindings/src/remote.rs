@@ -1,4 +1,5 @@
 //! Remote clients keep network futures and the native replica on one owned thread.
+pub use crate::key::*;
 use crate::{InputDelivery, InputReceipt, Observation, owner::convert_observation};
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 use terminal_engine_remote::{
@@ -7,8 +8,6 @@ use terminal_engine_remote::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 
-mod key;
-pub use key::*;
 pub(crate) mod owner;
 
 type Result<T, E = RemoteError> = std::result::Result<T, E>;
@@ -182,7 +181,7 @@ impl RemoteClient {
     /// Encode using live host modes. Query the UUID after uncertainty, never replay.
     pub fn key(&self, input_id: String, event: KeyInput) -> Result<RemoteInputStatus> {
         let id = input_id.parse().map_err(invalid)?;
-        let event = event.native()?;
+        let event = event.native().map_err(invalid)?;
         self.run(move |client, _| async move {
             Ok(input_status(client.key(id, event).await.map_err(remote)?))
         })

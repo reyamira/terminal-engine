@@ -25,7 +25,7 @@ pub use identity::{generate_key, read_key};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 pub use keys::{KeyAction, KeyInput, PhysicalKey};
 pub use launch::Capture;
-pub use network::Network;
+pub use network::{ALPN as TERMINAL_ALPN, Network};
 pub use protocol::*;
 pub use replica::Replica;
 pub use server::Active;
