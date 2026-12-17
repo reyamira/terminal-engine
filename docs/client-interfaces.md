@@ -26,10 +26,25 @@ For Kotlin/JVM, set `JNA_JAR` and run `bash crates/bindings/package-native.sh ko
 Include the generated jar, JNA and Kotlin standard library on the classpath.
 These packages target the build host, not iOS or Android.
 
-## Experimental Node.js and C consumers
+## Native Node.js
 
-Run `bash crates/bindings/examples/interop/run-proof.sh` to exercise local PTYs from C and Node-API.
-These examples test native access without relying on UniFFI internals.
+Run `npm --prefix crates/node run build` with the native inputs configured.
+This builds a napi-rs addon, the JavaScript package and a host-specific binary package under `crates/node/dist`.
+Run `npm --prefix crates/node run test:package` to test an installed package pair.
+The addon provides direct access to local PTYs. Only use it from trusted code.
+
+After building the addon, compare the same PTY scenarios across the four native clients:
+
+```sh
+python3 crates/bindings/conformance/run.py --languages python swift kotlin node
+```
+
+The checks compare UTF-8 input, accepted byte ranges, delivery, resize, errors and child exit status.
+
+## Experimental C consumer
+
+Run `bash crates/bindings/examples/interop/run-proof.sh` to exercise local PTYs from C.
+This example tests native access without relying on UniFFI internals.
 The example header does not define a stable ABI. Do not ship it as an engine SDK.
 Use the [operation clients](#typed-operations-and-typescript) for host-managed sessions and permission checks.
 

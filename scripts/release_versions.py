@@ -26,8 +26,9 @@ def prepare(version):
 
     manifests = workspace()
     names = {data["package"]["name"] for data in manifests.values()}
+    node = ROOT / "crates/node"
     edits = {}
-    for path in manifests:
+    for path in (*manifests, node / "Cargo.toml"):
         data = tomlkit.parse(path.read_text())
         data["package"]["version"] = version
         for table in [data, *data.get("target", {}).values()]:
@@ -38,6 +39,19 @@ def prepare(version):
                             raise ValueError(f"Unexpected local dependency in {path}: {name}")
                         dep["version"] = "=" + version
         edits[path] = tomlkit.dumps(data)
+
+    npm = node / "package.json"
+    sdk = json.loads(npm.read_text())
+    sdk["version"] = version
+    for name in sdk["optionalDependencies"]:
+        if name.startswith(sdk["name"] + "-"):
+            sdk["optionalDependencies"][name] = version
+    edits[npm] = json.dumps(sdk, indent=2) + "\n"
+    npm_lock = node / "package-lock.json"
+    lock = json.loads(npm_lock.read_text())
+    lock["version"] = lock["packages"][""]["version"] = version
+    lock["packages"][""]["optionalDependencies"] = dict(sorted(sdk["optionalDependencies"].items()))
+    edits[npm_lock] = json.dumps(lock, indent=2) + "\n"
 
     # Change only the current engine version, not historical or upstream versions.
     documentation = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md")),
@@ -68,7 +82,8 @@ def prepare(version):
             print(f"Updated {path.relative_to(ROOT)}")
 
     # Cargo owns the lockfile format. Resolve only against cached dependencies.
-    for directory in (ROOT, ROOT / "scripts/iroh-lab", ROOT / "scripts/patchbay", ROOT / "crates/wasm"):
+    for directory in (ROOT, ROOT / "scripts/iroh-lab", ROOT / "scripts/patchbay",
+                      ROOT / "crates/wasm", ROOT / "crates/bindings/examples/interop", node):
         subprocess.run(["cargo", "metadata", "--offline", "--all-features", "--format-version=1"],
                        cwd=directory, stdout=subprocess.DEVNULL, check=True)
     print(f"Prepared {version}. Review and commit the candidate before the final check.")

@@ -5,6 +5,11 @@ remote_python executable runs the direct-host contracts and remote reference.
 """
 
 import argparse
+import base64
+import csv
+from email.parser import BytesParser
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +21,7 @@ import zipfile
 
 INSTALLED_CHECK = """
 import json
+import hashlib
 from importlib.metadata import distribution
 from pathlib import Path
 import sys
@@ -36,6 +42,13 @@ assert info['features'] == expected, info
 assert info['variant'] == expected[-1], info
 libraries = list(root.glob('*.so')) + list(root.glob('*.dylib'))
 assert len(libraries) == 1 and not libraries[0].is_symlink(), libraries
+assert hashlib.sha256(libraries[0].read_bytes()).hexdigest() == info['target']['library_sha256']
+dist = distribution('terminal-engine-bindings')
+files = {str(file) for file in dist.files}
+for suffix in ('LICENSE-MIT', 'LICENSE-APACHE', 'notices/native/NOTICE',
+               'notices/resources/GHOSTTY-MIT.txt', 'notices/REDISTRIBUTION.txt',
+               'notices/license-inventory.json'):
+    assert any(file.endswith('.dist-info/licenses/' + suffix) for file in files), suffix
 print(json.dumps({'installed_package': str(root), **info}))
 """
 
@@ -64,13 +77,55 @@ def main():
         args.device_proof.resolve(strict=True) if args.device_proof else None
     )
     with zipfile.ZipFile(wheel) as archive:
+        names = archive.namelist()
+        if len(names) != len(set(names)) or any(
+            name.startswith("/") or ".." in Path(name).parts for name in names
+        ):
+            parser.error("Wheel contains duplicate or unsafe archive paths")
         info = json.loads(archive.read("terminal_engine_bindings/_build.json"))
-        wheel_metadata = next(
-            name for name in archive.namelist() if name.endswith(".dist-info/WHEEL")
-        )
-        metadata = archive.read(wheel_metadata).decode()
-        if "Root-Is-Purelib: false" not in metadata or "Tag: py3-none-" not in metadata:
-            parser.error("Expected a platform-specific, Python ABI-independent wheel")
+        metadata_paths = [name for name in names if name.endswith(".dist-info/WHEEL")]
+        if len(metadata_paths) != 1:
+            parser.error("Expected exactly one wheel metadata directory")
+        metadata_path = metadata_paths[0]
+        dist_info = metadata_path.rsplit("/", 1)[0]
+        metadata = BytesParser().parsebytes(archive.read(metadata_path))
+        tag = "py3-none-" + info["target"]["platform"].replace("-", "_").replace(".", "_")
+        if metadata["Root-Is-Purelib"] != "false" or metadata.get_all("Tag") != [tag]:
+            parser.error("Wheel tag does not match its native build target")
+        if not wheel.name.endswith("-" + tag + ".whl"):
+            parser.error("Wheel filename does not match its native build target")
+        project = BytesParser().parsebytes(archive.read(dist_info + "/METADATA"))
+        if project["Version"] != info["version"]:
+            parser.error("Wheel metadata version does not match its generated API")
+        library_name = {"linux": "libterminal_engine_bindings.so",
+                        "darwin": "libterminal_engine_bindings.dylib"}[info["target"]["os"]]
+        library_path = "terminal_engine_bindings/" + library_name
+        libraries = [name for name in names if name.endswith((".so", ".dylib"))]
+        if libraries != [library_path]:
+            parser.error("Expected exactly the target native library")
+        if hashlib.sha256(archive.read(library_path)).hexdigest() != info["target"]["library_sha256"]:
+            parser.error("Native library does not match its build input digest")
+        for suffix in ("LICENSE-MIT", "LICENSE-APACHE", "notices/native/NOTICE",
+                       "notices/resources/GHOSTTY-MIT.txt", "notices/REDISTRIBUTION.txt",
+                       "notices/license-inventory.json"):
+            if dist_info + "/licenses/" + suffix not in names:
+                parser.error("Missing redistribution notice: " + suffix)
+        record_path = dist_info + "/RECORD"
+        recorded = set()
+        for name, digest, size in csv.reader(io.StringIO(archive.read(record_path).decode())):
+            if name in recorded or name not in names:
+                parser.error("Invalid or duplicate wheel RECORD member")
+            recorded.add(name)
+            if name == record_path:
+                if digest or size:
+                    parser.error("RECORD must not hash itself")
+                continue
+            data = archive.read(name)
+            expected = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+            if digest != expected or size != str(len(data)):
+                parser.error("Wheel RECORD digest or size mismatch: " + name)
+        if recorded != set(names):
+            parser.error("Wheel RECORD does not cover every archive member")
     if fixture and "remote" not in info["features"]:
         parser.error("--remote-proof requires a remote-enabled wheel")
     if device_binary and "device" not in info["features"]:
@@ -83,6 +138,9 @@ def main():
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)
         environment.pop("PYTHONHOME", None)
+        for variable in ("LD_LIBRARY_PATH", "LD_PRELOAD", "DYLD_LIBRARY_PATH",
+                         "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"):
+            environment.pop(variable, None)
         venv_path = directory / "venv"
         venv.EnvBuilder(with_pip=True).create(venv_path)
         python = venv_path / "bin/python"

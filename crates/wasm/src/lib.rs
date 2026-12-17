@@ -44,9 +44,13 @@ impl Replay {
         if !milliseconds.is_finite() || milliseconds < 0.0 {
             return Err(JsError::new("seek time must be finite and nonnegative"));
         }
-        let position = Duration::from_secs_f64(
-            (milliseconds / 1000.0).min(self.recording.duration().as_secs_f64()),
-        );
+        let duration = self.recording.duration();
+        // Preserve the exact final timestamp across the lossy JS number conversion.
+        let position = if milliseconds >= self.duration_ms() {
+            duration
+        } else {
+            Duration::from_secs_f64(milliseconds / 1000.0).min(duration)
+        };
         if position < self.position {
             self.terminal = initial_terminal(&self.recording).map_err(|e| JsError::new(&e))?;
             self.next_event = 0;

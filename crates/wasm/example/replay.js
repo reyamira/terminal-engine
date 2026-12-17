@@ -8,6 +8,10 @@ let replay;
 let animation;
 let startTime = 0;
 let startPosition = 0;
+let active = true;
+let ready = false;
+let fileRead = 0;
+let loadedSource;
 
 const sample = [
   { version: 2, width: 64, height: 10 },
@@ -83,16 +87,20 @@ function seek(position) {
 }
 
 function load() {
+  if (!active || !ready) return;
+  fileRead++;
   stop();
   try {
     const source = elements.source.value;
-    if (new TextEncoder().encode(source).length > maxFileBytes) throw new Error('Recording file limit exceeded');
+    // UTF-8 needs at least one byte per UTF-16 code unit. Avoid encoding huge pastes.
+    if (source.length > maxFileBytes || new TextEncoder().encode(source).length > maxFileBytes) throw new Error('Recording file limit exceeded');
     let isCast = false;
-    try { isCast = JSON.parse(source.split('\n').find(line => line.trim())).version === 2; }
+    try { isCast = JSON.parse(source.trimStart().split('\n', 1)[0]).version === 2; }
     catch { /* Pretty-printed portable JSON is parsed by the Rust importer. */ }
     const next = isCast ? Replay.fromAsciicast(source) : Replay.fromPortableJson(source);
     replay?.free();
     replay = next;
+    loadedSource = source;
     elements.seek.max = replay.durationMs;
     for (const id of ['play', 'reset', 'seek']) elements[id].disabled = false;
     seek(0);
@@ -100,12 +108,20 @@ function load() {
 }
 
 elements.load.addEventListener('click', load);
+elements.source.addEventListener('input', () => { fileRead++; });
 elements.file.addEventListener('change', async () => {
+  const request = ++fileRead;
   const file = elements.file.files[0];
   if (!file) return;
   if (file.size > maxFileBytes) { elements.status.textContent = 'Recording file limit exceeded'; return; }
-  try { elements.source.value = await file.text(); load(); }
-  catch (error) { elements.status.textContent = error.message; }
+  try {
+    const source = await file.text();
+    if (!active || request !== fileRead) return;
+    elements.source.value = source;
+    load();
+  } catch (error) {
+    if (active && request === fileRead) elements.status.textContent = error.message;
+  }
 });
 elements.seek.addEventListener('input', () => { stop(); seek(Number(elements.seek.value)); });
 elements.reset.addEventListener('click', () => { stop(); seek(0); });
@@ -123,10 +139,27 @@ elements.play.addEventListener('click', () => {
   };
   animation = requestAnimationFrame(tick);
 });
-window.addEventListener('pagehide', () => { stop(); replay?.free(); replay = undefined; });
-window.addEventListener('pageshow', event => { if (event.persisted && !replay) load(); });
+window.addEventListener('pagehide', () => {
+  active = false;
+  fileRead++;
+  stop();
+  replay?.free();
+  replay = undefined;
+  for (const id of ['play', 'reset', 'seek']) elements[id].disabled = true;
+});
+window.addEventListener('pageshow', () => {
+  active = true;
+  if (ready && !replay) {
+    // Restore the loaded recording, not an invalid draft left in the text area.
+    const draft = elements.source.value;
+    elements.source.value = loadedSource ?? draft;
+    load();
+    elements.source.value = draft;
+  }
+});
 try {
   await init();
+  ready = true;
   elements.source.value = sample;
   for (const id of ['source', 'file', 'load']) elements[id].disabled = false;
   load();

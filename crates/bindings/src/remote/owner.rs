@@ -2,6 +2,7 @@
 use super::{RemoteError, failed};
 use std::{
     future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     rc::Rc,
     sync::{Mutex, mpsc},
@@ -69,9 +70,11 @@ impl<C: 'static> Owner<C> {
                         }
                     }
                     requests.close();
+                    // Drop queued requests and active futures before closing their context.
+                    drop(requests);
                     tasks.abort_all();
-                    shutdown(context).await;
                     while tasks.join_next().await.is_some() {}
+                    shutdown(context).await;
                 });
             })
             .map_err(failed)?;
@@ -82,9 +85,12 @@ impl<C: 'static> Owner<C> {
                 thread: Mutex::new(Some(thread)),
             }),
             result => {
-                let _ = thread.join();
+                let joined = thread.join();
                 match result {
                     Ok(Err(error)) => Err(error),
+                    _ if joined.is_err() => {
+                        Err(failed("remote owner thread panicked during startup"))
+                    }
                     _ => Err(RemoteError::Closed),
                 }
             }
@@ -100,7 +106,22 @@ impl<C: 'static> Owner<C> {
         let (reply, result) = mpsc::sync_channel(1);
         let job: Job<C> = Box::new(move |context| {
             Box::pin(async move {
-                let _ = reply.send(operation(context).await);
+                let result = match catch_unwind(AssertUnwindSafe(|| operation(context))) {
+                    Ok(future) => {
+                        let mut future = std::pin::pin!(future);
+                        std::future::poll_fn(|cx| {
+                            match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+                                Ok(result) => result,
+                                Err(_) => std::task::Poll::Ready(Err(failed(
+                                    "remote operation panicked",
+                                ))),
+                            }
+                        })
+                        .await
+                    }
+                    Err(_) => Err(failed("remote operation panicked")),
+                };
+                let _ = reply.send(result);
             })
         });
         self.jobs.try_send(job).map_err(|error| match error {
@@ -145,5 +166,66 @@ impl<C> Drop for Owner<C> {
                 let _ = thread.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn task_panics_return_failure_without_closing_the_owner() {
+        let startup: Result<Owner<()>> = Owner::start(
+            "binding-startup-panic-test",
+            || async { panic!("initialization panic") },
+            |_| async {},
+        );
+        assert!(matches!(startup, Err(RemoteError::Failed { .. })));
+        let owner = Owner::start("binding-panic-test", || async { Ok(()) }, |_| async {}).unwrap();
+        let result: Result<()> = owner.run(|_| async { panic!("operation panic") });
+        assert!(matches!(result, Err(RemoteError::Failed { .. })));
+        let result: Result<()> = owner.run(|_| -> std::future::Ready<Result<()>> {
+            panic!("operation construction panic")
+        });
+        assert!(matches!(result, Err(RemoteError::Failed { .. })));
+        assert_eq!(owner.run(|_| async { Ok(42) }).unwrap(), 42);
+        owner.close().unwrap();
+    }
+
+    #[test]
+    fn shutdown_drops_active_futures_before_closing_the_owned_context() {
+        struct ThreadBound(thread::ThreadId);
+        impl Drop for ThreadBound {
+            fn drop(&mut self) {
+                assert_eq!(self.0, thread::current().id());
+            }
+        }
+        let owner = std::sync::Arc::new(
+            Owner::start(
+                "binding-cancel-test",
+                || async { Ok(ThreadBound(thread::current().id())) },
+                |context| async move { assert_eq!(Rc::strong_count(&context), 1) },
+            )
+            .unwrap(),
+        );
+        let (started, entered) = mpsc::sync_channel(1);
+        let waiting = owner.clone();
+        let caller = thread::spawn(move || {
+            waiting.run(move |context| async move {
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(context);
+                Ok(())
+            })
+        });
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        owner.close().unwrap();
+        assert!(matches!(caller.join().unwrap(), Err(RemoteError::Closed)));
+        owner.close().unwrap();
+        assert!(matches!(
+            owner.run(|_| async { Ok(()) }),
+            Err(RemoteError::Closed)
+        ));
     }
 }

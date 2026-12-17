@@ -206,7 +206,7 @@ pub struct Timing {
 #[derive(uniffi::Object)]
 pub struct WaitOperation {
     cancel: Cancel,
-    result: Mutex<mpsc::Receiver<Result<Observation>>>,
+    result: Mutex<Option<mpsc::Receiver<Result<Observation>>>>,
     receipts: Receipts,
     owner: ThreadId,
 }
@@ -223,11 +223,13 @@ impl WaitOperation {
         if thread::current().id() == self.owner {
             return Err(BindingError::ReentrantCall);
         }
-        self.result
+        let result = self
+            .result
             .lock()
-            .unwrap()
-            .recv()
-            .map_err(|_| BindingError::Closed)?
+            .map_err(internal)?
+            .take()
+            .ok_or(BindingError::AlreadyCompleted)?;
+        result.recv().map_err(|_| BindingError::Closed)?
     }
 
     /// Available during execution and after success, timeout, cancellation or failure.
@@ -408,5 +410,37 @@ impl Session {
                 mpsc::TrySendError::Disconnected(_) => BindingError::Closed,
             })?;
         result.recv().map_err(|_| BindingError::Closed)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_results_are_consumed_once_after_cancellation_timeout_and_shutdown() {
+        let session = Session::spawn("/bin/cat".into(), vec![], 80, 24, None).unwrap();
+        let cancelled = session.wait_text("never emitted".into(), 10_000).unwrap();
+        cancelled.cancel();
+        assert!(matches!(cancelled.result(), Err(BindingError::Cancelled)));
+        assert!(matches!(
+            cancelled.result(),
+            Err(BindingError::AlreadyCompleted)
+        ));
+
+        let timed_out = session.wait_exit(0).unwrap();
+        assert!(matches!(timed_out.result(), Err(BindingError::TimedOut)));
+        assert!(matches!(
+            timed_out.result(),
+            Err(BindingError::AlreadyCompleted)
+        ));
+
+        let stopped = session.wait_exit(10_000).unwrap();
+        session.shutdown().unwrap();
+        assert!(matches!(stopped.result(), Err(BindingError::Closed)));
+        assert!(matches!(
+            stopped.result(),
+            Err(BindingError::AlreadyCompleted)
+        ));
     }
 }

@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "files": [
+    {
+      "file": "NAPI-MIT",
+      "source": "https://raw.githubusercontent.com/napi-rs/napi-rs/3aec61ffbbb72d9da45dbd2a7b84dfb8aef3836b/LICENSE"
+    }
+  ]
+}

@@ -36,7 +36,9 @@ typedef struct {
  * - Input strings are NUL-terminated UTF-8; byte buffers can contain any bytes.
  * - NULL arguments/bytes are allowed only when their count/length is zero.
  * - Input storage remains valid until its call returns; Rust retains no borrow.
- * - Every call initializes error to an owned buffer (empty on success).
+ * - NULL required pointers and oversized input lengths return INVALID_ARGUMENT.
+ *   If error is NULL, the call is rejected without an error buffer.
+ * - Every accepted call initializes error to an owned buffer (empty on success).
  * - Free every error and successful observation.text exactly once with
  *   te_interop_buffer_free; never use the host allocator to release them.
  * - Other output values are usable only on success; spawn clears out on

@@ -296,4 +296,6 @@ if __name__ == "__main__":
     result["active_child_and_pending_wait_cleanup"] = active_cleanup()
     result["admission_receipts_survive_timeout"] = admitted_timeout()
     result["configured_launch_guarded_paste_and_focus"] = configured_launch_and_paste()
+    from conformance import run as run_conformance
+    result["shared_behavioral_vectors"] = len(run_conformance())
     print(json.dumps(result, indent=2))

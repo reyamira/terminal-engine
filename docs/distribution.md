@@ -51,6 +51,10 @@ Check the printed archive digest against a trusted copy before extraction.
 Inside the extracted directory, run `sha256sum -c SHA256SUMS`.
 Inspect `bin/terminal-engine-operations manifest --surface cli` without starting a terminal.
 The archive targets the build host, not every system with the same processor.
+Read `PLATFORM.txt` for each executable's architecture, required shared libraries and highest referenced glibc version.
+The packager uses GNU `readelf` and rejects embedded runtime search paths.
+Set `SOURCE_DATE_EPOCH` to fix archive timestamps (default `0`).
+Identical archives require identical build inputs, linked binaries and generated files.
 Review dynamic library requirements, licenses and corresponding source obligations before redistribution.
 This command does not upload artifacts or install a service.
 

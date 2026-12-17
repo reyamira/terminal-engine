@@ -6,8 +6,10 @@
 
 static void check(uint32_t status, te_interop_buffer error) {
   if (status != TE_INTEROP_OK) {
-    fprintf(stderr, "C adapter status %u: %.*s\n", status, (int)error.len,
-            (const char *)error.data);
+    fprintf(stderr, "C adapter status %u: ", status);
+    if (error.len)
+      fwrite(error.data, 1, error.len, stderr);
+    fputc('\n', stderr);
     te_interop_buffer_free(error);
     exit(1);
   }
@@ -16,7 +18,11 @@ static void check(uint32_t status, te_interop_buffer error) {
 
 static int contains(te_interop_buffer buffer, const char *text) {
   size_t len = strlen(text);
-  for (size_t i = 0; i + len <= buffer.len; ++i)
+  if (!len)
+    return 1;
+  if (len > buffer.len)
+    return 0;
+  for (size_t i = 0; i <= buffer.len - len; ++i)
     if (memcmp(buffer.data + i, text, len) == 0)
       return 1;
   return 0;
@@ -44,10 +50,39 @@ int main(void) {
   assert(status == TE_INTEROP_INVALID_ARGUMENT && session == NULL && error.len);
   te_interop_buffer_free(error);
 
+  status = te_interop_spawn(NULL, NULL, 0, 80, 24, &session, &error);
+  assert(status == TE_INTEROP_INVALID_ARGUMENT && session == NULL);
+  te_interop_buffer_free(error);
+  status = te_interop_spawn("/bin/sh", NULL, 1, 80, 24, &session, &error);
+  assert(status == TE_INTEROP_INVALID_ARGUMENT && session == NULL);
+  te_interop_buffer_free(error);
+  status = te_interop_spawn("/bin/sh", NULL, SIZE_MAX, 80, 24, &session, &error);
+  assert(status == TE_INTEROP_INVALID_ARGUMENT && session == NULL);
+  te_interop_buffer_free(error);
+  status = te_interop_observe(NULL, &report, &error);
+  assert(status == TE_INTEROP_INVALID_ARGUMENT);
+  te_interop_buffer_free(error);
+  assert(te_interop_observe(NULL, &report, NULL) == TE_INTEROP_INVALID_ARGUMENT);
+
   const char *arguments[] = {
       "-c", "IFS= read -r line; printf 'DONE:%s\\n' \"$line\""};
   status = te_interop_spawn("/bin/sh", arguments, 2, 80, 24, &session, &error);
   check(status, error);
+  status = te_interop_send(session, NULL, 1, &start, &end, &error);
+  assert(status == TE_INTEROP_INVALID_ARGUMENT);
+  te_interop_buffer_free(error);
+  status = te_interop_send(session, input, SIZE_MAX, &start, &end, &error);
+  assert(status == TE_INTEROP_INVALID_ARGUMENT);
+  te_interop_buffer_free(error);
+  status = te_interop_send(session, input, sizeof(input) - 1, NULL, &end, &error);
+  assert(status == TE_INTEROP_INVALID_ARGUMENT);
+  te_interop_buffer_free(error);
+  status = te_interop_send(session, NULL, 0, &start, &end, &error);
+  check(status, error);
+  assert(start == end);
+  status = te_interop_wait_exit(session, 2000, NULL, &error);
+  assert(status == TE_INTEROP_INVALID_ARGUMENT);
+  te_interop_buffer_free(error);
   status = te_interop_wait_exit(session, 0, &report, &error);
   assert(status == TE_INTEROP_TIMED_OUT && error.len);
   te_interop_buffer_free(error);

@@ -1,0 +1,12 @@
+schema	1
+script	printf '\033]0;%s\007\033]133;A\007value:%s\nready\n' "$BINDING_TITLE" "$BINDING_LITERAL"; IFS= read -r line; printf 'received:%s\n' "$line"; exit "$BINDING_EXIT_CODE"
+columns	80
+rows	24
+resizedColumns	101
+resizedRows	37
+title	binding-conformance
+literal	$literal value
+typedPrefix	typed-
+paste	paste-
+vector	ascii	literal "$value"; not-a-command	0
+vector	unicode	雪🙂é café	7

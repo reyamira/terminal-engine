@@ -1,12 +1,14 @@
 //! Portable subset of `interchange::Recording` and asciicast v2.
 //! Native snapshots and input events never reach the terminal.
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use std::time::Duration;
 
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENTS: usize = 10_000;
 const MAX_SECONDS: u64 = 86_400;
+// Repeated large resizes must not turn a small recording into unbounded reflow work.
+const MAX_RESIZE_CELLS: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Deserialize)]
 pub struct Size {
@@ -32,15 +34,12 @@ impl Size {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Started,
     Output {
         bytes: Vec<u8>,
     },
     Input {
-        #[serde(rename = "bytes")]
         _bytes: serde::de::IgnoredAny,
     },
     Resize {
@@ -51,9 +50,51 @@ pub enum Event {
     },
     Stopped,
     Marker {
-        #[serde(rename = "label")]
         _label: serde::de::IgnoredAny,
     },
+}
+
+// Serde's internally tagged enum decoder buffers the entire event before applying
+// field limits. Borrow raw fields instead, so large byte arrays stay bounded.
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawEvent<'a> {
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(borrow)]
+            bytes: Option<&'a serde_json::value::RawValue>,
+            #[serde(borrow)]
+            size: Option<&'a serde_json::value::RawValue>,
+            #[serde(borrow)]
+            code: Option<&'a serde_json::value::RawValue>,
+        }
+        let raw = RawEvent::deserialize(deserializer)?;
+        let required = |value: Option<&'de serde_json::value::RawValue>, name| {
+            value.ok_or_else(|| <D::Error as de::Error>::missing_field(name))
+        };
+        Ok(match raw.kind.as_str() {
+            "started" => Self::Started,
+            "output" => Self::Output {
+                bytes: bounded_vec::<_, _, MAX_OUTPUT_BYTES>(
+                    &mut serde_json::Deserializer::from_str(required(raw.bytes, "bytes")?.get()),
+                )
+                .map_err(de::Error::custom)?,
+            },
+            "input" => Self::Input { _bytes: de::IgnoredAny },
+            "resize" => Self::Resize {
+                size: serde_json::from_str(required(raw.size, "size")?.get())
+                    .map_err(de::Error::custom)?,
+            },
+            "exited" => Self::Exited {
+                code: serde_json::from_str(required(raw.code, "code")?.get())
+                    .map_err(de::Error::custom)?,
+            },
+            "stopped" => Self::Stopped,
+            "marker" => Self::Marker { _label: de::IgnoredAny },
+            _ => return Err(de::Error::custom("unknown recording event type")),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -66,6 +107,7 @@ pub struct RecordedEvent {
 pub struct Recording {
     pub initial_size: Size,
     pub initial_ansi: String,
+    #[serde(deserialize_with = "bounded_vec::<_, _, MAX_EVENTS>")]
     pub events: Vec<RecordedEvent>,
 }
 
@@ -105,30 +147,39 @@ impl Recording {
                 kind: Event::Started,
             }],
         };
+        recording.initial_size.validate()?;
+        let mut output_bytes = 0;
         let mut previous = Duration::ZERO;
         for line in lines {
             if recording.events.len() >= MAX_EVENTS - 1 {
                 return Err("recording event limit exceeded".into());
             }
-            let (seconds, code, payload): (f64, String, serde_json::Value) =
+            // Keep unknown extension payloads inert without allocating a JSON tree.
+            let (seconds, code, payload): (f64, String, &serde_json::value::RawValue) =
                 serde_json::from_str(line).map_err(|e| e.to_string())?;
             let at = Duration::try_from_secs_f64(seconds).map_err(|e| e.to_string())?;
             if at < previous || at > Duration::from_secs(MAX_SECONDS) {
                 return Err("invalid recording time".into());
             }
             previous = at;
+            let payload: Option<String> = match code.as_str() {
+                "o" | "r" | "x" => {
+                    Some(serde_json::from_str(payload.get()).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
             let kind = match code.as_str() {
-                "o" => Event::Output {
-                    bytes: payload
-                        .as_str()
-                        .ok_or("output must be a string")?
-                        .as_bytes()
-                        .to_vec(),
-                },
+                "o" => {
+                    let bytes = payload.unwrap().into_bytes();
+                    output_bytes += bytes.len();
+                    if output_bytes > MAX_OUTPUT_BYTES {
+                        return Err("recording output limit exceeded".into());
+                    }
+                    Event::Output { bytes }
+                }
                 "r" => {
+                    let payload = payload.unwrap();
                     let (columns, rows) = payload
-                        .as_str()
-                        .ok_or("resize must be a string")?
                         .split_once('x')
                         .ok_or("resize must be COLSxROWS")?;
                     Event::Resize {
@@ -141,8 +192,7 @@ impl Recording {
                 }
                 "x" => Event::Exited {
                     code: payload
-                        .as_str()
-                        .ok_or("exit must be a string")?
+                        .unwrap()
                         .parse()
                         .map_err(|_| "invalid exit code")?,
                 },
@@ -184,6 +234,7 @@ impl Recording {
         }
         let mut previous = Duration::ZERO;
         let mut bytes = self.initial_ansi.len();
+        let mut resize_cells = 0;
         for (index, event) in self.events.iter().enumerate() {
             if event.at < previous {
                 return Err("recording time must be monotonic".into());
@@ -194,7 +245,13 @@ impl Recording {
                     return Err("events follow stop".into());
                 }
                 Event::Output { bytes: output } => bytes += output.len(),
-                Event::Resize { size } => size.validate()?,
+                Event::Resize { size } => {
+                    size.validate()?;
+                    resize_cells += usize::from(size.columns) * usize::from(size.rows);
+                    if resize_cells > MAX_RESIZE_CELLS {
+                        return Err("recording resize work limit exceeded".into());
+                    }
+                }
                 _ => {}
             }
             previous = event.at;
@@ -204,6 +261,34 @@ impl Recording {
         }
         Ok(())
     }
+}
+
+// Enforce array budgets while decoding, not after an arbitrarily large Vec exists.
+fn bounded_vec<'de, D, T, const LIMIT: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Visitor<T, const LIMIT: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const LIMIT: usize> de::Visitor<'de> for Visitor<T, LIMIT> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(formatter, "an array with at most {LIMIT} entries")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+            let mut values = Vec::new();
+            while let Some(value) = sequence.next_element()? {
+                if values.len() == LIMIT {
+                    return Err(de::Error::custom("recording array limit exceeded"));
+                }
+                values.push(value);
+            }
+            Ok(values)
+        }
+    }
+    deserializer.deserialize_seq(Visitor::<T, LIMIT>(std::marker::PhantomData))
 }
 
 fn check_file(json: &str) -> Result<(), String> {

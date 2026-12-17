@@ -115,7 +115,7 @@ fn start_wait(
     let receipts = Arc::new(Mutex::new(Vec::new()));
     let handle = Arc::new(WaitOperation {
         cancel,
-        result: Mutex::new(receiver),
+        result: Mutex::new(Some(receiver)),
         receipts: receipts.clone(),
         owner: thread::current().id(),
     });

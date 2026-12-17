@@ -23,13 +23,19 @@ SOURCE_DATE_EPOCH defaults to the ZIP epoch for stable archive timestamps.
 The platform tag is local, not a claim of manylinux or universal macOS support.
 Reproducibility requires the same Rust/Python toolchains, native dependencies,
 build profile, features, and shared library. Set SOURCE_DATE_EPOCH as needed.
+Project, native and embedded-resource notices accompany the wheel.
+Read notices/REDISTRIBUTION.txt in its license directory before redistribution.
+Host tags do not certify system-library compatibility or a complete license review.
 HELP
     exit 0
 fi
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
+export LC_ALL=C TZ=UTC PYTHONHASHSEED=0
+umask 022
 python="${PYTHON:-python3}"
 command -v "$python" >/dev/null || { echo 'Missing Python interpreter.' >&2; exit 2; }
 "$python" -c 'import build, setuptools, wheel' >/dev/null
+"$python" -c 'import os; epoch = int(os.environ["SOURCE_DATE_EPOCH"]); assert 315532800 <= epoch <= 4354819198, "SOURCE_DATE_EPOCH must fit ZIP timestamps (1980 through 2107)"'
 generator_options=()
 verification_options=()
 while (($#)); do

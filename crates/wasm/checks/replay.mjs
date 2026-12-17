@@ -50,6 +50,8 @@ export function runChecks(Replay) {
     check(rewind.columns === 12 && rewind.rows === 4 && rewind.exit_code === null, 'backward seek rebuilds geometry and exit');
     rejects(() => player.seek(NaN), 'NaN seek rejected');
     rejects(() => player.seek(-1), 'negative seek rejected');
+    rejects(() => player.seek(Infinity), 'infinite seek rejected');
+    check(JSON.parse(player.seek(Number.MAX_VALUE)).position_ms === 500, 'finite oversized seek clamps to duration');
   } finally { player.free(); }
 
   const cast = [ { version: 2, width: 12, height: 4, terminal_engine: { snapshot: 'invalid' } },
@@ -61,6 +63,14 @@ export function runChecks(Replay) {
     check(text(end).startsWith('after') && end.exit_code === 3 && end.columns === 16, 'asciicast output, resize, input policy and native extension policy');
     check(text(JSON.parse(asciicast.seek(0))).startsWith('before'), 'asciicast backward seek');
   } finally { asciicast.free(); }
+  const preciseEnd = { secs: 86_399, nanos: 1 };
+  const precise = Replay.fromPortableJson(JSON.stringify({ initial_size: size, initial_ansi: '',
+    events: [event(0, { type: 'started' }),
+      { at: preciseEnd, kind: { type: 'output', bytes: bytes('end') } },
+      { at: preciseEnd, kind: { type: 'stopped' } }] }));
+  try {
+    check(text(JSON.parse(precise.seek(precise.durationMs))).startsWith('end'), 'end seek preserves nanosecond timestamp');
+  } finally { precise.free(); }
 
   const invalid = value => rejects(() => Replay.fromPortableJson(JSON.stringify(value)), 'invalid portable recording rejected');
   invalid({ ...portable, initial_size: { ...size, columns: 0 } });
@@ -70,6 +80,13 @@ export function runChecks(Replay) {
   invalid({ ...portable, events: [event(0, { type: 'started' }), event(86_400_001, { type: 'stopped' })] });
   invalid({ ...portable, initial_ansi: 'x'.repeat(2 * 1024 * 1024 + 1) });
   invalid({ ...portable, events: Array.from({ length: 10_001 }, () => event(0, { type: 'started' })) });
+  invalid({ ...portable, events: [event(0, { type: 'started' }),
+    ...Array.from({ length: 65 }, () => event(0, { type: 'resize', size: { ...size, columns: 512, rows: 64 } })),
+    event(1, { type: 'stopped' })] });
+  rejects(() => Replay.fromAsciicast('{"version":2,"width":12,"height":4}\n[0,"o","ok"]\n[0.1,"o",4]'), 'non-string asciicast output rejected');
+  rejects(() => Replay.fromAsciicast('{"version":2,"width":12,"height":4}\n[0.2,"o","ok"]\n[0.1,"o","bad"]'), 'nonmonotonic asciicast rejected');
+  rejects(() => Replay.fromAsciicast('{"version":2,"width":12,"height":4}\n[0,"r","0x4"]'), 'invalid asciicast resize rejected');
+  rejects(() => Replay.fromAsciicast('{"version":2,"width":12,"height":4}\n[0,"o",' + JSON.stringify('x'.repeat(2 * 1024 * 1024 + 1)) + ']'), 'oversized asciicast output rejected');
   rejects(() => Replay.fromAsciicast('{"version":3,"width":12,"height":4}'), 'unsupported asciicast rejected');
   rejects(() => Replay.fromAsciicast(' '.repeat(8 * 1024 * 1024 + 1)), 'oversized file rejected');
   for (let index = 0; index < 20; index++) {
@@ -77,7 +94,7 @@ export function runChecks(Replay) {
     check(JSON.parse(replay.seek(400)).exit_code === 3, 'repeated create/render/dispose');
     replay.free();
   }
-  return { assertions: assertions + 11, result: 'passed' };
+  return { assertions: assertions + 17, result: 'passed' };
 }
 
 if (typeof process !== 'undefined' && process.versions?.node) {

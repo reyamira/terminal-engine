@@ -41,7 +41,8 @@ node crates/wasm/checks/replay.mjs
 python -m http.server 8179 --bind 127.0.0.1 --directory crates/wasm</pre>
   <p>Open <code>http://127.0.0.1:8179/example/</code>.
   Imports allow 8 MiB files, 2 MiB output, 10,000 events, 24 hours, and 32,768 cells.
-  Dimensions cannot exceed 512 columns or 256 rows. Scrollback and image storage are disabled.</p>
+  Dimensions cannot exceed 512 columns or 256 rows. Resize events allow 2,097,152 destination cells in total.
+  Scrollback and image storage are disabled.</p>
   <p>The portable JSON input is <code>interchange::Recording</code>, not the exchange envelope or trusted native recording format.
   Native initial snapshots are ignored. Asciicast input supports version 2 only.</p>
 </details>

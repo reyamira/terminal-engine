@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 # Build host tools and generate clients from the exact binary being shipped.
 set -euo pipefail
+export LC_ALL=C
+umask 022
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 if (($#)); then
   echo 'Usage: bash scripts/package-tools.sh' >&2
   exit 2
 fi
 host=$(rustc -vV | sed -n 's/^host: //p')
+case "$host" in
+  *-linux-gnu) ;;
+  *) echo "Host tools require a GNU/Linux build host, got $host" >&2; exit 1 ;;
+esac
+if [[ ${CARGO_BUILD_TARGET:-$host} != "$host" ]]; then
+  echo 'Build host tools without a foreign CARGO_BUILD_TARGET.' >&2
+  exit 1
+fi
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
 name=terminal-engine-tools-$version-$host
 mkdir -p target/packages
@@ -30,6 +40,22 @@ for line in sys.stdin:
 if expected:
     sys.exit(f"missing binaries: {sorted(expected)}")
 ' "$bundle/bin"
+# Record requirements from the actual linked executables, not the build OS.
+{
+  printf 'Target: %s\n' "$host"
+  rustc --version
+  for binary in "$bundle"/bin/*; do
+    printf '\n%s\n' "${binary##*/}"
+    readelf -hW "$binary" | grep -E 'Class:|Machine:'
+    dynamic=$(readelf -dW "$binary")
+    grep NEEDED <<< "$dynamic"
+    readelf -VW "$binary" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+    if grep -E 'RPATH|RUNPATH' <<< "$dynamic"; then
+      echo "Unexpected runtime search path in $binary" >&2
+      exit 1
+    fi
+  done
+} > "$bundle/PLATFORM.txt"
 ops=$bundle/bin/terminal-engine-operations
 for surface in cli socket mcp; do
   "$ops" typescript --surface "$surface" > "$bundle/clients/$surface.ts"
@@ -45,6 +71,6 @@ cp docs/{client-interfaces,device,remote,supervisor}.md "$bundle/"
   cd "$bundle"
   find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
 )
-tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner -C "$stage" -cf - "$name" | gzip -n > "$stage/$name.tar.gz"
+tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --mode=u+rwX,go+rX,go-w --owner=0 --group=0 --numeric-owner -C "$stage" -cf - "$name" | gzip -n > "$stage/$name.tar.gz"
 mv "$stage/$name.tar.gz" target/packages/
 sha256sum "target/packages/$name.tar.gz"

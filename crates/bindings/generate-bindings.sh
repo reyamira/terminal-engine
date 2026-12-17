@@ -11,6 +11,8 @@ Build once, then generate each language below DIR (default: target/bindings).
 --features accepts a comma-separated Cargo feature list in addition to bindgen.
 --library reuses a built library and requires an existing bindgen executable.
 BINDGEN_BIN overrides the generator executable. Generated files stay outside source.
+Fresh builds require Python 3 and reject Cargo target configurations that change
+the host artifact directory. Use --library and BINDGEN_BIN for explicit reuse.
 HELP
 }
 languages=()
@@ -63,10 +65,31 @@ esac
 if [[ -z "$library" ]]; then
     build_flags=()
     [[ "$profile" != release ]] || build_flags+=(--release)
-    cargo build --manifest-path "$binding_root/Cargo.toml" --features "$features" "${build_flags[@]}" >&2
-    library="$CARGO_TARGET_DIR/$profile/$library_name"
+    artifacts="$(cargo build --locked --manifest-path "$binding_root/Cargo.toml" --features "$features" "${build_flags[@]}" --message-format=json-render-diagnostics | "${PYTHON:-python3}" -c '
+import json, pathlib, sys
+expected = (pathlib.Path(sys.argv[1]) / sys.argv[2]).resolve()
+library = bindgen = None
+for line in sys.stdin:
+    event = json.loads(line)
+    if event["reason"] != "compiler-artifact":
+        continue
+    name = event["target"]["name"]
+    if name == "terminal_engine_bindings":
+        library = next((pathlib.Path(p) for p in event["filenames"]
+                        if p.endswith((".so", ".dylib"))), None)
+    elif name == "terminal-engine-bindgen":
+        bindgen = pathlib.Path(event["executable"]) if event.get("executable") else None
+if library is None or bindgen is None:
+    sys.exit("Cargo did not emit the binding library and generator")
+if any(path.resolve().parent != expected for path in (library, bindgen)):
+    sys.exit("Host bindings require the default Cargo host artifact directory; remove build.target/CARGO_BUILD_TARGET")
+print(library)
+print(bindgen)
+' "$CARGO_TARGET_DIR" "$profile")"
+    library="${artifacts%%$'\n'*}"
+    generated_bindgen="${artifacts#*$'\n'}"
 fi
-bindgen="${BINDGEN_BIN:-$CARGO_TARGET_DIR/$profile/terminal-engine-bindgen}"
+bindgen="${BINDGEN_BIN:-${generated_bindgen:-$CARGO_TARGET_DIR/$profile/terminal-engine-bindgen}}"
 [[ -x "$bindgen" && -f "$library" ]] || { echo "Missing bindgen executable or shared library; build without --library first." >&2; exit 2; }
 mkdir -p "$out_dir"
 for language in "${languages[@]}"; do

@@ -84,6 +84,9 @@ fn binding(error: BindingError) -> (u32, String) {
 // Pointer validity and exclusive output access remain the C caller's contract.
 // This catches Rust unwinding, not invalid pointers, allocator aborts or UB.
 unsafe fn boundary(error: *mut InteropBuffer, operation: impl FnOnce() -> Result<()>) -> u32 {
+    if error.is_null() {
+        return INVALID_ARGUMENT;
+    }
     unsafe { error.write(InteropBuffer::empty()) };
     let failure = match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(Ok(())) => return OK,
@@ -95,10 +98,25 @@ unsafe fn boundary(error: *mut InteropBuffer, operation: impl FnOnce() -> Result
 }
 
 unsafe fn text(value: *const c_char) -> Result<String> {
+    require(!value.is_null(), "string pointer is NULL")?;
     unsafe { CStr::from_ptr(value) }
         .to_str()
         .map(str::to_owned)
         .map_err(|error| (INVALID_ARGUMENT, error.to_string()))
+}
+
+fn require(valid: bool, detail: &str) -> Result<()> {
+    if valid {
+        Ok(())
+    } else {
+        Err((INVALID_ARGUMENT, detail.to_owned()))
+    }
+}
+
+unsafe fn borrow_session<'a>(value: *const InteropSession) -> Result<&'a Session> {
+    unsafe { value.as_ref() }
+        .map(|value| value.0.as_ref())
+        .ok_or_else(|| (INVALID_ARGUMENT, "session pointer is NULL".to_owned()))
 }
 
 /// All exported pointer contracts are specified in terminal-engine-interop.h.
@@ -112,10 +130,21 @@ pub unsafe extern "C" fn te_interop_spawn(
     out: *mut *mut InteropSession,
     error: *mut InteropBuffer,
 ) -> u32 {
-    unsafe { out.write(ptr::null_mut()) };
+    if !out.is_null() {
+        unsafe { out.write(ptr::null_mut()) };
+    }
     unsafe {
         boundary(error, || {
+            require(!out.is_null(), "session output pointer is NULL")?;
             let program = text(program)?;
+            require(
+                argument_count <= isize::MAX as usize / std::mem::size_of::<*const c_char>(),
+                "argument array exceeds the addressable size",
+            )?;
+            require(
+                argument_count == 0 || !arguments.is_null(),
+                "argument array is NULL",
+            )?;
             let arguments = if argument_count == 0 {
                 Vec::new()
             } else {
@@ -143,12 +172,22 @@ pub unsafe extern "C" fn te_interop_send(
 ) -> u32 {
     unsafe {
         boundary(error, || {
+            require(
+                !start.is_null() && !end.is_null(),
+                "receipt output pointer is NULL",
+            )?;
+            let session = borrow_session(session)?;
+            require(
+                len <= isize::MAX as usize,
+                "input exceeds the addressable size",
+            )?;
+            require(len == 0 || !bytes.is_null(), "input buffer is NULL")?;
             let bytes = if len == 0 {
                 Vec::new()
             } else {
                 slice::from_raw_parts(bytes, len).to_vec()
             };
-            let receipt = (*session).0.send(bytes, None).map_err(binding)?;
+            let receipt = session.send(bytes, None).map_err(binding)?;
             start.write(receipt.start());
             end.write(receipt.end());
             Ok(())
@@ -165,7 +204,7 @@ pub unsafe extern "C" fn te_interop_resize(
 ) -> u32 {
     unsafe {
         boundary(error, || {
-            (*session).0.resize(columns, rows).map_err(binding)
+            borrow_session(session)?.resize(columns, rows).map_err(binding)
         })
     }
 }
@@ -180,8 +219,8 @@ pub unsafe extern "C" fn te_interop_wait_text(
 ) -> u32 {
     unsafe {
         boundary(error, || {
-            let observation = (*session)
-                .0
+            require(!out.is_null(), "observation output pointer is NULL")?;
+            let observation = borrow_session(session)?
                 .wait_text(text(expected)?, timeout_ms)
                 .map_err(binding)?
                 .result()
@@ -201,8 +240,8 @@ pub unsafe extern "C" fn te_interop_wait_exit(
 ) -> u32 {
     unsafe {
         boundary(error, || {
-            let observation = (*session)
-                .0
+            require(!out.is_null(), "observation output pointer is NULL")?;
+            let observation = borrow_session(session)?
                 .wait_exit(timeout_ms)
                 .map_err(binding)?
                 .result()
@@ -221,7 +260,8 @@ pub unsafe extern "C" fn te_interop_observe(
 ) -> u32 {
     unsafe {
         boundary(error, || {
-            out.write((*session).0.observe().map_err(binding)?.into());
+            require(!out.is_null(), "observation output pointer is NULL")?;
+            out.write(borrow_session(session)?.observe().map_err(binding)?.into());
             Ok(())
         })
     }
@@ -232,7 +272,7 @@ pub unsafe extern "C" fn te_interop_shutdown(
     session: *const InteropSession,
     error: *mut InteropBuffer,
 ) -> u32 {
-    unsafe { boundary(error, || (*session).0.shutdown().map_err(binding)) }
+    unsafe { boundary(error, || borrow_session(session)?.shutdown().map_err(binding)) }
 }
 
 #[unsafe(no_mangle)]
@@ -242,8 +282,11 @@ pub unsafe extern "C" fn te_interop_session_free(
 ) -> u32 {
     unsafe {
         boundary(error, || {
-            drop(Box::from_raw(session));
-            Ok(())
+            require(!session.is_null(), "session pointer is NULL")?;
+            let session = Box::from_raw(session);
+            let result = session.0.shutdown().map_err(binding);
+            drop(session);
+            result
         })
     }
 }
