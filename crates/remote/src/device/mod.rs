@@ -37,7 +37,7 @@ pub mod tailnet;
 use crate::{Access, EndpointAddr, EndpointId, Request, SessionId, Uuid};
 pub use rpc::{DeviceClient, control};
 use serde::{Deserialize, Serialize};
-pub use service::{Config, Device, FileRoot, lock};
+pub use service::{Config, Device, FileRoot, StateLock, lock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PAIR_ALPN: &[u8] = b"terminal-engine/pair/1";

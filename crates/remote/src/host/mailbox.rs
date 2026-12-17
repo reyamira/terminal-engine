@@ -39,6 +39,11 @@ impl Mailbox {
 }
 
 impl Host {
+    #[cfg(feature = "device")]
+    pub(crate) fn owns_processes(&self) -> bool {
+        matches!(&self.owner, Mailbox::Standalone(_))
+    }
+
     /// Inspect the current authoritative writer connection without claiming input.
     /// Correlate this UUID with `Server::active()`. Unknown sessions return an error.
     pub async fn writer(&self, session: SessionId) -> Result<Option<Uuid>> {

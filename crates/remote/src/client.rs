@@ -324,14 +324,14 @@ impl Client {
             Ok(response) => {
                 if matches!(response, Response::Failure(_) | Response::Uncertain(_)) {
                     exchange.complete();
-                    self.record_response(request, &response);
+                    self.record_response(state.attachment, request, &response);
                     return response_result(response);
                 }
                 let response = expected
                     .validate(session, response)
                     .map_err(|error| invalid_response(request, error))?;
                 exchange.complete();
-                self.record_response(request, &response);
+                self.record_response(state.attachment, request, &response);
                 if let Response::Attached(session) = &response {
                     state.attachment = Some(*session);
                 }
@@ -697,12 +697,19 @@ impl Client {
         Ok(receiver)
     }
 
-    fn record_response(&self, request: &Request, response: &Response) {
+    fn record_response(
+        &self,
+        attachment: Option<SessionId>,
+        request: &Request,
+        response: &Response,
+    ) {
         let mut evidence = self.inner.evidence.lock().unwrap();
         match response {
-            Response::Attached(_) => {
+            Response::Attached(session) => {
                 evidence.attached = true;
-                evidence.writer = WriterEvidence::Unclaimed;
+                if attachment != Some(*session) {
+                    evidence.writer = WriterEvidence::Unclaimed;
+                }
             }
             Response::Ok if matches!(request, Request::Claim) => {
                 evidence.writer = WriterEvidence::Claimed

@@ -45,9 +45,9 @@ Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
 archives offline. Omit `--package-only` to build an independent consumer from
 the local registry with the native inputs above. Neither command uploads crates.
 The script rejects mixed workspace versions and non-exact local dependencies.
-The full rehearsal runs a replay session and checks device, discovery, hosted
-relay, tailnet, directory, blob transfer, history, GPU and interop APIs. It
-builds each optional remote feature alone and all features together.
+The rehearsal runs a real replay session from packaged crates. It checks device,
+discovery, relay, tailnet, directory, blob transfer, history, GPU and interop APIs
+together. The workspace feature matrix checks individual features separately.
 It does not verify registry ownership or publish permissions.
 
 Run `python3 scripts/check-licenses.py` with Python 3.11+ and cached Cargo
@@ -55,17 +55,38 @@ sources. Review changes with `--inventory`. A matching inventory detects
 drift, not license compatibility. See `resources/ghostty/NOTICE-dependencies.txt`
 before redistributing binaries.
 
-Before a registry release, review package names, licenses and native source notices.
-Bump all eight workspace packages together and update every exact local dependency.
-Use a minor version bump for incompatible changes before version `1.0`.
+## Verification and release
 
-Run the feature-matrix and compatibility gate against the previous registry release:
+During development, run the tests for the changed behavior and its callers.
+Push checks cover engine contracts, source packaging and relevant portable
+GPU builds. Use the manual GPU workflow for Windows DX12 or physical Metal.
+Build the Python wheel when the bindings change or when distributing it.
+
+Before release, review package names, licenses and native source notices.
+Install `tomlkit` for `prepare`. Use a minor bump for incompatible changes before version `1.0`.
+For example, to prepare a release based on the published `0.2.1`:
 
 ```sh
-bash scripts/check-release.sh 0.2.0
+python3 scripts/release.py prepare 0.3.0
 ```
 
-The compatibility gate includes `terminal-engine-remote` starting with the `0.1.3` baseline.
+Review the version changes, exact sibling pins, lockfiles and license inventory.
+Commit the candidate before running the release checks:
+
+```sh
+python3 scripts/release.py check 0.2.1
+```
+
+The argument to `check` is the **previous** registry version. The command
+checks formatting, licenses, API compatibility and individual features. It
+then runs `bash scripts/prepare-registry.sh --dry-run` once. Rerun the same
+command to resume after a failure. Neither `prepare` nor `check` uploads crates.
+Use a Linux native-offscreen build host with the pinned native inputs above.
+
+For just the compatibility and feature checks, run
+`bash scripts/check-release.sh 0.2.1`. Append `--api-only` or `--features-only`
+to select one stage. Do not set `DOCS_RS` in your shell.
+
 Upgrade native dependencies together: Cargo permits only one `links = "ghostty-vt"` source.
 Upgrade both ends of a remote connection together. Protocol 2 rejects older terminal
 handshakes before attachment. New readers still accept version 1 checkpoint continuations.
@@ -73,10 +94,14 @@ handshakes before attachment. New readers still accept version 1 checkpoint cont
 The gate uses `cargo-hack`, `cargo-semver-checks` and `cargo-public-api`
 with a nightly Rust toolchain. Compare against a published version, not a Git ref.
 Review each package's additions, removals and signature changes under
-`$CARGO_TARGET_DIR/api-diff/0.2.0/` (default `target/graphics/api-diff/0.2.0/`).
+`$CARGO_TARGET_DIR/api-diff/0.2.1/` (default `target/graphics/api-diff/0.2.1/`).
 The reports show changes even when the version bump permits breaking changes
 and the semver checker skips compatibility lints. They compare the combined
 feature surface, not availability under individual Cargo features.
+The API tools share an isolated Cargo dependency build without linking Ghostty.
+Public diffs exclude private and hidden items. Semver checks need both.
+The gate caches the two published views separately and regenerates the candidate.
+Native checks still use real libraries.
 
 For `0.2.0`, consumers that enabled `device` for external discovery, relay
 hosting or tailnet authorization must also enable the corresponding
@@ -88,14 +113,21 @@ from `terminal_engine_remote::target` instead of `device::target`. Device
 constructors still require `device`. `TargetClient::host()` returns `None`
 for a local host. `delivery-store` enables the optional journal independently
 of `history-store`. Select `device` to build `terminal-engine-supervisor`.
+`device::lock` returns a `StateLock` guard instead of a file. Hold it for the
+entire operation. Dropping it releases the lock immediately, even during a fork.
 Use the same source revision for generated bindings and their native library.
 
-Then run `bash scripts/prepare-registry.sh --dry-run` to rehearse publication.
-The dry run skips rebuilding archives already checked by the registry consumer.
-Unlike packaging and consumer checks, publication preflight requires registry network access.
-It does not upload packages or need registry credentials.
+Registry preflight requires network access but no publication credentials.
+After reviewing the reports, push the checked commit to `origin/main`.
+Only the explicit `publish` command uploads crates. It requires registry
+credentials and the candidate and baseline versions, in that order:
 
-Publish `terminal-engine-vt-sys`, `terminal-engine-glyphon` and
-`terminal-engine-render-interop` first. Then publish `terminal-engine-vt`,
-`terminal-engine`, `terminal-engine-remote` and `terminal-engine-operations`, in that order.
-No package is published by the source, registry, dry-run or consumer commands.
+```sh
+python3 scripts/release.py publish 0.3.0 0.2.1
+```
+
+To check published archive checksums and source revision without uploading,
+run `python3 scripts/release.py verify 0.3.0` from the released revision.
+After an interrupted upload, rerun `publish` to check which archives reached
+crates.io. If any are still missing, confirm their absence before adding
+`--resume`. The driver rejects any conflicting archive or source revision.

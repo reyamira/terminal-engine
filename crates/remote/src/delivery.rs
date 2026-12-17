@@ -24,6 +24,9 @@ use terminal_engine::{InputDelivery, InputDeliveryState, InputReceipt};
 const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("delivery-evidence-v1");
 const ORDER: TableDefinition<&[u8], &[u8]> = TableDefinition::new("delivery-order-v1");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("delivery-metadata-v1");
+const RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("delivery-recovery-v1");
+const RECOVERY_ORDER: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("delivery-recovery-order-v1");
 const MAX_RECORDS: usize = 65_536;
 
 /// Retention limits apply to metadata only. Expiry removes duplicate evidence too.
@@ -117,7 +120,6 @@ pub(crate) struct Record {
 pub struct Store {
     db: Arc<Database>,
     options: Options,
-    pub(crate) fingerprint_key: [u8; 32],
     work: Arc<(std::sync::Mutex<Work>, std::sync::Condvar)>,
 }
 
@@ -171,31 +173,22 @@ impl Store {
             .create_with_backend(FileBackend::new(file).map_err(storage)?)
             .map_err(storage)?;
         let txn = db.begin_write().map_err(storage)?;
-        let fingerprint_key;
         {
-            let mut meta = txn.open_table(META).map_err(storage)?;
-            let existing = meta
-                .get("fingerprint-key")
+            // Old stores remain readable, but new fingerprints use an owner-local
+            // secret. Never write that secret alongside low-entropy key evidence.
+            txn.open_table(META)
                 .map_err(storage)?
-                .map(|value| value.value().to_vec());
-            fingerprint_key = if let Some(bytes) = existing {
-                bytes
-                    .try_into()
-                    .map_err(|_| Error::Invalid("invalid delivery fingerprint key".into()))?
-            } else {
-                let key = crate::SecretKey::generate().to_bytes();
-                meta.insert("fingerprint-key", key.as_slice())
-                    .map_err(storage)?;
-                key
-            };
+                .remove("fingerprint-key")
+                .map_err(storage)?;
             txn.open_table(RECORDS).map_err(storage)?;
             txn.open_table(ORDER).map_err(storage)?;
+            txn.open_table(RECOVERY).map_err(storage)?;
+            txn.open_table(RECOVERY_ORDER).map_err(storage)?;
         }
         txn.commit().map_err(storage)?;
         let store = Self {
             db: Arc::new(db),
             options,
-            fingerprint_key,
             work: Arc::new(Default::default()),
         };
         store.prune()?;
@@ -255,8 +248,9 @@ impl Store {
         let now = now_millis();
         for row in table.iter().map_err(storage)? {
             let (_, value) = row.map_err(storage)?;
-            let record: Record = serde_json::from_slice(value.value()).map_err(storage)?;
+            let mut record: Record = serde_json::from_slice(value.value()).map_err(storage)?;
             if record.evidence.peer == peer && !self.expired(&record.evidence, now) {
+                self.recover(&txn, &mut record.evidence)?;
                 records.push(record.evidence);
             }
         }
@@ -267,12 +261,109 @@ impl Store {
     pub(crate) fn record(&self, peer: EndpointId, id: Uuid) -> Result<Option<Record>> {
         let txn = self.db.begin_read().map_err(storage)?;
         let table = txn.open_table(RECORDS).map_err(storage)?;
-        let record: Option<Record> = table
+        let mut record: Option<Record> = table
             .get(key(peer, id).as_slice())
             .map_err(storage)?
             .map(|value| serde_json::from_slice(value.value()).map_err(storage))
             .transpose()?;
+        if let Some(record) = &mut record {
+            self.recover(&txn, &mut record.evidence)?;
+        }
         Ok(record.filter(|record| !self.expired(&record.evidence, now_millis())))
+    }
+
+    fn recover(&self, txn: &redb::ReadTransaction, evidence: &mut Evidence) -> Result<()> {
+        let table = txn.open_table(RECOVERY).map_err(storage)?;
+        if let Some(value) = table
+            .get(recovery_key(evidence.process_generation, evidence.share_generation).as_slice())
+            .map_err(storage)?
+        {
+            let (updated, recovery): (u64, Recovery) =
+                serde_json::from_slice(value.value()).map_err(storage)?;
+            if recovery.cursor.session == evidence.session
+                && now_millis().saturating_sub(updated) < self.max_age_millis()
+                && evidence
+                    .recovery
+                    .as_ref()
+                    .is_none_or(|old| old.cursor.sequence <= recovery.cursor.sequence)
+            {
+                evidence.recovery = Some(recovery);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_recovery(&self, process: Uuid, recovery: &Recovery) -> Result<()> {
+        let txn = self.db.begin_write().map_err(storage)?;
+        {
+            let mut table = txn.open_table(RECOVERY).map_err(storage)?;
+            let mut order = txn.open_table(RECOVERY_ORDER).map_err(storage)?;
+            let key = recovery_key(process, recovery.share_generation);
+            let old: Option<(u64, Recovery)> = table
+                .get(key.as_slice())
+                .map_err(storage)?
+                .map(|value| serde_json::from_slice(value.value()).map_err(storage))
+                .transpose()?;
+            if let Some((updated, old)) = old {
+                if old.cursor.session != recovery.cursor.session {
+                    return Err(Error::Uncertain(
+                        "delivery recovery identity mismatch".into(),
+                    ));
+                }
+                if old.cursor.sequence > recovery.cursor.sequence {
+                    return Ok(());
+                }
+                order
+                    .remove(recovery_order_key(updated, &key).as_slice())
+                    .map_err(storage)?;
+            }
+            let now = now_millis();
+            let bytes = serde_json::to_vec(&(now, recovery)).map_err(storage)?;
+            table
+                .insert(key.as_slice(), bytes.as_slice())
+                .map_err(storage)?;
+            order
+                .insert(recovery_order_key(now, &key).as_slice(), key.as_slice())
+                .map_err(storage)?;
+        }
+        self.trim_recovery(&txn)?;
+        txn.commit().map_err(storage)
+    }
+
+    fn trim_recovery(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        use redb::ReadableTableMetadata;
+        let mut table = txn.open_table(RECOVERY).map_err(storage)?;
+        let mut order = txn.open_table(RECOVERY_ORDER).map_err(storage)?;
+        let mut count = table.len().map_err(storage)? as usize;
+        if order.len().map_err(storage)? as usize != count {
+            return Err(Error::Uncertain("delivery recovery index mismatch".into()));
+        }
+        let now = now_millis();
+        loop {
+            let (index, key): ([u8; 40], [u8; 32]) = {
+                let Some((index, key)) = order.first().map_err(storage)? else {
+                    break;
+                };
+                (
+                    index.value().try_into().map_err(storage)?,
+                    key.value().try_into().map_err(storage)?,
+                )
+            };
+            let updated = u64::from_be_bytes(index[..8].try_into().unwrap());
+            if count <= self.options.max_records.get()
+                && now.saturating_sub(updated) < self.max_age_millis()
+            {
+                break;
+            }
+            order.remove(index.as_slice()).map_err(storage)?;
+            table.remove(key.as_slice()).map_err(storage)?;
+            count -= 1;
+        }
+        Ok(())
+    }
+
+    fn max_age_millis(&self) -> u64 {
+        self.options.max_age.as_millis().min(u128::from(u64::MAX)) as u64
     }
 
     /// Returns existing evidence instead of granting a second admission.
@@ -388,6 +479,7 @@ impl Store {
     fn prune(&self) -> Result<()> {
         let txn = self.db.begin_write().map_err(storage)?;
         self.trim(&txn, false)?;
+        self.trim_recovery(&txn)?;
         txn.commit().map_err(storage)
     }
 
@@ -432,6 +524,20 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn recovery_key(process: Uuid, generation: Uuid) -> [u8; 32] {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(process.as_bytes());
+    key[16..].copy_from_slice(generation.as_bytes());
+    key
+}
+
+fn recovery_order_key(updated: u64, key: &[u8; 32]) -> [u8; 40] {
+    let mut index = [0; 40];
+    index[..8].copy_from_slice(&updated.to_be_bytes());
+    index[8..].copy_from_slice(key);
+    index
 }
 
 fn order_key(evidence: &Evidence) -> [u8; 56] {

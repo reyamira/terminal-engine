@@ -27,6 +27,73 @@ fn retention_is_opt_in_bounded_and_reports_disabled_intervals() {
 }
 
 #[test]
+fn program_timeline_captures_effective_names_from_live_ancestors() {
+    let mut state = Intelligence::default();
+    state.set_semantic_timeline_capacity(1);
+    fn program<'a>(id: &'a [u8], app: &'a [u8]) -> Event<'a> {
+        Event::Program {
+            id,
+            app,
+            state: ProgramState::Working,
+            kind: None,
+            progress: None,
+            title: b"",
+            message: b"",
+        }
+    }
+    for (id, app, expected, inherited) in [
+        (b"".as_slice(), b"cargo".as_slice(), "cargo", false),
+        (b"task", b"", "cargo", true),
+        (b"task/build/check", b"", "cargo", true),
+        (b"task/build", b"rustc", "rustc", false),
+        (b"task/build/check", b"", "rustc", true),
+        (b"task/build/check", b"custom", "custom", false),
+    ] {
+        state.apply(program(id, app));
+        let batch = state.semantic_timeline(0);
+        let SemanticEvent::Program(captured) = &batch.entries[0].event else {
+            panic!("missing program observation");
+        };
+        assert_eq!(
+            (&*captured.app, captured.app_inherited),
+            (expected, inherited)
+        );
+        assert_eq!(
+            captured,
+            state
+                .snapshot()
+                .programs
+                .iter()
+                .find(|item| item.id == captured.id)
+                .unwrap()
+        );
+    }
+    state.set_semantic_timeline_capacity(0);
+    state.apply(program(b"task/build", b"clang"));
+    state.set_semantic_timeline_capacity(1);
+    state.apply(program(b"task/build/check", b""));
+    let retained = state.semantic_timeline(0);
+    assert!(
+        matches!(&retained.entries[0].event, SemanticEvent::Program(program)
+        if program.app == "clang" && program.app_inherited)
+    );
+    // Evict all ancestors from current program retention, not just the timeline.
+    for index in 0..super::super::program::PROGRAM_LIMIT {
+        state.apply(program(format!("other{index}").as_bytes(), b""));
+    }
+    state.apply(program(b"task/build/check", b""));
+    let current = state.semantic_timeline(0);
+    assert!(
+        matches!(&current.entries[0].event, SemanticEvent::Program(program)
+        if program.app.is_empty() && !program.app_inherited)
+    );
+    assert!(
+        matches!(&retained.entries[0].event, SemanticEvent::Program(program)
+        if program.app == "clang" && program.app_inherited)
+    );
+}
+
+#[test]
 fn timeline_preserves_identity_provenance_and_transient_command_boundaries() {
     let mut state = Intelligence::default();
     state.set_semantic_timeline_capacity(32);

@@ -144,12 +144,60 @@ fn fresh_prompt_excludes_stale_and_same_read_replaced_prompts() {
         b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07",
     );
     assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    for bytes in [
+        b"\x1b]133;A\x07\x1b]133;A;k=c\x07\x1b]133;B\x07".as_slice(),
+        b"\x1b]133;A\x07\x1b]133;A;k=s\x07\x1b]133;B\x07",
+        b"\x1b]133;A\x07\x1b]633;E;command\x07",
+    ] {
+        feed(&mut scheduler, id, bytes);
+        assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    }
     feed(
         &mut scheduler,
         id,
         b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;B\x07",
     );
     matched(&wait, &scheduler);
+}
+
+#[test]
+fn primary_prompt_state_requires_evidence_through_input_phases() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    scheduler
+        .with_session(id, |session| session.set_semantic_timeline_capacity(1))
+        .unwrap();
+    let wait = signal_wait(&scheduler, id, SignalCondition::FreshPrompt);
+    for bytes in [
+        b"\x1b]133;B\x07".as_slice(),
+        b"\x1b]133;A;k=c\x07\x1b]133;B\x07",
+        b"\x1b]633;E;command\x07",
+        b"\x1b]133;A\x07\x1b]633;B\x07",
+    ] {
+        feed(&mut scheduler, id, bytes);
+        assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    }
+    for bytes in [
+        b"\x1b]133;A\x07\x1b]133;B\x07".as_slice(),
+        b"\x1b]633;A\x07\x1b]633;E;command\x07",
+    ] {
+        feed(&mut scheduler, id, bytes);
+        // Neither eviction nor disabled capture can remove current primary evidence.
+        feed(&mut scheduler, id, b"\x1b]0;one\x07\x1b]0;two\x07");
+        matched(&wait, &scheduler);
+        scheduler
+            .with_session(id, |session| session.set_semantic_timeline_capacity(0))
+            .unwrap();
+        matched(&wait, &scheduler);
+    }
+    for bytes in [
+        b"\x1b]633;C\x07\x1b]633;B\x07".as_slice(),
+        b"\x1b]133;A\x07\x1b]133;D;0\x07\x1b]133;B\x07",
+        b"\x1b]133;A\x07\x1bc\x1b]133;B\x07",
+    ] {
+        feed(&mut scheduler, id, bytes);
+        assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    }
 }
 
 #[test]

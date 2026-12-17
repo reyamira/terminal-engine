@@ -3,8 +3,14 @@
 //! Run this service in a separate process from applications and the device daemon.
 //! It retains its [`Host`] until an authenticated stop, its lifetime deadline, or
 //! process shutdown. Application disconnects and publication loss never stop PTYs.
-//! A supervisor crash, machine restart, or explicit stop does stop its PTYs; this
-//! is live ownership, not process restoration.
+//! Orderly shutdown releases owned PTYs. Abrupt death can leave children running.
+//! On Linux, use a systemd service with `KillMode=control-group`,
+//! `SendSIGKILL=yes`, and a finite `TimeoutStopSec` for crash cleanup, including
+//! children that create a new session. Keep the supervisor as the service's main
+//! process. Descendants must not have permission to leave its cgroup.
+//! On macOS, launchd process-group cleanup does not cover PTYs in new sessions;
+//! no equivalent descendant-cleanup guarantee is provided here.
+//! Machine restarts do not restore processes; this is live ownership only.
 //!
 //! [`SupervisorClient::republish`] always requires an explicit session selection
 //! and an owner-approved current device loopback address. That address is a trust
@@ -37,10 +43,15 @@ mod ipc;
 mod local;
 mod storage;
 
-use crate::device::{DeviceClient, Publication};
+use crate::device::{DeviceClient, Publication, StateLock};
 use crate::{EndpointAddr, EndpointId, Error, Host, Result, SessionId, Uuid};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -96,25 +107,31 @@ pub struct Supervisor {
     task: Option<JoinHandle<Result<()>>>,
 }
 
-impl Supervisor {
-    /// Start with credentials created by [`initialize`]. This never publishes.
-    /// A delivery-enabled host can be created with `Host::with_delivery`.
-    /// Retain a delivery store clone and call `Store::flush` after shutdown to
-    /// report queued journal errors. The CLI handles this when delivery is enabled.
-    pub async fn start(directory: &Path, host: Host, lifetime: Lifetime) -> Result<Self> {
-        Self::start_with_local_apps(directory, host, lifetime, HashMap::new()).await
-    }
+/// A validated startup reservation that holds the private directory lock.
+/// Create this before launching commands or opening a delivery store.
+/// Dropping an unused reservation releases the lock without starting a service.
+pub struct PreparedSupervisor {
+    directory: PathBuf,
+    guard: StateLock,
+    identity: Identity,
+    service_key: crate::SecretKey,
+    publisher_key: crate::SecretKey,
+    local_key: crate::SecretKey,
+    lifetime: Lifetime,
+    deadline: Option<Instant>,
+    apps: HashMap<EndpointId, crate::device::Grant>,
+}
 
-    /// Also serve independent local applications without a running device daemon.
-    /// Each app needs a distinct private key and an explicit, live terminal-only
-    /// grant. `files` grants are rejected. These startup grants may scope sessions
-    /// and expire. Existing writer leases apply across both local and device paths.
-    pub async fn start_with_local_apps(
+impl Supervisor {
+    /// Lock the private directory and validate credentials, lifetime and local grants.
+    /// Use the returned reservation to start a standalone host after command launch.
+    pub fn prepare(
         directory: &Path,
-        host: Host,
         lifetime: Lifetime,
         apps: HashMap<EndpointId, crate::device::Grant>,
-    ) -> Result<Self> {
+    ) -> Result<PreparedSupervisor> {
+        let guard = crate::device::lock(directory)?;
+        let identity = storage::identity(directory)?;
         let deadline = match lifetime {
             Lifetime::UntilStopped => None,
             Lifetime::StopAfter { seconds: 0 } => return Err(invalid("lifetime must be positive")),
@@ -124,67 +141,49 @@ impl Supervisor {
                     .ok_or_else(|| invalid("lifetime exceeds clock range"))?,
             ),
         };
-        let guard = crate::device::lock(directory)?;
-        let identity = storage::identity(directory)?;
-        let sessions = host.sessions(identity.publisher).await?;
-        if sessions.is_empty() || sessions.len() > 256 {
-            return Err(invalid("supervisor requires 1 to 256 sessions"));
-        }
-        let endpoint = ipc::endpoint(storage::key(directory, "service.key")?).await?;
-        let publisher = storage::key(directory, "publisher.key")?;
-        let address = endpoint
-            .bound_sockets()
-            .into_iter()
-            .find(|a| a.ip().is_loopback())
-            .ok_or_else(|| invalid("supervisor has no loopback socket"))?;
-        let host = Arc::new(host);
-        let local = local::Local::start(
-            host.clone(),
-            storage::key(directory, "local.key")?,
+        local::validate(&apps, &identity)?;
+        Ok(PreparedSupervisor {
+            directory: directory.to_path_buf(),
+            guard,
+            identity,
+            service_key: storage::key(directory, "service.key")?,
+            publisher_key: storage::key(directory, "publisher.key")?,
+            local_key: storage::key(directory, "local.key")?,
+            lifetime,
+            deadline,
             apps,
-            &identity,
-        )
-        .await?;
-        let discovery = Discovery {
-            address: EndpointAddr::from(endpoint.id()).with_ip_addr(address),
-            instance: Uuid::new_v4(),
-            publisher: identity.publisher,
-            device: identity.device,
-            local: local.as_ref().map(|local| local.address.clone()),
-        };
-        storage::save_discovery(directory, &discovery)?;
-        let stop = CancellationToken::new();
-        let (tx, rx) = mpsc::channel(8);
-        let service_stop = stop.clone();
-        let actor_stop = stop.clone();
-        let state = discovery.clone();
-        let directory = directory.to_path_buf();
-        let task = tokio::spawn(async move {
-            let _guard = guard;
-            let serving = tokio::spawn(ipc::serve(
-                endpoint.clone(),
-                identity.controller,
-                state.instance,
-                tx,
-                service_stop,
-            ));
-            let result = run(host, publisher, state, lifetime, deadline, rx, &actor_stop).await;
-            if let Some(local) = local {
-                local.shutdown().await;
-            }
-            actor_stop.cancel();
-            endpoint.close().await;
-            let serving = serving
-                .await
-                .map_err(|e| Error::Disconnected(e.to_string()));
-            let cleanup = storage::remove_discovery(&directory);
-            result.and(serving).and(cleanup)
-        });
-        Ok(Self {
-            discovery,
-            stop,
-            task: Some(task),
         })
+    }
+
+    /// Start with credentials created by [`initialize`]. This never publishes.
+    /// A delivery-enabled host can be created with `Host::with_delivery`.
+    /// Retain a delivery store clone and call `Store::flush` after shutdown to
+    /// report queued journal errors. The CLI handles this when delivery is enabled.
+    /// Only standalone hosts own PTYs. Embedded hosts are rejected without a
+    /// mailbox request. Use [`Self::prepare`] before creating the host if failed
+    /// startup must not run commands.
+    pub async fn start(directory: &Path, host: Host, lifetime: Lifetime) -> Result<Self> {
+        Self::start_with_local_apps(directory, host, lifetime, HashMap::new()).await
+    }
+
+    /// Also serve independent local applications without a running device daemon.
+    /// Each app needs a distinct private key and an explicit, live terminal-only
+    /// grant. `files` grants are rejected. These startup grants may scope sessions
+    /// and expire. Existing writer leases apply across both local and device paths.
+    /// Use [`Self::prepare`] before command launch to validate these grants and
+    /// acquire the service lock before user code can run.
+    pub async fn start_with_local_apps(
+        directory: &Path,
+        host: Host,
+        lifetime: Lifetime,
+        apps: HashMap<EndpointId, crate::device::Grant>,
+    ) -> Result<Self> {
+        if !host.owns_processes() {
+            return Err(invalid(
+                "supervisor requires a standalone host that owns its PTYs",
+            ));
+        }
+        Self::prepare(directory, lifetime, apps)?.start(host).await
     }
 
     pub fn discovery(&self) -> &Discovery {
@@ -208,6 +207,89 @@ impl Supervisor {
     pub async fn shutdown(mut self) -> Result<()> {
         self.stop.cancel();
         self.stopped().await
+    }
+}
+
+impl PreparedSupervisor {
+    /// Transfer standalone PTY ownership into the reserved service.
+    /// Embedded hosts are rejected without querying their owner mailbox.
+    pub async fn start(self, host: Host) -> Result<Supervisor> {
+        if !host.owns_processes() {
+            return Err(invalid(
+                "supervisor requires a standalone host that owns its PTYs",
+            ));
+        }
+        let Self {
+            directory,
+            guard,
+            identity,
+            service_key,
+            publisher_key,
+            local_key,
+            lifetime,
+            deadline,
+            apps,
+        } = self;
+        let sessions = host.sessions(identity.publisher).await?;
+        if sessions.is_empty() || sessions.len() > 256 {
+            return Err(invalid("supervisor requires 1 to 256 sessions"));
+        }
+        let endpoint = ipc::endpoint(service_key).await?;
+        let address = endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.ip().is_loopback())
+            .ok_or_else(|| invalid("supervisor has no loopback socket"))?;
+        let host = Arc::new(host);
+        let local = local::Local::start(host.clone(), local_key, apps, &identity).await?;
+        let discovery = Discovery {
+            address: EndpointAddr::from(endpoint.id()).with_ip_addr(address),
+            instance: Uuid::new_v4(),
+            publisher: identity.publisher,
+            device: identity.device,
+            local: local.as_ref().map(|local| local.address.clone()),
+        };
+        storage::save_discovery(&directory, &discovery)?;
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpsc::channel(8);
+        let service_stop = stop.clone();
+        let actor_stop = stop.clone();
+        let state = discovery.clone();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let serving = tokio::spawn(ipc::serve(
+                endpoint.clone(),
+                identity.controller,
+                state.instance,
+                tx,
+                service_stop,
+            ));
+            let result = run(
+                host,
+                publisher_key,
+                state,
+                lifetime,
+                deadline,
+                rx,
+                &actor_stop,
+            )
+            .await;
+            if let Some(local) = local {
+                local.shutdown().await;
+            }
+            actor_stop.cancel();
+            endpoint.close().await;
+            let serving = serving
+                .await
+                .map_err(|e| Error::Disconnected(e.to_string()));
+            let cleanup = storage::remove_discovery(&directory);
+            result.and(serving).and(cleanup)
+        });
+        Ok(Supervisor {
+            discovery,
+            stop,
+            task: Some(task),
+        })
     }
 }
 

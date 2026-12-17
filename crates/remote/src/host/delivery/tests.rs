@@ -219,3 +219,106 @@ fn revoked_writer_reservation_never_dispatches_and_does_not_poison_capacity() {
         "cancelled reservation must not fill retention"
     );
 }
+
+#[test]
+fn tiny_ledger_keeps_pending_evidence_until_its_final_update_is_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path().join("delivery.redb"),
+        crate::delivery::Options {
+            max_records: NonZeroUsize::new(2).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut owner = HostOwner::new(
+        Scheduler::default(),
+        Arc::new(Mutex::new(Vec::new())),
+        watch::channel(()).0,
+        None,
+    );
+    owner.ledger = LruCache::new(NonZeroUsize::new(1).unwrap());
+    let (wake, notified) = mpsc::channel();
+    owner
+        .enable_delivery(
+            store.clone(),
+            OwnerWake::External(Arc::new(move || {
+                let _ = wake.send(());
+            })),
+        )
+        .unwrap();
+    let session = serde_json::from_value(serde_json::json!(Uuid::new_v4())).unwrap();
+    let generation = Uuid::new_v4();
+    owner.generations.insert(session, generation);
+    for _ in 0..3 {
+        let id = Uuid::new_v4();
+        let record = Record {
+            evidence: Evidence {
+                peer: peer(),
+                id,
+                session,
+                process_generation: owner.delivery.as_ref().unwrap().process,
+                share_generation: generation,
+                created_at_millis: crate::delivery::now_millis(),
+                state: State::Pending,
+                recovery: None,
+            },
+            fingerprint: [9; 32],
+        };
+        let reservation = store.pin(peer(), id);
+        store.reserve(&record).unwrap();
+        owner.ledger.put(
+            (peer(), session, id),
+            InputRecord {
+                fingerprint: blake3::Hash::from(record.fingerprint),
+                result: Err("admission outcome is unavailable".into()),
+                durable: Some(record),
+            },
+        );
+        owner
+            .delivery
+            .as_mut()
+            .unwrap()
+            .pending
+            .insert((peer(), session, id), reservation);
+        assert!(matches!(owner.make_input_room(), Err(Error::Busy)));
+        assert!(owner.ledger.contains(&(peer(), session, id)));
+        owner.persist_deliveries();
+        owner.make_input_room().unwrap();
+        assert!(owner.ledger.is_empty());
+        store.flush().unwrap();
+        assert_eq!(
+            store.get(peer(), id).unwrap().unwrap().state,
+            State::Uncertain
+        );
+        notified.recv_timeout(Duration::from_secs(1)).unwrap();
+        owner.drain_delivery();
+        owner.persist_deliveries();
+        assert_eq!(owner.delivery.as_ref().unwrap().in_flight, 0);
+    }
+}
+
+#[test]
+fn fingerprints_are_owner_local_and_identifier_scoped() {
+    let make_owner = || {
+        HostOwner::new(
+            Scheduler::default(),
+            Arc::new(Mutex::new(Vec::new())),
+            watch::channel(()).0,
+            None,
+        )
+    };
+    let first = make_owner();
+    let second = make_owner();
+    let request = Request::Input {
+        id: Uuid::new_v4(),
+        bytes: vec![13],
+    };
+    let same_input = Request::Input {
+        id: Uuid::new_v4(),
+        bytes: vec![13],
+    };
+    let fingerprint = first.input_fingerprint(&request).unwrap().1;
+    assert_ne!(fingerprint, first.input_fingerprint(&same_input).unwrap().1);
+    assert_ne!(fingerprint, second.input_fingerprint(&request).unwrap().1);
+}

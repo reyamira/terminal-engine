@@ -145,17 +145,7 @@ impl SignalCondition {
     fn inspect_current(&self, signals: &TerminalIntelligence) -> Option<bool> {
         Some(match self {
             Self::IdentifiedCommandCompleted { .. } => return None,
-            Self::FreshPrompt => {
-                let shell = signals.shell.as_ref()?;
-                matches!(
-                    shell.phase,
-                    ShellPhase::InputStart | ShellPhase::CommandLine
-                ) || (shell.phase == ShellPhase::PromptStart
-                    && matches!(
-                        shell.prompt_kind,
-                        None | Some(crate::ShellPromptKind::Primary)
-                    ))
-            }
+            Self::FreshPrompt => return None,
             Self::ProgressCompleted => {
                 let progress = signals.progress.as_ref()?;
                 progress.state == ProgressSignalState::Set && progress.progress == Some(100)
@@ -205,6 +195,9 @@ impl SignalCondition {
     }
 
     fn current(&self, session: &Session) -> Option<bool> {
+        if matches!(self, Self::FreshPrompt) {
+            return session.primary_prompt();
+        }
         if let Self::IdentifiedCommandCompleted {
             command_id,
             exit_code,
@@ -501,6 +494,9 @@ impl Condition {
             Self::Prompt => {
                 let at_prompt = session.at_prompt().map_err(Error::Session)?;
                 if let Some(input) = &wait.input {
+                    if at_prompt && session.primary_prompt() != Some(true) {
+                        return Ok(Some(false));
+                    }
                     if session.prompt_start_revision() == input.prompt_revision {
                         if at_prompt
                             || !session

@@ -117,6 +117,12 @@ fn prompt_wait_does_not_reuse_a_stale_prompt_after_input() {
     feed(
         &mut scheduler,
         id,
+        b"\x1b]133;A\x07\x1b]133;A;k=c\x07\x1b]133;B\x07",
+    );
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(
+        &mut scheduler,
+        id,
         b"\x1b]133;C\x07done\r\n\x1b]133;D;0\x07\x1b]133;A\x07> \x1b]133;B\x07",
     );
     matched(&wait, &scheduler);

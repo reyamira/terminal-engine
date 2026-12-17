@@ -8,6 +8,30 @@ pub(super) struct Local {
     pub address: EndpointAddr,
 }
 
+pub(super) fn validate(apps: &HashMap<EndpointId, Grant>, identity: &Identity) -> Result<()> {
+    if apps.len() > 64 {
+        return Err(invalid("select at most 64 local app grants"));
+    }
+    for (id, grant) in apps {
+        if [
+            identity.service,
+            identity.controller,
+            identity.publisher,
+            identity.local,
+            identity.device,
+        ]
+        .contains(id)
+            || grant.access.files
+            || !grant.valid()
+        {
+            return Err(invalid(
+                "local apps need distinct live terminal-only grants",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Local {
     pub async fn start(
         host: Arc<Host>,
@@ -15,28 +39,9 @@ impl Local {
         apps: HashMap<EndpointId, Grant>,
         identity: &Identity,
     ) -> Result<Option<Self>> {
+        validate(&apps, identity)?;
         if apps.is_empty() {
             return Ok(None);
-        }
-        if apps.len() > 64 {
-            return Err(invalid("select at most 64 local app grants"));
-        }
-        for (id, grant) in &apps {
-            if [
-                identity.service,
-                identity.controller,
-                identity.publisher,
-                identity.local,
-                identity.device,
-            ]
-            .contains(id)
-                || grant.access.files
-                || !grant.valid()
-            {
-                return Err(invalid(
-                    "local apps need distinct live terminal-only grants",
-                ));
-            }
         }
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .secret_key(key)

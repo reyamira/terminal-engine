@@ -238,12 +238,20 @@ impl TargetClient {
     }
 
     /// Explicitly acquire or reaffirm the application's writer lease.
-    /// Cancellation or any error leaves uncertain evidence, never a false release.
+    /// A broker refusal of an initial claim leaves nothing to release. Cancellation,
+    /// a lost reply or a failed reaffirmation cannot establish that fact.
     pub async fn claim(&mut self) -> Result<()> {
         self.check_open()?;
+        let initial = self.lease == LeaseState::Unclaimed;
         self.lease = LeaseState::Uncertain;
         let result = self.command(Request::Claim).await;
         self.target.reconnected();
+        if initial
+            && self.target.kind() == TargetKind::Device
+            && matches!(result, Err(Error::Busy | Error::Denied))
+        {
+            self.lease = LeaseState::Unclaimed;
+        }
         self.finish_write(result)
     }
 

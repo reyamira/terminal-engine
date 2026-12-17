@@ -1,7 +1,7 @@
 //! Schema-derived bindings and contract checks for one public operation surface.
 //!
 //! Fetch the server's manifest, then call `verifyTerminalContract` before use.
-//! `terminalCall` includes a JSON-line pin; `terminalMcpCall` includes the MCP pin.
+//! CLI/socket bindings export `terminalCall`; MCP bindings export `terminalMcpCall`.
 //! Pins detect drift, not authority. Preserve `bigint` payloads with a lossless JSON
 //! codec, not `JSON.parse/stringify`. The helpers never encode operation payloads.
 
@@ -33,6 +33,7 @@ pub fn generate_remote(surface: Surface) -> Result<String, Failure> {
 }
 
 fn generate_manifest(manifest: Manifest) -> Result<String, Failure> {
+    let surface = manifest.identity().surface;
     let identity = serde_json::to_string(&manifest.identity())
         .map_err(|error| Failure::new("typescript", error))?;
     let mut operations: Vec<Operation> = serde_json::from_value(Value::Array(manifest.operations))
@@ -84,18 +85,31 @@ export function verifyTerminalContract(actual: unknown): asserts actual is Termi
         "\nexport interface TerminalOperations {{\n{entries}}}"
     )
     .expect("write to String");
-    source.push_str(r#"export type TerminalTool = keyof TerminalOperations;
+    source.push_str(
+        r#"export type TerminalTool = keyof TerminalOperations;
 export type TerminalArguments<T extends TerminalTool> = TerminalOperations[T]["arguments"];
 export type TerminalResult<T extends TerminalTool> = TerminalOperations[T]["result"];
-export type TerminalRequest<T extends TerminalTool = TerminalTool> = { [K in T]: { name: K; arguments: TerminalArguments<K> } }[T];
-/** JSON-line envelope. Do not put the pin inside arguments. */
-export function terminalCall<T extends TerminalTool>(tool: T, args: TerminalArguments<T>) {
-  return { tool, arguments: args, contract: terminalContract };
-}
+"#,
+    );
+    match surface {
+        Surface::Cli => json_lines(&mut source),
+        Surface::Named(name) if name == "socket" => json_lines(&mut source),
+        Surface::Mcp => source.push_str(r#"export type TerminalRequest<T extends TerminalTool = TerminalTool> = { [K in T]: { name: K; arguments: TerminalArguments<K>; _meta?: { "io.github.reyamira.opcon/contract": TerminalContractIdentity } } }[T];
 /** MCP tools/call params. Keep _meta outside arguments. */
 export function terminalMcpCall<T extends TerminalTool>(name: T, args: TerminalArguments<T>) {
   return { name, arguments: args, _meta: { "io.github.reyamira.opcon/contract": terminalContract } };
 }
-"#);
+"#),
+        _ => {}
+    }
     Ok(source)
+}
+
+fn json_lines(source: &mut String) {
+    source.push_str(r#"export type TerminalRequest<T extends TerminalTool = TerminalTool> = { [K in T]: { tool: K; arguments: TerminalArguments<K>; contract?: TerminalContractIdentity } }[T];
+/** JSON-line envelope. Do not put the pin inside arguments. */
+export function terminalCall<T extends TerminalTool>(tool: T, args: TerminalArguments<T>) {
+  return { tool, arguments: args, contract: terminalContract };
+}
+"#);
 }

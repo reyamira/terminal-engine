@@ -43,6 +43,8 @@ fn prompt_and_pty_exit_do_not_replace_command_completion() {
     assert!(state.apply(shell(ShellPhase::PromptStart, None)));
     state.apply(Event::Exited(0));
     let snapshot = state.snapshot();
+    #[cfg(feature = "automation")]
+    assert_eq!(state.primary_prompt(), Some(false));
     assert_eq!(
         snapshot.last_command,
         Some(CommandCompletion {

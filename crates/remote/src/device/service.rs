@@ -49,8 +49,20 @@ pub struct FileRoot {
     pub max_bytes: u64,
 }
 
+/// Exclusive reservation of a device or supervisor state directory.
+#[derive(Debug)]
+pub struct StateLock(File);
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain our file description until exec. Unlock
+        // explicitly so a new owner can start immediately after shutdown.
+        let _ = self.0.unlock();
+    }
+}
+
 /// All offline changes and the daemon must lock the same sibling, even during key rotation.
-pub fn lock(dir: &Path) -> Result<File> {
+pub fn lock(dir: &Path) -> Result<StateLock> {
     let mut name = dir
         .file_name()
         .ok_or_else(|| Error::Invalid("expected a named state directory".into()))?
@@ -68,7 +80,7 @@ pub fn lock(dir: &Path) -> Result<File> {
         std::fs::TryLockError::WouldBlock => Error::Busy,
         std::fs::TryLockError::Error(e) => Error::Io(e),
     })?;
-    Ok(file)
+    Ok(StateLock(file))
 }
 
 pub struct Device {

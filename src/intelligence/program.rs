@@ -28,6 +28,31 @@ pub(super) fn program_id(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
+/// Resolve from explicit live records, never from retained timeline observations.
+pub(super) fn resolve_application(
+    record: &mut ProgramIntelligence,
+    programs: &[ProgramIntelligence],
+) {
+    if !record.app.is_empty() || record.id.is_empty() {
+        return;
+    }
+    let mut ancestor = record.id.as_str();
+    loop {
+        ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if let Some(parent) = programs
+            .iter()
+            .find(|item| item.id == ancestor && !item.app.is_empty())
+        {
+            record.app.clone_from(&parent.app);
+            record.app_inherited = true;
+            break;
+        }
+        if ancestor.is_empty() {
+            break;
+        }
+    }
+}
+
 impl Intelligence {
     pub(super) fn clear_program(&mut self, id: &[u8]) -> bool {
         let Some(id) = program_id(id) else {

@@ -281,6 +281,110 @@ async fn explicit_lifetime_stops_ownership_without_any_clients() {
     .expect("lifetime shutdown deadline");
 }
 
+#[tokio::test]
+async fn startup_reservation_locks_before_launch_and_rejects_embedded_mailboxes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("supervisor");
+    supervisor::initialize(&directory, SecretKey::generate().public()).unwrap();
+    let prepared =
+        Supervisor::prepare(&directory, Lifetime::UntilStopped, Default::default()).unwrap();
+    assert!(matches!(
+        Supervisor::prepare(&directory, Lifetime::UntilStopped, Default::default()),
+        Err(Error::Busy)
+    ));
+    drop(prepared);
+    let prepared =
+        Supervisor::prepare(&directory, Lifetime::UntilStopped, Default::default()).unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let observed = wakes.clone();
+    let (host, _owner) = Host::embedded_with_waker(Arc::new(move || {
+        observed.fetch_add(1, Ordering::Relaxed);
+    }));
+    let result = tokio::time::timeout(Duration::from_secs(1), prepared.start(host))
+        .await
+        .expect("embedded rejection must not wait for its owner");
+    assert!(matches!(result, Err(Error::Invalid(_))));
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+    assert!(!directory.join("supervisor.json").exists());
+    Supervisor::prepare(&directory, Lifetime::UntilStopped, Default::default()).unwrap();
+}
+
+fn marker_config(marker: &std::path::Path) -> serde_json::Value {
+    serde_json::json!({
+        "commands": [["/bin/sh", "-c", "printf started > \"$1\"", "supervisor-test", marker]],
+        "lifetime": {"policy": "until_stopped"}
+    })
+}
+
+#[test]
+fn cli_rejects_invalid_startup_before_running_commands() {
+    use std::process::Command;
+
+    let binary = env!("CARGO_BIN_EXE_terminal-engine-supervisor");
+    for case in [
+        "lifetime",
+        "local_files",
+        "local_identity",
+        "local_expiry",
+        "identity",
+        "permissions",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("supervisor");
+        let identity = supervisor::initialize(&directory, SecretKey::generate().public()).unwrap();
+        let marker = root.path().join("command-ran");
+        let mut config = marker_config(&marker);
+        match case {
+            "lifetime" => {
+                config["lifetime"] = serde_json::json!({"policy": "stop_after", "seconds": 0})
+            }
+            "local_files" | "local_identity" | "local_expiry" => {
+                let id = if case == "local_identity" {
+                    identity.publisher
+                } else {
+                    SecretKey::generate().public()
+                };
+                config["local_apps"] = serde_json::json!({
+                    id.to_string(): {
+                        "access": {"write": true, "history": false, "files": case == "local_files"},
+                        "expires": if case == "local_expiry" { Some(1_u64) } else { None }
+                    }
+                });
+            }
+            "identity" => {
+                let mut invalid = identity;
+                invalid.service = SecretKey::generate().public();
+                std::fs::write(
+                    directory.join("identity.json"),
+                    serde_json::to_vec(&invalid).unwrap(),
+                )
+                .unwrap();
+            }
+            "permissions" => {
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let config_path = root.path().join("launch.json");
+        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let rejected = Command::new(binary)
+            .arg("serve")
+            .arg(&directory)
+            .arg(config_path)
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success(), "{case}");
+        assert!(!marker.exists(), "{case} ran a command");
+        assert!(!directory.join("supervisor.json").exists(), "{case}");
+    }
+}
+
 #[test]
 fn cli_serves_inspects_and_stops_a_separate_owner_process() {
     use std::io::BufRead;
@@ -330,6 +434,26 @@ fn cli_serves_inspects_and_stops_a_separate_owner_process() {
         .read_line(&mut started)
         .unwrap();
     let discovery: supervisor::Discovery = serde_json::from_str(&started).unwrap();
+    let marker = root.path().join("duplicate-command-ran");
+    let duplicate_config = root.path().join("duplicate.json");
+    let duplicate = marker_config(&marker);
+    #[cfg(feature = "delivery-store")]
+    let duplicate = {
+        let mut config = duplicate;
+        config["delivery_store"] = serde_json::json!(root.path().join("duplicate-delivery"));
+        config
+    };
+    std::fs::write(&duplicate_config, serde_json::to_vec(&duplicate).unwrap()).unwrap();
+    let rejected = Command::new(binary)
+        .arg("serve")
+        .arg(&directory)
+        .arg(duplicate_config)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(!marker.exists(), "duplicate startup ran a command");
+    #[cfg(feature = "delivery-store")]
+    assert!(!root.path().join("duplicate-delivery").exists());
     let inspected = Command::new(binary)
         .arg("inspect")
         .arg(&directory)

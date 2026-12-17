@@ -153,8 +153,11 @@ impl SemanticTimeline {
                 .programs
                 .iter()
                 .find(|program| program.id == *id)
-                .cloned()
-                .map(SemanticEvent::Program)
+                .map(|program| {
+                    let mut program = program.clone();
+                    super::program::resolve_application(&mut program, &state.programs);
+                    SemanticEvent::Program(program)
+                })
                 .unwrap_or_else(|| SemanticEvent::Signal(signal.kind.clone())),
             SignalTransitionKind::Cwd => SemanticEvent::Cwd(state.cwd.clone()),
             SignalTransitionKind::Title => SemanticEvent::Title(state.title.clone()),

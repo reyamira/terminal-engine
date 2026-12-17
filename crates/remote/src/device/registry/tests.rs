@@ -373,6 +373,140 @@ fn expired_grants_and_pending_requests_allow_fresh_tickets() {
 }
 
 #[test]
+fn expired_guests_allow_fresh_guest_or_enrollment_consent() {
+    for enrollment in [None, Some(false), Some(true)] {
+        let (_root, dir, registry, address) = setup();
+        let peer = SecretKey::from_bytes(&[31; 32]).public();
+        let mut old = identity("old guest");
+        old.grant.session =
+            Some(serde_json::from_str("\"00000000-0000-0000-0000-000000000001\"").unwrap());
+        old.grant.expires = Some(u64::MAX);
+        old.grant.access.write = true;
+        let previous = registry.share(address.clone(), old.clone(), 60).unwrap();
+        registry.redeem_guest(peer, &previous).unwrap();
+        registry.request_guest_control(peer).unwrap();
+        registry.guest_control(peer, true).unwrap();
+        let mut replacement = old;
+        replacement.name = "fresh consent".into();
+        let fresh = match enrollment {
+            None => registry.share(address, replacement.clone(), 60),
+            Some(automatic) => registry.invite(address, replacement.clone(), 60, automatic),
+        }
+        .unwrap();
+        // Current consent cannot be replaced, and rejection preserves the ticket.
+        assert!(matches!(registry.redeem(peer, &fresh), Err(Error::Denied)));
+        assert!(
+            registry.snapshot().guests[&peer]
+                .identity
+                .grant
+                .access
+                .write
+        );
+        registry
+            .change(|state| {
+                state
+                    .snapshot
+                    .guests
+                    .get_mut(&peer)
+                    .unwrap()
+                    .identity
+                    .grant
+                    .expires = Some(0);
+                Ok(())
+            })
+            .unwrap();
+        let reopened = Registry::open(&dir).unwrap();
+        assert!(reopened.request_guest_control(peer).is_err());
+        if enrollment.is_some() {
+            // The guest-only entry point must not consume enrollment consent.
+            assert!(matches!(
+                reopened.redeem_guest(peer, &fresh),
+                Err(Error::Denied)
+            ));
+            assert_eq!(reopened.snapshot().guests[&peer].identity.name, "old guest");
+        }
+        assert_eq!(
+            reopened.redeem(peer, &fresh).unwrap(),
+            enrollment != Some(false)
+        );
+        let committed = Registry::open(&dir).unwrap();
+        let snapshot = committed.snapshot();
+        match enrollment {
+            None => {
+                let guest = &snapshot.guests[&peer];
+                assert_eq!(guest.identity.name, replacement.name);
+                assert!(!guest.identity.grant.access.write);
+                assert!(guest.control_allowed);
+                assert!(!guest.control_requested);
+                assert!(!snapshot.devices.contains_key(&peer));
+                assert!(!snapshot.pending.contains_key(&peer));
+            }
+            Some(automatic) => {
+                assert!(!snapshot.guests.contains_key(&peer));
+                assert_eq!(snapshot.devices.contains_key(&peer), automatic);
+                assert_eq!(snapshot.pending.contains_key(&peer), !automatic);
+                if !automatic {
+                    committed.approve(peer).unwrap();
+                }
+                assert_eq!(committed.snapshot().devices[&peer].grant, replacement.grant);
+            }
+        }
+        assert!(matches!(
+            committed.redeem(SecretKey::from_bytes(&[32; 32]).public(), &fresh),
+            Err(Error::Denied)
+        ));
+    }
+}
+
+#[test]
+fn expired_guest_renewal_preserves_revocation_ticket_cutoff() {
+    let (_root, dir, registry, address) = setup();
+    let peer = SecretKey::from_bytes(&[33; 32]).public();
+    let mut guest = identity("guest");
+    guest.grant.session =
+        Some(serde_json::from_str("\"00000000-0000-0000-0000-000000000001\"").unwrap());
+    guest.grant.expires = Some(u64::MAX);
+    let stale_guest = registry.share(address.clone(), guest.clone(), 60).unwrap();
+    let stale_enrollment = registry
+        .invite(address.clone(), identity("stale enrollment"), 60, true)
+        .unwrap();
+    let first = registry.share(address.clone(), guest.clone(), 60).unwrap();
+    registry.redeem_guest(peer, &first).unwrap();
+    registry.revoke_guest(peer).unwrap();
+    assert!(matches!(
+        registry.redeem_guest(peer, &stale_guest),
+        Err(Error::Denied)
+    ));
+    let fresh = registry.share(address.clone(), guest, 60).unwrap();
+    registry.redeem_guest(peer, &fresh).unwrap();
+    registry
+        .change(|state| {
+            state
+                .snapshot
+                .guests
+                .get_mut(&peer)
+                .unwrap()
+                .identity
+                .grant
+                .expires = Some(0);
+            Ok(())
+        })
+        .unwrap();
+    let reopened = Registry::open(&dir).unwrap();
+    for ticket in [&stale_guest, &stale_enrollment] {
+        assert!(matches!(reopened.redeem(peer, ticket), Err(Error::Denied)));
+    }
+    assert!(reopened.snapshot().guests.contains_key(&peer));
+    let fresh = reopened
+        .invite(address, identity("fresh enrollment"), 60, true)
+        .unwrap();
+    reopened.redeem(peer, &fresh).unwrap();
+    let snapshot = Registry::open(&dir).unwrap().snapshot();
+    assert!(!snapshot.guests.contains_key(&peer));
+    assert_eq!(snapshot.devices[&peer].name, "fresh enrollment");
+}
+
+#[test]
 fn legacy_upgrade_keeps_revocations_and_treats_unknown_sources_as_local() {
     let (_root, dir, registry, address) = setup();
     let revoked = SecretKey::generate().public();

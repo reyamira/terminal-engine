@@ -311,14 +311,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let pin = contract_pin(&matches)?;
-    if mode != "remote" {
+    if !matches!(mode, "remote" | "connect") {
         let selected = if mode == "mcp" {
             Surface::Mcp
         } else {
             Surface::Cli
         };
         #[cfg(all(feature = "persistent", unix))]
-        let selected = if matches!(mode, "connect" | "serve") {
+        let selected = if mode == "serve" {
             persistent::contract::surface()
         } else {
             selected
@@ -367,9 +367,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("required socket");
             let mut remote = local_socket::Remote::new(path.as_ref()).await?;
             if let Some(id) = options.get_one::<String>("attach") {
-                remote.call("attach", json!({"session":id})).await?;
+                remote
+                    .call_pinned(
+                        "attach",
+                        json!({"session":id}),
+                        pin.as_ref(),
+                        cancellation.clone(),
+                    )
+                    .await?;
                 if options.get_flag("input") {
-                    remote.call("claim", empty_arguments()).await?;
+                    remote
+                        .call_pinned(
+                            "claim",
+                            empty_arguments(),
+                            pin.as_ref(),
+                            cancellation.clone(),
+                        )
+                        .await?;
                 }
             }
             let (mode, _) = options.subcommand().expect("required connection mode");
@@ -387,7 +401,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         #[cfg(not(all(feature = "persistent", unix)))]
         let cli = &cli;
-        let result = if matches!(mode, "batch" | "repl") {
+        if matches!(mode, "batch" | "repl") {
             lines(
                 &mut target,
                 cli,
@@ -415,13 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 Ok(())
             }
-        };
-        if target.is_remote() && !cancellation.is_cancelled() {
-            target
-                .call("detach", empty_arguments(), pin.as_ref(), cancellation)
-                .await?;
         }
-        result
     }
     .await;
     signal.abort();

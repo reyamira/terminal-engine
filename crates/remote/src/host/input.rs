@@ -25,6 +25,7 @@ impl<S: HostedSessions> HostOwner<S> {
             }
             _ => unreachable!("input request required"),
         };
+        fingerprint.update(id.as_bytes());
         Ok((id, fingerprint.finalize()))
     }
 
@@ -48,6 +49,7 @@ impl<S: HostedSessions> HostOwner<S> {
             return Ok(Response::Input(self.input_status(session, record)?));
         }
         self.writer(connection, access)?;
+        self.make_input_room()?;
         let result = self
             .scheduler
             .with_session(session, |session| match request {
@@ -77,5 +79,31 @@ impl<S: HostedSessions> HostOwner<S> {
         let status = self.input_status(session, &record);
         self.ledger.put(key, record);
         Ok(Response::Input(status?))
+    }
+
+    pub(super) fn make_input_room(&mut self) -> Result<()> {
+        if self.ledger.len() < self.ledger.cap().get() {
+            return Ok(());
+        }
+        // Pending durable receipts must survive until their final update is queued.
+        // Admission, not the publisher pump, pays for finding an evictable entry.
+        let candidate = self.ledger.iter().rev().find_map(|(key, _)| {
+            #[cfg(feature = "delivery-store")]
+            if self
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.pending.contains_key(key))
+            {
+                return None;
+            }
+            Some(*key)
+        });
+        match candidate {
+            Some(key) => {
+                self.ledger.pop(&key);
+                Ok(())
+            }
+            None => Err(Error::Busy),
+        }
     }
 }

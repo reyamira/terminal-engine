@@ -46,15 +46,19 @@ jobs:
             ~/.cargo/git
             target/debug
           key: behavior-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
-      - name: Input, transport, views and durable replay
+          restore-keys: |
+            behavior-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
+      - name: Input, transport, service lifetime, views and durable replay
         run: >-
           cargo test --locked -p terminal-engine --lib --features history-store,automation --
-          interaction:: transport::pty::group:: runtime::session::view::
-          runtime::session::resources:: automation::sequence:: document:: observation::recording::
-      - name: Embedded sessions, device connections and provider isolation
+          interaction:: transport::pty::group:: runtime::attachment::
+          runtime::scheduler::service:: runtime::session::transport:: runtime::session::view::
+          runtime::session::resources:: automation::sequence:: fresh_prompt primary_prompt_state
+          program_timeline_captures document:: observation::recording::
+      - name: Embedded sessions, delivery receipts, device leases and provider isolation
         run: |
-          cargo test --locked -p terminal-engine-remote --features device --lib -- host:: device::broker:: device::discovery:: server::
-          cargo test --locked -p terminal-engine-remote --features device --test providers --test reliability
+          cargo test --locked -p terminal-engine-remote --features device,delivery-store --lib -- host:: delivery:: device::broker:: device::registry:: target::device_tests:: server::
+          cargo test --locked -p terminal-engine-remote --features device,delivery-store --test providers --test reliability --test supervisor --test recovery
       - name: Local and remote language bindings
         run: cargo test --locked -p terminal-engine-bindings --features device --lib
       - name: Persistent socket contracts

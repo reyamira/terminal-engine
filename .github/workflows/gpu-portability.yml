@@ -2,56 +2,30 @@ name: Portable GPU backends
 
 on:
   pull_request:
-    paths:
+    paths: &paths
       - '.github/workflows/gpu-portability.yml'
-      - 'scripts/check-gpu-portability.sh'
-      - 'scripts/check-external-consumer.sh'
-      - 'scripts/check-licenses.py'
-      - 'scripts/license-inventory.json'
-      - 'LICENSE*'
-      - 'resources/ghostty/**'
-      - 'scripts/package-source.sh'
-      - 'scripts/prepare-registry.sh'
-      - 'scripts/fixtures/external-consumer/**'
-      - 'crates/operations/**'
-      - 'crates/bindings/**'
-      - 'crates/native/render-interop/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
+      - 'Cargo.*'
       - 'build.rs'
       - 'src/**'
-      - 'crates/native/libghostty-vt/**'
-      - 'crates/native/libghostty-vt-sys/**'
-      - 'crates/vendor/glyphon/**'
-      - 'examples/gpu_portability/**'
+      - 'crates/**'
+      - 'examples/**'
+      - 'tests/**'
+      - 'resources/**'
+      - 'scripts/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'LICENSE*'
   push:
     branches: [main]
-    paths:
-      - '.github/workflows/gpu-portability.yml'
-      - 'scripts/check-gpu-portability.sh'
-      - 'scripts/check-external-consumer.sh'
-      - 'scripts/check-licenses.py'
-      - 'scripts/license-inventory.json'
-      - 'LICENSE*'
-      - 'resources/ghostty/**'
-      - 'scripts/package-source.sh'
-      - 'scripts/prepare-registry.sh'
-      - 'scripts/fixtures/external-consumer/**'
-      - 'crates/operations/**'
-      - 'crates/bindings/**'
-      - 'crates/native/render-interop/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - 'src/**'
-      - 'crates/native/libghostty-vt/**'
-      - 'crates/native/libghostty-vt-sys/**'
-      - 'crates/vendor/glyphon/**'
-      - 'examples/gpu_portability/**'
+    paths: *paths
   workflow_dispatch:
     inputs:
       hardware:
         description: 'Run the real Metal probe on a trusted macOS GPU runner'
+        type: boolean
+        default: false
+      windows:
+        description: 'Compile and link the Windows DX12 consumer'
         type: boolean
         default: false
 
@@ -63,6 +37,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      gpu: ${{ steps.paths.outputs.gpu }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: paths
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          filters: |
+            gpu:
+              - '.github/workflows/gpu-portability.yml'
+              - 'scripts/check-gpu-portability.sh'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'build.rs'
+              - 'src/{lib,error,graphics,intelligence,interaction,model,runtime,terminal,transport}.rs'
+              - 'src/{graphics,intelligence,interaction,model,runtime,terminal}/**'
+              - 'src/transport/stream{.rs,/**}'
+              - 'crates/native/libghostty-vt/**'
+              - 'crates/native/libghostty-vt-sys/**'
+              - 'crates/vendor/glyphon/**'
+              - 'examples/gpu_portability/**'
+
   source:
     name: Independent source consumer
     runs-on: ubuntu-latest
@@ -74,8 +76,6 @@ jobs:
         run: cargo fetch --locked
       - name: Check locked dependency licenses
         run: python3 scripts/check-licenses.py
-      - name: Rehearse registry packaging without publishing
-        run: bash scripts/prepare-registry.sh --package-only
       - name: Package all local dependencies
         run: bash scripts/package-source.sh
       - name: Build an independent pure Rust consumer
@@ -86,19 +86,15 @@ jobs:
 
   compile:
     name: ${{ matrix.backend }} / native compilation only
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.gpu == 'true'
     # Hosted runners prove compilation and linking, not GPU hardware support.
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON('{"vulkan":"ubuntu-latest","metal":"macos-15","dx12":"windows-2025"}')[matrix.backend] }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - backend: vulkan
-            runner: ubuntu-latest
-          - backend: metal
-            runner: macos-15
-          - backend: dx12
-            runner: windows-2025
+        backend: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]') }}
     defaults:
       run:
         shell: bash

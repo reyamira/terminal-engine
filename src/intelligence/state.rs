@@ -14,6 +14,8 @@ pub struct Intelligence {
     commands: CommandHistory,
     signals: super::history::SignalHistory,
     timeline: super::timeline::SemanticTimeline,
+    // Input markers carry primary evidence only within the same shell protocol.
+    primary_prompt: Option<ShellProtocol>,
     application: Option<super::InteractiveApplicationState>,
     // At most one report per live ancestor, bounded by the context depth.
     suspended_agents: Vec<super::AgentMetadata>,
@@ -94,6 +96,14 @@ impl Intelligence {
 
     pub fn shell_signal(&self) -> Option<&ShellSignal> {
         self.state.shell.as_ref()
+    }
+
+    #[cfg(feature = "automation")]
+    pub(crate) fn primary_prompt(&self) -> Option<bool> {
+        self.state
+            .shell
+            .as_ref()
+            .map(|_| self.primary_prompt.is_some())
     }
 
     /// Current or suspended report for an exact context; `None` selects the root.
@@ -301,26 +311,7 @@ impl Intelligence {
     pub fn snapshot(&self) -> TerminalIntelligence {
         let mut state = self.state.clone();
         for record in &mut state.programs {
-            if !record.app.is_empty() || record.id.is_empty() {
-                continue;
-            }
-            let mut ancestor = record.id.as_str();
-            loop {
-                ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
-                if let Some(parent) = self
-                    .state
-                    .programs
-                    .iter()
-                    .find(|item| item.id == ancestor && !item.app.is_empty())
-                {
-                    record.app.clone_from(&parent.app);
-                    record.app_inherited = true;
-                    break;
-                }
-                if ancestor.is_empty() {
-                    break;
-                }
-            }
+            super::program::resolve_application(record, &self.state.programs);
         }
         state.programs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         state
@@ -393,6 +384,17 @@ impl Intelligence {
     }
 
     fn shell(&mut self, next: ShellSignal, at: Instant) -> bool {
+        self.primary_prompt = match next.phase {
+            ShellPhase::PromptStart
+                if matches!(next.prompt_kind, None | Some(ShellPromptKind::Primary)) =>
+            {
+                Some(next.protocol)
+            }
+            ShellPhase::InputStart | ShellPhase::CommandLine => self
+                .primary_prompt
+                .filter(|protocol| *protocol == next.protocol),
+            _ => None,
+        };
         let repeated = self.state.shell.as_ref() == Some(&next);
         self.commands
             .shell(&next, repeated, self.state.revision.saturating_add(1), at);
@@ -459,6 +461,7 @@ impl Intelligence {
     }
 
     fn exited(&mut self, exit_code: i32, at: Instant) -> bool {
+        self.primary_prompt = None;
         let history = self
             .commands
             .exited(self.state.revision.saturating_add(1), at);
@@ -486,6 +489,7 @@ impl Intelligence {
     }
 
     fn reset(&mut self) -> bool {
+        self.primary_prompt = None;
         self.commands.reset();
         self.suspended_agents.clear();
         self.program_contexts.clear();

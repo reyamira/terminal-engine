@@ -122,6 +122,15 @@ async fn separate_local_apps_share_a_device_but_not_authority() {
         let session = sessions[0];
         a.claim(id, session).await.unwrap();
         assert!(matches!(b.claim(id, session).await, Err(Error::Denied)));
+        let contender = app(&d, &device, "other writer", true).await;
+        let mut target = terminal_engine_remote::target::TargetClient::new(
+            std::sync::Arc::new(contender),
+            id,
+            session,
+        );
+        assert!(matches!(target.claim().await, Err(Error::Busy)));
+        // A rejected client must not try to release the other app's writer.
+        target.close().await.unwrap();
         let event = terminal_engine_remote::KeyInput {
             action: terminal_engine_remote::KeyAction::Press,
             physical_key: terminal_engine_remote::PhysicalKey::Unidentified,

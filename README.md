@@ -314,9 +314,11 @@ Use `Replica::sync` followed by `Replica::watch` until `is_complete()`.
 The host sends ordered changes or a full snapshot after a gap. A reconnect
 restores the attachment, never the writer grant. Keep the UUID of each input.
 After an uncertain write, query `Receipt` rather than sending again. Missing
-evidence does not mean the command failed. The host retains the last 4,096
-input IDs and their receipts across all sessions. Never reuse an input ID,
-even after eviction. The receipt records PTY delivery, not child consumption.
+evidence does not mean the command failed. The host tracks up to 4,096 inputs
+across all sessions. A pending durable receipt keeps its slot until the host
+queues the final update. If all slots are pending, new submissions return
+`Busy`. Never reuse an input ID, even after eviction. The receipt records
+PTY delivery, not child consumption.
 
 `Client::negotiated_protocol().await?` reports implementation support, not
 permissions. Legacy peers do not advertise optional blob streams. For network
@@ -340,8 +342,12 @@ retain a store handle. `Store::get(peer, id)` returns evidence across host
 restarts, not a way to send more input to a dead process. Records include
 process and sharing generations, receipt status and recovery cursors, not
 raw input or checkpoint contents. Protect the file as sensitive metadata.
-The defaults retain up to 4,096 records for seven days. A pending reservation
-after a crash can mean that the PTY already received the input. Never replay it.
+Receipt and recovery metadata each default to 4,096 records and seven days.
+Checkpoints update recovery metadata for the corresponding process and share
+generation, not every receipt. The host keeps the input fingerprint key in
+memory only. Opening an older journal removes the old key entry but does not
+securely erase old database pages. A pending reservation after a crash can
+mean that the PTY already received the input. Never replay it.
 For trusted local callers, `Target::local_as` uses a stable application key
 instead of a fresh identity for every attachment.
 
@@ -530,8 +536,15 @@ the supervisor's controller key.
 To publish, approve the supervisor's publisher ID on the device. Run
 `terminal-engine-supervisor republish DIR DEVICE_CONTROL.json SESSION_ID...`
 with the selected IDs. Repeat with the current control file after a device
-service restart. `withdraw DIR` stops publication, not the PTYs. `stop DIR`,
-supervisor exit or machine shutdown ends the processes.
+service restart. `withdraw DIR` stops publication, not the PTYs. Use `stop DIR`
+for orderly shutdown. In Rust, call `Supervisor::prepare` before launching
+commands. This reserves the private directory before any command can run.
+The supervisor requires a standalone host, not an embedded scheduler.
+
+An abrupt supervisor exit can leave children running. For crash cleanup on
+Linux, run `serve` as an unprivileged systemd service with `KillMode=control-group`
+and `SendSIGKILL=yes`. Keep descendants in that service's cgroup. A PTY can
+start a separate session, so process-group cleanup alone is insufficient.
 
 #### Typed application clients
 
@@ -1253,9 +1266,12 @@ Grant `--allow document` separately for `document_start`, `document_history`,
 requires `capture_consent: true` and explicit command and byte limits.
 On a persistent socket, claim input before changing capture. Disconnecting
 does not stop capture. History and search never appear in automatic updates.
-Generate bindings with `typescript --surface cli` or `typescript --surface mcp`.
-`verifyTerminalContract` checks a received identity or manifest. `terminalCall`
-and `terminalMcpCall` add pins without serializing operation arguments.
+Generate bindings with `typescript --surface cli`, `socket` or `mcp`.
+`verifyTerminalContract` checks a received identity or manifest. CLI and socket
+bindings export `terminalCall`. MCP bindings export `terminalMcpCall`.
+Each helper adds the corresponding pin without serializing operation arguments.
+Socket manifest discovery works without a local pin. This does not authorize
+other requests or establish trust in the identity the server returns.
 Use a lossless JSON codec for 64-bit revisions. The CLI uses `executable`
 and `session`; MCP uses `program` and `id`. Exposure does not grant authority.
 
@@ -1417,6 +1433,8 @@ Use `SignalCondition::IdentifiedCommandCompleted` for a command with start
 and end evidence, `FreshPrompt` for a primary prompt marker, or
 `ProgressCompleted` for an explicit normal 100% report. Clearing a progress
 indicator, an idle screen and a process exit do not prove command completion.
+An input-start marker can preserve a primary prompt. It cannot turn a
+continuation prompt into a primary prompt.
 Applications can supply false reports. These conditions never grant access.
 
 ```rust

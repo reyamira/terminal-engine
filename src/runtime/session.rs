@@ -453,6 +453,12 @@ impl Session {
         self.effects.borrow().prompt_revision
     }
 
+    /// Primary prompt evidence survives input phases, not secondary or output phases.
+    #[cfg(feature = "automation")]
+    pub(crate) fn primary_prompt(&self) -> Option<bool> {
+        self.effects.borrow().intelligence.primary_prompt()
+    }
+
     /// True when native shell integration places the cursor at a prompt or its input.
     pub fn at_prompt(&self) -> Result<bool> {
         if let Some(shell) = self.effects.borrow().intelligence.shell_signal()

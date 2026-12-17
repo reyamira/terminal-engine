@@ -1,0 +1,69 @@
+"""Prepare exact local package pins without upgrading third-party dependencies."""
+
+import json
+from pathlib import Path
+import re
+import subprocess
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
+
+
+def workspace():
+    root = ROOT / "Cargo.toml"
+    members = tomllib.loads(root.read_text())["workspace"]["members"]
+    paths = [root, *(ROOT / member / "Cargo.toml" for member in members)]
+    return {path: tomllib.loads(path.read_text()) for path in paths}
+
+
+def prepare(version):
+    # Use a preserving TOML editor, not substitutions across unrelated pins.
+    try:
+        import tomlkit
+    except ImportError:
+        raise SystemExit("Install tomlkit to prepare a new version") from None
+
+    manifests = workspace()
+    names = {data["package"]["name"] for data in manifests.values()}
+    edits = {}
+    for path in manifests:
+        data = tomlkit.parse(path.read_text())
+        data["package"]["version"] = version
+        for table in [data, *data.get("target", {}).values()]:
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for name, dep in table.get(section, {}).items():
+                    if isinstance(dep, dict) and "path" in dep:
+                        if dep.get("package", name) not in names:
+                            raise ValueError(f"Unexpected local dependency in {path}: {name}")
+                        dep["version"] = "=" + version
+        edits[path] = tomlkit.dumps(data)
+
+    # Change only the current engine version, not historical or upstream versions.
+    for relative in ("README.md", "docs/distribution.md", "crates/native/libghostty-vt/README.md",
+                     "crates/native/libghostty-vt-sys/README.md"):
+        path = ROOT / relative
+        text = re.sub(r'All eight workspace packages target `' + VERSION + r'`',
+                      f'All eight workspace packages target `{version}`', path.read_text())
+        text = re.sub(r'(`terminal-engine-(?:glyphon|vt|vt-sys)` )' + VERSION + r'\b',
+                      lambda match: match[1] + version, text)
+        edits[path] = re.sub(r'(?m)^(.*terminal-engine.*?"=)' + VERSION + '"',
+                             lambda match: match[1] + version + '"', text)
+
+    # The reviewed inventory changes only for local versions, never new licenses or notices.
+    path = ROOT / "scripts/license-inventory.json"
+    inventory = json.loads(path.read_text())
+    for row in inventory["packages"]:
+        if row[0] in names and row[2] is None:
+            row[1] = version
+    edits[path] = json.dumps(inventory, indent=2) + "\n"
+    for path, text in edits.items():
+        if path.read_text() != text:
+            path.write_text(text)
+            print(f"Updated {path.relative_to(ROOT)}")
+
+    # Cargo owns the lockfile format. Resolve only against cached dependencies.
+    for directory in (ROOT, ROOT / "scripts/iroh-lab", ROOT / "scripts/patchbay"):
+        subprocess.run(["cargo", "metadata", "--offline", "--all-features", "--format-version=1"],
+                       cwd=directory, stdout=subprocess.DEVNULL, check=True)
+    print(f"Prepared {version}. Review and commit the candidate before the final check.")

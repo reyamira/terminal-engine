@@ -16,7 +16,11 @@ enum Job {
         handle: Attachment,
         id: Uuid,
     },
-    Update(Record),
+    Update {
+        record: Record,
+        _reservation: Option<Reservation>,
+    },
+    Recovery(Recovery),
     Cancel(Record),
 }
 enum Completion {
@@ -44,6 +48,8 @@ pub(super) struct Delivery {
     failure: Option<String>,
     process: Uuid,
     worker: Option<std::thread::JoinHandle<()>>,
+    pub(super) pending: HashMap<InputKey, Reservation>,
+    recoveries: HashMap<Uuid, Recovery>,
 }
 
 impl Delivery {
@@ -51,6 +57,7 @@ impl Delivery {
         let (sender, receive) = mpsc::sync_channel(CAPACITY);
         let (complete, receiver) = mpsc::sync_channel(CAPACITY);
         let worker_store = store.clone();
+        let process = Uuid::new_v4();
         let worker = std::thread::Builder::new()
             .name("terminal-delivery-journal".into())
             .spawn(move || {
@@ -87,7 +94,13 @@ impl Delivery {
                                 record,
                             }
                         }
-                        Job::Update(record) => Completion::Update(worker_store.update(&record)),
+                        Job::Update {
+                            record,
+                            _reservation,
+                        } => Completion::Update(worker_store.update(&record)),
+                        Job::Recovery(recovery) => {
+                            Completion::Update(worker_store.update_recovery(process, &recovery))
+                        }
                         Job::Cancel(record) => Completion::Update(worker_store.cancel(&record)),
                     };
                     let failure = match &completion {
@@ -126,8 +139,10 @@ impl Delivery {
             receiver,
             in_flight: 0,
             failure: None,
-            process: Uuid::new_v4(),
+            process,
             worker: Some(worker),
+            pending: HashMap::new(),
+            recoveries: HashMap::new(),
         })
     }
 
@@ -182,7 +197,6 @@ impl Drop for Delivery {
 
 impl<S> HostOwner<S> {
     pub(super) fn enable_delivery(&mut self, store: Store, wake: OwnerWake) -> Result<()> {
-        self.fingerprint_key = store.fingerprint_key;
         self.delivery = Some(Delivery::new(store, wake)?);
         Ok(())
     }
@@ -217,7 +231,12 @@ impl<S: HostedSessions> HostOwner<S> {
                 _ => unreachable!(),
             };
             // A live ledger entry already has a durable reservation.
-            if self.ledger.contains(&(call.peer, session, id)) {
+            if let Some(input) = self.ledger.peek(&(call.peer, session, id)) {
+                if let Some(record) = &input.durable
+                    && self.generations.get(&session) != Some(&record.evidence.share_generation)
+                {
+                    return Err(Error::Uncertain("input identifier belongs to a previous share generation; inspect owner delivery evidence".into()));
+                }
                 return Ok(None);
             }
             if matches!(request, Request::Receipt { .. }) {
@@ -298,7 +317,7 @@ impl<S: HostedSessions> HostOwner<S> {
                     writer,
                     record,
                     existing,
-                    reservation: _reservation,
+                    reservation,
                 } => {
                     let fresh = matches!(&existing, Ok(None));
                     let validation = if call.reply.is_closed() {
@@ -346,6 +365,11 @@ impl<S: HostedSessions> HostOwner<S> {
                                 let result = self.dispatch(&mut call);
                                 if let Some(input) = self.ledger.peek_mut(&key) {
                                     input.durable = Some(record);
+                                    self.delivery
+                                        .as_mut()
+                                        .unwrap()
+                                        .pending
+                                        .insert(key, reservation);
                                 } else {
                                     // No ledger entry means validation or key-size rejection
                                     // happened before transport admission.
@@ -410,6 +434,13 @@ impl<S: HostedSessions> HostOwner<S> {
         fingerprint: &[u8; 32],
         record: Record,
     ) -> Result<Reply> {
+        // Check identity before comparing a fingerprint made with this process's secret.
+        if record.evidence.session != session
+            || record.evidence.process_generation != self.delivery.as_ref().unwrap().process
+            || self.generations.get(&session) != Some(&record.evidence.share_generation)
+        {
+            return Err(Error::Uncertain("input identifier belongs to a previous session or process generation; inspect owner delivery evidence".into()));
+        }
         if record.fingerprint != *fingerprint {
             return Err(invalid("input identifier already names different input"));
         }
@@ -417,11 +448,6 @@ impl<S: HostedSessions> HostOwner<S> {
             return Ok(Reply::Response(Response::Input(
                 self.input_status(session, input)?,
             )));
-        }
-        if record.evidence.session != session
-            || record.evidence.process_generation != self.delivery.as_ref().unwrap().process
-        {
-            return Err(Error::Uncertain("input identifier belongs to a previous session or process generation; inspect owner delivery evidence".into()));
         }
         let receipt = match &record.evidence.state {
             State::Accepted { receipt, .. } => *receipt,
@@ -431,6 +457,23 @@ impl<S: HostedSessions> HostOwner<S> {
                 ));
             }
         };
+        self.make_input_room()?;
+        let key = (call.peer, session, record.evidence.id);
+        if matches!(
+            record.evidence.state,
+            State::Accepted {
+                delivery: terminal_engine::InputDelivery {
+                    state: terminal_engine::InputDeliveryState::Pending,
+                    ..
+                },
+                ..
+            }
+        ) {
+            let delivery = self.delivery.as_mut().unwrap();
+            delivery
+                .pending
+                .insert(key, delivery.store.pin(call.peer, record.evidence.id));
+        }
         let input = InputRecord {
             fingerprint: blake3::Hash::from(record.fingerprint),
             result: Ok(receipt),
@@ -461,78 +504,99 @@ impl<S: HostedSessions> HostOwner<S> {
         })
     }
 
-    pub(super) fn persist_deliveries(&mut self) {
-        if self.delivery.is_none() {
-            return;
+    pub(super) fn queue_delivery_recovery(&mut self, session: SessionId) -> Result<()> {
+        if let Some(recovery) = self.delivery_recovery(session) {
+            let delivery = self.delivery.as_mut().unwrap();
+            if delivery.recoveries.len() == CAPACITY
+                && !delivery.recoveries.contains_key(&recovery.share_generation)
+            {
+                return Err(Error::Busy);
+            }
+            delivery
+                .recoveries
+                .insert(recovery.share_generation, recovery);
         }
-        // Keep worker capacity for admission and receipt queries during output bursts.
-        let available = (CAPACITY / 2).saturating_sub(self.delivery.as_ref().unwrap().in_flight);
+        Ok(())
+    }
+
+    pub(super) fn persist_deliveries(&mut self) {
+        let Some(delivery) = &self.delivery else {
+            return;
+        };
+        // Only unsettled inputs need observation. Settled evidence is never scanned.
+        let available = (CAPACITY / 2).saturating_sub(delivery.in_flight);
         if available == 0 {
             return;
         }
         let mut updates = Vec::new();
-        for (key, input) in self.ledger.iter() {
-            let Some(record) = &input.durable else {
-                continue;
-            };
-            if self
-                .scheduler
-                .session(key.1)
-                .is_none_or(|source| source.id() != key.1)
-            {
-                continue;
-            }
-            let recovery = self
-                .delivery_recovery(key.1)
-                .or_else(|| record.evidence.recovery.clone());
-            let settled = match &record.evidence.state {
-                State::Uncertain => true,
-                State::Accepted { delivery, .. } => {
-                    delivery.state != terminal_engine::InputDeliveryState::Pending
-                }
-                State::Pending => false,
-            };
-            if settled
-                && record
-                    .evidence
-                    .recovery
-                    .as_ref()
-                    .and_then(|recovery| recovery.checkpoint.as_ref())
-                    == recovery
-                        .as_ref()
-                        .and_then(|recovery| recovery.checkpoint.as_ref())
-            {
-                continue;
-            }
+        for key in delivery.pending.keys() {
+            let input = self
+                .ledger
+                .peek(key)
+                .expect("pending input remains in ledger");
+            let record = input.durable.as_ref().unwrap();
             let state = match self.input_status(key.1, input) {
                 Ok(InputStatus::Accepted { receipt, delivery }) => {
                     State::Accepted { receipt, delivery }
                 }
                 _ => State::Uncertain,
             };
-            if record.evidence.state != state || record.evidence.recovery != recovery {
-                let mut updated = record.clone();
-                updated.evidence.state = state;
-                updated.evidence.recovery = recovery;
-                updates.push((*key, updated));
-                if updates.len() == available {
-                    break;
-                }
+            if record.evidence.state == state {
+                continue;
             }
-        }
-        for (key, record) in updates {
-            if self
-                .delivery
-                .as_mut()
-                .unwrap()
-                .send(Job::Update(record.clone()))
-                .is_err()
-            {
+            let settled = !matches!(
+                &state,
+                State::Pending
+                    | State::Accepted {
+                        delivery: terminal_engine::InputDelivery {
+                            state: terminal_engine::InputDeliveryState::Pending,
+                            ..
+                        },
+                        ..
+                    }
+            );
+            let mut record = record.clone();
+            record.evidence.state = state;
+            updates.push((*key, record, settled));
+            if updates.len() == available {
                 break;
             }
-            if let Some(input) = self.ledger.peek_mut(&key) {
-                input.durable = Some(record);
+        }
+        let mut sent = 0;
+        for (key, record, settled) in updates {
+            let delivery = self.delivery.as_mut().unwrap();
+            let reservation = if settled {
+                delivery.pending.remove(&key)
+            } else {
+                None
+            };
+            if let Err((_, job)) = delivery.send(Job::Update {
+                record: record.clone(),
+                _reservation: reservation,
+            }) {
+                if let Job::Update {
+                    _reservation: Some(reservation),
+                    ..
+                } = job
+                {
+                    delivery.pending.insert(key, reservation);
+                }
+                break;
             }
+            self.ledger.peek_mut(&key).unwrap().durable = Some(record);
+            sent += 1;
+        }
+        let delivery = self.delivery.as_mut().unwrap();
+        while sent < available {
+            let Some(generation) = delivery.recoveries.keys().next().copied() else {
+                break;
+            };
+            let recovery = delivery.recoveries.remove(&generation).unwrap();
+            if let Err((_, Job::Recovery(recovery))) = delivery.send(Job::Recovery(recovery)) {
+                delivery.recoveries.insert(generation, recovery);
+                break;
+            }
+            sent += 1;
         }
     }
 }

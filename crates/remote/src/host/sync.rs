@@ -59,6 +59,7 @@ impl<S: HostedSessions> HostOwner<S> {
                 id: crate::artifact::Id(*blake3::hash(&bytes).as_bytes()),
             });
             drop(journal);
+            self.queue_delivery_recovery(session)?;
             self.persist_deliveries();
         }
         Ok(bytes)

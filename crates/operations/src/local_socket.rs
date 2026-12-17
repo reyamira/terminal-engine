@@ -204,8 +204,8 @@ impl Remote {
         self.call_pinned(tool, arguments, None, cancellation).await
     }
 
-    /// Each connection pins the compiled socket contract, including after reconnect.
-    /// An explicit pin replaces that default and is checked by the server.
+    /// Pin operations to the compiled socket contract, including after reconnect.
+    /// Manifest discovery has no implicit pin. An explicit pin always reaches the server.
     pub async fn call_pinned(
         &mut self,
         tool: &str,
@@ -226,7 +226,8 @@ impl Remote {
                 message: "The operation was cancelled.".into(),
             });
         }
-        self.exchange(tool, arguments, pin.or(Some(&EXPECTED)), cancellation)
+        let pin = pin.or_else(|| (tool != "manifest").then(|| &*EXPECTED));
+        self.exchange(tool, arguments, pin, cancellation)
             .await
             .unwrap_or_else(|error| {
                 Err(crate::contract::Failure {

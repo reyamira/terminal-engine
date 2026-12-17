@@ -1,7 +1,9 @@
 """Prepare an installable package from UniFFI output and a real shared library."""
 import argparse
+import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 
@@ -26,6 +28,12 @@ def main():
     # Dereference the generator's symlink. Wheels must work without the checkout.
     shutil.copyfile(library, package / library_name)
     bindings_root = Path(__file__).resolve().parents[1]
+    workspace = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--locked", "--offline", "--format-version=1"],
+        cwd=bindings_root,
+    ))
+    version = next(p["version"] for p in workspace["packages"]
+                   if p["name"] == "terminal-engine-bindings")
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copyfile(bindings_root / name, args.destination / name)
     notices = args.destination / "notices"
@@ -36,7 +44,7 @@ def main():
     (args.destination / "pyproject.toml").write_text(
         '[build-system]\nrequires = ["setuptools>=77", "wheel>=0.45"]\n'
         'build-backend = "setuptools.build_meta"\n\n'
-        '[project]\nname = "terminal-engine-bindings"\nversion = "0.2.1"\n'
+        f'[project]\nname = "terminal-engine-bindings"\nversion = "{version}"\n'
         'description = "Native local and remote terminal-engine Python bindings"\n'
         'requires-python = ">=3.10"\nlicense = "MIT OR Apache-2.0"\n'
         'license-files = ["LICENSE-MIT", "LICENSE-APACHE", "notices/*"]\n\n'

@@ -386,7 +386,7 @@ impl Registry {
     }
 
     /// Consume a ticket and persist approval or pending consent in one commit.
-    /// Expired device grants and pending requests can be replaced by fresh consent.
+    /// Expired grants and pending requests can be replaced by fresh consent.
     pub fn redeem(&self, peer: EndpointId, ticket: &str) -> Result<bool> {
         self.redeem_ticket(peer, ticket, false)
     }
@@ -402,7 +402,11 @@ impl Registry {
         self.change(|state| {
             state.external(peer)?;
             if addr.id != state.device
-                || state.snapshot.guests.contains_key(&peer)
+                || state
+                    .snapshot
+                    .guests
+                    .get(&peer)
+                    .is_some_and(|guest| guest.identity.grant.valid())
                 || state
                     .snapshot
                     .devices
@@ -468,6 +472,7 @@ impl Registry {
                 state.revoked.remove(&peer);
                 return Ok(true);
             }
+            state.snapshot.guests.remove(&peer);
             state.snapshot.devices.remove(&peer);
             state.snapshot.pending.remove(&peer);
             state.tailnet.remove(&peer);

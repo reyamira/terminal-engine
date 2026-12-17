@@ -39,15 +39,12 @@ fn restart_preserves_uncertainty_identity_and_os_delivery_without_replaying() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("delivery.redb");
     let mut pending = record(peer(1));
-    let fingerprint_key;
     {
         let store = Store::open(&path, Options::default()).unwrap();
-        fingerprint_key = store.fingerprint_key;
         assert!(store.reserve(&pending).unwrap().is_none());
     }
     {
         let store = Store::open(&path, Options::default()).unwrap();
-        assert_eq!(store.fingerprint_key, fingerprint_key);
         let found = store.get(peer(1), pending.evidence.id).unwrap().unwrap();
         assert_eq!(found, pending.evidence);
         assert_eq!(found.state.stage(), Stage::Pending);
@@ -164,4 +161,124 @@ fn in_flight_expiry_is_pinned_and_cancelled_reservations_release_capacity() {
     drop(reservation);
     assert!(store.get(peer(1), pending.evidence.id).unwrap().is_none());
     assert!(store.reserve(&record(peer(2))).unwrap().is_none());
+}
+
+#[test]
+fn generation_recovery_updates_historical_rows_without_rewriting_them() {
+    use redb::ReadableTableMetadata;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("delivery.redb");
+    let store = Store::open(
+        &path,
+        Options {
+            max_records: NonZeroUsize::new(2).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut first = record(peer(1));
+    delivered(&mut first);
+    let mut second = first.clone();
+    second.evidence.id = Uuid::new_v4();
+    store.reserve(&first).unwrap();
+    store.reserve(&second).unwrap();
+    let original = {
+        let txn = store.db.begin_read().unwrap();
+        let table = txn.open_table(RECORDS).unwrap();
+        table
+            .get(key(peer(1), first.evidence.id).as_slice())
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_vec()
+    };
+    let mut recovery = Recovery {
+        cursor: Cursor {
+            session: first.evidence.session,
+            sequence: 2,
+        },
+        share_generation: first.evidence.share_generation,
+        checkpoint: Some(CheckpointRef {
+            cursor: Cursor {
+                session: first.evidence.session,
+                sequence: 2,
+            },
+            id: crate::artifact::Id([7; 32]),
+        }),
+    };
+    store
+        .update_recovery(first.evidence.process_generation, &recovery)
+        .unwrap();
+    for row in [&first, &second] {
+        assert_eq!(
+            store
+                .get(peer(1), row.evidence.id)
+                .unwrap()
+                .unwrap()
+                .recovery,
+            Some(recovery.clone())
+        );
+    }
+    recovery.cursor.sequence = 1;
+    store
+        .update_recovery(first.evidence.process_generation, &recovery)
+        .unwrap();
+    assert_eq!(
+        store
+            .get(peer(1), first.evidence.id)
+            .unwrap()
+            .unwrap()
+            .recovery
+            .unwrap()
+            .cursor
+            .sequence,
+        2
+    );
+    {
+        let txn = store.db.begin_read().unwrap();
+        let table = txn.open_table(RECORDS).unwrap();
+        assert_eq!(
+            table
+                .get(key(peer(1), first.evidence.id).as_slice())
+                .unwrap()
+                .unwrap()
+                .value(),
+            original
+        );
+    }
+    // A different process with the same share UUID cannot replace this recovery.
+    store.update_recovery(Uuid::new_v4(), &recovery).unwrap();
+    assert_eq!(
+        store
+            .get(peer(1), first.evidence.id)
+            .unwrap()
+            .unwrap()
+            .recovery
+            .unwrap()
+            .cursor
+            .sequence,
+        2
+    );
+    recovery.cursor.session = record(peer(1)).evidence.session;
+    assert!(matches!(
+        store.update_recovery(first.evidence.process_generation, &recovery),
+        Err(Error::Uncertain(_))
+    ));
+    store.update_recovery(Uuid::new_v4(), &recovery).unwrap();
+    {
+        let txn = store.db.begin_read().unwrap();
+        assert_eq!(txn.open_table(RECOVERY).unwrap().len().unwrap(), 2);
+        assert_eq!(txn.open_table(RECOVERY_ORDER).unwrap().len().unwrap(), 2);
+    }
+    drop(store);
+    let store = Store::open(
+        &path,
+        Options {
+            max_records: NonZeroUsize::new(1).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let txn = store.db.begin_read().unwrap();
+    assert_eq!(txn.open_table(RECOVERY).unwrap().len().unwrap(), 1);
 }

@@ -171,11 +171,15 @@ async fn reconnect_restores_attachment_but_not_writer_authority() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let client_network = network(78);
         let peer = client_network.secret.public();
-        let host = Host::new(vec![Launch {
-            command: std::process::Command::new("/bin/cat"),
-            options: terminal_engine::SessionOptions::default(),
-            history: None,
-        }])
+        let host = Host::new(
+            (0..2)
+                .map(|_| Launch {
+                    command: std::process::Command::new("/bin/cat"),
+                    options: terminal_engine::SessionOptions::default(),
+                    history: None,
+                })
+                .collect(),
+        )
         .unwrap();
         let server = Server::bind(
             network(77),
@@ -194,6 +198,8 @@ async fn reconnect_restores_attachment_but_not_writer_authority() {
         let session = sessions[0];
         client.call(Request::Attach { session }).await.unwrap();
         client.call(Request::Claim).await.unwrap();
+        client.call(Request::Attach { session }).await.unwrap();
+        assert_eq!(client.diagnostics().await["commands"]["writer"], "claimed");
         let id = Uuid::new_v4();
         let Response::Input(InputStatus::Accepted { receipt, .. }) = client
             .call(Request::Input {
@@ -205,6 +211,28 @@ async fn reconnect_restores_attachment_but_not_writer_authority() {
         else {
             panic!("expected input receipt")
         };
+        client
+            .call(Request::Attach {
+                session: sessions[1],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client.diagnostics().await["commands"]["writer"],
+            "unclaimed"
+        );
+        client.call(Request::Attach { session }).await.unwrap();
+        assert_eq!(
+            client.diagnostics().await["commands"]["writer"],
+            "unclaimed"
+        );
+        client.call(Request::Claim).await.unwrap();
+        client.reconnect().await.unwrap();
+        assert_eq!(
+            client.diagnostics().await["commands"]["writer"],
+            "unclaimed"
+        );
+        client.call(Request::Claim).await.unwrap();
         client.disconnect().await;
         assert_eq!(client.lifecycle(), Lifecycle::Disconnected);
         let Response::Update(update) = client.call(Request::Sync { since: None }).await.unwrap()
@@ -212,6 +240,10 @@ async fn reconnect_restores_attachment_but_not_writer_authority() {
             panic!("expected restored attachment")
         };
         assert_eq!(update.cursor.session, session);
+        assert_eq!(
+            client.diagnostics().await["commands"]["writer"],
+            "unclaimed"
+        );
         assert!(matches!(
             client
                 .call(Request::Input {

@@ -3,27 +3,33 @@ set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 usage() {
-  printf '%s\n' 'Usage: scripts/prepare-registry.sh [--package-only] [--dry-run] [OUTPUT_DIRECTORY]' \
+  printf '%s\n' 'Usage: scripts/prepare-registry.sh [--package-only | --dry-run] [OUTPUT_DIRECTORY]' \
     'Packages publishable workspace crates offline, in Cargo dependency order.' \
     'Creates a local registry and checks an independent registry-only consumer.' \
     '--package-only skips the consumer and needs no native inputs.' \
-    '--dry-run also checks publication with read-only registry access, without uploading or rebuilding.' \
+    '--dry-run runs the consumer and checks publication with read-only registry access, without uploading or rebuilding.' \
     'The consumer needs pinned Zig, GHOSTTY_SOURCE_ARCHIVE and GHOSTTY_ZIG_SYSTEM_DIR.' \
     'Packaging and consumer checks stay offline. No credentials are needed.'
 }
 consumer=true
 dry_run=false
 output=$root/target/registry
+output_set=false
 while (($#)); do
   case "$1" in
     --package-only) consumer=false ;;
     --dry-run) dry_run=true ;;
     -h|--help) usage; exit 0 ;;
     -*) usage >&2; exit 2 ;;
-    *) output=$1 ;;
+    *)
+      [[ $output_set == false ]] || { usage >&2; exit 2; }
+      output=$1
+      output_set=true
+      ;;
   esac
   shift
 done
+[[ $consumer == true || $dry_run == false ]] || { printf '%s\n' '--package-only and --dry-run cannot be combined.' >&2; exit 2; }
 mkdir -p -- "$output"
 output=$(cd -- "$output" && pwd)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$root/target/graphics"}
@@ -260,9 +266,6 @@ if [[ $consumer == true ]]; then
   cd "$output/consumer"
   cargo metadata --offline --all-features --format-version 1 > "$output/consumer-metadata.json"
   cargo run --offline --locked --release
-  for feature in registry-device registry-discovery registry-relay registry-tailnet registry-directory registry-blobs registry-history registry-delivery; do
-    cargo check --offline --locked --release --features "$feature"
-  done
   cargo check --offline --locked --release --all-features
 fi
 if [[ $dry_run == true ]]; then

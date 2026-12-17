@@ -573,10 +573,125 @@ fn document_capture_requires_connection_lease_and_explicit_consent() {
 }
 
 #[test]
+fn socket_cli_discovers_drift_without_unpinning_mutations() {
+    use std::os::unix::net::UnixListener;
+    use terminal_engine_operations::persistent::contract::{SocketContract, surface};
+
+    fn exchange(arguments: &[&str], input: &[Value], expected: Vec<(Value, Value)>) -> Vec<Value> {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = directory.path().canonicalize().unwrap().join("peer.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(DEADLINE)).unwrap();
+            stream.set_write_timeout(Some(DEADLINE)).unwrap();
+            let mut reader = BufReader::new(stream);
+            for (request, response) in expected {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), request);
+                writeln!(reader.get_mut(), "{response}").unwrap();
+            }
+            let mut line = String::new();
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0, "{line}");
+        });
+        let mut options = vec!["connect", "--socket", socket.to_str().unwrap()];
+        options.extend_from_slice(arguments);
+        let mut process = Process::start(&options);
+        for call in input {
+            process.line(call);
+        }
+        let output = (0..input.len().max(1)).map(|_| process.read()).collect();
+        process.finish(false);
+        peer.join().unwrap();
+        output
+    }
+
+    let identity = serde_json::to_value(SocketContract::registry().identity(surface())).unwrap();
+    let mut manifest =
+        serde_json::to_value(SocketContract::registry().manifest(surface())).unwrap();
+    manifest["fingerprint"] = json!("peer-version");
+    let discovery = json!({"tool":"manifest","arguments":{}});
+    let discovered = json!({"ok":true,"result":manifest});
+    let mismatch = json!({"ok":false,"error":{
+        "code":"contract_mismatch","message":"The operation contract does not match."
+    }});
+    assert_eq!(
+        exchange(
+            &["manifest"],
+            &[],
+            vec![(discovery.clone(), discovered.clone())],
+        ),
+        vec![discovered.clone()]
+    );
+    assert_eq!(
+        exchange(
+            &["batch"],
+            &[discovery.clone(), json!({"tool":"claim"})],
+            vec![
+                (discovery.clone(), discovered.clone()),
+                (
+                    json!({"tool":"claim","arguments":{},"contract":identity}),
+                    mismatch.clone(),
+                ),
+            ],
+        ),
+        vec![discovered.clone(), mismatch.clone()]
+    );
+    // The peer, not the compiled client, validates an explicit contract pin.
+    let mut explicit = identity.clone();
+    explicit["fingerprint"] = manifest["fingerprint"].clone();
+    let pin = serde_json::to_string(&explicit).unwrap();
+    assert_eq!(
+        exchange(
+            &[
+                "--contract-pin",
+                &pin,
+                "--attach",
+                "session",
+                "--input",
+                "manifest"
+            ],
+            &[],
+            vec![
+                (
+                    json!({"tool":"attach","arguments":{"session":"session"},"contract":explicit}),
+                    json!({"ok":true,"result":{}}),
+                ),
+                (
+                    json!({"tool":"claim","arguments":{},"contract":explicit}),
+                    json!({"ok":true,"result":{}}),
+                ),
+                (
+                    json!({"tool":"manifest","arguments":{},"contract":explicit}),
+                    discovered.clone(),
+                ),
+            ],
+        ),
+        vec![discovered]
+    );
+    let wrong = json!({"version":0});
+    assert_eq!(
+        exchange(
+            &["batch"],
+            &[json!({"tool":"manifest","contract":wrong})],
+            vec![(
+                json!({"tool":"manifest","arguments":{},"contract":wrong}),
+                mismatch.clone(),
+            )],
+        ),
+        vec![mismatch]
+    );
+}
+
+#[test]
 fn socket_pins_guard_ownership_and_terminal_mutations_after_reconnect() {
     let mut host = Host::start(&["--allow-control"]);
     let mut first = Connection::new(&host.socket);
     let manifest = first.call("manifest", json!({}));
+    first.denied("manifest", json!({"unexpected":true}), "invalid_input");
     let spawned = first.call(
         "spawn",
         json!({"executable":"/bin/sh","args":["-c","read hold"]}),

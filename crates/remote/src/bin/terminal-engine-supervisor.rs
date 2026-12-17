@@ -12,7 +12,7 @@ use terminal_engine_remote::{
 };
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
-const USAGE: &str = "terminal-engine-supervisor init DIR DEVICE_ID\n  serve DIR CONFIG.json | inspect DIR | republish DIR DEVICE_CONTROL.json SESSION_ID...\n  withdraw DIR | stop DIR\nCONFIG: {\"commands\":[[\"/bin/sh\"]],\"lifetime\":{\"policy\":\"until_stopped\"}}\nOptional CONFIG: history, recording (false by default), delivery_store (requires delivery-store), local_apps.\nlocal_apps: {\"APP_PUBLIC_ID\":{\"access\":{\"write\":true,\"history\":false,\"files\":false}}}\nNo automatic publication. Approve the printed publisher ID on the device first.\nUse inspect to select sessions, then republish with the current private device control file.\nFor local-only apps, configure local_apps and use the pinned local address returned by inspect.\nClient exits never stop sessions. stop, signals, lifetime expiry or supervisor exit stop all PTYs.";
+const USAGE: &str = "terminal-engine-supervisor init DIR DEVICE_ID\n  serve DIR CONFIG.json | inspect DIR | republish DIR DEVICE_CONTROL.json SESSION_ID...\n  withdraw DIR | stop DIR\nCONFIG: {\"commands\":[[\"/bin/sh\"]],\"lifetime\":{\"policy\":\"until_stopped\"}}\nOptional CONFIG: history, recording (false by default), delivery_store (requires delivery-store), local_apps.\nlocal_apps: {\"APP_PUBLIC_ID\":{\"access\":{\"write\":true,\"history\":false,\"files\":false}}}\nNo automatic publication. Approve the printed publisher ID on the device first.\nUse inspect to select sessions, then republish with the current private device control file.\nFor local-only apps, configure local_apps and use the pinned local address returned by inspect.\nClient exits never stop sessions. stop, handled signals and lifetime expiry release owned PTYs.\nAbrupt supervisor death can leave children running. On Linux, run serve as the main\nprocess of a systemd service: KillMode=control-group, SendSIGKILL=yes, TimeoutStopSec=5s.\nDescendants must not be allowed to leave the service cgroup.\nOn macOS, launchd process-group cleanup does not cover PTYs in new sessions;\nthis program provides no equivalent crash-cleanup guarantee.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +84,8 @@ async fn serve(directory: &Path, config: &Path) -> Result<()> {
     if config.commands.is_empty() || config.commands.len() > 256 {
         return Err("select 1 to 256 commands".into());
     }
+    let prepared = Supervisor::prepare(directory, config.lifetime, config.local_apps)?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let capture = Capture {
         history: config.history,
         recording: config.recording,
@@ -105,10 +107,7 @@ async fn serve(directory: &Path, config: &Path) -> Result<()> {
     };
     #[cfg(not(feature = "delivery-store"))]
     let host = Host::from_commands(&config.commands, capture)?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut supervisor =
-        Supervisor::start_with_local_apps(directory, host, config.lifetime, config.local_apps)
-            .await?;
+    let mut supervisor = prepared.start(host).await?;
     println!("{}", serde_json::to_string(supervisor.discovery())?);
     io::stdout().flush()?;
     let result: Result<()> = tokio::select! {
