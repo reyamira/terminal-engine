@@ -30,7 +30,8 @@ impl<S: HostedSessions> HostOwner<S> {
     }
 
     pub(super) fn checkpoint(&mut self, session: SessionId) -> Result<Vec<u8>> {
-        self.scheduler
+        let bytes = self
+            .scheduler
             .with_session(session, |session| {
                 let timestamp = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -46,7 +47,21 @@ impl<S: HostedSessions> HostOwner<S> {
                     .map_err(remote)
             })
             .expect("attached session exists")
-            .1
+            .1?;
+        #[cfg(feature = "delivery-store")]
+        if self.delivery.is_some() {
+            let mut journal = self.attachments.state(session).unwrap().borrow_mut();
+            journal.checkpoint = Some(crate::delivery::CheckpointRef {
+                cursor: Cursor {
+                    session,
+                    sequence: journal.sequence,
+                },
+                id: crate::artifact::Id(*blake3::hash(&bytes).as_bytes()),
+            });
+            drop(journal);
+            self.persist_deliveries();
+        }
+        Ok(bytes)
     }
 
     pub(super) fn history(
@@ -118,6 +133,11 @@ impl<S: HostedSessions> HostOwner<S> {
             if std::mem::take(&mut journal.dirty) {
                 journal.changed.send_replace(());
             }
+        }
+        #[cfg(feature = "delivery-store")]
+        {
+            self.drain_delivery();
+            self.persist_deliveries();
         }
     }
 }

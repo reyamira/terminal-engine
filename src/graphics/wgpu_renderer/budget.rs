@@ -32,7 +32,14 @@ fn texture_bytes(texture: &wgpu::Texture) -> u64 {
     u64::from(texture.width()) * u64::from(texture.height()) * 4
 }
 
+fn vector_bytes<T>(values: &Vec<T>) -> u64 {
+    (values.capacity() * std::mem::size_of::<T>()) as u64
+}
+
 fn rebuild_group(group: &mut TextGroup, shared: &Resources) {
+    if group.cache_trimmed && group.text.borrow().cache_bytes() == 0 {
+        return;
+    }
     group.atlas = TextAtlas::with_color_mode(
         &shared.device,
         &shared.queue,
@@ -41,6 +48,7 @@ fn rebuild_group(group: &mut TextGroup, shared: &Resources) {
         glyphon::ColorMode::Accurate,
     );
     group.text.borrow_mut().trim_caches();
+    group.cache_trimmed = true;
 }
 
 impl GpuResources {
@@ -117,6 +125,16 @@ impl GpuRenderer {
     /// Renderer-local allocations, excluding the pool's shared glyph resources.
     pub fn memory_usage(&self) -> GpuMemoryUsage {
         let output = texture_bytes(&self.texture);
+        let geometry_bytes = self.scene.rows.iter().fold(
+            vector_bytes(&self.scene.rows).saturating_add(vector_bytes(&self.scene.dirty)),
+            |bytes, row| {
+                bytes
+                    .saturating_add(vector_bytes(&row.backgrounds))
+                    .saturating_add(vector_bytes(&row.underlines))
+                    .saturating_add(vector_bytes(&row.decorations))
+                    .saturating_add(vector_bytes(&row.text))
+            },
+        );
         let mut usage = GpuMemoryUsage {
             texture_bytes: if self.external_target { 0 } else { output },
             external_texture_bytes: if self.external_target { output } else { 0 },
@@ -125,7 +143,7 @@ impl GpuRenderer {
                 .size()
                 .saturating_add(self.text_renderer.allocation_bytes())
                 .saturating_add(self.viewport.allocation_bytes()),
-            cache_bytes: (self.vertices.capacity() * std::mem::size_of::<super::Vertex>()) as u64,
+            cache_bytes: geometry_bytes.saturating_add(vector_bytes(&self.vertices)),
         };
         if self.paint_texture != self.texture {
             usage.texture_bytes = usage
@@ -173,6 +191,8 @@ impl GpuRenderer {
         self.images.trim(&self.device);
         self.effects.trim_caches();
         self.vertices = Vec::new();
+        self.scene.rows = Vec::new();
+        self.scene.dirty = Vec::new();
         self.vertex_capacity = 256;
         self.vertex_buffer = Self::vertex_buffer(&self.device, self.vertex_capacity);
         self.text_renderer = TextRenderer::new(
@@ -181,7 +201,9 @@ impl GpuRenderer {
             wgpu::MultisampleState::default(),
             None,
         );
-        self.invalidate();
+        // Cached geometry is stale, but the retained output remains valid,
+        // including while DEC synchronized output holds the next scene.
+        self.scene.invalidate();
         Ok(())
     }
 
@@ -206,7 +228,7 @@ impl GpuRenderer {
                 None,
             );
             self.text_epoch = epoch;
-            self.invalidate();
+            self.scene.invalidate();
         }
         Ok(())
     }
@@ -244,6 +266,9 @@ mod tests {
         let height = first.native_texture().height();
         let mut readback = Readback::new(&device, width, height)?;
         let expected = readback.read(&device, &queue, first.native_texture())?;
+        session.feed(b"\x1b[?2026h\x1b[42m\x1b[2J\x1b[Hheld")?;
+        first.render(&mut session)?;
+        first.trim_caches()?;
         resources.trim_caches()?;
         for renderer in [&mut first, &mut second] {
             renderer.render(&mut session)?;
@@ -252,6 +277,11 @@ mod tests {
                 expected
             );
         }
+        session.feed(b"\x1b[?2026l")?;
+        first.render(&mut session)?;
+        let released = readback.read(&device, &queue, first.native_texture())?;
+        assert_ne!(released, expected);
+        let expected = released;
         first.trim_caches()?;
         let output_bytes = u64::from(width) * u64::from(height) * 4;
         assert_eq!(first.memory_usage().texture_bytes, output_bytes);

@@ -18,7 +18,7 @@ fn socket_only(name: &str, _: &Value) -> Vec<Exposure> {
         exposure = exposure.rename("executable", "program");
     } else if !matches!(
         name,
-        "list" | "attach" | "detach" | "claim" | "release" | "sync" | "delivery"
+        "list" | "manifest" | "attach" | "detach" | "claim" | "release" | "sync" | "delivery"
     ) {
         exposure = exposure.rename("session", "session_id");
     }
@@ -46,6 +46,9 @@ pub struct Sync {
 
 #[opcon::service(typescript = false)]
 pub trait Socket {
+    /// Read this socket surface's manifest and fingerprint. Does not attach or claim.
+    #[operation(exposures = socket_only)]
+    async fn manifest(request: Empty) -> Result<JsonValue, Failure>;
     /// List persistent sessions and this connection's input ownership.
     #[operation(exposures = socket_only)]
     async fn list(request: Empty) -> Result<JsonValue, Failure>;
@@ -70,6 +73,9 @@ pub trait Socket {
     /// Read this connection's attached terminal state.
     #[operation(exposures = socket_only)]
     async fn observe(request: contract::Observe) -> Result<JsonValue, Failure>;
+    /// Read redacted native health for this connection's attached terminal.
+    #[operation(exposures = socket_only)]
+    async fn diagnostics(request: contract::Observe) -> Result<JsonValue, Failure>;
     /// Capture read-only native synchronization and condition evidence.
     #[operation(exposures = socket_only)]
     async fn capture(request: capture::CaptureRequest) -> Result<JsonValue, Failure>;

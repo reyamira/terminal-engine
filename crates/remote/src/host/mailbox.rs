@@ -39,6 +39,25 @@ impl Mailbox {
 }
 
 impl Host {
+    /// Inspect the current authoritative writer connection without claiming input.
+    /// Correlate this UUID with `Server::active()`. Unknown sessions return an error.
+    pub async fn writer(&self, session: SessionId) -> Result<Option<Uuid>> {
+        // This internal request has no peer authority and cannot arrive on the wire.
+        match self
+            .ask(
+                Uuid::nil(),
+                crate::SecretKey::from_bytes(&[0; 32]).public(),
+                Access::READ_ONLY,
+                HostRequest::Writer(session),
+                None,
+            )
+            .await?
+        {
+            Reply::Writer(connection) => Ok(connection),
+            _ => unreachable!("writer inspection returns a connection identity"),
+        }
+    }
+
     pub(crate) async fn call(
         &self,
         connection: Uuid,
@@ -75,6 +94,7 @@ impl Host {
                             .map_err(|error| Error::Disconnected(error.to_string()))?;
                     }
                     Reply::Artifact(..) => unreachable!("watch cannot start artifact work"),
+                    Reply::Writer(..) => unreachable!("remote request cannot inspect writers"),
                 }
             }
         }
@@ -84,6 +104,7 @@ impl Host {
         {
             Reply::Response(response) => Ok(response),
             Reply::Pending(..) => unreachable!("only watch can wait"),
+            Reply::Writer(..) => unreachable!("remote request cannot inspect writers"),
             Reply::Artifact(handle, receive) => {
                 let result = tokio::select! {
                     result = receive => result.map_err(|error| Error::Disconnected(error.to_string()))?,
@@ -133,16 +154,20 @@ impl Host {
     }
 
     pub(crate) async fn disconnect(&self, connection: Uuid) {
+        let _ = self.queue_disconnect(connection).await;
+    }
+
+    pub(crate) fn queue_disconnect(&self, connection: Uuid) -> oneshot::Receiver<()> {
         // Cleanup cannot be rejected by a full request mailbox.
         let (reply, receive) = oneshot::channel();
         {
             let mut controls = self.controls.lock().unwrap();
             if self.owner.stopped() {
-                return;
+                return receive;
             }
             controls.push(Disconnect { connection, reply });
         }
         self.owner.wake();
-        let _ = receive.await;
+        receive
     }
 }

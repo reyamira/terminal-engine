@@ -28,7 +28,7 @@ png = ["session", "libghostty-vt/auto-png"]
 schema = ["dep:schemars"]
 accessibility = ["session", "dep:accesskit"]
 # Shared dependencies only; select a backend below for a rendering API.
-render-common = ["session", "dep:cosmic-text", "dep:swash", "dep:tiny-skia", "dep:qwertty-term-sprite", "dep:fast-srgb8"]
+render-common = ["session", "dep:cosmic-text", "dep:swash", "dep:tiny-skia", "dep:qwertty-term-sprite", "dep:fast-srgb8", "dep:unicode-segmentation"]
 render-cpu = ["render-common"]
 render-gpu = ["render-common", "dep:glyphon", "dep:wgpu", "dep:bytemuck", "dep:sha2"]
 automation = ["session", "dep:similar"]
@@ -47,6 +47,7 @@ swash = { version = "0.2.11", optional = true }
 fast-srgb8 = { version = "1", optional = true }
 tiny-skia = { version = "0.12", optional = true }
 qwertty-term-sprite = { version = "0.4", optional = true }
+unicode-segmentation = { version = "1.12", optional = true }
 # This derivative preserves the shader fix in downstream registry builds.
 glyphon = { package = "terminal-engine-glyphon", path = "crates/vendor/glyphon", version = "=0.2.1", optional = true }
 wgpu = { version = "30", optional = true }

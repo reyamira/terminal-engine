@@ -20,8 +20,9 @@ mod targets;
 pub(crate) mod tests;
 
 pub use crate::render_core::{
-    Appearance, CellColor, CursorRenderState, CursorShape, EmojiPresentation, ImeRect,
-    RenderOptions, ShapingBoundary, Source, SynchronizedOutputState, Typography, background::*,
+    Appearance, CellColor, CursorRenderState, CursorShape, EmojiPresentation, FrameCaptureOptions,
+    ImeAttribute, ImeComposition, ImeRect, ImeStyle, ImeUnderline, RenderOptions, RenderableFrame,
+    ShapingBoundary, Source, SynchronizedOutputState, Typography, background::*,
 };
 pub use batch::GpuBatch;
 pub use budget::GpuMemoryUsage;
@@ -79,13 +80,24 @@ pub struct GpuRenderer {
 
 impl GpuRenderer {
     pub fn new(resources: &GpuResources, options: RenderOptions) -> Result<Self> {
+        Self::new_with_fonts(resources, options, None)
+    }
+
+    pub(super) fn new_with_fonts(
+        resources: &GpuResources,
+        options: RenderOptions,
+        fonts: Option<Vec<std::sync::Arc<Vec<u8>>>>,
+    ) -> Result<Self> {
         if let Some(error) = resources.device_loss() {
             return Err(error);
         }
         let (width, height) = options.dimensions(1, 1)?;
         let mut shared = resources.0.borrow_mut();
         Self::check_dimensions(&shared.device, width, height)?;
-        let text_group = shared.text_group(&options)?;
+        let text_group = match fonts {
+            Some(fonts) => shared.text_group_with_fonts(&options, fonts)?,
+            None => shared.text_group(&options)?,
+        };
         let mut group = text_group.borrow_mut();
         let text = group.text.clone();
         let target = texture(

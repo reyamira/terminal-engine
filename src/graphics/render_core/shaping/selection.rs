@@ -22,8 +22,15 @@ struct FontChoice {
 impl FontChoice {
     fn supports(&self, text: &str) -> bool {
         let charmap = self.font.as_swash().charmap();
-        text.chars()
-            .all(|ch| matches!(ch, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}') || charmap.map(ch) != 0)
+        // Join controls and variation selectors affect shaping, not nominal
+        // character coverage. In particular, CJK supplementary selectors must
+        // not discard an otherwise valid configured fallback face.
+        text.chars().all(|ch| {
+            matches!(ch,
+                '\u{200c}' | '\u{200d}' | '\u{180b}'..='\u{180d}' | '\u{180f}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+                || charmap.map(ch) != 0
+        })
     }
 }
 
@@ -369,5 +376,24 @@ fn family(name: &str) -> Family<'_> {
         "cursive" => Family::Cursive,
         "fantasy" => Family::Fantasy,
         name => Family::Name(name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_faces_keep_join_controls_and_supplementary_variation_selectors() {
+        let options = RenderOptions::default();
+        let (_, selection, _) = FontSelection::new(&options, Vec::new()).unwrap();
+        for faces in &selection.faces {
+            let face = &faces[0];
+            assert!(face.supports("M"));
+            for suffix in ["\u{200c}", "\u{200d}", "\u{fe0e}", "\u{e0100}", "\u{e01ef}"] {
+                assert!(face.supports(&format!("M{suffix}")), "{suffix:?}");
+            }
+            assert!(!face.supports("M\u{10ffff}"));
+        }
     }
 }

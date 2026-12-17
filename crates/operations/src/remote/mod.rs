@@ -58,9 +58,25 @@ impl RemoteOperations {
         arguments: Value,
         cancellation: CancellationToken,
     ) -> Result<Value, Failure> {
-        let prepared = RemoteContract::registry().prepare(surface, tool, arguments)?;
-        self.execute(RemoteContract::decode(prepared)?, cancellation)
+        self.call_pinned(surface, tool, arguments, None, cancellation)
             .await
+    }
+
+    /// Verify the adapter's surface identity before changing attachment or input state.
+    pub async fn call_pinned(
+        &self,
+        surface: Surface,
+        tool: &str,
+        arguments: Value,
+        pin: Option<&Value>,
+        cancellation: CancellationToken,
+    ) -> Result<Value, Failure> {
+        crate::projection::verify_pin(RemoteContract::registry(), surface.clone(), pin)?;
+        self.execute(
+            RemoteContract::prepare(surface, tool, arguments)?,
+            cancellation,
+        )
+        .await
     }
 
     /// Typed calls use the same permission checks as projected calls.
@@ -79,6 +95,7 @@ impl RemoteOperations {
             RemoteRequest::Identity { .. } => {
                 return Ok(serde_json::json!({"endpoint": self.id()}));
             }
+            RemoteRequest::Diagnostics { .. } => return Ok(self.client.diagnostics().await),
             RemoteRequest::List { .. } => (Request::List, false),
             RemoteRequest::Attach { request } => (
                 Request::Attach {

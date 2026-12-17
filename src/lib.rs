@@ -99,6 +99,8 @@ pub mod resources {
     pub use crate::session::resources::*;
 }
 #[cfg(feature = "session")]
+pub use resources::{PtyDiagnostics, SessionDiagnostics, SessionWork, WorkerKind};
+#[cfg(feature = "session")]
 pub use session::transport::*;
 #[cfg(feature = "session")]
 pub use session::view::{
@@ -113,6 +115,16 @@ pub use session::{ShutdownOptions, ShutdownOutcome, ShutdownSignalMode};
 pub use transport::{HostTransport, PtySize};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Source of terminal activity, also available to pure Rust intelligence consumers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    Owned,
+    Attached,
+    Replay,
+}
 
 /// The local foreground group leader, not the identity of a remote or nested program.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

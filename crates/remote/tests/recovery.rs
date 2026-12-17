@@ -1,10 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
-use iroh::{
-    Endpoint,
-    endpoint::{Connection, RecvStream, SendStream},
-};
-use serde::{Serialize, de::DeserializeOwned};
+mod legacy_peer;
+use legacy_peer::{accept, receive, send};
 use terminal_engine_remote::{
     Access, Client, Error, Host, InputStatus, Launch, Lifecycle, Network, Request, Response,
     SecretKey, Server, Uuid,
@@ -15,34 +12,10 @@ fn network(seed: u8) -> Network {
     Network::direct(SecretKey::from_bytes(&[seed; 32]))
 }
 
-// These peers use real local QUIC sockets and the public protocol. They can
-// deliberately lose a response after receiving a mutation, unlike a mock call.
-async fn receive<T: DeserializeOwned>(recv: &mut RecvStream) -> T {
-    let mut size = [0; 4];
-    recv.read_exact(&mut size).await.unwrap();
-    let mut bytes = vec![0; u32::from_be_bytes(size) as usize];
-    recv.read_exact(&mut bytes).await.unwrap();
-    serde_json::from_slice(&bytes).unwrap()
-}
-async fn send(send: &mut SendStream, value: &impl Serialize) {
-    let bytes = serde_json::to_vec(value).unwrap();
-    send.write_all(&(bytes.len() as u32).to_be_bytes())
-        .await
-        .unwrap();
-    send.write_all(&bytes).await.unwrap();
-}
-async fn accept(endpoint: &Endpoint) -> (Connection, SendStream, RecvStream) {
-    let connection = endpoint.accept().await.unwrap().await.unwrap();
-    let (mut send_stream, mut recv) = connection.accept_bi().await.unwrap();
-    assert!(matches!(receive::<Request>(&mut recv).await, Request::List));
-    send(&mut send_stream, &Response::Sessions(Vec::new())).await;
-    (connection, send_stream, recv)
-}
-
 #[tokio::test]
 async fn uncertain_input_is_not_replayed_after_real_connection_loss() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let endpoint = network(71).bind().await.unwrap();
+        let endpoint = legacy_peer::bind(network(71)).await;
         let addr = endpoint.addr();
         let peer_endpoint = endpoint.clone();
         let id = Uuid::new_v4();
@@ -92,7 +65,7 @@ async fn uncertain_input_is_not_replayed_after_real_connection_loss() {
 #[tokio::test]
 async fn cancelling_an_inflight_command_closes_its_uncertain_connection() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let endpoint = network(73).bind().await.unwrap();
+        let endpoint = legacy_peer::bind(network(73)).await;
         let addr = endpoint.addr();
         let peer_endpoint = endpoint.clone();
         let (observed, received) = oneshot::channel();
@@ -137,7 +110,7 @@ async fn cancelling_an_inflight_command_closes_its_uncertain_connection() {
 #[tokio::test]
 async fn watch_uses_an_independent_stream_and_cancellation_releases_it() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let endpoint = network(75).bind().await.unwrap();
+        let endpoint = legacy_peer::bind(network(75)).await;
         let addr = endpoint.addr();
         let peer_endpoint = endpoint.clone();
         let session = serde_json::from_value(serde_json::json!(Uuid::new_v4())).unwrap();
@@ -283,7 +256,7 @@ async fn reconnect_restores_attachment_but_not_writer_authority() {
 #[tokio::test]
 async fn watch_reconnects_after_a_real_transport_failure() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let endpoint = network(79).bind().await.unwrap();
+        let endpoint = legacy_peer::bind(network(79)).await;
         let addr = endpoint.addr();
         let peer_endpoint = endpoint.clone();
         let session = serde_json::from_value(serde_json::json!(Uuid::new_v4())).unwrap();

@@ -23,6 +23,8 @@ pub(super) struct Journal {
     pub drained: bool,
     pub dirty: bool,
     pub changed: tokio::sync::watch::Sender<()>,
+    #[cfg(feature = "delivery-store")]
+    pub checkpoint: Option<crate::delivery::CheckpointRef>,
     events: VecDeque<(u64, Delta)>,
     bytes: usize,
     clock: Option<Rc<Cell<u64>>>,
@@ -37,6 +39,8 @@ impl Default for Journal {
             drained: false,
             dirty: false,
             changed: tokio::sync::watch::channel(()).0,
+            #[cfg(feature = "delivery-store")]
+            checkpoint: None,
             events: VecDeque::new(),
             bytes: 0,
             clock: None,

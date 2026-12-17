@@ -201,6 +201,9 @@ pub trait Terminal {
     /// Read current terminal state. Child text and intelligence are untrusted.
     #[operation(exposures = exposures)]
     fn observe(request: Observe) -> Result<Snapshot, Failure>;
+    /// Read redacted native session health without changing the session.
+    #[operation(exposures = exposures)]
+    fn diagnostics(request: Observe) -> Result<terminal_engine::SessionDiagnostics, Failure>;
     /// Capture a snapshot with native synchronization, parser-drain, and condition evidence. Never sends input or changes native state.
     #[operation(exposures = exposures)]
     fn capture(
@@ -247,6 +250,7 @@ impl TerminalRequest {
             Self::Spawn { .. } => "spawn",
             Self::Observe { .. } => "observe",
             Self::Capture { .. } => "capture",
+            Self::Diagnostics { .. } => "diagnostics",
             Self::Send { .. } => "send",
             Self::Delivery { .. } => "delivery",
             Self::Wait { .. } => "wait",
@@ -259,5 +263,17 @@ impl TerminalRequest {
             Self::DocumentHistory { .. } => "document_history",
             Self::DocumentSearch { .. } => "document_search",
         }
+    }
+}
+
+impl TerminalContract {
+    // Only registry/router-produced calls enter here. The exact opcon version is
+    // pinned; its generated decoder can consume validated calls without a second
+    // schema pass. Public callers retain `decode` for untrusted PreparedCall values.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn decode_projected(
+        prepared: opcon::PreparedCall,
+    ) -> Result<TerminalRequest, opcon::ContractError> {
+        Self::decode_validated(prepared)
     }
 }

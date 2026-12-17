@@ -1,6 +1,6 @@
 use std::{process::Command, time::Duration};
 use terminal_engine_remote::{
-    Access, Client, Host, Launch, Network, Replica, Request, Response, SecretKey, Server, Uuid,
+    Access, Host, InputStatus, Launch, Network, SecretKey, Server, target::Target,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -35,41 +35,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None,
     )
     .await?;
-    let client = Client::connect(Network::direct(key), server.addr()).await?;
-    let Response::Sessions(ids) = client.call(Request::List).await? else {
-        panic!("session list")
-    };
-    client.call(Request::Attach { session: ids[0] }).await?;
-    let mut replica = Replica::new();
-    replica.sync(&client).await?;
-    client.call(Request::Claim).await?;
-    client
-        .call(Request::Input {
-            id: Uuid::new_v4(),
-            bytes: b"remote\n".to_vec(),
-        })
-        .await?;
-    while !replica.is_complete() {
-        replica.watch(&client).await?;
+    let source = Target::remote(Network::direct(key), server.addr()).await?;
+    let ids = source.sessions().await?;
+    let mut terminal = source.attach(ids[0]).await?;
+    terminal.claim().await?;
+    let (id, status) = terminal.send("remote\n").await?;
+    assert!(matches!(status, InputStatus::Accepted { .. }));
+    while !terminal.replica().is_complete() {
+        terminal.watch().await?;
     }
-    assert_eq!(replica.exit_code(), Some(7));
+    assert_eq!(terminal.replica().exit_code(), Some(7));
+    assert!(matches!(
+        terminal.receipt(id).await?,
+        InputStatus::Accepted { .. }
+    ));
     assert!(
-        replica
+        terminal
+            .replica()
             .session()?
             .read("screen", "plain")?
             .contains("got:remote")
     );
-    let Response::History(page) = client
-        .call(Request::History {
-            after: None,
-            limit: 1,
-        })
-        .await?
-    else {
-        panic!("history page")
-    };
+    let page = terminal.history(None, 1).await?;
     assert_eq!(page.entries[0].output.text(), Some("got:remote"));
-    client.close().await;
+    terminal.close().await?;
     server.shutdown().await;
     archive.flush()?;
     drop(archive);

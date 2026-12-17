@@ -1,12 +1,11 @@
 use clap::{Arg, ArgAction, Command};
 use opcon::{Surface, clap::Cli};
-use serde_json::{Value, json};
+use serde_json::json;
 use terminal_engine_operations::{
-    Permissions,
+    Permissions, projection,
     remote::{RemoteOperations, contract::RemoteContract},
 };
 use terminal_engine_remote::{EndpointAddr, Network, read_key};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 pub fn command() -> Command {
@@ -14,10 +13,10 @@ pub fn command() -> Command {
     let command = Command::new("remote")
         .about("Connect to an explicitly authorized remote terminal host")
         .after_help("The key file contains exactly 32 raw secret bytes. The endpoint file contains the host's JSON EndpointAddr.\nOnly direct addresses and explicitly supplied self-hosted relays are used. No public discovery is enabled.\nUse --attach UUID to select a session. --claim explicitly claims input and requires --allow claim.\nUse batch or repl to keep one connection and its input ownership. EOF closes the connection, not the remote session.\nInput requires an explicit UUID. After uncertain delivery, query receipt; never resend with a new UUID.")
-        .arg(Arg::new("key-file").long("key-file").value_name("PATH").required(true)
-            .help("Private identity file; never supply secret key bytes as an argument"))
-        .arg(Arg::new("endpoint-file").long("endpoint-file").value_name("PATH").required(true)
-            .help("Host JSON EndpointAddr file"))
+        .arg(Arg::new("key-file").long("key-file").value_name("PATH")
+            .help("Private identity file, required for connections; never supply secret key bytes as an argument"))
+        .arg(Arg::new("endpoint-file").long("endpoint-file").value_name("PATH")
+            .help("Host JSON EndpointAddr file, required for connections"))
         .arg(Arg::new("relay").long("relay").value_name("URL").action(ArgAction::Append)
             .help("Explicit self-hosted relay URL; repeat for multiple relays"))
         .arg(Arg::new("attach").long("attach").value_name("UUID"))
@@ -27,85 +26,31 @@ pub fn command() -> Command {
         .subcommand(Command::new("batch").about("Exchange projected JSON-line calls on one remote connection"))
         .subcommand(Command::new("repl").about("Run remote commands, one shell-quoted line at a time"))
         .subcommand(Command::new("schema").about("Print remote Opcon tool definitions")
+            .arg(Arg::new("surface").long("surface").value_parser(["cli", "mcp", "rust"]).default_value("mcp")))
+        .subcommand(Command::new("manifest").about("Print a remote adapter manifest and fingerprint")
             .arg(Arg::new("surface").long("surface").value_parser(["cli", "mcp", "rust"]).default_value("mcp")));
-    #[cfg(feature = "mcp")]
-    let command = command
-        .subcommand(Command::new("mcp").about("Serve remote operations as MCP over stdin/stdout"));
-    command
-}
-
-fn invocation(
-    cli: &Cli,
-    matches: &clap::ArgMatches,
-) -> Result<(String, Value), Box<dyn std::error::Error>> {
-    let mut invocation = cli.parse(matches)?;
-    for (field, path) in invocation.json_files {
-        let value = serde_json::from_reader(std::fs::File::open(path)?)?;
-        invocation
-            .arguments
-            .as_object_mut()
-            .expect("CLI argument object")
-            .insert(field, value);
-    }
-    Ok((invocation.tool, invocation.arguments))
-}
-
-async fn lines(
-    remote: &RemoteOperations,
-    cli: &Cli,
-    repl: bool,
-    cancellation: CancellationToken,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    loop {
-        if repl {
-            eprint!("remote> ");
-        }
-        let line = tokio::select! {
-            _ = cancellation.cancelled() => break,
-            line = lines.next_line() => match line? { Some(line) => line, None => break },
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        if repl && matches!(line.trim(), "quit" | "exit") {
-            break;
-        }
-        let call: Result<(String, Value), Box<dyn std::error::Error>> = if repl {
-            match shlex::split(&line) {
-                Some(arguments) => match Command::new("remote")
-                    .subcommands(cli.commands())
-                    .try_get_matches_from(std::iter::once("remote".into()).chain(arguments))
-                {
-                    Ok(matches) => invocation(cli, &matches),
-                    Err(error) => {
-                        eprint!("{error}");
-                        continue;
-                    }
-                },
-                None => Err("Unclosed command quote.".into()),
-            }
-        } else {
-            serde_json::from_str::<super::BatchCall>(&line)
-                .map(|call| (call.tool, call.arguments))
-                .map_err(Into::into)
-        };
-        match call {
-            Ok((tool, arguments)) => super::output(
-                remote
-                    .call(Surface::Cli, &tool, arguments, cancellation.clone())
-                    .await,
+    #[cfg(feature = "typescript")]
+    let command = command.subcommand(
+        Command::new("typescript")
+            .about("Print pinned remote TypeScript bindings")
+            .arg(
+                Arg::new("surface")
+                    .long("surface")
+                    .value_parser(["cli", "mcp", "rust"])
+                    .default_value("mcp"),
             ),
-            Err(error) => super::output(Err(terminal_engine_operations::contract::Failure {
-                code: "invalid_input".into(),
-                message: error.to_string(),
-            })),
-        }
-        if cancellation.is_cancelled() {
-            break;
-        }
-    }
-    Ok(())
+    );
+    #[cfg(feature = "mcp")]
+    let command = command.subcommand(
+        Command::new("mcp")
+            .about("Serve remote operations as MCP over stdin/stdout")
+            .arg(
+                Arg::new("require-contract-pin")
+                    .long("require-contract-pin")
+                    .action(ArgAction::SetTrue),
+            ),
+    );
+    command
 }
 
 pub async fn run(
@@ -114,22 +59,43 @@ pub async fn run(
     cancellation: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (mode, settings) = options.subcommand().expect("required remote mode");
-    if mode == "schema" {
-        println!(
+    if matches!(mode, "schema" | "manifest") {
+        let manifest = RemoteContract::manifest(super::surface(settings));
+        if mode == "manifest" {
+            println!("{}", serde_json::to_string(&manifest)?);
+        } else {
+            println!("{}", serde_json::Value::Array(manifest.tools));
+        }
+        return Ok(());
+    }
+    #[cfg(feature = "typescript")]
+    if mode == "typescript" {
+        print!(
             "{}",
-            RemoteContract::registry().tools(super::surface(settings))
+            terminal_engine_operations::typescript::generate_remote(super::surface(settings))?
         );
         return Ok(());
     }
+    let pin = super::contract_pin(options)?;
+    projection::verify_pin(
+        RemoteContract::registry(),
+        if mode == "mcp" {
+            Surface::Mcp
+        } else {
+            Surface::Cli
+        },
+        pin.as_ref(),
+    )?;
+    // Pin verification precedes network attachment, input ownership and all mutations.
     let key = read_key(std::path::Path::new(
         options
             .get_one::<String>("key-file")
-            .expect("required key file"),
+            .ok_or("Remote connections require --key-file.")?,
     ))?;
     let address: EndpointAddr = serde_json::from_reader(std::fs::File::open(
         options
             .get_one::<String>("endpoint-file")
-            .expect("required endpoint file"),
+            .ok_or("Remote connections require --endpoint-file.")?,
     )?)?;
     let mut network = Network::direct(key);
     if let Some(relays) = options.get_many::<String>("relay") {
@@ -154,17 +120,34 @@ pub async fn run(
         }
         #[cfg(feature = "mcp")]
         if mode == "mcp" {
-            return terminal_engine_operations::mcp::Server::new_remote(remote.clone())?
-                .serve_stdio()
-                .await;
+            let server = terminal_engine_operations::mcp::Server::new_remote(remote.clone())?;
+            let server = if settings.get_flag("require-contract-pin") {
+                server.require_contract_pin()
+            } else {
+                server
+            };
+            return server.serve_stdio().await;
         }
         let cli = Cli::new(RemoteContract::try_registry()?)?;
         if matches!(mode, "batch" | "repl") {
-            lines(&remote, &cli, mode == "repl", cancellation.clone()).await
+            super::lines(
+                &mut super::Target::Network(remote.clone()),
+                &cli,
+                mode == "repl",
+                pin.as_ref(),
+                cancellation.clone(),
+            )
+            .await
         } else {
-            let (tool, arguments) = invocation(&cli, options)?;
+            let (tool, arguments) = super::invocation(&cli, options)?;
             let result = remote
-                .call(Surface::Cli, &tool, arguments, cancellation.clone())
+                .call_pinned(
+                    Surface::Cli,
+                    &tool,
+                    arguments,
+                    pin.as_ref(),
+                    cancellation.clone(),
+                )
                 .await;
             let failed = result.is_err();
             super::output(result);

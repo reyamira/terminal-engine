@@ -1,7 +1,12 @@
 //! UniFFI bindings. Engine state stays on one dedicated owner thread.
 //! Callbacks run synchronously on that thread and must return promptly.
+#[cfg(feature = "remote")]
+mod artifact;
+#[cfg(feature = "remote")]
+pub use artifact::*;
 #[cfg(feature = "device")]
 mod device;
+mod inspection;
 #[path = "remote/key.rs"]
 mod key;
 mod local;

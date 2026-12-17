@@ -44,6 +44,7 @@ pub enum IntelligenceSource {
     DesktopNotification,
     Process,
     Focus,
+    TerminalModes,
     Reset,
 }
 

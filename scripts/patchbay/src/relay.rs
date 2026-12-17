@@ -8,7 +8,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
-use iroh::endpoint::{PathEvent, PathEventStream};
+use iroh::{
+    Endpoint, EndpointAddr, Watcher,
+    endpoint::{PathEvent, PathEventStream},
+};
 use terminal_engine_remote::{
     Access, Active, Client, Host, Lifecycle, Network, RelayUrl, Replica, Request, Response,
     SecretKey, Server, Uuid,
@@ -96,7 +99,7 @@ impl Drop for Firewall {
     }
 }
 
-pub async fn run() -> Result<()> {
+pub async fn run(multiple_only: bool) -> Result<()> {
     // main calls topology::bootstrap before creating the runtime. The outer
     // network namespace has no physical interfaces, upstream links, or routes.
     command("ip", &["link", "set", "lo", "up"])?;
@@ -118,17 +121,12 @@ pub async fn run() -> Result<()> {
         command("ip", &["-brief", "link"])?
     );
     let firewall = Firewall::new()?;
-    let mut config = iroh_relay::server::ServerConfig::default();
-    config.relay = Some(iroh_relay::server::RelayConfig::new((
-        Ipv4Addr::LOCALHOST,
-        0,
-    )));
-    let relay = iroh_relay::server::Server::spawn(config).await?;
-    let url: RelayUrl = format!(
-        "http://{}",
-        relay.http_addr().context("local relay address")?
-    )
-    .parse()?;
+    if multiple_only {
+        return timeout(Duration::from_secs(30), multiple(&firewall))
+            .await
+            .context("30-second multiple-relay case deadline")?;
+    }
+    let (relay, url) = local_relay().await?;
     println!("TEMPORARY_RELAY {url}");
     let result = async {
         for notified in [false, true] {
@@ -136,6 +134,9 @@ pub async fn run() -> Result<()> {
                 .await
                 .context("75-second relay case deadline")??;
         }
+        timeout(Duration::from_secs(30), multiple(&firewall))
+            .await
+            .context("30-second multiple-relay case deadline")??;
         Ok(())
     }
     .await;
@@ -373,4 +374,193 @@ async fn exercise(
     println!("PTY_OUTPUT W=3 REPORT=3");
     same_connection(server, client, before, generation).await?;
     Ok(())
+}
+
+async fn local_relay() -> Result<(iroh_relay::server::Server, RelayUrl)> {
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(iroh_relay::server::RelayConfig::new((
+        Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let relay = iroh_relay::server::Server::spawn(config).await?;
+    let url = format!(
+        "http://{}",
+        relay.http_addr().context("local relay address")?
+    )
+    .parse()?;
+    Ok((relay, url))
+}
+
+async fn registered_relay(endpoint: &Endpoint, available: &[RelayUrl]) -> Result<RelayUrl> {
+    // Subscribe before checking both native advertisement and registration.
+    let mut addresses = endpoint.watch_addr();
+    let mut statuses = endpoint.home_relay_status();
+    loop {
+        let address = addresses.get();
+        let status = statuses.get();
+        if let Some(url) = address
+            .relay_urls()
+            .find(|url| {
+                available.contains(url)
+                    && status
+                        .iter()
+                        .any(|state| state.url() == *url && state.is_connected())
+            })
+            .cloned()
+        {
+            println!("REGISTERED_RELAY");
+            return Ok(url);
+        }
+        tokio::select! {
+            update = addresses.updated() => { update?; },
+            update = statuses.updated() => { update?; },
+        }
+    }
+}
+
+async fn multiple(firewall: &Firewall) -> Result<()> {
+    println!(
+        "CASE multiple-relay: failed-home recovery and explicit client reconnect, not seamless live migration"
+    );
+    firewall.restore()?;
+    firewall.drop_udp()?;
+    let mut relays = Vec::new();
+    let mut urls = Vec::new();
+    for _ in 0..3 {
+        let (server, url) = local_relay().await?;
+        relays.push(Some(server));
+        urls.push(url);
+    }
+    let result = multiple_case(firewall, &mut relays, &urls).await;
+    let restored = firewall.restore();
+    // Every server is owned by this namespace and this case.
+    for relay in relays.into_iter().flatten() {
+        relay.shutdown().await?;
+    }
+    result?;
+    restored?;
+    println!(
+        "PASS multiple-relay: stopped candidate skipped, two failed homes explicitly withdrawn after observed failure, same PTY/attachment, no automatic Claim or input replay"
+    );
+    Ok(())
+}
+
+async fn multiple_case(
+    firewall: &Firewall,
+    relays: &mut [Option<iroh_relay::server::Server>],
+    urls: &[RelayUrl],
+) -> Result<()> {
+    let key = SecretKey::generate();
+    let endpoint = Network {
+        secret: SecretKey::generate(),
+        relays: urls.to_vec(),
+    }
+    .bind()
+    .await?;
+    // Retain the endpoint to observe home registrations without polling.
+    // No pairing ALPN is enabled by Network::bind.
+    let (pair, _incoming) = tokio::sync::mpsc::channel(1);
+    let server = Server::on_endpoint(
+        endpoint.clone(),
+        Host::new(vec![launch()])?,
+        [(
+            key.public(),
+            terminal_engine_remote::device::Grant {
+                access: Access::ALL,
+                session: None,
+                expires: None,
+            },
+        )]
+        .into(),
+        None,
+        pair,
+    );
+    let result = async {
+        let mut available = urls.to_vec();
+        let mut home = registered_relay(&endpoint, &available).await?;
+        // A stopped local relay gives the first candidate a real connection
+        // refusal. Keep its URL configured so policy does not reject it first.
+        let (stopped, unavailable) = local_relay().await?;
+        stopped.shutdown().await?;
+        let mut client_relays = urls.to_vec();
+        client_relays.push(unavailable.clone());
+        let client = Client::connect_candidates(
+            Network { secret: key, relays: client_relays },
+            vec![
+                EndpointAddr::new(endpoint.id()).with_relay_url(unavailable),
+                EndpointAddr::new(endpoint.id()).with_relay_url(home.clone()),
+            ],
+        )
+        .await?;
+        let result = async {
+            selected(&client, false).await?;
+            let Response::Sessions(sessions) = client.call(Request::List).await? else {
+                bail!("expected session list")
+            };
+            ensure!(sessions.len() == 1, "expected one genuine PTY");
+            let session = sessions[0];
+            ensure!(
+                matches!(client.call(Request::Attach { session }).await?, Response::Attached(id) if id == session),
+                "attachment failed"
+            );
+            ensure!(matches!(client.call(Request::Claim).await?, Response::Ok), "claim failed");
+            let mut replica = Replica::new();
+            replica.sync(&client).await?;
+            expect_output(&mut replica, &client, "READY").await?;
+            let seed = Uuid::new_v4();
+            input(&client, seed, b"write\n").await?;
+            expect_output(&mut replica, &client, "W=1").await?;
+            for count in 2..=3 {
+                let failed = urls.iter().position(|url| *url == home).context("registered relay is not owned")?;
+                println!("RELAY_FAILURE candidate={failed}");
+                relays[failed].take().context("relay already stopped")?.shutdown().await?;
+                available.retain(|url| *url != home);
+                // The owner waits for an actual Iroh failure before changing
+                // the endpoint's shared map. No automatic task can overwrite
+                // later owner changes or silently disable a relay.
+                let mut status = endpoint.home_relay_status();
+                loop {
+                    if status.get().iter().any(|state| state.url() == &home && state.last_error().is_some()) {
+                        break;
+                    }
+                    status.updated().await?;
+                }
+                let _withdrawn = server.withdraw_failed_relay(&home).await?;
+                home = registered_relay(&endpoint, &available).await?;
+                let generation = client.diagnostics().await["generation"].as_u64().context("generation")?;
+                client.disconnect().await;
+                client.reconnect_via(EndpointAddr::new(endpoint.id()).with_relay_url(home.clone())).await?;
+                ensure!(
+                    client.diagnostics().await["generation"].as_u64().is_some_and(|next| next > generation),
+                    "candidate failover did not establish a new generation"
+                );
+                // Saved attachment must survive, but writer authority must not.
+                replica.sync(&client).await?;
+                ensure!(
+                    matches!(client.call(Request::Input { id: Uuid::new_v4(), bytes: b"write\n".to_vec() }).await,
+                        Err(terminal_engine_remote::Error::Remote(_))),
+                    "relay reconnect restored writer authority"
+                );
+                ensure!(
+                    server.active().iter().any(|active| active.peer == client.id() && active.session == Some(session)),
+                    "relay failover lost the original attachment"
+                );
+                ensure!(matches!(client.call(Request::Claim).await?, Response::Ok), "explicit reclaim failed");
+                // An explicit retry of the original accepted input must not
+                // execute again after either relay transition.
+                input(&client, seed, b"write\n").await?;
+                input(&client, Uuid::new_v4(), b"write\n").await?;
+                input(&client, Uuid::new_v4(), b"report\n").await?;
+                expect_output(&mut replica, &client, &format!("REPORT={count}")).await?;
+                selected(&client, false).await?;
+                println!("RELAY_RECOVERED REPORT={count}");
+            }
+            firewall.evidence()?;
+            Ok(())
+        }.await;
+        client.close().await;
+        result
+    }.await;
+    server.shutdown().await;
+    result
 }

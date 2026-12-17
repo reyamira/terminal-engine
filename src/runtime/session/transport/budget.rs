@@ -1,14 +1,16 @@
 use std::sync::{Arc, Mutex, Weak};
 
 /// Admission ceilings. `None` is unlimited; zero disables new admission.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TransportLimits {
     pub input_bytes: Option<u64>,
     pub input_spool_bytes: Option<u64>,
     pub output_bytes: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TransportUsage {
     pub input_bytes: u64,
     pub input_spool_bytes: u64,

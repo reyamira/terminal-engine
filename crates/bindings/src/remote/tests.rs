@@ -49,6 +49,14 @@ fn remote_control_observation_and_owner_shutdown() {
         assert_eq!(initial.cursor.session_id, session);
         assert!(initial.observation.alive);
 
+        let manifest = client.export_artifact(crate::ArtifactKind::Checkpoint).unwrap();
+        let retained = crate::ArtifactManifest::from_json(manifest.to_json().unwrap()).unwrap();
+        assert_eq!(retained.session_id(), session);
+        assert!(client.artifact_range(retained.clone(), 1).is_err());
+        let destination = tempfile::NamedTempFile::new().unwrap();
+        client.download_artifact(retained.clone(), destination.path().to_str().unwrap().into()).unwrap();
+        retained.native.verify(&std::fs::read(destination.path()).unwrap()).unwrap();
+
         // Attaching must not silently acquire control.
         assert!(client.send(remote_input_id(), b"forbidden\n".to_vec()).is_err());
         client.claim().unwrap();
@@ -63,6 +71,14 @@ fn remote_control_observation_and_owner_shutdown() {
             client.receipt(input_id).unwrap(),
             RemoteInputStatus::Accepted { .. }
         ));
+        let diagnostics_text = client.diagnostics_json().unwrap();
+        let diagnostics: serde_json::Value = serde_json::from_str(&diagnostics_text).unwrap();
+        assert_eq!(diagnostics["connection"]["commands"]["attached"], true);
+        assert_eq!(diagnostics["connection"]["commands"]["writer"], "claimed");
+        assert_eq!(diagnostics["replica"]["scope"], "local_replica");
+        for private in ["remote-ok", &session, &peer.to_string()] {
+            assert!(!diagnostics_text.contains(private));
+        }
         client.resize(91, 29).unwrap();
         let resized = client.observe().unwrap();
         assert_eq!((resized.observation.columns, resized.observation.rows), (91, 29));

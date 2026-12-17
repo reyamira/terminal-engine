@@ -1,8 +1,8 @@
 //! Shared Kitty image rules and cached viewport layers.
-use super::{RenderOptions, Source, ime::ImeState, search::SearchHighlights};
+use super::{RenderOptions, Source, SourceIdentity, ime::ImeState, search::SearchHighlights};
 #[cfg(test)]
 use crate::Frame;
-use crate::{Error, ErrorKind, FrameIdentity, ImagePlacement, ImageResource, Result};
+use crate::{Error, ErrorKind, ImagePlacement, ImageResource, Result};
 use tiny_skia::{Color, Pixmap};
 
 mod composition;
@@ -131,7 +131,7 @@ impl Rect {
 pub(crate) struct Layers {
     pub under: Option<Pixmap>,
     pub over: Option<Pixmap>,
-    binding: Option<FrameIdentity>,
+    binding: Option<SourceIdentity>,
     revision: Option<u64>,
     cell_size: (u32, u32),
     size: (u32, u32),
@@ -178,7 +178,7 @@ impl Layers {
         search: &SearchHighlights,
         ime: &ImeState,
     ) -> Result<bool> {
-        let binding = source.identity();
+        let binding = source.cache_identity();
         let has_resources = !matches!(source, Source::Frame(_));
         let frame = source.frame()?;
         // Enforce the output budget, including padding, before allocating either layer.
@@ -310,6 +310,13 @@ impl Layers {
 
 /// Validate borrowed source bytes before either backend reads or uploads them.
 pub(crate) fn validate_image(image: &ImageResource<'_>, options: &RenderOptions) -> Result<usize> {
+    let channels = validate_pixels(image, options.max_pixels)?;
+    options.check_bytes(0, image.pixels.len())?;
+    Ok(channels)
+}
+
+/// Shared decoded-pixel validation for capture, CPU sampling, and GPU upload.
+pub(crate) fn validate_pixels(image: &ImageResource<'_>, max_pixels: u64) -> Result<usize> {
     let channels = match image.format {
         "rgb" => 3,
         "rgba" => 4,
@@ -324,7 +331,7 @@ pub(crate) fn validate_image(image: &ImageResource<'_>, options: &RenderOptions)
     if image.width == 0 || image.height == 0 {
         return Err(Error::data("terminal image dimensions must be nonzero"));
     }
-    if pixels > options.max_pixels {
+    if pixels > max_pixels {
         return Err(Error::new(
             ErrorKind::LimitExceeded,
             "terminal image exceeds pixel limit",
@@ -337,7 +344,6 @@ pub(crate) fn validate_image(image: &ImageResource<'_>, options: &RenderOptions)
     {
         return Err(Error::data("invalid terminal image pixel length"));
     }
-    options.check_bytes(0, image.pixels.len())?;
     Ok(channels)
 }
 

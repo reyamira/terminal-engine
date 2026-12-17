@@ -2,7 +2,7 @@ use super::{Result, invalid};
 use crate::render_core::{RenderOptions, SharedText, TextResources};
 use glyphon::{Cache, TextAtlas};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     rc::{Rc, Weak},
     sync::{Arc, Mutex, OnceLock},
@@ -29,6 +29,7 @@ pub(super) struct Resources {
     pub presentation: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     pub loss: DeviceLossNotifier,
     pub active_batch: Option<u64>,
+    pub managed_allocations: Vec<Weak<Cell<super::managed::Allocation>>>,
     next_batch: u64,
 }
 
@@ -36,6 +37,7 @@ pub(super) struct TextGroup {
     pub text: SharedText,
     pub atlas: TextAtlas,
     prepared_batch: Option<u64>,
+    pub cache_trimmed: bool,
 }
 
 fn same_text_options(a: &RenderOptions, b: &RenderOptions) -> bool {
@@ -46,12 +48,12 @@ fn same_text_options(a: &RenderOptions, b: &RenderOptions) -> bool {
         && a.cell_height == b.cell_height
         && a.baseline == b.baseline
         && a.load_system_fonts == b.load_system_fonts
-        && a.max_pixels == b.max_pixels
         && a.max_svg_bytes == b.max_svg_bytes
 }
 
 impl Resources {
     pub fn prepare_atlas(&self, group: &mut TextGroup) {
+        group.cache_trimmed = false;
         if self.active_batch.is_none() || group.prepared_batch != self.active_batch {
             group.atlas.trim();
             group.prepared_batch = self.active_batch;
@@ -74,15 +76,22 @@ impl Resources {
     }
 
     pub fn text_group(&mut self, options: &RenderOptions) -> Result<Rc<RefCell<TextGroup>>> {
-        self.text_groups
-            .retain(|(_, _, group)| group.strong_count() != 0);
-        // Compare the actual bytes, not paths or metadata. Replacing a file at
-        // the same path must never return glyphs from its previous contents.
-        let fonts: Vec<Arc<Vec<u8>>> = options
+        let fonts = options
             .font_files
             .iter()
             .map(|path| std::fs::read(path).map(Arc::new))
             .collect::<std::io::Result<_>>()?;
+        self.text_group_with_fonts(options, fonts)
+    }
+
+    pub fn text_group_with_fonts(
+        &mut self,
+        options: &RenderOptions,
+        fonts: Vec<Arc<Vec<u8>>>,
+    ) -> Result<Rc<RefCell<TextGroup>>> {
+        self.text_groups
+            .retain(|(_, _, group)| group.strong_count() != 0);
+        // Compare bytes, not paths: recovery also uses the original loaded bytes.
         if let Some(group) = self
             .text_groups
             .iter()
@@ -97,6 +106,7 @@ impl Resources {
                 fonts.clone(),
             )?)),
             prepared_batch: None,
+            cache_trimmed: true,
             atlas: TextAtlas::with_color_mode(
                 &self.device,
                 &self.queue,
@@ -216,6 +226,7 @@ impl GpuResources {
             native_images: super::images::ImageResources::new(device),
             presentation: HashMap::new(),
             loss: DeviceLossNotifier::default(),
+            managed_allocations: Vec::new(),
             active_batch: None,
             next_batch: 0,
         })))
@@ -356,6 +367,16 @@ pub(super) fn validate_texture(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn text_pool_shares_output_limits_but_not_cache_limits() {
+        let options = RenderOptions::default();
+        let mut other = options.clone();
+        other.max_pixels = options.max_pixels.saturating_add(1);
+        assert!(same_text_options(&options, &other));
+        other.max_svg_bytes = options.max_svg_bytes.saturating_add(1);
+        assert!(!same_text_options(&options, &other));
+    }
 
     #[test]
     fn loss_notification_wakes_once_and_late_registration_observes_loss() {

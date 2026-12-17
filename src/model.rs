@@ -18,6 +18,6 @@ pub use input::{
 pub use search::{CellPosition, SearchMatch, SearchResult};
 pub use session::{
     DEFAULT_IMAGE_STORAGE_LIMIT, EventBatch, ReplyPolicy, SemanticCapture, SessionEvent, SessionId,
-    SessionInfo, SessionMode, SessionOptions, TerminalIdentity,
+    SessionInfo, SessionOptions, TerminalIdentity,
 };
 pub use theme::{CursorDefaultStyle, CursorDefaults, Theme, ThemeReport};

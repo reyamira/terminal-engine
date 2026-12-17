@@ -13,12 +13,59 @@ pub struct Intelligence {
     pub(super) state: TerminalIntelligence,
     commands: CommandHistory,
     signals: super::history::SignalHistory,
+    timeline: super::timeline::SemanticTimeline,
+    application: Option<super::InteractiveApplicationState>,
     // At most one report per live ancestor, bounded by the context depth.
     suspended_agents: Vec<super::AgentMetadata>,
     pub(super) program_contexts: Vec<Option<String>>,
 }
 
 impl Intelligence {
+    /// Borrow session-lifetime protocol evidence without allocating a snapshot.
+    pub fn capabilities(&self) -> &super::SignalCapabilities {
+        &self.state.capabilities
+    }
+
+    /// Opt in to bounded semantic retention. Zero disables and releases stored data.
+    /// Increasing capacity does not recover previously omitted observations.
+    pub fn set_semantic_timeline_capacity(&mut self, capacity: usize) {
+        self.timeline.set_capacity(capacity);
+        if self.timeline.capacity() == 0 {
+            self.application = None;
+        }
+    }
+
+    pub fn semantic_timeline_capacity(&self) -> usize {
+        self.timeline.capacity()
+    }
+
+    pub fn semantic_timeline(&self, after: u64) -> super::SemanticTimelineBatch {
+        self.timeline.after(after)
+    }
+
+    /// Record explicit VT modes only. This does not infer what application is running.
+    pub fn observe_application_state(&mut self, application: super::InteractiveApplicationState) {
+        if self.timeline.capacity() != 0 && self.application != Some(application) {
+            self.application = Some(application);
+            self.timeline.host(
+                IntelligenceSource::TerminalModes,
+                super::SemanticEvent::InteractiveApplication(application),
+                &self.state,
+            );
+        }
+    }
+
+    /// Supply host lifecycle evidence when capture starts, not a child process claim.
+    pub fn observe_process_state(&mut self, mode: crate::SessionMode, exit_code: Option<i32>) {
+        if self.timeline.capacity() != 0 {
+            self.timeline.host(
+                IntelligenceSource::Process,
+                super::SemanticEvent::Process { mode, exit_code },
+                &self.state,
+            );
+        }
+    }
+
     /// Monotonic signal revision, independent of output bytes and frame revisions.
     pub fn revision(&self) -> u64 {
         self.state.revision
@@ -178,6 +225,11 @@ impl Intelligence {
         if changed || observed {
             self.state.revision = self.state.revision.saturating_add(1);
             self.signals.push(event, &self.state, context_exit_reported);
+            self.timeline.observe(
+                self.signals.latest().expect("observed signal"),
+                &self.state,
+                &self.commands,
+            );
         }
         changed || observed
     }

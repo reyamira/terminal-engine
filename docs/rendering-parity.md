@@ -18,7 +18,7 @@ The source audit made no production changes. The acceptance section below record
 
 ## Decision summary
 
-Portable WGPU supports retained textures, shaped text, selections, native search overlays, plain composition, caller-driven cursor timing, synchronized-output holds, and appearance controls. [P1–P6, P16–P20]
+Portable WGPU supports retained textures, shaped text, selections, native search overlays, styled composition, caller-driven cursor timing, synchronized-output holds, and appearance controls. [P1–P6, P16–P20]
 
 Host background images and trusted WGSL postprocessing also have source implementations. Neither API promises Ghostty configuration-file or shader-source compatibility. [P21, P22]
 
@@ -30,8 +30,8 @@ Batch, damage, managed visibility, and resource accounting complement these disp
 
 | Priority | Finding | Required migration result |
 | --- | --- | --- |
-| P0 gate | Plain preedit and `ime_rect()` now exist. | Check clipping, wide cells, zero-width input, cancellation, and host candidate-window placement. [P16] |
-| P0 gate | Live session/view search overlays now exist. Detached frames still carry no native search state. | Check ordinary/active matches, selection precedence, screen changes, and observer isolation. [P17] |
+| P0 gate | Plain preedit and CPU/WGPU `ImeComposition` expose a candidate anchor. | Check clipping, grapheme boundaries, cancellation, and host candidate placement. [P16] |
+| P0 gate | Sessions, views and `RenderableFrame` support search overlays. | Check active matches, selection precedence, screen changes and observer isolation. [P17] |
 | P0 gate | Cursor deadlines and mode-2026 holds now exist. | Check timeout release, activity resets, hidden-source service, and first-frame behavior without stopping input. [P18, P19] |
 | P1 gate | `Appearance` exposes opacity, contrast, faint alpha, and cell-relative highlight colors. | Check transparent output, explicit backgrounds, decorations, and fallback normalization. [P20] |
 | P1 | Font engines, decoration geometry, and selection defaults still differ. | Review matched-font fixtures and approve each required difference. [P2, P4, P20] |
@@ -39,14 +39,14 @@ Batch, damage, managed visibility, and resource accounting complement these disp
 | P1 | Device-loss reporting requires callback installation or forwarding. | Reject stale resources; restore content and reapply host renderer controls on a fresh device. [P4, P10] |
 | P1 gate | WGSL effects and host background images now exist. | Keep inputs trusted; check effect chains, alpha, full damage, and background ordering. [P21, P22] |
 | P1 gate | WGPU backend availability does not prove engine portability. | Run the real hardware smoke on every supported OS/backend/toolchain. [V2] |
-| P2 | Rich composition and Ghostty shader-source compatibility remain absent. | Define the supported contract instead of promising full upstream application parity. [P4, P16, P22, U1] |
+| P2 | Native preedit remains plain. Portable shaders use WGSL, not Ghostty shader source. | Check host translation instead of assuming upstream application parity. [P4, P16, P22, U1] |
 
 ## Public API and embedding
 
 | Capability | Native engine | Portable engine | Status and evidence |
 | --- | --- | --- | --- |
 | Device ownership | Owned surfaceless EGL, or unsafe borrowed EGL/share group | Caller supplies WGPU device and queue; no adapter/device creation | Implemented; distinct embedding contracts. [N2, N5, P1, P4] |
-| Source types | Native terminal/render state; `Session` and `View` adapters | `Source::{Session, View, Frame}` | Implemented; detached `Frame` cannot supply image pixels. [N2, N4, P5] |
+| Source types | Native terminal/render state; `Session` and `View` adapters | `Source::{Session, View, Frame, Captured}` | Ordinary `Frame` excludes pixels and search. Opt into `RenderableFrame::capture` with bounded capture options for detached rendering. [N2, N4, P5] |
 | Native output | Exclusive `GpuFrame` lease; GL texture identity | Retained WGPU texture through `native_texture()` | Implemented; not interchangeable handles. [N5, P1] |
 | Policy API | `render_texture()` returns `Option<Texture>` | `render_portable_texture()` returns the retained texture | Partial API equivalence; native unchanged/held output can return `None`. [P10] |
 | External output | Explicit EGL host and default framebuffer presentation | `set_target()` and `use_internal_target()` | Implemented; portable output requires exact-size RGBA8 Unorm and required usages. [N5, P1] |
@@ -95,7 +95,7 @@ These are separate contracts. Opaque fixtures cannot prove transparent compositi
 | Underline color, strike, overline | Implemented alpha/contrast controls; exact parity unverified | Portable resolves explicit underline colors, faint alpha, and contrast. Font metrics and rasterization still differ. [P2, P20, U1] |
 | Selection range and text extraction | Implemented, shared | Native gestures and terminal selections remain independent of renderer choice. [P14] |
 | Selection paint | Implemented configurable colors; defaults remain partial | `Appearance` supports RGB and cell-relative colors. Unset portable selection colors retain `RenderOptions` defaults, unlike native theme-derived defaults. [P2, P20, N2, U1] |
-| Search and selected-match paint | Implemented for sessions/views; absent for detached frames | Portable reads native search state, clips viewport ranges, includes wide tails, and dirties old/new highlight rows. Selection takes precedence. [P17, P20] |
+| Search and selected-match paint | Implemented for sessions, views and explicit captures | Portable clips viewport ranges, includes wide tails, and dirties old/new highlights. Selection takes precedence. Detached captures own their search state. [P17, P20] |
 | Cursor block/bar/underline/hollow | Implemented sprite geometry and color controls; exact pixels unverified | Portable uses terminal sprites plus `cursor_color`/`cursor_text_color`; fonts and rasterization still differ. [P19, P4, U2] |
 | Cursor blink and activity reset | Implemented controller; lifecycle parity unverified | Portable exposes 600 ms phases, `next_deadline()`, and `reset_cursor_blink()`. Live sources use native activity counters; detached frames use revision. [P19, P5, N2] |
 | Unfocused cursor | Implemented portable control | `set_focused()` selects a hollow cursor; manager forwards visible focus state. This native EGL bridge still exposes no renderer focus setter. [P9, P19, N2, U2] |
@@ -103,7 +103,7 @@ These are separate contracts. Opaque fixtures cannot prove transparent compositi
 | SGR text blink | Unverified | The frame preserves a cell blink flag, but the portable scene has no blink phase. Do not infer native support from the flag. [P2, P3] |
 | Synchronized output, mode 2026 | Implemented hold/reset mechanism; initial output differs | Portable retains prior pixels or initializes a background-only first target. Native can return no frame. Live mode resets after one second; detached frames cannot change. [P18, P1, N2] |
 | Plain composition/preedit | Implemented paint and anchor mechanism | Portable creates underlined width-aware overlay cells, clips the visible suffix, and exposes the last captured padded `ImeRect`. No PTY writes occur. [P16] |
-| Rich composition caret/selection | Missing in both renderer APIs | Plain composition skips zero-width codepoints and has no internal caret or selection. OS candidate UI remains host-owned. [N2, P16] |
+| Rich composition caret/selection | CPU and WGPU; not native EGL | `set_composition` takes single-line text, ordered attribute ranges, optional selection and caret. Use UTF-8 byte offsets at grapheme boundaries. The host converts platform offsets and owns candidate UI. [N2, P16] |
 | Composition commit/cancel | Implemented, shared | Keyboard commit, `commit_text`, send, paste, Escape, and focus loss use session input rules. Rendering must not duplicate these writes. [P14] |
 | Physical keys and keyboard protocols | Implemented, shared | Native encoder receives actions, modifiers, consumed modifiers, unshifted codepoint, UTF-8, and composing state. [P14] |
 | Mouse, focus reports, bracketed paste | Implemented, shared | Session encoders derive active terminal protocols. Host maps physical coordinates and chooses pointer reports versus selection. [P14] |
@@ -137,7 +137,7 @@ Upstream renderer support does not imply engine API support. The native bridge c
 | Background alpha and explicit-cell alpha policy | `GpuAppearance` | `RenderOptions.appearance` | Implemented controls; highlights/inverse stay opaque. Raw versus normalized alpha remains an explicit consumer contract. [N2, P20] |
 | Cursor alpha | `GpuAppearance` | `Appearance.cursor_opacity` | Implemented controls; portable unfocused cursor stays opaque. [N2, P19, P20] |
 | Minimum text contrast | `GpuAppearance`, native text shader | `Appearance.minimum_contrast` | Implemented portable color/alpha adjustment; native pixel equivalence unverified. [N2, U3, P20] |
-| Selection and search cell-relative colors | `GpuColor` | `CellColor` and `Appearance` highlight fields | Implemented controls; portable selection defaults and detached search limitations still differ. [N2, P17, P20] |
+| Selection and search cell-relative colors | `GpuColor` | `CellColor` and `Appearance` highlight fields | Implemented controls; portable selection defaults still differ. [N2, P17, P20] |
 | Transfer-correct RGBA/BGRA/sRGB presentation | Native texture color/origin contract | Built-in WGSL presentation conversion | Implemented paths; profile-specific validation required, including premultiplied transparent output. [N5, P8] |
 | User shader chains and Shadertoy uniforms | Not exposed | Trusted `PostprocessShader`, async `set_postprocess_shaders()` | Implemented WGSL function-chain contract, not Ghostty GLSL/Shadertoy compatibility. Uniforms expose resolution, host time, and frame. [P22, U1] |
 | Shader animation and focus policy | Not exposed | `set_postprocess_time()`; host schedules renders | Partial upstream equivalence; no internal effect timer or automatic focus-animation policy. Active effects repaint the full scene. [P22] |
@@ -162,7 +162,7 @@ Upstream renderer support does not imply engine API support. The native bridge c
 | Allocation accounting and trimming | `GpuMemoryUsage` reports texture/buffer payloads, cache estimates, and external targets separately. Renderer/pool `trim_caches()` preserves output and invalidates future scene state. [P15] | Sum shared usage once and local usage per renderer. `total_bytes()` excludes external textures, font databases, pipelines, bind groups, and driver/allocator overhead. |
 | Multi-view GPU work | `GpuBatch` retains atlas pins until one submission; a failed batch cannot submit. [P7] | Verify many distinct glyph sets, mixed formats, aborted batches, and resource-pool rejection. |
 | Presentation damage | Row-based damage and committed persistent-target baselines avoid unchanged presentation pixels. [P8] | Verify accumulated changes, discarded receipts, target replacement, and correct full fallback. |
-| Inactive retention | Manager lazily allocates renderers and evicts least-recently-used inactive entries under accounted pressure. Visible views stay resident. [P9] | Treat excess pressure as reported state, not a hard VRAM cap. Confirm full repaint on restore. |
+| Inactive retention | Managers sharing `GpuResources` account for each other's managed allocations. Each manager can reclaim its own inactive views. Visible views stay resident. [P9] | Call `reclaim()` on each owner under pressure. `evict_inactive()` frees inactive allocations explicitly. Unmanaged views and driver costs are not covered by a hard VRAM cap. |
 | GPU-only claim | Render/present APIs do not read GPU pixels. Kitty placements now compose on the GPU; font rasterization, RGB expansion, and host background painting still use the CPU. [P1, P4, P21, P23] | Report CPU work, resource uploads, destination copies, effect passes, submission time, and GPU completion separately. No speed result follows from this source change. |
 | Allocation hints | Recommended WGPU descriptor selects `MemoryHints::MemoryUsage`. [P4] | It cannot change an existing device allocator or guarantee lower residency on every backend. |
 | Transport pressure | Native and Vulkan export pools return no slot rather than queueing unlimited frames. [N6, X1] | Retain the latest revision retry state; wait for consumer completion before storage reuse. |

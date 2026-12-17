@@ -3,13 +3,13 @@ use opcon::{
     Surface,
     clap::{Cli, Invocation},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 #[cfg(feature = "mcp")]
 use terminal_engine_operations::mcp::Server;
 use terminal_engine_operations::{
     Client, Permissions,
     contract::{Failure, TerminalContract},
+    projection::{self, ProjectedCall},
 };
 #[cfg(all(feature = "persistent", unix))]
 use terminal_engine_operations::{local_socket, persistent};
@@ -23,6 +23,8 @@ enum Target {
     Local(Client),
     #[cfg(all(feature = "persistent", unix))]
     Remote(local_socket::Remote),
+    #[cfg(feature = "remote")]
+    Network(terminal_engine_operations::remote::RemoteOperations),
 }
 
 impl Target {
@@ -31,6 +33,8 @@ impl Target {
             Self::Local(_) => false,
             #[cfg(all(feature = "persistent", unix))]
             Self::Remote(_) => true,
+            #[cfg(feature = "remote")]
+            Self::Network(_) => false,
         }
     }
 
@@ -38,16 +42,23 @@ impl Target {
         &mut self,
         tool: &str,
         arguments: Value,
+        pin: Option<&Value>,
         cancellation: CancellationToken,
     ) -> Result<Value, Failure> {
         match self {
             Self::Local(client) => {
                 client
-                    .call(Surface::Cli, tool, arguments, cancellation)
+                    .call_pinned(Surface::Cli, tool, arguments, pin, cancellation)
                     .await
             }
             #[cfg(all(feature = "persistent", unix))]
-            Self::Remote(remote) => remote.call_cancellable(tool, arguments, cancellation).await,
+            Self::Remote(remote) => remote.call_pinned(tool, arguments, pin, cancellation).await,
+            #[cfg(feature = "remote")]
+            Self::Network(remote) => {
+                remote
+                    .call_pinned(Surface::Cli, tool, arguments, pin, cancellation)
+                    .await
+            }
         }
     }
 }
@@ -82,15 +93,26 @@ fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli
         .arg(Arg::new("allow").long("allow").global(true).action(ArgAction::Append)
             .value_parser(allowed)
             .help("Grant one control operation; repeat to grant more"))
+        .arg(Arg::new("contract-pin").long("contract-pin").global(true).value_name("JSON")
+            .help("Require this identity or manifest before any operation changes state"))
         .subcommand_required(true)
         .subcommands(cli.commands())
         .subcommand(Command::new("batch").about("Run CLI-projected JSON-line calls in one session owner"))
         .subcommand(Command::new("repl").about("Run generated CLI commands, one shell-quoted line at a time; quit exits"))
         .subcommand(Command::new("schema").about("Print independent projected tool definitions")
-            .arg(Arg::new("surface").long("surface").value_parser(surfaces).default_value("mcp")));
+            .arg(Arg::new("surface").long("surface").value_parser(surfaces.clone()).default_value("mcp")))
+        .subcommand(Command::new("manifest").about("Print a surface manifest and fingerprint")
+            .arg(Arg::new("surface").long("surface").value_parser(surfaces.clone()).default_value("mcp")));
     #[cfg(feature = "mcp")]
-    let command =
-        command.subcommand(Command::new("mcp").about("Serve MCP JSON-RPC over stdin/stdout"));
+    let command = command.subcommand(
+        Command::new("mcp")
+            .about("Serve MCP JSON-RPC over stdin/stdout")
+            .arg(
+                Arg::new("require-contract-pin")
+                    .long("require-contract-pin")
+                    .action(ArgAction::SetTrue),
+            ),
+    );
     #[cfg(all(feature = "persistent", unix))]
     let command = command
         .after_help("serve keeps sessions after clients disconnect. Use serve --socket /absolute/private-dir/host.sock.\nUse connect --socket PATH batch or repl. Spawn attaches but does not claim input.\nClaim input before changing the session or document capture. EOF does not end hosted sessions.\nDocument commands require --allow document. Starting capture also requires explicit consent and retention limits.\nCapture continues until document_stop, document_clear, or termination. Use schema --surface socket for socket definitions.")
@@ -112,7 +134,7 @@ fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli
             .arg(
                 Arg::new("surface")
                     .long("surface")
-                    .value_parser(["cli", "mcp", "rust"])
+                    .value_parser(surfaces)
                     .default_value("mcp"),
             ),
     );
@@ -172,12 +194,14 @@ fn output(result: Result<Value, Failure>) {
     println!("{value}");
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BatchCall {
-    tool: String,
-    #[serde(default = "empty_arguments")]
-    arguments: Value,
+fn contract_pin(matches: &clap::ArgMatches) -> Result<Option<Value>, Failure> {
+    matches
+        .get_one::<String>("contract-pin")
+        .map(|pin| {
+            serde_json::from_str(pin)
+                .map_err(|_| Failure::from(opcon::ContractError::contract_mismatch()))
+        })
+        .transpose()
 }
 fn empty_arguments() -> Value {
     json!({})
@@ -187,6 +211,7 @@ async fn lines(
     client: &mut Target,
     cli: &Cli,
     repl: bool,
+    pin: Option<&Value>,
     cancellation: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -204,13 +229,19 @@ async fn lines(
         if repl && matches!(line.trim(), "quit" | "exit") {
             break;
         }
-        let call: Result<(String, Value), Box<dyn std::error::Error>> = if repl {
+        let call: Result<ProjectedCall, Box<dyn std::error::Error>> = if repl {
             match shlex::split(&line) {
                 Some(arguments) => match Command::new("terminal")
                     .subcommands(cli.commands())
                     .try_get_matches_from(std::iter::once("terminal".into()).chain(arguments))
                 {
-                    Ok(matches) => invocation(cli, &matches),
+                    Ok(matches) => {
+                        invocation(cli, &matches).map(|(tool, arguments)| ProjectedCall {
+                            tool,
+                            arguments,
+                            contract: None,
+                        })
+                    }
                     Err(error) => {
                         eprint!("{error}");
                         continue;
@@ -219,14 +250,19 @@ async fn lines(
                 None => Err("Unclosed command quote.".into()),
             }
         } else {
-            serde_json::from_str::<BatchCall>(&line)
-                .map(|call| (call.tool, call.arguments))
-                .map_err(Into::into)
+            serde_json::from_str::<ProjectedCall>(&line).map_err(Into::into)
         };
         match call {
-            Ok((tool, arguments)) => {
-                output(client.call(&tool, arguments, cancellation.clone()).await)
-            }
+            Ok(call) => output(
+                client
+                    .call(
+                        &call.tool,
+                        call.arguments,
+                        call.contract.as_ref().or(pin),
+                        cancellation.clone(),
+                    )
+                    .await,
+            ),
             Err(error) => output(Err(Failure {
                 code: "invalid_input".into(),
                 message: error.to_string(),
@@ -245,9 +281,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(feature = "persistent", unix))]
     let socket_cli = {
         let registry = persistent::contract::SocketContract::try_registry()?;
+        let manifest = registry.manifest(persistent::contract::surface());
         Cli::from_metadata(
-            registry.operations(persistent::contract::surface()),
-            registry.tools(persistent::contract::surface()),
+            Value::Array(manifest.operations),
+            Value::Array(manifest.tools),
         )?
     };
     #[cfg(all(feature = "persistent", unix))]
@@ -255,17 +292,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(all(feature = "persistent", unix)))]
     let matches = command(&cli).get_matches();
     let (mode, options) = matches.subcommand().expect("required subcommand");
-    if mode == "schema" {
-        #[cfg(all(feature = "persistent", unix))]
-        if options.get_one::<String>("surface").map(String::as_str) == Some("socket") {
-            println!(
-                "{}",
-                persistent::contract::SocketContract::registry()
-                    .tools(persistent::contract::surface())
-            );
-            return Ok(());
+    if matches!(mode, "schema" | "manifest") {
+        let manifest = projection::manifest(surface(options))?;
+        if mode == "manifest" {
+            println!("{}", serde_json::to_string(&manifest)?);
+        } else {
+            // Preserve the existing schema command's array output.
+            println!("{}", Value::Array(manifest.tools));
         }
-        println!("{}", TerminalContract::registry().tools(surface(options)));
         return Ok(());
     }
     #[cfg(feature = "typescript")]
@@ -276,11 +310,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    let pin = contract_pin(&matches)?;
+    if mode != "remote" {
+        let selected = if mode == "mcp" {
+            Surface::Mcp
+        } else {
+            Surface::Cli
+        };
+        #[cfg(all(feature = "persistent", unix))]
+        let selected = if matches!(mode, "connect" | "serve") {
+            persistent::contract::surface()
+        } else {
+            selected
+        };
+        projection::verify_pin(projection::registry(&selected)?, selected, pin.as_ref())?;
+    }
     #[cfg(feature = "mcp")]
     if mode == "mcp" {
-        return Server::new(Client::new(permissions(&matches)?)?)?
-            .serve_stdio()
-            .await;
+        let server = Server::new(Client::new(permissions(&matches)?)?)?;
+        let server = if options.get_flag("require-contract-pin") {
+            server.require_contract_pin()
+        } else {
+            server
+        };
+        return server.serve_stdio().await;
     }
     let cancellation = CancellationToken::new();
     let stop = cancellation.clone();
@@ -335,7 +388,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(not(all(feature = "persistent", unix)))]
         let cli = &cli;
         let result = if matches!(mode, "batch" | "repl") {
-            lines(&mut target, cli, mode == "repl", cancellation.clone()).await
+            lines(
+                &mut target,
+                cli,
+                mode == "repl",
+                pin.as_ref(),
+                cancellation.clone(),
+            )
+            .await
         } else {
             let parent = if matches.subcommand_name() == Some("connect") {
                 matches
@@ -345,7 +405,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &matches
             };
             let (tool, arguments) = invocation(cli, parent)?;
-            let result = target.call(&tool, arguments, cancellation.clone()).await;
+            let result = target
+                .call(&tool, arguments, pin.as_ref(), cancellation.clone())
+                .await;
             let failed = result.is_err();
             output(result);
             if failed {
@@ -356,7 +418,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         if target.is_remote() && !cancellation.is_cancelled() {
             target
-                .call("detach", empty_arguments(), cancellation)
+                .call("detach", empty_arguments(), pin.as_ref(), cancellation)
                 .await?;
         }
         result

@@ -19,6 +19,15 @@ use terminal_engine::{
 
 pub(super) enum Request {
     Send(Vec<u8>, Option<RevisionGuard>, Reply<Arc<InputReceipt>>),
+    Key(
+        terminal_engine::KeyInput,
+        Option<RevisionGuard>,
+        Reply<Arc<InputReceipt>>,
+    ),
+    Read(String, String, Reply<String>),
+    Diagnostics(Reply<serde_json::Value>),
+    TimelineCapacity(u32, Reply<u32>),
+    Timeline(u64, Reply<String>),
     Paste(Vec<u8>, Option<RevisionGuard>, Reply<()>),
     Focus(bool, Reply<()>),
     Delivery(
@@ -244,6 +253,63 @@ impl Handler for BindingOwner {
         let id = *id;
         match request {
             Request::Local(request) => local.request(scheduler, id, request),
+            Request::Key(event, guard, reply) => {
+                let action = |session: &mut terminal_engine::Session| {
+                    session
+                        .keyboard_with_receipt(event, usize::MAX)
+                        .map(|receipt| {
+                            receipt.expect("owned local transport always returns an input receipt")
+                        })
+                };
+                let result = if let Some(guard) = guard {
+                    automation::conditional_action(scheduler, id, guard, action).map_err(wait_error)
+                } else {
+                    scheduler
+                        .with_session(id, action)
+                        .ok_or(BindingError::Closed)
+                        .and_then(|(_, result)| result.map_err(engine))
+                };
+                let _ = reply.send(result.map(|native| Arc::new(InputReceipt { native })));
+            }
+            Request::Read(scope, format, reply) => {
+                let result = scheduler
+                    .session(id)
+                    .ok_or(BindingError::Closed)
+                    .and_then(|session| session.read(&scope, &format).map_err(engine));
+                let _ = reply.send(result);
+            }
+            Request::Diagnostics(reply) => {
+                let result = scheduler.session(id).ok_or(BindingError::Closed)
+                    .and_then(|session| {
+                        Ok(serde_json::json!({
+                            "scope": "local_session",
+                            "session": serde_json::to_value(session.diagnostics()).map_err(internal)?,
+                            "wait_active": pending.is_some(),
+                        }))
+                    });
+                let _ = reply.send(result);
+            }
+            Request::TimelineCapacity(capacity, reply) => {
+                let result = scheduler
+                    .with_session(id, |session| {
+                        session.set_semantic_timeline_capacity(capacity as usize);
+                        session.semantic_timeline_capacity() as u32
+                    })
+                    .ok_or(BindingError::Closed)
+                    .map(|(_, capacity)| capacity);
+                let _ = reply.send(result);
+            }
+            Request::Timeline(after, reply) => {
+                let result =
+                    scheduler
+                        .session(id)
+                        .ok_or(BindingError::Closed)
+                        .and_then(|session| {
+                            serde_json::to_string(&session.semantic_timeline(after))
+                                .map_err(internal)
+                        });
+                let _ = reply.send(result);
+            }
             Request::Send(bytes, guard, reply) => {
                 let result = if let Some(guard) = guard {
                     automation::conditional_action(scheduler, id, guard, |session| {

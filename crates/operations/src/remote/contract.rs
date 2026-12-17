@@ -90,6 +90,9 @@ pub trait Remote {
     /// Read this client's public endpoint identity. Does not expose its secret key.
     #[operation(exposures = exposures)]
     fn identity(request: Empty) -> Result<Value, Failure>;
+    /// Read redacted connection health without changing remote state.
+    #[operation(exposures = exposures)]
+    fn diagnostics(request: Empty) -> Result<Value, Failure>;
     /// List sessions on the explicitly authorized remote host.
     #[operation(exposures = exposures)]
     fn list(request: Empty) -> Result<Value, Failure>;
@@ -123,4 +126,13 @@ pub trait Remote {
     /// Read a persisted checkpoint. Requires explicit checkpoint and remote history permission.
     #[operation(exposures = exposures)]
     fn checkpoint(request: Empty) -> Result<Value, Failure>;
+}
+
+impl RemoteContract {
+    #[cfg(feature = "mcp")]
+    pub(crate) fn decode_projected(
+        prepared: opcon::PreparedCall,
+    ) -> Result<RemoteRequest, opcon::ContractError> {
+        Self::decode_validated(prepared)
+    }
 }

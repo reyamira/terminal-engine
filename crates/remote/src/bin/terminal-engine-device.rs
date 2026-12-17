@@ -5,13 +5,13 @@ use std::{
     path::Path,
 };
 use terminal_engine_remote::{
-    EndpointAddr,
-    device::{self, Config, Control, Device, DeviceClient, registry},
+    EndpointAddr, Replica, Request,
+    device::{self, Config, Control, Device, DeviceClient, Guest, registry},
     generate_key, read_key,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "terminal-engine-device init DIR | serve DIR [CONFIG.json] | panel DIR | control DIR\n  app-key KEY | app CONTROL.json KEY | backup DIR BACKUP | rotate DIR BACKUP | recover DIR BACKUP\n  relay CONFIG.json (requires --features relay-server)\ncontrol and app read one JSON command per line on stdin";
+const USAGE: &str = "terminal-engine-device init DIR | serve DIR [CONFIG.json] | panel DIR | control DIR\n  app-key KEY | app CONTROL.json KEY | backup DIR BACKUP | rotate DIR BACKUP | recover DIR BACKUP\n  guest [RELAYS.json] (first stdin line: share ticket; then screen, watch, request-control, reconnect, claim, release, or Request JSON)\n  relay CONFIG.json (requires --features relay-server)\ncontrol and app read one JSON command per line on stdin";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -42,6 +42,8 @@ async fn main() -> Result<()> {
         #[cfg(feature = "relay-server")]
         ["relay", path] => device::relay::run(Path::new(path)).await?,
         ["app", address, key] => commands(Path::new(address), Path::new(key)).await?,
+        ["guest"] => guest(Vec::new()).await?,
+        ["guest", relays] => guest(serde_json::from_slice(&fs::read(relays)?)?).await?,
         ["control", dir] => {
             commands(
                 &Path::new(dir).join("control.json"),
@@ -83,4 +85,61 @@ async fn commands(address: &Path, key: &Path) -> Result<()> {
     }
     client.close().await;
     Ok(())
+}
+
+async fn guest(relays: Vec<terminal_engine_remote::RelayUrl>) -> Result<()> {
+    let mut lines = io::stdin().lock().lines();
+    let ticket = lines
+        .next()
+        .ok_or("a share ticket is required on stdin")??;
+    let guest = Guest::join(ticket.trim(), relays).await?;
+    println!(
+        "{}",
+        serde_json::json!({"guest":guest.id(), "session":guest.session()})
+    );
+    io::stdout().flush()?;
+    let mut replica = Replica::new();
+    let result = async {
+        for line in lines {
+            let line = line?;
+            let response: Result<serde_json::Value> = async {
+                Ok(match line.trim() {
+                    "request-control" => {
+                        guest.request_control().await?;
+                        serde_json::json!({"control_requested":true})
+                    }
+                    "reconnect" => {
+                        guest.client().reconnect().await?;
+                        serde_json::json!({"reconnected":true})
+                    }
+                    "screen" | "watch" => {
+                        if line.trim() == "watch" {
+                            replica.watch(guest.client()).await?;
+                        } else {
+                            replica.sync(guest.client()).await?;
+                        }
+                        serde_json::json!({"screen":replica.observation()?.visible_text})
+                    }
+                    command => {
+                        let request = match command {
+                            "claim" => Request::Claim,
+                            "release" => Request::Release,
+                            _ => serde_json::from_str(command)?,
+                        };
+                        serde_json::to_value(guest.client().call(request).await?)?
+                    }
+                })
+            }
+            .await;
+            match response {
+                Ok(value) => println!("{value}"),
+                Err(error) => println!("{}", serde_json::json!({"error":error.to_string()})),
+            }
+            io::stdout().flush()?;
+        }
+        Ok(())
+    }
+    .await;
+    guest.close().await;
+    result
 }

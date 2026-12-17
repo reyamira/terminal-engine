@@ -7,6 +7,7 @@ impl GpuRenderer {
     /// The next source redraws the output. External targets and presentation receipts
     /// belong to the old device and are discarded. Bind a new external target after
     /// recovery. Font, cursor, search, IME, background and shader policies survive.
+    /// Previously loaded font-file bytes survive file changes or removal.
     /// Failure leaves this renderer unchanged. The host owns adapter/device selection.
     pub async fn recover(&mut self, resources: &GpuResources) -> Result<()> {
         self.resources.ensure_unbatched()?;
@@ -18,7 +19,18 @@ impl GpuRenderer {
 
     pub(super) async fn recovery_renderer(&self, resources: &GpuResources) -> Result<Self> {
         resources.ensure_unbatched()?;
-        let mut replacement = resources.renderer(self.scene.options.clone())?;
+        let fonts = self
+            .resources
+            .0
+            .borrow()
+            .text_groups
+            .iter()
+            .find(|(_, _, group)| group.as_ptr() == Rc::as_ptr(&self.text_group))
+            .expect("a live renderer retains its text group")
+            .1
+            .clone();
+        let mut replacement =
+            Self::new_with_fonts(resources, self.scene.options.clone(), Some(fonts))?;
         replacement.restore_effects_from(self).await?;
         Ok(replacement)
     }
@@ -59,8 +71,23 @@ mod tests {
     fn recovery_rebuilds_shaders_and_releases_external_target() -> Result<()> {
         let (device, queue) = super::super::tests::native_device()?;
         let resources = GpuResources::new(&device, &queue);
+        let seed = resources.renderer(RenderOptions::default())?;
+        let font = {
+            let group = seed.text_group.borrow();
+            let text = group.text.borrow();
+            let face = text.fonts.db().faces().next().unwrap();
+            text.fonts
+                .db()
+                .with_face_data(face.id, |bytes, _| bytes.to_vec())
+                .unwrap()
+        };
+        drop(seed);
+        let font_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(font_file.path(), font)?;
         let mut renderer = resources.renderer(RenderOptions {
             show_cursor: false,
+            load_system_fonts: false,
+            font_files: vec![font_file.path().to_owned()],
             ..Default::default()
         })?;
         pollster::block_on(renderer.set_postprocess_shaders(&[PostprocessShader::new(
@@ -88,6 +115,13 @@ mod tests {
             &queue,
             renderer.native_texture(),
         )?;
+        std::fs::remove_file(font_file.path())?;
+        resources
+            .device_loss_notifier()
+            .notify(wgpu::DeviceLostReason::Unknown, "test recovery");
+        let old_texture = renderer.native_texture().clone();
+        assert!(pollster::block_on(renderer.recover(&resources)).is_err());
+        assert_eq!(renderer.native_texture(), &old_texture);
         let (next_device, next_queue) = super::super::tests::native_device()?;
         let replacement = GpuResources::new(&next_device, &next_queue);
         device.destroy();

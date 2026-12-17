@@ -1,12 +1,50 @@
 use super::{GpuRenderer, GpuResources, RenderOptions, Result, invalid, wgpu};
 use crate::resources::HostMemoryPressure;
-use std::time::Instant;
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 mod presentation;
 
-/// Stable identifier within one [`ManagedRenderer`].
+/// Stable identifier. Identifiers from other managers are always rejected.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ManagedViewId(u64);
+
+impl ManagedViewId {
+    fn next() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        Self(
+            NEXT_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("managed view identifiers exhausted"),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Allocation {
+    bytes: u64,
+    views: usize,
+}
+
+impl Allocation {
+    fn others(allocations: &[std::rc::Weak<Cell<Self>>], owner: &Rc<Cell<Self>>) -> Self {
+        let mut total = Self::default();
+        for allocation in allocations {
+            if allocation.as_ptr() != Rc::as_ptr(owner)
+                && let Some(allocation) = allocation.upgrade()
+            {
+                let allocation = allocation.get();
+                total.bytes = total.bytes.saturating_add(allocation.bytes);
+                total.views = total.views.saturating_add(allocation.views);
+            }
+        }
+        total
+    }
+}
 
 /// Application visibility, independent of terminal session processing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +71,10 @@ pub struct ManagedPressure {
     pub memory_pressure: HostMemoryPressure,
     pub retained_bytes: u64,
     pub shared_bytes: u64,
+    /// Allocations retained by other managers using this resource pool.
+    /// Their owners must service memory-pressure events to reclaim them.
+    pub other_retained_bytes: u64,
+    pub other_retained_views: usize,
     pub total_bytes: u64,
     pub over_budget_bytes: u64,
     pub retained_views: usize,
@@ -43,7 +85,10 @@ pub struct ManagedPressure {
 
 impl ManagedPressure {
     fn update_totals(&mut self) {
-        self.total_bytes = self.shared_bytes.saturating_add(self.retained_bytes);
+        self.total_bytes = self
+            .shared_bytes
+            .saturating_add(self.retained_bytes)
+            .saturating_add(self.other_retained_bytes);
         self.over_budget_bytes = self.total_bytes.saturating_sub(self.budget_bytes);
     }
 }
@@ -73,13 +118,16 @@ struct Entry {
 /// Visible renderers remain resident even when they exceed the budget. Pressure
 /// reports that excess instead of repeatedly evicting an actively displayed view.
 /// The budget includes estimated CPU cache bytes, not only GPU textures/buffers.
-/// Use a dedicated resource pool for meaningful manager-wide accounting.
+/// Managers sharing a resource pool include each other's retained allocations.
+/// Each manager reclaims only its own inactive views. Service host pressure
+/// events on every manager; this type creates no polling or background work.
+/// Unmanaged renderers are not included in manager-local allocation accounting.
 pub struct ManagedRenderer {
     resources: GpuResources,
     entries: Vec<Entry>,
     budget_bytes: u64,
     memory_pressure: HostMemoryPressure,
-    next_id: u64,
+    allocation: Rc<Cell<Allocation>>,
     clock: u64,
     evictions: u64,
     trimmed_for_pressure: bool,
@@ -88,17 +136,28 @@ pub struct ManagedRenderer {
 
 impl ManagedRenderer {
     pub fn new(resources: &GpuResources, budget_bytes: u64) -> Self {
+        let allocation = Self::register_allocation(resources);
         Self {
             resources: resources.clone(),
             entries: Vec::new(),
             budget_bytes,
             memory_pressure: HostMemoryPressure::Normal,
-            next_id: 0,
+            allocation,
             clock: 0,
             evictions: 0,
             trimmed_for_pressure: false,
             batch_size: Self::DEFAULT_BATCH_SIZE,
         }
+    }
+
+    fn register_allocation(resources: &GpuResources) -> Rc<Cell<Allocation>> {
+        let allocation = Rc::new(Cell::new(Allocation::default()));
+        let mut shared = resources.0.borrow_mut();
+        shared
+            .managed_allocations
+            .retain(|allocation| allocation.strong_count() != 0);
+        shared.managed_allocations.push(Rc::downgrade(&allocation));
+        allocation
     }
 
     /// Small batches let GPU execution overlap the preparation of later views.
@@ -111,11 +170,7 @@ impl ManagedRenderer {
 
     /// Register a view without allocating a renderer or reading its session.
     pub fn insert(&mut self, options: RenderOptions, visibility: ViewVisibility) -> ManagedViewId {
-        let id = ManagedViewId(self.next_id);
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .expect("managed view identifiers exhausted");
+        let id = ManagedViewId::next();
         self.entries.push(Entry {
             id,
             options,
@@ -129,6 +184,7 @@ impl ManagedRenderer {
     pub fn remove(&mut self, id: ManagedViewId) -> bool {
         if let Ok(index) = self.entries.binary_search_by_key(&id, |entry| entry.id) {
             self.entries.remove(index);
+            self.pressure();
             true
         } else {
             false
@@ -157,6 +213,7 @@ impl ManagedRenderer {
         id: ManagedViewId,
         visibility: ViewVisibility,
     ) -> Result<ManagedPressure> {
+        self.resources.ensure_unbatched()?;
         let index = self
             .entries
             .binary_search_by_key(&id, |entry| entry.id)
@@ -187,8 +244,10 @@ impl ManagedRenderer {
 
     pub fn set_budget(&mut self, budget_bytes: u64) -> Result<ManagedPressure> {
         self.resources.ensure_unbatched()?;
-        self.budget_bytes = budget_bytes;
-        self.trimmed_for_pressure = false;
+        if self.budget_bytes != budget_bytes {
+            self.budget_bytes = budget_bytes;
+            self.trimmed_for_pressure = false;
+        }
         self.reclaim()
     }
 
@@ -202,34 +261,66 @@ impl ManagedRenderer {
             }
             self.memory_pressure = pressure;
             self.trimmed_for_pressure = false;
-            if pressure == HostMemoryPressure::Critical {
-                for entry in &mut self.entries {
-                    if !entry.visibility.is_visible() && entry.renderer.take().is_some() {
-                        self.evictions = self.evictions.saturating_add(1);
-                    }
-                }
-            }
-            if pressure != HostMemoryPressure::Normal {
-                for entry in &mut self.entries {
-                    if let Some(renderer) = &mut entry.renderer {
-                        renderer.trim_caches()?;
-                    }
-                }
-                self.resources.trim_caches()?;
-                self.trimmed_for_pressure = true;
+        }
+        self.reclaim()
+    }
+
+    /// Release inactive views immediately, independently of the byte budget.
+    /// The next visible source restores a complete renderer lazily.
+    pub fn evict_inactive(&mut self) -> Result<ManagedPressure> {
+        self.resources.ensure_unbatched()?;
+        for entry in &mut self.entries {
+            if !entry.visibility.is_visible() && entry.renderer.take().is_some() {
+                self.evictions = self.evictions.saturating_add(1);
             }
         }
         self.reclaim()
     }
 
-    fn reclaim(&mut self) -> Result<ManagedPressure> {
-        let mut pressure = self.evict_inactive(self.pressure());
-        if pressure.over_budget_bytes != 0 && !self.trimmed_for_pressure {
-            self.resources.trim_caches()?;
-            pressure = self.pressure();
-            self.trimmed_for_pressure = pressure.over_budget_bytes != 0;
+    /// Reclaim after a shared-pool or host memory-pressure event.
+    /// Cached resources reclaim before inactive output textures are evicted.
+    /// Visible output remains available even when the pool exceeds its budget.
+    pub fn reclaim(&mut self) -> Result<ManagedPressure> {
+        self.resources.ensure_unbatched()?;
+        let result = self.reclaim_inner();
+        // Publish partial changes too if a device-loss callback interrupted trim.
+        let pressure = self.pressure();
+        result.map(|()| pressure)
+    }
+
+    fn reclaim_inner(&mut self) -> Result<()> {
+        if self.memory_pressure == HostMemoryPressure::Critical {
+            for entry in &mut self.entries {
+                if !entry.visibility.is_visible() && entry.renderer.take().is_some() {
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+            }
         }
-        Ok(pressure)
+        let pressure = self.pressure();
+        let host_pressure = self.memory_pressure != HostMemoryPressure::Normal;
+        let should_trim =
+            !self.trimmed_for_pressure && (host_pressure || pressure.over_budget_bytes != 0);
+        if should_trim {
+            for entry in &mut self.entries {
+                if (host_pressure || !entry.visibility.is_visible())
+                    && let Some(renderer) = &mut entry.renderer
+                {
+                    renderer.trim_caches()?;
+                }
+            }
+            self.resources.trim_caches()?;
+        }
+        let mut pressure = self.evict_to_budget(self.pressure());
+        if pressure.over_budget_bytes != 0 && !host_pressure && should_trim {
+            for entry in &mut self.entries {
+                if let Some(renderer) = &mut entry.renderer {
+                    renderer.trim_caches()?;
+                }
+            }
+            pressure = self.pressure();
+        }
+        self.trimmed_for_pressure = host_pressure || pressure.over_budget_bytes != 0;
+        Ok(())
     }
 
     /// Replace a lost device pool. View identities and visibility stay valid.
@@ -252,6 +343,7 @@ impl ManagedRenderer {
             self.entries[index].renderer = Some(renderer);
         }
         self.resources = resources.clone();
+        self.allocation = Self::register_allocation(resources);
         self.trimmed_for_pressure = false;
         self.reclaim()?;
         Ok(())
@@ -276,11 +368,21 @@ impl ManagedRenderer {
                     .saturating_add(renderer.memory_usage().total_bytes());
             }
         }
+        self.allocation.set(Allocation {
+            bytes: pressure.retained_bytes,
+            views: pressure.retained_views,
+        });
+        let others = Allocation::others(
+            &self.resources.0.borrow().managed_allocations,
+            &self.allocation,
+        );
+        pressure.other_retained_bytes = others.bytes;
+        pressure.other_retained_views = others.views;
         pressure.update_totals();
         pressure
     }
 
-    fn evict_inactive(&mut self, mut pressure: ManagedPressure) -> ManagedPressure {
+    fn evict_to_budget(&mut self, mut pressure: ManagedPressure) -> ManagedPressure {
         if pressure.over_budget_bytes != 0 {
             let mut candidates: Vec<_> = self
                 .entries
@@ -306,9 +408,6 @@ impl ManagedRenderer {
                 pressure.update_totals();
             }
         }
-        if pressure.over_budget_bytes == 0 {
-            self.trimmed_for_pressure = false;
-        }
         pressure
     }
 }
@@ -318,6 +417,121 @@ mod tests {
     use super::super::{Readback, Source};
     use super::*;
     use crate::{Session, SessionOptions};
+
+    #[test]
+    fn shared_allocation_accounting_ignores_owner_and_released_views() {
+        let owner = Rc::new(Cell::new(Allocation {
+            bytes: 40,
+            views: 2,
+        }));
+        let other = Rc::new(Cell::new(Allocation {
+            bytes: 60,
+            views: 3,
+        }));
+        let released = Rc::new(Cell::new(Allocation {
+            bytes: 90,
+            views: 4,
+        }));
+        let allocations = [
+            Rc::downgrade(&owner),
+            Rc::downgrade(&other),
+            Rc::downgrade(&released),
+        ];
+        drop(released);
+        let total = Allocation::others(&allocations, &owner);
+        assert_eq!((total.bytes, total.views), (60, 3));
+        other.set(Allocation {
+            bytes: 20,
+            views: 1,
+        });
+        let total = Allocation::others(&allocations, &owner);
+        assert_eq!((total.bytes, total.views), (20, 1));
+        drop(other);
+        let total = Allocation::others(&allocations, &owner);
+        assert_eq!((total.bytes, total.views), (0, 0));
+    }
+
+    #[test]
+    fn shared_pressure_saturates_instead_of_wrapping_under_budget() {
+        let mut pressure = ManagedPressure {
+            budget_bytes: 100,
+            shared_bytes: u64::MAX - 10,
+            retained_bytes: 5,
+            other_retained_bytes: 20,
+            ..Default::default()
+        };
+        pressure.update_totals();
+        assert_eq!(pressure.total_bytes, u64::MAX);
+        assert_eq!(pressure.over_budget_bytes, u64::MAX - 100);
+    }
+
+    #[test]
+    fn shared_pool_accounts_independent_managers_and_rejects_foreign_handles() -> Result<()> {
+        let (device, queue) = device()?;
+        let resources = GpuResources::new(&device, &queue);
+        let mut first = ManagedRenderer::new(&resources, u64::MAX);
+        let mut second = ManagedRenderer::new(&resources, u64::MAX);
+        let options = RenderOptions {
+            show_cursor: false,
+            ..Default::default()
+        };
+        let first_id = first.insert(options.clone(), ViewVisibility::VisibleFocused);
+        let second_id = second.insert(options, ViewVisibility::VisibleFocused);
+        let mut first_session = session()?;
+        let mut second_session = session()?;
+        first_session.feed(b"first")?;
+        second_session.feed(b"second")?;
+        first.render([(first_id, Source::from(&mut first_session))])?;
+        second.render([(second_id, Source::from(&mut second_session))])?;
+        let first_pressure = first.pressure();
+        let second_pressure = second.pressure();
+        assert_eq!(
+            first_pressure.other_retained_bytes,
+            second_pressure.retained_bytes
+        );
+        assert_eq!(first_pressure.other_retained_views, 1);
+        assert_eq!(first_pressure.total_bytes, second_pressure.total_bytes);
+        assert!(first.renderer(second_id).is_none());
+        assert!(!first.remove(second_id));
+        assert!(
+            first
+                .set_visibility(second_id, ViewVisibility::Hidden)
+                .is_err()
+        );
+        assert!(
+            first
+                .render([(second_id, Source::from(&mut second_session))])
+                .is_err()
+        );
+
+        first.set_visibility(first_id, ViewVisibility::Hidden)?;
+        first.entries[0].renderer.as_mut().unwrap().trim_caches()?;
+        second.entries[0].renderer.as_mut().unwrap().trim_caches()?;
+        resources.trim_caches()?;
+        let second_bytes = second.pressure().retained_bytes;
+        let shared_bytes = resources.memory_usage().total_bytes();
+        let pressure = first.set_budget(second_bytes + shared_bytes)?;
+        assert_eq!(pressure.retained_views, 0);
+        assert_eq!(pressure.other_retained_views, 1);
+        assert_eq!(pressure.over_budget_bytes, 0);
+        assert!(second.renderer(second_id).is_some());
+
+        second.set_memory_pressure(HostMemoryPressure::Critical)?;
+        let pressure = second.set_visibility(second_id, ViewVisibility::Hidden)?;
+        assert_eq!(pressure.retained_views, 0);
+        assert_eq!(pressure.total_bytes, 0);
+        drop(second);
+        assert_eq!(first.pressure().other_retained_views, 0);
+        first.remove(first_id);
+        let replacement = first.insert(RenderOptions::default(), ViewVisibility::Hidden);
+        assert_ne!(first_id, replacement);
+        assert!(
+            first
+                .set_visibility(first_id, ViewVisibility::VisibleFocused)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn pressure_churn_bounds_retained_resources_and_recovers_device() -> Result<()> {
@@ -487,6 +701,10 @@ mod tests {
         managed.render([(ids[0], Source::from(&mut sessions[0]))])?;
         managed.set_visibility(ids[0], ViewVisibility::Hidden)?;
         managed.set_visibility(ids[1], ViewVisibility::Background)?;
+        for entry in &mut managed.entries {
+            entry.renderer.as_mut().unwrap().trim_caches()?;
+        }
+        resources.trim_caches()?;
         let before = managed.pressure();
         let oldest_bytes = managed
             .renderer(ids[1])

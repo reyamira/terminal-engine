@@ -198,10 +198,37 @@ while the host stays alive. Stopping a standalone host ends its PTYs.
 An embedded application retains its own sessions. A saved checkpoint
 restores terminal state for replay, not a running process.
 
-Use matching versions on both ends. The `0.2.0` terminal protocol negotiates
-`terminal-engine/remote/2` before attachment. It does not connect to a `0.1.3`
-terminal endpoint. The local broker and applications must also agree on
+This checkout negotiates a common protocol version and capabilities with
+new peers. It also accepts `terminal-engine/remote/2` peers with a limited
+feature set. This does not extend to 0.1.3 endpoints or make arbitrary native
+checkpoints portable. The local broker and applications must agree on
 `terminal-engine/control/2`. New readers accept version 1 parser continuations.
+
+For one fixed session, choose a `terminal_engine_remote::target::Target`:
+
+- `Target::local(Arc<Host>, access)` uses the host mailbox without a network
+  listener. Only trusted host code may assign access. Keep driving an embedded
+  scheduler and pumping its owner while requests are pending.
+- `Target::remote(network, address).await?` connects to an authenticated server.
+- `Target::device(client, host_id)` uses an approved application key. It handles
+  device-owned sessions and sessions published by other applications.
+
+```rust,ignore
+let mut terminal = target.attach(session_id).await?;
+let initial = terminal.observation()?;
+terminal.claim().await?;
+let (id, status) = terminal.send("pwd\n").await?;
+terminal.resize(120, 40).await?;
+let current = terminal.observe().await?;
+terminal.close().await?;
+```
+
+Use `target.sessions().await?` for discovery before attaching. Attachment
+loads a replica, not writer authority. `observation()` reads the local copy;
+`observe()` refreshes it first. Use `watch()` for the next change. For recovery
+across client crashes, save your own UUID before calling `input(id, bytes)`.
+`send` generates an ID and keeps the last unconfirmed ID in `diagnostics()`.
+Never infer command execution from an input acknowledgement.
 
 For the published version:
 
@@ -290,6 +317,33 @@ After an uncertain write, query `Receipt` rather than sending again. Missing
 evidence does not mean the command failed. The host retains the last 4,096
 input IDs and their receipts across all sessions. Never reuse an input ID,
 even after eviction. The receipt records PTY delivery, not child consumption.
+
+`Client::negotiated_protocol().await?` reports implementation support, not
+permissions. Legacy peers do not advertise optional blob streams. For network
+changes use `network_change()`; on platform wake use `resume()`. To replace
+the route explicitly, call `reconnect_via` with the same peer ID. Subscribe
+to `subscribe_route_health()` again after the connection ends. Path migration
+does not require a new claim. A replacement connection does.
+Iroh 1.7 tracks multiple paths and selects one for application data.
+Its default policy prefers direct paths and uses relay paths as backups.
+The engine does not stripe terminal traffic or duplicate writes across links.
+If an endpoint owner confirms a failed home relay, it can use
+`Server::withdraw_failed_relay` to trigger a fresh selection. Keep the returned
+configuration for `restore_relay`. Serialize changes to a shared endpoint.
+Advertise a replacement route only after the host registers with that relay.
+An owner can query `Host::writer(session).await?` and match the connection
+UUID against `Server::active()`. Never treat a client's cached lease as authority.
+
+For opt-in recovery, enable `delivery-store` and open a private
+`delivery::Store` outside the owner thread. Use `Host::with_delivery` and
+retain a store handle. `Store::get(peer, id)` returns evidence across host
+restarts, not a way to send more input to a dead process. Records include
+process and sharing generations, receipt status and recovery cursors, not
+raw input or checkpoint contents. Protect the file as sensitive metadata.
+The defaults retain up to 4,096 records for seven days. A pending reservation
+after a crash can mean that the PTY already received the input. Never replay it.
+For trusted local callers, `Target::local_as` uses a stable application key
+instead of a fresh identity for every attachment.
 
 Use `Client::key(id, event)` for physical keyboard events. The host encodes
 `KeyInput` against the live terminal modes. Keep `Input` for pre-encoded bytes.
@@ -393,10 +447,19 @@ Treat it as a password. Do not place it in shell arguments or logs.
 
 Use `sessions` and `share SESSION_UUID` for temporary access to one session.
 The invitation expires within five minutes. The access deadline starts at
-creation, not redemption. The host sends a plain visible screen without
-concealed cells, scrollback, command history, file access or recording exports.
+creation, not redemption. By default the host shares visible text without
+concealed cells, scrollback or exports. History sharing can expose previous
+output and recordings. Guest grants never enable file transfers.
 Secrets displayed on screen remain visible. Write access grants the shell's
 OS permissions. For untrusted writers, isolate the shell from service credentials.
+
+To join without enrollment, run `terminal-engine-device guest` and supply
+the ticket on standard input. Use a separate invitation for each observer.
+If the invitation permits control requests, enter `request-control`. The
+owner reviews `guests` and uses `approve-control ID` for handoff. The guest
+must enter `reconnect`, then `claim`. To withdraw control, use `release-control ID`.
+Use `revoke guest ID` to end access or `revoke invitation TICKET` before redemption.
+
 `active` lists inbound connections. `disconnect UUID` ends one connection;
 `revoke device ID` also prevents automatic enrollment with older invitations.
 Other devices can still redeem those invitations. After a grant expires, use
@@ -446,6 +509,30 @@ routes terminal streams back over it, without opening an application listener.
 If the connection ends or shared membership changes, publish again explicitly.
 Keep pumping embedded owners until `Publication::shutdown` finishes.
 
+#### Keep live shells independent of an application
+
+Build `terminal-engine-supervisor` with `device`. Use a separate private
+state directory and a trusted device public ID. For example, put
+`{"commands":[["/bin/sh"]],"lifetime":{"policy":"until_stopped"}}` in `config.json`.
+
+```sh
+terminal-engine-supervisor init DIR DEVICE_ID
+terminal-engine-supervisor serve DIR config.json
+```
+
+Run `serve` under a process manager separate from the UI and device service.
+Use `terminal-engine-supervisor inspect DIR` to discover live session IDs.
+For direct local attachment, configure `local_apps` with application public
+IDs and terminal-only grants. Connect with `Target::remote` to the reported
+loopback endpoint using the approved application key. Never give an app
+the supervisor's controller key.
+
+To publish, approve the supervisor's publisher ID on the device. Run
+`terminal-engine-supervisor republish DIR DEVICE_CONTROL.json SESSION_ID...`
+with the selected IDs. Repeat with the current control file after a device
+service restart. `withdraw DIR` stops publication, not the PTYs. `stop DIR`,
+supervisor exit or machine shutdown ends the processes.
+
 #### Typed application clients
 
 With `terminal-engine-remote`'s `device` feature, use `DeviceClient::new`
@@ -467,7 +554,7 @@ Keep the input ID until the result is known. After an uncertain outcome,
 call `receipt(host, session, id)` instead of repeating the input.
 For keyboard events, use `client.key(host, session, id, event)` instead of `input`.
 Use one replica per host and session. `watch` waits for changes without polling.
-For an immutable target, use `device::target::TargetClient::new` with
+For a device handle without an initial network request, use `target::TargetClient::new` with
 an `Arc<DeviceClient>`, host ID and session ID. It owns its replica.
 Claim explicitly before writing. After a cancelled or failed write, query
 the receipt and reclaim or release. `close` releases the writer without
@@ -548,6 +635,10 @@ The lab runs its own relay and drops UDP in a private network namespace.
 It checks input during the outage with and without a network-change notification.
 These checks need unprivileged user namespaces, `ip`, `nft`, `tc`, netem and devpts.
 Exit 77 means the platform cannot run the lab.
+Append `shaped` to test migration with delay, loss and a rate cap. Use
+`multi-relay` to exercise the loss of successive self-hosted relays. Neither
+test crosses a real WAN. For two authorized machines, follow the [wan_pair
+example](crates/remote/examples/wan_pair.rs). Use separate test identities.
 
 For a live read-only check, run `cargo run -p terminal-engine-remote --features tailnet --example reliability_tailnet -- --help`.
 `status` checks one LocalAPI socket without contacting peers. `listen` and
@@ -762,6 +853,9 @@ visible output even when that exceeds the budget. Check `ManagedFrame::pressure`
 for the excess. The estimate includes shared atlases, owned textures, buffers
 and selected CPU caches, not driver residency or application-owned targets.
 Use a separate pool to isolate a manager's budget.
+Managers sharing a pool count each other's managed allocations. Each manager
+can evict only its own views. Call `reclaim()` on each manager when pressure
+changes, or `evict_inactive()` to drop all of its inactive view allocations.
 
 Forward host memory notifications with `set_memory_pressure` on the scheduler
 and manager. Elevated pressure halves the budget. Critical pressure quarters
@@ -870,7 +964,14 @@ Both draw the session's preedit text without sending it to the PTY. After a
 render, use `ime_rect()` for the candidate window. Coordinates include padding
 and use physical pixels from the top left. The host owns OS text input.
 Live sessions and independent views use their own search matches. Selection
-takes precedence. Detached frames have no live search index or image storage.
+takes precedence. Plain `Frame` excludes search state and image storage.
+For detached rendering, call `RenderableFrame::capture` with `FrameCaptureOptions`.
+Use `render_captured(&capture)` on CPU or `render(&capture)` on WGPU.
+
+For styled text, call `set_composition(Some(composition))`. Convert platform
+caret, selection and style ranges to UTF-8 byte offsets at grapheme boundaries.
+Use `cancel_composition()` to hide preedit. Use `set_composition(None)` to
+resume session preedit. Native EGL still uses plain composition.
 
 Report focus with `set_focused` and visibility with `set_cursor_visible`.
 On terminal activity or `next_deadline()`, render again. DEC mode 2026 holds
@@ -1100,7 +1201,7 @@ Neither interface changes the dependencies of applications that use only
 `terminal-engine`.
 
 `terminal-engine-operations` shares `spawn`, `observe`, `send`, `wait`,
-`delivery`, `interact`, `capture`, `resize` and `terminate` across interfaces.
+`delivery`, `interact`, `capture`, `diagnostics`, `resize` and `terminate` across interfaces.
 Disable default features to embed the contracts and host execution alone.
 Select `standalone` for an asynchronous `Client` with its own owner.
 Select `cli`, `mcp`, `typescript` or `persistent` for individual adapters.
@@ -1121,6 +1222,13 @@ failure. Use `delivery` to check a receipt. A receipt identifies a session
 and admitted byte range, not permission to access the session. Do not replay
 an interaction after a partial failure.
 
+`Session::diagnostics()` reports owner work, exit and drain state, PTY worker,
+queue pressure, byte counts and protocol evidence. It excludes text, command
+arguments, paths and process names. `awaiting_activity` means the engine sees
+no pending work. It does not mean that the shell is ready for input.
+Use `Client::diagnostics().await` for the connection and `Renderer::fallback_diagnostic()`
+for renderer decisions. Treat the full renderer error as local debug information.
+
 Signal revisions count observations. Repeated program and progress reports can
 advance them without changing the displayed state.
 
@@ -1132,12 +1240,22 @@ Opcon defines the command contracts, including connection-local socket
 commands. Inspect them with `schema --surface cli`, `schema --surface mcp`
 or `schema --surface socket`. UniFFI calls the engine directly.
 
+Use `manifest --surface cli` (or `mcp` or `socket`) to obtain a projected
+contract and fingerprint. Save the trusted identity when generating your
+client. Pass it as `--contract-pin JSON` or a JSON-line `contract` field.
+Do not learn the expected identity from the server you are checking.
+For MCP, put the contract in the call metadata, outside tool arguments.
+Start `mcp --require-contract-pin` to reject missing pins as well as mismatches.
+Compatibility never substitutes for a permission or a writer claim.
+
 Grant `--allow document` separately for `document_start`, `document_history`,
 `document_search`, `document_stop` and `document_clear`. Starting capture
 requires `capture_consent: true` and explicit command and byte limits.
 On a persistent socket, claim input before changing capture. Disconnecting
 does not stop capture. History and search never appear in automatic updates.
 Generate bindings with `typescript --surface cli` or `typescript --surface mcp`.
+`verifyTerminalContract` checks a received identity or manifest. `terminalCall`
+and `terminalMcpCall` add pins without serializing operation arguments.
 Use a lossless JSON codec for 64-bit revisions. The CLI uses `executable`
 and `session`; MCP uses `program` and `id`. Exposure does not grant authority.
 
@@ -1154,6 +1272,11 @@ grant. **Granting `spawn` permits arbitrary code execution as the host user.**
 Operation permissions do not sandbox programs or isolate clients.
 
 `terminal-engine-bindings` embeds a session in a Python process through UniFFI.
+Use `diagnostics_json()` for content-free state. To opt into local semantic
+history, call `set_semantic_timeline_capacity(n)` before reading
+`semantic_timeline_json(after_revision)`. Do not log that history as diagnostics.
+For remote exports, retain the `ArtifactManifest` and verify chunks with
+`artifact_range`. An export still requires host history permission.
 Use `Condition.from_json()` with the same condition format. Python observations
 expose typed `intelligence` and revision fields. `send` returns an admission
 receipt. Check the result's `failure` field after an interaction, even if
@@ -1282,6 +1405,19 @@ The engine adapts Gizmo's terminal core and native bindings. Keep the original `
 Use one `Intelligence` per session. Map terminal callbacks to `Event` values in stream order. Read a snapshot when `apply` returns `true`, or compare `revision()` before and after a batch.
 
 `Intelligence::snapshot()` and `Session::intelligence()` both return `TerminalIntelligence`. Only the session sets `replay` and queries the foreground process. Use `Session::activity_intelligence()` to skip that query.
+
+To keep a local semantic timeline, call `session.set_semantic_timeline_capacity(256)`
+before processing output. Read `session.semantic_timeline(0)` and retain its
+cursor for subsequent reads. This optional history can contain sensitive
+reports. Its cursor is independent of frame and signal revisions. A retention
+gap means evidence was lost. Native mode samples can combine changes within
+one input batch.
+
+Use `SignalCondition::IdentifiedCommandCompleted` for a command with start
+and end evidence, `FreshPrompt` for a primary prompt marker, or
+`ProgressCompleted` for an explicit normal 100% report. Clearing a progress
+indicator, an idle screen and a process exit do not prove command completion.
+Applications can supply false reports. These conditions never grant access.
 
 ```rust
 use terminal_engine::{Event, Intelligence, ShellPhase};

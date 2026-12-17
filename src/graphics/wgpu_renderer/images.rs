@@ -4,10 +4,10 @@ use super::{
     resources::{PAINT_FORMAT, texture},
 };
 use crate::render_core::{
-    RenderOptions, Source,
+    RenderOptions, Source, SourceIdentity,
     images::{compare_placements, has_layer, placement_origin, validate_layers},
 };
-use crate::{Error, ErrorKind, FrameIdentity, ImagePlacement};
+use crate::{Error, ErrorKind, ImagePlacement};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -77,7 +77,7 @@ pub(super) struct Images {
     vertices: Vec<Vertex>,
     buffer: wgpu::Buffer,
     snapshot: Option<Snapshot>,
-    identity: Option<FrameIdentity>,
+    identity: Option<SourceIdentity>,
     storage: u64,
     screen: u64,
     placements_generation: u64,
@@ -146,7 +146,7 @@ impl Images {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<bool> {
-        let identity = source.identity();
+        let identity = source.cache_identity();
         let frame = source.frame()?;
         let (width, height) = options.dimensions(frame.columns, frame.rows)?;
         let geometry = (

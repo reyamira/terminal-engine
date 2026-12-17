@@ -48,6 +48,22 @@ pub enum GpuBackend {
     Portable,
 }
 
+/// The GPU operation that caused automatic CPU fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackStage {
+    Initialization,
+    DeviceFailure,
+}
+
+/// Structured context for an automatic GPU-to-CPU fallback.
+/// The diagnostic remains available until a successful GPU rebind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FallbackDiagnostic {
+    pub gpu_backend: GpuBackend,
+    pub stage: FallbackStage,
+    pub error: Error,
+}
+
 /// Backend-specific settings, without silently ignoring unsupported CPU options.
 #[derive(Clone, Debug, Default)]
 pub struct RenderOptions {
@@ -71,7 +87,7 @@ pub struct Renderer {
     options: RenderOptions,
     backend: Backend,
     cpu: Option<headless::Target>,
-    fallback_reason: Option<Error>,
+    fallback: Option<FallbackDiagnostic>,
     #[cfg(feature = "render-gpu")]
     portable: Option<portable::State>,
     #[cfg(feature = "native-offscreen")]
@@ -121,7 +137,7 @@ impl Renderer {
         } else {
             renderer.initialize_gpu()
         };
-        renderer.finish_initialization(result)
+        renderer.finish_initialization(result, GpuBackend::Native)
     }
 
     /// Prefer the caller's portable device over native EGL.
@@ -139,7 +155,7 @@ impl Renderer {
         } else {
             renderer.rebind_gpu(resources)
         };
-        renderer.finish_initialization(result)
+        renderer.finish_initialization(result, GpuBackend::Portable)
     }
 
     fn uninitialized(policy: RenderPolicy, options: RenderOptions) -> Self {
@@ -148,7 +164,7 @@ impl Renderer {
             options,
             backend: Backend::Cpu,
             cpu: None,
-            fallback_reason: None,
+            fallback: None,
             #[cfg(feature = "render-gpu")]
             portable: None,
             #[cfg(feature = "native-offscreen")]
@@ -158,11 +174,22 @@ impl Renderer {
         }
     }
 
-    fn finish_initialization(mut self, result: Result<()>) -> Result<Self> {
+    fn finish_initialization(
+        mut self,
+        result: Result<()>,
+        gpu_backend: GpuBackend,
+    ) -> Result<Self> {
         match result {
             Ok(()) => {}
-            Err(error) if self.policy == RenderPolicy::Auto => {
-                self.fallback_reason = Some(error);
+            Err(error)
+                if self.policy == RenderPolicy::Auto
+                    && matches!(error.kind(), ErrorKind::Native | ErrorKind::Unsupported) =>
+            {
+                self.fallback = Some(FallbackDiagnostic {
+                    gpu_backend,
+                    stage: FallbackStage::Initialization,
+                    error,
+                });
             }
             Err(error) => return Err(error),
         }
@@ -198,7 +225,12 @@ impl Renderer {
 
     /// GPU initialization or device failure that selected CPU under `Auto`.
     pub fn fallback_reason(&self) -> Option<&Error> {
-        self.fallback_reason.as_ref()
+        self.fallback.as_ref().map(|diagnostic| &diagnostic.error)
+    }
+
+    /// Backend, stage and original error for automatic CPU fallback.
+    pub fn fallback_diagnostic(&self) -> Option<&FallbackDiagnostic> {
+        self.fallback.as_ref()
     }
 
     /// Selected backend's physical cell dimensions. CPU may add outer padding.
@@ -226,7 +258,11 @@ impl Renderer {
             match portable.capture(&mut source) {
                 Ok(image) => return Ok(image),
                 Err(error) if self.policy == RenderPolicy::Auto && portable.failed() => {
-                    self.fallback_reason = Some(error);
+                    self.fallback = Some(FallbackDiagnostic {
+                        gpu_backend: GpuBackend::Portable,
+                        stage: FallbackStage::DeviceFailure,
+                        error,
+                    });
                     self.initialize_cpu()?;
                     self.portable = None;
                 }
@@ -245,7 +281,11 @@ impl Renderer {
             match result {
                 Ok(image) => return Ok(image),
                 Err(error) if self.policy == RenderPolicy::Auto && self.gpu_failed() => {
-                    self.fallback_reason = Some(error);
+                    self.fallback = Some(FallbackDiagnostic {
+                        gpu_backend: GpuBackend::Native,
+                        stage: FallbackStage::DeviceFailure,
+                        error,
+                    });
                     self.initialize_cpu()?;
                     self.gpu = None;
                     self.source = None;
@@ -310,10 +350,10 @@ impl Renderer {
         if self.cpu.is_none() {
             self.cpu = Some(
                 headless::Renderer::new(self.options.cpu.clone())
-                    .map_err(|error| match &self.fallback_reason {
-                        Some(gpu) => Error::new(
+                    .map_err(|error| match &self.fallback {
+                        Some(diagnostic) => Error::new(
                             error.kind(),
-                            format!("CPU fallback failed: {error}; GPU: {gpu}"),
+                            format!("CPU fallback failed: {error}; GPU: {}", diagnostic.error),
                         ),
                         None => error,
                     })?

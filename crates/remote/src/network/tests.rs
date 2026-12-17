@@ -43,7 +43,7 @@ async fn direct_transport_authenticates_and_delivers_large_finished_reply() {
     assert_eq!(incoming.remote_id(), client.id());
     assert!(outgoing.paths().iter().any(|path| path.is_ip()));
     assert!(!outgoing.paths().iter().any(|path| path.is_relay()));
-    assert_eq!(incoming.alpn(), ALPN);
+    assert!(is_terminal_alpn(incoming.alpn()));
 
     let mut request = open(&outgoing).await.unwrap();
     send(&mut request, &"request").await.unwrap();

@@ -6,6 +6,8 @@ pub mod artifact;
 #[cfg(feature = "blobs")]
 mod blobs;
 mod client;
+#[cfg(feature = "delivery-store")]
+pub mod delivery;
 #[cfg(feature = "device")]
 pub mod device;
 mod files;
@@ -17,6 +19,10 @@ mod network;
 mod protocol;
 mod replica;
 mod server;
+#[cfg(feature = "device")]
+pub mod supervisor;
+pub mod target;
+mod validation;
 
 pub use client::*;
 pub use files::Files;
@@ -25,7 +31,7 @@ pub use identity::{generate_key, read_key};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 pub use keys::{KeyAction, KeyInput, PhysicalKey};
 pub use launch::Capture;
-pub use network::{ALPN as TERMINAL_ALPN, Network};
+pub use network::{ALPN as TERMINAL_ALPN, NEGOTIATION_ALPN, Network};
 pub use protocol::*;
 pub use replica::Replica;
 pub use server::Active;

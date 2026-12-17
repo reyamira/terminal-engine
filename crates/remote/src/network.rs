@@ -5,7 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
     endpoint::{
-        BeforeConnectOutcome, Connection, EndpointHooks, Incoming, NetReportConfig,
+        BeforeConnectOutcome, ConnectOptions, Connection, EndpointHooks, Incoming, NetReportConfig,
         PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, presets,
     },
 };
@@ -17,6 +17,13 @@ use crate::{Error, MAX_FRAME, Result};
 /// Checkpoint continuations include versioned shell state in protocol 2.
 /// Reject incompatible readers during negotiation, before opening a writer lease.
 pub const ALPN: &[u8] = b"terminal-engine/remote/2";
+/// Optional application negotiation, with the unchanged version-2 ALPN as fallback.
+pub const NEGOTIATION_ALPN: &[u8] = b"terminal-engine/remote/2/capabilities/1";
+
+pub(crate) fn is_terminal_alpn(alpn: &[u8]) -> bool {
+    alpn == ALPN || alpn == NEGOTIATION_ALPN
+}
+
 const REQUEST_FRAME: usize = 128 * 1024;
 const BIND_DEADLINE: Duration = Duration::from_secs(3);
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
@@ -36,7 +43,12 @@ pub(crate) fn binding(conn: &Connection) -> Result<Binding> {
 #[derive(Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Opening {
-    Replace { predecessor: Binding },
+    Negotiate {
+        negotiate: crate::protocol::Negotiation,
+    },
+    Replace {
+        predecessor: Binding,
+    },
     Command(crate::Request),
 }
 
@@ -103,7 +115,7 @@ impl Network {
             .with_system_defaults()
             .disable_fallback()
             .build();
-        let mut alpns = vec![ALPN.to_vec()];
+        let mut alpns = vec![NEGOTIATION_ALPN.to_vec(), ALPN.to_vec()];
         #[cfg(feature = "device")]
         if device {
             alpns.push(crate::device::PAIR_ALPN.to_vec());
@@ -160,7 +172,7 @@ impl EndpointHooks for RelayPolicy {
         addr: &'a EndpointAddr,
         alpn: &'a [u8],
     ) -> BeforeConnectOutcome {
-        let protocol = alpn == ALPN;
+        let protocol = is_terminal_alpn(alpn);
         #[cfg(feature = "device")]
         let protocol = protocol || (self.device && alpn == crate::device::PAIR_ALPN);
         let permitted = (!addr.is_empty() || self.device)
@@ -193,10 +205,16 @@ async fn dial_on(endpoint: &Endpoint, addr: EndpointAddr, device: bool) -> Resul
             "an explicit direct address or relay is required".into(),
         ));
     }
-    tokio::time::timeout(HANDSHAKE_DEADLINE, endpoint.connect(addr, ALPN))
-        .await
-        .map_err(|_| Error::Disconnected("connection handshake timed out".into()))?
-        .map_err(disconnected)
+    let options = ConnectOptions::new().with_additional_alpns(vec![ALPN.to_vec()]);
+    tokio::time::timeout(HANDSHAKE_DEADLINE, async {
+        let connecting = endpoint
+            .connect_with_opts(addr, NEGOTIATION_ALPN, options)
+            .await
+            .map_err(disconnected)?;
+        connecting.await.map_err(disconnected)
+    })
+    .await
+    .map_err(|_| Error::Disconnected("connection handshake timed out".into()))?
 }
 
 pub(crate) async fn accept(incoming: Incoming) -> Result<Connection> {
@@ -205,7 +223,7 @@ pub(crate) async fn accept(incoming: Incoming) -> Result<Connection> {
         .await
         .map_err(|_| Error::Disconnected("connection handshake timed out".into()))?
         .map_err(disconnected)?;
-    if connection.alpn() != ALPN {
+    if !is_terminal_alpn(connection.alpn()) {
         connection.close(1u32.into(), b"unsupported protocol");
         return Err(Error::Invalid("unsupported remote protocol".into()));
     }
@@ -219,7 +237,7 @@ pub(crate) async fn accept_device(incoming: Incoming) -> Result<Connection> {
         .await
         .map_err(|_| Error::Disconnected("connection handshake timed out".into()))?
         .map_err(disconnected)?;
-    if connection.alpn() != ALPN && connection.alpn() != crate::device::PAIR_ALPN {
+    if !is_terminal_alpn(connection.alpn()) && connection.alpn() != crate::device::PAIR_ALPN {
         connection.close(1u32.into(), b"unsupported protocol");
         return Err(Error::Invalid("unsupported device protocol".into()));
     }
@@ -325,3 +343,6 @@ fn wire_error(error: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod negotiation_tests;

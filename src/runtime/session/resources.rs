@@ -5,6 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod diagnostics;
+pub use diagnostics::{PtyDiagnostics, SessionDiagnostics, SessionWork, WorkerKind};
 mod memory;
 
 pub(super) use memory::frame_capacity_bytes;

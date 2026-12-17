@@ -9,6 +9,7 @@ use terminal_engine_remote::{
     EndpointAddr, EndpointId, SecretKey, SessionId, device::DeviceClient as NativeClient,
 };
 use tokio::sync::Mutex;
+mod artifacts;
 mod target;
 pub use target::*;
 
@@ -302,6 +303,34 @@ impl DeviceClient {
         self.owner.run(move |state| async move {
             state.client.release(host, session).await.map_err(remote)
         })
+    }
+
+    /// Inspect only cached local evidence for a host/session pair, without network work.
+    /// Missing replica or target evidence is null, never an inferred lease or attachment.
+    /// The device broker's remote routes and resource pressure are not measured here.
+    pub fn diagnostics_json(&self, session: DeviceSession) -> Result<String> {
+        let (host, session) = session.native()?;
+        let mut snapshot = self.owner.run(move |state| async move {
+            let replica = state
+                .replicas
+                .borrow()
+                .get(&(host, session))
+                .map(|replica| replica.diagnostics())
+                .transpose()?;
+            let target = state
+                .targets
+                .borrow()
+                .get(&(host, session))
+                .map(|target| target.diagnostics())
+                .transpose()?;
+            Ok(serde_json::json!({
+                "scope": "device_session",
+                "replica": replica,
+                "target": target,
+            }))
+        })?;
+        snapshot["request_queue"] = self.owner.queue_pressure();
+        serde_json::to_string(&snapshot).map_err(crate::remote::failed)
     }
 
     /// Cancel blocked watches and join the owned runtime. Safe to call repeatedly.

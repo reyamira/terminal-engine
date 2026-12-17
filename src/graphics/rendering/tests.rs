@@ -45,6 +45,26 @@ fn pixel(image: &RgbaImage, x: u32, y: u32) -> &[u8] {
 }
 
 #[test]
+fn automatic_initialization_does_not_hide_input_or_resource_errors() {
+    for kind in [
+        ErrorKind::InvalidInput,
+        ErrorKind::InvalidData,
+        ErrorKind::LimitExceeded,
+        ErrorKind::State,
+        ErrorKind::Io(std::io::ErrorKind::NotFound),
+    ] {
+        let error = Renderer::uninitialized(RenderPolicy::Auto, options())
+            .finish_initialization(
+                Err(Error::new(kind, "not a device failure")),
+                GpuBackend::Portable,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), kind);
+    }
+}
+
+#[test]
 fn cpu_renders_independent_view_and_rejects_texture() {
     let mut renderer = Renderer::new(RenderPolicy::Cpu, options()).unwrap();
     let mut session = make_session(&renderer);
@@ -80,6 +100,9 @@ fn cpu_only_auto_falls_back_but_explicit_gpu_fails() {
         renderer.fallback_reason().unwrap().kind(),
         ErrorKind::Unsupported
     );
+    let diagnostic = renderer.fallback_diagnostic().unwrap();
+    assert_eq!(diagnostic.gpu_backend, GpuBackend::Native);
+    assert_eq!(diagnostic.stage, FallbackStage::Initialization);
     let mut session = make_session(&renderer);
     assert_eq!(
         pixel(&renderer.render_rgba(&mut session).unwrap(), 5, 5),

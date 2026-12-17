@@ -3,19 +3,42 @@ use crate::{
     Session, View,
 };
 
-/// A live native observer, or a captured frame without native image storage.
+use super::capture::{FrameCaptureOptions, RenderableFrame};
+
+/// Internal resource identity. Detached captures must not reuse native image IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceIdentity {
+    Native(FrameIdentity),
+    Captured(uuid::Uuid),
+}
+
+/// A live native observer, a text-only frame, or a detached renderable capture.
 pub enum Source<'a> {
     Session(&'a mut Session),
     View(&'a mut View),
     Frame(&'a Frame),
+    Captured(&'a RenderableFrame),
 }
 
 impl Source<'_> {
+    /// Copy render inputs under explicit bounds without retaining the live source.
+    pub fn capture(self, options: &FrameCaptureOptions) -> Result<RenderableFrame> {
+        RenderableFrame::capture(self, options)
+    }
+
+    pub(crate) fn cache_identity(&self) -> Option<SourceIdentity> {
+        match self {
+            Self::Captured(frame) => Some(SourceIdentity::Captured(frame.id)),
+            _ => self.identity().map(SourceIdentity::Native),
+        }
+    }
+
     pub(crate) fn cursor_activity(&self) -> u64 {
         match self {
             Self::Session(session) => session.gpu_activity,
             Self::View(view) => view.cursor_activity(),
             Self::Frame(frame) => frame.revision,
+            Self::Captured(frame) => frame.frame().revision,
         }
     }
 
@@ -24,6 +47,7 @@ impl Source<'_> {
             Self::Session(session) => session.frame(),
             Self::View(view) => view.frame(),
             Self::Frame(frame) => Ok(frame),
+            Self::Captured(frame) => Ok(frame.frame()),
         }
     }
 
@@ -35,6 +59,7 @@ impl Source<'_> {
         match self {
             Self::Session(session) => session.with_image(id, read),
             Self::View(view) => view.with_image(id, read),
+            Self::Captured(frame) => frame.with_image(id, read),
             Self::Frame(_) => Err(Error::new(
                 ErrorKind::Unsupported,
                 "captured frames have no image resources; render a session or view",
@@ -49,7 +74,7 @@ impl Source<'_> {
                 id: view.id(),
                 source: view.source_id(),
             }),
-            Self::Frame(_) => None,
+            Self::Frame(_) | Self::Captured(_) => None,
         }
     }
 
@@ -64,7 +89,7 @@ impl Source<'_> {
         match self {
             Self::Session(session) => session.with_render_search(read).map(Some),
             Self::View(view) => view.with_render_search(read).map(Some),
-            Self::Frame(_) => Ok(None),
+            Self::Frame(_) | Self::Captured(_) => Ok(None),
         }
     }
 
@@ -75,6 +100,9 @@ impl Source<'_> {
             Self::Frame(frame) => Ok(super::sync::SyncMetadata::detached(
                 frame.synchronized_output,
             )),
+            Self::Captured(frame) => Ok(super::sync::SyncMetadata::detached(
+                frame.frame().synchronized_output,
+            )),
         }
     }
 
@@ -82,7 +110,7 @@ impl Source<'_> {
         match self {
             Self::Session(session) => session.release_render_sync(),
             Self::View(view) => view.release_render_sync(),
-            Self::Frame(_) => Ok(()),
+            Self::Frame(_) | Self::Captured(_) => Ok(()),
         }
     }
 
@@ -93,7 +121,7 @@ impl Source<'_> {
         match self {
             Self::Session(session) => session.frame_delta(cursor).map(Some),
             Self::View(view) => view.frame_delta(cursor).map(Some),
-            Self::Frame(_) => {
+            Self::Frame(_) | Self::Captured(_) => {
                 cursor.reset();
                 Ok(None)
             }
@@ -114,5 +142,11 @@ impl<'a> From<&'a mut View> for Source<'a> {
 impl<'a> From<&'a Frame> for Source<'a> {
     fn from(value: &'a Frame) -> Self {
         Self::Frame(value)
+    }
+}
+
+impl<'a> From<&'a RenderableFrame> for Source<'a> {
+    fn from(value: &'a RenderableFrame) -> Self {
+        Self::Captured(value)
     }
 }

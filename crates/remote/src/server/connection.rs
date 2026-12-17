@@ -6,6 +6,7 @@ pub(super) async fn serve(
     service: Arc<Service>,
     peers: watch::Receiver<Peers>,
     stop: CancellationToken,
+    close_endpoint: bool,
 ) {
     let mut clients = JoinSet::new();
     loop {
@@ -85,7 +86,9 @@ pub(super) async fn serve(
     }
     stop.cancel();
     while clients.join_next().await.is_some() {}
-    endpoint.close().await;
+    if close_endpoint {
+        endpoint.close().await;
+    }
 }
 
 struct ActiveGuard<'a> {
@@ -153,8 +156,26 @@ impl ConnectionState<'_> {
     // Only the authenticated peer that knows the old TLS binding may retire it.
     // Wait for owner cleanup before answering; no lease transfers to the new link.
     pub(super) async fn opening(&self, wire: &mut network::Wire) -> Result<Request> {
-        match network::receive::<network::Opening>(wire).await? {
+        let opening = network::receive::<network::Opening>(wire).await?;
+        let opening = match opening {
+            network::Opening::Negotiate { negotiate } => {
+                let capabilities = crate::Capabilities::native(self.service.files.is_some());
+                let result = negotiate.select(capabilities);
+                let reply = match &result {
+                    Ok(protocol) => crate::protocol::NegotiationReply::Supported(protocol.clone()),
+                    Err(_) => crate::protocol::NegotiationReply::Unsupported,
+                };
+                network::send(wire, &reply).await?;
+                result?;
+                network::receive::<network::Opening>(wire).await?
+            }
+            opening => opening,
+        };
+        match opening {
             network::Opening::Command(request) => Ok(request),
+            network::Opening::Negotiate { .. } => {
+                Err(Error::Invalid("negotiation already completed".into()))
+            }
             network::Opening::Replace { predecessor } => {
                 let previous = self
                     .service

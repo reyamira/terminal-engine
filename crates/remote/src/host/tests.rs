@@ -29,6 +29,10 @@ fn owner() -> (HostOwner, SessionId, SessionId) {
             membership: watch::channel(()).0,
             subscriptions: HashMap::new(),
             recording_exports: None,
+            #[cfg(feature = "delivery-store")]
+            delivery: None,
+            #[cfg(feature = "delivery-store")]
+            generations: HashMap::new(),
         },
         first,
         second,
@@ -69,6 +73,7 @@ fn finish_reply(host: &mut HostOwner, connection: Uuid, reply: Reply) -> Result<
             result
         }
         Reply::Pending(..) => panic!("request cannot wait for screen changes"),
+        Reply::Writer(..) => panic!("remote request cannot inspect writers"),
     }
 }
 
@@ -207,6 +212,8 @@ fn receipt_expiry_is_unknown_and_does_not_permanently_block_input() {
         InputRecord {
             fingerprint: blake3::keyed_hash(&host.fingerprint_key, &[]),
             result: Err("previous failed admission".into()),
+            #[cfg(feature = "delivery-store")]
+            durable: None,
         },
     );
     assert!(matches!(
@@ -257,6 +264,8 @@ fn read_only_cannot_claim_and_receipts_are_peer_scoped() {
         InputRecord {
             fingerprint: blake3::keyed_hash(&host.fingerprint_key, &[1]),
             result: Err("private outcome".into()),
+            #[cfg(feature = "delivery-store")]
+            durable: None,
         },
     );
     assert!(matches!(

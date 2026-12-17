@@ -2,11 +2,8 @@ use super::{
     CursorRenderState, background::BackgroundLayer, cursor::CursorPolicy, ime::ImeState,
     search::SearchHighlights, sync::SynchronizedOutput,
 };
-use super::{RenderOptions, SharedText, Source, TextResources, images::Layers};
-use crate::{
-    Cursor, Error, ErrorKind, Frame, FrameCell, FrameDeltaCursor, FrameIdentity, FrameRowDelta,
-    Result,
-};
+use super::{RenderOptions, SharedText, Source, SourceIdentity, TextResources, images::Layers};
+use crate::{Cursor, Error, ErrorKind, Frame, FrameCell, FrameDeltaCursor, FrameRowDelta, Result};
 use std::{mem::size_of, rc::Rc};
 
 pub(crate) struct Rectangle {
@@ -71,7 +68,8 @@ pub(crate) struct Scene {
     delta: FrameDeltaCursor,
     dirty_rows: Vec<bool>,
     initialized: bool,
-    checked_input: Option<(FrameIdentity, u64)>,
+    checked_input: Option<(SourceIdentity, u64)>,
+    rendered_input: Option<SourceIdentity>,
     checked_bytes: usize,
 }
 
@@ -97,6 +95,7 @@ impl Scene {
             dirty_rows: Vec::new(),
             initialized: false,
             checked_input: None,
+            rendered_input: None,
             checked_bytes: 0,
         }
     }
@@ -144,7 +143,7 @@ impl Scene {
     }
 
     fn capture(&mut self, source: &mut Source<'_>, gpu_changed: Option<bool>) -> Result<()> {
-        let identity = source.identity();
+        let identity = source.cache_identity();
         let detached = identity.is_none();
         let (width, height, mut budget) = {
             let frame = source.frame()?;
@@ -166,6 +165,7 @@ impl Scene {
             };
             (width, height, bytes)
         };
+        self.ime.check_bytes(&self.options, &mut budget)?;
         let resized = self.width != width || self.height != height;
         self.width = width;
         self.height = height;
@@ -243,7 +243,15 @@ impl Scene {
             self.cursor = Some(cursor);
         } else {
             let frame = source.frame()?;
-            self.dirty_rows.fill(true);
+            if !self.initialized
+                || resized
+                || self.layers_changed
+                || identity.is_none()
+                || self.rendered_input != identity
+                || cursor_changed
+            {
+                self.dirty_rows.fill(true);
+            }
             self.background = frame.background;
             self.cursor = Some(CursorState::from(&frame.cursor));
         }
@@ -293,6 +301,7 @@ impl Scene {
             }
         }
         self.initialized = true;
+        self.rendered_input = identity;
         Ok(())
     }
 }
@@ -557,6 +566,7 @@ fn build_row(
         style,
         resources,
     );
+    ime.paint_caret(row, y, options, budget)?;
     if cursor_here {
         let span = cells
             .get(cursor_column as usize)

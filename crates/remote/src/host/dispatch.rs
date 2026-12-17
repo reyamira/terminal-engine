@@ -55,9 +55,17 @@ impl<S: HostedSessions> HostOwner<S> {
         self.attachments.validate_writer(writer).map_err(remote)
     }
 
-    pub(super) fn request(&mut self, mut call: Call) {
+    pub(super) fn request(&mut self, call: Call) {
         self.drain_controls();
+        if call.reply.is_closed() {
+            return;
+        }
+        #[cfg(feature = "delivery-store")]
+        let Some(call) = self.journal_request(call) else {
+            return;
+        };
         if !call.reply.is_closed() {
+            let mut call = call;
             let result = self.dispatch(&mut call);
             let _ = call.reply.send(result);
         }
@@ -66,6 +74,20 @@ impl<S: HostedSessions> HostOwner<S> {
     pub(super) fn dispatch(&mut self, call: &mut Call) -> Result<Reply> {
         let connection = call.connection;
         let request = match &mut call.request {
+            HostRequest::Writer(session) => {
+                if self.attachments.state(*session).is_none() {
+                    return Err(invalid("unknown shared session"));
+                }
+                let writer = self.connections.iter().find_map(|(connection, attached)| {
+                    attached
+                        .writer
+                        .as_ref()
+                        .and_then(|lease| self.attachments.validate_writer(lease).ok())
+                        .filter(|id| *id == *session)
+                        .map(|_| *connection)
+                });
+                return Ok(Reply::Writer(writer));
+            }
             HostRequest::ValidateArtifact(expected) => {
                 if !call.access.history {
                     return Err(Error::Denied);
@@ -248,7 +270,8 @@ impl<S: HostedSessions> HostOwner<S> {
         let delivery = self
             .scheduler
             .session(session)
-            .expect("ledger session exists")
+            .filter(|source| source.id() == session)
+            .ok_or_else(|| Error::Uncertain("receipt session is no longer live".into()))?
             .input_delivery(receipt)?;
         Ok(InputStatus::Accepted { receipt, delivery })
     }

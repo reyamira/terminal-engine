@@ -274,6 +274,7 @@ pub(super) fn rotate(dir: &Path, destination: &Path) -> Result<EndpointId> {
     state.owner = owner.public();
     state.invitations.clear();
     state.snapshot.pending.clear();
+    state.snapshot.guests.clear();
     state.validate()?;
     let temporary = stage(dir)?;
     populate(temporary.path(), &device, &owner, &state)?;

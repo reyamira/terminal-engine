@@ -293,6 +293,7 @@ async fn cancelled_cached_attach_drains_validation_and_restoration_without_recla
         for cancel_during_restore in [false, true] {
             let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
             let server = Network::direct(SecretKey::generate()).bind().await.unwrap();
+            server.set_alpns(vec![crate::TERMINAL_ALPN.to_vec()]);
             let broker = Broker::new(endpoint);
             let contact = Contact { name: "held attach".into(), addr: server.addr() };
             let session: SessionId = serde_json::from_value(serde_json::json!(Uuid::new_v4())).unwrap();

@@ -36,6 +36,10 @@ fn owner() -> (HostOwner, SessionId) {
             membership: watch::channel(()).0,
             subscriptions: HashMap::new(),
             recording_exports: None,
+            #[cfg(feature = "delivery-store")]
+            delivery: None,
+            #[cfg(feature = "delivery-store")]
+            generations: HashMap::new(),
         },
         session,
     )

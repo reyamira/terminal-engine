@@ -80,6 +80,14 @@ impl ResumeSource {
 }
 
 impl Pty {
+    pub(crate) fn worker_kind(&self) -> Option<crate::WorkerKind> {
+        Some(match self.io_worker.as_ref()? {
+            Worker::Thread(_) => crate::WorkerKind::Dedicated,
+            #[cfg(feature = "shared-io")]
+            Worker::Group(_) => crate::WorkerKind::Shared,
+        })
+    }
+
     pub fn spawn(
         shell: &str,
         cwd: Option<&Path>,

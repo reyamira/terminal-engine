@@ -1,0 +1,194 @@
+use super::*;
+use crate::automation::SignalCondition;
+
+fn signal_wait(scheduler: &Scheduler, id: SessionId, signal: SignalCondition) -> Wait {
+    Wait::new(
+        scheduler,
+        id,
+        Condition::SignalState(signal),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+}
+
+#[test]
+fn identified_completion_excludes_other_commands_and_unverified_ends() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(&mut scheduler, id, b"\x1b]133;C\x07");
+    let first = scheduler
+        .session(id)
+        .unwrap()
+        .active_command()
+        .unwrap()
+        .id
+        .0;
+    let wait = signal_wait(
+        &scheduler,
+        id,
+        SignalCondition::IdentifiedCommandCompleted {
+            command_id: first,
+            exit_code: Some(7),
+        },
+    );
+    // A new prompt closes an incomplete record without proving completion.
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]133;A\x07\x1b]133;C\x07\x1b]133;D;7\x07",
+    );
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    let second = scheduler
+        .session(id)
+        .unwrap()
+        .last_completed_command()
+        .unwrap()
+        .id
+        .0;
+    matched(
+        &signal_wait(
+            &scheduler,
+            id,
+            SignalCondition::IdentifiedCommandCompleted {
+                command_id: second,
+                exit_code: Some(7),
+            },
+        ),
+        &scheduler,
+    );
+    feed(&mut scheduler, id, b"\x1b]133;D;7\x07");
+    let unverified = scheduler
+        .session(id)
+        .unwrap()
+        .last_completed_command()
+        .unwrap()
+        .id
+        .0;
+    let condition = Condition::Not(Box::new(Condition::SignalState(
+        SignalCondition::IdentifiedCommandCompleted {
+            command_id: unverified,
+            exit_code: Some(0),
+        },
+    )));
+    let wait = Wait::new(&scheduler, id, condition, Duration::from_secs(1)).unwrap();
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+}
+
+#[test]
+fn command_identity_and_status_require_fresh_verified_evidence() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(&mut scheduler, id, b"\x1b]133;C\x07");
+    let command = scheduler
+        .session(id)
+        .unwrap()
+        .active_command()
+        .unwrap()
+        .id
+        .0;
+    let condition = SignalCondition::IdentifiedCommandCompleted {
+        command_id: command,
+        exit_code: Some(0),
+    };
+    let wait = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalState(condition.clone()),
+        Duration::from_secs(1),
+        |session| session.send(b"continue\r"),
+    )
+    .unwrap();
+    feed(&mut scheduler, id, b"unrelated output");
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\x1b]133;D\x07");
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    let negated = Wait::new(
+        &scheduler,
+        id,
+        Condition::Not(Box::new(Condition::SignalState(condition))),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(matches!(negated.poll(&scheduler), Ok(Poll::Pending { .. })));
+    matched(
+        &signal_wait(
+            &scheduler,
+            id,
+            SignalCondition::IdentifiedCommandCompleted {
+                command_id: command,
+                exit_code: None,
+            },
+        ),
+        &scheduler,
+    );
+}
+
+#[test]
+fn fresh_prompt_excludes_stale_and_same_read_replaced_prompts() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(&mut scheduler, id, b"\x1b]133;A\x07\x1b]133;B\x07");
+    let wait = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalState(SignalCondition::FreshPrompt),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    feed(&mut scheduler, id, b"output");
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07",
+    );
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;B\x07",
+    );
+    matched(&wait, &scheduler);
+}
+
+#[test]
+fn progress_removal_does_not_prove_completion_or_negated_completion() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let current = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalState(SignalCondition::ProgressCompleted),
+        Duration::from_secs(1),
+        |session| session.send(b"go\r"),
+    )
+    .unwrap();
+    let negated = Wait::new(
+        &scheduler,
+        id,
+        Condition::Not(Box::new(Condition::SignalState(
+            SignalCondition::ProgressCompleted,
+        ))),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    feed(&mut scheduler, id, b"\x1b]9;4;1;100\x07\x1b]9;4;0\x07");
+    assert!(matches!(current.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(negated.poll(&scheduler), Ok(Poll::Pending { .. })));
+    let transient = Wait::new(
+        &scheduler,
+        id,
+        Condition::SignalAfter {
+            after_revision: 0,
+            signal: SignalCondition::ProgressCompleted,
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    matched(&transient, &scheduler);
+    feed(&mut scheduler, id, b"\x1b]9;4;2;100\x07");
+    assert!(matches!(current.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\x1b]9;4;1;100\x07");
+    matched(&current, &scheduler);
+}

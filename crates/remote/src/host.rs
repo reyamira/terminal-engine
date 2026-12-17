@@ -1,4 +1,6 @@
 mod artifacts;
+#[cfg(feature = "delivery-store")]
+mod delivery;
 mod dispatch;
 mod embedded;
 mod input;
@@ -53,6 +55,8 @@ pub struct Host {
     owner: Mailbox,
     controls: Arc<Mutex<Vec<Disconnect>>>,
     membership: watch::Sender<()>,
+    #[cfg(feature = "delivery-store")]
+    delivery_store: Option<crate::delivery::Store>,
 }
 
 enum Mailbox {
@@ -76,12 +80,14 @@ struct Call {
 enum HostRequest {
     Remote(Request),
     ValidateArtifact(ArtifactGuard),
+    Writer(SessionId),
 }
 
 enum Reply {
     Response(Response),
     Pending(Attachment, watch::Receiver<()>),
     Artifact(ArtifactGuard, oneshot::Receiver<Result<Response>>),
+    Writer(Option<Uuid>),
 }
 
 struct ArtifactGuard {
@@ -102,6 +108,8 @@ struct Attached {
 struct InputRecord {
     fingerprint: blake3::Hash,
     result: std::result::Result<InputReceipt, String>,
+    #[cfg(feature = "delivery-store")]
+    durable: Option<crate::delivery::Record>,
 }
 
 type InputKey = (EndpointId, SessionId, Uuid);
@@ -120,17 +128,33 @@ struct HostOwner<S = Scheduler> {
     subscriptions: HashMap<SessionId, stream::Subscription>,
     // None preserves standalone capture ownership. Embedded capture needs consent.
     recording_exports: Option<HashMap<SessionId, Uuid>>,
+    #[cfg(feature = "delivery-store")]
+    delivery: Option<delivery::Delivery>,
+    #[cfg(feature = "delivery-store")]
+    generations: HashMap<SessionId, Uuid>,
 }
 
 impl Host {
     pub fn new(launches: Vec<Launch>) -> Result<Self> {
-        Self::new_inner(launches, false, terminal_engine::Session::start_document)
+        Self::new_inner(
+            launches,
+            false,
+            terminal_engine::Session::start_document,
+            #[cfg(feature = "delivery-store")]
+            None,
+        )
     }
 
     /// Opt in to bounded output recordings for all launched sessions.
     /// Output can contain echoed secrets. This never captures raw input.
     pub fn with_recording(launches: Vec<Launch>) -> Result<Self> {
-        Self::new_inner(launches, true, terminal_engine::Session::start_document)
+        Self::new_inner(
+            launches,
+            true,
+            terminal_engine::Session::start_document,
+            #[cfg(feature = "delivery-store")]
+            None,
+        )
     }
 
     /// Persist only the launches that explicitly enable command history.
@@ -142,9 +166,51 @@ impl Host {
         recording: bool,
         archive: terminal_engine::document::Archive,
     ) -> Result<Self> {
-        Self::new_inner(launches, recording, move |session, options| {
-            session.start_archived_document(options, &archive)
-        })
+        Self::new_inner(
+            launches,
+            recording,
+            move |session, options| session.start_archived_document(options, &archive),
+            #[cfg(feature = "delivery-store")]
+            None,
+        )
+    }
+
+    /// Journal delivery evidence without recording input. Open the store off-owner.
+    /// Keep a cloned store to retrieve historical evidence after restart.
+    #[cfg(feature = "delivery-store")]
+    pub fn with_delivery(
+        launches: Vec<Launch>,
+        recording: bool,
+        store: crate::delivery::Store,
+    ) -> Result<Self> {
+        Self::new_inner(
+            launches,
+            recording,
+            terminal_engine::Session::start_document,
+            Some(store),
+        )
+    }
+
+    /// Enable independent history archival and delivery evidence.
+    #[cfg(all(feature = "history-store", feature = "delivery-store"))]
+    pub fn with_archive_and_delivery(
+        launches: Vec<Launch>,
+        recording: bool,
+        archive: terminal_engine::document::Archive,
+        store: crate::delivery::Store,
+    ) -> Result<Self> {
+        Self::new_inner(
+            launches,
+            recording,
+            move |session, options| session.start_archived_document(options, &archive),
+            Some(store),
+        )
+    }
+
+    /// Private owner evidence, never exposed through a peer's file service.
+    #[cfg(feature = "delivery-store")]
+    pub fn delivery_store(&self) -> Option<&crate::delivery::Store> {
+        self.delivery_store.as_ref()
     }
 
     fn new_inner(
@@ -156,14 +222,22 @@ impl Host {
         ) -> terminal_engine::Result<()>
         + Send
         + 'static,
+        #[cfg(feature = "delivery-store")] delivery_store: Option<crate::delivery::Store>,
     ) -> Result<Self> {
         let controls = Arc::new(Mutex::new(Vec::new()));
         let (membership, _) = watch::channel(());
         let owner_membership = membership.clone();
         let owner_controls = controls.clone();
+        #[cfg(feature = "delivery-store")]
+        let owner_store = delivery_store.clone();
         let owner = Owner::spawn("terminal-remote-host", move || {
             let mut host =
                 HostOwner::new(Scheduler::default(), owner_controls, owner_membership, None);
+            #[cfg(feature = "delivery-store")]
+            if let Some(store) = owner_store {
+                let wake = OwnerWake::Scheduler(host.scheduler.wake_handle());
+                host.enable_delivery(store, wake)?;
+            }
             for launch in launches {
                 let id = host
                     .scheduler
@@ -196,6 +270,8 @@ impl Host {
                     .expect("new session exists")
                     .1?;
                 host.attachments.insert(id, journal);
+                #[cfg(feature = "delivery-store")]
+                host.generations.insert(id, Uuid::new_v4());
             }
             Ok::<_, Error>(host)
         })
@@ -207,6 +283,8 @@ impl Host {
             owner: Mailbox::Standalone(owner),
             controls,
             membership,
+            #[cfg(feature = "delivery-store")]
+            delivery_store,
         })
     }
 
@@ -246,6 +324,10 @@ impl<S> HostOwner<S> {
             membership,
             subscriptions: HashMap::new(),
             recording_exports,
+            #[cfg(feature = "delivery-store")]
+            delivery: None,
+            #[cfg(feature = "delivery-store")]
+            generations: HashMap::new(),
         }
     }
 

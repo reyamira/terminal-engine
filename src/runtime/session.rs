@@ -280,6 +280,20 @@ impl Session {
         let alternate = self.terminal.active_screen()? == Screen::Alternate;
         let screen_changed = alternate != self.alternate_screen;
         self.alternate_screen = alternate;
+        if self.semantic_timeline_capacity() != 0 {
+            let modes = self.input_modes()?;
+            self.effects
+                .borrow_mut()
+                .intelligence
+                .observe_application_state(crate::InteractiveApplicationState {
+                    alternate_screen: modes.alternate_screen,
+                    mouse_tracking: modes.mouse_tracking,
+                    bracketed_paste: modes.bracketed_paste,
+                    focus_events: modes.focus_events,
+                    application_cursor_keys: modes.cursor_keys,
+                    application_keypad: modes.keypad_keys,
+                });
+        }
         self.revision = self.revision.wrapping_add(1);
         self.renderer.update(
             &self.terminal,
@@ -349,6 +363,38 @@ impl Session {
         let mut snapshot = self.effects.borrow().intelligence.snapshot();
         snapshot.replay = self.mode() == SessionMode::Replay;
         snapshot
+    }
+    /// Opt in to local structured history. Zero disables capture and releases retention.
+    /// Capacity is capped at `SEMANTIC_TIMELINE_LIMIT`; no output bytes are stored.
+    /// Capture does not grant remote access or restore observations from checkpoints.
+    pub fn set_semantic_timeline_capacity(&mut self, capacity: usize) {
+        let was_enabled = self.semantic_timeline_capacity() != 0;
+        self.effects
+            .borrow_mut()
+            .intelligence
+            .set_semantic_timeline_capacity(capacity);
+        if !was_enabled && self.semantic_timeline_capacity() != 0 {
+            let mode = self.mode();
+            let exit_code = self.outbound.exit_code();
+            self.effects
+                .borrow_mut()
+                .intelligence
+                .observe_process_state(mode, exit_code);
+            self.pending = true;
+        }
+    }
+
+    pub fn semantic_timeline_capacity(&self) -> usize {
+        self.effects
+            .borrow()
+            .intelligence
+            .semantic_timeline_capacity()
+    }
+
+    /// Read observations after a timeline cursor, not a signal or frame revision.
+    /// Sources identify reports, not trust. `gap` includes time with capture disabled.
+    pub fn semantic_timeline(&self, after: u64) -> crate::SemanticTimelineBatch {
+        self.effects.borrow().intelligence.semantic_timeline(after)
     }
 
     /// Bounded structured observations, independent of event-journal retention.

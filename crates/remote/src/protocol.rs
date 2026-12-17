@@ -6,6 +6,127 @@ pub const MAX_INPUT: usize = 65536;
 pub const CHUNK: usize = 65536;
 pub const MAX_FRAME: usize = 32 * 1024 * 1024;
 
+/// Application wire version, independent of the crate release version.
+pub const PROTOCOL_VERSION: u16 = 2;
+
+/// Optional operations. Unknown names remain readable for future upgrades.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub operations: std::collections::BTreeSet<String>,
+}
+
+impl Capabilities {
+    pub fn supports(&self, operation: &str) -> bool {
+        self.operations.contains(operation)
+    }
+
+    pub(crate) fn native(files: bool) -> Self {
+        let mut operations = [
+            "physical_key",
+            "artifacts",
+            "visible_view",
+            "connection_replacement",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+        if files {
+            operations.insert("files".into());
+        }
+        if cfg!(feature = "blobs") {
+            operations.insert("artifact_blobs".into());
+        }
+        Self { operations }
+    }
+}
+
+/// Result of optional negotiation. Legacy 0.2.1 connections retain their wire format.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NegotiatedProtocol {
+    pub version: u16,
+    pub legacy: bool,
+    pub capabilities: Capabilities,
+}
+
+impl NegotiatedProtocol {
+    pub(crate) fn legacy() -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            legacy: true,
+            // The legacy wire supports these requests, but not optional blob streams.
+            capabilities: {
+                let mut capabilities = Capabilities::native(true);
+                capabilities.operations.remove("artifact_blobs");
+                capabilities
+            },
+        }
+    }
+
+    /// Reject an unavailable operation before any command bytes are sent.
+    /// This checks implementation support, not peer permissions or writer authority.
+    pub fn preflight(&self, request: &Request) -> crate::Result<()> {
+        let operation = match request {
+            Request::Key { .. } => Some("physical_key"),
+            Request::Export { .. } | Request::Artifact { .. } => Some("artifacts"),
+            Request::View { .. } | Request::ViewWatch { .. } => Some("visible_view"),
+            Request::Download { .. } | Request::Upload { .. } => Some("files"),
+            _ => None,
+        };
+        if let Some(operation) = operation {
+            self.require(operation)?;
+        }
+        Ok(())
+    }
+
+    /// Check an optional non-command extension, such as `artifact_blobs`.
+    pub fn require(&self, operation: &str) -> crate::Result<()> {
+        if self.capabilities.supports(operation) {
+            Ok(())
+        } else {
+            Err(crate::Error::Invalid(format!(
+                "peer does not support {operation}; upgrade the peer or use a supported operation"
+            )))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Negotiation {
+    pub minimum: u16,
+    pub maximum: u16,
+}
+
+impl Negotiation {
+    pub(crate) fn current() -> Self {
+        Self {
+            minimum: PROTOCOL_VERSION,
+            maximum: PROTOCOL_VERSION,
+        }
+    }
+
+    pub(crate) fn select(&self, capabilities: Capabilities) -> crate::Result<NegotiatedProtocol> {
+        if self.minimum > self.maximum
+            || self.minimum > PROTOCOL_VERSION
+            || self.maximum < PROTOCOL_VERSION
+        {
+            return Err(crate::Error::Invalid(
+                "incompatible remote protocol; upgrade the older peer".into(),
+            ));
+        }
+        Ok(NegotiatedProtocol {
+            version: PROTOCOL_VERSION,
+            legacy: false,
+            capabilities,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum NegotiationReply {
+    Supported(NegotiatedProtocol),
+    Unsupported,
+}
+
 /// Local permissions, never accepted from the wire. Unscoped peers can read
 /// live state and scrollback. Session grants without history see only visible text.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

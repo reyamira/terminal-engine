@@ -9,8 +9,9 @@
 mod tests;
 
 pub use crate::render_core::{
-    Appearance, CellColor, CursorRenderState, CursorShape, EmojiPresentation, ImeRect,
-    RenderOptions, ShapingBoundary, SynchronizedOutputState, Typography, background::*,
+    Appearance, CellColor, CursorRenderState, CursorShape, EmojiPresentation, FrameCaptureOptions,
+    ImeAttribute, ImeComposition, ImeRect, ImeStyle, ImeUnderline, RenderOptions, RenderableFrame,
+    ShapingBoundary, SynchronizedOutputState, Typography, background::*,
 };
 use crate::render_core::{
     Rectangle, Scene, SharedText, Source, TextResources, appearance::blend_pixel, rgb,
@@ -95,6 +96,13 @@ impl Renderer {
         target.render_frame(frame)?;
         Ok(target.screenshot.unwrap())
     }
+
+    /// Render an owned capture, including its retained image resources.
+    pub fn render_captured(&self, frame: &RenderableFrame) -> Result<Screenshot> {
+        let mut target = self.target();
+        target.render_captured(frame)?;
+        Ok(target.screenshot.unwrap())
+    }
 }
 
 /// A reusable CPU bitmap and incremental scene, with renderer-owned shared caches.
@@ -141,6 +149,11 @@ impl Target {
             ));
         }
         self.render(Source::Frame(frame))
+    }
+
+    /// Render an owned capture without borrowing a native session or view.
+    pub fn render_captured(&mut self, frame: &RenderableFrame) -> Result<&Screenshot> {
+        self.render(Source::Captured(frame))
     }
 
     pub(crate) fn snapshot(&self) -> Screenshot {

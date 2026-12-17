@@ -285,3 +285,100 @@ fn socket_schema_is_explicit_and_connect_help_uses_its_projection() {
     assert!(help.contains("document_start"));
     assert!(help.contains("attach"));
 }
+
+#[test]
+fn cli_pin_mismatch_prevents_mutation() {
+    use terminal_engine_operations::{Surface, contract::TerminalContract};
+    let mut process = Process::new(&["--allow-control", "batch"]);
+    let mut pin =
+        serde_json::to_value(TerminalContract::registry().identity(Surface::Cli)).unwrap();
+    pin["fingerprint"] = json!("drift");
+    process.send(json!({"tool":"spawn","arguments":{"executable":"/bin/sh"},"contract":pin}));
+    assert_eq!(process.read()["error"]["code"], "contract_mismatch");
+    process.send(json!({"tool":"observe"}));
+    assert_eq!(process.read()["error"]["code"], "missing_session");
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_pins_prevent_resize_and_preserve_legacy_calls() {
+    use opcon::rmcp::CONTRACT_META;
+    let mut process = Process::new(&["--allow-control", "mcp"]);
+    process.initialize();
+    let tools = process.rpc(2, "tools/list", json!({}));
+    let pin = tools["tools"][0]["_meta"][CONTRACT_META].clone();
+    let spawned = process.tool(
+        3,
+        "spawn",
+        json!({"program":"/bin/sh","args":["-c","read hold"]}),
+    );
+    let id = spawned["session"]["id"].clone();
+    for (index, field) in ["version", "surface", "fingerprint"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut wrong = pin.clone();
+        wrong[field] = Value::Null;
+        let result = process.rpc(
+            10 + index as u64,
+            "tools/call",
+            json!({
+                "name":"resize", "arguments":{"id":id,"columns":99,"rows":39},
+                "_meta":{CONTRACT_META:wrong}
+            }),
+        );
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["code"], "contract_mismatch");
+    }
+    let result = process.rpc(
+        20,
+        "tools/call",
+        json!({
+            "name":"resize", "arguments":{"id":id,"columns":99,"rows":39},
+            "_meta":{CONTRACT_META:Value::Null}
+        }),
+    );
+    assert_eq!(result["structuredContent"]["code"], "contract_mismatch");
+    let observed = process.tool(21, "observe", json!({"id":id}));
+    assert_eq!(
+        observed["session"]["columns"],
+        spawned["session"]["columns"]
+    );
+    assert_eq!(observed["session"]["rows"], spawned["session"]["rows"]);
+    let resized = process.rpc(
+        22,
+        "tools/call",
+        json!({
+            "name":"resize", "arguments":{"id":id,"columns":91,"rows":31},
+            "_meta":{CONTRACT_META:pin}
+        }),
+    );
+    assert_ne!(resized["isError"], true, "{resized}");
+    assert_eq!(resized["structuredContent"]["session"]["columns"], 91);
+    process.tool(23, "terminate", json!({"id":id}));
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_required_pin_rejects_missing_pin_before_spawn() {
+    use opcon::rmcp::CONTRACT_META;
+    let mut process = Process::new(&["--allow-control", "mcp", "--require-contract-pin"]);
+    process.initialize();
+    let result = process.rpc(
+        2,
+        "tools/call",
+        json!({"name":"spawn","arguments":{"program":"/bin/sh"}}),
+    );
+    assert_eq!(result["structuredContent"]["code"], "contract_mismatch");
+    let tools = process.rpc(3, "tools/list", json!({}));
+    let pin = tools["tools"][0]["_meta"][CONTRACT_META].clone();
+    let result = process.rpc(
+        4,
+        "tools/call",
+        json!({
+            "name":"observe", "arguments":{},
+            "_meta":{CONTRACT_META:pin}
+        }),
+    );
+    assert_eq!(result["structuredContent"]["code"], "missing_session");
+}

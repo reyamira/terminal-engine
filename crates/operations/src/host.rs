@@ -181,8 +181,23 @@ impl TerminalOperations {
         tool: &str,
         arguments: Value,
     ) -> Result<Operation, Failure> {
-        let prepared = TerminalContract::registry().prepare(surface, tool, arguments)?;
-        self.dispatch(scheduler, TerminalContract::decode(prepared)?)
+        self.call_pinned(scheduler, surface, tool, arguments, None)
+    }
+
+    /// Check an optional contract identity before preparing or dispatching a call.
+    pub fn call_pinned(
+        &mut self,
+        scheduler: &mut Scheduler,
+        surface: Surface,
+        tool: &str,
+        arguments: Value,
+        pin: Option<&Value>,
+    ) -> Result<Operation, Failure> {
+        crate::projection::verify_pin(TerminalContract::registry(), surface.clone(), pin)?;
+        self.dispatch(
+            scheduler,
+            TerminalContract::prepare(surface, tool, arguments)?,
+        )
     }
 
     /// Dispatch a typed request from this service or an enclosing application service.
@@ -214,6 +229,10 @@ impl TerminalOperations {
                 scheduler,
                 self.id(scheduler, &request.session_id)?,
             )?)?,
+            TerminalRequest::Diagnostics { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                encode(scheduler.session(id).ok_or_else(missing)?.diagnostics())?
+            }
             TerminalRequest::Capture { request } => {
                 let id = self.id(scheduler, &request.session_id)?;
                 let permit = self.reserve_pending()?;

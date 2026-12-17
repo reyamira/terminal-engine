@@ -10,6 +10,7 @@ mod protocol;
 mod reports;
 #[cfg(feature = "session")]
 mod signals;
+mod timeline;
 
 fn shell(phase: ShellPhase, exit_code: Option<i32>) -> Event<'static> {
     Event::Shell {

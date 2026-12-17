@@ -476,3 +476,40 @@ fn accepted_interaction_cancellation_preserves_receipts_and_delivery_lookup() {
     assert_eq!(first_receipt.start, receipt.end);
     assert_eq!(diagnostics.accepted_input_bytes, first_receipt.end);
 }
+
+#[test]
+fn projected_pin_mismatch_never_reaches_host_input() {
+    let input = Arc::new(Mutex::new(Vec::new()));
+    let mut scheduler = Scheduler::default();
+    let id = scheduler
+        .insert(Session::attach(SessionOptions::default(), Input(input.clone())).unwrap())
+        .unwrap();
+    let mut operations = TerminalOperations::new(Permissions::all());
+    operations.set_latest(&scheduler, id).unwrap();
+    let pin = serde_json::to_value(contract::TerminalContract::registry().identity(Surface::Mcp))
+        .unwrap();
+    let error = match operations.call_pinned(
+        &mut scheduler,
+        Surface::Cli,
+        "send",
+        json!({"text":"must-not-arrive"}),
+        Some(&pin),
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("a wrong-surface pin must fail"),
+    };
+    assert_eq!(error.code, "contract_mismatch");
+    assert!(input.lock().unwrap().is_empty());
+    let pin = serde_json::to_value(contract::TerminalContract::registry().identity(Surface::Cli))
+        .unwrap();
+    operations
+        .call_pinned(
+            &mut scheduler,
+            Surface::Cli,
+            "send",
+            json!({"text":"accepted"}),
+            Some(&pin),
+        )
+        .unwrap();
+    assert_eq!(&*input.lock().unwrap(), b"accepted");
+}

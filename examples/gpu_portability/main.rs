@@ -170,32 +170,70 @@ fn transparent_smoke(
     check_presentation(device, queue, &renderer, &mut readback, &updated)?;
     #[cfg(feature = "render-cpu")]
     {
-        let cpu =
-            terminal_engine::headless::Renderer::new(options)?.render_session(&mut session)?;
-        // CPU screenshots are straight alpha; compare the GPU's premultiplied contract.
-        let maximum = cpu
-            .rgba()
-            .chunks_exact(4)
-            .zip(updated.chunks_exact(4))
-            .flat_map(|(cpu, gpu)| {
-                let alpha = u16::from(cpu[3]);
-                [
-                    ((u16::from(cpu[0]) * alpha + 127) / 255) as u8,
-                    ((u16::from(cpu[1]) * alpha + 127) / 255) as u8,
-                    ((u16::from(cpu[2]) * alpha + 127) / 255) as u8,
-                    cpu[3],
-                ]
-                .into_iter()
-                .zip(gpu)
-                .map(|(a, b)| a.abs_diff(*b))
-            })
-            .max()
-            .unwrap_or(0);
-        if maximum > 4 {
-            return Err(
-                format!("transparent CPU/GPU fixture exceeds four byte levels: {maximum}").into(),
-            );
+        use terminal_engine::headless::{ImeAttribute, ImeComposition, ImeStyle, Renderer};
+        let mut target = Renderer::new(options)?.target();
+        let cpu = target.render_session(&mut session)?;
+        compare_pixels(cpu.rgba(), &updated)?;
+        let preedit = ImeComposition {
+            text: "e\u{301}日本".into(),
+            attributes: vec![ImeAttribute {
+                range: 0..3,
+                style: ImeStyle {
+                    foreground: Some(0x90ee90),
+                    bold: true,
+                    ..Default::default()
+                },
+            }],
+            selection: Some(3..6),
+            caret: Some(6),
+        };
+        target.set_composition(Some(preedit.clone()))?;
+        renderer.set_composition(Some(preedit))?;
+        renderer.render(&mut session)?;
+        let composed = readback.read(device, queue, renderer.native_texture())?;
+        compare_pixels(target.render_session(&mut session)?.rgba(), &composed)?;
+        if composed == updated
+            || target.ime_rect().is_none()
+            || target.ime_rect() != renderer.ime_rect()
+        {
+            return Err("IME paint or candidate anchor diverged".into());
         }
+        renderer.cancel_composition();
+        renderer.render(&mut session)?;
+        if readback.read(device, queue, renderer.native_texture())? != updated {
+            return Err("composition cancellation left stale pixels".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "render-cpu")]
+fn compare_pixels(cpu: &[u8], gpu: &[u8]) -> Result<()> {
+    if cpu.len() != gpu.len() {
+        return Err("CPU and GPU dimensions diverged".into());
+    }
+    // CPU screenshots are straight alpha; compare the GPU's premultiplied contract.
+    let maximum = cpu
+        .chunks_exact(4)
+        .zip(gpu.chunks_exact(4))
+        .flat_map(|(cpu, gpu)| {
+            let alpha = u16::from(cpu[3]);
+            [
+                ((u16::from(cpu[0]) * alpha + 127) / 255) as u8,
+                ((u16::from(cpu[1]) * alpha + 127) / 255) as u8,
+                ((u16::from(cpu[2]) * alpha + 127) / 255) as u8,
+                cpu[3],
+            ]
+            .into_iter()
+            .zip(gpu)
+            .map(|(a, b)| a.abs_diff(*b))
+        })
+        .max()
+        .unwrap_or(0);
+    if maximum > 4 {
+        return Err(
+            format!("transparent CPU/GPU fixture exceeds four byte levels: {maximum}").into(),
+        );
     }
     Ok(())
 }
@@ -371,6 +409,7 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
             "unicode_and_decorations": true,
             "cache_trim": true,
             "cpu_parity": cfg!(feature = "render-cpu"),
+            "rich_ime_parity": cfg!(feature = "render-cpu"),
             "fresh_device_rebind": cfg!(feature = "render-cpu"),
         })
     );

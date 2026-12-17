@@ -1,5 +1,5 @@
 use super::Source;
-use crate::Result;
+use crate::{Error, ErrorKind, Result};
 use libghostty_vt::{
     Terminal,
     point::{Coordinate, Point, Space},
@@ -29,12 +29,28 @@ pub(crate) struct SearchHighlights {
     previous_columns: u32,
     previous_ranges: Vec<Range>,
     previous_selected: Option<Range>,
+    captured: Option<uuid::Uuid>,
 }
 
 impl SearchHighlights {
     /// Read the bound native search, not the host's last search response.
     /// That response can be stale after output, scroll, or an active-screen switch.
     pub(crate) fn update(&mut self, source: &mut Source<'_>) -> Result<bool> {
+        self.update_bounded(source, usize::MAX)
+    }
+
+    /// Bound detached search storage before copying or collecting native ranges.
+    pub(crate) fn update_bounded(&mut self, source: &mut Source<'_>, bytes: usize) -> Result<bool> {
+        let range_limit = bytes / std::mem::size_of::<Range>();
+        if let Source::Captured(frame) = source {
+            if self.captured == Some(frame.id) {
+                if self.ranges.len() > range_limit {
+                    return Err(capture_limit());
+                }
+                return Ok(false);
+            }
+        }
+        self.captured = None;
         let (columns, rows) = {
             let frame = source.frame()?;
             (frame.columns, frame.rows)
@@ -44,9 +60,20 @@ impl SearchHighlights {
         std::mem::swap(&mut self.ranges, &mut self.previous_ranges);
         self.ranges.clear();
         self.previous_selected = self.selected.take();
-        source.with_search(|terminal, search, storage| {
-            self.capture(terminal, search, storage, rows)
-        })?;
+        if let Source::Captured(frame) = source {
+            let search = &frame.search;
+            if search.ranges.len() > range_limit {
+                return Err(capture_limit());
+            }
+            self.ranges.try_reserve_exact(search.ranges.len())?;
+            self.ranges.extend_from_slice(&search.ranges);
+            self.selected = search.selected;
+            self.captured = Some(frame.id);
+        } else {
+            source.with_search(|terminal, search, storage| {
+                self.capture(terminal, search, storage, rows, range_limit)
+            })?;
+        }
         Ok(self.columns != self.previous_columns
             || self.ranges != self.previous_ranges
             || self.selected != self.previous_selected)
@@ -58,6 +85,7 @@ impl SearchHighlights {
         search: &mut Search<'_>,
         storage: &mut MatchBuffer,
         rows: u32,
+        range_limit: usize,
     ) -> Result<()> {
         // selected_match performs the same bounded feed as native rendering.
         let selected = search.selected_match(terminal)?;
@@ -75,7 +103,19 @@ impl SearchHighlights {
         self.selected = selected.map(clip).transpose()?.flatten();
         for selection in search.viewport_matches(terminal, storage)? {
             if let Some(range) = clip(selection)? {
-                self.ranges.try_reserve(1)?;
+                if self.ranges.len() == range_limit {
+                    return Err(capture_limit());
+                }
+                if self.ranges.len() == self.ranges.capacity() {
+                    let capacity = self
+                        .ranges
+                        .capacity()
+                        .max(4)
+                        .saturating_mul(2)
+                        .min(range_limit);
+                    self.ranges
+                        .try_reserve_exact(capacity - self.ranges.len())?;
+                }
                 self.ranges.push(range);
             }
         }
@@ -137,6 +177,13 @@ impl SearchHighlights {
             }
         }
     }
+}
+
+fn capture_limit() -> Error {
+    Error::new(
+        ErrorKind::LimitExceeded,
+        "detached search capture limit exceeded",
+    )
 }
 
 fn viewport_range(

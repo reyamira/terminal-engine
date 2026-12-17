@@ -765,6 +765,7 @@ async fn admitted_reads_drain_after_cancellation_revocation_and_expiry() {
         for mode in 0..4 {
             let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
             let server = Network::direct(SecretKey::generate()).bind().await.unwrap();
+            server.set_alpns(vec![crate::TERMINAL_ALPN.to_vec()]);
             let broker = Broker::new(endpoint);
             let contact = Contact {
                 name: "held responses".into(),

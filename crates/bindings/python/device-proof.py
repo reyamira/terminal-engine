@@ -44,10 +44,10 @@ def start(binary, directory, config, services):
     return te.device_endpoint_from_file(str(directory / "control.json"))
 
 
-def approval(write, session=None):
+def approval(write, session=None, history=False):
     return {
         "name": "generated-app",
-        "grant": {"access": {"write": write}, "session": session, "expires": None},
+        "grant": {"access": {"write": write, "history": history}, "session": session, "expires": None},
     }
 
 
@@ -92,11 +92,13 @@ def proof(binary):
             run(binary, "init", app_dir)
             directory_enabled = hasattr(te.DeviceClient, "directory")
             config = {"directory": True} if directory_enabled else {}
-            start(binary, host_dir, {**config, "commands": [["/bin/cat"], ["/bin/cat"]]}, services)
+            start(binary, host_dir, {
+                **config, "commands": [["/bin/cat"], ["/bin/cat"]], "history": True,
+            }, services)
             endpoint = start(binary, app_dir, config, services)
             ticket = control(binary, host_dir, {
                 "op": "invite", "name": "generated-device",
-                "grant": approval(True)["grant"], "ttl": 90, "automatic": True,
+                "grant": approval(True, history=True)["grant"], "ttl": 90, "automatic": True,
             })
             enrolled = control(binary, app_dir, {
                 "op": "redeem", "ticket": ticket, "name": "generated-host",
@@ -113,7 +115,9 @@ def proof(binary):
             clients.append(client)
             assert client.id() == app_id
             denied(client.hosts)
-            control(binary, app_dir, {"op": "set_app", "id": app_id, "identity": approval(True)})
+            control(binary, app_dir, {
+                "op": "set_app", "id": app_id, "identity": approval(True, history=True),
+            })
             hosts = client.hosts()
             assert [(host.host_id, host.name) for host in hosts] == [(host_id, "generated-host")]
             sessions = client.sessions(host_id)
@@ -123,6 +127,9 @@ def proof(binary):
             assert initial.cursor.session_id == first.session_id
             assert client.sync(second).cursor.session_id == second.session_id
             assert client.sync(first).cursor.session_id == first.session_id
+            raw_snapshot = json.loads(client.diagnostics_json(first))
+            assert raw_snapshot["replica"]["scope"] == "local_replica"
+            assert raw_snapshot["target"] is None  # Raw calls do not invent a target lease.
             if directory_enabled:
                 entry = client.directory(host_id)
                 assert entry.host_id == host_id and entry.expires > int(time.time())
@@ -176,6 +183,24 @@ def proof(binary):
                 observed = target.watch(max(1, int(remaining * 1000)))
             assert isinstance(target.receipt(target_id), te.RemoteInputStatus.ACCEPTED)
             assert "target-only" not in other_target.sync().observation.text
+            snapshot_text = target.diagnostics_json()
+            snapshot = json.loads(snapshot_text)
+            assert snapshot["target"]["lease"] == "held"
+            assert snapshot["replica"]["initialized"] is True
+            for private in ("target-only", "generated-device", host_id, first.session_id, app_id):
+                assert private not in snapshot_text
+            assert json.loads(target.history_json(None, 8))["entries"] == []
+            manifest = target.export_artifact(te.ArtifactKind.CHECKPOINT)
+            saved_manifest = te.ArtifactManifest.from_json(manifest.to_json())
+            assert saved_manifest.session_id() == first.session_id
+            assert saved_manifest.content_id() == manifest.content_id()
+            assert target.artifact_range(saved_manifest, 0) == client.artifact_range(first, manifest, 0)
+            denied(lambda: client.artifact_range(second, manifest, 0))
+            denied(lambda: target.artifact_range(manifest, 1))
+            malformed = json.loads(manifest.to_json())
+            malformed["size"] = 0
+            denied(lambda: te.ArtifactManifest.from_json(json.dumps(malformed)))
+            assert target.lease() == te.DeviceLeaseState.HELD
             # Both PTY echo and cat output must arrive before testing an idle watch.
             deadline = time.monotonic() + 4
             while observed.observation.text.count("target-only") < 2:
@@ -269,6 +294,14 @@ def proof(binary):
             denied(lambda: reader.key(first, te.remote_input_id(), typed_key("denied")))
             denied(lambda: reader.sync(second))
             assert "generated-device" in reader.sync(first).observation.text
+            denied(lambda: reader.history_json(first, None, 8))
+            denied(lambda: reader.checkpoint(first))
+            denied(lambda: reader.export_artifact(first, te.ArtifactKind.CHECKPOINT))
+            reader_target = reader.target(first)
+            denied(lambda: reader_target.export_artifact(te.ArtifactKind.CHECKPOINT))
+            reader_snapshot = json.loads(reader_target.diagnostics_json())
+            assert reader_snapshot["target"]["lease"] == "unclaimed"
+            reader_target.close()
             if directory_enabled:
                 previous = reader.directory(host_id)
                 assert [s.session_id for s in previous.sessions] == [first.session_id]

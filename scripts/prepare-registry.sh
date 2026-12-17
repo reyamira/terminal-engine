@@ -165,7 +165,8 @@ registry-tailnet = ["registry-device", "terminal-engine-remote/tailnet"]
 registry-directory = ["registry-device", "terminal-engine-remote/directory"]
 registry-blobs = ["terminal-engine-remote/blobs"]
 registry-history = ["terminal-engine-remote/history-store"]
-registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop", "registry-directory", "registry-blobs", "registry-history"]
+registry-delivery = ["terminal-engine-remote/delivery-store"]
+registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop", "registry-directory", "registry-blobs", "registry-history", "registry-delivery"]
 ''')
 (consumer / 'src' / 'main.rs').write_text('''use terminal_engine::{Session, SessionOptions};
 use terminal_engine_operations::{Permissions, TerminalOperations};
@@ -183,13 +184,22 @@ fn main() -> terminal_engine::Result<()> {
     let _ = directory_api;
     #[cfg(feature = "registry-blobs")]
     let _ = blobs_api;
+    #[cfg(feature = "registry-delivery")]
+    let _ = terminal_engine_remote::Host::with_delivery;
     let mut scheduler = terminal_engine::Scheduler::default();
     let (_host, mut owner) = terminal_engine_remote::Host::embedded(&scheduler);
     owner.pump(&mut scheduler).expect("service existing scheduler");
+    let _local = terminal_engine_remote::target::Target::local(
+        std::sync::Arc::new(_host), terminal_engine_remote::Access::READ_ONLY,
+    );
     let _operations = TerminalOperations::new(Permissions::read_only());
     let mut session = Session::replay(SessionOptions::default())?;
     session.start_document(Default::default())?;
+    session.set_semantic_timeline_capacity(16);
     session.feed(b"\\x1b]133;C\\x07registry-ready\\x1b]133;D;0\\x07")?;
+    assert_eq!(session.diagnostics().shell_phase, Some(terminal_engine::ShellPhase::CommandEnd));
+    assert!(session.semantic_timeline(0).entries.iter().any(|entry|
+        entry.command.as_ref().is_some_and(|command| command.completion_observed)));
     let history = session.document().unwrap();
     let hit = history.search("registry-ready").next().unwrap();
     assert_eq!(history.resolve(hit.reference), Some("registry-ready"));
@@ -208,8 +218,8 @@ async fn device_api(
 ) -> terminal_engine_remote::Result<()> {
     let _: std::collections::HashMap<terminal_engine_remote::EndpointId, String> = client.hosts().await?;
     let _: Vec<terminal_engine_remote::SessionId> = client.sessions(host).await?;
-    let mut target = terminal_engine_remote::device::target::TargetClient::new(client.clone(), host, session);
-    target.sync().await?;
+    let source = terminal_engine_remote::target::Target::device(client.clone(), host);
+    let mut target = source.attach(session).await?;
     let _observation = target.observation()?;
     target.close().await?;
     client.sync(host, session, replica).await?;
@@ -250,7 +260,7 @@ if [[ $consumer == true ]]; then
   cd "$output/consumer"
   cargo metadata --offline --all-features --format-version 1 > "$output/consumer-metadata.json"
   cargo run --offline --locked --release
-  for feature in registry-device registry-discovery registry-relay registry-tailnet registry-directory registry-blobs registry-history; do
+  for feature in registry-device registry-discovery registry-relay registry-tailnet registry-directory registry-blobs registry-history registry-delivery; do
     cargo check --offline --locked --release --features "$feature"
   done
   cargo check --offline --locked --release --all-features

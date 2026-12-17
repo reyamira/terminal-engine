@@ -3719,6 +3719,7 @@ dependencies = [
  "clap",
  "jsonschema",
  "opcon-macros",
+ "rmcp",
  "schemars",
  "serde",
  "serde_json",
@@ -5347,6 +5348,7 @@ dependencies = [
  "terminal-engine-render-interop",
  "terminal-engine-vt",
  "tiny-skia 0.12.0",
+ "unicode-segmentation",
  "uuid",
  "wgpu",
 ]

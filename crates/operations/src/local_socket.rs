@@ -201,13 +201,32 @@ impl Remote {
         arguments: serde_json::Value,
         cancellation: CancellationToken,
     ) -> Result<serde_json::Value, crate::contract::Failure> {
+        self.call_pinned(tool, arguments, None, cancellation).await
+    }
+
+    /// Each connection pins the compiled socket contract, including after reconnect.
+    /// An explicit pin replaces that default and is checked by the server.
+    pub async fn call_pinned(
+        &mut self,
+        tool: &str,
+        arguments: serde_json::Value,
+        pin: Option<&serde_json::Value>,
+        cancellation: CancellationToken,
+    ) -> Result<serde_json::Value, crate::contract::Failure> {
+        static EXPECTED: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+            serde_json::to_value(
+                crate::persistent::contract::SocketContract::registry()
+                    .identity(crate::persistent::contract::surface()),
+            )
+            .expect("contract identity serializes")
+        });
         if cancellation.is_cancelled() {
             return Err(crate::contract::Failure {
                 code: "cancelled".into(),
                 message: "The operation was cancelled.".into(),
             });
         }
-        self.exchange(tool, arguments, cancellation)
+        self.exchange(tool, arguments, pin.or(Some(&EXPECTED)), cancellation)
             .await
             .unwrap_or_else(|error| {
                 Err(crate::contract::Failure {
@@ -217,14 +236,40 @@ impl Remote {
             })
     }
 
+    /// Discover the peer's manifest without a pin, attachment, or mutation.
+    pub async fn manifest(&mut self) -> Result<opcon::Manifest, crate::contract::Failure> {
+        let value = self
+            .exchange(
+                "manifest",
+                serde_json::json!({}),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .map_err(|error| crate::contract::Failure::new("connection", error))??;
+        serde_json::from_value(value)
+            .map_err(|error| crate::contract::Failure::new("invalid_data", error))
+    }
+
     async fn exchange(
         &mut self,
         tool: &str,
         arguments: serde_json::Value,
+        pin: Option<&serde_json::Value>,
         cancellation: CancellationToken,
     ) -> io::Result<Result<serde_json::Value, crate::contract::Failure>> {
-        let mut frame =
-            serde_json::to_vec(&serde_json::json!({"tool":tool,"arguments":arguments}))?;
+        #[derive(serde::Serialize)]
+        struct Envelope<'a> {
+            tool: &'a str,
+            arguments: serde_json::Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            contract: Option<&'a serde_json::Value>,
+        }
+        let mut frame = serde_json::to_vec(&Envelope {
+            tool,
+            arguments,
+            contract: pin,
+        })?;
         frame.push(b'\n');
         if frame.len() > MAX_FRAME {
             return Err(io::Error::new(

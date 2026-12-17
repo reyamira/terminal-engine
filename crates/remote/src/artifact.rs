@@ -83,42 +83,74 @@ impl Manifest {
         }
         Ok(())
     }
+
+    pub(crate) fn request_range(&self, session: Option<SessionId>, offset: u64) -> Result<Request> {
+        if session.is_some_and(|session| self.session != session) {
+            return Err(invalid("artifact belongs to another session"));
+        }
+        self.validate()?;
+        if offset >= self.size || offset % CHUNK as u64 != 0 {
+            return Err(invalid("artifact offset must name an aligned range"));
+        }
+        Ok(Request::Artifact {
+            id: self.id,
+            offset,
+        })
+    }
+
+    pub(crate) fn verified_range(&self, response: Response) -> Result<Range> {
+        let Response::Artifact(range) = response else {
+            return Err(crate::validation::unexpected());
+        };
+        self.verify_range(&range)?;
+        Ok(range)
+    }
+}
+
+#[cfg(feature = "device")]
+impl crate::device::DeviceClient {
+    /// Export one history-authorized session through an approved local app.
+    pub async fn artifact_export(
+        &self,
+        host: crate::EndpointId,
+        session: SessionId,
+        kind: Kind,
+    ) -> Result<Manifest> {
+        match self
+            .remote(host, Some(session), Request::Export { kind })
+            .await?
+        {
+            Response::Export(manifest) => Ok(manifest),
+            _ => Err(crate::validation::unexpected()),
+        }
+    }
+
+    /// Fetch one verified chunk. The manifest must belong to the selected session.
+    pub async fn artifact_range(
+        &self,
+        host: crate::EndpointId,
+        session: SessionId,
+        manifest: &Manifest,
+        offset: u64,
+    ) -> Result<Range> {
+        let request = manifest.request_range(Some(session), offset)?;
+        manifest.verified_range(self.remote(host, Some(session), request).await?)
+    }
 }
 
 impl Client {
     /// Export the attached session. Recording exports seal the opted-in capture.
     /// Save the manifest to resume the same immutable export after reconnecting.
     pub async fn artifact_export(&self, kind: Kind) -> Result<Manifest> {
-        let Response::Export(manifest) = self.call(Request::Export { kind }).await? else {
-            return Err(invalid("expected artifact manifest"));
-        };
-        manifest.validate()?;
-        if manifest.kind != kind {
-            return Err(invalid("artifact kind mismatch"));
+        match self.call(Request::Export { kind }).await? {
+            Response::Export(manifest) => Ok(manifest),
+            _ => Err(crate::validation::unexpected()),
         }
-        Ok(manifest)
     }
 
     /// Fetch and verify one aligned range of an existing export.
     pub async fn artifact_range(&self, manifest: &Manifest, offset: u64) -> Result<Range> {
-        manifest.validate()?;
-        if offset >= manifest.size || offset % CHUNK as u64 != 0 {
-            return Err(invalid("artifact offset must name an aligned range"));
-        }
-        let Response::Artifact(range) = self
-            .call(Request::Artifact {
-                id: manifest.id,
-                offset,
-            })
-            .await?
-        else {
-            return Err(invalid("expected artifact range"));
-        };
-        if range.offset != offset {
-            return Err(invalid("artifact response offset mismatch"));
-        }
-        manifest.verify_range(&range)?;
-        Ok(range)
+        manifest.verified_range(self.call(manifest.request_range(None, offset)?).await?)
     }
 
     /// Resume into an exclusive, read/write regular file without append mode.

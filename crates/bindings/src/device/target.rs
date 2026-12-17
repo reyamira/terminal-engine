@@ -1,7 +1,7 @@
 use super::*;
 use crate::remote::failed;
 use std::cell::Cell;
-use terminal_engine_remote::device::target::{LeaseState, TargetClient};
+use terminal_engine_remote::target::{LeaseState, TargetClient};
 use tokio::sync::{MutexGuard, watch};
 
 /// Read waits do not lock replica state or writer lease operations.
@@ -55,6 +55,31 @@ impl TargetState {
             Ok(())
         }
     }
+    pub(super) fn diagnostics(&self) -> Result<serde_json::Value> {
+        self.check_open()?;
+        // Never wait behind a pending writer just to inspect it.
+        let native = self.native.try_lock().ok();
+        let evidence = native
+            .as_ref()
+            .and_then(|guard| guard.as_ref())
+            .map(|native| {
+                let snapshot = native.diagnostics();
+                serde_json::json!({
+                    "kind": snapshot.kind,
+                    "closed": snapshot.closed,
+                    "lease": snapshot.lease,
+                    "uncertain_input": snapshot.uncertain_input,
+                })
+            });
+        Ok(serde_json::json!({
+            "scope": "device_target",
+            "native_operation_active": native.is_none(),
+            "target": evidence,
+            "read_uncertain": self.read_uncertain.get(),
+            "replica": self.replica.diagnostics()?,
+        }))
+    }
+
     async fn synchronize(&self, timeout: Option<Duration>) -> Result<RemoteObservation> {
         let mut closed = self.closed.subscribe();
         self.check_open()?;
@@ -185,6 +210,77 @@ impl DeviceTarget {
                 LeaseState::Held if !target.read_uncertain.get() => DeviceLeaseState::Held,
                 _ => DeviceLeaseState::Uncertain,
             })
+        })
+    }
+    /// Privacy-safe local evidence. No remote resource or route measurement is implied.
+    /// `target` contains native lease/delivery evidence; `replica` describes the local copy.
+    /// `read_uncertain` can make a held native lease uncertain in this binding.
+    pub fn diagnostics_json(&self) -> Result<String> {
+        self.run(
+            |target| async move { serde_json::to_string(&target.diagnostics()?).map_err(failed) },
+        )
+    }
+
+    /// Freeze an immutable export without claiming input. The existing history grant applies.
+    /// Recording export seals opted-in capture; native payloads require a trusted source.
+    pub fn export_artifact(
+        &self,
+        kind: crate::ArtifactKind,
+    ) -> Result<Arc<crate::ArtifactManifest>> {
+        self.run(move |target| async move {
+            let mut native = target.native().await?;
+            let native = native
+                .as_mut()
+                .ok_or(RemoteError::Closed)?
+                .artifact_export(kind)
+                .await
+                .map_err(remote)?;
+            Ok(Arc::new(crate::ArtifactManifest { native }))
+        })
+    }
+
+    /// Fetch one verified immutable range for this target's session.
+    pub fn artifact_range(
+        &self,
+        manifest: Arc<crate::ArtifactManifest>,
+        offset: u64,
+    ) -> Result<Vec<u8>> {
+        self.run(move |target| async move {
+            let mut native = target.native().await?;
+            Ok(native
+                .as_mut()
+                .ok_or(RemoteError::Closed)?
+                .artifact_range(&manifest.native, offset)
+                .await
+                .map_err(remote)?
+                .bytes)
+        })
+    }
+
+    /// Sensitive history under the existing host grant. This never claims a writer.
+    pub fn history_json(&self, after: Option<u64>, limit: u32) -> Result<String> {
+        self.run(move |target| async move {
+            let mut native = target.native().await?;
+            let history = native
+                .as_mut()
+                .ok_or(RemoteError::Closed)?
+                .history(after, limit)
+                .await
+                .map_err(remote)?;
+            serde_json::to_string(&history).map_err(failed)
+        })
+    }
+
+    /// Sensitive native checkpoint from the trusted host, subject to its existing grant.
+    pub fn checkpoint(&self) -> Result<Vec<u8>> {
+        self.run(|target| async move {
+            let mut native = target.native().await?;
+            native
+                .as_mut()
+                .ok_or(RemoteError::Closed)?
+                .checkpoint()
+                .await
+                .map_err(remote)
         })
     }
     pub fn sync(&self) -> Result<RemoteObservation> {
@@ -339,5 +435,46 @@ impl DeviceTarget {
             target.check_open()?;
             operation(target).await
         })
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn pending_native_operation_does_not_block_diagnostics_or_fabricate_lease() {
+        let key = DeviceAppKey::generate();
+        let host = key.id();
+        let source = terminal_engine::Session::replay(Default::default()).unwrap();
+        let client = DeviceClient::connect(
+            DeviceEndpoint {
+                endpoint_id: host.clone(),
+                address: "127.0.0.1:1".into(),
+            },
+            key,
+        )
+        .unwrap();
+        let target = client
+            .target(DeviceSession {
+                host_id: host,
+                session_id: source.id().to_string(),
+            })
+            .unwrap();
+        target
+            .run(|target| async move {
+                let _pending = target.native().await?;
+                let snapshot = target.diagnostics()?;
+                assert_eq!(snapshot["native_operation_active"], true);
+                assert!(snapshot["target"].is_null());
+                assert_eq!(snapshot["replica"]["initialized"], false);
+                Ok(())
+            })
+            .unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&target.diagnostics_json().unwrap()).unwrap();
+        assert_eq!(snapshot["native_operation_active"], false);
+        assert_eq!(snapshot["target"]["lease"], "unclaimed");
+        client.close().unwrap();
     }
 }

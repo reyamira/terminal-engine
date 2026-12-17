@@ -20,6 +20,15 @@ name = "terminal-engine-device"
 path = "src/bin/terminal-engine-device.rs"
 required-features = ["device"]
 
+[[bin]]
+name = "terminal-engine-supervisor"
+path = "src/bin/terminal-engine-supervisor.rs"
+required-features = ["device"]
+
+[[example]]
+name = "wan_pair"
+required-features = ["device"]
+
 [[example]]
 name = "reliability_tailnet"
 required-features = ["tailnet"]
@@ -32,6 +41,7 @@ tailnet = ["device", "dep:time", "dep:hyper", "dep:hyper-util", "dep:http-body-u
 directory = ["device", "dep:iroh-docs", "dep:iroh-blobs", "dep:redb"]
 blobs = ["dep:iroh-blobs", "dep:bao-tree"]
 history-store = ["terminal-engine/history-store"]
+delivery-store = ["dep:redb"]
 
 [dependencies]
 bao-tree = { version = "0.16", default-features = false, features = ["validate"], optional = true }

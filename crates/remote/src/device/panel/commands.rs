@@ -18,6 +18,7 @@ pub(super) enum View {
     Devices,
     Apps,
     Pending,
+    Guests,
     Hosts,
     Active,
     Address,
@@ -73,6 +74,7 @@ pub(super) fn parse(line: &str) -> Result<Command> {
         ("apps", None, None, None) => Command::View(View::Apps),
         ("pending", None, None, None) => Command::View(View::Pending),
         ("hosts", None, None, None) => Command::View(View::Hosts),
+        ("guests", None, None, None) => Command::View(View::Guests),
         ("active", None, None, None) => Command::View(View::Active),
         ("address", None, None, None) => Command::View(View::Address),
         ("outbound", None, None, None) => Command::View(View::Outbound),
@@ -101,6 +103,25 @@ pub(super) fn parse(line: &str) -> Result<Command> {
         }),
         ("approve", Some(id), None, None) => Command::Run(Control::Approve { id: endpoint(id)? }),
         ("deny", Some(id), None, None) => Command::Run(Control::Deny { id: endpoint(id)? }),
+        ("approve-control", Some(id), None, None) => Command::Run(Control::ApproveGuestControl {
+            id: endpoint(id)?,
+            write: true,
+        }),
+        ("release-control", Some(id), None, None) => Command::Run(Control::ApproveGuestControl {
+            id: endpoint(id)?,
+            write: false,
+        }),
+        ("request-control", Some(host), None, None) => Command::Run(Control::RequestGuestControl {
+            host: endpoint(host)?,
+        }),
+        ("revoke", Some("guest"), Some(id), None) => {
+            Command::Run(Control::RevokeGuest { id: endpoint(id)? })
+        }
+        ("revoke", Some("invitation"), Some(ticket), None) => {
+            Command::Run(Control::RevokeInvitation {
+                ticket: ticket.to_owned(),
+            })
+        }
         ("revoke", Some("device"), Some(id), None) => {
             Command::Run(Control::RevokeDevice { id: endpoint(id)? })
         }
@@ -174,22 +195,33 @@ pub(super) async fn guided(guide: Guide, input: &mut Input, ui: &Ui) -> Result<O
         }
         Guide::Share(session) => {
             ui.heading("SHARE ONE SESSION")?;
-            ui.line("The ticket holder sees only this session's current visible screen.")?;
+            ui.line("By default, the guest sees only this session's current visible screen.")?;
             ui.line("Access expires after the share lifetime. Redeem within five minutes.")?;
             let session = match session {
                 Some(session) => session,
                 None => session_id(&input.ask(ui, "Session UUID (see sessions)", None).await?)?,
             };
             let name = name(input.ask(ui, "Name for this share", None).await?)?;
-            let write = input.yes(ui, "Allow terminal input?", false).await?;
+            let history = input
+                .yes(
+                    ui,
+                    "Allow retained terminal history? Files stay blocked.",
+                    false,
+                )
+                .await?;
+            let write = input
+                .yes(ui, "Allow requests for terminal input?", false)
+                .await?;
             if write {
                 ui.line("Input permission gives shell access with the session user's OS rights.")?;
+                ui.line("A guest must request control. Use approve-control ID to approve it.")?;
             }
             let ttl = lifetime(input, ui, "Share lifetime", "10m").await?;
-            Control::Share {
+            Control::ShareHistory {
                 name,
                 session,
                 write,
+                history,
                 ttl,
             }
         }

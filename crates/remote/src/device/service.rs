@@ -136,13 +136,7 @@ impl Device {
             .ok_or_else(|| Error::Disconnected("no loopback address".into()))?;
         let local = EndpointAddr::from(loopback.id()).with_ip_addr(socket);
         let (tx, rx) = mpsc::channel(8);
-        let grants = registry
-            .snapshot()
-            .devices
-            .into_iter()
-            .filter(|(_, i)| i.grant.valid())
-            .map(|(id, i)| (id, i.grant))
-            .collect();
+        let grants = registry.terminal_grants();
         let server = Server::on_endpoint(endpoint.clone(), host, grants, files, tx);
         let stop = CancellationToken::new();
         let runtime = Runtime {

@@ -21,6 +21,56 @@ class LocalContracts(unittest.TestCase):
         self.addCleanup(session.shutdown)
         return session
 
+    def test_keyboard_receipts_private_diagnostics_and_opt_in_timeline(self):
+        session = self.spawn(
+            "stty -echo; printf '\\033]2;before-private-title\\007ready\\n'; "
+            "read -r phase; "
+            "printf '\\033]133;C\\007private-output\\n\\033]133;D;7\\007"
+            "\\033]133;A\\007after\\n'; read -r quit"
+        )
+        session.wait_text("ready", 3000).result()
+        disabled = json.loads(session.semantic_timeline_json(0))
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["entries"], [])
+        self.assertEqual(session.set_semantic_timeline_capacity(2), 2)
+        before = json.loads(session.diagnostics_json())["session"]["pty"]["accepted_input_bytes"]
+        with self.assertRaises(te.BindingError.StaleRevision):
+            session.key(key(te.PhysicalKey.UNIDENTIFIED, "must-not-arrive"),
+                        te.RevisionGuard(frame=0, output=None, signal=None))
+        self.assertEqual(
+            json.loads(session.diagnostics_json())["session"]["pty"]["accepted_input_bytes"],
+            before,
+        )
+        receipt = session.key(key(te.PhysicalKey.UNIDENTIFIED, "go"), None)
+        self.assertEqual(receipt.end() - receipt.start(), 2)
+        session.key(key(), None)
+        session.wait_text("after", 3000).result()
+        delivery = session.input_delivery(receipt)
+        self.assertEqual(delivery.accepted_bytes, 2)
+        self.assertEqual(delivery.delivered_bytes, 2)
+        self.assertIn("private-output", session.read("viewport", "plain"))
+        timeline = json.loads(session.semantic_timeline_json(0))
+        self.assertTrue(timeline["enabled"])
+        self.assertTrue(timeline["gap"])
+        self.assertLessEqual(len(timeline["entries"]), 2)
+        self.assertTrue(any(
+            entry["command"] and entry["command"]["completion_observed"]
+            and entry["command"]["exit_code"] == 7
+            for entry in timeline["entries"]
+        ))
+        self.assertEqual(
+            json.loads(session.semantic_timeline_json(timeline["next_revision"]))["entries"], [],
+        )
+        snapshot_text = session.diagnostics_json()
+        snapshot = json.loads(snapshot_text)
+        self.assertEqual(snapshot["session"]["protocols"]["osc133"], "observed")
+        for secret in ("private-output", "before-private-title", receipt.session_id()):
+            self.assertNotIn(secret, snapshot_text)
+        session.set_semantic_timeline_capacity(0)
+        cleared = json.loads(session.semantic_timeline_json(0))
+        self.assertFalse(cleared["enabled"])
+        self.assertEqual(cleared["entries"], [])
+
     def test_document_privacy_references_and_utf8_ranges(self):
         session = self.spawn(
             "printf 'ready\\n'; read -r first; "

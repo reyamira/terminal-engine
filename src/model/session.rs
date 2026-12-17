@@ -17,14 +17,6 @@ impl std::fmt::Display for SessionId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionMode {
-    Owned,
-    Attached,
-    Replay,
-}
-
 /// No configured Kitty image budget. Native storage uses the platform's
 /// largest `usize` limit and still allocates only as images arrive.
 pub const DEFAULT_IMAGE_STORAGE_LIMIT: u64 = u64::MAX;

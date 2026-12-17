@@ -24,6 +24,28 @@ impl SharedReplica {
         }
     }
 
+    /// Local restored state only; never a measurement of live host resources or authority.
+    pub(crate) fn diagnostics(&self) -> Result<serde_json::Value> {
+        let state = self.state.borrow();
+        let replica = &state.1;
+        let session = replica
+            .session()
+            .ok()
+            .map(|session| serde_json::to_value(session.diagnostics()))
+            .transpose()
+            .map_err(failed)?;
+        Ok(serde_json::json!({
+            "scope": "local_replica",
+            "bound": state.0.is_some(),
+            "initialized": replica.cursor().is_some(),
+            "sequence": replica.cursor().map(|cursor| cursor.sequence),
+            "visible_only": replica.cursor().map(|cursor| cursor.is_projected()),
+            "exited": replica.is_exited(),
+            "output_drained": replica.output_drained(),
+            "session": session,
+        }))
+    }
+
     pub(crate) fn reset(&self, session: Option<SessionId>) {
         *self.state.borrow_mut() = (session, Replica::new());
         self.changed.send_replace(());
@@ -211,5 +233,22 @@ mod tests {
         assert_eq!(observation.cursor.sequence, 12);
         assert!(observation.observation.text.contains("baseAB"));
         assert!(!observation.observation.text.contains("baseAAB"));
+    }
+
+    #[test]
+    fn replica_diagnostics_omit_content_and_source_identity() {
+        let shared = SharedReplica::new(None);
+        let empty = shared.diagnostics().unwrap();
+        assert!(empty["session"].is_null());
+        assert_eq!(empty["initialized"], false);
+        let full = checkpoint();
+        let session = full.cursor.session;
+        shared.state.borrow_mut().1.apply(full).unwrap();
+        let snapshot = shared.diagnostics().unwrap();
+        assert_eq!(snapshot["scope"], "local_replica");
+        assert_eq!(snapshot["initialized"], true);
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(!text.contains("base"));
+        assert!(!text.contains(&session.to_string()));
     }
 }

@@ -1,6 +1,6 @@
 //! Private enrollment state. The caller holds the daemon's stable sibling lock.
 
-use super::{Contact, Identity, now};
+use super::{Contact, GuestGrant, Identity, now};
 use crate::{EndpointAddr, EndpointId, Error, Result, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,9 @@ pub struct Snapshot {
     pub publishers: HashMap<EndpointId, Identity>,
     pub pending: HashMap<EndpointId, Identity>,
     pub hosts: HashMap<EndpointId, Contact>,
+    /// Temporary session guests are not enrolled devices.
+    #[serde(default)]
+    pub guests: HashMap<EndpointId, GuestGrant>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -40,6 +43,8 @@ struct Invitation {
     automatic: bool,
     #[serde(default)]
     generation: u64,
+    #[serde(default)]
+    guest: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -156,6 +161,22 @@ impl State {
                 return Err(Error::Denied);
             }
         }
+        for (id, guest) in &self.snapshot.guests {
+            self.external(*id)?;
+            let grant = &guest.identity.grant;
+            if grant.session.is_none()
+                || grant.expires.is_none()
+                || grant.access.files
+                || (grant.access.write && !guest.control_allowed)
+                || self.snapshot.devices.contains_key(id)
+                || self.snapshot.apps.contains_key(id)
+                || self.snapshot.publishers.contains_key(id)
+                || self.snapshot.pending.contains_key(id)
+                || self.revoked.contains(id)
+            {
+                return Err(Error::Denied);
+            }
+        }
         if self
             .snapshot
             .pending
@@ -223,11 +244,20 @@ impl Registry {
 
     #[cfg(feature = "directory")]
     pub(super) fn directory_grant(&self, peer: EndpointId) -> Result<super::Grant> {
-        self.grant(|snapshot| snapshot.devices.get(&peer))
+        self.terminal_grant(peer)
     }
 
     pub(super) fn publisher_grant(&self, peer: EndpointId) -> Result<super::Grant> {
         self.grant(|snapshot| snapshot.publishers.get(&peer))
+    }
+
+    pub(super) fn terminal_grant(&self, peer: EndpointId) -> Result<super::Grant> {
+        self.grant(|snapshot| {
+            snapshot
+                .devices
+                .get(&peer)
+                .or_else(|| snapshot.guests.get(&peer).map(|guest| &guest.identity))
+        })
     }
 
     fn grant(&self, lookup: impl FnOnce(&Snapshot) -> Option<&Identity>) -> Result<super::Grant> {
@@ -251,6 +281,7 @@ impl Registry {
             || state.snapshot.apps.contains_key(&id)
             || state.snapshot.publishers.contains_key(&id)
             || state.snapshot.pending.contains_key(&id)
+            || state.snapshot.guests.contains_key(&id)
             || state
                 .snapshot
                 .devices
@@ -293,6 +324,28 @@ impl Registry {
         ttl: u64,
         automatic: bool,
     ) -> Result<String> {
+        self.invitation(addr, identity, ttl, automatic, false)
+    }
+
+    /// Create a one-shot guest capability. Its grant must be finite and scoped.
+    pub fn share(&self, addr: EndpointAddr, identity: Identity, ttl: u64) -> Result<String> {
+        if identity.grant.session.is_none()
+            || identity.grant.expires.is_none()
+            || identity.grant.access.files
+        {
+            return Err(Error::Denied);
+        }
+        self.invitation(addr, identity, ttl.min(300), true, true)
+    }
+
+    fn invitation(
+        &self,
+        addr: EndpointAddr,
+        identity: Identity,
+        ttl: u64,
+        automatic: bool,
+        guest: bool,
+    ) -> Result<String> {
         let expires = now().checked_add(ttl).filter(|_| ttl != 0).ok_or_else(|| {
             Error::Invalid("invitation lifetime must be positive and finite".into())
         })?;
@@ -314,6 +367,9 @@ impl Registry {
             state
                 .invitations
                 .retain(|_, invite| invite.expires > now() && invite.identity.grant.valid());
+            if state.invitations.len() >= 128 {
+                return Err(Error::Busy);
+            }
             state.invitations.insert(
                 hash,
                 Invitation {
@@ -321,6 +377,7 @@ impl Registry {
                     expires,
                     automatic,
                     generation: state.generation,
+                    guest,
                 },
             );
             Ok(())
@@ -331,11 +388,21 @@ impl Registry {
     /// Consume a ticket and persist approval or pending consent in one commit.
     /// Expired device grants and pending requests can be replaced by fresh consent.
     pub fn redeem(&self, peer: EndpointId, ticket: &str) -> Result<bool> {
+        self.redeem_ticket(peer, ticket, false)
+    }
+
+    /// Redeem only a temporary share; a guest can never accidentally enroll.
+    pub fn redeem_guest(&self, peer: EndpointId, ticket: &str) -> Result<bool> {
+        self.redeem_ticket(peer, ticket, true)
+    }
+
+    fn redeem_ticket(&self, peer: EndpointId, ticket: &str, guest_only: bool) -> Result<bool> {
         let addr = destination(ticket)?;
         let hash = ticket_hash(ticket);
         self.change(|state| {
             state.external(peer)?;
             if addr.id != state.device
+                || state.snapshot.guests.contains_key(&peer)
                 || state
                     .snapshot
                     .devices
@@ -350,7 +417,21 @@ impl Registry {
             {
                 return Err(Error::Denied);
             }
+            let guest = state
+                .invitations
+                .get(&hash)
+                .is_some_and(|invite| invite.guest);
+            if guest
+                && (state.snapshot.devices.contains_key(&peer)
+                    || state.snapshot.pending.contains_key(&peer)
+                    || state.snapshot.publishers.contains_key(&peer))
+            {
+                return Err(Error::Denied);
+            }
             let invitation = state.invitations.get(&hash).ok_or(Error::Denied)?;
+            if guest_only && !invitation.guest {
+                return Err(Error::Denied);
+            }
             if invitation.expires <= now()
                 || !invitation.identity.grant.valid()
                 || (invitation.automatic
@@ -365,6 +446,28 @@ impl Registry {
                 .invitations
                 .remove(&hash)
                 .expect("validated invitation");
+            if invitation.guest {
+                state
+                    .snapshot
+                    .guests
+                    .retain(|_, guest| guest.identity.grant.valid());
+                if state.snapshot.guests.len() >= 32 {
+                    return Err(Error::Busy);
+                }
+                let mut identity = invitation.identity;
+                let control_allowed = identity.grant.access.write;
+                identity.grant.access.write = false;
+                state.snapshot.guests.insert(
+                    peer,
+                    GuestGrant {
+                        identity,
+                        control_allowed,
+                        control_requested: false,
+                    },
+                );
+                state.revoked.remove(&peer);
+                return Ok(true);
+            }
             state.snapshot.devices.remove(&peer);
             state.snapshot.pending.remove(&peer);
             state.tailnet.remove(&peer);
@@ -415,7 +518,10 @@ impl Registry {
             state.external(id)?;
             if let Some(identity) = value {
                 state.tailnet.remove(&id);
-                if state.snapshot.apps.contains_key(&id) || !identity.grant.valid() {
+                if state.snapshot.guests.contains_key(&id)
+                    || state.snapshot.apps.contains_key(&id)
+                    || !identity.grant.valid()
+                {
                     return Err(Error::Denied);
                 }
                 state.snapshot.pending.remove(&id);
@@ -424,6 +530,7 @@ impl Registry {
             } else {
                 state.snapshot.devices.remove(&id);
                 state.snapshot.pending.remove(&id);
+                state.snapshot.guests.remove(&id);
                 state.invalidate(id)?;
             }
             Ok(())
@@ -440,6 +547,7 @@ impl Registry {
                 || state.revoked.contains(&id)
                 || state.snapshot.apps.contains_key(&id)
                 || state.snapshot.pending.contains_key(&id)
+                || state.snapshot.guests.contains_key(&id)
                 || state
                     .snapshot
                     .devices
@@ -459,6 +567,7 @@ impl Registry {
             if let Some(identity) = value {
                 state.external(id)?;
                 if state.snapshot.devices.contains_key(&id)
+                    || state.snapshot.guests.contains_key(&id)
                     || state.snapshot.pending.contains_key(&id)
                     || !identity.grant.valid()
                 {
@@ -482,6 +591,84 @@ impl Registry {
             state.snapshot.publishers.insert(id, identity);
             Ok(())
         })
+    }
+
+    /// Withdraw an unredeemed invitation. Redeemed capabilities cannot be reused.
+    pub fn revoke_invitation(&self, ticket: &str) -> Result<()> {
+        let hash = ticket_hash(ticket);
+        self.change(|state| {
+            state.invitations.remove(&hash).ok_or(Error::Denied)?;
+            Ok(())
+        })
+    }
+
+    /// Record consent to request control without changing the guest's authority.
+    pub fn request_guest_control(&self, id: EndpointId) -> Result<()> {
+        self.change(|state| {
+            let guest = state.snapshot.guests.get_mut(&id).ok_or(Error::Denied)?;
+            if !guest.identity.grant.valid() || !guest.control_allowed {
+                return Err(Error::Denied);
+            }
+            guest.control_requested = true;
+            Ok(())
+        })
+    }
+
+    /// Change input permission only. Other guest writers lose input first.
+    /// Returns every changed identity so the runtime can cancel active streams.
+    pub fn guest_control(&self, id: EndpointId, write: bool) -> Result<Vec<EndpointId>> {
+        self.change(|state| {
+            let guest = state.snapshot.guests.get(&id).ok_or(Error::Denied)?;
+            if !guest.identity.grant.valid()
+                || (write && (!guest.control_allowed || !guest.control_requested))
+            {
+                return Err(Error::Denied);
+            }
+            let session = guest.identity.grant.session;
+            let mut changed = Vec::new();
+            for (peer, guest) in &mut state.snapshot.guests {
+                if *peer == id
+                    || (write
+                        && guest.identity.grant.session == session
+                        && guest.identity.grant.access.write)
+                {
+                    guest.identity.grant.access.write = write && *peer == id;
+                    guest.control_requested = false;
+                    changed.push(*peer);
+                }
+            }
+            Ok(changed)
+        })
+    }
+
+    pub fn revoke_guest(&self, id: EndpointId) -> Result<()> {
+        self.change(|state| {
+            state.snapshot.guests.remove(&id).ok_or(Error::Denied)?;
+            state.invalidate(id)
+        })
+    }
+
+    /// Effective terminal grants include guests, but enrollment listings do not.
+    pub fn terminal_grants(&self) -> HashMap<EndpointId, super::Grant> {
+        let state = self.state.lock().expect("registry lock poisoned");
+        if self.unusable.load(Ordering::Acquire) {
+            return HashMap::new();
+        }
+        state
+            .snapshot
+            .devices
+            .iter()
+            .map(|(id, identity)| (*id, &identity.grant))
+            .chain(
+                state
+                    .snapshot
+                    .guests
+                    .iter()
+                    .map(|(id, guest)| (*id, &guest.identity.grant)),
+            )
+            .filter(|(_, grant)| grant.valid())
+            .map(|(id, grant)| (id, grant.clone()))
+            .collect()
     }
 
     pub fn host(&self, id: EndpointId, value: Option<Contact>) -> Result<()> {

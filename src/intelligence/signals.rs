@@ -18,6 +18,8 @@ pub enum IntelligenceSource {
     Process,
     Focus,
     Reset,
+    /// Explicit application-negotiated native VT modes, not a process identity.
+    TerminalModes,
 }
 
 /// Literal program claims from OSC 7501, not verified agent or process state.

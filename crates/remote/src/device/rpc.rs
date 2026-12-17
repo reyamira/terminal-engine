@@ -32,6 +32,8 @@ struct Terminal {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Publish(Vec<SessionId>);
+#[derive(Debug, Serialize, Deserialize)]
+struct DeviceId;
 // irpc frames are smaller than a full terminal checkpoint. An explicit final
 // fragment distinguishes a complete reply from a cancelled stream.
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,12 +55,16 @@ enum LocalProtocol {
     Terminal(Terminal),
     #[rpc(tx=oneshot::Sender<bool>)]
     Publish(Publish),
+    #[rpc(tx=oneshot::Sender<Option<EndpointId>>)]
+    DeviceId(DeviceId),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Enrollment {
     Ticket(String),
     Tailnet,
+    RequestGuestControl,
+    GuestTicket(String),
 }
 #[cfg(feature = "directory")]
 use super::directory::{Query, Reply, Wait, Wake};
@@ -119,6 +125,19 @@ impl DeviceClient {
     }
     pub async fn close(&self) {
         self.endpoint.close().await;
+    }
+
+    /// Read the daemon's public identity through the pinned local endpoint.
+    /// Requires an approved application, publisher, or the owner key.
+    pub async fn device_id(&self) -> Result<EndpointId> {
+        let conn = timeout(DEADLINE, self.endpoint.connect(self.addr.clone(), LOCAL))
+            .await
+            .map_err(lost)?
+            .map_err(lost)?;
+        let rpc = irpc::Client::<LocalProtocol>::boxed(conn.clone());
+        let result = timeout(DEADLINE, rpc.rpc(DeviceId)).await;
+        conn.close(0u32.into(), b"complete");
+        result.map_err(lost)?.map_err(lost)?.ok_or(Error::Denied)
     }
 
     pub(super) async fn register(&self, sessions: Vec<SessionId>) -> Result<Connection> {
@@ -249,6 +268,23 @@ pub(super) async fn local(
         return;
     };
     let (tx, cmd) = match message {
+        LocalMessage::DeviceId(msg) => {
+            let allowed = peer == service.owner
+                || service.registry.publisher_grant(peer).is_ok()
+                || service
+                    .registry
+                    .snapshot()
+                    .apps
+                    .get(&peer)
+                    .is_some_and(|app| app.grant.valid());
+            let _ = timeout(
+                DEADLINE,
+                msg.tx.send(allowed.then(|| service.endpoint.id())),
+            )
+            .await;
+            let _ = timeout(DEADLINE, conn.closed()).await;
+            return;
+        }
         LocalMessage::Publish(msg) => {
             let registration = tokio::select! {
                 _ = service.stop.cancelled() => return,

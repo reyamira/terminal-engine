@@ -110,6 +110,15 @@ impl<C: 'static> Owner<C> {
         result.recv().map_err(|_| RemoteError::Closed)?
     }
 
+    /// Concurrent queue estimate, not the number of active network operations.
+    pub(crate) fn queue_pressure(&self) -> serde_json::Value {
+        serde_json::json!({
+            "capacity": self.jobs.max_capacity(),
+            "queued_requests": self.jobs.max_capacity() - self.jobs.capacity(),
+            "closed": self.jobs.is_closed(),
+        })
+    }
+
     pub(crate) fn close(&self) -> Result<()> {
         if let Some(stop) = self.stop.lock().map_err(failed)?.take() {
             let _ = stop.send(());

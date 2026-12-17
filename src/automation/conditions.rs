@@ -30,6 +30,15 @@ pub enum SignalCondition {
     CommandCompleted {
         exit_code: Option<i32>,
     },
+    /// Match only this session-local command with explicit start and end evidence.
+    IdentifiedCommandCompleted {
+        command_id: u64,
+        exit_code: Option<i32>,
+    },
+    /// A primary shell prompt marker, never a text or idle-output guess.
+    FreshPrompt,
+    /// OSC 9;4 reports 100 percent in the normal state. Removal is not completion.
+    ProgressCompleted,
     ProgramStatus {
         id: String,
         state: ProgramState,
@@ -71,6 +80,18 @@ impl SignalCondition {
                 if shell.phase == ShellPhase::CommandEnd =>
             {
                 exit_code.is_none_or(|code| shell.exit_code == Some(code))
+            }
+            (Self::FreshPrompt, SignalTransitionKind::Shell(shell))
+                if shell.phase == ShellPhase::PromptStart
+                    && matches!(
+                        shell.prompt_kind,
+                        None | Some(crate::ShellPromptKind::Primary)
+                    ) =>
+            {
+                true
+            }
+            (Self::ProgressCompleted, SignalTransitionKind::Progress(Some(progress))) => {
+                progress.state == ProgressSignalState::Set && progress.progress == Some(100)
             }
             (
                 Self::ProgramStatus {
@@ -123,6 +144,22 @@ impl SignalCondition {
 
     fn inspect_current(&self, signals: &TerminalIntelligence) -> Option<bool> {
         Some(match self {
+            Self::IdentifiedCommandCompleted { .. } => return None,
+            Self::FreshPrompt => {
+                let shell = signals.shell.as_ref()?;
+                matches!(
+                    shell.phase,
+                    ShellPhase::InputStart | ShellPhase::CommandLine
+                ) || (shell.phase == ShellPhase::PromptStart
+                    && matches!(
+                        shell.prompt_kind,
+                        None | Some(crate::ShellPromptKind::Primary)
+                    ))
+            }
+            Self::ProgressCompleted => {
+                let progress = signals.progress.as_ref()?;
+                progress.state == ProgressSignalState::Set && progress.progress == Some(100)
+            }
             Self::ShellPhase(phase) => signals.shell.as_ref()?.phase == *phase,
             Self::CommandCompleted { exit_code } => {
                 let command = signals.last_command?;
@@ -168,6 +205,13 @@ impl SignalCondition {
     }
 
     fn current(&self, session: &Session) -> Option<bool> {
+        if let Self::IdentifiedCommandCompleted {
+            command_id,
+            exit_code,
+        } = self
+        {
+            return identified_command(session, *command_id, *exit_code, None);
+        }
         let mut result = None;
         session.signal_matches(|signals| {
             result = self.inspect_current(signals);
@@ -177,14 +221,50 @@ impl SignalCondition {
     }
 
     fn after(&self, session: &Session, after_revision: u64) -> Result<Option<bool>, Error> {
+        if let Self::IdentifiedCommandCompleted {
+            command_id,
+            exit_code,
+        } = self
+        {
+            signal_after(session, after_revision, |_| false)?;
+            return Ok(identified_command(
+                session,
+                *command_id,
+                *exit_code,
+                Some(after_revision),
+            ));
+        }
         observed_after(session, after_revision, |kind| self.inspect(kind))
     }
 
     fn after_current(&self, session: &Session, after_revision: u64) -> Result<Option<bool>, Error> {
-        let current = self.current(session).unwrap_or(false);
-        observed_after(session, after_revision, |kind| {
-            self.inspect(kind).map(|_| current)
-        })
+        if matches!(self, Self::IdentifiedCommandCompleted { .. }) {
+            return self.after(session, after_revision);
+        }
+        let current = self.current(session);
+        let observed = observed_after(session, after_revision, |kind| self.inspect(kind))?;
+        Ok(observed.and(current))
+    }
+}
+/// A prompt, process exit, restored presence, or an end-only report cannot verify a command.
+fn identified_command(
+    session: &Session,
+    id: u64,
+    exit_code: Option<i32>,
+    after: Option<u64>,
+) -> Option<bool> {
+    let command = session.command(crate::CommandId(id))?;
+    command.started_at?;
+    if after.is_some_and(|after| command.revision <= after) {
+        return None;
+    }
+    match command.boundary {
+        None => Some(false),
+        Some(crate::CommandBoundary::CommandEnd) => match exit_code {
+            Some(expected) => command.exit_code.map(|actual| actual == expected),
+            None => Some(true),
+        },
+        _ => None,
     }
 }
 

@@ -94,6 +94,10 @@ pub struct SignalMatch {
 pub(super) struct SignalHistory(VecDeque<SignalTransition>);
 
 impl SignalHistory {
+    pub fn latest(&self) -> Option<&SignalTransition> {
+        self.0.back()
+    }
+
     pub fn matches(
         &self,
         after: u64,

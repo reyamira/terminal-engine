@@ -83,6 +83,13 @@ hosting or tailnet authorization must also enable the corresponding
 `discovery`, `relay-server` or `tailnet` feature. Configured relay connections
 and private remembered routes do not require any of those features.
 
+When moving from 0.2.1 to this checkout, import `TargetClient` and `LeaseState`
+from `terminal_engine_remote::target` instead of `device::target`. Device
+constructors still require `device`. `TargetClient::host()` returns `None`
+for a local host. `delivery-store` enables the optional journal independently
+of `history-store`. Select `device` to build `terminal-engine-supervisor`.
+Use the same source revision for generated bindings and their native library.
+
 Then run `bash scripts/prepare-registry.sh --dry-run` to rehearse publication.
 The dry run skips rebuilding archives already checked by the registry consumer.
 Unlike packaging and consumer checks, publication preflight requires registry network access.

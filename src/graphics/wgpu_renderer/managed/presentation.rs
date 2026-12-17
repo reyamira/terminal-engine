@@ -16,8 +16,17 @@ impl ManagedRenderer {
         &mut self,
         sources: impl IntoIterator<Item = (ManagedViewId, Source<'s>)>,
     ) -> Result<ManagedFrame> {
+        let result = self.render_inner(sources);
+        self.pressure();
+        result
+    }
+
+    fn render_inner<'s>(
+        &mut self,
+        sources: impl IntoIterator<Item = (ManagedViewId, Source<'s>)>,
+    ) -> Result<ManagedFrame> {
+        self.resources.ensure_unbatched()?;
         // Keyed inputs let callers use sessions in any order while the batch holds
-        // disjoint renderer borrows until submission.
         let mut pending = HashMap::new();
         for (id, mut source) in sources {
             let index = self

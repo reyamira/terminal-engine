@@ -8,6 +8,7 @@ use terminal_engine_remote::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 
+mod artifacts;
 pub(crate) mod owner;
 mod replica;
 pub(crate) use replica::SharedReplica;
@@ -262,6 +263,48 @@ impl RemoteClient {
                 .upload(std::path::Path::new(&source), &name)
                 .await
                 .map_err(remote)
+        })
+    }
+
+    /// Privacy-safe connection evidence and local replica counters, without network requests.
+    /// Missing transport evidence is unavailable, not proof of a disconnected writer.
+    /// Replica pressure belongs to this process, never the live host.
+    pub fn diagnostics_json(&self) -> Result<String> {
+        let mut snapshot = self.run(|client, replica| async move {
+            Ok(serde_json::json!({
+                "scope": "remote_client",
+                "connection": client.diagnostics().await,
+                "replica": replica.diagnostics()?,
+            }))
+        })?;
+        snapshot["request_queue"] = self.owner.queue_pressure();
+        serde_json::to_string(&snapshot).map_err(failed)
+    }
+
+    /// Canonical negotiated version and capabilities, not assumed host support.
+    pub fn negotiated_protocol_json(&self) -> Result<String> {
+        self.run(|client, _| async move {
+            let protocol = client.negotiated_protocol().await.map_err(remote)?;
+            serde_json::to_string(&protocol).map_err(failed)
+        })
+    }
+
+    /// Notify native transport of a host network-change event. No polling timer is started.
+    pub fn network_change(&self) -> Result<()> {
+        self.run(|client, _| async move { client.network_change().await.map_err(remote) })
+    }
+
+    /// Notify Iroh after suspend. Reattach a lost connection without replaying input.
+    pub fn resume(&self) -> Result<()> {
+        self.run(|client, _| async move { client.resume().await.map_err(remote) })
+    }
+
+    /// Drop the transport, preserving identity and attachment for explicit reconnect.
+    /// Writer authority is not restored, and pending input must never be replayed.
+    pub fn disconnect(&self) -> Result<()> {
+        self.run(|client, _| async move {
+            client.disconnect().await;
+            Ok(())
         })
     }
 

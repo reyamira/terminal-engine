@@ -272,7 +272,32 @@ async fn directory_requires_both_grants_and_never_substitutes_cached_authority()
         )
         .await;
         let id = host.id();
-        let sessions = share(&h, &d).await;
+        // This test changes permanent grants. A temporary guest cannot widen its scope.
+        let sessions: Vec<SessionId> =
+            serde_json::from_value(control(&h, Control::Sessions).await.unwrap()).unwrap();
+        let mut identity = approval("directory reader", false);
+        identity.grant.session = Some(sessions[0]);
+        identity.grant.expires = Some(terminal_engine_remote::device::now() + 90);
+        let ticket = control(
+            &h,
+            Control::Invite {
+                name: identity.name,
+                grant: identity.grant,
+                ttl: 90,
+                automatic: true,
+            },
+        )
+        .await
+        .unwrap();
+        control(
+            &d,
+            Control::Redeem {
+                ticket: ticket.as_str().unwrap().into(),
+                name: "shared".into(),
+            },
+        )
+        .await
+        .unwrap();
         let viewer = app(&d, &guest, "viewer", false).await;
         let cached = Control::CachedDirectory { host: id };
         let entry = viewer.directory(id).await.unwrap();

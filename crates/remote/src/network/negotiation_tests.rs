@@ -1,0 +1,243 @@
+use super::*;
+use crate::{Client, Host, Request, Response, Server, protocol::Negotiation};
+use std::net::{Ipv4Addr, SocketAddr};
+
+fn loopback(endpoint: &Endpoint) -> EndpointAddr {
+    let port = endpoint
+        .bound_sockets()
+        .into_iter()
+        .find(|addr| addr.is_ipv4())
+        .unwrap()
+        .port();
+    EndpointAddr::from(endpoint.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+#[test]
+fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
+    for (minimum, maximum) in [(3, 4), (0, 1), (3, 2)] {
+        assert!(
+            Negotiation { minimum, maximum }
+                .select(crate::Capabilities::native(false))
+                .is_err()
+        );
+    }
+    let selected = Negotiation {
+        minimum: 1,
+        maximum: 3,
+    }
+    .select(crate::Capabilities::native(false))
+    .unwrap();
+    assert_eq!(selected.version, crate::PROTOCOL_VERSION);
+    assert!(
+        selected
+            .preflight(&Request::Upload {
+                name: "private".into(),
+                offset: 0,
+                bytes: vec![1],
+                finish: true,
+            })
+            .is_err()
+    );
+    assert!(selected.preflight(&Request::List).is_ok());
+    assert!(
+        crate::NegotiatedProtocol::legacy()
+            .require("artifact_blobs")
+            .is_err()
+    );
+    let capabilities: crate::Capabilities =
+        serde_json::from_str(r#"{"operations":["future_extension","physical_key"]}"#).unwrap();
+    assert!(capabilities.supports("future_extension"));
+}
+
+#[tokio::test]
+async fn negotiated_preflight_preserves_command_stream_and_redacts_routes() {
+    let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
+    let key = SecretKey::generate();
+    let host = std::sync::Arc::new(Host::new(Vec::new()).unwrap());
+    let server = Server::on_shared_endpoint(
+        endpoint.clone(),
+        host.clone(),
+        [(key.public(), crate::Access::ALL)].into(),
+        None,
+    )
+    .unwrap();
+    let client = Client::connect(Network::direct(key), loopback(&endpoint))
+        .await
+        .unwrap();
+    let protocol = client.negotiated_protocol().await.unwrap();
+    assert!(!protocol.legacy);
+    assert!(!protocol.capabilities.supports("files"));
+    assert!(matches!(
+        server
+            .withdraw_failed_relay(&"http://127.0.0.1:9".parse().unwrap())
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        client
+            .call(Request::Upload {
+                name: "unavailable".into(),
+                offset: 0,
+                bytes: vec![1],
+                finish: true,
+            })
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        client.call(Request::List).await.unwrap(),
+        Response::Sessions(_)
+    ));
+    let diagnostic = client.diagnostics().await.to_string();
+    assert!(!diagnostic.contains(&endpoint.id().to_string()));
+    for address in endpoint.addr().ip_addrs() {
+        assert!(!diagnostic.contains(&address.to_string()));
+    }
+    assert!(client.route_health().await.unwrap().direct_paths > 0);
+    let mut health = client.subscribe_route_health().await.unwrap();
+    client.disconnect().await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while health.borrow().connected {
+            health.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    client.close().await;
+    server.shutdown().await;
+    assert!(!endpoint.is_closed());
+    assert!(host.sessions(endpoint.id()).await.unwrap().is_empty());
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn legacy_alpn_works_in_both_upgrade_directions() {
+    let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
+    endpoint.set_alpns(vec![ALPN.to_vec()]);
+    let key = SecretKey::generate();
+    let server = Server::on_shared_endpoint(
+        endpoint.clone(),
+        std::sync::Arc::new(Host::new(Vec::new()).unwrap()),
+        [(key.public(), crate::Access::ALL)].into(),
+        None,
+    )
+    .unwrap();
+    let client = Client::connect(Network::direct(key), loopback(&endpoint))
+        .await
+        .unwrap();
+    assert!(client.negotiated_protocol().await.unwrap().legacy);
+    assert!(matches!(
+        client.call(Request::List).await.unwrap(),
+        Response::Sessions(_)
+    ));
+    client.close().await;
+    server.shutdown().await;
+    endpoint.close().await;
+
+    let key = SecretKey::generate();
+    let server = Server::bind(
+        Network::direct(SecretKey::generate()),
+        Host::new(Vec::new()).unwrap(),
+        [(key.public(), crate::Access::ALL)].into(),
+        None,
+    )
+    .await
+    .unwrap();
+    let endpoint = Network::direct(key).bind().await.unwrap();
+    let connection = endpoint.connect(server.addr(), ALPN).await.unwrap();
+    let mut wire = open(&connection).await.unwrap();
+    send(&mut wire, &Request::List).await.unwrap();
+    assert!(matches!(
+        receive::<Response>(&mut wire).await.unwrap(),
+        Response::Sessions(_)
+    ));
+    connection.close(0u32.into(), b"done");
+    endpoint.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_input_keeps_uncertain_identity_without_replay() {
+    let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
+    endpoint.set_alpns(vec![ALPN.to_vec()]);
+    let address = loopback(&endpoint);
+    let (seen, received) = tokio::sync::oneshot::channel();
+    let accepting = endpoint.clone();
+    let peer = tokio::spawn(async move {
+        let connection = accept(accepting.accept().await.unwrap()).await.unwrap();
+        let mut wire = accept_stream(&connection).await.unwrap();
+        assert!(matches!(
+            receive::<Request>(&mut wire).await.unwrap(),
+            Request::List
+        ));
+        send(&mut wire, &Response::Sessions(vec![])).await.unwrap();
+        let Request::Input { id, .. } = receive::<Request>(&mut wire).await.unwrap() else {
+            panic!("expected input");
+        };
+        seen.send(id).unwrap();
+        connection.closed().await;
+    });
+    let client = Client::connect(Network::direct(SecretKey::generate()), address)
+        .await
+        .unwrap();
+    let id = crate::Uuid::new_v4();
+    let writer = client.clone();
+    let call =
+        tokio::spawn(async move { writer.call(Request::Input { id, bytes: vec![1] }).await });
+    assert_eq!(received.await.unwrap(), id);
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    let diagnostic = client.diagnostics().await;
+    assert_eq!(diagnostic["commands"]["input"]["id"], id.to_string());
+    assert_eq!(diagnostic["commands"]["input"]["state"], "uncertain");
+    assert_ne!(diagnostic["commands"]["writer"], "claimed");
+    peer.await.unwrap();
+    client.close().await;
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn malformed_mutation_reply_never_becomes_claim_evidence() {
+    let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
+    endpoint.set_alpns(vec![ALPN.to_vec()]);
+    let address = loopback(&endpoint);
+    let accepting = endpoint.clone();
+    let peer = tokio::spawn(async move {
+        let connection = accept(accepting.accept().await.unwrap()).await.unwrap();
+        let mut wire = accept_stream(&connection).await.unwrap();
+        assert!(matches!(
+            receive::<Request>(&mut wire).await.unwrap(),
+            Request::List
+        ));
+        send(&mut wire, &Response::Sessions(vec![])).await.unwrap();
+        assert!(matches!(
+            receive::<Request>(&mut wire).await.unwrap(),
+            Request::Claim
+        ));
+        send(&mut wire, &Response::Sessions(vec![])).await.unwrap();
+        connection.closed().await;
+    });
+    let client = Client::connect(Network::direct(SecretKey::generate()), address)
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.call(Request::Claim).await,
+        Err(Error::Uncertain(_))
+    ));
+    assert_ne!(client.diagnostics().await["commands"]["writer"], "claimed");
+    peer.await.unwrap();
+    client.close().await;
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn candidate_lists_reject_cross_peer_and_unbounded_routes_before_binding() {
+    let first = EndpointAddr::from(SecretKey::generate().public());
+    let second = EndpointAddr::from(SecretKey::generate().public());
+    for routes in [vec![], vec![first.clone(), second], vec![first; 9]] {
+        assert!(matches!(
+            Client::connect_candidates(Network::direct(SecretKey::generate()), routes).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+}

@@ -1186,3 +1186,5 @@ fn sequence_applies_queued_reports_before_input_and_requires_a_new_report() {
         3
     );
 }
+
+mod semantic;

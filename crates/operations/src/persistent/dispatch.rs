@@ -4,27 +4,16 @@ use super::{
     failure,
     state::{Attached, State, attachment_error, release},
 };
+use crate::projection::{ProjectedCall, verify_pin};
 use crate::{
     Client,
     contract::{self as terminal, Failure, TerminalRequest},
 };
 use opcon::JsonValue;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use terminal_engine::SessionId;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BatchCall {
-    tool: String,
-    #[serde(default = "empty_arguments")]
-    arguments: Value,
-}
-fn empty_arguments() -> Value {
-    json!({})
-}
 
 pub(super) struct Host {
     pub(super) client: Client,
@@ -43,9 +32,14 @@ impl Host {
         frame: Vec<u8>,
         cancellation: CancellationToken,
     ) -> Result<Value> {
-        let call = serde_json::from_slice::<BatchCall>(&frame)
+        let call = serde_json::from_slice::<ProjectedCall>(&frame)
             .map_err(|error| failure("invalid_input", error))?;
         drop(frame);
+        verify_pin(
+            SocketContract::registry(),
+            contract::surface(),
+            call.contract.as_ref(),
+        )?;
         let request = SocketContract::prepare(contract::surface(), &call.tool, call.arguments)
             .map_err(|error| {
                 // Preserve socket error categories without copying operation definitions.
@@ -125,6 +119,7 @@ impl ConnectionHandler<'_> {
             TerminalRequest::Wait { request } => &mut request.session_id,
             TerminalRequest::Interact { request } => &mut request.session_id,
             TerminalRequest::Resize { request } => &mut request.session_id,
+            TerminalRequest::Diagnostics { request } => &mut request.session_id,
             TerminalRequest::Terminate { request } => &mut request.session_id,
             TerminalRequest::DocumentStart { request } => &mut request.session_id,
             TerminalRequest::DocumentStop { request } => &mut request.session_id,
@@ -197,6 +192,12 @@ macro_rules! forward_terminal {
 }
 
 impl SocketAsync for ConnectionHandler<'_> {
+    async fn manifest(&mut self, _: contract::Empty) -> Result<JsonValue> {
+        serde_json::to_value(SocketContract::manifest(contract::surface()))
+            .map(Into::into)
+            .map_err(|error| failure("encode_error", error))
+    }
+
     async fn list(&mut self, _: contract::Empty) -> Result<JsonValue> {
         let state = self.host.state.lock().await;
         let sessions: Vec<_> = state.attachments.sessions().map(|id| {
@@ -324,6 +325,7 @@ impl SocketAsync for ConnectionHandler<'_> {
 
     forward_terminal!(spawn, terminal::Spawn, Spawn);
     forward_terminal!(observe, terminal::Observe, Observe);
+    forward_terminal!(diagnostics, terminal::Observe, Diagnostics);
     forward_terminal!(capture, crate::capture::CaptureRequest, Capture);
     forward_terminal!(send, terminal::Send, Send);
     forward_terminal!(delivery, terminal::Delivery, Delivery);

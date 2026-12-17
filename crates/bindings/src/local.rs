@@ -12,7 +12,7 @@ use terminal_engine::interaction as native;
 mod state;
 pub(super) use state::{Request, State};
 
-fn invalid(message: impl ToString) -> BindingError {
+pub(crate) fn invalid(message: impl ToString) -> BindingError {
     BindingError::Engine {
         category: EngineErrorCategory::InvalidInput,
         message: message.to_string(),

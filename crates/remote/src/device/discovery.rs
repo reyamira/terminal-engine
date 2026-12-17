@@ -212,12 +212,18 @@ impl Discovery {
     }
 }
 
-/// Local diagnostics only. This does not open a metrics listener or send data.
+/// Privacy-safe counters only; no identities, addresses, relay URLs, or raw errors.
+/// This does not open a metrics listener or send data.
 pub fn diagnostics(endpoint: &Endpoint) -> Value {
+    let address = endpoint.addr();
+    let relays = endpoint.home_relay_status().get();
     json!({
-        "id": endpoint.id(),
-        "address": endpoint.addr(),
         "closed": endpoint.is_closed(),
+        "direct_addresses": address.ip_addrs().count(),
+        "relay_addresses": address.relay_urls().count(),
+        "home_relays": relays.len(),
+        "connected_home_relays": relays.iter().filter(|relay| relay.is_connected()).count(),
+        "failed_home_relays": relays.iter().filter(|relay| relay.last_error().is_some()).count(),
         "lookup_services": endpoint.address_lookup().map(|services| services.len()).unwrap_or(0),
         "metrics": endpoint.metrics(),
     })
@@ -227,6 +233,7 @@ pub fn diagnostics(endpoint: &Endpoint) -> Value {
 /// Call diagnostics() after a notification for the latest counters.
 pub fn subscribe(endpoint: &Endpoint) -> watch::Receiver<Value> {
     let mut addresses = endpoint.watch_addr();
+    let mut relays = endpoint.home_relay_status();
     let (sender, receiver) = watch::channel(diagnostics(endpoint));
     let endpoint = endpoint.clone();
     tokio::spawn(async move {
@@ -238,6 +245,10 @@ pub fn subscribe(endpoint: &Endpoint) -> watch::Receiver<Value> {
                     return;
                 }
                 update = addresses.updated() => {
+                    if update.is_err() { return; }
+                    sender.send_replace(diagnostics(&endpoint));
+                }
+                update = relays.updated() => {
                     if update.is_err() { return; }
                     sender.send_replace(diagnostics(&endpoint));
                 }

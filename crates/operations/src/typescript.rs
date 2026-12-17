@@ -1,10 +1,12 @@
-//! Schema-derived bindings for one public operation surface.
+//! Schema-derived bindings and contract checks for one public operation surface.
 //!
-//! Successful payloads do not include transport response envelopes. Preserve
-//! `bigint` values with a lossless JSON codec rather than `JSON.parse/stringify`.
+//! Fetch the server's manifest, then call `verifyTerminalContract` before use.
+//! `terminalCall` includes a JSON-line pin; `terminalMcpCall` includes the MCP pin.
+//! Pins detect drift, not authority. Preserve `bigint` payloads with a lossless JSON
+//! codec, not `JSON.parse/stringify`. The helpers never encode operation payloads.
 
-use crate::contract::{Failure, TerminalContract};
-use opcon::{Surface, TYPESCRIPT_JSON_VALUE, typescript_binding};
+use crate::contract::Failure;
+use opcon::{Manifest, Surface, TYPESCRIPT_JSON_VALUE, typescript_binding};
 use serde::Deserialize;
 use serde_json::Value;
 use std::fmt::Write;
@@ -19,16 +21,46 @@ struct Operation {
     output_schema: Value,
 }
 
-/// Generate the selected surface's argument/result map without writing files.
+/// Generate terminal or persistent socket bindings without writing files.
 pub fn generate(surface: Surface) -> Result<String, Failure> {
-    let registry =
-        TerminalContract::try_registry().map_err(|error| Failure::from(error.clone()))?;
-    let mut operations: Vec<Operation> = serde_json::from_value(registry.operations(surface))
+    generate_manifest(crate::projection::manifest(surface)?)
+}
+
+/// Generate bindings for the remote adapter rather than the local terminal.
+#[cfg(feature = "remote")]
+pub fn generate_remote(surface: Surface) -> Result<String, Failure> {
+    generate_manifest(crate::remote::contract::RemoteContract::manifest(surface))
+}
+
+fn generate_manifest(manifest: Manifest) -> Result<String, Failure> {
+    let identity = serde_json::to_string(&manifest.identity())
+        .map_err(|error| Failure::new("typescript", error))?;
+    let mut operations: Vec<Operation> = serde_json::from_value(Value::Array(manifest.operations))
         .map_err(|error| Failure::new("typescript", error))?;
     operations.sort_by(|left, right| left.tool.cmp(&right.tool));
     let mut source =
         String::from("// Generated terminal operation payloads. Use a lossless JSON codec.\n");
     source.push_str(TYPESCRIPT_JSON_VALUE);
+    writeln!(
+        source,
+        "\nexport const terminalContract = {identity} as const;"
+    )
+    .expect("write to String");
+    source.push_str(r#"export type TerminalContractIdentity = typeof terminalContract;
+/** Accept an identity or manifest; reject drift before any operation is sent. */
+export function verifyTerminalContract(actual: unknown): asserts actual is TerminalContractIdentity {
+  const mismatch = () => { throw Object.assign(new Error("The operation contract does not match."), { code: "contract_mismatch" }); };
+  if (actual === null || typeof actual !== "object") return mismatch();
+  const value = actual as Record<string, unknown>;
+  const expected: { version: number; surface: string | { named: string }; fingerprint: string } = terminalContract;
+  const surface = value.surface;
+  const sameSurface = typeof expected.surface === "string"
+    ? surface === expected.surface
+    : surface !== null && typeof surface === "object" && Object.keys(surface).length === 1
+      && (surface as { named?: unknown }).named === expected.surface.named;
+  if (value.version !== expected.version || value.fingerprint !== expected.fingerprint || !sameSurface) mismatch();
+}
+"#);
     let mut entries = String::new();
     for operation in operations {
         let arguments = format!("Terminal{}Arguments", operation.variant);
@@ -52,6 +84,18 @@ pub fn generate(surface: Surface) -> Result<String, Failure> {
         "\nexport interface TerminalOperations {{\n{entries}}}"
     )
     .expect("write to String");
-    source.push_str("export type TerminalTool = keyof TerminalOperations;\nexport type TerminalArguments<T extends TerminalTool> = TerminalOperations[T][\"arguments\"];\nexport type TerminalResult<T extends TerminalTool> = TerminalOperations[T][\"result\"];\nexport type TerminalRequest<T extends TerminalTool = TerminalTool> = { [K in T]: { name: K; arguments: TerminalArguments<K> } }[T];\n");
+    source.push_str(r#"export type TerminalTool = keyof TerminalOperations;
+export type TerminalArguments<T extends TerminalTool> = TerminalOperations[T]["arguments"];
+export type TerminalResult<T extends TerminalTool> = TerminalOperations[T]["result"];
+export type TerminalRequest<T extends TerminalTool = TerminalTool> = { [K in T]: { name: K; arguments: TerminalArguments<K> } }[T];
+/** JSON-line envelope. Do not put the pin inside arguments. */
+export function terminalCall<T extends TerminalTool>(tool: T, args: TerminalArguments<T>) {
+  return { tool, arguments: args, contract: terminalContract };
+}
+/** MCP tools/call params. Keep _meta outside arguments. */
+export function terminalMcpCall<T extends TerminalTool>(name: T, args: TerminalArguments<T>) {
+  return { name, arguments: args, _meta: { "io.github.reyamira.opcon/contract": terminalContract } };
+}
+"#);
     Ok(source)
 }

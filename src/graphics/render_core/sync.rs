@@ -1,7 +1,7 @@
 //! Presentation-only DEC synchronized-output holds. VT capture keeps running.
 
-use super::Source;
-use crate::{FrameIdentity, Result};
+use super::{Source, SourceIdentity};
+use crate::Result;
 use std::time::{Duration, Instant};
 
 /// Latest synchronized-output state observed by a portable renderer.
@@ -44,7 +44,7 @@ impl SyncMetadata {
 #[derive(Default)]
 pub(crate) struct SynchronizedOutput {
     state: SynchronizedOutputState,
-    identity: Option<FrameIdentity>,
+    identity: Option<SourceIdentity>,
     bound: bool,
     epoch: Option<u64>,
     observed_active: bool,
@@ -64,7 +64,7 @@ impl SynchronizedOutput {
     }
 
     pub(crate) fn same_source(&self, source: &Source<'_>) -> bool {
-        self.bound && self.identity == source.identity()
+        self.bound && self.identity == source.cache_identity()
     }
 
     /// A release requires a fresh scene even if only terminal metadata changed.
@@ -79,7 +79,7 @@ impl SynchronizedOutput {
     }
 
     fn update_at(&mut self, source: &mut Source<'_>, now: Instant) -> Result<bool> {
-        let identity = source.identity();
+        let identity = source.cache_identity();
         let metadata = source.synchronized_output()?;
         if !self.bound || self.identity != identity {
             *self = Self {

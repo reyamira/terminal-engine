@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use super::{Control, DeviceClient};
 use crate::{EndpointId, Error, InputStatus, Replica, Request, Response, Result, SessionId, Uuid};
 
-mod validation;
+use crate::validation::{self, unexpected};
 
 impl DeviceClient {
     /// Hosts available through this application's local device grant.
@@ -183,8 +183,4 @@ fn replica_cursor(session: SessionId, replica: &Replica) -> Result<Option<crate:
         return Err(Error::Invalid("replica belongs to another session".into()));
     }
     Ok(cursor)
-}
-
-fn unexpected() -> Error {
-    Error::Invalid("unexpected device response".into())
 }

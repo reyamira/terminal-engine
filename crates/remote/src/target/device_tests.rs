@@ -47,7 +47,6 @@ async fn cancelled_claim_and_close_preserve_uncertainty_and_block_input() {
     assert_eq!(target.lease(), LeaseState::Uncertain);
     assert!(matches!(target.sync().await, Err(Error::Disconnected(_))));
     assert!(matches!(target.claim().await, Err(Error::Disconnected(_))));
-    target.client.close().await;
 }
 
 #[tokio::test]
@@ -72,7 +71,6 @@ async fn precancelled_waits_preserve_replica_and_acknowledged_lease() {
         );
     }
     assert_eq!(target.lease(), LeaseState::Uncertain);
-    target.client.close().await;
 }
 
 #[tokio::test]

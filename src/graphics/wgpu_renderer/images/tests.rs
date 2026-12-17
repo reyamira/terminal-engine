@@ -14,6 +14,63 @@ fn transmit(session: &mut Session, parameters: &str, pixels: &[u8]) -> Result<()
 
 #[test]
 #[ignore = "requires a physical Vulkan GPU"]
+fn detached_capture_retains_native_pixels_and_search_after_source_drop() -> Result<()> {
+    let (device, queue) = native_device()?;
+    let resources = crate::wgpu_renderer::GpuResources::new(&device, &queue);
+    let options = RenderOptions {
+        cell_width: 4,
+        cell_height: 4,
+        baseline: 3.0,
+        padding: 0,
+        show_cursor: false,
+        ..Default::default()
+    };
+    let mut renderer = resources.renderer(options)?;
+    let mut session = Session::replay(SessionOptions {
+        columns: 12,
+        rows: 2,
+        cell_width: 4,
+        cell_height: 4,
+        shell_integration: false,
+        ..Default::default()
+    })?;
+    session.feed(b"find find")?;
+    session.search("find", None)?;
+    session.feed(b"\x1b[1;10H")?;
+    transmit(
+        &mut session,
+        "a=T,f=32,i=7,s=1,v=1,c=1,r=1,z=1",
+        &[255, 0, 0, 128],
+    )?;
+    renderer.render(&mut session)?;
+    let texture = renderer.native_texture();
+    let mut readback =
+        crate::wgpu_renderer::Readback::new(&device, texture.width(), texture.height())?;
+    let expected = readback.read(&device, &queue, texture)?;
+    let capture = crate::wgpu_renderer::RenderableFrame::capture(
+        &mut session,
+        &crate::wgpu_renderer::FrameCaptureOptions::default(),
+    )?;
+    session.feed(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[2J")?;
+    session.search("", None)?;
+    drop(session);
+    renderer.render(&capture)?;
+    assert_eq!(
+        readback.read(&device, &queue, renderer.native_texture())?,
+        expected
+    );
+    renderer.render(&capture)?;
+    assert_eq!(
+        readback.read(&device, &queue, renderer.native_texture())?,
+        expected
+    );
+    assert!(renderer.scene.dirty.is_empty());
+    assert!(!renderer.scene.layers_changed);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan GPU"]
 #[cfg(feature = "render-cpu")]
 fn native_textures_match_cpu_crops_layers_alpha_and_retention() -> Result<()> {
     let (device, queue) = native_device()?;

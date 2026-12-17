@@ -571,3 +571,64 @@ fn document_capture_requires_connection_lease_and_explicit_consent() {
     writer.call("terminate", json!({}));
     host.stop();
 }
+
+#[test]
+fn socket_pins_guard_ownership_and_terminal_mutations_after_reconnect() {
+    let mut host = Host::start(&["--allow-control"]);
+    let mut first = Connection::new(&host.socket);
+    let manifest = first.call("manifest", json!({}));
+    let spawned = first.call(
+        "spawn",
+        json!({"executable":"/bin/sh","args":["-c","read hold"]}),
+    );
+    let id = spawned["session"]["id"].clone();
+    let mut wrong = manifest.clone();
+    wrong["surface"] = json!("cli");
+    writeln!(
+        first.0.get_mut(),
+        "{}",
+        json!({"tool":"claim","contract":wrong})
+    )
+    .unwrap();
+    assert_eq!(first.read()["error"]["code"], "contract_mismatch");
+    let mut second = Connection::new(&host.socket);
+    second.call("attach", json!({"session":id}));
+    second.call("claim", json!({}));
+    // A rejected claim must not acquire a writer lease.
+    first.denied("claim", json!({}), "input_owned");
+    for field in ["version", "surface", "fingerprint"] {
+        let mut wrong = manifest.clone();
+        wrong[field] = Value::Null;
+        writeln!(
+            second.0.get_mut(),
+            "{}",
+            json!({
+                "tool":"resize", "arguments":{"columns":99,"rows":39}, "contract":wrong
+            })
+        )
+        .unwrap();
+        assert_eq!(second.read()["error"]["code"], "contract_mismatch");
+    }
+    let observed = second.call("observe", json!({}));
+    assert_eq!(
+        observed["session"]["columns"],
+        spawned["session"]["columns"]
+    );
+    assert_eq!(observed["session"]["rows"], spawned["session"]["rows"]);
+    second.disconnect();
+    // A new connection must check its own supplied pin before attaching.
+    let mut reconnected = Connection::new(&host.socket);
+    writeln!(
+        reconnected.0.get_mut(),
+        "{}",
+        json!({
+            "tool":"attach", "arguments":{"session":id}, "contract":null
+        })
+    )
+    .unwrap();
+    assert_eq!(reconnected.read()["error"]["code"], "contract_mismatch");
+    reconnected.denied("observe", json!({}), "not_attached");
+    first.call("claim", json!({}));
+    first.call("terminate", json!({}));
+    host.stop();
+}

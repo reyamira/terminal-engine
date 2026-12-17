@@ -1,10 +1,7 @@
 use std::{process::Command, time::Duration};
 
-use iroh::{
-    Endpoint,
-    endpoint::{Connection, RecvStream, SendStream},
-};
-use serde::{Serialize, de::DeserializeOwned};
+mod legacy_peer;
+use legacy_peer::{accept, receive, send};
 use terminal_engine_remote::{
     Access, Client, Error, Host, InputStatus, KeyAction, KeyInput, Launch, MAX_INPUT, Network,
     PhysicalKey, Replica, Request, Response, SecretKey, Server, Uuid,
@@ -203,34 +200,10 @@ async fn live_modes_and_typed_intent_preserve_receipts_without_replaying_pty_inp
     .expect("typed key PTY deadline");
 }
 
-async fn receive<T: DeserializeOwned>(recv: &mut RecvStream) -> T {
-    let mut size = [0; 4];
-    recv.read_exact(&mut size).await.unwrap();
-    let mut bytes = vec![0; u32::from_be_bytes(size) as usize];
-    recv.read_exact(&mut bytes).await.unwrap();
-    serde_json::from_slice(&bytes).unwrap()
-}
-
-async fn send(send: &mut SendStream, value: &impl Serialize) {
-    let bytes = serde_json::to_vec(value).unwrap();
-    send.write_all(&(bytes.len() as u32).to_be_bytes())
-        .await
-        .unwrap();
-    send.write_all(&bytes).await.unwrap();
-}
-
-async fn accept(endpoint: &Endpoint) -> (Connection, SendStream, RecvStream) {
-    let connection = endpoint.accept().await.unwrap().await.unwrap();
-    let (mut send_stream, mut recv) = connection.accept_bi().await.unwrap();
-    assert!(matches!(receive::<Request>(&mut recv).await, Request::List));
-    send(&mut send_stream, &Response::Sessions(Vec::new())).await;
-    (connection, send_stream, recv)
-}
-
 #[tokio::test]
 async fn a_lost_key_acknowledgement_never_replays_on_reconnect() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
+        let endpoint = legacy_peer::bind(Network::direct(SecretKey::generate())).await;
         let peer_endpoint = endpoint.clone();
         let id = Uuid::new_v4();
         let peer = tokio::spawn(async move {

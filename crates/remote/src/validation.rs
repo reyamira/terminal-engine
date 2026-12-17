@@ -1,8 +1,10 @@
 use crate::{Change, Cursor, Error, InputStatus, Request, Response, Result, SessionId, artifact};
 
-use super::unexpected;
+pub(crate) fn unexpected() -> Error {
+    Error::Invalid("unexpected terminal response".into())
+}
 
-pub(super) enum Expected {
+pub(crate) enum Expected {
     Sessions,
     Attached(SessionId),
     Ok,
@@ -18,7 +20,7 @@ pub(super) enum Expected {
 }
 
 impl Expected {
-    pub(super) fn new(session: Option<SessionId>, request: &Request) -> Result<Self> {
+    pub(crate) fn new(session: Option<SessionId>, request: &Request) -> Result<Self> {
         let expected = match request {
             Request::List => Self::Sessions,
             Request::Attach { session: attached } => {
@@ -54,7 +56,7 @@ impl Expected {
         Ok(expected)
     }
 
-    pub(super) fn validate(
+    pub(crate) fn validate(
         self,
         session: Option<SessionId>,
         response: Response,

@@ -2,6 +2,7 @@
 
 pub(crate) mod appearance;
 pub(crate) mod background;
+mod capture;
 mod cursor;
 pub(crate) mod grid;
 pub(crate) mod images;
@@ -16,12 +17,14 @@ mod text_raster;
 
 pub use appearance::{Appearance, CellColor};
 pub use background::*;
+pub use capture::{FrameCaptureOptions, RenderableFrame};
 pub use cursor::{CursorRenderState, CursorShape};
-pub use ime::ImeRect;
+pub use ime::{ImeAttribute, ImeComposition, ImeRect, ImeStyle, ImeUnderline};
 pub use options::{EmojiPresentation, RenderOptions, ShapingBoundary, Typography};
 pub(crate) use scene::{Rectangle, Scene};
 pub(crate) use shaping::{SharedText, TextResources};
 pub use source::Source;
+pub(crate) use source::SourceIdentity;
 pub use sync::SynchronizedOutputState;
 
 pub(crate) fn rgb(color: u32) -> cosmic_text::Color {

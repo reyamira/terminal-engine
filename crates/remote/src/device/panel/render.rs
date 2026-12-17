@@ -87,6 +87,7 @@ impl Ui {
         self.line("  sessions                Local terminal session UUIDs")?;
         self.line("  devices / apps          Approved identities, scopes, and expiry")?;
         self.line("  pending                 Requests that need approval")?;
+        self.line("  guests                  Temporary guests, permissions, and control requests")?;
         self.line("  hosts                   Saved remote hosts and addresses")?;
         self.line("  active                  Live connections and their connection UUIDs")?;
         self.line("  outbound                Shared outbound clients and writer ownership")?;
@@ -109,6 +110,14 @@ impl Ui {
         )?;
         self.line("  revoke device ID        Remove device authorization")?;
         self.line("  revoke app ID           Remove app or publisher authorization")?;
+        self.line("  revoke guest ID         Remove a guest and close all its watches")?;
+        self.line("  revoke invitation TICKET  Invalidate an unused ticket")?;
+        self.line("  request-control HOST    Ask a shared host for input permission")?;
+        self.line(
+            "  approve-control ID      Approve a guest request; release the prior guest writer",
+        )?;
+        self.line("  release-control ID      Withdraw a guest's input permission")?;
+        self.line("Guests can use terminal-engine-device guest without a device directory.")?;
         self.line("  disconnect UUID         Close one active connection")?;
         self.heading("HOSTS AND ADVANCED CONTROL")?;
         self.line("  remember                Save a host address; this grants no access")?;
@@ -146,6 +155,15 @@ impl Ui {
             View::Pending => {
                 self.identities("PENDING APPROVAL", value.get("pending"))?;
                 self.line("Inspect the full identity and grant before using approve ID or deny ID.")
+            }
+            View::Guests => {
+                self.heading("TEMPORARY GUESTS")?;
+                if let Some(guests) = value.get("guests") {
+                    self.json(guests)?;
+                }
+                self.line(
+                    "Review control_requested before approve-control ID. Files are always blocked.",
+                )
             }
             View::Hosts => {
                 self.heading("SAVED HOSTS")?;

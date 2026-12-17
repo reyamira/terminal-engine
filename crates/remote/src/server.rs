@@ -20,7 +20,7 @@ use crate::{
     Access, EndpointAddr, EndpointId, Error, Files, Host, Network, Request, Response, Result,
     SessionId, Uuid, network,
 };
-use iroh::endpoint::Connection;
+use iroh::{Watcher, endpoint::Connection};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -37,7 +37,7 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const REPLY: Duration = Duration::from_secs(30);
 
 struct Service {
-    host: Host,
+    host: Arc<Host>,
     #[cfg(feature = "device")]
     providers: Mutex<HashMap<EndpointId, Arc<Provider>>>,
     #[cfg(feature = "directory")]
@@ -94,7 +94,7 @@ impl Server {
         Ok(Self::start(
             endpoint,
             Service {
-                host,
+                host: Arc::new(host),
                 #[cfg(feature = "device")]
                 providers: Mutex::default(),
                 #[cfg(feature = "directory")]
@@ -126,7 +126,7 @@ impl Server {
         Self::start(
             endpoint,
             Service {
-                host,
+                host: Arc::new(host),
                 providers: Mutex::default(),
                 #[cfg(feature = "directory")]
                 published: watch::channel(()).0,
@@ -143,7 +143,50 @@ impl Server {
         )
     }
 
+    /// Serve a shared host without owning the host or supplied endpoint lifetime.
+    /// Shutdown releases this server's attachments, not concurrently published sessions.
+    pub fn on_shared_endpoint(
+        endpoint: iroh::Endpoint,
+        host: Arc<Host>,
+        peers: HashMap<EndpointId, Access>,
+        files: Option<Files>,
+    ) -> Result<Self> {
+        if endpoint.is_closed() {
+            return Err(Error::Disconnected("endpoint is closed".into()));
+        }
+        Ok(Self::start_with_ownership(
+            endpoint,
+            Service {
+                host,
+                #[cfg(feature = "device")]
+                providers: Mutex::default(),
+                #[cfg(feature = "directory")]
+                published: watch::channel(()).0,
+                files,
+                active: Mutex::default(),
+                #[cfg(feature = "blobs")]
+                blobs: tokio::sync::Semaphore::new(crate::blobs::TRANSFERS),
+                #[cfg(feature = "device")]
+                pair: None,
+            },
+            peers
+                .into_iter()
+                .map(|(id, access)| (id, Grant::unlimited(access)))
+                .collect(),
+            false,
+        ))
+    }
+
     fn start(endpoint: iroh::Endpoint, service: Service, peers: Peers) -> Self {
+        Self::start_with_ownership(endpoint, service, peers, true)
+    }
+
+    fn start_with_ownership(
+        endpoint: iroh::Endpoint,
+        service: Service,
+        peers: Peers,
+        close_endpoint: bool,
+    ) -> Self {
         let stop = CancellationToken::new();
         let (grants, registry) = watch::channel(peers);
         let service = Arc::new(service);
@@ -152,6 +195,7 @@ impl Server {
             service.clone(),
             registry,
             stop.clone(),
+            close_endpoint,
         ));
         Self {
             endpoint,
@@ -164,6 +208,49 @@ impl Server {
 
     pub fn addr(&self) -> EndpointAddr {
         self.endpoint.addr()
+    }
+
+    /// Explicitly withdraw a home relay with an observed connection failure.
+    /// This owner-only action changes the endpoint's shared relay map.
+    /// Serialize relay configuration changes in the embedding application.
+    /// Iroh refreshes its network report and selects from the remaining relays.
+    /// Connections may fail; this never replays commands or transfers writer leases.
+    pub async fn withdraw_failed_relay(
+        &self,
+        relay: &iroh::RelayUrl,
+    ) -> Result<Arc<iroh::RelayConfig>> {
+        if self.endpoint.is_closed() {
+            return Err(Error::Disconnected("endpoint is closed".into()));
+        }
+        let failed = self
+            .endpoint
+            .home_relay_status()
+            .get()
+            .iter()
+            .any(|status| status.url() == relay && status.last_error().is_some());
+        if !failed {
+            return Err(Error::Invalid(
+                "relay has no observed connection failure".into(),
+            ));
+        }
+        self.endpoint
+            .remove_relay(relay)
+            .await
+            .ok_or_else(|| Error::Invalid("relay is not configured".into()))
+    }
+
+    /// Restore a withdrawn relay only after an explicit owner decision.
+    /// This replaces that URL's current configuration; never run it as a retry task.
+    pub async fn restore_relay(
+        &self,
+        relay: iroh::RelayUrl,
+        config: Arc<iroh::RelayConfig>,
+    ) -> Result<()> {
+        if self.endpoint.is_closed() {
+            return Err(Error::Disconnected("endpoint is closed".into()));
+        }
+        self.endpoint.insert_relay(relay, config).await;
+        Ok(())
     }
 
     #[cfg(feature = "device")]
@@ -201,6 +288,23 @@ impl Server {
                 grants.insert(peer, grant);
             }
         });
+    }
+
+    /// Finish cleanup of a peer's revoked links before offering another writer lease.
+    #[cfg(feature = "device")]
+    pub(crate) async fn release_peer(&self, peer: EndpointId) {
+        let finished: Vec<_> = self
+            .service
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|live| live.info.peer == peer && live.end.is_cancelled())
+            .map(|live| live.finished.clone())
+            .collect();
+        for finished in finished {
+            finished.cancelled().await;
+        }
     }
 
     pub fn active(&self) -> Vec<Active> {

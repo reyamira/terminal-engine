@@ -14,6 +14,8 @@
 //! Use [`Control::RevokeApp`] to withdraw a publisher and revoke its key.
 pub mod broker;
 mod client;
+mod guest;
+pub use guest::Guest;
 #[cfg(feature = "directory")]
 mod directory;
 #[cfg(feature = "directory")]
@@ -31,7 +33,6 @@ mod runtime;
 mod service;
 #[cfg(feature = "tailnet")]
 pub mod tailnet;
-pub mod target;
 
 use crate::{Access, EndpointAddr, EndpointId, Request, SessionId, Uuid};
 pub use rpc::{DeviceClient, control};
@@ -75,6 +76,16 @@ pub struct Identity {
     pub grant: Grant,
 }
 
+/// Temporary authority for exactly one session. Only owner approval enables input.
+/// The original expiry, session and history permission never change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestGrant {
+    pub identity: Identity,
+    pub control_allowed: bool,
+    pub control_requested: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Contact {
@@ -112,11 +123,43 @@ pub enum Control {
         ttl: u64,
         automatic: bool,
     },
+    /// Share exactly one session without permanent enrollment or file access.
+    /// The ticket is one-shot and expires within five minutes.
+    /// `write` permits control requests; each still needs owner approval.
     Share {
         name: String,
         session: SessionId,
+        #[serde(default)]
         write: bool,
         ttl: u64,
+    },
+    /// Create a temporary guest invitation with explicit history consent.
+    /// `write` permits requests for control; it does not approve them.
+    ShareHistory {
+        name: String,
+        session: SessionId,
+        #[serde(default)]
+        write: bool,
+        #[serde(default)]
+        history: bool,
+        ttl: u64,
+    },
+    /// Ask a shared host for control. Its owner must approve separately.
+    RequestGuestControl {
+        host: EndpointId,
+    },
+    /// Approve a pending request, or withdraw input permission.
+    /// Approval hands control away from other guests, never permanent devices.
+    ApproveGuestControl {
+        id: EndpointId,
+        write: bool,
+    },
+    RevokeGuest {
+        id: EndpointId,
+    },
+    /// Invalidate an unredeemed ticket without exposing its capability in status.
+    RevokeInvitation {
+        ticket: String,
     },
     Redeem {
         ticket: String,

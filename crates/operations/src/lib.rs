@@ -96,6 +96,7 @@ pub mod local_socket;
 pub mod mcp;
 #[cfg(all(feature = "persistent", unix))]
 pub mod persistent;
+pub mod projection;
 #[cfg(feature = "remote")]
 pub mod remote;
 #[cfg(feature = "typescript")]
@@ -160,8 +161,10 @@ impl Permissions {
     }
 
     fn authorize(&self, operation: &str) -> Result<(), Failure> {
-        if matches!(operation, "observe" | "wait" | "capture" | "delivery")
-            || (operation.starts_with("document_") && self.control.contains("document"))
+        if matches!(
+            operation,
+            "observe" | "wait" | "capture" | "delivery" | "diagnostics"
+        ) || (operation.starts_with("document_") && self.control.contains("document"))
             || self.control.contains(operation)
         {
             Ok(())
@@ -213,6 +216,20 @@ impl Client {
         arguments: serde_json::Value,
         cancellation: CancellationToken,
     ) -> Result<serde_json::Value, Failure> {
+        self.call_pinned(surface, tool, arguments, None, cancellation)
+            .await
+    }
+
+    /// Reject a supplied identity or manifest before authority checks or owner dispatch.
+    pub async fn call_pinned(
+        &self,
+        surface: Surface,
+        tool: &str,
+        arguments: serde_json::Value,
+        pin: Option<&serde_json::Value>,
+        cancellation: CancellationToken,
+    ) -> Result<serde_json::Value, Failure> {
+        projection::verify_pin(TerminalContract::registry(), surface.clone(), pin)?;
         let request = TerminalContract::prepare(surface, tool, arguments)?;
         self.dispatch(request, cancellation).await
     }

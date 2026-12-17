@@ -1,0 +1,406 @@
+//! Independent ownership of a fixed PTY set across application and device restarts.
+//!
+//! Run this service in a separate process from applications and the device daemon.
+//! It retains its [`Host`] until an authenticated stop, its lifetime deadline, or
+//! process shutdown. Application disconnects and publication loss never stop PTYs.
+//! A supervisor crash, machine restart, or explicit stop does stop its PTYs; this
+//! is live ownership, not process restoration.
+//!
+//! [`SupervisorClient::republish`] always requires an explicit session selection
+//! and an owner-approved current device loopback address. That address is a trust
+//! decision: the stable device-ID reply is a consistency check, not proof that an
+//! arbitrary endpoint belongs to a device. The CLI reads a private device control
+//! file; it never watches or automatically trusts replacement addresses.
+//!
+//! Publication retains existing writer-lease rules. Withdrawal waits for lease
+//! release before republication. A new application must claim normally; neither
+//! the controller nor the supervisor bypasses a current writer or device grants.
+//! Keep `controller.key` private. Public IDs and discovery files grant no access.
+//! For local-only use, configure `local_apps` and start the CLI with:
+//! `terminal-engine-supervisor serve PRIVATE_DIR CONFIG.json`.
+//! Use `terminal-engine-supervisor inspect PRIVATE_DIR` to obtain the pinned
+//! `local` address. Connect with the separately approved app secret key:
+//!
+//! ```no_run
+//! # async fn connect(address: terminal_engine_remote::EndpointAddr, app_key: terminal_engine_remote::SecretKey) -> terminal_engine_remote::Result<()> {
+//! use terminal_engine_remote::{Client, Network, Request, Response};
+//! let client = Client::connect(Network::direct(app_key), address).await?;
+//! let Response::Sessions(sessions) = client.call(Request::List).await? else { unreachable!() };
+//! client.call(Request::Attach { session: sessions[0] }).await?;
+//! client.call(Request::Claim).await?;
+//! client.call(Request::Release).await?;
+//! client.close().await;
+//! # Ok(()) }
+//! ```
+
+mod ipc;
+mod local;
+mod storage;
+
+use crate::device::{DeviceClient, Publication};
+use crate::{EndpointAddr, EndpointId, Error, Host, Result, SessionId, Uuid};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+pub use ipc::SupervisorClient;
+pub use storage::{Identity, initialize, read_device_address};
+
+/// Explicit lifetime of the owning service, independent of client connections.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Lifetime {
+    /// Run until explicit stop or process shutdown. There is no idle timeout.
+    UntilStopped,
+    /// Stop all sessions after this many seconds from service startup.
+    StopAfter { seconds: u64 },
+}
+
+/// Public connection information. Neither this nor any public key is a credential.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Discovery {
+    pub address: EndpointAddr,
+    /// New for every supervisor process, preventing stale stop/republish requests.
+    pub instance: Uuid,
+    pub publisher: EndpointId,
+    pub device: EndpointId,
+    /// Optional terminal-only loopback transport for explicitly approved app keys.
+    /// Use `Client::connect(Network::direct(app_key), address)` or a remote Target.
+    pub local: Option<EndpointAddr>,
+}
+
+/// Authenticated session discovery. Sessions remain available while unpublished.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Status {
+    pub instance: Uuid,
+    pub publisher: EndpointId,
+    pub device: EndpointId,
+    pub local: Option<EndpointAddr>,
+    pub sessions: Vec<SessionId>,
+    /// Empty when disconnected. No automatic retry or republication occurs.
+    pub published: Vec<SessionId>,
+    pub lifetime: Lifetime,
+}
+
+/// Owns a host and its authenticated control service. Dropping it requests stop.
+/// Use `shutdown` to wait for publication withdrawal and PTY ownership release.
+pub struct Supervisor {
+    discovery: Discovery,
+    stop: CancellationToken,
+    task: Option<JoinHandle<Result<()>>>,
+}
+
+impl Supervisor {
+    /// Start with credentials created by [`initialize`]. This never publishes.
+    /// A delivery-enabled host can be created with `Host::with_delivery`.
+    /// Retain a delivery store clone and call `Store::flush` after shutdown to
+    /// report queued journal errors. The CLI handles this when delivery is enabled.
+    pub async fn start(directory: &Path, host: Host, lifetime: Lifetime) -> Result<Self> {
+        Self::start_with_local_apps(directory, host, lifetime, HashMap::new()).await
+    }
+
+    /// Also serve independent local applications without a running device daemon.
+    /// Each app needs a distinct private key and an explicit, live terminal-only
+    /// grant. `files` grants are rejected. These startup grants may scope sessions
+    /// and expire. Existing writer leases apply across both local and device paths.
+    pub async fn start_with_local_apps(
+        directory: &Path,
+        host: Host,
+        lifetime: Lifetime,
+        apps: HashMap<EndpointId, crate::device::Grant>,
+    ) -> Result<Self> {
+        let deadline = match lifetime {
+            Lifetime::UntilStopped => None,
+            Lifetime::StopAfter { seconds: 0 } => return Err(invalid("lifetime must be positive")),
+            Lifetime::StopAfter { seconds } => Some(
+                Instant::now()
+                    .checked_add(Duration::from_secs(seconds))
+                    .ok_or_else(|| invalid("lifetime exceeds clock range"))?,
+            ),
+        };
+        let guard = crate::device::lock(directory)?;
+        let identity = storage::identity(directory)?;
+        let sessions = host.sessions(identity.publisher).await?;
+        if sessions.is_empty() || sessions.len() > 256 {
+            return Err(invalid("supervisor requires 1 to 256 sessions"));
+        }
+        let endpoint = ipc::endpoint(storage::key(directory, "service.key")?).await?;
+        let publisher = storage::key(directory, "publisher.key")?;
+        let address = endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.ip().is_loopback())
+            .ok_or_else(|| invalid("supervisor has no loopback socket"))?;
+        let host = Arc::new(host);
+        let local = local::Local::start(
+            host.clone(),
+            storage::key(directory, "local.key")?,
+            apps,
+            &identity,
+        )
+        .await?;
+        let discovery = Discovery {
+            address: EndpointAddr::from(endpoint.id()).with_ip_addr(address),
+            instance: Uuid::new_v4(),
+            publisher: identity.publisher,
+            device: identity.device,
+            local: local.as_ref().map(|local| local.address.clone()),
+        };
+        storage::save_discovery(directory, &discovery)?;
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpsc::channel(8);
+        let service_stop = stop.clone();
+        let actor_stop = stop.clone();
+        let state = discovery.clone();
+        let directory = directory.to_path_buf();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let serving = tokio::spawn(ipc::serve(
+                endpoint.clone(),
+                identity.controller,
+                state.instance,
+                tx,
+                service_stop,
+            ));
+            let result = run(host, publisher, state, lifetime, deadline, rx, &actor_stop).await;
+            if let Some(local) = local {
+                local.shutdown().await;
+            }
+            actor_stop.cancel();
+            endpoint.close().await;
+            let serving = serving
+                .await
+                .map_err(|e| Error::Disconnected(e.to_string()));
+            let cleanup = storage::remove_discovery(&directory);
+            result.and(serving).and(cleanup)
+        });
+        Ok(Self {
+            discovery,
+            stop,
+            task: Some(task),
+        })
+    }
+
+    pub fn discovery(&self) -> &Discovery {
+        &self.discovery
+    }
+
+    /// Completes after PTYs and publication have been released, including deadline stop.
+    pub async fn stopped(&mut self) -> Result<()> {
+        let Some(task) = self.task.as_mut() else {
+            return Ok(());
+        };
+        let result = task
+            .await
+            .map_err(|e| Error::Disconnected(e.to_string()))
+            .and_then(|result| result);
+        self.task.take();
+        result
+    }
+
+    /// Withdraw routes, release writer leases, then drop owned PTYs.
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.stop.cancel();
+        self.stopped().await
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Command {
+    Status,
+    Republish {
+        device: EndpointAddr,
+        sessions: Vec<SessionId>,
+    },
+    Withdraw,
+    Stop,
+}
+
+pub(crate) struct Call {
+    pub command: Command,
+    pub reply: oneshot::Sender<Result<Status>>,
+    pub acknowledged: oneshot::Receiver<()>,
+}
+
+struct Active {
+    client: DeviceClient,
+    publication: Publication,
+    sessions: Vec<SessionId>,
+}
+
+impl Active {
+    async fn shutdown(self) -> Result<()> {
+        let result = self.publication.shutdown().await;
+        self.client.close().await;
+        result
+    }
+}
+
+async fn run(
+    host: Arc<Host>,
+    publisher: crate::SecretKey,
+    discovery: Discovery,
+    lifetime: Lifetime,
+    deadline: Option<Instant>,
+    mut calls: mpsc::Receiver<Call>,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let mut active: Option<Active> = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await } } => break,
+            _ = async { match &active { Some(active) => active.publication.stopped().await,
+                None => std::future::pending().await } } => {
+                if let Some(previous) = active.take() { previous.shutdown().await?; }
+            }
+            call = calls.recv() => {
+                let Some(call) = call else { break };
+                let stopping = matches!(&call.command, Command::Stop);
+                let result = execute(call.command, &host, &publisher, &discovery, &mut active, stop, deadline).await;
+                let result = match result {
+                    Ok(()) => status(&host, &discovery, lifetime, active.as_ref()).await,
+                    Err(error) => Err(error),
+                };
+                let _ = call.reply.send(result);
+                if stopping {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), call.acknowledged).await;
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(previous) = active.take() {
+        previous.shutdown().await?;
+    }
+    Ok(())
+}
+
+async fn status(
+    host: &Host,
+    discovery: &Discovery,
+    lifetime: Lifetime,
+    active: Option<&Active>,
+) -> Result<Status> {
+    Ok(Status {
+        instance: discovery.instance,
+        publisher: discovery.publisher,
+        device: discovery.device,
+        local: discovery.local.clone(),
+        sessions: host.sessions(discovery.publisher).await?,
+        published: active
+            .map(|active| active.sessions.clone())
+            .unwrap_or_default(),
+        lifetime,
+    })
+}
+
+async fn execute(
+    command: Command,
+    host: &Arc<Host>,
+    publisher: &crate::SecretKey,
+    discovery: &Discovery,
+    active: &mut Option<Active>,
+    stop: &CancellationToken,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    match command {
+        Command::Status => Ok(()),
+        Command::Stop | Command::Withdraw => {
+            if let Some(previous) = active.take() {
+                previous.shutdown().await?;
+            }
+            Ok(())
+        }
+        Command::Republish { device, sessions } => {
+            ipc::validate_address(&device)?;
+            if sessions.is_empty() || sessions.len() > 256 {
+                return Err(invalid("select 1 to 256 sessions"));
+            }
+            let mut unique = std::collections::HashSet::with_capacity(sessions.len());
+            if !sessions.iter().all(|id| unique.insert(*id)) {
+                return Err(invalid("duplicate session selection"));
+            }
+            let available = host.sessions(discovery.publisher).await?;
+            if sessions.iter().any(|id| !available.contains(id)) {
+                return Err(invalid("unknown supervisor session"));
+            }
+            let client = DeviceClient::new(device, publisher.clone()).await?;
+            let checked = operation(client.device_id(), stop, deadline).await;
+            match checked {
+                Ok(id) if id == discovery.device => {}
+                Ok(_) => {
+                    client.close().await;
+                    return Err(Error::Denied);
+                }
+                Err(error) => {
+                    client.close().await;
+                    return Err(error);
+                }
+            }
+            // Never overlap publications or transfer the previous writer authority.
+            if let Some(previous) = active.take() {
+                if let Err(error) = previous.shutdown().await {
+                    client.close().await;
+                    return Err(error);
+                }
+            }
+            match operation(
+                client.publish(host.clone(), sessions.clone()),
+                stop,
+                deadline,
+            )
+            .await
+            {
+                Ok(publication) => {
+                    *active = Some(Active {
+                        client,
+                        publication,
+                        sessions,
+                    });
+                    Ok(())
+                }
+                Err(error) => {
+                    client.close().await;
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+// Lifetime expiry cancels a pending registration, not writer-lease cleanup.
+// The caller closes its client before returning after cancellation.
+async fn operation<T>(
+    future: impl Future<Output = Result<T>>,
+    stop: &CancellationToken,
+    deadline: Option<Instant>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err(Error::Disconnected("supervisor stopping".into())),
+        _ = async { match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        } } => Err(Error::Disconnected("supervisor lifetime expired".into())),
+        result = future => result,
+    }
+}
+
+fn invalid(message: &str) -> Error {
+    Error::Invalid(message.into())
+}

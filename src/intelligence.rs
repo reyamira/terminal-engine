@@ -12,6 +12,7 @@ mod program;
 mod signals;
 mod state;
 mod text;
+mod timeline;
 
 pub use agent::{AgentMetadata, AgentStatus, AgentTaskProgress};
 pub use commands::{
@@ -29,6 +30,10 @@ use serde::{Deserialize, Serialize};
 pub use signals::*;
 pub use state::Intelligence;
 pub use text::{DISPLAY_BYTES, display_text};
+pub use timeline::{
+    InteractiveApplicationState, SEMANTIC_TIMELINE_LIMIT, SemanticCommand, SemanticEvent,
+    SemanticTimelineBatch, SemanticTimelineEntry,
+};
 
 /// A bounded current snapshot, independent of event retention and VT snapshots.
 /// All child-provided strings remain untrusted, even after display sanitization.

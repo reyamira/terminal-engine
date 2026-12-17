@@ -2,17 +2,7 @@ use super::{HostOwner, HostedSessions, InputRecord, invalid};
 use crate::{Access, EndpointId, Error, MAX_INPUT, Request, Response, Result, SessionId, Uuid};
 
 impl<S: HostedSessions> HostOwner<S> {
-    pub(super) fn submit_input(
-        &mut self,
-        connection: Uuid,
-        peer: EndpointId,
-        access: Access,
-        session: SessionId,
-        request: &mut Request,
-    ) -> Result<Response> {
-        if !access.write {
-            return Err(Error::Denied);
-        }
+    pub(super) fn input_fingerprint(&self, request: &Request) -> Result<(Uuid, blake3::Hash)> {
         let mut fingerprint = blake3::Hasher::new_keyed(&self.fingerprint_key);
         let id = match request {
             Request::Input { id, bytes } => {
@@ -27,15 +17,29 @@ impl<S: HostedSessions> HostOwner<S> {
                 if event.text.len() > MAX_INPUT {
                     return Err(invalid("key text exceeds MAX_INPUT"));
                 }
-                // Hash intent before encoding: a retry must not depend on new modes.
+                // Hash intent before encoding: retries must not depend on new modes.
                 fingerprint.update(b"terminal-engine remote typed input v1\0");
-                serde_json::to_writer(&mut fingerprint, &*event)
+                serde_json::to_writer(&mut fingerprint, event)
                     .expect("key event serialization into a hasher cannot fail");
                 *id
             }
             _ => unreachable!("input request required"),
         };
-        let fingerprint = fingerprint.finalize();
+        Ok((id, fingerprint.finalize()))
+    }
+
+    pub(super) fn submit_input(
+        &mut self,
+        connection: Uuid,
+        peer: EndpointId,
+        access: Access,
+        session: SessionId,
+        request: &mut Request,
+    ) -> Result<Response> {
+        if !access.write {
+            return Err(Error::Denied);
+        }
+        let (id, fingerprint) = self.input_fingerprint(request)?;
         let key = (peer, session, id);
         if let Some(record) = self.ledger.peek(&key) {
             if record.fingerprint != fingerprint {
@@ -67,6 +71,8 @@ impl<S: HostedSessions> HostOwner<S> {
         let record = InputRecord {
             fingerprint,
             result,
+            #[cfg(feature = "delivery-store")]
+            durable: None,
         };
         let status = self.input_status(session, &record);
         self.ledger.put(key, record);

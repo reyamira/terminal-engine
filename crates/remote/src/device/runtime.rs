@@ -112,13 +112,7 @@ impl Runtime {
         result
     }
     fn apply(&self, id: EndpointId) {
-        let grant = self
-            .registry
-            .snapshot()
-            .devices
-            .remove(&id)
-            .map(|v| v.grant)
-            .filter(Grant::valid);
+        let grant = self.registry.terminal_grant(id).ok();
         self.server.set_grant(id, grant);
     }
     pub async fn admit(&self, conn: &Connection, request: Enrollment) -> Result<bool> {
@@ -139,6 +133,13 @@ impl Runtime {
         let _guard = self.updates.lock().await;
         let approved = match request {
             Enrollment::Ticket(ticket) => self.store(move |r| r.redeem(peer, &ticket)).await?,
+            Enrollment::GuestTicket(ticket) => {
+                self.store(move |r| r.redeem_guest(peer, &ticket)).await?
+            }
+            Enrollment::RequestGuestControl => {
+                self.store(move |r| r.request_guest_control(peer)).await?;
+                return Ok(true);
+            }
             #[cfg(not(feature = "tailnet"))]
             Enrollment::Tailnet => return Err(Error::Denied),
             #[cfg(feature = "tailnet")]
@@ -325,6 +326,7 @@ impl Runtime {
                     "apps": state.apps, "publishers": state.publishers,
                     "publications": self.server.publications(),
                     "devices": state.devices, "hosts": state.hosts, "pending": state.pending,
+                    "guests": state.guests,
                     "active": self.server.active(), "diagnostics": discovery::diagnostics(&self.endpoint),
                     "outbound": self.broker.status().await,
                 }));
@@ -347,6 +349,22 @@ impl Runtime {
                 return self
                     .join(Contact { name, addr }, Enrollment::Ticket(ticket))
                     .await;
+            }
+            Control::RequestGuestControl { host } => {
+                let addr = self
+                    .routes
+                    .read()
+                    .await
+                    .hosts
+                    .get(&host)
+                    .ok_or(Error::Denied)?
+                    .value
+                    .contact
+                    .addr
+                    .clone();
+                return encode(
+                    rpc::enroll(&self.endpoint, addr, Enrollment::RequestGuestControl).await?,
+                );
             }
             Control::JoinTailnet { contact } => {
                 return self.join(contact, Enrollment::Tailnet).await;
@@ -386,25 +404,34 @@ impl Runtime {
                 write,
                 ttl,
             } => {
-                self.check_scope(Some(session)).await?;
-                let expires = now()
-                    .checked_add(ttl)
-                    .ok_or_else(|| Error::Invalid("invalid ttl".into()))?;
-                let grant = Grant {
-                    session: Some(session),
-                    expires: Some(expires),
-                    access: Access {
-                        write,
-                        ..Access::READ_ONLY
-                    },
-                };
-                let addr = self.address();
-                return encode(
-                    self.store(move |r| {
-                        r.invite(addr, Identity { name, grant }, ttl.min(300), true)
-                    })
-                    .await?,
-                );
+                return self.share(name, session, write, false, ttl).await;
+            }
+            Control::ShareHistory {
+                name,
+                session,
+                write,
+                history,
+                ttl,
+            } => {
+                return self.share(name, session, write, history, ttl).await;
+            }
+            Control::RevokeInvitation { ticket } => {
+                self.store(move |r| r.revoke_invitation(&ticket)).await?;
+            }
+            Control::ApproveGuestControl { id, write } => {
+                let changed = self.store(move |r| r.guest_control(id, write)).await?;
+                // Remove old guest writers before enabling the approved guest.
+                for peer in changed.iter().copied().filter(|peer| *peer != id) {
+                    self.apply(peer);
+                    self.server.release_peer(peer).await;
+                }
+                self.apply(id);
+                self.server.release_peer(id).await;
+            }
+            Control::RevokeGuest { id } => {
+                self.store(move |r| r.revoke_guest(id)).await?;
+                self.apply(id);
+                self.server.release_peer(id).await;
             }
             Control::Approve { id } => {
                 self.store(move |r| r.approve(id)).await?;
@@ -431,5 +458,33 @@ impl Runtime {
             _ => return Err(Error::Denied),
         }
         encode(true)
+    }
+    async fn share(
+        &self,
+        name: String,
+        session: SessionId,
+        write: bool,
+        history: bool,
+        ttl: u64,
+    ) -> Result<Vec<u8>> {
+        self.check_scope(Some(session)).await?;
+        let expires = now()
+            .checked_add(ttl)
+            .filter(|_| ttl != 0)
+            .ok_or_else(|| Error::Invalid("share lifetime must be positive and finite".into()))?;
+        let identity = Identity {
+            name,
+            grant: Grant {
+                session: Some(session),
+                expires: Some(expires),
+                access: Access {
+                    write,
+                    history,
+                    files: false,
+                },
+            },
+        };
+        let addr = self.address();
+        encode(self.store(move |r| r.share(addr, identity, ttl)).await?)
     }
 }

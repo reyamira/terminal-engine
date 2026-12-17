@@ -27,6 +27,9 @@ impl Client {
         manifest: &Manifest,
         file: &mut std::fs::File,
     ) -> Result<()> {
+        self.negotiated_protocol()
+            .await?
+            .require("artifact_blobs")?;
         manifest.validate()?;
         let _permit = self.blob_permit()?;
         let mut file = destination(file).await?;

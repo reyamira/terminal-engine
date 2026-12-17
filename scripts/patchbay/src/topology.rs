@@ -19,7 +19,7 @@ use tokio::time::timeout;
 // A timeout cancels an in-flight mutation while the link is down. It is not a
 // discovery delay: completion is forbidden until the network recovers.
 const OUTAGE_DEADLINE: Duration = Duration::from_millis(250);
-const CASE_DEADLINE: Duration = Duration::from_secs(8);
+const CASE_DEADLINE: Duration = Duration::from_secs(15);
 
 pub fn bootstrap() -> Result<()> {
     for (program, argument) in [("nft", "--version"), ("tc", "-V")] {
@@ -76,6 +76,7 @@ pub struct Topology {
     _lab: Lab,
     host: Device,
     client: Device,
+    first: Router,
     alternate: Router,
 }
 
@@ -135,6 +136,7 @@ pub async fn prepare() -> Result<Topology> {
             _lab: lab,
             host,
             client,
+            first,
             alternate,
         })
     })
@@ -142,23 +144,56 @@ pub async fn prepare() -> Result<Topology> {
     .context("namespace topology setup deadline")?
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Outage,
+    Migration,
+    Shaped,
+}
+
 pub async fn run(topology: &Topology, selection: &str) -> Result<()> {
     if selection == "all" || selection == "outage" {
-        case(topology, false).await.context("outage and recovery")?;
+        case(topology, Scenario::Outage)
+            .await
+            .context("outage and recovery")?;
         println!(
             "PASS outage: attachment recovered, sibling lease isolated, no input replay, active transfer"
         );
     }
     if selection == "all" || selection == "migration" {
-        case(topology, true).await.context("NAT path migration")?;
+        case(topology, Scenario::Migration)
+            .await
+            .context("NAT path migration")?;
         println!(
             "PASS migration: new NAT path, isolated sibling lease, exact PTY input count, active transfer"
+        );
+    }
+    if selection == "all" || selection == "shaped" {
+        case(topology, Scenario::Shaped)
+            .await
+            .context("shaped direct address migration")?;
+        println!(
+            "PASS shaped: simulated delay/loss/rate cap, changed source address, same connection/generation, exact PTY count, byte-exact transfer"
         );
     }
     Ok(())
 }
 
-async fn case(topology: &Topology, migrate: bool) -> Result<()> {
+async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
+    // Each scenario starts on the first subnet, even when "all" runs them
+    // sequentially.
+    topology
+        .client
+        .iface("eth0")
+        .context("client interface")?
+        .replug(topology.first.id())
+        .await?;
+    topology
+        .client
+        .iface("eth0")
+        .context("client interface")?
+        .clear_condition(LinkDirection::Both)
+        .await?;
     let key = SecretKey::generate();
     let peer = key.public();
     let shared = tempfile::tempdir()?;
@@ -189,6 +224,10 @@ async fn case(topology: &Topology, migrate: bool) -> Result<()> {
             .block_on(async move {
                 let client = Client::connect(Network::direct(key.clone()), addr.clone()).await?;
                 let sibling = Client::connect(Network::direct(key), addr).await?;
+                let active = server_identity(&client).await?;
+                if scenario == Scenario::Shaped {
+                    shape(&device).await?;
+                }
                 let result = timeout(CASE_DEADLINE, async {
                     let Response::Sessions(sessions) = client.call(Request::List).await? else {
                         bail!("expected session list")
@@ -210,10 +249,19 @@ async fn case(topology: &Topology, migrate: bool) -> Result<()> {
                     let seed = Uuid::new_v4();
                     input(&client, seed, b"write\n").await?;
                     expect_output(&mut replica, &client, "W=1").await?;
-                    if migrate {
-                        migration(&client, &device, &alternate, &mut replica).await?;
-                    } else {
+                    if scenario == Scenario::Outage {
                         outage(&client, &device, &mut replica, seed).await?;
+                    } else {
+                        migration(&client, &device, &alternate, &mut replica).await?;
+                        if scenario == Scenario::Shaped {
+                            // Replug creates a new link. Apply and verify the impairment
+                            // again so the transfer also runs through the shaped link.
+                            shape(&device).await?;
+                        }
+                        ensure!(
+                            server_identity(&client).await? == active,
+                            "address migration reconnected the client"
+                        );
                     }
                     sibling.network_change().await?;
                     input(&sibling, Uuid::new_v4(), b"write\n").await?;
@@ -341,6 +389,46 @@ async fn migration(
         client.lifecycle() == Lifecycle::Connected,
         "migration disconnected"
     );
+    Ok(())
+}
+
+async fn server_identity(client: &Client) -> Result<u64> {
+    client.diagnostics().await["generation"]
+        .as_u64()
+        .context("client connection generation")
+}
+
+async fn shape(device: &Device) -> Result<()> {
+    device
+        .iface("eth0")
+        .context("client interface")?
+        .set_condition(
+            LinkCondition::new()
+                .latency_ms(20)
+                .loss_pct(1.0)
+                .rate_mbit(4),
+            LinkDirection::Both,
+        )
+        .await?;
+    // Patchbay can log a failed tc mutation without returning it. Check the
+    // kernel configuration, not merely the builder's requested condition.
+    device.run_sync(|| {
+        let output = Command::new("tc")
+            .args(["qdisc", "show", "dev", "eth0"])
+            .output()?;
+        let state = String::from_utf8_lossy(&output.stdout);
+        ensure!(
+            output.status.success()
+                && state.contains("netem")
+                && state.contains("delay 20ms")
+                && state.contains("loss 1%")
+                && state.contains("tbf")
+                && state.contains("rate 4Mbit"),
+            "requested delay/loss/rate cap is not active: {state}"
+        );
+        println!("SIMULATED_LINK {state}");
+        Ok(())
+    })?;
     Ok(())
 }
 

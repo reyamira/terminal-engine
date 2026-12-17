@@ -157,6 +157,10 @@ fn supplied_gpu_presents_views_and_recovers_from_real_device_loss() {
         renderer.fallback_reason().unwrap().kind(),
         ErrorKind::Native
     );
+    let diagnostic = renderer.fallback_diagnostic().unwrap();
+    assert_eq!(diagnostic.gpu_backend, GpuBackend::Portable);
+    assert_eq!(diagnostic.stage, FallbackStage::DeviceFailure);
+    let diagnostic = diagnostic.clone();
     assert_eq!(pixel(&fallback, 5, 5), &[201, 32, 48, 255]);
     assert_eq!(
         renderer
@@ -179,6 +183,7 @@ fn supplied_gpu_presents_views_and_recovers_from_real_device_loss() {
     );
     assert_eq!(renderer.backend(), Backend::Cpu);
     assert!(renderer.fallback_reason().is_some());
+    assert_eq!(renderer.fallback_diagnostic(), Some(&diagnostic));
     let mut cpu = Renderer::new_with_gpu(RenderPolicy::Cpu, options(), &resources).unwrap();
     assert_eq!(cpu.backend(), Backend::Cpu);
     assert_eq!(
@@ -193,6 +198,7 @@ fn supplied_gpu_presents_views_and_recovers_from_real_device_loss() {
     strict.rebind_gpu(&replacement).unwrap();
     assert_eq!(renderer.gpu_backend(), Some(GpuBackend::Portable));
     assert!(renderer.fallback_reason().is_none());
+    assert!(renderer.fallback_diagnostic().is_none());
     // Unchanged native sources must repaint fully on the fresh device.
     let recovered = renderer.render_rgba(&mut session).unwrap();
     assert_eq!(recovered.rgba(), captured.rgba());

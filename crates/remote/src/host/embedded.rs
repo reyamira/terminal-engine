@@ -26,6 +26,39 @@ impl Host {
         Self::embedded_inner(OwnerWake::External(wake))
     }
 
+    /// Share existing sessions with durable receipt evidence, never input capture.
+    #[cfg(feature = "delivery-store")]
+    pub fn embedded_with_delivery(
+        scheduler: &Scheduler,
+        store: crate::delivery::Store,
+    ) -> Result<(Self, EmbeddedHost)> {
+        Self::embedded_delivery_inner(OwnerWake::Scheduler(scheduler.wake_handle()), store)
+    }
+
+    /// Connect a direct owner with durable receipt evidence.
+    #[cfg(feature = "delivery-store")]
+    pub fn embedded_with_waker_and_delivery(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        store: crate::delivery::Store,
+    ) -> Result<(Self, EmbeddedHost)> {
+        Self::embedded_delivery_inner(OwnerWake::External(wake), store)
+    }
+
+    #[cfg(feature = "delivery-store")]
+    fn embedded_delivery_inner(
+        wake: OwnerWake,
+        store: crate::delivery::Store,
+    ) -> Result<(Self, EmbeddedHost)> {
+        let (mut host, mut embedded) = Self::embedded_inner(wake.clone());
+        embedded
+            .state
+            .as_mut()
+            .unwrap()
+            .enable_delivery(store.clone(), wake)?;
+        host.delivery_store = Some(store);
+        Ok((host, embedded))
+    }
+
     fn embedded_inner(wake: OwnerWake) -> (Self, EmbeddedHost) {
         let config = OwnerConfig::default();
         let (sender, receiver) = mpsc::sync_channel(config.mailbox_capacity.get());
@@ -47,6 +80,8 @@ impl Host {
                 },
                 controls,
                 membership,
+                #[cfg(feature = "delivery-store")]
+                delivery_store: None,
             },
             EmbeddedHost {
                 state: Some(state),
@@ -107,6 +142,8 @@ impl EmbeddedHost {
         let subscription = subscription?;
         state.attachments.insert(id, journal);
         state.subscriptions.insert(id, subscription);
+        #[cfg(feature = "delivery-store")]
+        state.generations.insert(id, Uuid::new_v4());
         state.membership.send_replace(());
         Ok(())
     }
@@ -225,6 +262,10 @@ impl<S> HostOwner<S> {
             membership: self.membership,
             subscriptions: self.subscriptions,
             recording_exports: self.recording_exports,
+            #[cfg(feature = "delivery-store")]
+            delivery: self.delivery,
+            #[cfg(feature = "delivery-store")]
+            generations: self.generations,
         }
     }
 
@@ -233,6 +274,8 @@ impl<S> HostOwner<S> {
             return false;
         }
         self.subscriptions.remove(&id);
+        #[cfg(feature = "delivery-store")]
+        self.generations.remove(&id);
         self.connections
             .retain(|_, attached| attached.handle.session_id() != id);
         if let Some(allowed) = &mut self.recording_exports {
