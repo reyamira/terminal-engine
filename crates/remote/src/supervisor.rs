@@ -330,6 +330,7 @@ pub(crate) struct Call {
 
 struct Active {
     client: DeviceClient,
+    control: EndpointId,
     publication: Publication,
     sessions: Vec<SessionId>,
 }
@@ -339,6 +340,11 @@ impl Active {
         let result = self.publication.shutdown().await;
         self.client.close().await;
         result
+    }
+
+    async fn disconnect(self) {
+        self.publication.disconnect().await;
+        self.client.close().await;
     }
 }
 
@@ -433,6 +439,7 @@ async fn execute(
             if sessions.iter().any(|id| !available.contains(id)) {
                 return Err(invalid("unknown supervisor session"));
             }
+            let control = device.id;
             let client = DeviceClient::new(device, publisher.clone()).await?;
             let checked = operation(client.device_id(), stop, deadline).await;
             match checked {
@@ -446,9 +453,13 @@ async fn execute(
                     return Err(error);
                 }
             }
-            // Never overlap publications or transfer the previous writer authority.
+            // Wait for local writer release before publishing anywhere else.
             if let Some(previous) = active.take() {
-                if let Err(error) = previous.shutdown().await {
+                if previous.control != control {
+                    // An explicitly approved replacement must not wait for an
+                    // acknowledgement from a daemon that may have crashed.
+                    previous.disconnect().await;
+                } else if let Err(error) = previous.shutdown().await {
                     client.close().await;
                     return Err(error);
                 }
@@ -463,6 +474,7 @@ async fn execute(
                 Ok(publication) => {
                     *active = Some(Active {
                         client,
+                        control,
                         publication,
                         sessions,
                     });

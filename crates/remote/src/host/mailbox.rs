@@ -70,8 +70,10 @@ impl Host {
         access: Access,
         request: Request,
     ) -> Result<Response> {
-        let visible_only = matches!(&request, Request::View { .. } | Request::ViewWatch { .. });
-        if let Request::Watch { since } | Request::ViewWatch { since } = request {
+        if matches!(
+            &request,
+            Request::Watch { .. } | Request::ViewWatch { .. } | Request::SemanticWatch { .. }
+        ) {
             let mut expected = None;
             loop {
                 match self
@@ -79,11 +81,7 @@ impl Host {
                         connection,
                         peer,
                         access,
-                        HostRequest::Remote(if visible_only {
-                            Request::ViewWatch { since }
-                        } else {
-                            Request::Watch { since }
-                        }),
+                        HostRequest::Remote(request.clone()),
                         expected,
                     )
                     .await?

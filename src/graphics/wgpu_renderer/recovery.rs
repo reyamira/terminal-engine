@@ -90,6 +90,12 @@ mod tests {
             font_files: vec![font_file.path().to_owned()],
             ..Default::default()
         })?;
+        renderer.set_composition(Some(crate::render_core::ImeComposition {
+            text: "xy".into(),
+            caret: Some(1),
+            selection: Some(0..1),
+            ..Default::default()
+        }))?;
         pollster::block_on(renderer.set_postprocess_shaders(&[PostprocessShader::new(
             "fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(color.b, color.r, color.g, color.a); }",
         )]))?;
@@ -115,6 +121,8 @@ mod tests {
             &queue,
             renderer.native_texture(),
         )?;
+        let expected_rect = renderer.ime_rect();
+        assert!(expected_rect.is_some());
         std::fs::remove_file(font_file.path())?;
         resources
             .device_loss_notifier()
@@ -134,6 +142,7 @@ mod tests {
             renderer.native_texture(),
         )?;
         assert_eq!(actual, expected);
+        assert_eq!(renderer.ime_rect(), expected_rect);
         assert!(resources.0.borrow().text_groups.is_empty());
         Ok(())
     }

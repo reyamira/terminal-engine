@@ -37,6 +37,7 @@ impl ConnectionState<'_> {
                 Ok(()) => match request {
                     Request::Watch { .. }
                     | Request::ViewWatch { .. }
+                    | Request::SemanticWatch { .. }
                     | Request::Upload { .. }
                     | Request::Download { .. } => {
                         Err(Error::Invalid("use a separate stream".into()))
@@ -73,7 +74,9 @@ impl ConnectionState<'_> {
         let result = match self.grant.authorize(&request) {
             Err(error) => Err(error),
             Ok(()) => match request {
-                Request::Watch { .. } | Request::ViewWatch { .. } => tokio::select! {
+                Request::Watch { .. }
+                | Request::ViewWatch { .. }
+                | Request::SemanticWatch { .. } => tokio::select! {
                     _=network::receive::<Request>(&mut wire)=>return Ok(()),
                     response=self.host_call(request)=>response,
                 },

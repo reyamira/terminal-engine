@@ -298,3 +298,83 @@ fn generation_recovery_updates_historical_rows_without_rewriting_them() {
     let txn = store.db.begin_read().unwrap();
     assert_eq!(txn.open_table(RECOVERY).unwrap().len().unwrap(), 1);
 }
+
+#[test]
+fn killed_process_preserves_commits_and_discards_an_interrupted_transaction() {
+    use std::{
+        io::{BufRead, Read, Write},
+        process::{Command, Stdio},
+    };
+
+    const CHILD: &str = "TERMINAL_ENGINE_DELIVERY_CRASH";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let store = Store::open(path, Options::default()).unwrap();
+        let pending = record(peer(1));
+        let mut accepted = record(peer(1));
+        delivered(&mut accepted);
+        store.reserve(&pending).unwrap();
+        store.reserve(&accepted).unwrap();
+        // Keep a real write transaction open when the parent sends SIGKILL.
+        let interrupted = record(peer(1));
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(RECORDS).unwrap();
+            let bytes = serde_json::to_vec(&interrupted).unwrap();
+            table
+                .insert(
+                    key(peer(1), interrupted.evidence.id).as_slice(),
+                    bytes.as_slice(),
+                )
+                .unwrap();
+        }
+        println!(
+            "READY {}",
+            serde_json::to_string(&[pending, accepted, interrupted]).unwrap()
+        );
+        std::io::stdout().flush().unwrap();
+        let _ = std::io::stdin().read(&mut [0]);
+        panic!("crash child must be killed before dropping its database");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("delivery.redb");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "delivery::tests::killed_process_preserves_commits_and_discards_an_interrupted_transaction",
+            "--nocapture",
+        ])
+        .env(CHILD, &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+    let records: Vec<Record> = loop {
+        let mut line = String::new();
+        assert_ne!(
+            output.read_line(&mut line).unwrap(),
+            0,
+            "crash child exited before ready"
+        );
+        if let Some(json) = line.strip_prefix("READY ") {
+            break serde_json::from_str(json).unwrap();
+        }
+    };
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let store = Store::open(&path, Options::default()).unwrap();
+    for record in &records[..2] {
+        let found = store.get(peer(1), record.evidence.id).unwrap().unwrap();
+        assert_eq!(found, record.evidence);
+        assert!(store.reserve(record).unwrap().is_some());
+        assert!(store.get(peer(2), record.evidence.id).unwrap().is_none());
+    }
+    assert!(
+        store
+            .get(peer(1), records[2].evidence.id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.list(peer(1)).unwrap().len(), 2);
+}

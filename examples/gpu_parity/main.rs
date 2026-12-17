@@ -86,6 +86,9 @@ struct Evidence {
     update_changed: bool,
     release_changed: bool,
     repeat_identical: bool,
+    composition_restored: bool,
+    recovery_identical: Option<bool>,
+    scale_roundtrip_identical: Option<bool>,
 }
 #[derive(Serialize, Deserialize)]
 struct Run {
@@ -250,6 +253,28 @@ fn child(args: &Args, name: &str) -> Result<()> {
             dimensions,
         )?;
         let repeat = backend.capture(&mut session, cell)?;
+        let composition_restored = if case.starts_with("ime") || case == "combined" {
+            let preedit = session.frame()?.preedit.clone();
+            session.set_preedit("")?;
+            let canceled = backend.capture(&mut session, cell)?;
+            session.set_preedit(&preedit)?;
+            canceled != released && backend.capture(&mut session, cell)? == released
+        } else {
+            true
+        };
+        // Native recovery replaces poisoned renderer resources on the live EGL
+        // context. This is not physical device loss or host surface recovery.
+        let recovery_identical = if backend.recover()? {
+            Some(backend.capture(&mut session, cell)? == released)
+        } else {
+            None
+        };
+        let scale_roundtrip_identical =
+            if case == "combined" && backend.exercise_scale_changes(&mut session)? {
+                Some(backend.capture(&mut session, cell)? == released)
+            } else {
+                None
+            };
         let update_rect = report::pixels(
             fixtures::REGIONS
                 .iter()
@@ -286,6 +311,9 @@ fn child(args: &Args, name: &str) -> Result<()> {
             update_changed: report::changed(&enabled, &updated, dimensions.0, update_rect) > 0,
             release_changed: report::changed(&updated, &released, dimensions.0, update_rect) > 0,
             repeat_identical: released == repeat,
+            composition_restored,
+            recovery_identical,
+            scale_roundtrip_identical,
         };
         if evidence
             .feature_changed_pixels
@@ -316,6 +344,19 @@ fn child(args: &Args, name: &str) -> Result<()> {
         }
         if !evidence.repeat_identical {
             run.issues.push(format!("{case}: unchanged frame changed"));
+        }
+        if !evidence.composition_restored {
+            run.issues.push(format!(
+                "{case}: composition cancel/restore left stale output"
+            ));
+        }
+        if evidence.recovery_identical == Some(false) {
+            run.issues
+                .push(format!("{case}: recovery changed unchanged output"));
+        }
+        if evidence.scale_roundtrip_identical == Some(false) {
+            run.issues
+                .push(format!("{case}: DPI roundtrip changed unchanged output"));
         }
         run.evidence.push(evidence);
     }

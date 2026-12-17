@@ -1,0 +1,336 @@
+//! Endpoint ownership, connection setup, and transport recovery.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use iroh::{Endpoint, EndpointAddr, endpoint::Connection};
+use tokio::sync::{Mutex, watch};
+use tokio_util::sync::CancellationToken;
+
+use super::commands::{Exchange, response_result, transport_error};
+use super::{
+    Client, CommandEvidence, Inner, Lifecycle, Live, REQUEST_TIMEOUT, State, WriterEvidence,
+    deadline, disconnected,
+};
+use crate::{Error, Network, Request, Response, Result, SessionId, network};
+
+const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+];
+
+impl Client {
+    pub async fn connect(network: Network, addr: EndpointAddr) -> Result<Self> {
+        Self::connect_candidates(network, vec![addr]).await
+    }
+
+    /// Try at most eight explicit routes for one authenticated peer.
+    /// Relay candidates must describe registrations the peer actually maintains.
+    /// Failed dials never send application commands or transfer writer authority.
+    pub async fn connect_candidates(network: Network, routes: Vec<EndpointAddr>) -> Result<Self> {
+        validate_routes(&routes)?;
+        let endpoint = deadline(network.bind(), REQUEST_TIMEOUT).await?;
+        Self::connect_inner(endpoint, routes, true).await
+    }
+
+    /// Use a device endpoint without taking ownership of its lifetime.
+    /// Its registered private lookup may resolve an address containing only an ID.
+    #[cfg(feature = "device")]
+    pub async fn connect_on(endpoint: Endpoint, addr: EndpointAddr) -> Result<Self> {
+        Self::connect_inner(endpoint, vec![addr], false).await
+    }
+
+    /// Try explicit alternatives on a shared device endpoint without owning it.
+    #[cfg(feature = "device")]
+    pub async fn connect_on_candidates(
+        endpoint: Endpoint,
+        routes: Vec<EndpointAddr>,
+    ) -> Result<Self> {
+        Self::connect_inner(endpoint, routes, false).await
+    }
+
+    async fn connect_inner(
+        endpoint: Endpoint,
+        routes: Vec<EndpointAddr>,
+        owns_endpoint: bool,
+    ) -> Result<Self> {
+        validate_routes(&routes)?;
+        let addr = routes[0].clone();
+        let (lifecycle, _) = watch::channel(Lifecycle::Disconnected);
+        let client = Self {
+            inner: Arc::new(Inner {
+                endpoint,
+                owns_endpoint,
+                addr,
+                state: Mutex::new(State {
+                    routes,
+                    ..State::default()
+                }),
+                lifecycle,
+                generation: AtomicU64::new(0),
+                closed: CancellationToken::new(),
+                evidence: Arc::new(std::sync::Mutex::new(CommandEvidence::default())),
+                #[cfg(feature = "blobs")]
+                blobs: tokio::sync::Semaphore::new(2),
+            }),
+        };
+        client.reconnect().await?;
+        Ok(client)
+    }
+
+    /// Replace the transport with bounded retry backoff and restore attachment.
+    /// Writer authority and input are never restored or replayed.
+    pub async fn reconnect(&self) -> Result<()> {
+        self.reconnect_inner(true).await
+    }
+
+    /// Prioritize a new explicit route for this peer and replace the transport.
+    /// This restores attachment only; it never reclaims a lease or replays input.
+    pub async fn reconnect_via(&self, addr: EndpointAddr) -> Result<()> {
+        if addr.id != self.inner.addr.id {
+            return Err(Error::Invalid("route belongs to a different peer".into()));
+        }
+        {
+            let mut state = self.lock().await?;
+            state.routes.retain(|route| route != &addr);
+            state.routes.insert(0, addr);
+            state.routes.truncate(8);
+        }
+        self.reconnect().await
+    }
+
+    /// Call from the embedding platform's resume event, not a polling timer.
+    /// Healthy QUIC connections retain their authority; lost links reattach read-only.
+    pub async fn resume(&self) -> Result<()> {
+        self.network_change().await?;
+        self.reconnect_inner(false).await
+    }
+
+    pub(super) async fn reconnect_inner(&self, force: bool) -> Result<()> {
+        let mut state = self.lock().await?;
+        if !force
+            && state
+                .live
+                .as_ref()
+                .is_some_and(|live| live.connection.close_reason().is_none())
+        {
+            return Ok(());
+        }
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        self.inner.evidence.lock().unwrap().writer = WriterEvidence::Unclaimed;
+        if let Some(live) = state.live.take() {
+            live.connection.close(0u32.into(), b"reconnecting");
+        }
+        self.inner.lifecycle.send_replace(Lifecycle::Reconnecting);
+        let mut transition = Reconnecting {
+            inner: &self.inner,
+            complete: false,
+        };
+        let mut error = disconnected();
+        for delay in RETRY_DELAYS {
+            if !delay.is_zero() {
+                self.until_closed(async {
+                    tokio::time::sleep(delay).await;
+                    Ok(())
+                })
+                .await?;
+            }
+            for addr in &state.routes {
+                match self
+                    .until_closed(deadline(
+                        self.establish(addr.clone(), state.attachment, state.binding),
+                        DIAL_TIMEOUT,
+                    ))
+                    .await
+                {
+                    Ok(live) => {
+                        let connection = live.connection.clone();
+                        state.binding = Some(network::binding(&connection)?);
+                        state.live = Some(live);
+                        self.inner.lifecycle.send_replace(Lifecycle::Connected);
+                        transition.complete = true;
+                        self.monitor(connection);
+                        return Ok(());
+                    }
+                    Err(failure) => {
+                        if !transport_error(&failure) {
+                            return Err(failure);
+                        }
+                        error = failure;
+                    }
+                }
+            }
+        }
+        Err(error)
+    }
+
+    async fn establish(
+        &self,
+        addr: EndpointAddr,
+        attachment: Option<SessionId>,
+        previous: Option<network::Binding>,
+    ) -> Result<Live> {
+        #[cfg(feature = "device")]
+        let connection = if self.inner.owns_endpoint {
+            network::dial(&self.inner.endpoint, addr).await?
+        } else {
+            network::dial_device(&self.inner.endpoint, addr).await?
+        };
+        #[cfg(not(feature = "device"))]
+        let connection = network::dial(&self.inner.endpoint, addr).await?;
+        let mut exchange = Exchange::new(&connection);
+        let mut wire = network::open(&connection).await?;
+        let protocol = if connection.alpn() == network::NEGOTIATION_ALPN {
+            network::send(
+                &mut wire,
+                &network::Opening::Negotiate {
+                    negotiate: crate::protocol::Negotiation::current(),
+                },
+            )
+            .await?;
+            match network::receive::<crate::protocol::NegotiationReply>(&mut wire).await? {
+                crate::protocol::NegotiationReply::Supported(protocol)
+                    if protocol.version == crate::PROTOCOL_VERSION && !protocol.legacy =>
+                {
+                    protocol
+                }
+                _ => {
+                    return Err(Error::Invalid(
+                        "incompatible remote protocol; upgrade the older peer".into(),
+                    ));
+                }
+            }
+        } else {
+            crate::NegotiatedProtocol::legacy()
+        };
+        // Establish the ordered command stream before any independent stream.
+        if let (Some(_), Some(predecessor)) = (attachment, previous)
+            && protocol.capabilities.supports("connection_replacement")
+        {
+            network::send(&mut wire, &network::Opening::Replace { predecessor }).await?;
+        } else {
+            network::send(&mut wire, &Request::List).await?;
+        }
+        match response_result(network::receive(&mut wire).await?)? {
+            Response::Sessions(_) => {}
+            _ => return Err(Error::Invalid("unexpected initialization response".into())),
+        }
+        if let Some(session) = attachment {
+            network::send(&mut wire, &Request::Attach { session }).await?;
+            match response_result(network::receive(&mut wire).await?)? {
+                Response::Attached(attached) if attached == session => {}
+                _ => return Err(Error::Invalid("unexpected attachment response".into())),
+            }
+        }
+        exchange.complete();
+        self.inner.evidence.lock().unwrap().attached = attachment.is_some();
+        Ok(Live {
+            connection,
+            wire,
+            protocol,
+        })
+    }
+
+    fn monitor(&self, connection: Connection) {
+        let inner = Arc::downgrade(&self.inner);
+        let generation = self.inner.generation.load(Ordering::SeqCst);
+        let closed = self.inner.closed.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = closed.cancelled() => return,
+                _ = connection.closed() => {}
+            }
+            if let Some(inner) = inner.upgrade() {
+                // Locking serializes this notification with reconnect publication.
+                let _state = inner.state.lock().await;
+                if inner.generation.load(Ordering::SeqCst) == generation
+                    && !inner.closed.is_cancelled()
+                {
+                    let mut evidence = inner.evidence.lock().unwrap();
+                    if evidence.writer == WriterEvidence::Claimed {
+                        evidence.writer = WriterEvidence::Uncertain;
+                    }
+                    inner.lifecycle.send_replace(Lifecycle::Disconnected);
+                }
+            }
+        });
+    }
+
+    /// Close the current transport without discarding the local endpoint identity.
+    pub async fn disconnect(&self) {
+        let mut state = self.inner.state.lock().await;
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        self.inner.evidence.lock().unwrap().writer = WriterEvidence::Unclaimed;
+        if let Some(live) = state.live.take() {
+            live.connection.close(0u32.into(), b"disconnected");
+        }
+        if !self.inner.closed.is_cancelled() {
+            self.inner.lifecycle.send_replace(Lifecycle::Disconnected);
+        }
+    }
+
+    /// Permanently close this client and interrupt all outstanding calls.
+    pub async fn close(&self) {
+        self.inner.closed.cancel();
+        self.inner.lifecycle.send_replace(Lifecycle::Closed);
+        if self.inner.owns_endpoint {
+            // Closing an owned endpoint also interrupts a command holding the mutex.
+            self.inner.endpoint.close().await;
+        }
+        let mut state = self.inner.state.lock().await;
+        self.inner.evidence.lock().unwrap().writer = WriterEvidence::Unclaimed;
+        if let Some(live) = state.live.take() {
+            live.connection.close(0u32.into(), b"client closed");
+        }
+        self.inner.lifecycle.send_replace(Lifecycle::Closed);
+    }
+
+    /// Notify Iroh when the embedding platform detects a network change.
+    pub async fn network_change(&self) -> Result<()> {
+        self.until_closed(async {
+            self.inner.endpoint.network_change().await;
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.closed.cancel();
+        if let Some(live) = self.state.get_mut().live.take() {
+            live.connection.close(0u32.into(), b"client dropped");
+        }
+    }
+}
+
+struct Reconnecting<'a> {
+    inner: &'a Inner,
+    complete: bool,
+}
+impl Drop for Reconnecting<'_> {
+    fn drop(&mut self) {
+        if !self.complete && !self.inner.closed.is_cancelled() {
+            self.inner.lifecycle.send_replace(Lifecycle::Disconnected);
+        }
+    }
+}
+
+fn validate_routes(routes: &[EndpointAddr]) -> Result<()> {
+    if routes.is_empty() || routes.len() > 8 {
+        return Err(Error::Invalid(
+            "provide between one and eight peer routes".into(),
+        ));
+    }
+    if routes.iter().any(|route| route.id != routes[0].id) {
+        return Err(Error::Invalid("all routes must belong to one peer".into()));
+    }
+    Ok(())
+}

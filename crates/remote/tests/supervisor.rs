@@ -12,6 +12,39 @@ use terminal_engine_remote::{
     supervisor::{self, Lifetime, Supervisor, SupervisorClient},
 };
 
+struct OwnerProcess(std::process::Child);
+impl Drop for OwnerProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start_process(command: &mut std::process::Command) -> (OwnerProcess, String) {
+    use std::{io::BufRead, process::Stdio};
+
+    let mut process = OwnerProcess(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = process.0.stdout.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut ready = String::new();
+        let result = std::io::BufReader::new(stdout).read_line(&mut ready);
+        let _ = send.send(result.map(|_| ready));
+    });
+    let ready = receive
+        .recv_timeout(Duration::from_secs(5))
+        .expect("service did not report startup")
+        .unwrap();
+    reader.join().unwrap();
+    (process, ready)
+}
+
 fn grant() -> Identity {
     Identity {
         name: "supervisor-test".into(),
@@ -390,14 +423,6 @@ fn cli_serves_inspects_and_stops_a_separate_owner_process() {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
 
-    struct OwnerProcess(std::process::Child);
-    impl Drop for OwnerProcess {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let binary = env!("CARGO_BIN_EXE_terminal-engine-supervisor");
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("supervisor");
@@ -479,4 +504,241 @@ fn cli_serves_inspects_and_stops_a_separate_owner_process() {
     );
     assert!(owner.0.wait().unwrap().success());
     assert!(!directory.join("supervisor.json").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_initialization_never_exposes_partial_credentials() {
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("supervisor");
+    let device = SecretKey::generate().public();
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "ulimit -c 0; ulimit -f 0; exec \"$@\"",
+            "supervisor-crash",
+        ])
+        .arg(env!("CARGO_BIN_EXE_terminal-engine-supervisor"))
+        .arg("init")
+        .arg(&directory)
+        .arg(device.to_string())
+        .status()
+        .unwrap();
+    assert!(status.signal().is_some(), "{status}");
+    assert!(!directory.exists(), "partial credentials were published");
+    let identity = supervisor::initialize(&directory, device).unwrap();
+    assert_eq!(identity.device, device);
+    assert_eq!(
+        read_key(&directory.join("controller.key"))
+            .unwrap()
+            .public(),
+        identity.controller
+    );
+    assert!(supervisor::initialize(&directory, device).is_err());
+    Supervisor::prepare(&directory, Lifetime::UntilStopped, Default::default()).unwrap();
+}
+
+#[tokio::test]
+async fn killed_supervisor_restarts_with_a_new_instance_and_rejects_stale_control() {
+    use std::process::Command;
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("supervisor");
+    supervisor::initialize(&directory, SecretKey::generate().public()).unwrap();
+    let config = root.path().join("launch.json");
+    std::fs::write(
+        &config,
+        br#"{"commands":[["/bin/true"]],"lifetime":{"policy":"stop_after","seconds":5}}"#,
+    )
+    .unwrap();
+    let start = || {
+        let (process, ready) = start_process(
+            Command::new(env!("CARGO_BIN_EXE_terminal-engine-supervisor"))
+                .arg("serve")
+                .arg(&directory)
+                .arg(&config),
+        );
+        let discovery: supervisor::Discovery = serde_json::from_str(&ready).unwrap();
+        (process, discovery)
+    };
+
+    let (mut first, mut stale) = start();
+    let controller = SupervisorClient::open(&directory).await.unwrap();
+    let previous = controller.status().await.unwrap();
+    controller.close().await;
+    first.0.kill().unwrap();
+    assert!(!first.0.wait().unwrap().success());
+    assert!(directory.join("supervisor.json").exists());
+
+    let (mut replacement, current) = start();
+    assert_ne!(stale.instance, current.instance);
+    // The stable service key is not enough: control must pin the current epoch.
+    stale.address = current.address;
+    let stale =
+        SupervisorClient::connect(stale, read_key(&directory.join("controller.key")).unwrap())
+            .await
+            .unwrap();
+    assert!(matches!(stale.stop().await, Err(Error::Denied)));
+    stale.close().await;
+    let controller = SupervisorClient::open(&directory).await.unwrap();
+    let restarted = controller.status().await.unwrap();
+    assert_ne!(restarted.sessions, previous.sessions);
+    assert!(restarted.published.is_empty());
+    controller.stop().await.unwrap();
+    controller.close().await;
+    assert!(replacement.0.wait().unwrap().success());
+    assert!(!directory.join("supervisor.json").exists());
+}
+
+#[tokio::test]
+async fn failed_discovery_publication_releases_the_startup_reservation() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("supervisor");
+    supervisor::initialize(&directory, SecretKey::generate().public()).unwrap();
+    std::fs::create_dir(directory.join("supervisor.json")).unwrap();
+    let apps = std::collections::HashMap::from([(
+        SecretKey::generate().public(),
+        Grant {
+            access: Access::READ_ONLY,
+            session: None,
+            expires: None,
+        },
+    )]);
+    let host = Host::from_commands(&[vec!["/bin/true".into()]], Default::default()).unwrap();
+    assert!(
+        Supervisor::start_with_local_apps(&directory, host, Lifetime::UntilStopped, apps)
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir(directory.join("supervisor.json")).unwrap();
+    let prepared =
+        Supervisor::prepare(&directory, Lifetime::UntilStopped, Default::default()).unwrap();
+    let host = Host::from_commands(&[vec!["/bin/true".into()]], Default::default()).unwrap();
+    prepared
+        .start(host)
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    assert!(!directory.join("supervisor.json").exists());
+}
+
+#[tokio::test]
+async fn killed_device_preserves_supervised_ptys_and_does_not_restore_revoked_authority() {
+    use std::process::Command;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let root = tempfile::tempdir().unwrap();
+        let device_dir = root.path().join("device");
+        let supervisor_dir = root.path().join("supervisor");
+        registry::initialize(&device_dir).unwrap();
+        let device_id = read_key(&device_dir.join("device.key")).unwrap().public();
+        let start = || {
+            let (process, ready) = start_process(
+                Command::new(env!("CARGO_BIN_EXE_terminal-engine-device"))
+                    .arg("serve")
+                    .arg(&device_dir),
+            );
+            (
+                process,
+                serde_json::from_str::<EndpointAddr>(&ready).unwrap(),
+            )
+        };
+        let (mut daemon, local) = start();
+        let identity = supervisor::initialize(&supervisor_dir, device_id).unwrap();
+        let owner_key = read_key(&device_dir.join("owner.key")).unwrap();
+        let administrator = DeviceClient::new(local.clone(), owner_key.clone())
+            .await
+            .unwrap();
+        administrator
+            .call(Control::SetPublisher {
+                id: identity.publisher,
+                identity: grant(),
+            })
+            .await
+            .unwrap();
+        let writer_key = SecretKey::generate();
+        administrator
+            .call(Control::SetDevice {
+                id: writer_key.public(),
+                identity: grant(),
+            })
+            .await
+            .unwrap();
+        let host = Host::from_commands(&[vec!["/bin/cat".into()]], Default::default()).unwrap();
+        let service = Supervisor::start(&supervisor_dir, host, Lifetime::UntilStopped)
+            .await
+            .unwrap();
+        let controller = SupervisorClient::open(&supervisor_dir).await.unwrap();
+        let session = controller.status().await.unwrap().sessions[0];
+        controller.republish(local, vec![session]).await.unwrap();
+        let writer = Client::connect(
+            Network::direct(writer_key.clone()),
+            address(&administrator).await,
+        )
+        .await
+        .unwrap();
+        writer.call(Request::Attach { session }).await.unwrap();
+        writer.call(Request::Claim).await.unwrap();
+        writer
+            .call(Request::Resize {
+                columns: 103,
+                rows: 31,
+            })
+            .await
+            .unwrap();
+        // Persist revocation before crashing. The old live stream must lose authority.
+        administrator
+            .call(Control::RevokeDevice {
+                id: writer_key.public(),
+            })
+            .await
+            .unwrap();
+        assert!(writer.call(Request::Claim).await.is_err());
+        daemon.0.kill().unwrap();
+        assert!(!daemon.0.wait().unwrap().success());
+        writer.close().await;
+        administrator.close().await;
+
+        let (mut replacement, local) = start();
+        let administrator = DeviceClient::new(local.clone(), owner_key).await.unwrap();
+        let state = administrator.call(Control::Status).await.unwrap();
+        assert_eq!(state["publications"], serde_json::json!({}));
+        assert_eq!(controller.status().await.unwrap().sessions, [session]);
+        controller.republish(local, vec![session]).await.unwrap();
+        let remote = address(&administrator).await;
+        assert!(
+            Client::connect(Network::direct(writer_key.clone()), remote.clone())
+                .await
+                .is_err()
+        );
+        administrator
+            .call(Control::SetDevice {
+                id: writer_key.public(),
+                identity: grant(),
+            })
+            .await
+            .unwrap();
+        let writer = Client::connect(Network::direct(writer_key), remote)
+            .await
+            .unwrap();
+        writer.call(Request::Attach { session }).await.unwrap();
+        writer.call(Request::Claim).await.unwrap();
+        let mut replica = Replica::new();
+        replica.sync(&writer).await.unwrap();
+        assert_eq!(replica.session().unwrap().info().columns, 103);
+        assert_eq!(replica.session().unwrap().info().rows, 31);
+        writer.close().await;
+        controller.close().await;
+        service.shutdown().await.unwrap();
+        administrator.close().await;
+        // The no-command device has no PTY descendants to clean up.
+        replacement.0.kill().unwrap();
+        replacement.0.wait().unwrap();
+    })
+    .await
+    .expect("isolated device crash recovery deadline");
 }

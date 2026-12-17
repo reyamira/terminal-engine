@@ -18,6 +18,7 @@ mod launch;
 mod network;
 mod protocol;
 mod replica;
+mod semantic;
 mod server;
 #[cfg(feature = "device")]
 pub mod supervisor;
@@ -34,6 +35,7 @@ pub use launch::Capture;
 pub use network::{ALPN as TERMINAL_ALPN, NEGOTIATION_ALPN, Network};
 pub use protocol::*;
 pub use replica::Replica;
+pub use semantic::SemanticSubscription;
 pub use server::Active;
 pub use server::Server;
 pub use terminal_engine::SessionId;

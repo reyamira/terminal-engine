@@ -205,6 +205,58 @@ impl Backend {
         Ok(())
     }
 
+    pub fn recover(&mut self) -> Result<bool> {
+        if let Self::Egl {
+            renderer,
+            generation,
+            ..
+        } = self
+        {
+            renderer.invalidate()?;
+            if renderer.readback().is_ok() {
+                return Err("poisoned EGL renderer accepted readback".into());
+            }
+            renderer.recover()?;
+            *generation = 0;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn exercise_scale_changes(&mut self, session: &mut Session) -> Result<bool> {
+        let Self::Egl { renderer, .. } = self else {
+            return Ok(false);
+        };
+        let original = renderer.font_options().clone();
+        for dpi in [144, 192] {
+            let mut scaled = original.clone();
+            scaled.dpi_x = dpi;
+            scaled.dpi_y = dpi;
+            let metrics = session.set_gpu_font(renderer, &scaled)?;
+            let frame = session
+                .render_gpu(renderer)?
+                .ok_or("DPI change did not repaint")?;
+            frame.release()?;
+            let pixels = renderer.readback()?;
+            let dimensions = (pixels.width, pixels.height);
+            if dimensions != (COLUMNS * metrics.width, ROWS * metrics.height) {
+                return Err("DPI change produced stale texture dimensions".into());
+            }
+            let rect = session
+                .gpu_ime_rect(renderer)?
+                .ok_or("scaled IME lost its anchor")?;
+            if rect.x >= dimensions.0
+                || rect.y >= dimensions.1
+                || rect.width != metrics.width
+                || rect.height != metrics.height
+            {
+                return Err("scaled native IME anchor is outside its physical cell".into());
+            }
+        }
+        session.set_gpu_font(renderer, &original)?;
+        Ok(true)
+    }
+
     pub fn close(&mut self) -> Result<()> {
         if let Self::Egl {
             renderer, device, ..

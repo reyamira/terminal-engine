@@ -324,6 +324,7 @@ impl Link {
             Request::History { .. }
             | Request::Checkpoint
             | Request::Semantic
+            | Request::SemanticWatch { .. }
             | Request::Export { .. }
             | Request::Artifact { .. }
                 if !self.access.history =>
@@ -343,6 +344,23 @@ impl Link {
             other => other,
         };
         let response = match request {
+            Request::SemanticWatch { since } => {
+                let mut wire = timeout(HANDSHAKE, async {
+                    let mut wire = network::open(&self.provider.conn).await?;
+                    network::send(
+                        &mut wire,
+                        &Open::SemanticWatch {
+                            attachment: self.attachment,
+                            since,
+                        },
+                    )
+                    .await?;
+                    Ok::<_, Error>(wire)
+                })
+                .await
+                .map_err(|_| Error::Busy)??;
+                network::receive(&mut wire).await?
+            }
             Request::Watch { since } | Request::ViewWatch { since } => {
                 let visible = matches!(request, Request::ViewWatch { .. });
                 let mut wire = timeout(HANDSHAKE, async {
@@ -387,6 +405,9 @@ impl Link {
             Response::Attached(_) | Response::Sessions(_) => Err(Error::Denied),
             Response::Update(update) if update.cursor.session != self.session => Err(Error::Denied),
             Response::Semantic { session, .. } if *session != self.session => Err(Error::Denied),
+            Response::SemanticUpdate(update) if update.cursor.session != self.session => {
+                Err(Error::Denied)
+            }
             _ => Ok(response),
         }
     }

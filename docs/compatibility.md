@@ -100,4 +100,55 @@ Select `device` to build `terminal-engine-supervisor`.
 `device::lock` returns a `StateLock` guard. Hold it for the entire operation.
 Dropping it releases the lock immediately, including during a fork.
 
+### Changes after published `0.3.0`
+
+Published `0.3.0` contains source revision `68ba1208b694872a5d9c03d3ce81288a62328cd0`.
+This checkout includes later changes and keeps its package versions unchanged during development.
+It is not a source-compatible replacement for every published `0.3.0` caller.
+The policy above requires a minor release before publishing these incompatible changes.
+These notes describe migration toward `0.4.0`; they do not announce that release.
+
+Existing methods and feature names remain available.
+Module extractions preserve their public import paths.
+New fields and exhaustive enum variants still require source changes in some consumers:
+
+| Published API | Checkout migration |
+| --- | --- |
+| `TerminalIntelligence` struct literals | Add `application: None`, or use `..Default::default()` where suitable. |
+| `ProgressSignal` struct literals | Add `context_id: None` for the root execution scope. |
+| `AgentMetadata` struct literals | Add `status_revision: 0` when no explicit report revision is known. |
+| `CommandRecord` and `SemanticCommand` struct literals | Add `parent_id: None` when no explicit parent command is known. |
+| `CommandBoundary` and `document::Boundary` matches | Handle `ContextExit` as an unfinished command, not verified completion. |
+| `SignalTransitionKind` matches | Handle `InteractiveApplication` as observed VT modes, not application identity. |
+| `automation::SignalCondition` matches | Handle `AgentStatus`; approval and input reports never grant host permission. |
+| Remote `Request` and `Response` matches | Handle the semantic snapshot and subscription variants, including explicit recovery gaps. |
+| Generated language clients | Regenerate the module and native library together; do not reuse the published native ABI. |
+
+Fields added to serialized intelligence have reader defaults.
+This lets current readers accept older reports without those fields.
+It does not make an older reader accept every new enum variant.
+Treat JSON consumers with closed schemas or exhaustive variant handling as migration targets too.
+
+Nested shell command history now preserves parent relationships.
+An inner command's completion does not complete its parent.
+Leaving a shell scope closes unfinished commands without inventing an exit code.
+Progress and agent reports remain scoped to their explicit execution context.
+An ancestor report restored after a nested context is not new post-input evidence.
+
+Remote semantic operations require negotiated capabilities and history permission.
+Published peers do not advertise those additions.
+Keep using existing terminal observation APIs when semantic support is absent.
+Wire negotiation does not remove Rust source incompatibility.
+Generated `RemoteClient` and `DeviceClient` do not expose the new semantic subscription.
+
+Python, Swift, and Kotlin retain the existing session method signatures.
+Added record fields have constructor defaults and follow the old fields.
+Python wait failures raise exceptions; observations have no `failure` field.
+See [Python contracts](python.md) for receipts, cancellation, and generated-client migration.
+
+The existing replay, local PTY, rendering, and remote examples retain their API paths.
+The new `execute` example requires `pty,automation`.
+The new `session_perf` example requires `shared-io,recording`.
+When adapting examples, select their declared features rather than enabling every feature.
+
 Return to the [capability index](../README.md).

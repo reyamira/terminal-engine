@@ -397,6 +397,19 @@ impl Session {
         self.effects.borrow().intelligence.semantic_timeline(after)
     }
 
+    /// Read a bounded page without copying the rest of the retained observations.
+    /// Zero returns current retention metadata; no observations are copied.
+    pub fn semantic_timeline_bounded(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> crate::SemanticTimelineBatch {
+        self.effects
+            .borrow()
+            .intelligence
+            .semantic_timeline_bounded(after, limit)
+    }
+
     /// Bounded structured observations, independent of event-journal retention.
     pub fn signal_transitions(&self, after: u64) -> crate::SignalTransitionBatch {
         self.effects.borrow().intelligence.signal_transitions(after)

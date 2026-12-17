@@ -112,7 +112,7 @@ fn transparent_smoke(
     })?;
     session.feed(
         concat!(
-            "\x1b[?25l\x1b[0m\x1b[2J\x1b[H",
+            "\x1b[?25l\x1b[?2027h\x1b[0m\x1b[2J\x1b[H",
             "\x1b[38;2;245;230;210m\x1b[4:1mA\x1b[4:2mB\x1b[4:3mC\x1b[4:4mD\x1b[4:5mE",
             "\x1b[0m\x1b[2;1H\x1b[1;3;9;53;48;2;30;70;110mffi e\u{301}",
             "\x1b[0m\x1b[3;1Hالعربية 日本 ❤\u{fe0e}",
@@ -188,7 +188,7 @@ fn transparent_smoke(
     #[cfg(feature = "render-cpu")]
     {
         use terminal_engine::headless::{ImeAttribute, ImeComposition, ImeStyle, Renderer};
-        let mut target = Renderer::new(options)?.target();
+        let mut target = Renderer::new(options.clone())?.target();
         let cpu = target.render_session(&mut session)?;
         compare_pixels(cpu.rgba(), &updated)?;
         let preedit = ImeComposition {
@@ -205,7 +205,7 @@ fn transparent_smoke(
             caret: Some(6),
         };
         target.set_composition(Some(preedit.clone()))?;
-        renderer.set_composition(Some(preedit))?;
+        renderer.set_composition(Some(preedit.clone()))?;
         renderer.render(&mut session)?;
         let composed = readback.read(device, queue, renderer.native_texture())?;
         compare_pixels(target.render_session(&mut session)?.rgba(), &composed)?;
@@ -215,11 +215,75 @@ fn transparent_smoke(
         {
             return Err("IME paint or candidate anchor diverged".into());
         }
+        let invalid = ImeComposition {
+            caret: Some(1),
+            ..preedit.clone()
+        };
+        if target.set_composition(Some(invalid.clone())).is_ok()
+            || renderer.set_composition(Some(invalid)).is_ok()
+        {
+            return Err("IME accepted a caret inside a combining grapheme".into());
+        }
+        renderer.render(&mut session)?;
+        if readback.read(device, queue, renderer.native_texture())? != composed {
+            return Err("invalid composition replaced the working overlay".into());
+        }
+        session.feed(b"\x1b[6;24H")?;
+        renderer.render(&mut session)?;
+        let edge = readback.read(device, queue, renderer.native_texture())?;
+        compare_pixels(target.render_session(&mut session)?.rgba(), &edge)?;
+        let rect = renderer.ime_rect().ok_or("right-edge IME has no anchor")?;
+        if target.ime_rect() != Some(rect)
+            || rect.x != options.padding + 22 * options.cell_width
+            || rect.y != options.padding + 5 * options.cell_height
+        {
+            return Err("right-edge IME did not preserve its caret cell".into());
+        }
+        let overflow = ImeComposition {
+            text: "界".repeat(30),
+            caret: Some(45),
+            ..Default::default()
+        };
+        target.set_composition(Some(overflow.clone()))?;
+        renderer.set_composition(Some(overflow))?;
+        renderer.render(&mut session)?;
+        let clipped = readback.read(device, queue, renderer.native_texture())?;
+        compare_pixels(target.render_session(&mut session)?.rgba(), &clipped)?;
+        if renderer.ime_rect() != Some(rect) || target.ime_rect() != Some(rect) {
+            return Err("long IME did not scroll by complete wide graphemes".into());
+        }
+        resources.trim_caches()?;
+        renderer.render(&mut session)?;
+        if readback.read(device, queue, renderer.native_texture())? != clipped {
+            return Err("cache trimming changed clipped composition".into());
+        }
+        for (text, column) in [("❤\u{fe0e}", 23), ("❤\u{fe0f}", 22)] {
+            let presentation = ImeComposition {
+                text: text.into(),
+                caret: Some(0),
+                ..Default::default()
+            };
+            target.set_composition(Some(presentation.clone()))?;
+            renderer.set_composition(Some(presentation))?;
+            renderer.render(&mut session)?;
+            let pixels = readback.read(device, queue, renderer.native_texture())?;
+            compare_pixels(target.render_session(&mut session)?.rgba(), &pixels)?;
+            let anchor = renderer
+                .ime_rect()
+                .ok_or("presentation IME lost its anchor")?;
+            if anchor.x != options.padding + column * options.cell_width
+                || target.ime_rect() != Some(anchor)
+            {
+                return Err("IME variation selector used the wrong terminal width".into());
+            }
+        }
+        target.cancel_composition();
         renderer.cancel_composition();
         renderer.render(&mut session)?;
         if readback.read(device, queue, renderer.native_texture())? != updated {
             return Err("composition cancellation left stale pixels".into());
         }
+        compare_pixels(target.render_session(&mut session)?.rgba(), &updated)?;
     }
     Ok(())
 }
@@ -465,6 +529,7 @@ fn smoke(expected: wgpu::Backend, backends: wgpu::Backends) -> Result<()> {
             "cache_trim": true,
             "cpu_parity": cfg!(feature = "render-cpu"),
             "rich_ime_parity": cfg!(feature = "render-cpu"),
+            "ime_clipping_and_invalid_input": cfg!(feature = "render-cpu"),
             "fresh_device_rebind": cfg!(feature = "render-cpu"),
             "auto_cpu_fallback": cfg!(feature = "render-cpu"),
         })

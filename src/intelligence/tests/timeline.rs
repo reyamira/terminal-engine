@@ -27,6 +27,34 @@ fn retention_is_opt_in_bounded_and_reports_disabled_intervals() {
 }
 
 #[test]
+fn bounded_pages_do_not_skip_retained_or_disabled_observations() {
+    let mut state = Intelligence::default();
+    state.set_semantic_timeline_capacity(8);
+    for cwd in [b"/one".as_slice(), b"/two", b"/three"] {
+        state.apply(Event::Cwd(cwd));
+    }
+    let first = state.semantic_timeline_bounded(0, 2);
+    assert_eq!(first.entries.len(), 2);
+    let second = state.semantic_timeline_bounded(first.next_revision, 2);
+    assert!(
+        matches!(&second.entries[0].event, SemanticEvent::Cwd(Some(cwd)) if cwd.text == "/three")
+    );
+    assert_eq!(
+        second.next_revision,
+        state.semantic_timeline(0).next_revision
+    );
+    assert!(state.semantic_timeline_bounded(0, 0).entries.is_empty());
+    state.set_semantic_timeline_capacity(0);
+    state.apply(Event::Cwd(b"/disabled"));
+    let omitted = state.semantic_timeline_bounded(second.next_revision, 2);
+    assert!(omitted.gap && !omitted.enabled && omitted.entries.is_empty());
+    assert_eq!(
+        omitted.next_revision,
+        state.semantic_timeline(0).next_revision
+    );
+}
+
+#[test]
 fn program_timeline_captures_effective_names_from_live_ancestors() {
     let mut state = Intelligence::default();
     state.set_semantic_timeline_capacity(1);

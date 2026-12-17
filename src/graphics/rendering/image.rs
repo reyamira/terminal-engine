@@ -4,7 +4,7 @@ use crate::{Error, Result, headless};
 use std::path::Path;
 
 /// Owned, top-left, tightly packed straight RGBA8 sRGB pixels.
-/// Native readback is converted from bottom-left premultiplied RGBA.
+/// Native readback is bottom-left sRGB-encoded premultiplied linear RGBA.
 pub struct RgbaImage {
     pixels: Pixels,
 }
@@ -113,14 +113,19 @@ impl RgbaImage {
         data.try_reserve_exact(len)?;
         for row in pixels.data.chunks_exact(stride).rev() {
             for rgba in row.chunks_exact(4) {
-                let alpha = u32::from(rgba[3]);
+                let alpha = rgba[3];
                 if alpha == 0 {
                     data.extend_from_slice(&[0, 0, 0, 0]);
                 } else if alpha == 255 {
                     data.extend_from_slice(rgba);
                 } else {
+                    // Ghostty multiplies linear RGB before its sRGB target encodes it.
+                    // Unpremultiplying encoded bytes brightens transparent screenshots.
+                    let alpha = f32::from(alpha) / 255.0;
                     for &channel in &rgba[..3] {
-                        data.push(((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8);
+                        data.push(fast_srgb8::f32_to_srgb8(
+                            fast_srgb8::srgb8_to_f32(channel) / alpha,
+                        ));
                     }
                     data.push(rgba[3]);
                 }

@@ -39,16 +39,15 @@ IDENTITY = ("schema_version", "backend", "sessions", "shard_limit", "cpus", "bur
 def case_key(record):
     # Work amounts and sample counts must match, not just the backend/session pair.
     fields = set(IDENTITY) | {key for key in record if key.endswith(("_rounds", "_bytes", "_samples", "_cycles", "_cycle"))}
+    if "malloc_trim" in record:
+        fields.add("malloc_trim")
     context = json.dumps(record.get("_perf_context"), sort_keys=True)
     return context, tuple(sorted((key, record[key]) for key in fields))
 
 
-def validate(record, source):
+def validate_numbers(record, source):
     if not isinstance(record, dict):
         raise ValueError(f"{source}: expected a JSON object")
-    missing = (set(IDENTITY) | set(METRICS)) - record.keys()
-    if missing:
-        raise ValueError(f"{source}: missing fields: {', '.join(sorted(missing))}")
     for key, value in record.items():
         if key == "_perf_context":
             if not isinstance(value, dict):
@@ -56,6 +55,14 @@ def validate(record, source):
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{source}: {key} must be a finite nonnegative number")
+    return record
+
+
+def validate(record, source):
+    validate_numbers(record, source)
+    missing = (set(IDENTITY) | set(METRICS)) - record.keys()
+    if missing:
+        raise ValueError(f"{source}: missing fields: {', '.join(sorted(missing))}")
     if record["schema_version"] != 1:
         raise ValueError(f"{source}: unsupported schema_version {record['schema_version']}")
     if record["backend"] not in (0, 6) or record["sessions"] < 1 or record["cpus"] < 1:
@@ -93,6 +100,11 @@ def capture(args):
         "release": platform.release(),
         "machine": platform.machine(),
     }
+    context["allocator_environment"] = {
+        key: os.environ[key]
+        for key in ("LD_PRELOAD", "GLIBC_TUNABLES", "MALLOC_ARENA_MAX", "MALLOC_CONF")
+        if key in os.environ
+    }
     cpuinfo = Path("/proc/cpuinfo")
     if cpuinfo.exists():
         for line in cpuinfo.read_text().splitlines():
@@ -108,6 +120,8 @@ def capture(args):
                     command.append(str(args.shards))
                 for run in range(args.warmups + args.runs):
                     environment = dict(os.environ, PTY_SCALE_CYCLES=str(args.cycles))
+                    if args.malloc_trim:
+                        environment["PERF_MALLOC_TRIM"] = "1"
                     result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=args.timeout, env=environment)
                     records = [validate(json.loads(line), "pty_scale stdout") for line in result.stdout.splitlines()]
                     if len(records) != args.cycles:
@@ -176,6 +190,65 @@ def compare(args):
     return int(bool(regressions))
 
 
+def retention(args):
+    """Summarize one same-process cycle series per case, without leak gates."""
+    cases = defaultdict(list)
+    with open(args.capture, encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            source = f"{args.capture}:{line_number}"
+            validate_numbers(record, source)
+            if record.get("schema_version") != 1:
+                raise ValueError(f"{source}: unsupported schema_version")
+            if "sessions" in record:
+                validate(record, source)
+                prefix = "final"
+                count = record.get("endurance_cycles")
+            else:
+                prefix = "cycle_released"
+                if any(record.get(field, 0) < 1 for field in ("lines", "views", "cycles")):
+                    raise ValueError(f"{source}: expected session --per-cycle records")
+                count = record.get("cycles")
+            fields = ("backend", "sessions", "shard_limit", "cpus", "cycles", "endurance_cycles", "lines", "views", "malloc_trim")
+            identity = tuple((field, record[field]) for field in fields if field in record)
+            key = json.dumps(record.get("_perf_context"), sort_keys=True), identity, prefix
+            series = cases[key]
+            if record.get("endurance_cycle") != len(series):
+                raise ValueError(f"{source}: expected one ordered same-process series per case; use --runs 1")
+            if isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(count) or count < 2 or count != int(count):
+                raise ValueError(f"{source}: retention requires at least two cycles")
+            for suffix in ("rss_kib", "anonymous_rss_kib", "malloc_in_use_kib", "malloc_free_kib", "threads", "fds"):
+                value = record.get(f"{prefix}_{suffix}")
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f"{source}: missing or invalid {prefix}_{suffix}; use Linux glibc")
+            if record.get("malloc_trim") == 1:
+                value = record.get(f"{prefix}_trimmed_rss_kib")
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f"{source}: missing or invalid trimmed RSS")
+            series.append(record)
+    if not cases:
+        raise ValueError(f"{args.capture}: no benchmark records")
+    for (_, identity, prefix), series in cases.items():
+        case = dict(identity)
+        if len(series) != case.get("endurance_cycles", case.get("cycles")):
+            raise ValueError(f"{case}: incomplete cycle series")
+        window = min(args.window, len(series) // 2)
+        first, last = series[:window], series[-window:]
+        summary = dict(case, window=window)
+        for suffix in ("rss_kib", "anonymous_rss_kib", "malloc_in_use_kib", "malloc_free_kib", "threads", "fds"):
+            summary[f"first_{suffix}"] = statistics.median(record[f"{prefix}_{suffix}"] for record in first)
+            values = [record[f"{prefix}_{suffix}"] for record in last]
+            summary[f"last_{suffix}"] = statistics.median(values)
+            summary[f"last_span_{suffix}"] = max(values) - min(values)
+        if case.get("malloc_trim") == 1:
+            summary["last_trimmed_rss_kib"] = statistics.median(record[f"{prefix}_trimmed_rss_kib"] for record in last)
+            summary["last_trim_reclaimed_kib"] = statistics.median(record[f"{prefix}_rss_kib"] - record[f"{prefix}_trimmed_rss_kib"] for record in last)
+        print(json.dumps(summary, sort_keys=True, allow_nan=False))
+    return 0
+
+
 def positive_int(value):
     number = int(value)
     if number < 1:
@@ -203,6 +276,7 @@ def main():
     record.add_argument("--warmups", type=int, choices=range(101), default=1, metavar="0..100")
     record.add_argument("--timeout", type=positive_int, default=30, help="seconds per benchmark process")
     record.add_argument("--cycles", type=positive_int, default=1, help="spawn/work/release cycles in each benchmark process")
+    record.add_argument("--malloc-trim", action="store_true", help="diagnostic: trim glibc after each released checkpoint; changes later cycles")
     record.set_defaults(action=capture)
     check = commands.add_parser("compare", help="compare matching cases from two JSONL captures")
     check.add_argument("baseline")
@@ -214,6 +288,10 @@ def main():
         check.add_argument(f"--{kind}-percent", type=nonnegative, default=percent, help=f"relative regression gate (default: {percent}%%)")
         check.add_argument(f"--{kind}-floor", type=nonnegative, default=floor, help=f"absolute regression gate in {unit} (default: {floor})")
     check.add_argument("--noise-multiplier", type=nonnegative, default=3, help="scaled MAD gate multiplier (default: 3)")
+    retained = commands.add_parser("retention", help="summarize one PTY or session --per-cycle JSONL series per case")
+    retained.add_argument("capture")
+    retained.add_argument("--window", type=positive_int, default=4, help="cycles in first/last median windows")
+    retained.set_defaults(action=retention)
     check.set_defaults(action=compare)
     args = parser.parse_args()
     try:

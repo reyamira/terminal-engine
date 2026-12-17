@@ -8,7 +8,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 
 const STATE: &str = "registry.json";
 const MAX_STATE: u64 = 16 * 1024 * 1024;
@@ -83,7 +83,11 @@ pub(super) fn load(dir: &Path) -> Result<State> {
 
 pub(super) fn save(dir: &Path, state: &State) -> Result<()> {
     let directory = private_directory(dir)?;
-    let mut temporary = NamedTempFile::new_in(dir)?;
+    // Use a reserved namespace so interrupted writes cannot obstruct recovery.
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".registry-")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
     serialize(temporary.as_file_mut(), state)?;
     temporary
         .persist(dir.join(STATE))
@@ -249,6 +253,14 @@ fn replaceable(dir: &Path) -> Result<()> {
     private_directory(dir)?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let name = entry.file_name();
+        let staged = name.to_str().is_some_and(|name| {
+            name.strip_prefix(".registry-")
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .is_some_and(|random| {
+                    random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+        });
         if ![
             "device.key",
             "owner.key",
@@ -258,6 +270,7 @@ fn replaceable(dir: &Path) -> Result<()> {
         ]
         .iter()
         .any(|name| entry.file_name() == std::ffi::OsStr::new(name))
+            && !staged
         {
             return Err(invalid(
                 "device directory contains unrelated files; refusing replacement",

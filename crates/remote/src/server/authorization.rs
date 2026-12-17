@@ -32,6 +32,9 @@ impl Grant {
             Request::Attach { session } if self.session.is_some_and(|scope| scope != *session) => {
                 Err(Error::Denied)
             }
+            Request::Semantic | Request::SemanticWatch { .. } if !self.access.history => {
+                Err(Error::Denied)
+            }
             Request::Upload { .. } | Request::Download { .. }
                 if self.session.is_some() || !self.access.files =>
             {

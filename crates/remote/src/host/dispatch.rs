@@ -252,6 +252,44 @@ impl<S: HostedSessions> HostOwner<S> {
                     .expect("attached session exists")
                     .1
             }
+            Request::SemanticWatch { since } => {
+                if !call.access.history {
+                    return Err(Error::Denied);
+                }
+                if call.expected.is_some_and(|expected| expected != handle) {
+                    return Err(invalid("attachment changed during semantic watch"));
+                }
+                // Subscribe before reading semantic state, including host-only observations.
+                let changed = self
+                    .attachments
+                    .state(session)
+                    .unwrap()
+                    .borrow()
+                    .semantic_changed
+                    .subscribe();
+                return self
+                    .scheduler
+                    .with_session(session, |source| {
+                        let current = source.semantic_timeline_bounded(0, 0);
+                        if let Some(since) = since {
+                            if since.session != session || since.revision > current.next_revision {
+                                return Err(invalid(
+                                    "semantic cursor does not belong to current session state",
+                                ));
+                            }
+                            if since.revision == current.next_revision
+                                && since.enabled == current.enabled
+                            {
+                                return Ok(Reply::Pending(handle, changed));
+                            }
+                        }
+                        Ok(Reply::Response(Response::SemanticUpdate(semantic::update(
+                            source, session, *since,
+                        )?)))
+                    })
+                    .expect("attached session exists")
+                    .1;
+            }
             Request::Export { kind } => {
                 if !call.access.history {
                     return Err(Error::Denied);

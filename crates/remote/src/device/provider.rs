@@ -28,6 +28,10 @@ pub(crate) enum Open {
         since: Cursor,
         visible: bool,
     },
+    SemanticWatch {
+        attachment: Uuid,
+        since: Option<crate::SemanticCursor>,
+    },
 }
 
 impl Runtime {
@@ -97,9 +101,15 @@ impl Publication {
                 .await
                 .unwrap_or(Err(Error::Busy))
         };
+        self.disconnect().await;
+        result
+    }
+
+    // A replacement daemon has a distinct loopback identity. Before publishing
+    // there, abandon the old transport and wait for all local writer releases.
+    pub(crate) async fn disconnect(&self) {
         self.conn.close(0u32.into(), b"withdrawn");
         self.stopped().await;
-        result
     }
 }
 
@@ -183,6 +193,20 @@ async fn handle(
         .await
         .map_err(|_| Error::Busy)??;
     match opening {
+        Open::SemanticWatch { attachment, since } => {
+            let result = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                _ = network::receive::<()>(&mut wire) => return Ok(()),
+                result = host.call(
+                    attachment,
+                    device,
+                    Access { history: true, ..Access::READ_ONLY },
+                    Request::SemanticWatch { since },
+                ) => result,
+            };
+            server::reply(&mut wire, result).await
+        }
         Open::Watch {
             attachment,
             since,
@@ -227,6 +251,7 @@ async fn handle(
                             | Request::List
                             | Request::Watch { .. }
                             | Request::ViewWatch { .. }
+                            | Request::SemanticWatch { .. }
                             | Request::Upload { .. }
                             | Request::Download { .. }
                     ) {

@@ -142,6 +142,33 @@ fn rich_layout_keeps_wide_combining_selection_and_caret_geometry_together() {
 }
 
 #[test]
+fn composition_widths_follow_variation_selectors_and_long_graphemes() {
+    let options = options();
+    for (text, width) in [
+        ("❤\u{fe0e}".to_owned(), 1),
+        ("❤\u{fe0f}".to_owned(), 2),
+        ("👩\u{200d}💻".to_owned(), 2),
+        (format!("❤\u{fe0f}{}", "\u{301}".repeat(32)), 2),
+    ] {
+        let mut ime = ImeState::default();
+        ime.set_composition(
+            Some(ImeComposition {
+                text: text.clone(),
+                caret: Some(text.len()),
+                ..Default::default()
+            }),
+            &options,
+        )
+        .unwrap();
+        ime.update(&frame(8, 0), &mut [false], &options).unwrap();
+        let cells: Vec<_> = ime.cells(&[], 8, 0).collect();
+        assert_eq!(cells[0].1.width, width, "{text:?}");
+        assert_eq!(cells.len(), usize::from(width), "{text:?}");
+        assert_eq!(ime.rect(&options).unwrap().x, 3 + u32::from(width) * 10);
+    }
+}
+
+#[test]
 fn rich_clipping_scrolls_to_caret_and_never_loses_a_fitting_prefix() {
     let options = options();
     let mut ime = ImeState::default();

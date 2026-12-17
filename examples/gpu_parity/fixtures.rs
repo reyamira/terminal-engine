@@ -4,7 +4,7 @@ use terminal_engine::{
     CursorDefaultStyle, CursorDefaults, SelectionInput, Session, SessionOptions, Theme,
 };
 
-pub const CASES: [&str; 13] = [
+pub const CASES: [&str; 16] = [
     "faint",
     "contrast",
     "transparency",
@@ -17,12 +17,15 @@ pub const CASES: [&str; 13] = [
     "cursor_underline",
     "cursor_hollow",
     "ime",
+    "ime_edge",
+    "ime_overflow",
+    "unicode",
     "combined",
 ];
 pub const STAGES: [&str; 5] = ["control", "enabled", "updated", "held", "released"];
 
 // Cell rectangles use zero-based coordinates and exclusive right/bottom edges.
-pub const REGIONS: [(&str, [u32; 4]); 11] = [
+pub const REGIONS: [(&str, [u32; 4]); 14] = [
     ("faint", [2, 2, 30, 3]),
     ("contrast", [2, 4, 30, 5]),
     ("transparency", [32, 1, 39, 3]),
@@ -33,6 +36,9 @@ pub const REGIONS: [(&str, [u32; 4]); 11] = [
     // Native bar sprites can extend one pixel left of the cursor's cell.
     ("cursor", [1, 12, 3, 13]),
     ("ime", [2, 12, 16, 13]),
+    ("ime_edge", [30, 12, 40, 13]),
+    ("ime_overflow", [0, 12, 40, 13]),
+    ("unicode", [2, 1, 30, 2]),
     ("marker", [0, 0, 1, 1]),
     ("update", [2, 14, 30, 15]),
 ];
@@ -104,7 +110,7 @@ pub fn enable(session: &mut Session, case: &str) -> Result<()> {
             return Err("search fixture needs two matches and an active match".into());
         }
     }
-    if case.starts_with("cursor_") || matches!(case, "ime" | "combined") {
+    if case.starts_with("cursor_") || case.starts_with("ime") || case == "combined" {
         let style = match case {
             "cursor_bar" => CursorDefaultStyle::Bar,
             "cursor_underline" => CursorDefaultStyle::Underline,
@@ -119,6 +125,37 @@ pub fn enable(session: &mut Session, case: &str) -> Result<()> {
     }
     if matches!(case, "ime" | "combined") {
         session.set_preedit("ni\u{301} 日本")?;
+    }
+    if case == "ime_edge" {
+        session.feed(b"\x1b[13;40H")?;
+        session.set_preedit("e\u{301}日本")?;
+    }
+    if case == "ime_overflow" {
+        session.feed(b"\x1b[13;40H")?;
+        session.set_preedit(&format!("{}e\u{301}日本", "long ".repeat(10)))?;
+    }
+    if case == "unicode" {
+        session.feed("\x1b[?2027h\x1b[2;3He\u{301}日本👩\u{200d}💻\x1b[13;3H".as_bytes())?;
+        let frame = session.frame()?;
+        let row = frame.lines.iter().find(|row| row.viewport_y == 1).unwrap();
+        for (column, text, width) in [
+            (2, "e\u{301}", 1),
+            (3, "日", 2),
+            (4, "", 0),
+            (5, "本", 2),
+            (6, "", 0),
+            (7, "👩\u{200d}💻", 2),
+            (8, "", 0),
+        ] {
+            let cell = &row.cells[column];
+            if cell.text != text || cell.width != width {
+                return Err(format!(
+                    "Unicode cell {column}: {:?}/{} != {text:?}/{width}",
+                    cell.text, cell.width
+                )
+                .into());
+            }
+        }
     }
     Ok(())
 }
@@ -143,6 +180,9 @@ pub fn exercised_regions(case: &str) -> &'static [&'static str] {
         "selection" => &["selection"],
         "search" => &["search_other", "search_active"],
         "ime" => &["ime"],
+        "ime_edge" => &["ime_edge"],
+        "ime_overflow" => &["ime_overflow"],
+        "unicode" => &["unicode"],
         _ => unreachable!(),
     }
 }

@@ -23,9 +23,12 @@ fn main() -> terminal_engine::Result<()> {
     let cycles = next(3)?;
     let lines = next(512)?;
     let views = next(4)?;
-    if args.next().is_some() {
-        return Err("usage: session_perf [cycles] [lines] [views]".into());
-    }
+    let per_cycle = match args.next().as_deref() {
+        None => false,
+        Some("--per-cycle") if args.next().is_none() => true,
+        _ => return Err("usage: session_perf [cycles] [lines] [views] [--per-cycle]".into()),
+    };
+    let trim = metrics::trim_requested()?;
     let history_limit = lines.checked_add(24).ok_or("line count overflow")?;
     let options = SessionOptions {
         scrollback_max_lines: Some(history_limit),
@@ -35,15 +38,25 @@ fn main() -> terminal_engine::Result<()> {
     let block = b"baseline needle: compile source/main.rs status=ok\r\n";
     let directory = tempfile::tempdir()?;
     let mut metrics = Metrics::default();
-    metrics.number("schema_version", 1);
-    metrics.number("cycles", cycles as f64);
-    metrics.number("lines", lines as f64);
-    metrics.number("views", views as f64);
-    metrics.resources("baseline", Resources::read()?);
-    let mut feed_samples = Vec::with_capacity(cycles);
-    let mut search_samples = Vec::with_capacity(cycles);
-    let mut recovery_samples = Vec::with_capacity(cycles);
+    let sample_capacity = if per_cycle { 1 } else { cycles };
+    let mut feed_samples = Vec::with_capacity(sample_capacity);
+    let mut search_samples = Vec::with_capacity(sample_capacity);
+    let mut recovery_samples = Vec::with_capacity(sample_capacity);
     for cycle in 0..cycles {
+        if cycle == 0 || per_cycle {
+            metrics.number("schema_version", 1);
+            metrics.number("cycles", cycles as f64);
+            metrics.number("lines", lines as f64);
+            metrics.number("views", views as f64);
+            metrics.number("malloc_trim", u32::from(trim));
+            metrics.resources("baseline", Resources::read()?);
+        }
+        let prefix = if per_cycle {
+            metrics.number("endurance_cycle", cycle as f64);
+            "cycle".to_owned()
+        } else {
+            format!("cycle_{cycle}")
+        };
         let before = Usage::read()?;
         let start = Instant::now();
         {
@@ -64,7 +77,7 @@ fn main() -> terminal_engine::Result<()> {
                 assert_eq!(observer.read("screen", "plain")?, expected);
                 black_box(observer.frame()?);
             }
-            metrics.duration(&format!("cycle_{cycle}_view_capture_us"), capture.elapsed());
+            metrics.duration(&format!("{prefix}_view_capture_us"), capture.elapsed());
             let search = Instant::now();
             let found = observers[0].search("needle", None)?;
             search_samples.push(search.elapsed());
@@ -73,7 +86,7 @@ fn main() -> terminal_engine::Result<()> {
             session.stop_stream()?;
             let encoded = std::fs::read(&path)?;
             metrics.number("journal_bytes", encoded.len() as f64);
-            metrics.resources(&format!("cycle_{cycle}_loaded"), Resources::read()?);
+            metrics.resources(&format!("{prefix}_loaded"), Resources::read()?);
             let recovery = Instant::now();
             // A torn final stop frame must retain all complete output frames.
             let recovered = recording::JournalRecovery::read(
@@ -87,13 +100,20 @@ fn main() -> terminal_engine::Result<()> {
             assert_eq!(playback.session().read("screen", "plain")?, expected);
             std::fs::remove_file(path)?;
         }
-        metrics.usage(
-            &format!("cycle_{cycle}"),
-            before,
-            Usage::read()?,
-            start.elapsed(),
-        );
-        metrics.resources(&format!("cycle_{cycle}_released"), Resources::read()?);
+        metrics.usage(&prefix, before, Usage::read()?, start.elapsed());
+        metrics.released(&format!("{prefix}_released"), trim)?;
+        if per_cycle {
+            metrics.latencies("recorded_feed", &mut feed_samples);
+            metrics.latencies("scrollback_search", &mut search_samples);
+            metrics.latencies("torn_journal_recovery", &mut recovery_samples);
+            std::mem::take(&mut metrics).print()?;
+            feed_samples.clear();
+            search_samples.clear();
+            recovery_samples.clear();
+        }
+    }
+    if per_cycle {
+        return Ok(());
     }
     metrics.latencies("recorded_feed", &mut feed_samples);
     metrics.latencies("scrollback_search", &mut search_samples);

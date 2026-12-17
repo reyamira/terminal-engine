@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -28,23 +28,52 @@ pub struct Identity {
 /// This does not read a device owner key or grant its holder any device authority.
 pub fn initialize(directory: &Path, device: EndpointId) -> Result<Identity> {
     let _guard = crate::device::lock(directory)?;
-    fs::DirBuilder::new().mode(0o700).create(directory)?;
+    let parent = directory
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent_file = File::open(parent)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".supervisor-")
+        .tempdir_in(parent)?;
+    fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o700))?;
     let identity = Identity {
-        service: generate_key(&directory.join("service.key"))?,
-        controller: generate_key(&directory.join("controller.key"))?,
-        publisher: generate_key(&directory.join("publisher.key"))?,
-        local: generate_key(&directory.join("local.key"))?,
+        service: generate_key(&temporary.path().join("service.key"))?,
+        controller: generate_key(&temporary.path().join("controller.key"))?,
+        publisher: generate_key(&temporary.path().join("publisher.key"))?,
+        local: generate_key(&temporary.path().join("local.key"))?,
         device,
     };
     let mut output = File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(directory.join("identity.json"))?;
+        .open(temporary.path().join("identity.json"))?;
     serde_json::to_writer(&mut output, &identity).map_err(|e| invalid(&e.to_string()))?;
     output.sync_all()?;
-    private_directory(directory)?.sync_all()?;
+    private_directory(temporary.path())?.sync_all()?;
+    // Publish all credentials together, without replacing an existing identity.
+    publish_initialization(temporary.path(), directory)?;
+    let _ = temporary.keep();
+    parent_file
+        .sync_all()
+        .map_err(|error| crate::Error::Uncertain(format!("supervisor initialization: {error}")))?;
     Ok(identity)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn publish_initialization(source: &Path, destination: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)
+        .map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn publish_initialization(_source: &Path, _destination: &Path) -> Result<()> {
+    Err(invalid(
+        "atomic supervisor initialization requires renameat2 or renameatx_np",
+    ))
 }
 
 pub(super) fn identity(directory: &Path) -> Result<Identity> {

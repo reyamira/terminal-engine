@@ -67,11 +67,11 @@ Batch, damage, managed visibility, and resource accounting complement these disp
 
 ### Alpha and color contracts
 
-Native `GpuFrame` and `GpuPixels` use bottom-left premultiplied RGBA sRGB. Native DMA-BUF output instead specifies top-left premultiplied BGRA. [N5, N6]
+Native `GpuFrame` and `GpuPixels` use bottom-left RGBA. RGB is premultiplied in linear space, then sRGB-encoded. Native DMA-BUF output specifies top-left premultiplied BGRA. [N5, N6]
 
 Portable retained output uses top-left premultiplied sRGB code values. Raw `Readback` retains that alpha representation while packing rows and normalizing RGBA/BGRA channels. [P1, P11, P23]
 
-Policy `RgbaImage` capture converts portable bytes to straight alpha. Do not unpremultiply those normalized bytes again. [P12]
+Policy `RgbaImage` capture converts both backends to straight alpha. Native conversion removes alpha in linear space; portable conversion removes it from sRGB code values. Do not unpremultiply normalized bytes again. [P12]
 
 `BackgroundImage::new` accepts straight RGBA8 sRGB. WGSL postprocessing instead receives and returns premultiplied sRGB code values, not linear RGB. [P21, P22]
 
@@ -337,6 +337,42 @@ Rendered IME rectangles do not establish OS candidate-window placement.
 Device destruction is controlled logical-device loss, not a physical reset or hang.
 Metal remains unavailable and unverified.
 
+#### Linux edge acceptance
+
+Additional checks passed on 2026-12-17 with Linux `7.3.9-2-cachyos` and the two Mesa adapters above.
+All commands used the pinned offline environment and release profile.
+No check opened a host window.
+
+`gpu_parity` passed 16 cases across EGL, WGPU, and CPU at 12, 18, and 24 points on the RX 9070 XT.
+Measured cells were `10 × 19`, `14 × 28`, and `19 × 37`, respectively.
+The integrated GPU passed the same 16 cases at 12 points.
+Each native case preserved pixels after renderer poisoning and explicit recovery on its live EGL context.
+The combined fixture also passed runtime DPI changes to 144 and 192, then restored the original pixels and physical IME geometry.
+IME cases covered right-edge clipping, overlong preedit, cancellation, and restoration.
+The Unicode case checked combining text, wide-cell tails, and a joined emoji with DEC mode 2027 enabled.
+Visual inspection covered the native and portable 24-point Unicode PNGs; neither showed missing-glyph boxes in that fixture.
+
+The expanded portable smoke passed on both physical adapters at pixel scales `1.0`, `1.5`, and `2.0`.
+It also rejected split-grapheme caret offsets without replacing working composition.
+Right-edge and overlong rich composition preserved expected candidate cells, CPU/GPU agreement, cache-trim output, and cancellation.
+Explicit VS15/VS16 composition used one or two terminal cells, respectively, with correct right-edge anchors at every tested scale.
+
+The following focused library groups passed: IME 12, shaping 14, native alpha 2, portable target 1, recovery 1, effects/background 2, native ownership 6.
+Each group completed within `0.30` seconds, excluding compilation.
+Shaping checks rejected missing glyphs and broken emoji ligatures, and matched canonical accent forms.
+Native policy screenshots preserved transparent background colors at opacity `0`, `0.25`, `0.55`, `0.95`, and `1`.
+Portable effects preserved premultiplied alpha through inversion, chained shaders, external output, and disabling effects.
+Fresh-device recovery preserved rich composition, its candidate rectangle, shader output, and loaded font bytes after deleting the font file.
+
+Bounded `gpu_stability` runs passed for `portable`, `egl`, and `loss`, with four batches, one warmup, two views, and two resize steps.
+Their elapsed times were `137.1`, `157.5`, and `333.7` ms. All configured FD/RSS/VRAM growth checks passed.
+Evidence resides in `/tmp/terminal-engine-linux-rendering.XpECGW`: `parity-{12,18,24}/metrics.json`, `integrated/metrics.json`, and `{portable,egl,loss}.jsonl`.
+These temporary artifacts are not release artifacts.
+
+The native recovery check replaces renderer resources on a live context; it does not cause EGL context loss.
+Portable device destruction remains logical-device loss, not a GPU reset.
+No result establishes OS candidate-window placement, monitor transitions, compositor recovery, actual out-of-memory handling, or linguistic correctness across an exhaustive Unicode corpus.
+
 ### Remote Metal availability
 
 Read-only GitHub queries found zero repository self-hosted runners.
@@ -361,7 +397,7 @@ The measured subsets above do not establish the following results:
 - Real device resets, GPU hangs, out-of-memory behavior, stale cross-process resources, and compositor teardown races.
 - Long-session cache steady state, actual allocator residency, transient memory peaks, and multi-view image-heavy throughput.
 - End-to-end input-to-present latency, display pacing, power use, hidden-session CPU use, and scanout.
-- Transparent effect-chain alpha preservation, arbitrary shader cost, exhaustive full-damage behavior, and all host-background sampling configurations.
+- Arbitrary shader cost, exhaustive full-damage behavior, and all host-background sampling configurations. The transparent effect fixture above covers only its stated chain.
 - Real host scheduling of hidden synchronized-output deadlines, cursor animation/activity under live input, and native EGL context-loss recovery.
 
 ## Migration criteria

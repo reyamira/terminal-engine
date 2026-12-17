@@ -775,3 +775,63 @@ fn registry_rejects_linked_and_malformed_key_files() {
     symlink(&linked, &key).unwrap();
     assert!(Registry::open(&dir).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_registry_write_preserves_consent_and_allows_offline_recovery() {
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    const CHILD: &str = "TERMINAL_ENGINE_REGISTRY_CRASH";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let directory = PathBuf::from(directory);
+        let _guard = crate::device::lock(&directory).unwrap();
+        let registry = Registry::open(&directory).unwrap();
+        // RLIMIT_FSIZE terminates this process during the actual buffered write.
+        registry
+            .device(
+                SecretKey::from_bytes(&[99; 32]).public(),
+                Some(identity(&"x".repeat(64 * 1024))),
+            )
+            .unwrap();
+        panic!("the file-size limit did not interrupt storage");
+    }
+
+    let (root, dir, registry, address) = setup();
+    let approved = SecretKey::from_bytes(&[97; 32]).public();
+    let revoked = SecretKey::from_bytes(&[98; 32]).public();
+    let ticket = registry
+        .invite(address.clone(), identity("approved"), 60, true)
+        .unwrap();
+    registry.redeem(approved, &ticket).unwrap();
+    registry.device(revoked, None).unwrap();
+    let committed = fs::read(dir.join("registry.json")).unwrap();
+    drop(registry);
+    let status = Command::new("/bin/sh")
+        .args(["-c", "ulimit -c 0; ulimit -f 1; exec \"$@\"", "registry-crash"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "device::registry::tests::interrupted_registry_write_preserves_consent_and_allows_offline_recovery",
+            "--nocapture",
+        ])
+        .env(CHILD, &dir)
+        .status()
+        .unwrap();
+    assert!(status.signal().is_some(), "{status}");
+    let _guard = crate::device::lock(&dir).unwrap();
+    assert_eq!(fs::read(dir.join("registry.json")).unwrap(), committed);
+    let reopened = Registry::open(&dir).unwrap();
+    assert!(reopened.terminal_grant(approved).is_ok());
+    assert!(reopened.terminal_grant(revoked).is_err());
+    assert!(matches!(
+        reopened.redeem(SecretKey::generate().public(), &ticket),
+        Err(Error::Denied)
+    ));
+    let backup = root.path().join("before-rotation");
+    assert_ne!(rotate(&dir, &backup).unwrap(), address.id);
+    assert_eq!(recover(&dir, &backup).unwrap(), address.id);
+    let restored = Registry::open(&dir).unwrap();
+    assert!(restored.terminal_grants().is_empty());
+    assert!(restored.is_revoked(approved));
+    assert!(restored.is_revoked(revoked));
+}

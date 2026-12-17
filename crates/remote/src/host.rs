@@ -7,6 +7,7 @@ mod input;
 pub use embedded::EmbeddedHost;
 mod journal;
 mod mailbox;
+mod semantic;
 mod sessions;
 pub use sessions::HostedSessions;
 use sessions::OwnerWake;
@@ -139,6 +140,20 @@ impl Host {
         Self::new_inner(
             launches,
             false,
+            0,
+            terminal_engine::Session::start_document,
+            #[cfg(feature = "delivery-store")]
+            None,
+        )
+    }
+
+    /// Opt in to bounded semantic evidence before launched processes produce output.
+    /// Reports can contain sensitive child metadata. This never grants peer history access.
+    pub fn with_semantic_history(launches: Vec<Launch>, capacity: usize) -> Result<Self> {
+        Self::new_inner(
+            launches,
+            false,
+            capacity,
             terminal_engine::Session::start_document,
             #[cfg(feature = "delivery-store")]
             None,
@@ -151,6 +166,7 @@ impl Host {
         Self::new_inner(
             launches,
             true,
+            0,
             terminal_engine::Session::start_document,
             #[cfg(feature = "delivery-store")]
             None,
@@ -169,6 +185,7 @@ impl Host {
         Self::new_inner(
             launches,
             recording,
+            0,
             move |session, options| session.start_archived_document(options, &archive),
             #[cfg(feature = "delivery-store")]
             None,
@@ -186,6 +203,7 @@ impl Host {
         Self::new_inner(
             launches,
             recording,
+            0,
             terminal_engine::Session::start_document,
             Some(store),
         )
@@ -202,6 +220,7 @@ impl Host {
         Self::new_inner(
             launches,
             recording,
+            0,
             move |session, options| session.start_archived_document(options, &archive),
             Some(store),
         )
@@ -216,6 +235,7 @@ impl Host {
     fn new_inner(
         launches: Vec<Launch>,
         recording: bool,
+        semantic_capacity: usize,
         start_history: impl Fn(
             &mut terminal_engine::Session,
             terminal_engine::document::Options,
@@ -246,6 +266,7 @@ impl Host {
                 let sink = journal.clone();
                 host.scheduler
                     .with_session(id, |session| -> terminal_engine::Result<()> {
+                        session.set_semantic_timeline_capacity(semantic_capacity);
                         if let Some(mut options) = launch.history {
                             options.max_output_bytes = options.max_output_bytes.min(1024 * 1024);
                             start_history(session, options)?;
@@ -333,7 +354,9 @@ impl<S> HostOwner<S> {
 
     fn notify(&self, session: SessionId) {
         if let Some(journal) = self.attachments.state(session) {
-            journal.borrow().changed.send_replace(());
+            let journal = journal.borrow();
+            journal.changed.send_replace(());
+            journal.semantic_changed.send_replace(());
         }
     }
 }

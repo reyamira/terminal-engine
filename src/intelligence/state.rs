@@ -54,6 +54,16 @@ impl Intelligence {
         self.timeline.after(after)
     }
 
+    /// Read at most `limit` observations. Continue from the returned `next_revision`.
+    /// Zero reads current retention metadata without copying observations.
+    pub fn semantic_timeline_bounded(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> super::SemanticTimelineBatch {
+        self.timeline.after_bounded(after, limit)
+    }
+
     /// Record explicit VT modes only. This does not infer what application is running.
     pub fn observe_application_state(&mut self, application: super::InteractiveApplicationState) {
         if self.state.application == Some(application) {

@@ -101,6 +101,26 @@ This operation requires history permission, including for unscoped peers. It doe
 
 Use the authenticated host response as a separate observation. Do not substitute a replica's replay metadata for host process evidence. Validate the session identity before associating the response with a terminal. Host command IDs do not identify replica-local commands.
 
-The operation returns a point-in-time snapshot. It does not subscribe to semantic history or recover transitions lost between requests. Native output synchronization can replay protocol bytes, but a full VT checkpoint does not restore semantic history. Query host evidence after attachment or resynchronization when the negotiated operation and grant permit it.
+Native peers can also negotiate `semantic_subscription`. Call `Client::subscribe_semantic(None)` after attachment, then await `next()` for incremental host evidence. The first response includes current host evidence and starts at its semantic cursor. No polling timer runs while the session is idle.
+
+To resume retained evidence, supply the last `SemanticCursor`. Each response contains at most `MAX_SEMANTIC_ENTRIES` observations and 4 MiB of encoded timeline data. The recovery snapshot has a separate bound from the host state. Continue calling `next()` to drain remaining pages. Slow readers do not grow a per-client event queue.
+
+For standalone hosting, use `Host::with_semantic_history(launches, capacity)` to enable capture before processes produce output. Embedded owners call `Session::set_semantic_timeline_capacity` before sharing. Subscriptions never enable capture or increase retention. Disabled, cleared, evicted or oversized observations produce an explicit `timeline.gap`. A gap response includes a current host snapshot; it cannot recover the missing transitions. Snapshot evidence is current, not a replay baseline for retained events.
+
+Both semantic operations require history permission. Revoking or changing a grant closes existing connections and pending subscriptions. Switching attachments invalidates an outstanding watch. Dropping a pending `next()` cancels its separate stream without releasing writer authority. A subscription retains its cursor only after a validated response, so cancelled reads can resume.
+
+Published application sessions also use separate semantic streams through the device daemon. Both the remote grant and the publisher grant must allow history. Cancelling a semantic read does not block the publisher's ordered command stream.
+
+Semantic cursors include session identity and capture state. They are not output, frame or signal cursors. Legacy peers reject subscription preflight before sending the request. Existing synchronization messages remain unchanged.
 
 No network connection is needed to inspect or produce local semantic evidence.
+
+## Other protocol surfaces
+
+The native terminal already handles clipboard exchanges, cell hyperlinks and terminal query replies. These surfaces have different owners from lifecycle evidence.
+
+- Clipboard callbacks expose local request status and MIME counts. Clipboard content does not belong in semantic history. Any remote clipboard extension needs a separate host permission.
+- Hyperlinks remain untrusted cell metadata. `LinkIntent` requires explicit host activation; a link is not a command relationship or remote identity.
+- ENQ and XTVERSION replies identify the configured terminal implementation. They do not establish a child's identity, readiness or work result.
+
+Possible extensions include metadata-only clipboard audit events and additional documented OSC 633 properties. Each extension needs bounded retention, explicit source information and privacy review. Keep unknown properties unknown; do not infer their meaning from screen text.

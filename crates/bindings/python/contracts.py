@@ -142,6 +142,66 @@ class LocalContracts(unittest.TestCase):
         controller.set_input_owned(False)
         self.assertEqual(controller.provide_paste(pending, b"revoked\n").effect.reason, te.IgnoreReason.READ_ONLY)
 
+    def test_scoped_semantics_and_fresh_agent_status(self):
+        session = self.spawn(
+            "stty -echo; "
+            "printf '\\033]3008;start=outer;type=shell\\007\\033]133;C\\007"
+            "\\033]26;CodeAgent=parent;Status=awaiting-input\\007"
+            "\\033]9;4;1;25\\007\\033[?2004h\\033[?1004houter-ready\\n'; "
+            "read -r child; "
+            "printf '\\033]3008;start=inner;type=shell\\007\\033]133;C\\007"
+            "\\033]26;CodeAgent=child;Status=running\\007\\033]9;4;1;75\\007"
+            "\\033[?1049h\\033[?1000hchild-ready\\n'; "
+            "read -r close; "
+            "printf '\\033]3008;end=inner\\007\\033[?1049l\\033[?1000lparent-ready\\n'; "
+            "read -r fresh; "
+            "printf '\\033]26;Status=awaiting-input\\007fresh-report\\n'; "
+            "read -r quit"
+        )
+        initial = session.wait_text("outer-ready", 3000).result()
+        parent = next(command for command in session.command_history() if command.active)
+        self.assertIsNone(parent.parent_id)
+        self.assertEqual(initial.intelligence.progress.context_id, "outer")
+        self.assertEqual(initial.intelligence.progress.progress, 25)
+        self.assertTrue(initial.intelligence.application.bracketed_paste)
+        self.assertTrue(initial.intelligence.application.focus_events)
+        status_revision = initial.intelligence.agent.status_revision
+        self.assertGreater(status_revision, 0)
+
+        session.send(b"child\r", None)
+        child = session.wait_text("child-ready", 3000).result()
+        self.assertEqual(child.intelligence.agent.code_agent, "child")
+        self.assertEqual(child.intelligence.progress.context_id, "inner")
+        self.assertEqual(child.intelligence.progress.progress, 75)
+        self.assertTrue(child.intelligence.application.alternate_screen)
+        self.assertTrue(child.intelligence.application.mouse_tracking)
+        condition = te.Condition.from_json(json.dumps({
+            "signal_state": {"agent_status": {
+                "code_agent": "parent", "status": "awaiting-input",
+            }},
+        }))
+        operation = session.interact(b"close\r", condition, 30, None)
+        with self.assertRaises(te.BindingError.TimedOut):
+            operation.result()
+        self.assertEqual(
+            sum(receipt.end() - receipt.start() for receipt in operation.input_receipts()), 6,
+        )
+        restored = session.wait_text("parent-ready", 3000).result()
+        self.assertEqual(restored.intelligence.agent.code_agent, "parent")
+        self.assertEqual(restored.intelligence.agent.status_revision, status_revision)
+        self.assertEqual(restored.intelligence.progress.context_id, "outer")
+        self.assertEqual(restored.intelligence.progress.progress, 25)
+        self.assertFalse(restored.intelligence.application.alternate_screen)
+        self.assertFalse(restored.intelligence.application.mouse_tracking)
+        history = session.command_history()
+        unfinished = next(command for command in history if command.parent_id == parent.id)
+        self.assertEqual(unfinished.boundary, te.CommandEnd.CONTEXT_EXIT)
+        self.assertIsNone(unfinished.exit_code)
+        self.assertFalse(unfinished.active or unfinished.failed)
+        self.assertTrue(next(command for command in history if command.id == parent.id).active)
+        fresh = session.interact(b"fresh\r", condition, 3000, None).result()
+        self.assertGreater(fresh.intelligence.agent.status_revision, status_revision)
+
     def test_observer_selection_and_input_isolation(self):
         session = self.spawn("printf 'alpha beta\\nready\\n'; read -r quit")
         session.wait_text("ready", 3000).result()

@@ -422,7 +422,7 @@ mod tests {
     fn hardware_effects_validate_retain_and_rebuild_unprocessed_pixels() -> Result<()> {
         let (device, queue) = super::super::tests::native_device()?;
         let resources = GpuResources::new(&device, &queue);
-        let options = RenderOptions {
+        let mut options = RenderOptions {
             cell_width: 4,
             cell_height: 4,
             baseline: 3.0,
@@ -430,6 +430,8 @@ mod tests {
             show_cursor: false,
             ..Default::default()
         };
+        options.appearance.background_opacity = 0.5;
+        options.appearance.background_opacity_cells = true;
         let mut session = crate::Session::replay(crate::SessionOptions {
             columns: 2,
             rows: 2,
@@ -447,6 +449,14 @@ mod tests {
         renderer.render(&mut session)?;
         let once = readback.read(&device, &queue, renderer.native_texture())?;
         assert!(once.iter().zip(&baseline).any(|(a, b)| a != b));
+        for (before, after) in baseline.chunks_exact(4).zip(once.chunks_exact(4)) {
+            assert!((1..255).contains(&before[3]));
+            assert_eq!(after[3], before[3]);
+            for (a, b) in before[..3].iter().zip(&after[..3]) {
+                assert!(b.abs_diff(before[3] - a) <= 1);
+                assert!(*b <= after[3]);
+            }
+        }
         let allocated = renderer.effects.memory_bytes();
         renderer.render(&mut session)?;
         assert_eq!(
@@ -467,7 +477,7 @@ mod tests {
         );
         let chain = [
             PostprocessShader::new(
-                "fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.25, 0.5, 0.75, 1.0); }",
+                "fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.125, 0.25, 0.375, 0.5); }",
             ),
             PostprocessShader::new(
                 "fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(color.b, color.r, color.g, color.a); }",
@@ -481,7 +491,7 @@ mod tests {
         let chained = readback.read(&device, &queue, &external)?;
         assert!(chained.chunks_exact(4).all(|p| {
             p.iter()
-                .zip([191u8, 64, 128, 255])
+                .zip([96u8, 32, 64, 128])
                 .all(|(a, b)| a.abs_diff(b) <= 1)
         }));
         pollster::block_on(renderer.set_postprocess_shaders(&[]))?;

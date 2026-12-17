@@ -346,3 +346,6 @@ mod tests;
 
 #[cfg(test)]
 mod negotiation_tests;
+
+#[cfg(test)]
+mod semantic_tests;

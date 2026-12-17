@@ -130,7 +130,18 @@ impl<S: HostedSessions> HostOwner<S> {
             self.unshare(id);
         }
         for session in self.attachments.sessions() {
+            let semantic = self
+                .scheduler
+                .session(session)
+                .unwrap()
+                .semantic_timeline_bounded(0, 0);
+            let semantic_state = (semantic.next_revision, semantic.enabled);
             let mut journal = self.attachments.state(session).unwrap().borrow_mut();
+            let semantic_changed = journal.semantic_state != semantic_state;
+            journal.semantic_state = semantic_state;
+            if semantic_changed {
+                journal.semantic_changed.send_replace(());
+            }
             if std::mem::take(&mut journal.dirty) {
                 journal.changed.send_replace(());
             }

@@ -55,8 +55,8 @@ pub struct ImeAttribute {
 /// text uses [`ImeStyle::default`]. Selection uses the renderer's selection colors.
 /// `caret: None` hides the composition caret and anchors candidates at the final
 /// visible cell. A present caret keeps its surrounding text visible when clipped.
-/// A grapheme occupies the widest terminal codepoint in that grapheme. Combining
-/// marks and joiners remain attached to its text and do not add cell advances.
+/// Grapheme widths follow the shared terminal's grapheme-cluster rules, including
+/// variation selectors. Combining marks and joiners do not add cell advances.
 /// CPU and WGPU share layout, font selection, decorations, and candidate geometry.
 /// Native Ghostty composition remains plain text; hosts translate platform IME
 /// offsets and attributes into this value themselves.
@@ -146,8 +146,24 @@ impl ImeComposition {
 }
 
 pub(super) fn cluster_width(text: &str) -> u8 {
-    text.chars()
-        .map(crate::unicode::codepoint_width)
-        .max()
-        .unwrap_or(0)
+    // Normal IME clusters fit on the stack. Arbitrarily long combining sequences
+    // still need their complete scalar input for the native Unicode width rules.
+    let mut stack = ['\0'; 16];
+    let mut chars = text.chars();
+    for (index, slot) in stack.iter_mut().enumerate() {
+        let Some(character) = chars.next() else {
+            return crate::unicode::grapheme_width(&stack[..index]).1;
+        };
+        *slot = character;
+    }
+    if let Some(next) = chars.next() {
+        let long: Vec<_> = stack
+            .into_iter()
+            .chain(std::iter::once(next))
+            .chain(chars)
+            .collect();
+        crate::unicode::grapheme_width(&long).1
+    } else {
+        crate::unicode::grapheme_width(&stack).1
+    }
 }

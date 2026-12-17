@@ -14,6 +14,7 @@ pub(crate) enum Expected {
     History,
     Checkpoint,
     Semantic,
+    SemanticUpdate(Option<crate::SemanticCursor>),
     Export(artifact::Kind),
     Artifact(artifact::Id, u64),
     Chunk(u64),
@@ -41,6 +42,7 @@ impl Expected {
             Request::History { .. } => Self::History,
             Request::Checkpoint => Self::Checkpoint,
             Request::Semantic => Self::Semantic,
+            Request::SemanticWatch { since } => Self::SemanticUpdate(*since),
             Request::Export { kind } => Self::Export(*kind),
             Request::Artifact { id, offset } => Self::Artifact(*id, *offset),
             Request::Download { offset, .. } => Self::Chunk(*offset),
@@ -54,6 +56,13 @@ impl Expected {
             && session.is_some_and(|session| session != since.session)
         {
             return Err(Error::Invalid("cursor belongs to another session".into()));
+        }
+        if let Self::SemanticUpdate(Some(since)) = &expected
+            && session.is_some_and(|session| session != since.session)
+        {
+            return Err(Error::Invalid(
+                "semantic cursor belongs to another session".into(),
+            ));
         }
         Ok(expected)
     }
@@ -80,6 +89,30 @@ impl Expected {
                     session: actual, ..
                 },
             ) => session.is_some_and(|expected| expected == *actual),
+            (Self::SemanticUpdate(since), Response::SemanticUpdate(update)) => {
+                let timeline = &update.timeline;
+                let after = since.map_or(update.cursor.revision, |cursor| cursor.revision);
+                let mut previous = after;
+                session == Some(update.cursor.session)
+                    && update.cursor.revision == timeline.next_revision
+                    && update.cursor.enabled == timeline.enabled
+                    && timeline.entries.len() <= crate::MAX_SEMANTIC_ENTRIES
+                    && update.cursor.revision >= after
+                    && since.is_none_or(|since| {
+                        update.cursor.revision > since.revision
+                            || update.cursor.enabled != since.enabled
+                    })
+                    && (timeline.enabled || timeline.entries.is_empty())
+                    && timeline.oldest_revision <= timeline.next_revision.saturating_add(1)
+                    && (since.is_some() && !timeline.gap || update.snapshot.is_some())
+                    && timeline.entries.iter().all(|entry| {
+                        let valid = entry.revision > previous
+                            && entry.revision <= timeline.next_revision
+                            && entry.revision >= timeline.oldest_revision;
+                        previous = entry.revision;
+                        valid
+                    })
+            }
             (Self::Update(since), Response::Update(update)) => {
                 if session.is_some_and(|session| session != update.cursor.session) {
                     return Err(Error::Invalid("update belongs to another session".into()));
@@ -224,5 +257,64 @@ mod tests {
                 .is_err()
         );
         assert!(Expected::Semantic.validate(None, response).is_err());
+    }
+
+    #[test]
+    fn semantic_subscription_rejects_cross_session_gaps_and_stale_pages() {
+        let session = serde_json::from_value(serde_json::json!(crate::Uuid::new_v4())).unwrap();
+        let other = serde_json::from_value(serde_json::json!(crate::Uuid::new_v4())).unwrap();
+        let initial = crate::SemanticUpdate {
+            cursor: crate::SemanticCursor {
+                session,
+                revision: 0,
+                enabled: false,
+            },
+            timeline: terminal_engine::Intelligence::default().semantic_timeline(0),
+            snapshot: Some(crate::SemanticSnapshot {
+                intelligence: Default::default(),
+                active_command_id: None,
+                commands: Vec::new(),
+            }),
+        };
+        assert!(
+            Expected::SemanticUpdate(None)
+                .validate(Some(session), Response::SemanticUpdate(initial.clone()))
+                .is_ok()
+        );
+        assert!(
+            Expected::SemanticUpdate(None)
+                .validate(Some(other), Response::SemanticUpdate(initial.clone()))
+                .is_err()
+        );
+        assert!(
+            Expected::SemanticUpdate(Some(initial.cursor))
+                .validate(Some(session), Response::SemanticUpdate(initial.clone()))
+                .is_err()
+        );
+        let mut gap = initial.clone();
+        gap.timeline.gap = true;
+        gap.timeline.next_revision = 1;
+        gap.cursor.revision = 1;
+        gap.snapshot = None;
+        assert!(
+            Expected::SemanticUpdate(Some(initial.cursor))
+                .validate(Some(session), Response::SemanticUpdate(gap.clone()))
+                .is_err()
+        );
+        gap.snapshot = initial.snapshot;
+        assert!(
+            Expected::SemanticUpdate(Some(initial.cursor))
+                .validate(Some(session), Response::SemanticUpdate(gap))
+                .is_ok()
+        );
+        assert!(
+            Expected::new(
+                Some(other),
+                &Request::SemanticWatch {
+                    since: Some(initial.cursor)
+                }
+            )
+            .is_err()
+        );
     }
 }

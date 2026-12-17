@@ -270,7 +270,9 @@ For managed views, supply active hold sources even when hidden at expiry.
 
 Set `RenderOptions::appearance` for opacity, contrast, faint text and
 cell-relative highlight colors. Screenshots and `RgbaImage` use straight alpha.
-Native WGPU textures and raw `Readback` use premultiplied sRGB code values.
+Portable WGPU textures and raw `Readback` use premultiplied sRGB code values.
+Native EGL readback instead encodes premultiplied linear RGB through sRGB.
+`RgbaImage` removes native alpha in linear space before encoding straight sRGB.
 Kitty placement compositing runs on the GPU for WGPU, including scaled crops.
 `RenderOptions::background_image` takes host-provided RGBA pixels for either
 backend. The background covers the viewport, not the surrounding padding.

@@ -236,3 +236,64 @@ async fn independent_apps_publish_to_one_device_and_lose_only_their_own_routes()
     .await
     .expect("provider loopback deadline");
 }
+
+#[tokio::test]
+async fn semantic_subscription_through_publisher_keeps_commands_independent_and_enforces_history() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("device");
+        registry::initialize(&dir).unwrap();
+        let node = Device::start(&dir, Config::default()).await.unwrap();
+        let owner = DeviceClient::new(node.local_addr().clone(), read_key(&dir.join("owner.key")).unwrap()).await.unwrap();
+        let app = DeviceClient::new(node.local_addr().clone(), SecretKey::generate()).await.unwrap();
+        let host = Arc::new(Host::with_semantic_history(vec![terminal_engine_remote::Launch {
+            command: std::process::Command::new("/bin/cat"),
+            options: Default::default(),
+            history: None,
+        }], 64).unwrap());
+        let session = app.publishable_sessions(&host).await.unwrap()[0];
+        owner.call(Control::SetPublisher { id: app.id(), identity: identity(Access::ALL, Some(session)) }).await.unwrap();
+        let publication = app.publish(host.clone(), vec![session]).await.unwrap();
+        let status = owner.call(Control::Status).await.unwrap();
+        let addr: EndpointAddr = serde_json::from_value(status["address"].clone()).unwrap();
+        let client = remote(&owner, &addr, identity(Access::ALL, Some(session))).await;
+        client.call(Request::Attach { session }).await.unwrap();
+        client.call(Request::Claim).await.unwrap();
+        let mut subscription = client.subscribe_semantic(None).await.unwrap();
+        assert_eq!(subscription.next().await.unwrap().cursor.session, session);
+        let (page, input) = tokio::join!(subscription.next(), client.call(Request::Input {
+            id: Uuid::new_v4(),
+            bytes: b"\x1b]2;publisher-semantic-marker\x07\n".to_vec(),
+        }));
+        input.unwrap();
+        let mut page = page.unwrap();
+        while !page.timeline.entries.iter().any(|entry| matches!(
+            &entry.event,
+            terminal_engine::SemanticEvent::Title(Some(title)) if title.text == "publisher-semantic-marker"
+        )) {
+            page = subscription.next().await.unwrap();
+        }
+        {
+            let pending = subscription.next();
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("idle publisher watch completed: {result:?}"),
+                result = client.call(Request::Release) => { result.unwrap(); }
+            }
+            owner.call(Control::SetPublisher { id: app.id(), identity: identity(Access::READ_ONLY, Some(session)) }).await.unwrap();
+            assert!(pending.await.is_err());
+        }
+        client.close().await;
+        publication.shutdown().await.unwrap();
+        let publication = app.publish(host, vec![session]).await.unwrap();
+        let client = remote(&owner, &addr, identity(Access::ALL, Some(session))).await;
+        client.call(Request::Attach { session }).await.unwrap();
+        assert!(client.call(Request::SemanticWatch { since: None }).await.is_err());
+        client.close().await;
+        publication.shutdown().await.unwrap();
+        app.close().await;
+        owner.close().await;
+        node.shutdown().await.unwrap();
+    }).await.expect("semantic publisher deadline");
+}

@@ -64,13 +64,14 @@ fn scenario(
     Ok(())
 }
 
-fn benchmark(backend: Backend, backend_id: u32, count: usize) -> Result<Metrics> {
+fn benchmark(backend: Backend, backend_id: u32, count: usize, trim: bool) -> Result<Metrics> {
     let executable = std::env::current_exe()?;
     let mut metrics = Metrics::default();
     metrics.number("schema_version", 1);
     metrics.number("backend", backend_id);
     metrics.number("sessions", count as f64);
     metrics.number("burst_bytes", workload::BURST as f64);
+    metrics.number("malloc_trim", u32::from(trim));
     metrics.resources("baseline", Resources::read()?);
 
     let startup = Instant::now();
@@ -98,6 +99,7 @@ fn benchmark(backend: Backend, backend_id: u32, count: usize) -> Result<Metrics>
     let mut ready = workload::complete(&mut scheduler, pending, startup)?;
     metrics.duration("startup_wall_us", startup.elapsed());
     metrics.latencies("startup", &mut ready.completions);
+    drop(ready);
     // Warm every path before idle/resource measurements, as in the baseline.
     workload::round(&mut scheduler, &ids, |_| Some(Request::Probe))?;
     metrics.resources("idle", Resources::read()?);
@@ -202,7 +204,9 @@ fn benchmark(backend: Backend, backend_id: u32, count: usize) -> Result<Metrics>
     metrics.duration("teardown_us", teardown.elapsed());
     metrics.duration("shutdown_us", shutdown.elapsed());
     metrics.usage("shutdown", before, Usage::read()?, shutdown.elapsed());
-    metrics.resources("final", Resources::read()?);
+    drop(exited);
+    drop(ids);
+    metrics.released("final", trim)?;
     Ok(metrics)
 }
 
@@ -240,8 +244,9 @@ fn main() -> Result<()> {
     if cycles == 0 {
         return Err("PTY_SCALE_CYCLES must be positive".into());
     }
+    let trim = metrics::trim_requested()?;
     for cycle in 0..cycles {
-        let run = || benchmark(backend, backend_id, count);
+        let run = || benchmark(backend, backend_id, count, trim);
         let mut result = match limit {
             Some(n) => transport::with_shard_limit(n, run),
             None => run(),

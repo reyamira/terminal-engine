@@ -1,6 +1,8 @@
 use super::*;
 use terminal_engine::Session;
 
+mod semantic;
+
 fn peer(byte: u8) -> EndpointId {
     crate::SecretKey::from_bytes(&[byte; 32]).public()
 }

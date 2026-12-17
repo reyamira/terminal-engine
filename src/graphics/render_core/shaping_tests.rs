@@ -39,6 +39,7 @@ fn runs_keep_cell_anchors_combining_marks_and_fallback() {
         false,
         false,
     );
+    assert!(run.glyphs.iter().all(|glyph| glyph.glyph_id != 0));
     assert!(
         run.glyphs
             .iter()
@@ -63,6 +64,31 @@ fn runs_keep_cell_anchors_combining_marks_and_fallback() {
             .iter()
             .all(|glyph| glyph.x >= 0.0 && glyph.x < 20.0)
     );
+}
+
+#[test]
+fn unicode_clusters_keep_real_glyphs_and_canonical_accents() {
+    let mut resources = resources();
+    for text in ["日", "本", "न", "क्षि", "👩\u{200d}💻", "👍🏽"] {
+        let run = resources.shape(text, &[(0, 0), (text.len(), 2)], false, false);
+        assert!(!run.glyphs.is_empty(), "{text:?} lost its glyphs");
+        assert!(
+            run.glyphs.iter().all(|glyph| glyph.glyph_id != 0),
+            "{text:?} contains a missing-glyph box"
+        );
+        if matches!(text, "👩\u{200d}💻" | "👍🏽") {
+            assert_eq!(run.glyphs.len(), 1, "{text:?} lost its emoji ligature");
+        }
+    }
+    let composed = resources.shape("é", &[(0, 0), (2, 1)], false, false);
+    let decomposed = resources.shape("e\u{301}", &[(0, 0), (3, 1)], false, false);
+    let glyphs = |run: &super::ShapedRun| {
+        run.glyphs
+            .iter()
+            .map(|glyph| (glyph.font_id, glyph.glyph_id, glyph.x, glyph.y, glyph.w))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(glyphs(&composed), glyphs(&decomposed));
 }
 
 #[test]
@@ -448,6 +474,7 @@ fn arabic_keeps_terminal_cell_order_and_contextual_shaping() {
         false,
         false,
     );
+    assert!(run.glyphs.iter().all(|glyph| glyph.glyph_id != 0));
     for (byte, column) in [(0, 0), (2, 1), (4, 2), (6, 3)] {
         let glyph = run.glyphs.iter().find(|glyph| glyph.start == byte).unwrap();
         assert_eq!(glyph.x, column as f32 * 10.0);

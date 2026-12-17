@@ -41,6 +41,16 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
     assert!(selected.preflight(&Request::List).is_ok());
     assert!(selected.preflight(&Request::Semantic).is_ok());
     assert!(
+        selected
+            .preflight(&Request::SemanticWatch { since: None })
+            .is_ok()
+    );
+    assert!(
+        crate::NegotiatedProtocol::legacy()
+            .preflight(&Request::SemanticWatch { since: None })
+            .is_err()
+    );
+    assert!(
         crate::NegotiatedProtocol::legacy()
             .preflight(&Request::Semantic)
             .is_err()

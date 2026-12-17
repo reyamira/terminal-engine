@@ -130,9 +130,9 @@ fn gpu_pixels_normalize_origin_alpha_and_png() {
         2,
     )
     .unwrap();
-    assert_eq!(image.rgba(), &[255, 0, 0, 255, 0, 64, 128, 128]);
+    assert_eq!(image.rgba(), &[255, 0, 0, 255, 0, 47, 90, 128]);
     let png = tiny_skia::Pixmap::decode_png(&image.png().unwrap()).unwrap();
-    assert_eq!(png.data(), &[255, 0, 0, 255, 0, 32, 64, 128]);
+    assert_eq!(png.data(), &[255, 0, 0, 255, 0, 24, 45, 128]);
     assert_eq!(
         RgbaImage::from_gpu(
             crate::GpuPixels {
@@ -147,6 +147,58 @@ fn gpu_pixels_normalize_origin_alpha_and_png() {
         .kind(),
         ErrorKind::LimitExceeded
     );
+}
+
+#[cfg(feature = "native-offscreen")]
+#[test]
+#[ignore = "requires a real EGL/OpenGL device; run explicitly with EGL_PLATFORM=surfaceless"]
+fn gpu_pixels_preserve_transparent_native_colors() {
+    for opacity in [0.0, 0.25, 0.55, 0.95, 1.0] {
+        for cells in [false, true] {
+            let mut options = options();
+            options.gpu_appearance.background_opacity = opacity;
+            options.gpu_appearance.background_opacity_cells = cells;
+            let mut renderer = Renderer::new(RenderPolicy::Gpu, options).unwrap();
+            let mut session = make_session(&renderer);
+            session
+                .set_theme(&crate::Theme {
+                    background: Some(0x5a8cd2),
+                    ..Default::default()
+                })
+                .unwrap();
+            let (cw, ch) = renderer.cell_size();
+            let image = renderer.render_rgba(&mut session).unwrap();
+            for (x, color, alpha) in [
+                (2 * cw + cw / 2, [90_u8, 140, 210], opacity),
+                (
+                    cw / 2,
+                    [201_u8, 32, 48],
+                    if cells {
+                        opacity * (2.0 - opacity)
+                    } else {
+                        1.0
+                    },
+                ),
+            ] {
+                let pixel = pixel(&image, x, ch / 2);
+                assert!(
+                    pixel[3].abs_diff((alpha * 255.0).round() as u8) <= 1,
+                    "opacity={opacity} cells={cells}: {pixel:?}, expected alpha {alpha}"
+                );
+                if alpha == 0.0 {
+                    assert_eq!(pixel, [0, 0, 0, 0]);
+                } else if !cells || x > cw {
+                    assert!(
+                        pixel[..3]
+                            .iter()
+                            .zip(color)
+                            .all(|(a, b)| a.abs_diff(b) <= 3),
+                        "opacity={opacity} cells={cells}: {pixel:?} != {color:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "native-offscreen")]

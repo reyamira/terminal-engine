@@ -27,6 +27,7 @@ impl Capabilities {
             "visible_view",
             "connection_replacement",
             "semantic_snapshot",
+            "semantic_subscription",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -59,6 +60,7 @@ impl NegotiatedProtocol {
                 let mut capabilities = Capabilities::native(true);
                 capabilities.operations.remove("artifact_blobs");
                 capabilities.operations.remove("semantic_snapshot");
+                capabilities.operations.remove("semantic_subscription");
                 capabilities
             },
         }
@@ -73,6 +75,7 @@ impl NegotiatedProtocol {
             Request::View { .. } | Request::ViewWatch { .. } => Some("visible_view"),
             Request::Download { .. } | Request::Upload { .. } => Some("files"),
             Request::Semantic => Some("semantic_snapshot"),
+            Request::SemanticWatch { .. } => Some("semantic_subscription"),
             _ => None,
         };
         if let Some(operation) = operation {
@@ -196,6 +199,11 @@ pub enum Request {
     Checkpoint,
     /// Host-side current reports. Requires history permission; never grants authority.
     Semantic,
+    /// Incremental host observations on a separate stream. Requires history permission.
+    /// `None` starts at current state; a cursor resumes bounded retained evidence.
+    SemanticWatch {
+        since: Option<SemanticCursor>,
+    },
     /// Freeze an immutable export of the attached session.
     Export {
         kind: crate::artifact::Kind,
@@ -247,6 +255,7 @@ pub enum Response {
         /// Bounded host identities and relationships, without command text or output.
         commands: Vec<terminal_engine::SemanticCommand>,
     },
+    SemanticUpdate(SemanticUpdate),
     Export(crate::artifact::Manifest),
     Artifact(crate::artifact::Range),
     Chunk {
@@ -261,6 +270,34 @@ pub enum Response {
     Failure(String),
     Uncertain(String),
 }
+
+/// Semantic revisions are independent of output, frame and signal revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticCursor {
+    pub session: SessionId,
+    pub revision: u64,
+    /// Capture changes are observable even when no report advanced the revision.
+    pub enabled: bool,
+}
+
+/// Point-in-time host evidence supplied on subscription and after a retention gap.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SemanticSnapshot {
+    pub intelligence: terminal_engine::TerminalIntelligence,
+    pub active_command_id: Option<u64>,
+    pub commands: Vec<terminal_engine::SemanticCommand>,
+}
+
+/// A bounded page. A gap never establishes a missing transition.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SemanticUpdate {
+    pub cursor: SemanticCursor,
+    pub timeline: terminal_engine::SemanticTimelineBatch,
+    pub snapshot: Option<SemanticSnapshot>,
+}
+
+/// Per-response ceiling, independent of the host's local retention capacity.
+pub const MAX_SEMANTIC_ENTRIES: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {

@@ -49,6 +49,38 @@ For explicit shard limits, use `--backend sharded --shards 4`. Zero selects the 
 
 For direct same-process cycles, set `PTY_SCALE_CYCLES=3` before running `pty_scale sharded 64`. Each cycle emits one JSON record.
 
+For released-memory attribution, use glibc without a replacement `LD_PRELOAD` allocator:
+
+```sh
+python3 scripts/pty-perf.py record \
+  --binary target/graphics/release/examples/pty_scale \
+  --output target/pty-retention-normal.jsonl \
+  --sessions 16 64 --runs 1 --warmups 0 --cycles 24
+
+GLIBC_TUNABLES=glibc.malloc.tcache_count=0 \
+python3 scripts/pty-perf.py record \
+  --binary target/graphics/release/examples/pty_scale \
+  --output target/pty-retention-trim.jsonl \
+  --sessions 16 64 --runs 1 --warmups 0 --cycles 24 --malloc-trim
+
+target/graphics/release/examples/session_perf 64 2048 64 --per-cycle \
+  > target/session-retention-normal.jsonl
+GLIBC_TUNABLES=glibc.malloc.tcache_count=0 PERF_MALLOC_TRIM=1 \
+  target/graphics/release/examples/session_perf 64 2048 64 --per-cycle \
+  > target/session-retention-trim.jsonl
+
+python3 scripts/pty-perf.py retention target/pty-retention-normal.jsonl
+python3 scripts/pty-perf.py retention target/pty-retention-trim.jsonl
+python3 scripts/pty-perf.py retention target/session-retention-normal.jsonl
+python3 scripts/pty-perf.py retention target/session-retention-trim.jsonl
+```
+
+`retention` requires one ordered same-process series per case. It reports first and last four-cycle medians and the last window's range.
+
+The capture context records allocator environment settings. The comparator separates trimmed and untrimmed cases.
+
+Trimming changes subsequent cycles. These captures diagnose memory ownership; they are not timing comparisons or production allocator recommendations.
+
 ## Measurement boundaries
 
 `pty_scale` uses child copies of its own executable. Each child switches its PTY to raw mode and answers fixed requests.
@@ -82,6 +114,22 @@ Recovery removes one byte from the final stop frame. It decodes the usable prefi
 The example checks the recovery status, expected search match count, and restored screen. Recovery time excludes file reading and screen comparison.
 
 Every cycle releases views, playback, recording data, session, and journal file before collecting released resources. The temporary directory remains until process exit.
+
+On Linux glibc, resource checkpoints include anonymous RSS and `mallinfo2` allocated and free space.
+
+Allocated space is `uordblks + hblkhd`; it includes allocator metadata and thread caches. It is not an exact live-object count.
+
+Free space is allocator-owned, not necessarily resident. Ghostty can also allocate terminal pages directly, outside these malloc counters.
+
+`PERF_MALLOC_TRIM=1` records a second checkpoint after `malloc_trim(0)`. The first checkpoint remains untrimmed.
+
+The `--malloc-trim` runner option sets this variable. Disabling glibc thread caches makes allocated-space trends easier to interpret.
+
+`session_perf --per-cycle` emits one JSON object per cycle and releases its result map before the next cycle.
+
+This mode avoids growing measurement storage during retention checks. The default aggregate output remains available.
+
+PTY released checkpoints also discard startup and exit sample buffers. Remaining benchmark result storage has fixed size per cycle.
 
 ## Recorded baseline: 2026-12-17
 
@@ -144,6 +192,88 @@ The 4-view run briefly overlapped the first PTY capture. Treat differences betwe
 The PTY capture took 8.32 seconds. Same-process PTY capture and comparator self-check took 3.26 seconds together.
 
 The comparator matched ten cases against the same capture and reported zero regressions. This checks comparison operation, not a product improvement.
+
+## Released-memory investigation: 2026-12-17
+
+The host, compiler, features, and release profile match the recorded baseline. Other workers used the host, so timings are not comparison results.
+
+Binary SHA-256:
+
+```text
+pty_scale    c195b98cadd377f8b29a002086ebd53dc3605e34a02ca074a5384ba36082cdeb
+session_perf 6835a2bf53a683fb0525b085c3638196ec064e2d87a17acb3c38c976034c2753
+```
+
+Each PTY case ran 24 complete ownership cycles in one process. The session case ran 64 cycles, with 2048 lines and 64 views.
+
+Both normal and diagnostic captures completed. Together, these main captures covered 7680 PTY lifetimes and 128 recording, search, view, and recovery cycles.
+
+The tables show first-four and last-four medians. RSS and malloc space use KiB.
+
+| Normal allocator | Released RSS, first / last | Allocated malloc space, first / last | Last-four RSS range |
+| --- | ---: | ---: | ---: |
+| Dedicated, 16 PTYs | 12318 / 14184 | 219.85 / 246.54 | 120 |
+| Dedicated, 64 PTYs | 24790 / 30316 | 250.19 / 299.02 | 652 |
+| Sharded, 16 PTYs | 10520 / 10632 | 170.55 / 201.92 | 0 |
+| Sharded, 64 PTYs | 24906 / 25200 | 271.55 / 326.73 | 192 |
+| Session, 64 views | 9010 / 9068 | 61.85 / 92.24 | 200 |
+
+Normal RSS and allocated-space growth alone cannot separate live allocations from caches.
+
+The next capture disabled glibc thread caches and trimmed after each released checkpoint.
+
+| Diagnostic | Released RSS | RSS after trim | Allocated malloc space, first / last | Free malloc space, last |
+| --- | ---: | ---: | ---: | ---: |
+| Dedicated, 16 PTYs | 12588 | 10068 | 84.73 / 84.70 | 6723.30 |
+| Dedicated, 64 PTYs | 20726 | 10492 | 84.70 / 84.73 | 15069.26 |
+| Sharded, 16 PTYs | 9328 | 5876 | 37.07 / 37.06 | 3762.92 |
+| Sharded, 64 PTYs | 20102 | 6504 | 107.99 / 107.97 | 14540.04 |
+| Session, 64 views | 6352 | 5656 | 8.67 / 8.69 | 855.31 |
+
+Trimming reclaimed median amounts of 2520, 10190, 3452, 13598, and 696 KiB respectively in the last four cycles.
+
+These are directly observed unused resident pages. They are not live session memory.
+
+With thread caches disabled, allocated malloc space stayed within 48 bytes across the final four PTY cycles. The session value did not change.
+
+First-to-last window changes stayed within 32 bytes for every diagnostic case. No increasing live malloc retention appeared in these scaled runs.
+
+An additional 16-cycle dedicated, 64-PTY control used `MALLOC_ARENA_MAX=1`, disabled thread caches, and trimming.
+
+Its final-window median allocated space was 19.47 KiB. Median RSS after trim was 6082 KiB; the 24-cycle adaptive-arena capture measured 10492 KiB.
+
+This supports allocator arena retention as a substantial part of the dedicated backend's residual RSS.
+
+A separate 16-cycle control disabled the pthread stack cache instead. RSS after trim remained 11906 KiB; this did not support a stack-cache fix.
+
+Dedicated cases released all workers and returned to one thread and three descriptors. Sharded counts stayed at two/five and five/eleven for threads/descriptors.
+
+The sharded pool intentionally retains process-global reactors. All session cycles ended with one thread and three descriptors.
+
+No engine ownership defect was established. The measurement fixes remove retained PTY sample buffers and provide bounded session result storage.
+
+No production trim, arena limit, or cache policy changed. RSS after trim still includes executable mappings, process globals, allocator pages, and benchmark storage.
+
+Raw captures:
+
+```text
+target/pty-retention-normal-20261217.jsonl
+target/pty-retention-trim-20261217.jsonl
+target/pty-retention-one-arena-20261217.jsonl
+target/pty-retention-no-stack-cache-20261217.jsonl
+target/session-retention-normal-20261217.jsonl
+target/session-retention-trim-20261217.jsonl
+```
+
+The two main PTY captures and two session captures took 35.86 seconds together. Each auxiliary 16-cycle control took less than five seconds.
+
+Search, restored-screen, torn-tail recovery, and successful child-exit assertions passed throughout.
+
+The comparator matched all 96 normal capture cases against themselves with zero regressions. This checks the comparator, not product improvement.
+
+Fourteen focused checks passed for capture summaries, invalid input, allocator case identity, legacy records, and the default aggregate session output.
+
+These measurements distinguish allocator retention from an increasing live malloc footprint at this scale. They do not prove an hours-long memory bound.
 
 ## Limits
 

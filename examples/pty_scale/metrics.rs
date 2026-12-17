@@ -44,6 +44,35 @@ impl Metrics {
         self.number(&format!("{prefix}_vm_kib"), resources.vm as f64);
         self.number(&format!("{prefix}_fds"), resources.fds as f64);
         self.number(&format!("{prefix}_threads"), resources.threads as f64);
+        self.number(
+            &format!("{prefix}_anonymous_rss_kib"),
+            resources.anonymous_rss as f64,
+        );
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            self.number(
+                &format!("{prefix}_malloc_in_use_kib"),
+                (resources.malloc.uordblks + resources.malloc.hblkhd) as f64 / 1024.0,
+            );
+            self.number(
+                &format!("{prefix}_malloc_free_kib"),
+                resources.malloc.fordblks as f64 / 1024.0,
+            );
+        }
+    }
+
+    pub fn released(&mut self, prefix: &str, trim: bool) -> Result<()> {
+        self.resources(prefix, Resources::read()?);
+        if trim {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: glibc synchronizes its allocator. This diagnostic only
+            // returns unused pages; it does not invalidate live allocations.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+            self.resources(&format!("{prefix}_trimmed"), Resources::read()?);
+        }
+        Ok(())
     }
 
     pub fn print(self) -> Result<()> {
@@ -87,11 +116,18 @@ pub struct Resources {
     vm: u64,
     fds: u64,
     threads: u64,
+    anonymous_rss: u64,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    malloc: libc::mallinfo2,
 }
 
 impl Resources {
     #[cfg(target_os = "linux")]
     pub fn read() -> Result<Self> {
+        // Sample before allocating the procfs read buffers. In-use space
+        // includes glibc thread caches, not only live consumer allocations.
+        #[cfg(target_env = "gnu")]
+        let malloc = unsafe { libc::mallinfo2() };
         let status = std::fs::read_to_string("/proc/self/status")?;
         let value = |name| -> Result<u64> {
             status
@@ -112,11 +148,22 @@ impl Resources {
             // The directory iterator itself owns one descriptor during the count.
             fds: fds - 1,
             threads: value("Threads:")?,
+            anonymous_rss: value("RssAnon:")?,
+            #[cfg(target_env = "gnu")]
+            malloc,
         })
     }
 
     #[cfg(not(target_os = "linux"))]
     pub fn read() -> Result<Self> {
         Err("pty_scale process resource metrics require Linux".into())
+    }
+}
+
+pub fn trim_requested() -> Result<bool> {
+    match std::env::var("PERF_MALLOC_TRIM").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => Ok(false),
+        Ok("1") if cfg!(all(target_os = "linux", target_env = "gnu")) => Ok(true),
+        _ => Err("PERF_MALLOC_TRIM must be 0, or 1 on Linux glibc".into()),
     }
 }

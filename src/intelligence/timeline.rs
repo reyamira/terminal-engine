@@ -126,14 +126,21 @@ impl SemanticTimeline {
     }
 
     pub fn after(&self, after: u64) -> SemanticTimelineBatch {
+        self.after_bounded(after, usize::MAX)
+    }
+
+    pub fn after_bounded(&self, after: u64, limit: usize) -> SemanticTimelineBatch {
+        let mut retained = self.entries.iter().filter(|entry| entry.revision > after);
+        let entries: Vec<_> = retained.by_ref().take(limit).cloned().collect();
+        // A zero-sized read inspects metadata without cloning retained reports.
+        let next_revision = if limit != 0 && retained.next().is_some() {
+            entries.last().expect("nonempty limited page").revision
+        } else {
+            self.revision
+        };
         SemanticTimelineBatch {
-            entries: self
-                .entries
-                .iter()
-                .filter(|entry| entry.revision > after)
-                .cloned()
-                .collect(),
-            next_revision: self.revision,
+            entries,
+            next_revision,
             oldest_revision: self
                 .entries
                 .front()
