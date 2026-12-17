@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "asciicast-rs",
  "base64",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-bindings"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde_json",
  "terminal-engine",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bitflags",
  "int-enum",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt-sys"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "sha2",
 ]
