@@ -76,8 +76,8 @@ For the published version:
 
 ```toml
 [dependencies]
-terminal-engine = "=0.6.0"
-terminal-engine-remote = { version = "=0.6.0", features = ["directory", "blobs"] }
+terminal-engine = "=0.7.0"
+terminal-engine-remote = { version = "=0.7.0", features = ["directory", "blobs"] }
 ```
 
 The remote crate requires neither feature for direct PTY connections.
