@@ -4,6 +4,8 @@
 Use it inside an application, without a window, or across authenticated remote connections.
 The published `terminal-intelligence` 0.1.0 remains available without Ghostty.
 
+See the [roadmap to 1.0](https://github.com/reyamira/terminal-engine/blob/main/docs/roadmap.md) for planned releases and stability goals.
+
 ## Choose a start path
 
 | Capability | Start here | Main feature or package |
