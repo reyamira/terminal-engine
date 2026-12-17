@@ -49,10 +49,22 @@
 //! Interaction receipts prove admission; query delivery separately before reporting
 //! OS acceptance. Neither a receipt nor terminal output proves program execution.
 //!
-//! # Upstream assessment
+//! # Operation contracts
 //!
-//! Opcon 0.4 supplies immutable, compiled schema registries, independent surface
-//! projections, typed decoding, and schema-based TypeScript generation.
+//! Import [`Surface`] from this crate to match the Opcon version used by the
+//! generated contracts. Opcon 0.5 replaces `javascript_metadata()` with a
+//! manifest for each surface. Its fingerprint identifies the contract, not the caller.
+//!
+//! ```
+//! use terminal_engine_operations::{Surface, contract::TerminalContract};
+//!
+//! let cli = TerminalContract::manifest(Surface::Cli);
+//! let mcp = TerminalContract::manifest(Surface::Mcp);
+//! assert_ne!(cli.fingerprint, mcp.fingerprint);
+//! ```
+//!
+//! Opcon supplies compiled schema registries, independent surface projections,
+//! typed decoding, and schema-based TypeScript generation.
 //! It validates projected arguments before canonical arguments and rejects
 //! rename collisions. Its discovery metadata does not grant runtime authority.
 //! It supplies neither scheduler ownership, pending-work admission, cancellation,
@@ -92,8 +104,6 @@ pub mod typescript;
 use contract::Failure;
 #[cfg(feature = "standalone")]
 use contract::TerminalContract;
-#[cfg(any(feature = "standalone", test))]
-use opcon::Surface;
 use std::collections::BTreeSet;
 #[cfg(feature = "standalone")]
 use std::sync::Arc;
@@ -101,6 +111,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub use host::{Operation, OperationPoll, PendingOperation, TerminalOperations};
+pub use opcon::Surface;
 
 /// Runtime authority, independent of argument projection and tool annotations.
 #[derive(Clone, Default)]
