@@ -264,28 +264,3 @@ pub trait Terminal {
         request: crate::document::ExportRequest,
     ) -> Result<crate::document::ExportResult, Failure>;
 }
-
-impl TerminalRequest {
-    pub(crate) fn operation_name(&self) -> &'static str {
-        match self {
-            Self::Spawn { .. } => "spawn",
-            Self::Observe { .. } => "observe",
-            Self::Capture { .. } => "capture",
-            Self::Diagnostics { .. } => "diagnostics",
-            Self::Send { .. } => "send",
-            Self::Delivery { .. } => "delivery",
-            Self::Wait { .. } => "wait",
-            Self::Interact { .. } => "interact",
-            Self::Workflow { .. } => "workflow",
-            Self::Resize { .. } => "resize",
-            Self::Terminate { .. } => "terminate",
-            Self::DocumentStart { .. } => "document_start",
-            Self::DocumentStop { .. } => "document_stop",
-            Self::DocumentClear { .. } => "document_clear",
-            Self::DocumentHistory { .. } => "document_history",
-            Self::DocumentSearch { .. } => "document_search",
-            Self::DocumentPage { .. } => "document_page",
-            Self::DocumentExport { .. } => "document_export",
-        }
-    }
-}

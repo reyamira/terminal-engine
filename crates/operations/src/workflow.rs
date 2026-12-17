@@ -3,7 +3,7 @@
 use crate::contract::Failure;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{sync::LazyLock, time::Duration};
+use std::time::Duration;
 use terminal_engine::automation::workflow::{self, WorkflowError, WorkflowErrorCode, WorkflowSpec};
 pub use terminal_engine::automation::workflow::{WorkflowAction, WorkflowOutput, WorkflowStep};
 
@@ -74,17 +74,6 @@ impl Request {
     }
 }
 
-/// Validate the existing JSON tree against the trusted successful wire schema.
-pub(crate) fn checked_output(value: serde_json::Value) -> Result<serde_json::Value, Failure> {
-    static VALIDATOR: LazyLock<Result<opcon::SchemaValidator, opcon::ContractError>> =
-        LazyLock::new(|| opcon::SchemaValidator::new(&opcon::output_schema::<WorkflowOutput>()));
-    let validator = VALIDATOR.as_ref().map_err(Clone::clone)?;
-    if !validator.is_valid(&value) {
-        return Err(opcon::ContractError::invalid_response().into());
-    }
-    Ok(value)
-}
-
 pub(crate) fn error(error: WorkflowError) -> Failure {
     let code = match error.code {
         WorkflowErrorCode::InvalidSpec => "invalid_workflow",
@@ -107,11 +96,12 @@ pub(crate) fn error(error: WorkflowError) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::checked_output;
+    use crate::contract::{Failure, TerminalContract};
     use serde_json::json;
 
     #[test]
-    fn checked_output_rejects_malformed_workflow_evidence() {
+    fn registry_rejects_malformed_workflow_evidence() {
+        let registry = TerminalContract::try_registry().unwrap();
         let valid = json!({
             "status":"succeeded",
             "elapsed":{"secs":0,"nanos":0},
@@ -124,7 +114,7 @@ mod tests {
                 "diagnostic":null
             }]
         });
-        assert_eq!(checked_output(valid.clone()).unwrap(), valid);
+        assert_eq!(registry.validate_output("workflow", &valid), Ok(()));
         for (pointer, replacement) in [
             ("/steps/0/status", json!("invented")),
             ("/steps/0/result/matched", json!("private output")),
@@ -132,7 +122,7 @@ mod tests {
         ] {
             let mut value = valid.clone();
             *value.pointer_mut(pointer).unwrap() = replacement;
-            let error = checked_output(value).unwrap_err();
+            let error = Failure::from(registry.validate_output("workflow", &value).unwrap_err());
             assert_eq!(error.code, "invalid_response");
             assert!(!error.message.contains("private output"));
         }

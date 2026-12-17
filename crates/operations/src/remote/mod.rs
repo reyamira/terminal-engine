@@ -91,6 +91,7 @@ impl RemoteOperations {
                 "The operation was cancelled before dispatch.",
             ));
         }
+        self.permissions.authorize_remote_request(&request)?;
         let (request, mutation) = match request {
             RemoteRequest::Identity { .. } => {
                 return Ok(serde_json::json!({"endpoint": self.id()}));
@@ -103,10 +104,7 @@ impl RemoteOperations {
                 },
                 true,
             ),
-            RemoteRequest::Claim { .. } => {
-                self.permissions.authorize("claim")?;
-                (Request::Claim, true)
-            }
+            RemoteRequest::Claim { .. } => (Request::Claim, true),
             RemoteRequest::Release { .. } => (Request::Release, true),
             RemoteRequest::Sync { request } => (
                 Request::Sync {
@@ -121,11 +119,9 @@ impl RemoteOperations {
                 false,
             ),
             RemoteRequest::SemanticSnapshot { .. } => {
-                self.permissions.authorize("history")?;
                 (Request::SemanticWatch { since: None }, false)
             }
             RemoteRequest::SemanticWatch { request } => {
-                self.permissions.authorize("history")?;
                 let since = request
                     .since
                     .map(|cursor| {
@@ -139,7 +135,6 @@ impl RemoteOperations {
                 (Request::SemanticWatch { since }, false)
             }
             RemoteRequest::Send { request } => {
-                self.permissions.authorize("send")?;
                 let bytes = request.text.into_bytes();
                 if bytes.len() > terminal_engine_remote::MAX_INPUT {
                     return Err(Failure::new(
@@ -161,30 +156,21 @@ impl RemoteOperations {
                 },
                 false,
             ),
-            RemoteRequest::Resize { request } => {
-                self.permissions.authorize("resize")?;
-                (
-                    Request::Resize {
-                        columns: request.columns,
-                        rows: request.rows,
-                    },
-                    true,
-                )
-            }
-            RemoteRequest::History { request } => {
-                self.permissions.authorize("history")?;
-                (
-                    Request::History {
-                        after: request.after,
-                        limit: request.limit,
-                    },
-                    false,
-                )
-            }
-            RemoteRequest::Checkpoint { .. } => {
-                self.permissions.authorize("checkpoint")?;
-                (Request::Checkpoint, false)
-            }
+            RemoteRequest::Resize { request } => (
+                Request::Resize {
+                    columns: request.columns,
+                    rows: request.rows,
+                },
+                true,
+            ),
+            RemoteRequest::History { request } => (
+                Request::History {
+                    after: request.after,
+                    limit: request.limit,
+                },
+                false,
+            ),
+            RemoteRequest::Checkpoint { .. } => (Request::Checkpoint, false),
         };
         let response = tokio::select! {
             biased;

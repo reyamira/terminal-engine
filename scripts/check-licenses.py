@@ -45,6 +45,8 @@ def inventory():
     paths = set(ROOT.glob("LICENSE*"))
     for directory in ("crates", "resources/ghostty"):
         for path in (ROOT / directory).rglob("*"):
+            if {"dist", "target", "node_modules"}.intersection(path.relative_to(ROOT).parts):
+                continue
             if path.is_file() and (path.name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))
                                    or "licenses" in path.parts):
                 paths.add(path)

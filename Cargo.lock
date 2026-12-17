@@ -3712,9 +3712,9 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opcon"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8b49821e3c2a2974b774d2213d9f49249aec92b7a16666b977fbd1af8bed388"
+checksum = "c47849884e6971e9640798813a9b64c1a1e34aa99ff79db5aafe8d1aed536578"
 dependencies = [
  "clap",
  "jsonschema",
@@ -3729,9 +3729,9 @@ dependencies = [
 
 [[package]]
 name = "opcon-macros"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea1e289ad92b9204274265fee0a4fbb63256f6510211a7ec939569d5f7ba1ccf"
+checksum = "8d532fb4d3443f5e10f9600fff2b0a0ced9a4ab65ad1b2e51f5575998c915105"
 dependencies = [
  "proc-macro2",
  "quote",

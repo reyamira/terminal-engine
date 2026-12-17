@@ -1,11 +1,74 @@
 use super::*;
+use contract::TerminalContract;
 #[cfg(feature = "cli")]
-use contract::{TerminalContract, TerminalRequest};
+use contract::TerminalRequest;
+use opcon::conformance::{Call, Case, Expected, Failure as ConformanceFailure, Stage};
 use serde_json::json;
+
+#[test]
+fn projection_cases_conform() {
+    let call = |surface, tool: &str, arguments: &str| Call {
+        surface,
+        tool: tool.into(),
+        arguments: arguments.into(),
+    };
+    for case in [
+        Case {
+            calls: vec![
+                call(
+                    Surface::Rust,
+                    "spawn",
+                    r#"{"program":"/bin/sh","args":["-c","printf ready"]}"#,
+                ),
+                call(
+                    Surface::Mcp,
+                    "spawn",
+                    r#"{"program":"/bin/sh","args":["-c","printf ready"]}"#,
+                ),
+                call(
+                    Surface::Cli,
+                    "spawn",
+                    r#"{"executable":"/bin/sh","args":["-c","printf ready"]}"#,
+                ),
+            ],
+            expected: Expected::Success {
+                operation: "spawn".into(),
+                request: r#"{"program":"/bin/sh","args":["-c","printf ready"]}"#.into(),
+                output: None,
+            },
+        },
+        Case {
+            calls: vec![
+                call(Surface::Rust, "observe", r#"{"session_id":"latest"}"#),
+                call(Surface::Mcp, "observe", r#"{"id":"latest"}"#),
+                call(Surface::Cli, "observe", r#"{"session":"latest"}"#),
+            ],
+            expected: Expected::Success {
+                operation: "observe".into(),
+                request: r#"{"session_id":"latest"}"#.into(),
+                output: None,
+            },
+        },
+        Case {
+            calls: vec![
+                call(Surface::Cli, "spawn", r#"{"program":"/bin/sh"}"#),
+                call(Surface::Mcp, "spawn", r#"{"executable":"/bin/sh"}"#),
+                call(Surface::Mcp, "observe", r#"{"session":"latest"}"#),
+                call(Surface::Cli, "observe", r#"{"id":"latest"}"#),
+            ],
+            expected: Expected::Failure(ConformanceFailure {
+                stage: Stage::Prepare,
+                code: "invalid_arguments".into(),
+            }),
+        },
+    ] {
+        case.check(TerminalContract::registry()).unwrap();
+    }
+}
 
 #[cfg(feature = "cli")]
 #[test]
-fn projections_remain_independent() {
+fn cli_arguments_reach_canonical_spawn() {
     let registry = TerminalContract::registry();
     let cli = opcon::clap::Cli::new(registry).unwrap();
     let matches = clap::Command::new("terminal")
@@ -28,33 +91,6 @@ fn projections_remain_independent() {
     };
     assert_eq!(request.program, "/bin/sh");
     assert_eq!(request.args, ["-c", "printf ready"]);
-    assert!(
-        TerminalContract::prepare(Surface::Cli, "spawn", json!({"program":"/bin/sh"})).is_err()
-    );
-    assert!(
-        TerminalContract::prepare(Surface::Mcp, "spawn", json!({"executable":"/bin/sh"})).is_err()
-    );
-    assert!(TerminalContract::prepare(Surface::Mcp, "observe", json!({"id":"latest"})).is_ok());
-    assert!(
-        TerminalContract::prepare(Surface::Mcp, "observe", json!({"session":"latest"})).is_err()
-    );
-    assert!(TerminalContract::prepare(Surface::Cli, "observe", json!({"id":"latest"})).is_err());
-    assert!(
-        TerminalContract::prepare(Surface::Rust, "observe", json!({"session_id":"latest"})).is_ok()
-    );
-    let mcp = registry.tools(Surface::Mcp);
-    let observe = mcp
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "observe")
-        .unwrap();
-    assert!(observe["inputSchema"]["properties"].get("id").is_some());
-    assert!(
-        observe["inputSchema"]["properties"]
-            .get("session")
-            .is_none()
-    );
 }
 
 #[tokio::test]

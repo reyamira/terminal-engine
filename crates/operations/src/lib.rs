@@ -180,13 +180,34 @@ impl Permissions {
     }
 
     fn authorize_request(&self, request: &contract::TerminalRequest) -> Result<(), Failure> {
-        self.authorize(request.operation_name())?;
+        self.authorize(contract::TerminalContract::operation_name(request))?;
         if let contract::TerminalRequest::Workflow { request } = request
             && request.has_input()
         {
             self.authorize("send")?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "remote")]
+    fn authorize_remote_request(
+        &self,
+        request: &remote::contract::RemoteRequest,
+    ) -> Result<(), Failure> {
+        use remote::contract::{RemoteContract, RemoteRequest};
+        match request {
+            RemoteRequest::Identity { .. }
+            | RemoteRequest::List { .. }
+            | RemoteRequest::Attach { .. }
+            | RemoteRequest::Release { .. }
+            | RemoteRequest::Sync { .. }
+            | RemoteRequest::Watch { .. }
+            | RemoteRequest::Receipt { .. } => Ok(()),
+            RemoteRequest::SemanticSnapshot { .. } | RemoteRequest::SemanticWatch { .. } => {
+                self.authorize("history")
+            }
+            _ => self.authorize(RemoteContract::operation_name(request)),
+        }
     }
 }
 
@@ -195,7 +216,6 @@ impl Permissions {
 #[derive(Clone)]
 pub struct Client {
     connection: Arc<engine::Connection>,
-    permissions: Permissions,
 }
 
 #[cfg(feature = "standalone")]
@@ -203,8 +223,7 @@ impl Client {
     pub fn new(permissions: Permissions) -> Result<Self, Failure> {
         TerminalContract::try_registry().map_err(|error| Failure::from(error.clone()))?;
         Ok(Self {
-            connection: Arc::new(engine::Connection::new()?),
-            permissions,
+            connection: Arc::new(engine::Connection::new(permissions)?),
         })
     }
 
@@ -215,8 +234,7 @@ impl Client {
     ) -> Result<Self, Failure> {
         TerminalContract::try_registry().map_err(|error| Failure::from(error.clone()))?;
         Ok(Self {
-            connection: Arc::new(engine::Connection::with_pending_limit(limit)?),
-            permissions,
+            connection: Arc::new(engine::Connection::with_pending_limit(permissions, limit)?),
         })
     }
 
@@ -253,7 +271,6 @@ impl Client {
         request: contract::TerminalRequest,
         cancellation: CancellationToken,
     ) -> Result<serde_json::Value, Failure> {
-        self.permissions.authorize_request(&request)?;
         self.connection.call(request, cancellation).await
     }
 }

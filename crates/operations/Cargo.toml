@@ -42,7 +42,7 @@ required-features = ["cli", "remote"]
 
 [dependencies]
 terminal-engine = { path = "../..", version = "=0.7.0", default-features = false, features = ["automation", "schema", "pty", "document"] }
-opcon = { version = "=0.5.0", default-features = false }
+opcon = { version = "=0.5.1", default-features = false }
 rmcp = { version = "3.14", optional = true, default-features = false, features = ["server", "transport-io"] }
 clap = { version = "4.5", optional = true }
 schemars = "=1.2.3"

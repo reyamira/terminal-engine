@@ -1,7 +1,7 @@
 //! Pending operation polling, cancellation, and result evidence.
 
 use super::{PendingPermit, capture, encode, wait_error};
-use crate::contract::{self, Failure, Snapshot};
+use crate::contract::{self, Failure, Snapshot, TerminalContract};
 use serde_json::Value;
 use std::time::Instant;
 use terminal_engine::{
@@ -111,7 +111,10 @@ impl PendingOperation {
                     Ok(OperationPoll::Pending { deadline })
                 }
                 automation::workflow::WorkflowPoll::Completed(output) => {
-                    let value = crate::workflow::checked_output(encode(output)?)?;
+                    let value = encode(output)?;
+                    TerminalContract::try_registry()
+                        .map_err(|error| Failure::from(error.clone()))?
+                        .validate_output("workflow", &value)?;
                     Ok(OperationPoll::Complete(value))
                 }
             },

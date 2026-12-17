@@ -51,6 +51,7 @@ cp crates/wasm/example/{index.html,replay.js} "$bundle/crates/wasm/example/"
 # Cargo omits nested workspaces from their parent's package list.
 mkdir -p "$bundle/crates/node" "$bundle/crates/bindings/examples/interop"
 cp -R crates/node/{Cargo.toml,Cargo.lock,build.rs,package.json,package-lock.json,index.cjs,index.d.ts,src,scripts,tests,licenses} "$bundle/crates/node/"
+cp crates/node/LICENSE-* "$bundle/crates/node/"
 cp crates/bindings/examples/interop/{Cargo.toml,Cargo.lock,*.rs,*.c,*.h,*.sh} "$bundle/crates/bindings/examples/interop/"
 cp -R crates/bindings/conformance "$bundle/crates/bindings/"
 if [[ $native == true ]]; then

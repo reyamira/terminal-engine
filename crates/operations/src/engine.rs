@@ -35,15 +35,18 @@ impl Drop for CancelOnDrop {
 }
 
 impl Connection {
-    pub(crate) fn new() -> Result<Self, Failure> {
-        Self::with_pending_limit(crate::host::DEFAULT_PENDING_LIMIT)
+    pub(crate) fn new(permissions: Permissions) -> Result<Self, Failure> {
+        Self::with_pending_limit(permissions, crate::host::DEFAULT_PENDING_LIMIT)
     }
 
-    pub(crate) fn with_pending_limit(limit: NonZeroUsize) -> Result<Self, Failure> {
+    pub(crate) fn with_pending_limit(
+        permissions: Permissions,
+        limit: NonZeroUsize,
+    ) -> Result<Self, Failure> {
         let owner = Owner::spawn("terminal-operations", move || {
             Ok::<_, Failure>(Engine {
                 scheduler: Scheduler::default(),
-                operations: TerminalOperations::with_pending_limit(Permissions::all(), limit),
+                operations: TerminalOperations::with_pending_limit(permissions, limit),
                 pending: Vec::new(),
             })
         })

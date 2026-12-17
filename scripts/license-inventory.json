@@ -2341,16 +2341,16 @@
     ],
     [
       "opcon",
-      "0.5.0",
+      "0.5.1",
       "registry+https://github.com/rust-lang/crates.io-index",
-      "e8b49821e3c2a2974b774d2213d9f49249aec92b7a16666b977fbd1af8bed388",
+      "c47849884e6971e9640798813a9b64c1a1e34aa99ff79db5aafe8d1aed536578",
       "MIT OR Apache-2.0"
     ],
     [
       "opcon-macros",
-      "0.5.0",
+      "0.5.1",
       "registry+https://github.com/rust-lang/crates.io-index",
-      "ea1e289ad92b9204274265fee0a4fbb63256f6510211a7ec939569d5f7ba1ccf",
+      "8d532fb4d3443f5e10f9600fff2b0a0ced9a4ab65ad1b2e51f5575998c915105",
       "MIT OR Apache-2.0"
     ],
     [
@@ -4731,6 +4731,10 @@
     "crates/native/libghostty-vt-sys/native/inputs.rs": "605a6903b1bdaafdc07e9449cbf31f3add13ddfa89dfde28b79786f1e46062dc",
     "crates/native/render-interop/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
     "crates/native/render-interop/LICENSE-MIT": "5aee8c8a645b8d451f11826190572553465c20fe5e756c31dba07594c659daa8",
+    "crates/node/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
+    "crates/node/LICENSE-MIT": "5aee8c8a645b8d451f11826190572553465c20fe5e756c31dba07594c659daa8",
+    "crates/node/licenses/NAPI-MIT": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
+    "crates/node/licenses/upstream.json": "5aaabe5f326c7acc58e99d20c67c71881c8bb0ac8e09dd2b4c67bf9a4a0a4edf",
     "crates/operations/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
     "crates/operations/LICENSE-MIT": "5aee8c8a645b8d451f11826190572553465c20fe5e756c31dba07594c659daa8",
     "crates/remote/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
