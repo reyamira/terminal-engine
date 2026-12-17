@@ -115,15 +115,9 @@ async fn authenticated_terminal_reconnects_after_live_relay_reconfiguration_with
         .unwrap();
         let route = iroh::EndpointAddr::from(host_endpoint.id()).with_relay_url(url.clone());
         // Relay admission cannot authorize terminal access.
-        let stranger = stranger_endpoint
-            .connect(route.clone(), crate::network::NEGOTIATION_ALPN)
-            .await
-            .unwrap();
-        assert_eq!(stranger.remote_id(), host_endpoint.id());
         assert!(matches!(
-            stranger.closed().await,
-            iroh::endpoint::ConnectionError::ApplicationClosed(close)
-                if close.error_code == crate::network::DENIED_CLOSE.into()
+            Client::connect_on(stranger_endpoint.clone(), route.clone()).await,
+            Err(crate::Error::Denied)
         ));
         let client = Client::connect_on(app_endpoint.clone(), route)
             .await

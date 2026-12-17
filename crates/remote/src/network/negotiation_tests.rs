@@ -72,6 +72,36 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
 }
 
 #[tokio::test]
+async fn setup_retries_transport_loss_but_preserves_authenticated_rejections() {
+    let server = Network::direct(SecretKey::generate()).bind().await.unwrap();
+    let client = Network::direct(SecretKey::generate()).bind().await.unwrap();
+    let address = loopback(&server);
+    let reject = async |code: u32| {
+        let connection = accept(server.accept().await.unwrap()).await.unwrap();
+        // Wait for setup to be in flight, rather than racing the handshake.
+        let mut wire = accept_stream(&connection).await.unwrap();
+        receive::<Opening>(&mut wire).await.unwrap();
+        connection.close(code.into(), b"closed");
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) =
+            tokio::join!(Client::connect_on(client.clone(), address.clone()), async {
+                reject(0).await;
+                reject(DENIED_CLOSE).await;
+            });
+        assert!(matches!(result, Err(Error::Denied)));
+        let (result, ()) = tokio::join!(
+            Client::connect_on(client.clone(), address),
+            reject(INVALID_CLOSE)
+        );
+        assert!(matches!(result, Err(Error::Invalid(_))));
+    })
+    .await
+    .expect("permanent setup errors must stop retries");
+    tokio::join!(client.close(), server.close());
+}
+
+#[tokio::test]
 async fn negotiated_preflight_preserves_command_stream_and_redacts_routes() {
     let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
     let key = SecretKey::generate();

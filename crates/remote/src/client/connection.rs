@@ -185,8 +185,10 @@ impl Client {
         };
         #[cfg(not(feature = "device"))]
         let connection = network::dial(&self.inner.endpoint, addr).await?;
+        // Keep the guard alive through error classification. Its local close
+        // replaces the peer's authenticated QUIC close reason in Noq.
+        let mut exchange = Exchange::new(&connection);
         let setup = async {
-            let mut exchange = Exchange::new(&connection);
             let mut wire = network::open(&connection).await?;
             let protocol = if connection.alpn() == network::NEGOTIATION_ALPN {
                 network::send(
@@ -231,13 +233,13 @@ impl Client {
                     _ => return Err(Error::Invalid("unexpected attachment response".into())),
                 }
             }
-            exchange.complete();
-            self.inner.evidence.lock().unwrap().attached = attachment.is_some();
             Ok((wire, protocol))
         }
         .await;
         let (wire, protocol) =
             setup.map_err(|error| network::connection_error(&connection, error))?;
+        exchange.complete();
+        self.inner.evidence.lock().unwrap().attached = attachment.is_some();
         Ok(Live {
             connection,
             wire,
