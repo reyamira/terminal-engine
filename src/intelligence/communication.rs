@@ -16,6 +16,19 @@ pub struct AgentReport<'a> {
     pub detail: Option<&'a str>,
 }
 
+/// Optional TAP display metadata for [`AgentReport::encode_osc26_with_metadata`].
+/// Missing fields preserve current values. Empty strings clear them.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub struct AgentReportMetadata<'a> {
+    pub session_title: Option<&'a str>,
+    pub project_folder: Option<&'a str>,
+    pub work_tree: Option<&'a str>,
+    pub mode: Option<&'a str>,
+    /// Newline-separated task labels, bounded to 256 labels and 4096 UTF-8 bytes.
+    pub task_list: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentReportError {
     InvalidAgent,
@@ -41,6 +54,15 @@ impl AgentReport<'_> {
     /// Encode one ST-terminated report. This does not send it or retain its fields.
     /// Text is base64 encoded, never interpreted as terminal control sequences.
     pub fn encode_osc26(&self) -> Result<String, AgentReportError> {
+        self.encode_osc26_with_metadata(&AgentReportMetadata::default())
+    }
+
+    /// Encode an atomic TAP patch, including existing display and task-list fields.
+    /// Metadata never refreshes status or task-count evidence by itself.
+    pub fn encode_osc26_with_metadata(
+        &self,
+        metadata: &AgentReportMetadata<'_>,
+    ) -> Result<String, AgentReportError> {
         const PREFIX: &str = "26;Version=1;CodeAgent=";
         if self.code_agent.len() > super::OSC_CONTENT_LIMIT - PREFIX.len() {
             return Err(AgentReportError::TooLarge);
@@ -53,8 +75,23 @@ impl AgentReport<'_> {
         {
             return Err(AgentReportError::InvalidAgent);
         }
+        let text_fields = [
+            ("SessionId", self.session_id),
+            ("Detail", self.detail),
+            ("SessionTitle", metadata.session_title),
+            ("ProjectFolder", metadata.project_folder),
+            ("WorkTree", metadata.work_tree),
+            ("Mode", metadata.mode),
+        ];
+        if let Some(tasks) = metadata.task_list
+            && (tasks.len() > super::agent::TASK_BYTES
+                || tasks.split('\n').count() > super::agent::TASK_LIMIT
+                || !tasks.split('\n').all(is_display_text))
+        {
+            return Err(AgentReportError::InvalidText);
+        }
         let mut length = PREFIX.len() + self.code_agent.len();
-        for (key, value) in [("SessionId", self.session_id), ("Detail", self.detail)] {
+        for (key, value) in text_fields {
             if let Some(value) = value {
                 if !is_display_text(value) {
                     return Err(AgentReportError::InvalidText);
@@ -68,6 +105,15 @@ impl AgentReport<'_> {
                     )
                     .ok_or(AgentReportError::TooLarge)?;
             }
+        }
+        if let Some(tasks) = metadata.task_list {
+            length = length
+                .checked_add(
+                    ";TaskList=".len()
+                        + base64::encoded_len(tasks.len(), true)
+                            .ok_or(AgentReportError::TooLarge)?,
+                )
+                .ok_or(AgentReportError::TooLarge)?;
         }
         let status = self.status.map(status_name);
         if let Some(status) = status {
@@ -93,13 +139,17 @@ impl AgentReport<'_> {
         output.push_str("\x1b]");
         output.push_str(PREFIX);
         output.push_str(self.code_agent);
-        for (key, value) in [("SessionId", self.session_id), ("Detail", self.detail)] {
+        for (key, value) in text_fields {
             if let Some(value) = value {
                 output.push(';');
                 output.push_str(key);
                 output.push('=');
                 STANDARD.encode_string(value, &mut output);
             }
+        }
+        if let Some(tasks) = metadata.task_list {
+            output.push_str(";TaskList=");
+            STANDARD.encode_string(tasks, &mut output);
         }
         if let Some(status) = status {
             output.push_str(";Status=");

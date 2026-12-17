@@ -102,6 +102,7 @@ pub mod remote;
 mod serialization;
 #[cfg(feature = "typescript")]
 pub mod typescript;
+pub mod workflow;
 
 use contract::Failure;
 #[cfg(feature = "standalone")]
@@ -129,6 +130,7 @@ impl Permissions {
         "resize",
         "terminate",
         "document",
+        "workflow",
         #[cfg(feature = "remote")]
         "claim",
         #[cfg(feature = "remote")]
@@ -175,6 +177,16 @@ impl Permissions {
                 format!("The server has not granted {operation} permission."),
             ))
         }
+    }
+
+    fn authorize_request(&self, request: &contract::TerminalRequest) -> Result<(), Failure> {
+        self.authorize(request.operation_name())?;
+        if let contract::TerminalRequest::Workflow { request } = request
+            && request.has_input()
+        {
+            self.authorize("send")?;
+        }
+        Ok(())
     }
 }
 
@@ -241,7 +253,7 @@ impl Client {
         request: contract::TerminalRequest,
         cancellation: CancellationToken,
     ) -> Result<serde_json::Value, Failure> {
-        self.permissions.authorize(request.operation_name())?;
+        self.permissions.authorize_request(&request)?;
         self.connection.call(request, cancellation).await
     }
 }

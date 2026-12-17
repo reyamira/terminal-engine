@@ -18,6 +18,7 @@ pub(super) enum Task {
     Wait(Subscription),
     Interact { id: SessionId, sequence: Sequence },
     Capture(automation::Capture),
+    Workflow(automation::workflow::Workflow),
 }
 
 /// Pending work never owns, services, or blocks the host's scheduler.
@@ -33,6 +34,7 @@ impl PendingOperation {
             Task::Wait(wait) => wait.cancellation_handle(),
             Task::Interact { sequence, .. } => sequence.cancellation_handle(),
             Task::Capture(capture) => capture.cancellation_handle(),
+            Task::Workflow(workflow) => workflow.cancellation_handle(),
         }
     }
 
@@ -41,6 +43,7 @@ impl PendingOperation {
             Task::Wait(wait) => wait.deadline(),
             Task::Interact { sequence, .. } => sequence.deadline(),
             Task::Capture(capture) => capture.deadline(),
+            Task::Workflow(workflow) => workflow.deadline(),
         }
     }
 
@@ -100,6 +103,17 @@ impl PendingOperation {
                     }
                 }
             }
+            Task::Workflow(workflow) => match workflow
+                .poll_updates(scheduler, updates)
+                .map_err(crate::workflow::error)?
+            {
+                automation::workflow::WorkflowPoll::Pending { deadline } => {
+                    Ok(OperationPoll::Pending { deadline })
+                }
+                automation::workflow::WorkflowPoll::Completed(output) => {
+                    Ok(OperationPoll::Complete(encode(output)?))
+                }
+            },
         }
     }
 }

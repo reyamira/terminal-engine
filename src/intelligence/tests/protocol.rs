@@ -402,3 +402,186 @@ fn protocol_discovery_does_not_invent_child_support() {
     assert_eq!(ShellIntegration::for_executable("/bin/sh"), None);
     assert_eq!(ShellIntegration::for_executable("fish --interactive"), None);
 }
+
+#[test]
+fn application_reports_preserve_explicit_fields_and_reject_lossy_input() {
+    let mut report = ProgramReport::new("worker/question", ProgramState::Blocked);
+    report.app = "worker";
+    report.kind = Some(BlockedKind::Question);
+    report.progress = Some(40);
+    report.title = "Question:state=done";
+    report.message = "Choose; next=task";
+    let mut state = Intelligence::default();
+    state.apply(Event::Context(b"start=app;type=app"));
+    assert!(state.apply(report.event().unwrap()));
+    let snapshot = state.snapshot();
+    let observed = snapshot.program_in_context(report.id, Some("app")).unwrap();
+    assert_eq!(observed.kind, Some(BlockedKind::Question));
+    assert_eq!(observed.progress, Some(40));
+    assert_eq!(observed.title, report.title);
+    assert_eq!(observed.message, report.message);
+    assert!(snapshot.program_in_context(report.id, None).is_none());
+
+    report.id = "worker/:state=done";
+    assert_eq!(report.encode_osc7501(), Err(ProgramReportError::InvalidId));
+    report.id = "worker/question";
+    report.app = "worker:state=done";
+    assert_eq!(report.encode_osc7501(), Err(ProgramReportError::InvalidApp));
+    report.app = "worker";
+    report.message = "answer\x1b]7501;state=done";
+    assert_eq!(
+        report.encode_osc7501(),
+        Err(ProgramReportError::InvalidText)
+    );
+    report.message = "answer";
+    report.state = ProgramState::Done;
+    assert_eq!(
+        report.encode_osc7501(),
+        Err(ProgramReportError::InvalidStateFields)
+    );
+    report.kind = None;
+    report.progress = None;
+    assert!(state.apply(report.event().unwrap()));
+    assert_eq!(state.snapshot().programs[0].state, ProgramState::Done);
+    assert_eq!(
+        ProgramReport::encode_clear_osc7501("worker//question"),
+        Err(ProgramReportError::InvalidId)
+    );
+}
+
+#[test]
+fn extended_agent_reports_preserve_metadata_without_refreshing_status() {
+    let report = AgentReport {
+        code_agent: "worker",
+        session_id: Some("task-session"),
+        status: Some(AgentStatus::AwaitingInput),
+        task_progress: Some(AgentTaskProgress { done: 1, total: 2 }),
+        detail: None,
+    };
+    let mut metadata = AgentReportMetadata::default();
+    metadata.session_title = Some("Task;Status=finished");
+    metadata.project_folder = Some("/project");
+    metadata.work_tree = Some("/project/work");
+    metadata.mode = Some("interactive");
+    metadata.task_list = Some("one;Status=finished\ntwo");
+    let mut state = Intelligence::default();
+    let sequence = report.encode_osc26_with_metadata(&metadata).unwrap();
+    state.apply(Event::Agent(sequence[5..sequence.len() - 2].as_bytes()));
+    #[cfg(feature = "session")]
+    {
+        let mut native = replay();
+        for chunk in sequence.as_bytes().chunks(7) {
+            native.feed(chunk).unwrap();
+        }
+        let observed = native.intelligence().agent.unwrap();
+        let mut expected = state.snapshot().agent.unwrap();
+        // Revisions are observer-local; native also samples VT modes.
+        expected.status_revision = observed.status_revision;
+        expected.task_progress_revision = observed.task_progress_revision;
+        assert_eq!(observed, expected);
+    }
+    let original = state.snapshot().agent.unwrap();
+    assert_eq!(original.session_title.as_deref(), metadata.session_title);
+    assert_eq!(original.project_folder.as_deref(), metadata.project_folder);
+    assert_eq!(original.work_tree.as_deref(), metadata.work_tree);
+    assert_eq!(original.mode.as_deref(), metadata.mode);
+    assert_eq!(original.task_list.unwrap(), ["one;Status=finished", "two"]);
+    assert_eq!(original.status, Some(AgentStatus::AwaitingInput));
+
+    metadata.session_title = Some("");
+    metadata.task_list = Some("");
+    let sequence = AgentReport {
+        status: None,
+        task_progress: None,
+        ..report
+    }
+    .encode_osc26_with_metadata(&metadata)
+    .unwrap();
+    state.apply(Event::Agent(sequence[5..sequence.len() - 2].as_bytes()));
+    let current = state.snapshot().agent.unwrap();
+    assert_eq!(current.session_title, None);
+    assert_eq!(current.task_list, None);
+    assert_eq!(current.status_revision, original.status_revision);
+    assert_eq!(
+        current.task_progress_revision,
+        original.task_progress_revision
+    );
+
+    metadata.task_list = Some("unsafe\rtask");
+    assert_eq!(
+        report.encode_osc26_with_metadata(&metadata),
+        Err(AgentReportError::InvalidText)
+    );
+    let too_many_tasks = "\n".repeat(256);
+    metadata.task_list = Some(&too_many_tasks);
+    assert_eq!(
+        report.encode_osc26_with_metadata(&metadata),
+        Err(AgentReportError::InvalidText)
+    );
+    metadata.task_list = None;
+    let large = "a".repeat(DISPLAY_BYTES);
+    metadata.session_title = Some(&large);
+    metadata.project_folder = Some(&large);
+    metadata.work_tree = Some(&large);
+    assert_eq!(
+        report.encode_osc26_with_metadata(&metadata),
+        Err(AgentReportError::TooLarge)
+    );
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn application_report_encoders_match_native_and_standalone_evidence() {
+    let mut session = replay();
+    let mut standalone = Intelligence::default();
+    session.feed(b"\x1b]3008;start=app;type=app\x07").unwrap();
+    standalone.apply(Event::Context(b"start=app;type=app"));
+    let title = "x".repeat(192);
+    let message = "y".repeat(2048);
+    for state in [
+        ProgramState::Idle,
+        ProgramState::Working,
+        ProgramState::Blocked,
+        ProgramState::Done,
+        ProgramState::Error,
+    ] {
+        let mut report = ProgramReport::new("worker/task", state);
+        report.app = "worker";
+        report.title = &title;
+        report.message = &message;
+        if state == ProgramState::Blocked {
+            report.kind = Some(BlockedKind::Permission);
+            report.progress = Some(100);
+        }
+        let sequence = report.encode_osc7501().unwrap();
+        for chunk in sequence.as_bytes().chunks(17) {
+            session.feed(chunk).unwrap();
+        }
+        standalone.apply(report.event().unwrap());
+        assert_eq!(
+            session.intelligence().programs,
+            standalone.snapshot().programs
+        );
+    }
+    let oversized_title = "x".repeat(193);
+    let mut report = ProgramReport::new("", ProgramState::Idle);
+    report.title = &oversized_title;
+    assert_eq!(report.encode_osc7501(), Err(ProgramReportError::TooLarge));
+    let oversized_message = "x".repeat(2049);
+    report.title = "";
+    report.message = &oversized_message;
+    assert_eq!(report.event().unwrap_err(), ProgramReportError::TooLarge);
+    session
+        .feed(
+            ProgramReport::encode_clear_osc7501("worker")
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+    standalone.apply(Event::ClearProgram(b"worker"));
+    assert_eq!(
+        session.intelligence().programs,
+        standalone.snapshot().programs
+    );
+    assert!(session.intelligence().programs.is_empty());
+}

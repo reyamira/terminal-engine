@@ -106,6 +106,15 @@ fn context_matches(
 }
 
 impl SignalCondition {
+    /// Require this current report after a signal cursor, not merely any new output.
+    /// This preserves exact scope selection and unknown evidence under negation.
+    pub fn current_after(self, after_revision: u64) -> Condition {
+        Condition::Fresh {
+            after_revision,
+            condition: Box::new(Condition::SignalState(self)),
+        }
+    }
+
     fn inspect(&self, transition: &SignalTransitionKind) -> Option<bool> {
         Some(match (self, transition) {
             (Self::ShellPhase(phase), SignalTransitionKind::Shell(shell)) => shell.phase == *phase,
@@ -313,10 +322,7 @@ impl SignalCondition {
                 kind,
                 progress,
             } => {
-                let program = signals
-                    .programs
-                    .iter()
-                    .find(|program| program.id == *id && program.context_id == *context_id)?;
+                let program = signals.program_in_context(id, context_id.as_deref())?;
                 program.state == *state
                     && kind.is_none_or(|kind| program.kind == Some(kind))
                     && progress.is_none_or(|progress| program.progress == Some(progress))
@@ -416,12 +422,18 @@ impl SignalCondition {
                 | Self::Progress { .. }
                 | Self::ProgressInContext { .. }
                 | Self::ProgressCompleted
+                | Self::ProgramStatus { .. }
+                | Self::ProgramInContext { .. }
         ) {
             let mut result = Ok(None);
             session.signal_matches(|state| {
                 result = observed_after(session, after_revision, |kind| {
                     // Restoring an ancestor is not a fresh report from that ancestor.
                     let same_reporter = match kind {
+                        SignalTransitionKind::Program { id, context_id, .. } => state
+                            .program_in_context(id, context_id.as_deref())
+                            .is_some(),
+                        SignalTransitionKind::ClearProgram { .. } => false,
                         SignalTransitionKind::Agent(Some(observed)) => {
                             state.agent.as_ref().is_some_and(|current| {
                                 current.context_id == observed.context_id
@@ -551,7 +563,7 @@ impl Condition {
         next: &mut Instant,
         visible: &mut Option<String>,
     ) -> Result<bool, Error> {
-        Ok(self.evaluate_known(wait, session, now, next, visible)? == Some(true))
+        Ok(self.evaluate_known(wait, session, now, next, visible, None)? == Some(true))
     }
 
     fn evaluate_known(
@@ -561,6 +573,7 @@ impl Condition {
         now: Instant,
         next: &mut Instant,
         visible: &mut Option<String>,
+        after_revision: Option<u64>,
     ) -> Result<Option<bool>, Error> {
         Ok(Some(match self {
             Self::All(conditions) | Self::Any(conditions) => {
@@ -569,7 +582,14 @@ impl Condition {
                 let mut unknown = false;
                 for condition in conditions {
                     // Inspect every branch so retention gaps and deadlines stay visible.
-                    match condition.evaluate_known(wait, session, now, next, visible)? {
+                    match condition.evaluate_known(
+                        wait,
+                        session,
+                        now,
+                        next,
+                        visible,
+                        after_revision,
+                    )? {
                         Some(matched) if matched != all => decisive = true,
                         None => unknown = true,
                         _ => {}
@@ -585,33 +605,42 @@ impl Condition {
             }
             Self::Not(condition) => {
                 return Ok(condition
-                    .evaluate_known(wait, session, now, next, visible)?
+                    .evaluate_known(wait, session, now, next, visible, after_revision)?
                     .map(|matched| !matched));
             }
             Self::Fresh {
-                after_revision,
+                after_revision: cursor,
                 condition,
             } => {
-                let after = wait.input.as_ref().map_or(*after_revision, |input| {
-                    (*after_revision).max(input.signal_revision)
-                });
+                let after = after_revision.map_or(*cursor, |after| after.max(*cursor));
+                let after = wait
+                    .input
+                    .as_ref()
+                    .map_or(after, |input| after.max(input.signal_revision));
                 if session.activity_revisions().1 <= after {
                     return Ok(None);
                 }
-                return condition.evaluate_known(wait, session, now, next, visible);
+                return condition.evaluate_known(wait, session, now, next, visible, Some(after));
             }
             Self::SignalAfter {
-                after_revision,
+                after_revision: cursor,
                 signal,
             } => {
-                let after = wait.input.as_ref().map_or(*after_revision, |input| {
-                    (*after_revision).max(input.signal_revision)
-                });
+                let after = after_revision.map_or(*cursor, |after| after.max(*cursor));
+                let after = wait
+                    .input
+                    .as_ref()
+                    .map_or(after, |input| after.max(input.signal_revision));
                 return signal.after(session, after);
             }
             Self::SignalState(signal) => {
-                return match &wait.input {
-                    Some(input) => signal.after_current(session, input.signal_revision),
+                let after = match (&wait.input, after_revision) {
+                    (Some(input), Some(after)) => Some(after.max(input.signal_revision)),
+                    (Some(input), None) => Some(input.signal_revision),
+                    (None, after) => after,
+                };
+                return match after {
+                    Some(after) => signal.after_current(session, after),
                     None => Ok(signal.current(session)),
                 };
             }

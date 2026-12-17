@@ -766,3 +766,69 @@ fn socket_pins_guard_ownership_and_terminal_mutations_after_reconnect() {
     first.call("terminate", json!({}));
     host.stop();
 }
+
+#[test]
+fn socket_workflow_enforces_attachment_permissions_and_input_lease() {
+    let mut host = Host::start(&["--allow-control"]);
+    let mut writer = Connection::new(&host.socket);
+    let spawned = writer.call("spawn", json!({"executable":"/bin/sh","args":["-c","read value; printf 'socket-flow:%s\\n' \"$value\"; read hold"]}));
+    let id = &spawned["session"]["id"];
+    let mut reader = Connection::new(&host.socket);
+    reader.call("attach", json!({"session":id}));
+    let request = json!({"timeout_ms":2000,"steps":[
+        {"id":"input","session":id,"action":{"type":"input","bytes":[111,107,10],"guard":spawned["revisions"]}},
+        {"id":"wait","session":id,"dependencies":["input"],"action":{"type":"wait","condition":{"visible_text":"socket-flow:ok"}}}
+    ]});
+    reader.denied("workflow", request.clone(), "input_required");
+    reader.denied("workflow", json!({"steps":[
+        {"id":"observation","session":id,"action":{"type":"capture"}},
+        {"id":"triggered","session":id,"action":{"type":"input_from","bytes":[120],"step":"observation"}}
+    ]}), "input_required");
+    writer.call("claim", json!({}));
+    let result = writer.call("workflow", request);
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(result["steps"][0]["result"]["bytes"], 3);
+    assert!(result["steps"][0]["result"]["receipt"].is_object());
+    let other = Connection::new(&host.socket).call(
+        "spawn",
+        json!({"executable":"/bin/sh","args":["-c","read hold"]}),
+    );
+    reader.denied(
+        "workflow",
+        json!({"steps":[
+            {"id":"foreign","session":other["session"]["id"],"action":{"type":"capture"}}
+        ]}),
+        "not_attached",
+    );
+    let observed = reader.call(
+        "workflow",
+        json!({"steps":[
+            {"id":"read","session":id,"action":{"type":"capture"}}
+        ]}),
+    );
+    assert_eq!(observed["steps"][0]["status"], "succeeded");
+    writer.send("workflow", json!({"steps":[
+        {"id":"wait","session":id,"action":{"type":"wait","condition":{"visible_text":"never-produced"}}},
+        {"id":"later","session":id,"action":{"type":"input_from","bytes":[120,10],"step":"wait"}}
+    ]}));
+    writer.disconnect();
+    reader.call("claim", json!({}));
+    assert_eq!(
+        reader.call("diagnostics", json!({}))["pty"]["accepted_input_bytes"],
+        3
+    );
+    reader.call("terminate", json!({}));
+    host.stop();
+
+    let mut host = Host::start(&["--allow", "spawn", "--allow", "workflow"]);
+    let mut connection = Connection::new(&host.socket);
+    let spawned = connection.call(
+        "spawn",
+        json!({"executable":"/bin/sh","args":["-c","read hold"]}),
+    );
+    connection.call("claim", json!({}));
+    connection.denied("workflow", json!({"steps":[
+        {"id":"input","session":spawned["session"]["id"],"action":{"type":"input","bytes":[120],"guard":{}}}
+    ]}), "permission_denied");
+    host.stop();
+}

@@ -31,6 +31,20 @@ pub struct ArchivePage {
     pub oldest_available: Option<u64>,
 }
 
+pub(super) fn validate_limits(
+    sources: &[SessionId],
+    limit: usize,
+    scan_limit: usize,
+) -> Result<()> {
+    if !(1..=256).contains(&limit) || !(1..=256).contains(&scan_limit) {
+        return Err("history query and scan limits must be in 1..=256".into());
+    }
+    if sources.len() > 256 {
+        return Err("history source filter exceeds 256 sessions".into());
+    }
+    Ok(())
+}
+
 impl Archive {
     /// Search across committed sessions in insertion or reverse insertion order.
     /// `limit` and `scan_limit` must be 1..=256. Each scan decodes at most 8 MiB.
@@ -43,18 +57,38 @@ impl Archive {
         limit: usize,
         scan_limit: usize,
     ) -> Result<ArchivePage> {
-        if !(1..=256).contains(&limit) || !(1..=256).contains(&scan_limit) {
-            return Err("history query and scan limits must be in 1..=256".into());
-        }
-        if query.sources.len() > 256 {
-            return Err("history source filter exceeds 256 sessions".into());
-        }
+        validate_limits(&query.sources, limit, scan_limit)?;
         if cursor.is_some_and(|cursor| cursor.archive != self.0.id || cursor.query != *query) {
             return Err("history cursor does not belong to this query or archive".into());
         }
-        self.0
-            .state
-            .store
-            .query(self.0.id, query, cursor, limit, scan_limit)
+        let page = self.0.state.store.scan(
+            query.query.order,
+            &query.sources,
+            cursor.map(|cursor| (cursor.high_water, cursor.position)),
+            limit,
+            scan_limit,
+            |entry| {
+                query
+                    .query
+                    .matches(
+                        entry.command.reference,
+                        entry.command.boundary,
+                        entry.command.exit_code,
+                        entry.command.output.text(),
+                    )
+                    .then_some(entry.command)
+            },
+        )?;
+        Ok(ArchivePage {
+            commands: page.commands,
+            next: page.next.map(|(high_water, position)| ArchiveCursor {
+                archive: self.0.id,
+                high_water,
+                position,
+                query: query.clone(),
+            }),
+            scanned: page.scanned,
+            oldest_available: page.oldest_available,
+        })
     }
 }

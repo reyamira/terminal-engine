@@ -12,10 +12,13 @@ mod driver;
 #[cfg(feature = "pty")]
 pub mod execute;
 pub mod owner;
+#[cfg(all(feature = "recording", feature = "pty"))]
+pub mod reproduction;
 mod sequence;
 mod subscription;
 mod text;
 mod wait;
+pub mod workflow;
 
 pub use actions::{RevisionGuard, conditional_action};
 pub use capture::{
@@ -80,6 +83,7 @@ pub enum Condition {
     /// The native hold is inactive, not merely past a presentation fail-safe.
     SynchronizedOutputReleased,
     /// Current-state predicate with a signal-revision freshness gate.
+    /// Nested `SignalState` predicates require fresh evidence for the matching signal.
     Fresh {
         after_revision: u64,
         condition: Box<Condition>,

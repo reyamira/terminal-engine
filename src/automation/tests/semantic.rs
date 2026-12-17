@@ -444,3 +444,144 @@ fn agent_task_waits_require_fresh_counts_from_the_selected_scope() {
     matched(&task, &scheduler);
     matched(&root_status, &scheduler);
 }
+
+#[test]
+fn explicit_cursor_waits_preserve_unknown_and_require_relevant_current_reports() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]26;CodeAgent=worker;Status=awaiting-input\x07",
+    );
+    let cursor = scheduler.session(id).unwrap().activity_revisions().1;
+    let status = SignalCondition::AgentStatusInContext {
+        code_agent: Some("worker".into()),
+        context_id: None,
+        status: crate::AgentStatus::AwaitingInput,
+    };
+    let ready = Wait::new(
+        &scheduler,
+        id,
+        status.clone().current_after(cursor),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let not_running = Wait::new(
+        &scheduler,
+        id,
+        Condition::Fresh {
+            after_revision: cursor,
+            condition: Box::new(Condition::All(vec![
+                Condition::SignalState(status),
+                Condition::Not(Box::new(Condition::Any(vec![Condition::SignalState(
+                    SignalCondition::AgentStatus {
+                        code_agent: Some("worker".into()),
+                        status: crate::AgentStatus::Running,
+                    },
+                )]))),
+            ])),
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]26;Detail=bWV0YWRhdGE=\x07\x1b]9;4;1;100\x07",
+    );
+    assert!(matches!(ready.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(
+        not_running.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]26;Status=awaiting-input\x07\x1b]26;Status=running\x07",
+    );
+    assert!(matches!(ready.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\x1b]26;Status=awaiting-input\x07");
+    matched(&ready, &scheduler);
+    matched(&not_running, &scheduler);
+}
+
+#[test]
+fn fresh_application_response_cannot_borrow_another_scopes_report() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let mut report = crate::ProgramReport::new("worker", crate::ProgramState::Idle);
+    feed(
+        &mut scheduler,
+        id,
+        report.encode_osc7501().unwrap().as_bytes(),
+    );
+    let response = SignalCondition::ProgramInContext {
+        id: "worker".into(),
+        context_id: None,
+        state: crate::ProgramState::Done,
+        kind: None,
+        progress: None,
+    };
+    let wait = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalState(response.clone()),
+        Duration::from_secs(1),
+        |session| session.send(b"answer\r"),
+    )
+    .unwrap();
+    let not_done = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::Not(Box::new(Condition::SignalState(response))),
+        Duration::from_secs(1),
+        |session| session.send(b"answer\r"),
+    )
+    .unwrap();
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]3008;start=child;type=app\x07\x1b]7501;state=done:id=worker\x07",
+    );
+    // A later replacement in the root is the current reporter, not the child.
+    feed(&mut scheduler, id, b"\x1b]3008;end=child\x07");
+    let cursor = scheduler.session(id).unwrap().activity_revisions().1;
+    let root = Wait::new(
+        &scheduler,
+        id,
+        SignalCondition::ProgramInContext {
+            id: "worker".into(),
+            context_id: None,
+            state: crate::ProgramState::Done,
+            kind: None,
+            progress: None,
+        }
+        .current_after(cursor),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(matches!(root.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(
+        not_done.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    report.state = crate::ProgramState::Working;
+    feed(
+        &mut scheduler,
+        id,
+        report.encode_osc7501().unwrap().as_bytes(),
+    );
+    assert!(matches!(wait.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(root.poll(&scheduler), Ok(Poll::Pending { .. })));
+    matched(&not_done, &scheduler);
+    report.state = crate::ProgramState::Done;
+    feed(
+        &mut scheduler,
+        id,
+        report.encode_osc7501().unwrap().as_bytes(),
+    );
+    matched(&wait, &scheduler);
+    matched(&root, &scheduler);
+}

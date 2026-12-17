@@ -513,3 +513,115 @@ fn projected_pin_mismatch_never_reaches_host_input() {
         .unwrap();
     assert_eq!(&*input.lock().unwrap(), b"accepted");
 }
+
+#[test]
+fn workflow_permissions_validation_and_cancel_preserve_input_evidence() {
+    let mut scheduler = Scheduler::default();
+    let id = scheduler
+        .spawn_command(SessionOptions::default(), {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "cat >/dev/null"]);
+            command
+        })
+        .unwrap();
+    let guard = contract::RevisionGuard::capture(scheduler.session(id).unwrap());
+    let request = json!({"steps":[
+        {"id":"input","session":id,"action":{"type":"input","bytes":[120],"guard":guard}},
+        {"id":"wait","session":id,"dependencies":["input"],
+         "action":{"type":"wait","condition":{"visible_text":"never-produced"}}},
+        {"id":"later","session":id,"dependencies":["wait"],
+         "action":{"type":"input","bytes":[121],"guard":guard}}
+    ]});
+    let mut triggered = request.clone();
+    triggered["steps"][0]["action"] =
+        json!({"type":"input_from","bytes":[120],"step":"observation"});
+    triggered["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"observation","session":id,"action":{"type":"capture"}}));
+    for arguments in [&request, &triggered] {
+        for permissions in [
+            Permissions::read_only().allow("send").unwrap(),
+            Permissions::read_only().allow("workflow").unwrap(),
+        ] {
+            let mut terminal = TerminalOperations::new(permissions);
+            let Err(error) =
+                terminal.call(&mut scheduler, Surface::Rust, "workflow", arguments.clone())
+            else {
+                panic!("workflow and input permissions must both be required")
+            };
+            assert_eq!(error.code, "permission_denied");
+        }
+    }
+    let mut terminal = TerminalOperations::with_pending_limit(
+        Permissions::all(),
+        std::num::NonZeroUsize::new(1).unwrap(),
+    );
+    let mut invalid = request.clone();
+    invalid["steps"][1]["dependencies"] = json!(["later"]);
+    let Err(error) = terminal.call(&mut scheduler, Surface::Rust, "workflow", invalid) else {
+        panic!("a cycle must be rejected before input")
+    };
+    assert_eq!(error.code, "invalid_workflow");
+    let Err(error) = terminal.dispatch(
+        &mut scheduler,
+        TerminalRequest::Workflow {
+            request: serde_json::from_value(
+                json!({"steps":request["steps"],"timeout_ms":86_400_001}),
+            )
+            .unwrap(),
+        },
+    ) else {
+        panic!("workflow deadlines must be bounded")
+    };
+    assert_eq!(error.code, "invalid_workflow");
+    assert_eq!(
+        scheduler
+            .session(id)
+            .unwrap()
+            .transport_diagnostics()
+            .unwrap()
+            .accepted_input_bytes,
+        0
+    );
+    let Operation::Pending(mut pending) = terminal
+        .call(&mut scheduler, Surface::Rust, "workflow", request)
+        .unwrap()
+    else {
+        panic!("workflow must run as host-owned pending work")
+    };
+    assert!(matches!(
+        pending.poll_updates(&mut scheduler, &[]).unwrap(),
+        OperationPoll::Pending { .. }
+    ));
+    let Err(error) = terminal.call(
+        &mut scheduler,
+        Surface::Rust,
+        "wait",
+        json!({"session_id":id,"condition":"prompt"}),
+    ) else {
+        panic!("workflow must share pending admission with other operations")
+    };
+    assert_eq!(error.code, "overloaded");
+    pending.cancellation_handle().cancel();
+    let OperationPoll::Complete(result) = pending.poll_updates(&mut scheduler, &[]).unwrap() else {
+        panic!("cancellation must return structured workflow evidence")
+    };
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(result["steps"][0]["status"], "succeeded");
+    let receipt: terminal_engine::InputReceipt =
+        serde_json::from_value(result["steps"][0]["result"]["receipt"].clone()).unwrap();
+    assert_eq!(receipt.end - receipt.start, 1);
+    assert_eq!(result["steps"][1]["diagnostic"]["code"], "cancelled");
+    assert_eq!(result["steps"][2]["status"], "cancelled");
+    assert_eq!(
+        scheduler
+            .session(id)
+            .unwrap()
+            .transport_diagnostics()
+            .unwrap()
+            .accepted_input_bytes,
+        1
+    );
+    assert!(scheduler.session(id).is_some());
+}

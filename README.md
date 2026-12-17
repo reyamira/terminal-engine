@@ -62,6 +62,15 @@ cargo run --release --locked --features automation --example execute
 The [execute example](https://github.com/reyamira/terminal-engine/blob/main/examples/execute.rs) shows capture limits, execution status, and output handling.
 For an application-owned event loop, start with the [embedding guide](https://github.com/reyamira/terminal-engine/blob/main/docs/embedding.md).
 
+### Coordinate multiple sessions
+
+From this checkout, run `cargo run --release --locked --features automation --example workflow`.
+Two PTYs run independently. Once both exit and drain, a third receives a guarded notification.
+All steps share one deadline. The example checks the receiver's exit status separately.
+
+See [workflows](https://github.com/reyamira/terminal-engine/blob/main/docs/workflows.md) for conditions, event subscriptions and cancellation.
+For offline verification, see [execution and replay](https://github.com/reyamira/terminal-engine/blob/main/docs/reproduction.md).
+
 ## Features
 
 Disable default features to select a smaller build.

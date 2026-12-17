@@ -23,6 +23,23 @@ function socketDocument(value: SocketResult<"document_page">): string | undefine
   return value.commands[0]?.reference.document;
 }
 void evidence; void socketDocument;
+function workflowEvidence(value: TerminalResult<"workflow">): number | bigint | undefined {
+  const diagnostic = value.steps[0]?.diagnostic?.code;
+  const result = value.steps[0]?.result;
+  void diagnostic;
+  return result?.type === "input" ? result.receipt?.end : undefined;
+}
+void workflowEvidence;
+const workflowSteps = [{
+  id: "input", session: "00000000-0000-4000-8000-000000000001",
+  action: { type: "input" as const, bytes: [10], guard: { frame: 42n } },
+}];
+const workflowCall = terminalCall("workflow", { steps: workflowSteps, timeout_ms: 1000 });
+assert(workflowCall.arguments.steps[0]?.action.type === "input", "workflow action changed");
+socketCall("workflow", { steps: workflowSteps });
+terminalMcpCall("workflow", { steps: workflowSteps });
+// @ts-expect-error Workflow input bytes must be integers, not text.
+terminalCall("workflow", { steps: [{ ...workflowSteps[0], action: { type: "input", bytes: "text", guard: {} } }] });
 const remoteWatch = remoteCall("semantic_watch", { since: { session: "session", revision: 42n, enabled: true } });
 assert(remoteWatch.arguments.since?.revision === 42n, "bigint cursor was changed");
 const socketPage = socketCall("document_page", { session: "latest", limit: 1, query: { exit: "failure" } });

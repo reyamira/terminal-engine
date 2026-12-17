@@ -186,7 +186,7 @@ fn exposures(name: &str, _: &Value) -> Vec<Exposure> {
     let mut mcp = Exposure::new(Surface::Mcp, name);
     if name == "spawn" {
         cli = cli.rename("executable", "program");
-    } else if name != "delivery" {
+    } else if !matches!(name, "delivery" | "workflow") {
         cli = cli.rename("session", "session_id");
         mcp = mcp.rename("id", "session_id");
     }
@@ -221,6 +221,11 @@ pub trait Terminal {
     /// Execute ordered input and structured expectations under one deadline. Requires interact permission.
     #[operation(exposures = exposures)]
     fn interact(request: Interact) -> Result<Interaction, Failure>;
+    /// Run a bounded workflow on explicit session UUIDs. Requires workflow permission and send permission for every input action.
+    #[operation(exposures = exposures)]
+    fn workflow(
+        request: crate::workflow::Request,
+    ) -> Result<crate::workflow::WorkflowOutput, Failure>;
     /// Resize a terminal and its PTY. The server must grant resize permission.
     #[operation(exposures = exposures)]
     fn resize(request: Resize) -> Result<Snapshot, Failure>;
@@ -271,6 +276,7 @@ impl TerminalRequest {
             Self::Delivery { .. } => "delivery",
             Self::Wait { .. } => "wait",
             Self::Interact { .. } => "interact",
+            Self::Workflow { .. } => "workflow",
             Self::Resize { .. } => "resize",
             Self::Terminate { .. } => "terminate",
             Self::DocumentStart { .. } => "document_start",

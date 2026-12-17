@@ -1,6 +1,8 @@
 //! Durable history contains completed command records, not native state, input or credentials.
 //! Queue admission is nonblocking. One writer batches commits across an operator's sessions.
 
+mod history;
+pub use history::{ArchiveHistoryCursor, ArchiveHistoryPage, ArchivedExecution};
 mod query;
 mod storage;
 pub use query::{ArchiveCursor, ArchivePage, ArchiveQuery};
@@ -64,7 +66,7 @@ const QUEUE_BYTES: usize = 16 << 20;
 const QUEUE_ENTRIES: usize = 256;
 
 enum Work {
-    Append(ArchivedCommand),
+    Append(ArchivedExecution),
     Flush(mpsc::Sender<()>),
 }
 
@@ -156,13 +158,17 @@ impl Archive {
                 n.checked_add(bytes).filter(|&total| total <= QUEUE_BYTES)
             });
         if reserved.is_ok() {
-            let entry = ArchivedCommand {
-                source,
-                reference: command.reference,
-                protocol: command.protocol,
-                boundary: command.boundary,
-                exit_code: command.exit_code,
-                output: command.output.clone(),
+            let entry = ArchivedExecution {
+                command: ArchivedCommand {
+                    source,
+                    reference: command.reference,
+                    protocol: command.protocol,
+                    boundary: command.boundary,
+                    exit_code: command.exit_code,
+                    output: command.output.clone(),
+                },
+                command_id: Some(command.command_id),
+                execution: Some(command.execution),
             };
             if self
                 .0
@@ -208,7 +214,7 @@ impl State {
                 }
                 let bytes: usize = batch
                     .drain(..)
-                    .map(|c| c.output.text().map_or(0, str::len))
+                    .map(|c| c.command.output.text().map_or(0, str::len))
                     .sum();
                 self.pending.fetch_sub(bytes, Ordering::Relaxed);
             }

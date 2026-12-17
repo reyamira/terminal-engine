@@ -2,6 +2,9 @@ use super::{
     Event, Intelligence, IntelligenceSource, ProgramIntelligence, ProgramState, display_text,
 };
 
+mod report;
+pub use report::{ProgramReport, ProgramReportError};
+
 /// Upper bound on current program records, including the root.
 pub const PROGRAM_LIMIT: usize = 256;
 

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{IntelligenceSource, display_text};
 
-const TASK_LIMIT: usize = 256;
-const TASK_BYTES: usize = 4096;
+pub(super) const TASK_LIMIT: usize = 256;
+pub(super) const TASK_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

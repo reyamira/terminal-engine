@@ -111,33 +111,44 @@ impl ConnectionHandler<'_> {
                 | TerminalRequest::DocumentStart { .. }
                 | TerminalRequest::DocumentStop { .. }
                 | TerminalRequest::DocumentClear { .. }
-        );
+        ) || matches!(&request, TerminalRequest::Workflow { request } if request.has_input());
         let session = match &mut request {
-            TerminalRequest::Observe { request } => &mut request.session_id,
-            TerminalRequest::Capture { request } => &mut request.session_id,
-            TerminalRequest::Send { request } => &mut request.session_id,
-            TerminalRequest::Wait { request } => &mut request.session_id,
-            TerminalRequest::Interact { request } => &mut request.session_id,
-            TerminalRequest::Resize { request } => &mut request.session_id,
-            TerminalRequest::Diagnostics { request } => &mut request.session_id,
-            TerminalRequest::Terminate { request } => &mut request.session_id,
-            TerminalRequest::DocumentStart { request } => &mut request.session_id,
-            TerminalRequest::DocumentStop { request } => &mut request.session_id,
-            TerminalRequest::DocumentClear { request } => &mut request.session_id,
-            TerminalRequest::DocumentHistory { request } => &mut request.session_id,
-            TerminalRequest::DocumentSearch { request } => &mut request.session_id,
-            TerminalRequest::DocumentPage { request } => &mut request.session_id,
-            TerminalRequest::DocumentExport { request } => &mut request.session_id,
+            TerminalRequest::Observe { request } => Some(&mut request.session_id),
+            TerminalRequest::Capture { request } => Some(&mut request.session_id),
+            TerminalRequest::Send { request } => Some(&mut request.session_id),
+            TerminalRequest::Wait { request } => Some(&mut request.session_id),
+            TerminalRequest::Interact { request } => Some(&mut request.session_id),
+            TerminalRequest::Resize { request } => Some(&mut request.session_id),
+            TerminalRequest::Diagnostics { request } => Some(&mut request.session_id),
+            TerminalRequest::Terminate { request } => Some(&mut request.session_id),
+            TerminalRequest::DocumentStart { request } => Some(&mut request.session_id),
+            TerminalRequest::DocumentStop { request } => Some(&mut request.session_id),
+            TerminalRequest::DocumentClear { request } => Some(&mut request.session_id),
+            TerminalRequest::DocumentHistory { request } => Some(&mut request.session_id),
+            TerminalRequest::DocumentSearch { request } => Some(&mut request.session_id),
+            TerminalRequest::DocumentPage { request } => Some(&mut request.session_id),
+            TerminalRequest::DocumentExport { request } => Some(&mut request.session_id),
+            TerminalRequest::Workflow { request } => {
+                if request.steps.iter().any(|step| step.session != id) {
+                    return Err(failure(
+                        "not_attached",
+                        "Every workflow step must target this connection's attached session.",
+                    ));
+                }
+                None
+            }
             TerminalRequest::Spawn { .. } | TerminalRequest::Delivery { .. } => unreachable!(),
         };
         let session_id = id.to_string();
-        if session.as_str() != "latest" && session.as_str() != session_id {
-            return Err(failure(
-                "not_attached",
-                "The requested session is not attached to this connection.",
-            ));
+        if let Some(session) = session {
+            if session.as_str() != "latest" && session.as_str() != session_id {
+                return Err(failure(
+                    "not_attached",
+                    "The requested session is not attached to this connection.",
+                ));
+            }
+            *session = session_id;
         }
-        *session = session_id;
         if writer_required {
             let lease = current.writer.as_ref().ok_or_else(|| {
                 failure(
@@ -155,6 +166,7 @@ impl ConnectionHandler<'_> {
             TerminalRequest::Wait { .. }
                 | TerminalRequest::Interact { .. }
                 | TerminalRequest::Capture { .. }
+                | TerminalRequest::Workflow { .. }
         ) {
             // Pending work cannot block observer access or disconnect cancellation.
             drop(state);
@@ -335,6 +347,7 @@ impl SocketAsync for ConnectionHandler<'_> {
     forward_terminal!(delivery, terminal::Delivery, Delivery => terminal_engine::InputDelivery);
     forward_terminal!(wait, terminal::Wait, Wait => terminal::Snapshot);
     forward_terminal!(interact, terminal::Interact, Interact => terminal::Interaction);
+    forward_terminal!(workflow, crate::workflow::Request, Workflow => crate::workflow::WorkflowOutput);
     forward_terminal!(resize, terminal::Resize, Resize => terminal::Snapshot);
     forward_terminal!(terminate, terminal::Terminate, Terminate => terminal::Terminated);
     forward_terminal!(document_start, crate::document::Start, DocumentStart => crate::document::CaptureState);

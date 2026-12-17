@@ -71,6 +71,7 @@ fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli
         "resize",
         "terminate",
         "document",
+        "workflow",
     ];
     #[cfg(feature = "remote")]
     let allowed = {

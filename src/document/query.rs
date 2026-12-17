@@ -133,31 +133,22 @@ impl Document {
         &'a self,
         query: &'q Query,
     ) -> impl Iterator<Item = &'a Command> + use<'a, 'q> {
-        let newest = query.order == Order::NewestFirst;
+        let order = query.order;
         let needed = query.literal.as_deref().map(index);
-        self.commands
-            .iter()
-            .rev()
-            .take(if newest { usize::MAX } else { 0 })
-            .chain(
-                self.commands
+        self.ordered(order).filter(move |command| {
+            needed.is_none_or(|needed| {
+                command
+                    .index
                     .iter()
-                    .take(if newest { 0 } else { usize::MAX }),
+                    .zip(needed)
+                    .all(|(have, need)| have & need == need)
+            }) && query.matches(
+                command.reference,
+                command.boundary,
+                command.exit_code,
+                command.output.text(),
             )
-            .filter(move |command| {
-                needed.is_none_or(|needed| {
-                    command
-                        .index
-                        .iter()
-                        .zip(needed)
-                        .all(|(have, need)| have & need == need)
-                }) && query.matches(
-                    command.reference,
-                    command.boundary,
-                    command.exit_code,
-                    command.output.text(),
-                )
-            })
+        })
     }
 
     pub fn page<'a>(

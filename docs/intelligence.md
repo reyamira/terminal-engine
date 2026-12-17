@@ -76,6 +76,44 @@ The encoder does not send bytes. It rejects invalid identities, unsafe display t
 The 16 KiB limit includes `26;` and the encoded fields, but excludes the OSC introducer and terminator.
 Delimiters in text become base64 data. Missing fields leave existing metadata unchanged. Empty optional strings clear their fields. Resume methods, executable commands and permission claims are not encoded.
 
+`AgentReport::encode_osc26_with_metadata` also accepts `AgentReportMetadata`.
+It encodes session titles, project folders, work trees, modes and newline-separated task labels.
+These are existing TAP fields. Metadata updates do not refresh status or task-count evidence.
+Task labels have a combined limit of 4096 UTF-8 bytes and 256 entries.
+
+## Application readiness and responses
+
+Cooperating applications can use `ProgramReport` to emit the existing [OSC 7501 protocol](https://www.superlogical.com/rex/docs/build/program-status).
+Each report replaces its program record. Repeat any application name, title or message that must remain available.
+
+```rust
+use terminal_engine::{BlockedKind, ProgramReport, ProgramState};
+
+let mut report = ProgramReport::new("worker/question", ProgramState::Blocked);
+report.app = "worker";
+report.kind = Some(BlockedKind::Question);
+report.message = "Which task should run next?";
+let sequence = report.encode_osc7501()?;
+// Write sequence to terminal output.
+# Ok::<(), terminal_engine::ProgramReportError>(())
+```
+
+Use `Idle` for a reported wait for the next instruction.
+Use `Blocked` with `Question`, `Permission` or `Auth` for an explicit request.
+Use `Working`, `Done` or `Error` for the application's reported response state.
+These states do not verify work, grant approval or define input bytes.
+The caller must choose the response and use the application's normal input interface.
+
+The encoder rejects malformed identities, unsafe text and fields that the state cannot carry.
+Titles have a 192-byte decoded limit. Messages have a 2048-byte decoded limit.
+Text uses base64, so delimiters cannot inject fields.
+`ProgramReport::encode_clear_osc7501(id)` clears one record and its descendants.
+An empty ID clears all program records.
+
+Standalone owners can apply `report.event()?` to `Intelligence` without parsing terminal bytes.
+Native sessions consume the encoded sequence through the existing terminal callbacks.
+`TerminalIntelligence::program_in_context` borrows one exact program and scope without allocating.
+
 
 ## Commands and relationships
 
@@ -121,6 +159,14 @@ Automation waits use scheduler notifications and deadlines, not periodic discove
 - Use `Condition::Mode` for exact current VT modes. Do not interpret an alternate screen or mouse tracking as an input request.
 
 `SignalState` checks current evidence. `SignalAfter` can match a transient retained observation. `Wait::after_input` requires relevant fresh evidence rather than a stale pre-input report. A transient matching status followed by a different current status cannot satisfy a current-state wait.
+
+Use `SignalCondition::current_after(cursor)` for a fresh current report without sending input.
+It returns an ordinary `Condition` and composes with workflow waits.
+For example, select `ProgramInContext` with `Idle` for an application's explicit readiness contract.
+Then use `Wait::after_input` with `Done`, `Blocked` or a selected TAP status for its response.
+A matching report from another scope cannot refresh the current program.
+`Condition::Fresh` propagates its cursor through `All`, `Any` and `Not` to structured `SignalState` predicates.
+An unrelated signal cannot refresh those predicates.
 
 Unknown evidence remains unknown under negation. A signal-history gap is an error, not a successful match. Freshness does not prove that input caused a report. An approval report never grants permission.
 

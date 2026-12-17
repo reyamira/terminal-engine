@@ -1,7 +1,7 @@
 //! Process completion independent of its shell-compatible numeric projection.
 
 /// How an owned child or host-provided process ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProcessTermination {
     Exited {

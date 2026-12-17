@@ -115,7 +115,7 @@ impl TerminalOperations {
         scheduler: &mut Scheduler,
         request: TerminalRequest,
     ) -> Result<Operation, Failure> {
-        self.permissions.authorize(request.operation_name())?;
+        self.permissions.authorize_request(&request)?;
         let result = match request {
             TerminalRequest::Spawn { request } => {
                 let mut command = std::process::Command::new(request.program);
@@ -235,6 +235,16 @@ impl TerminalOperations {
                 }
                 return Ok(Operation::Pending(PendingOperation {
                     task: Task::Interact { id, sequence },
+                    _permit: permit,
+                }));
+            }
+            TerminalRequest::Workflow { request } => {
+                let spec = request.into_spec()?;
+                let permit = self.reserve_pending()?;
+                let workflow = automation::workflow::Workflow::new(scheduler, spec)
+                    .map_err(crate::workflow::error)?;
+                return Ok(Operation::Pending(PendingOperation {
+                    task: Task::Workflow(workflow),
                     _permit: permit,
                 }));
             }

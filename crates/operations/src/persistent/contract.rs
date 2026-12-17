@@ -48,7 +48,15 @@ fn socket_only(name: &str, _: &Value) -> Vec<Exposure> {
         exposure = exposure.rename("executable", "program");
     } else if !matches!(
         name,
-        "list" | "manifest" | "attach" | "detach" | "claim" | "release" | "sync" | "delivery"
+        "list"
+            | "manifest"
+            | "attach"
+            | "detach"
+            | "claim"
+            | "release"
+            | "sync"
+            | "delivery"
+            | "workflow"
     ) {
         exposure = exposure.rename("session", "session_id");
     }
@@ -129,6 +137,11 @@ pub trait Socket {
     async fn interact(
         request: contract::Interact,
     ) -> Result<Payload<contract::Interaction>, Failure>;
+    /// Run a bounded workflow on the attached session. Input actions require send permission and this connection's input lease.
+    #[operation(exposures = socket_only)]
+    async fn workflow(
+        request: crate::workflow::Request,
+    ) -> Result<Payload<crate::workflow::WorkflowOutput>, Failure>;
     /// Resize this connection's terminal. Requires host permission and input lease.
     #[operation(exposures = socket_only)]
     async fn resize(request: contract::Resize) -> Result<Payload<contract::Snapshot>, Failure>;

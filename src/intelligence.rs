@@ -24,7 +24,7 @@ pub use commands::{
     COMMAND_HISTORY_LIMIT, CommandBoundary, CommandHistory, CommandId, CommandRecord,
     PROMPT_HISTORY_LIMIT, PromptId, PromptRecord,
 };
-pub use communication::{AgentReport, AgentReportError};
+pub use communication::{AgentReport, AgentReportError, AgentReportMetadata};
 pub use context::{ContextExit, ContextExitReason, ExecutionContext, ExecutionContextKind};
 pub use discovery::{SIGNAL_PROTOCOLS, ShellIntegration, SignalProtocol};
 pub use event::Event;
@@ -32,7 +32,7 @@ pub use history::{
     CapabilityEvidence, SIGNAL_HISTORY_LIMIT, SignalCapabilities, SignalMatch, SignalTransition,
     SignalTransitionBatch, SignalTransitionKind,
 };
-pub use program::PROGRAM_LIMIT;
+pub use program::{PROGRAM_LIMIT, ProgramReport, ProgramReportError};
 use serde::{Deserialize, Serialize};
 pub use signals::*;
 pub use state::Intelligence;
@@ -109,6 +109,17 @@ impl TerminalIntelligence {
 
     pub fn parent_context(&self, id: &str) -> Option<&ExecutionContext> {
         self.context_ancestors(id)?.last()
+    }
+
+    /// Exact OSC 7501 identity and report scope. `None` selects only the root scope.
+    pub fn program_in_context(
+        &self,
+        id: &str,
+        context_id: Option<&str>,
+    ) -> Option<&ProgramIntelligence> {
+        self.programs
+            .iter()
+            .find(|program| program.id == id && program.context_id.as_deref() == context_id)
     }
 
     /// Nearest reported slash-path ancestor in the same explicit execution scope.

@@ -54,6 +54,33 @@ Use `terminalCall` for pinned CLI or socket requests and `terminalMcpCall` for M
 These types do not validate transport responses at runtime.
 Use a lossless JSON codec for `number | bigint`; ordinary JSON parsing can lose integer precision.
 
+### Workflows
+
+`workflow` uses the existing host scheduler on CLI, socket, MCP, and Rust surfaces.
+Generated TypeScript includes native workflow steps, conditions, and structured results.
+Use explicit session UUIDs in every step; workflows do not accept `latest`.
+The host must grant `workflow` permission.
+If any step sends input, the host must also grant `send` permission.
+Socket workflows must target the connection's attached session.
+Input steps also require that connection's input lease.
+
+Set `timeout_ms` from 1 through 86,400,000 milliseconds.
+The default total deadline is 30 seconds.
+Native validation bounds the dependency graph, conditions, input, concurrency, and work per poll.
+Workflows allow at most 1,024 steps and 1 MiB of total input.
+Each condition allows 1,024 nodes and depth 32.
+Each input action must fit the per-poll byte budget.
+The host rejects invalid workflows before executing any step.
+Use `max_concurrency`, `max_steps_per_poll`, and `max_input_bytes_per_poll` to reduce work budgets.
+Use `input_from` to send with a guard from a preceding wait, subscription, or capture.
+Its `step` field names the observation source and creates an implicit dependency.
+
+Disconnect and request cancellation stop future workflow input without terminating sessions.
+Cancellation cannot retract submitted input.
+An accepted workflow returns per-step status, results, and diagnostics, including timeout or cancellation.
+Input receipts prove admission, not child execution.
+Keep all receipts when deciding whether to retry.
+
 ## Focused real-client checks
 
 Run `crates/bindings/run-language-proof.sh python --remote` for local PTY and document contracts.

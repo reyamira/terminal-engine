@@ -1,4 +1,7 @@
-use super::{Boundary, Command, Document, Gaps, Output, Query, Reference, Screen, Unavailable};
+use super::{
+    Boundary, Command, Document, ExecutionMetadata, ExecutionResult, Gaps, Output, Query,
+    Reference, Screen, Unavailable,
+};
 use crate::{Result, ShellProtocol};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
@@ -32,6 +35,8 @@ struct ExportCommand<'a> {
     protocol: ShellProtocol,
     boundary: Boundary,
     exit_code: Option<i32>,
+    execution: ExecutionMetadata,
+    result: ExecutionResult,
     output: ExportOutput<'a>,
     screen: ExportScreen<'a>,
 }
@@ -48,12 +53,18 @@ impl<'a> ExportCommand<'a> {
             Screen::Snapshot(_) => ExportScreen::Unavailable(Unavailable::Privacy),
             Screen::Unavailable(reason) => ExportScreen::Unavailable(*reason),
         };
+        let mut result = command.result();
+        if !privacy.output && command.output.text().is_some() {
+            result.diagnostics.output_unavailable = Some(Unavailable::Privacy);
+        }
         Self {
             reference: command.reference,
             command_id: command.command_id,
             protocol: command.protocol,
             boundary: command.boundary,
             exit_code: command.exit_code,
+            execution: command.execution,
+            result,
             output,
             screen,
         }

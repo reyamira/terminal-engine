@@ -382,3 +382,73 @@ fn mcp_required_pin_rejects_missing_pin_before_spawn() {
     );
     assert_eq!(result["structuredContent"]["code"], "missing_session");
 }
+
+#[test]
+fn cli_workflow_returns_native_input_and_branch_results() {
+    let mut process = Process::new(&["--allow-control", "batch"]);
+    let spawned = process.call(
+        "spawn",
+        json!({"executable":"/bin/sh","args":["-c","read value; printf 'flow:%s\\n' \"$value\"; read hold"]}),
+    );
+    let id = &spawned["session"]["id"];
+    let result = process.call("workflow", json!({"timeout_ms":2000,"steps":[
+        {"id":"input","session":id,"action":{"type":"input","bytes":[111,107,10],"guard":spawned["revisions"]}},
+        {"id":"wait","session":id,"dependencies":["input"],"action":{"type":"wait","condition":{"visible_text":"flow:ok"}}},
+        {"id":"branch","session":id,"dependencies":["wait"],"action":{"type":"branch","condition":{"geometry":{"columns":80,"rows":24}}}},
+        {"id":"taken","session":id,"when":{"step":"branch","matched":true},"action":{"type":"capture"}},
+        {"id":"skipped","session":id,"when":{"step":"branch","matched":false},"action":{"type":"input","bytes":[120],"guard":{}}}
+    ]}));
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(result["steps"][0]["result"]["bytes"], 3);
+    assert!(result["steps"][0]["result"]["receipt"].is_object());
+    assert_eq!(result["steps"][2]["result"]["matched"], true);
+    assert_eq!(result["steps"][3]["status"], "succeeded");
+    assert_eq!(result["steps"][4]["status"], "skipped");
+    process.call("terminate", json!({}));
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_workflow_cancellation_does_not_send_dependent_input() {
+    let mut process = Process::new(&["--allow-control", "mcp"]);
+    process.initialize();
+    let spawned = process.tool(2, "spawn", json!({"program":"/bin/sh","args":["-c","read value; printf 'flow:%s\\n' \"$value\"; read hold"]}));
+    let id = &spawned["session"]["id"];
+    process.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workflow","arguments":{"steps":[
+        {"id":"input","session":id,"action":{"type":"input","bytes":[111,107,10],"guard":spawned["revisions"]}},
+        {"id":"wait","session":id,"dependencies":["input"],"action":{"type":"wait","condition":{"visible_text":"never-produced"}}},
+        {"id":"later","session":id,"dependencies":["wait"],"action":{"type":"input","bytes":[120,10],"guard":{}}}
+    ]}}}));
+    process.tool(
+        4,
+        "wait",
+        json!({"id":id,"condition":{"visible_text":"flow:ok"},"timeout_ms":2000}),
+    );
+    process
+        .send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}));
+    process.send(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"observe","arguments":{"id":id}}}));
+    loop {
+        let response = process.read();
+        if response["id"] == 3 {
+            if response["result"]["structuredContent"]["status"] == "cancelled" {
+                assert_eq!(
+                    response["result"]["structuredContent"]["steps"][0]["result"]["bytes"],
+                    3
+                );
+            }
+            continue;
+        }
+        assert_eq!(response["id"], 5, "{response}");
+        assert_eq!(
+            response["result"]["structuredContent"]["session"]["id"],
+            *id
+        );
+        break;
+    }
+    let diagnostics = process.tool(6, "diagnostics", json!({"id":id}));
+    assert_eq!(
+        diagnostics["pty"]["accepted_input_bytes"], 3,
+        "{diagnostics}"
+    );
+    process.tool(7, "terminate", json!({"id":id}));
+}

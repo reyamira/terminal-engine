@@ -1,4 +1,4 @@
-use super::{ArchiveLimits, ArchivedCommand};
+use super::{ArchiveLimits, ArchivedCommand, ArchivedExecution};
 use crate::{Error, ErrorKind, Result};
 use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
@@ -18,6 +18,13 @@ const PAGE_BYTES: usize = 8 << 20;
 pub(super) struct Store {
     db: Database,
     limits: ArchiveLimits,
+}
+
+pub(super) struct ScanPage<T> {
+    pub commands: Vec<(u64, T)>,
+    pub next: Option<(u64, u64)>,
+    pub scanned: usize,
+    pub oldest_available: Option<u64>,
 }
 
 fn database_error(error: impl std::fmt::Display) -> Error {
@@ -59,7 +66,7 @@ impl Store {
         Ok(store)
     }
 
-    pub(super) fn append(&self, batch: &[ArchivedCommand]) -> Result<()> {
+    pub(super) fn append(&self, batch: &[ArchivedExecution]) -> Result<()> {
         let txn = self.db.begin_write().map_err(database_error)?;
         {
             let mut records = txn.open_table(COMMANDS).map_err(database_error)?;
@@ -131,14 +138,15 @@ impl Store {
         Ok(entries)
     }
 
-    pub(super) fn query(
+    pub(super) fn scan<T>(
         &self,
-        archive: uuid::Uuid,
-        query: &super::ArchiveQuery,
-        cursor: Option<&super::ArchiveCursor>,
+        order: crate::document::Order,
+        sources: &[crate::SessionId],
+        cursor: Option<(u64, u64)>,
         limit: usize,
         scan_limit: usize,
-    ) -> Result<super::ArchivePage> {
+        mut select: impl FnMut(ArchivedExecution) -> Option<T>,
+    ) -> Result<ScanPage<T>> {
         use crate::document::Order;
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let txn = self.db.begin_read().map_err(database_error)?;
@@ -148,19 +156,19 @@ impl Store {
             .get(0)
             .map_err(database_error)?
             .map_or(0, |value| value.value().0);
-        let high_water = cursor.map_or(latest, |cursor| cursor.high_water);
-        if high_water > latest || cursor.is_some_and(|cursor| cursor.position > high_water) {
+        let high_water = cursor.map_or(latest, |cursor| cursor.0);
+        if high_water > latest || cursor.is_some_and(|cursor| cursor.1 > high_water) {
             return Err(Error::invalid("invalid history cursor position"));
         }
-        let newest = query.query.order == Order::NewestFirst;
+        let newest = order == Order::NewestFirst;
         let bounds = if newest {
             (
                 Unbounded,
-                cursor.map_or(Included(high_water), |cursor| Excluded(cursor.position)),
+                cursor.map_or(Included(high_water), |cursor| Excluded(cursor.1)),
             )
         } else {
             (
-                Excluded(cursor.map_or(0, |cursor| cursor.position)),
+                Excluded(cursor.map_or(0, |cursor| cursor.1)),
                 Included(high_water),
             )
         };
@@ -172,7 +180,7 @@ impl Store {
         let mut commands = Vec::new();
         let mut scanned = 0;
         let mut remaining = PAGE_BYTES;
-        let mut position = cursor.map_or(0, |cursor| cursor.position);
+        let mut position = cursor.map_or(0, |cursor| cursor.1);
         let mut byte_bound = false;
         while scanned < scan_limit && commands.len() < limit {
             let item = if newest {
@@ -194,26 +202,16 @@ impl Store {
             remaining -= value.value().len();
             scanned += 1;
             position = key.value();
-            let command: ArchivedCommand = serde_json::from_slice(value.value())?;
-            if (query.sources.is_empty() || query.sources.contains(&command.source))
-                && query.query.matches(
-                    command.reference,
-                    command.boundary,
-                    command.exit_code,
-                    command.output.text(),
-                )
+            let command: ArchivedExecution = serde_json::from_slice(value.value())?;
+            if (sources.is_empty() || sources.contains(&command.command.source))
+                && let Some(command) = select(command)
             {
                 commands.push((position, command));
             }
         }
         let more = byte_bound || range.next().transpose().map_err(database_error)?.is_some();
-        let next = more.then(|| super::ArchiveCursor {
-            archive,
-            high_water,
-            position,
-            query: query.clone(),
-        });
-        Ok(super::ArchivePage {
+        let next = more.then_some((high_water, position));
+        Ok(ScanPage {
             commands,
             next,
             scanned,

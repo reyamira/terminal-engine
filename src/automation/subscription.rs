@@ -48,12 +48,16 @@ impl Subscription {
         timeout: Duration,
     ) -> Result<Self, Error> {
         let wait = Wait::new(scheduler, id, condition, timeout)?;
+        Ok(Self::from_wait(wait))
+    }
+
+    pub(super) fn from_wait(wait: Wait) -> Self {
         let next = wait.deadline();
-        Ok(Self {
+        Self {
             wait,
             key: None,
             next,
-        })
+        }
     }
 
     pub fn session_id(&self) -> SessionId {
@@ -75,6 +79,17 @@ impl Subscription {
         check_updates(self.session_id(), updates)?;
         self.poll(scheduler)
     }
+    pub(super) fn poll_due(&self, scheduler: &Scheduler, now: Instant) -> Result<bool, Error> {
+        self.wait.check_status(now)?;
+        let session = scheduler
+            .session(self.session_id())
+            .ok_or(Error::MissingSession(self.session_id()))?;
+        Ok(self.evaluation_due(EvaluationKey::capture(session), now))
+    }
+
+    fn evaluation_due(&self, key: EvaluationKey, now: Instant) -> bool {
+        self.key != Some(key) || now >= self.next
+    }
 
     pub fn poll(&mut self, scheduler: &Scheduler) -> Result<Poll, Error> {
         let now = Instant::now();
@@ -83,7 +98,7 @@ impl Subscription {
             .session(self.session_id())
             .ok_or(Error::MissingSession(self.session_id()))?;
         let key = EvaluationKey::capture(session);
-        if self.key == Some(key) && now < self.next {
+        if !self.evaluation_due(key, now) {
             return Ok(Poll::Pending {
                 deadline: self.next,
             });

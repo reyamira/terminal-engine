@@ -32,17 +32,25 @@ mod archive;
 mod capture;
 mod comparison;
 mod export;
+mod history;
 mod query;
+mod result;
 mod subscription;
 #[cfg(feature = "history-store")]
 pub use archive::{
-    Archive, ArchiveCursor, ArchiveLimits, ArchivePage, ArchiveQuery, ArchivedCommand,
+    Archive, ArchiveCursor, ArchiveHistoryCursor, ArchiveHistoryPage, ArchiveLimits, ArchivePage,
+    ArchiveQuery, ArchivedCommand, ArchivedExecution,
 };
 pub use comparison::{Comparison, OutputComparison};
 pub use export::ExportPrivacy;
+pub use history::{Filter, HistoryCursor, HistoryPage, HistoryQuery, search_history_query};
 pub use query::{
     Availability, ExitFilter, HistoryMatch, Navigation, Order, Page, PageCursor, Query,
     search_history,
+};
+pub use result::{
+    CommandKey, CommandResult, Diagnostics, ExecutionMetadata, ExecutionResult, Outcome,
+    OutputWindow,
 };
 pub use subscription::{Changes, Subscription};
 mod session;
@@ -137,6 +145,7 @@ pub struct Command {
     pub protocol: ShellProtocol,
     pub boundary: Boundary,
     pub exit_code: Option<i32>,
+    pub execution: ExecutionMetadata,
     pub output: Output,
     pub screen: Screen,
     #[serde(skip)]
@@ -302,20 +311,14 @@ impl Document {
     /// Export structured immutable data, including explicit gaps and availability.
     /// There is deliberately no import API for untrusted native snapshots.
     pub fn to_json(&self) -> Result<Vec<u8>> {
-        #[derive(Serialize)]
-        struct Export<'a> {
-            version: u32,
-            id: uuid::Uuid,
-            gaps: &'a Gaps,
-            commands: &'a VecDeque<Command>,
-        }
-        serde_json::to_vec(&Export {
-            version: 1,
-            id: self.id,
-            gaps: &self.gaps,
-            commands: &self.commands,
-        })
-        .map_err(crate::Error::from)
+        self.export_json(
+            &Query::default(),
+            ExportPrivacy {
+                output: true,
+                screens: true,
+            },
+            usize::MAX,
+        )
     }
 
     /// Drop all retained content. Existing references never resolve to new entries.
@@ -393,6 +396,11 @@ impl Document {
                 record.exit_code
             } else {
                 None
+            },
+            execution: ExecutionMetadata {
+                parent_id: record.parent_id.map(|id| id.0),
+                prompt_id: record.prompt_id.map(|id| id.0),
+                duration: record.duration(),
             },
             output,
             screen: Screen::Unavailable(if private || self.screens_private {

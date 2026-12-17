@@ -135,8 +135,9 @@ fn spawn_command(
     if let Some(token) = token {
         command.env("OSC7577_TOKEN", token);
     }
-    // Keep user locale categories intact; only supply an absent LANG.
-    if std::env::var_os("LANG").is_none() {
+    // An explicit value or removal takes precedence over the parent's locale.
+    let explicit_lang = command.get_envs().any(|(key, _)| key == "LANG");
+    if !explicit_lang && std::env::var_os("LANG").is_none() {
         command.env("LANG", "C.UTF-8");
     }
     let resources = shell
