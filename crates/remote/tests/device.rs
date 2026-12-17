@@ -312,6 +312,53 @@ async fn one_session_invitation_does_not_authorize_another_session_or_export() {
 
 #[cfg(feature = "directory")]
 #[tokio::test]
+async fn directory_feed_isolates_hosts_and_ends_revoked_views() {
+    use futures_util::StreamExt;
+    use terminal_engine_remote::device::DirectoryUpdate;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let base = tempfile::tempdir().unwrap();
+        let a = base.path().join("a");
+        let b = base.path().join("b");
+        let d = base.path().join("viewer");
+        let config = || Config { directory: true, ..host_config() };
+        let first = start(&a, config()).await;
+        let second = start(&b, config()).await;
+        let guest = start(&d, Config { directory: true, ..Default::default() }).await;
+        let left = share(&a, &d).await;
+        let right = share(&b, &d).await;
+        let viewer = app(&d, &guest, "viewer", false).await;
+        assert!(viewer.discover_sessions(&[first.id(), first.id()]).is_err());
+        let mut feed = viewer.discover_sessions(&[first.id(), second.id()]).unwrap();
+        let mut expected = std::collections::HashMap::from([
+            (first.id(), left[0]), (second.id(), right[0]),
+        ]);
+        for _ in 0..2 {
+            let DirectoryUpdate::Current(entry) = feed.next().await.unwrap() else {
+                panic!("missing initial directory");
+            };
+            let reference = entry.references().next().unwrap();
+            assert_eq!(entry.sessions, [reference.session]);
+            assert_eq!(expected.remove(&reference.owner), Some(reference.session));
+        }
+        // Forget one route between reads. The other watch must remain operational.
+        control(&d, Control::Forget { id: first.id() }).await.unwrap();
+        assert!(matches!(feed.next().await,
+            Some(DirectoryUpdate::Unavailable { host, error: Error::Denied }) if host == first.id()));
+        control(&d, Control::RevokeApp { id: viewer.id() }).await.unwrap();
+        assert!(matches!(feed.next().await,
+            Some(DirectoryUpdate::Unavailable { host, error: Error::Denied }) if host == second.id()));
+        assert!(feed.next().await.is_none());
+        drop(feed);
+        viewer.close().await;
+        guest.shutdown().await.unwrap();
+        first.shutdown().await.unwrap();
+        second.shutdown().await.unwrap();
+    }).await.expect("multi-host directory deadline");
+}
+
+#[cfg(feature = "directory")]
+#[tokio::test]
 async fn directory_requires_both_grants_and_never_substitutes_cached_authority() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let base = tempfile::tempdir().unwrap();

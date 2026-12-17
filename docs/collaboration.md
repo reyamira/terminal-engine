@@ -59,3 +59,113 @@ This prevents idle eviction from removing presence or silently losing a handed-o
 The negotiated `collaboration` capability identifies support.
 Legacy peers do not advertise it; unavailable commands fail before sending.
 Collaboration metadata is ephemeral and is not a terminal recording, durable message queue, or shared document editor.
+
+## Coordinate several sessions
+
+`collaboration::Coordinator` owns independently attached `TargetClient` handles.
+Rooms use `SessionRef` keys, including the authenticated host identity and session ID.
+Participant UUIDs remain separate from transport identities and display names.
+Two sessions on one host remain separate rooms, even when they use the same peer key.
+
+```rust,no_run
+use terminal_engine_remote::{
+    Result,
+    collaboration::Coordinator,
+    mobility::SessionRef,
+    target::TargetClient,
+};
+use tokio_util::sync::CancellationToken;
+
+async fn presence(
+    first: (SessionRef, TargetClient),
+    second: (SessionRef, TargetClient),
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut rooms = Coordinator::new(2)?;
+    for (reference, client) in [first, second] {
+        if let Err(rejected) = rooms.insert(reference, client) {
+            let mut client = rejected.client;
+            client.close().await?;
+            for (_, result) in rooms.close().await {
+                result?;
+            }
+            return Err(rejected.error);
+        }
+    }
+    while let Some((reference, result)) = rooms.watch(cancel).await {
+        match result {
+            Ok(snapshot) => {
+                println!("{reference:?}: writer {:?}", snapshot.writer);
+                // Render current participants, requests and annotations here.
+                // Handle snapshot.events once; snapshot.gap means events were lost.
+            }
+            Err(error) => {
+                eprintln!("{reference:?}: {error}");
+                break; // Let an explicit application recovery event select the next action.
+            }
+        }
+    }
+    for (_, result) in rooms.close().await {
+        result?;
+    }
+    Ok(())
+}
+```
+
+Supply attached targets through existing local, direct QUIC, or device APIs.
+Insertion does not claim control, advertise a name, or discover more sessions.
+Rejected insertion returns the target so the application can close or reuse it.
+For local targets, the application supplies the trusted owner-key mapping.
+
+The capacity limits both room count and concurrent watches, with a hard ceiling of 32.
+Each `watch` waits concurrently on all selected rooms and returns one room update.
+It cancels the other subscriptions before returning.
+Successive calls rotate room priority so a busy room cannot starve another ready room.
+An idle coordinator uses no polling timer, task, or recurring network request.
+Cancellation returns `None` and never releases a host writer lease.
+An empty coordinator also returns `None`.
+
+Use `get(reference).snapshot()` to inspect cached presence.
+A failed operation hides that room's cached presence.
+Other rooms remain available.
+`refresh(reference)` reads current state without consuming events that the next watch must deliver.
+Command responses also preserve the event cursor.
+Older snapshots cannot replace newer cached state.
+
+When a room incarnation expires, a watch reads current authorized state once.
+A changed participant UUID or room incarnation clears old events and reports `gap`.
+Reconnect never restores a name, overlay, notification, control request, or writer lease.
+The application must make each new change explicitly.
+No metadata command is retried automatically.
+
+Use `client_mut(reference)` for explicit terminal operations or platform-triggered recovery.
+This invalidates cached presence until another update or refresh succeeds.
+Local watch cancellation preserves local writer evidence.
+Network watch cancellation can leave conservative, uncertain evidence because the transport might have reconnected.
+An explicit `claim()` can acknowledge an existing lease; it cannot displace another writer.
+
+Use `command(reference, Command::RequestControl)` to request control.
+The current writer can approve with `Command::DecideControl { request, approve: true }`.
+It can also transfer control with `Command::Handoff { participant }`.
+The latter uses `TargetClient::handoff` and requires an acknowledged writer claim.
+Every operation uses the existing host grant, attachment, expiry, and lease checks.
+A participant UUID from another room cannot receive control.
+The receiving target must call `claim()` explicitly before sending input.
+Presence snapshots alone never authorize input.
+
+Call `close().await` before dropping the coordinator.
+It attempts every target close and returns each result.
+After a failed close, retain the coordinator and call `close()` again explicitly.
+`remove(reference)` returns the target without releasing its lease.
+
+## Gossip assessment
+
+[Iroh Gossip](https://docs.rs/iroh-gossip/latest/iroh_gossip/) broadcasts messages within a peer topic.
+Its topic membership and broadcast events could support advisory, non-authoritative presence hints across many peers.
+This room API instead needs authenticated attachment membership, recipient-scoped notifications, bounded replay, and one host-owned writer lease.
+Gossip does not replace these authorization and lease rules.
+It would require a separate protocol, topic admission rules, and reconciliation with host snapshots.
+
+This implementation therefore uses the existing authenticated room subscriptions.
+It adds no Gossip dependency, wire command, public discovery, or network service.
+Evaluate Gossip again only when measured fan-out costs justify another presence transport.

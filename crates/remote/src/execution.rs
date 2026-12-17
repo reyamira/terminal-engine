@@ -10,17 +10,23 @@ use std::{
     time::Duration,
 };
 
+mod artifacts;
+mod group;
 mod policy;
 mod process;
 mod service;
 mod transport;
 
+pub use artifacts::ArtifactManifest;
+pub use group::{CommandOutcome, CommandReport, Coordinator, HostPlan, HostReport, StopReason};
 pub use service::{Server, Service};
 pub use transport::Client;
 
 /// Separate from terminal access: ordinary terminal endpoints never advertise it.
 pub const ALPN: &[u8] = b"terminal-engine/execution/1";
 pub const ARTIFACT_CHUNK: usize = 64 * 1024;
+/// Maximum immutable artifact size accepted by the execution supervisor.
+pub const MAX_ARTIFACT_SIZE: u64 = 8 * 1024 * 1024;
 
 // JSON can expand each of 32 allowlisted 1024-byte values to six bytes per byte.
 // Leave room for 64-byte parameter/operation names and the command envelope.

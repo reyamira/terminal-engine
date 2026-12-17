@@ -36,6 +36,10 @@ enum Request {
         name: String,
         offset: u64,
     },
+    ArtifactManifest {
+        id: Uuid,
+        name: String,
+    },
     Environment,
     LastSequence,
 }
@@ -47,6 +51,7 @@ enum Reply {
     Result(Option<TaskResult>),
     History(Vec<Task>),
     Artifact(ArtifactRange),
+    ArtifactManifest(ArtifactManifest),
     Environment(Environment),
     LastSequence(u64),
     Error(Fault),
@@ -211,6 +216,33 @@ impl Client {
             _ => Err(invalid("unexpected execution reply")),
         }
     }
+    /// Obtain a task-bound, immutable range manifest under the current grant.
+    pub async fn artifact_manifest(
+        &self,
+        id: Uuid,
+        name: impl Into<String>,
+    ) -> Result<ArtifactManifest> {
+        let name = name.into();
+        match self
+            .call(
+                Request::ArtifactManifest {
+                    id,
+                    name: name.clone(),
+                },
+                EXCHANGE,
+            )
+            .await?
+        {
+            Reply::ArtifactManifest(manifest) => {
+                manifest.validate()?;
+                if manifest.task != id || manifest.artifact.name != name {
+                    return Err(invalid("execution artifact manifest identity mismatch"));
+                }
+                Ok(manifest)
+            }
+            _ => Err(invalid("unexpected execution reply")),
+        }
+    }
     pub async fn environment(&self) -> Result<Environment> {
         match self.call(Request::Environment, EXCHANGE).await? {
             Reply::Environment(environment) => Ok(environment),
@@ -340,11 +372,17 @@ impl Service {
             Request::Artifact { id, name, offset } => {
                 Reply::Artifact(self.artifact(peer, id, &name, offset)?)
             }
+            Request::ArtifactManifest { id, name } => {
+                Reply::ArtifactManifest(self.artifact_manifest(peer, id, &name)?)
+            }
             Request::Environment => Reply::Environment(self.environment(peer)?),
             Request::LastSequence => Reply::LastSequence(self.last_sequence(peer)?),
         })
     }
 }
+
+#[cfg(all(test, unix))]
+pub(super) mod testing;
 
 fn disconnected(error: impl std::fmt::Display) -> Error {
     Error::Disconnected(error.to_string())

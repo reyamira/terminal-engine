@@ -75,6 +75,33 @@ Keep the Tokio runtime alive until `shutdown()` completes.
 `Service::serve` borrows the endpoint; the caller must close that endpoint separately.
 Only one listener can serve a supervisor at a time.
 
+## Bounded multi-host coordination
+
+`Coordinator::new(parallel_hosts)` accepts between one and 32 concurrent hosts.
+`run` takes existing authenticated `Client` connections, one `HostPlan` per peer, one absolute Tokio deadline, and a cancellation token.
+Each plan contains explicit commands with caller-assigned UUIDs and strictly increasing sequences.
+Groups permit at most 64 hosts and 256 commands.
+Validation rejects duplicate peers, duplicate task UUIDs within a host, and unordered sequences before submission.
+Coordinate other producers and concurrent groups separately; the coordinator does not reserve remote sequences.
+
+Hosts run independently within the concurrency bound.
+Commands on each host run sequentially, including completion and result retrieval.
+A host error or unsuccessful task stops that host's remaining commands, not other hosts.
+Reports preserve input order and retain each command's UUID, sequence, result, or error.
+`NotSubmitted` means the coordinator did not attempt submission.
+`Failed` can contain an accepted task; inspect that task before taking further action.
+An `Error::Uncertain` means submission can have reached the host.
+No command is automatically resubmitted, reconnected, or assigned a replacement UUID.
+
+The same deadline covers scheduling, submission, notification-based waiting, result reads, and cancellation requests.
+Cancellation stops new submissions and requests cancellation of each active or possibly submitted task.
+`Stopped` records the stop reason, last acknowledged task, and cancellation response.
+Without an acknowledged task, submission remains uncertain.
+A cancellation error does not prove the remote process stopped.
+At the deadline, no time remains for a remote cancellation exchange.
+Dropped coordinator futures cannot perform cleanup; accepted tasks remain host-owned.
+Reconnect explicitly and inspect or cancel their original UUIDs.
+
 ## Results, artifacts, and retention
 
 Results contain status, exit code, separate stdout and stderr captures, artifact descriptors, and collection errors.
@@ -97,6 +124,35 @@ Eviction removes the result and artifact bytes together.
 Queues, worker counts, connections, streams, output capture, artifact capture, and registered principals have explicit bounds.
 History and replay protection last only for this supervisor process.
 This module does not persist tasks across host process or operating-system restart.
+
+### Resumable task artifact downloads
+
+Fetch `Client::artifact_manifest(task_id, name)` and keep the returned `ArtifactManifest`.
+It binds the task UUID and artifact descriptor to BLAKE3 hashes for each 64 KiB range.
+`download_artifact` accepts that manifest, an exclusive read/write regular file, one absolute deadline, and a cancellation token.
+It rejects append-only handles and artifacts above the host's 8 MiB ceiling.
+Empty artifacts are supported.
+
+Reconnect explicitly and call the method again with the same manifest and partial file to resume.
+It verifies existing ranges and fetches only missing or corrupt ranges.
+Every fetched range must match the descriptor, offset, length, and range hash.
+Success verifies the complete stored content, truncates trailing bytes, and syncs the destination.
+Errors and cancellation preserve the partial file; do not consume it before success.
+Keep the file exclusive throughout each call.
+Pending local file operations finish before return, even if the deadline expires.
+The method checks the current manifest and grant even when all local bytes already match.
+The host checks ownership and current artifact permission for every remote range.
+Revocation, eviction, or host restart can prevent resumption.
+The downloader never resubmits the task to recreate an artifact.
+
+### Iroh Blobs fit
+
+Session exports already support optional Iroh Blobs transport.
+Execution downloads reuse the existing BLAKE3 identity and destination-handle checks, with task-scoped authenticated range requests.
+They do not expose the session Blobs protocol or enable a service.
+Iroh Blobs could supply verified content-addressed range transport for larger task artifacts.
+It cannot replace task ownership, operation grants, retention limits, or revocation checks.
+With an 8 MiB execution ceiling, the current bounded range protocol needs no additional store or transport dependency.
 
 ## Host ownership and security limits
 

@@ -35,6 +35,14 @@ pub struct Snapshot {
     pub guests: HashMap<EndpointId, GuestGrant>,
 }
 
+/// Inbound policy only. A write grant is not a writer lease or evidence of attachment.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Sharing {
+    pub session: crate::SessionId,
+    pub devices: HashMap<EndpointId, Identity>,
+    pub guests: HashMap<EndpointId, GuestGrant>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invitation {
@@ -667,6 +675,29 @@ impl Registry {
         self.change(|state| {
             state.snapshot.guests.remove(&id).ok_or(Error::Denied)?;
             state.invalidate(id)
+        })
+    }
+
+    pub(super) fn sharing(&self, session: crate::SessionId) -> Result<Sharing> {
+        let state = self.state.lock().map_err(|_| Error::Denied)?;
+        if self.unusable.load(Ordering::Acquire) {
+            return Err(Error::Denied);
+        }
+        let snapshot = &state.snapshot;
+        Ok(Sharing {
+            session,
+            devices: snapshot
+                .devices
+                .iter()
+                .filter(|(_, device)| device.grant.allows(session))
+                .map(|(&id, device)| (id, device.clone()))
+                .collect(),
+            guests: snapshot
+                .guests
+                .iter()
+                .filter(|(_, guest)| guest.identity.grant.allows(session))
+                .map(|(&id, guest)| (id, guest.clone()))
+                .collect(),
         })
     }
 

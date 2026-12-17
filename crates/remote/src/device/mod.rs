@@ -14,6 +14,8 @@
 //! Use [`Control::RevokeApp`] to withdraw a publisher and revoke its key.
 pub mod broker;
 mod client;
+#[cfg(feature = "directory")]
+pub use client::DirectoryUpdate;
 mod guest;
 pub use guest::Guest;
 #[cfg(feature = "directory")]
@@ -100,6 +102,10 @@ pub struct Contact {
 pub enum Control {
     Status,
     Sessions,
+    /// Owner-only view of inbound grants for one currently hosted session.
+    Sharing {
+        session: SessionId,
+    },
     Hosts,
     /// Synchronize with the host. A cached entry never proves current membership.
     #[cfg(feature = "directory")]

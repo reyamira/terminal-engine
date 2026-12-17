@@ -218,6 +218,13 @@ async fn independent_guests_require_control_consent_and_revocation_closes_watche
         assert!(second.client().call(Request::Download { name: "private".into(), offset: 0 }).await.is_err());
         assert!(control(&dir, Control::ApproveGuestControl { id: first.id(), write: true }).await.is_err());
         first.request_control().await.unwrap();
+        let sharing = |session| control(&dir, Control::Sharing { session });
+        let shared: registry::Sharing = serde_json::from_value(sharing(sessions[0]).await.unwrap()).unwrap();
+        assert!(shared.guests[&first.id()].control_requested);
+        assert!(!shared.guests[&first.id()].identity.grant.access.write);
+        let other: registry::Sharing = serde_json::from_value(sharing(sessions[1]).await.unwrap()).unwrap();
+        assert!(other.guests.is_empty());
+        assert!(other.devices[&permanent_id].grant.access.write);
         assert!(first.client().call(Request::Claim).await.is_err());
         control(&dir, Control::ApproveGuestControl { id: first.id(), write: true }).await.unwrap();
         first.client().reconnect().await.unwrap();
@@ -237,6 +244,9 @@ async fn independent_guests_require_control_consent_and_revocation_closes_watche
         );
         revoke.unwrap();
         assert!(watch.is_err());
+        let shared: registry::Sharing = serde_json::from_value(sharing(sessions[0]).await.unwrap()).unwrap();
+        assert!(!shared.guests.contains_key(&first.id()));
+        assert!(shared.guests[&second.id()].identity.grant.access.write);
         let status = control(&dir, Control::Status).await.unwrap();
         assert!(status["devices"].get(first.id().to_string()).is_none());
         assert!(status["devices"].get(second.id().to_string()).is_none());

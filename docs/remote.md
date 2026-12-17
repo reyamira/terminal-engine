@@ -199,6 +199,16 @@ Both use the same writer lease, UUID namespace and receipt lookup.
 
 Run `cargo run --release -p terminal-engine-remote --example remote_perf`
 for a local QUIC echo and reconnect measurement. It does not measure WAN latency.
+Add `-- --quick` for a small workload. On Linux, `-- --quick --route-change`
+also measures a direct-path outage with a local relay, with and without an
+explicit network-change notification. It requires `unshare`, `ip` and `nft`.
+The experiment blocks UDP only inside its private network namespace.
+
+In one local run, relay selection took about six seconds in both cases.
+The connection and writer survived and the client did not replay input.
+Direct and relay paths were available together before the fault. Iroh selected
+one data path at a time. With 33 echoes per phase, p99 is the largest sample.
+One fault per mode on one machine does not establish WAN recovery times.
 
 For resumable exports in Rust, call `Client::artifact_export` on an attached
 session with history permission. Save the manifest. Call `download_artifact`
@@ -218,6 +228,27 @@ transfers per server and two per client. Each connection can request 256 MiB
 of payload, including failed attempts. Each transfer has a 120-second network
 deadline. The default `download_artifact` method remains available. Neither
 method grants file access.
+
+## Workspace exchange
+
+Use `Network::bind_workspace()` on both devices to exchange one [workspace](workspaces.md).
+This endpoint only accepts `terminal-engine/workspace/1`. It does not serve terminals,
+execute tasks or enroll devices. Use a trusted pairing channel to confirm each peer ID.
+Choose peers allowed to read the entire workspace, including session IDs and custom metadata.
+
+1. Retain the same common snapshot on both devices. For first import, agree on `Snapshot::absent(id)`.
+2. On each device, prepare `workspace::exchange::Exchange::new(peer_id, &common, &current, limits)`.
+   Get `current` from `store.export_workspace(id)`. On a new receiving device it represents absence.
+3. On the listener, call `exchange.accept(incoming)` for the chosen connection from `endpoint.accept().await`.
+   On the other device, call `exchange.connect(&endpoint, address).await`.
+4. Inspect each returned snapshot before calling `store.import_workspace(&common, &incoming, local_owner)`.
+   Keep the old baseline until both sides have accepted the same result.
+
+The peers compare the baseline digest before sending workspace contents.
+Each exchange has a 15-second deadline including authentication, but not waiting for a connection.
+A mismatch, denial or interruption cannot mutate the catalog. Transport success does not
+mean the other application accepted the changes. Resolve conflicts explicitly.
+Never put credentials in application metadata.
 
 ## Share an existing session
 

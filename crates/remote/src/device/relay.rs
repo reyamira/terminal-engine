@@ -35,6 +35,16 @@ pub struct Config {
     pub approved: BTreeSet<EndpointId>,
 }
 
+/// Offline setup results. No key material or endpoint identities are included.
+#[derive(Debug, Serialize)]
+pub struct Preflight {
+    pub enabled: bool,
+    pub http_bind: SocketAddr,
+    pub https_bind: SocketAddr,
+    pub approved_endpoints: usize,
+    pub warnings: Vec<&'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Approved {
     keys: BTreeSet<EndpointId>,
@@ -69,12 +79,33 @@ impl Config {
         if !self.enabled {
             return Err(Error::Denied);
         }
+        Server::spawn(self.server_config(directory).await?)
+            .await
+            .map_err(relay_error)
+    }
+
+    async fn server_config(&self, directory: &Path) -> Result<ServerConfig> {
+        if self.http_bind == self.https_bind && self.http_bind.port() != 0 {
+            return Err(Error::Invalid(
+                "relay HTTP and HTTPS must use different socket addresses".into(),
+            ));
+        }
         let access = Approved::new(self.approved.clone())?;
-        let cert = read_bounded(&directory.join(&self.certificate), false).await?;
-        let key = read_bounded(&directory.join(&self.private_key), true).await?;
-        let certificates =
-            rustls_pemfile::certs(&mut Cursor::new(cert)).collect::<std::io::Result<Vec<_>>>()?;
-        let private_key = rustls_pemfile::private_key(&mut Cursor::new(key))?
+        let cert = read_bounded(&directory.join(&self.certificate), false)
+            .await
+            .map_err(|err| Error::Invalid(format!("relay certificate file: {err}")))?;
+        let key = read_bounded(&directory.join(&self.private_key), true)
+            .await
+            .map_err(|err| Error::Invalid(format!("relay private key file: {err}")))?;
+        let certificates = rustls_pemfile::certs(&mut Cursor::new(cert))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|_| {
+                Error::Invalid("relay certificate file must contain PEM certificates".into())
+            })?;
+        let private_key = rustls_pemfile::private_key(&mut Cursor::new(key))
+            .map_err(|_| {
+                Error::Invalid("relay private key file must contain a PEM private key".into())
+            })?
             .ok_or_else(|| Error::Invalid("relay TLS private key is missing".into()))?;
         if certificates.is_empty() {
             return Err(Error::Invalid("relay TLS certificate is missing".into()));
@@ -84,7 +115,9 @@ impl Config {
             .map_err(relay_error)?
             .with_no_client_auth()
             .with_single_cert(certificates, private_key)
-            .map_err(relay_error)?;
+            .map_err(|err| {
+                Error::Invalid(format!("relay TLS certificate and private key: {err}"))
+            })?;
         let mut relay = RelayConfig::new(self.http_bind);
         relay.tls = Some(TlsConfig::new(
             self.https_bind,
@@ -93,16 +126,57 @@ impl Config {
         relay.access = Arc::new(access);
         let mut config = ServerConfig::default();
         config.relay = Some(relay);
-        Server::spawn(config).await.map_err(relay_error)
+        Ok(config)
     }
+}
+
+/// Checks configuration and TLS files without opening sockets or contacting services.
+/// This does not check DNS, certificate trust or expiry, or port availability.
+pub async fn preflight(path: &Path) -> Result<Preflight> {
+    let config = read_config(path).await?;
+    config
+        .server_config(path.parent().unwrap_or(Path::new(".")))
+        .await?;
+    let mut warnings = Vec::new();
+    if !config.enabled {
+        warnings.push("relay is disabled; set enabled to true before serving");
+    }
+    if config.approved.is_empty() {
+        warnings.push("approved is empty; no endpoint can use this relay");
+    }
+    if config.http_bind.ip().is_unspecified() || config.https_bind.ip().is_unspecified() {
+        warnings.push("a listener uses all interfaces; restrict exposure with firewall rules");
+    }
+    if config.http_bind.port() == 0 || config.https_bind.port() == 0 {
+        warnings.push("port 0 selects a port at startup; use fixed ports for deployed relays");
+    }
+    Ok(Preflight {
+        enabled: config.enabled,
+        http_bind: config.http_bind,
+        https_bind: config.https_bind,
+        approved_endpoints: config.approved.len(),
+        warnings,
+    })
+}
+
+async fn read_config(path: &Path) -> Result<Config> {
+    let bytes = read_bounded(path, false)
+        .await
+        .map_err(|err| Error::Invalid(format!("relay configuration file: {err}")))?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        // Serde diagnostics can include input values. Report location, not contents.
+        Error::Invalid(format!(
+            "relay configuration does not match the JSON schema at line {}, column {}; check enabled, http_bind, https_bind, certificate, private_key and approved",
+            err.line(),
+            err.column()
+        ))
+    })
 }
 
 /// Runs a standalone private relay until SIGINT, SIGTERM, or a server failure.
 /// This function never starts unless the JSON configuration opts in explicitly.
 pub async fn run(path: &Path) -> Result<()> {
-    let bytes = read_bounded(path, false).await?;
-    let config: Config = serde_json::from_slice(&bytes)
-        .map_err(|err| Error::Invalid(format!("relay configuration: {err}")))?;
+    let config = read_config(path).await?;
     let mut server = config
         .spawn(path.parent().unwrap_or(Path::new(".")))
         .await?;

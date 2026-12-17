@@ -333,6 +333,10 @@ impl Runtime {
             }
             Control::Discover => return encode(self.discovery.discovered()),
             Control::Sessions => return encode(self.server.sessions().await?),
+            Control::Sharing { session } => {
+                self.check_scope(Some(session)).await?;
+                return encode(self.registry.sharing(session)?);
+            }
             #[cfg(feature = "tailnet")]
             Control::Tailnet => {
                 return encode(self.tailnet.as_ref().ok_or(Error::Denied)?.peers().await?);

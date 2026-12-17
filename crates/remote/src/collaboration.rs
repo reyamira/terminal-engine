@@ -1,4 +1,8 @@
 //! Bounded, host-authoritative collaboration metadata. It never changes terminal contents.
+
+mod coordinator;
+pub use coordinator::{Coordinator, InsertError, MAX_ROOMS, Presence};
+
 use crate::{Access, Client, EndpointId, Error, Request, Response, Result, SessionId, Uuid};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -9,6 +13,7 @@ pub const MAX_ANNOTATIONS: usize = 64;
 pub const MAX_EVENTS: usize = 128;
 pub const MAX_TEXT: usize = 1024;
 pub const MAX_NAME: usize = 128;
+const CURSOR_MISMATCH: &str = "collaboration cursor does not belong to current session state";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
@@ -240,9 +245,7 @@ impl Room {
         if since.is_some_and(|c| {
             c.session != session || c.incarnation != self.incarnation || c.revision > self.revision
         }) {
-            return Err(Error::Invalid(
-                "collaboration cursor does not belong to current session state".into(),
-            ));
+            return Err(Error::Invalid(CURSOR_MISMATCH.into()));
         }
         let gap = since.is_some_and(|c| {
             self.events

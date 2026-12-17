@@ -80,6 +80,9 @@ pub(super) fn parse(line: &str) -> Result<Command> {
         ("outbound", None, None, None) => Command::View(View::Outbound),
         ("diagnostics", None, None, None) => Command::View(View::Diagnostics),
         ("sessions", None, None, None) => Command::View(View::Sessions),
+        ("sharing", Some(session), None, None) => Command::Run(Control::Sharing {
+            session: session_id(session)?,
+        }),
         ("discover", None, None, None) => Command::View(View::Discover),
         ("tailnet", None, None, None) => Command::View(View::Tailnet),
         ("invite", None, None, None) => Command::Guide(Guide::Invite),

@@ -55,6 +55,12 @@ output and recordings. Guest grants never enable file transfers.
 Secrets displayed on screen remain visible. Write access grants the shell's
 OS permissions. For untrusted writers, isolate the shell from service credentials.
 
+Run `sharing SESSION_UUID` in the owner panel to review the current inbound grants.
+This includes device-wide grants, grants scoped to this session and guest control requests.
+It excludes expired grants, unredeemed invitations and applications. Write access is not
+a writer lease. Use `active` to inspect connections separately. The owner control API
+returns `device::registry::Sharing` for `{"op":"sharing","session":"SESSION_UUID"}`.
+
 To join without enrollment, run `terminal-engine-device guest` and supply
 the ticket on standard input. Use a separate invitation for each observer.
 If the invitation permits control requests, enter `request-control`. The
@@ -162,6 +168,19 @@ The cursor excludes renewal timestamps. Discard expired metadata even while
 a watch is pending. Cancel the wait by dropping the future. Generated clients
 accept a timeout in milliseconds.
 
+To follow several approved machines, pass one to eight distinct host IDs to
+`DeviceClient::discover_sessions(&hosts)`. Use `futures_util::StreamExt::next`
+to receive updates as each host responds. The stream does not scan for hosts.
+
+- `Current(entry)` replaces one host's complete visible set. `entry.references()`
+  gives stable workspace references, not access rights.
+- `Expired(host)` removes that host's view before a fresh authorized lookup.
+  If you pause the stream, still discard entries at their exclusive expiry.
+- `Unavailable { host, error }` removes the view and stops that host's watch.
+  Other hosts continue. Start a new stream to retry after fixing the route or grant.
+
+Drop the stream to cancel all exchanges. The stream runs no background workers.
+
 The service transfers signed Iroh Docs records over authenticated device RPC.
 It does not expose a general Docs, Gossip or Blobs listener. Each device shares
 one private `directory.redb` cache across applications. The directory excludes
@@ -190,11 +209,32 @@ trusted LANs. Set `discovery.dns` to your DNS origin and `discovery.publisher`
 to your own pkarr URL for signed relay publication. No public lookup is required.
 Use `discover` to inspect addresses; `remember` saves a verified host.
 
-With `relay-server`, `terminal-engine-device relay relay.json` runs a separate TLS relay. Set
-`enabled` to true, `http_bind` and `https_bind` to socket addresses, and
-`certificate` and `private_key` to PEM paths. Set `approved` to an array of
-allowed endpoint IDs. Restart after editing the list. Relay permission does
-not grant terminal access.
+With `relay-server`, prepare a private TLS relay configuration in `relay.json`:
+
+```json
+{
+  "enabled": false,
+  "http_bind": "127.0.0.1:8080",
+  "https_bind": "127.0.0.1:8443",
+  "certificate": "relay.crt",
+  "private_key": "relay.key",
+  "approved": []
+}
+```
+
+PEM paths resolve relative to `relay.json`. Protect the private key and check
+the configuration without opening listeners:
+
+```sh
+chmod 600 relay.key
+terminal-engine-device relay check relay.json
+```
+
+The check does not validate DNS, certificate trust, expiry or port availability.
+Add approved endpoint IDs and set `enabled` to `true` before starting the relay
+with `terminal-engine-device relay serve relay.json`. Restart after changing the list.
+This example binds only to loopback. For remote clients, select reachable interfaces,
+apply firewall rules and use a trusted certificate. Relay admission does not grant terminal access.
 
 For Tailscale or Headscale, build the host with `tailnet`. Opt in with `tailnet.enabled` and the absolute
 `tailnet.socket` path to the trusted Tailscale LocalAPI. Use `tailnet` in

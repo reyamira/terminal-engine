@@ -385,6 +385,33 @@ impl Service {
         })
     }
 
+    pub fn artifact_manifest(
+        &self,
+        peer: EndpointId,
+        id: Uuid,
+        name: &str,
+    ) -> Result<ArtifactManifest> {
+        self.authorized(peer)?;
+        let state = self.shared.state.lock().unwrap();
+        if !state.principal(peer)?.grant.as_ref().unwrap().artifacts {
+            return Err(Error::Denied);
+        }
+        let entry = state.entry(peer, id)?;
+        let (artifact, bytes) = entry
+            .artifacts
+            .iter()
+            .find(|(artifact, _)| artifact.name == name)
+            .ok_or_else(|| invalid("artifact is unavailable"))?;
+        Ok(ArtifactManifest {
+            task: id,
+            artifact: artifact.clone(),
+            chunks: bytes
+                .chunks(ARTIFACT_CHUNK)
+                .map(crate::artifact::digest)
+                .collect(),
+        })
+    }
+
     pub fn artifact(
         &self,
         peer: EndpointId,

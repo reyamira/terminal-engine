@@ -90,10 +90,7 @@ impl Storage {
     pub(super) fn save(&self, catalog: &Catalog, limit: u64) -> Result<Option<std::io::Error>> {
         let mut temporary = tempfile::NamedTempFile::new_in(&self.path)?;
         {
-            let mut writer = Bounded {
-                writer: &mut temporary,
-                remaining: limit,
-            };
+            let mut writer = Bounded::new(&mut temporary, limit);
             serde_json::to_writer(&mut writer, catalog).map_err(invalid)?;
         }
         temporary.as_file().sync_all()?;
@@ -114,9 +111,18 @@ fn private(file: &File) -> Result<()> {
     Ok(())
 }
 
-struct Bounded<W> {
+pub(super) struct Bounded<W> {
     writer: W,
     remaining: u64,
+}
+
+impl<W> Bounded<W> {
+    pub(super) fn new(writer: W, limit: u64) -> Self {
+        Self {
+            writer,
+            remaining: limit,
+        }
+    }
 }
 
 impl<W: Write> Write for Bounded<W> {

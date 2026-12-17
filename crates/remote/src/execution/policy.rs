@@ -13,7 +13,7 @@ impl Policy {
             || !(1..=64).contains(&l.connections)
             || !(1..=32).contains(&l.streams_per_connection)
             || !(1..=1024 * 1024).contains(&l.output_bytes)
-            || l.artifact_bytes > 8 * 1024 * 1024
+            || l.artifact_bytes as u64 > MAX_ARTIFACT_SIZE
             || l.history_bytes < 2 * l.output_bytes + l.artifact_bytes
             || l.history_bytes > 256 * 1024 * 1024
             || self.operations.len() > 128

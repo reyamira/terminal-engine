@@ -139,6 +139,23 @@ impl TargetClient {
         self.collaboration_response(response)
     }
 
+    /// Wait on an independent room subscription. Dropping it never releases control.
+    /// Local cancellation preserves lease evidence. Network cancellation remains
+    /// conservative because the transport might have reconnected during the wait.
+    pub async fn watch_collaboration(
+        &mut self,
+        since: Option<crate::collaboration::Cursor>,
+    ) -> Result<crate::collaboration::Snapshot> {
+        let request = Request::CollaborationWatch { since };
+        let response = if self.target.kind() == TargetKind::Local {
+            self.check_open()?;
+            self.target.call(self.session, request).await?
+        } else {
+            self.read_request(request).await?
+        };
+        self.collaboration_response(response)
+    }
+
     /// Change collaboration metadata. Any acquired writer authority still needs
     /// an explicit `claim` acknowledgement before this handle can send input.
     pub async fn collaborate(

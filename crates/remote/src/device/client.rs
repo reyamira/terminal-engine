@@ -1,3 +1,8 @@
+#[cfg(feature = "directory")]
+mod feed;
+#[cfg(feature = "directory")]
+pub use feed::DirectoryUpdate;
+
 use std::collections::HashMap;
 
 use super::{Control, DeviceClient};
@@ -152,15 +157,17 @@ impl DeviceClient {
         &self,
         previous: &super::DirectoryEntry,
     ) -> Result<super::DirectoryEntry> {
-        let host = previous.host;
-        self.directory_request(
-            host,
-            Control::WatchDirectory {
-                host,
-                since: previous.cursor(),
-            },
-        )
-        .await
+        self.watch_after(previous.host, previous.cursor()).await
+    }
+
+    #[cfg(feature = "directory")]
+    async fn watch_after(
+        &self,
+        host: EndpointId,
+        since: [u8; 32],
+    ) -> Result<super::DirectoryEntry> {
+        self.directory_request(host, Control::WatchDirectory { host, since })
+            .await
     }
 
     #[cfg(feature = "directory")]

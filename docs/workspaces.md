@@ -84,6 +84,83 @@ Call `close` before dropping the batch.
 A failed close retains the client and error for another close attempt.
 Dropping a batch does not perform network requests.
 
+## Explicit offline replication
+
+`Store::export_workspace(id)` exports one stable ID, not the whole catalog.
+The snapshot contains its name, lifecycle, metadata, and stable member references.
+The format has no fields for member relationships, structured routes, credentials, or grants.
+Metadata remains application data; remove secrets before exporting it.
+An absent snapshot explicitly represents deletion of that ID.
+An absent unrelated workspace never changes another workspace.
+
+Use `Snapshot::to_bytes(limits)` and `Snapshot::from_bytes(bytes, limits)` for offline exchange.
+Exports and decoded snapshots use stable member ordering and sorted metadata keys.
+Their encoded bytes are deterministic.
+The decoder checks the byte budget before parsing and rejects unknown fields and unsupported versions.
+Snapshots are untrusted application data, not signatures or permission grants.
+Authenticate the source and approve the workspace before importing it.
+For an opt-in authenticated network exchange, see [Remote connectivity](remote.md).
+
+```rust,no_run
+# fn example(local: &mut terminal_engine_remote::workspace::Store, remote: &terminal_engine_remote::workspace::Store, id: terminal_engine_remote::workspace::WorkspaceId, local_owner: terminal_engine_remote::EndpointId) -> terminal_engine_remote::Result<()> {
+use terminal_engine_remote::workspace::{Limits, Reconcile, Snapshot};
+
+// Both applications explicitly agree that this ID has no shared baseline yet.
+let common = Snapshot::absent(id);
+let bytes = remote.export_workspace(id)?.to_bytes(Limits::default())?;
+let incoming = Snapshot::from_bytes(&bytes, Limits::default())?;
+match local.import_workspace(&common, &incoming, local_owner)? {
+    Reconcile::Applied | Reconcile::Unchanged => {
+        let accepted = local.export_workspace(id)?;
+        // Exchange and accept the same result before advancing either baseline.
+        let _ = accepted;
+    }
+    Reconcile::Conflicts(fields) => eprintln!("resolve workspace conflicts: {fields:?}"),
+}
+# Ok(()) }
+```
+
+Retain the exact common snapshot until both applications accept the same resulting snapshot.
+For later exchanges, supply that snapshot instead of `Snapshot::absent`.
+The store does not infer shared history from catalog revisions, timestamps, or arrival order.
+The caller must supply a real common baseline; this API cannot prove its history.
+Do not replace the baseline with the latest incoming snapshot before reconciliation.
+
+Import performs a three-way comparison between the common, current local, and incoming snapshots.
+It merges independent name, lifecycle, metadata-key, membership, and member-metadata changes.
+It detects divergent values and deletion-versus-edit conflicts.
+Metadata keys and member references absent from an edited snapshot represent removals relative to the baseline.
+Workspace deletion uses an explicit absent snapshot with the same stable ID.
+A stale snapshot equal to the common baseline does not overwrite local edits or resurrect a local deletion.
+Repeating an accepted import makes no new revision.
+
+`Reconcile::Conflicts` reports affected fields and changes nothing, including independent fields.
+Resolve conflicts with explicit store operations and exchange the resolution against the retained common baseline.
+Before writing, import validates the complete resulting catalog against existing storage limits and name uniqueness.
+A rejected import preserves unrelated workspaces, local state, and the revision.
+The existing `Error::Uncertain` rule still applies after a visible replacement.
+Inspect and export current state before any explicit retry.
+
+Supply the trusted local owner key to rebase imported relationships.
+Members owned by that key become `Local`; other members become `Remote`.
+An existing local `Published` relationship remains published.
+The import cannot create a publication or grant access.
+It starts no service, listener, retry task, or polling loop.
+
+### Iroh Docs fit
+
+The existing optional `iroh-docs` 0.101 dependency supports signed namespace entries and efficient replica synchronization.
+Its entries identify content hashes; the content itself requires a separate transfer.
+Its live protocol also uses Blobs and Gossip.
+See the [Iroh Docs API](https://docs.rs/iroh-docs/0.101.0/iroh_docs/).
+
+The device directory already uses signed Docs records for bounded, authenticated session discovery.
+That format describes short-lived, single-host directory data, not shared workspace history.
+Docs does not define this catalog's per-field three-way conflicts, explicit common snapshot, relationship rebasing, or atomic catalog validation.
+Using its live replica protocol would add service and capability management beyond this explicit offline exchange.
+This implementation therefore reuses the existing workspace store without enabling Docs, Gossip, or Blobs services.
+An application can later carry these snapshots through an approved transport without changing their reconciliation rules.
+
 ## Resource limits
 
 Catalog limits bound workspace count, total membership, per-workspace membership, metadata bytes, and serialized file bytes.

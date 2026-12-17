@@ -11,7 +11,7 @@ use terminal_engine_remote::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "terminal-engine-device init DIR | serve DIR [CONFIG.json] | panel DIR | control DIR\n  app-key KEY | app CONTROL.json KEY | backup DIR BACKUP | rotate DIR BACKUP | recover DIR BACKUP\n  guest [RELAYS.json] (first stdin line: share ticket; then screen, watch, request-control, reconnect, claim, release, or Request JSON)\n  relay CONFIG.json (requires --features relay-server)\ncontrol and app read one JSON command per line on stdin";
+const USAGE: &str = "terminal-engine-device init DIR | serve DIR [CONFIG.json] | panel DIR | control DIR\n  app-key KEY | app CONTROL.json KEY | backup DIR BACKUP | rotate DIR BACKUP | recover DIR BACKUP\n  guest [RELAYS.json] (first stdin line: share ticket; then screen, watch, request-control, reconnect, claim, release, or Request JSON)\n  relay check CONFIG.json | relay serve CONFIG.json (requires --features relay-server)\ncontrol and app read one JSON command per line on stdin";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -40,7 +40,12 @@ async fn main() -> Result<()> {
         }
         ["panel", dir] => device::panel::run(Path::new(dir)).await?,
         #[cfg(feature = "relay-server")]
-        ["relay", path] => device::relay::run(Path::new(path)).await?,
+        ["relay", "check", path] => {
+            let report = device::relay::preflight(Path::new(path)).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        #[cfg(feature = "relay-server")]
+        ["relay", "serve", path] | ["relay", path] => device::relay::run(Path::new(path)).await?,
         ["app", address, key] => commands(Path::new(address), Path::new(key)).await?,
         ["guest"] => guest(Vec::new()).await?,
         ["guest", relays] => guest(serde_json::from_slice(&fs::read(relays)?)?).await?,

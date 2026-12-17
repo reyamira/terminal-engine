@@ -2,9 +2,12 @@
 //! Opening, recovering, archiving, or deleting a workspace never starts or stops a PTY.
 
 mod attachment;
+pub mod exchange;
+mod replication;
 mod storage;
 
 pub use attachment::{Attachment, Batch, BatchLimits, Discovery};
+pub use replication::{Conflict, Reconcile, Snapshot};
 
 use crate::{Error, Result, Uuid, mobility::SessionRef};
 use serde::{Deserialize, Serialize};
@@ -322,39 +325,57 @@ fn validate(catalog: &Catalog, limits: Limits) -> Result<()> {
         if !ids.insert(workspace.id) || !names.insert(workspace.name.as_str()) {
             return Err(invalid("workspace identity and name must be unique"));
         }
-        if workspace.name.trim() != workspace.name
-            || workspace.name.is_empty()
-            || workspace.name.len() > 256
-            || workspace.name.chars().any(char::is_control)
-        {
-            return Err(invalid(
-                "name must contain 1 to 256 bytes without controls or edge whitespace",
-            ));
-        }
-        if workspace.members.len() > limits.max_members_per_workspace {
-            return Err(invalid("workspace member budget exceeded"));
-        }
         total = total
-            .checked_add(workspace.members.len())
+            .checked_add(validate_contents(
+                &workspace.name,
+                &workspace.metadata,
+                workspace
+                    .members
+                    .iter()
+                    .map(|member| (member.reference, &member.metadata)),
+                limits,
+            )?)
             .ok_or_else(|| invalid("member budget exceeded"))?;
         if total > limits.max_members {
             return Err(invalid("catalog member budget exceeded"));
         }
-        let mut references = HashSet::new();
-        let mut text = metadata_bytes(&workspace.metadata)?;
-        for member in &workspace.members {
-            if !references.insert(member.reference) {
-                return Err(invalid("duplicate session reference"));
-            }
-            text = text
-                .checked_add(metadata_bytes(&member.metadata)?)
-                .ok_or_else(|| invalid("metadata budget exceeded"))?;
-        }
-        if text > limits.max_metadata_bytes_per_workspace {
-            return Err(invalid("metadata budget exceeded"));
-        }
     }
     Ok(())
+}
+
+fn validate_contents<'a>(
+    name: &str,
+    metadata: &BTreeMap<String, String>,
+    members: impl ExactSizeIterator<Item = (SessionRef, &'a BTreeMap<String, String>)>,
+    limits: Limits,
+) -> Result<usize> {
+    if name.trim() != name
+        || name.is_empty()
+        || name.len() > 256
+        || name.chars().any(char::is_control)
+    {
+        return Err(invalid(
+            "name must contain 1 to 256 bytes without controls or edge whitespace",
+        ));
+    }
+    let count = members.len();
+    if count > limits.max_members_per_workspace || count > limits.max_members {
+        return Err(invalid("workspace member budget exceeded"));
+    }
+    let mut references = HashSet::new();
+    let mut text = metadata_bytes(metadata)?;
+    for (reference, metadata) in members {
+        if !references.insert(reference) {
+            return Err(invalid("duplicate session reference"));
+        }
+        text = text
+            .checked_add(metadata_bytes(metadata)?)
+            .ok_or_else(|| invalid("metadata budget exceeded"))?;
+    }
+    if text > limits.max_metadata_bytes_per_workspace {
+        return Err(invalid("metadata budget exceeded"));
+    }
+    Ok(count)
 }
 
 fn metadata_bytes(metadata: &BTreeMap<String, String>) -> Result<usize> {

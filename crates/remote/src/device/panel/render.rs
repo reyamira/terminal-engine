@@ -85,6 +85,7 @@ impl Ui {
         self.line("  status / refresh        Local identity and authorization summary")?;
         self.line("  address                 Local endpoint address JSON for a trusted peer")?;
         self.line("  sessions                Local terminal session UUIDs")?;
+        self.line("  sharing SESSION_UUID    Current device and guest grants for one session")?;
         self.line("  devices / apps          Approved identities, scopes, and expiry")?;
         self.line("  pending                 Requests that need approval")?;
         self.line("  guests                  Temporary guests, permissions, and control requests")?;

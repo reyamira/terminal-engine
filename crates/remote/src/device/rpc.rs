@@ -250,6 +250,7 @@ impl DeviceClient {
             Control::Remote { request, .. } => request.is_safe_read(),
             Control::Status
             | Control::Sessions
+            | Control::Sharing { .. }
             | Control::Hosts
             | Control::Discover
             | Control::Tailnet => true,
