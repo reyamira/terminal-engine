@@ -32,6 +32,10 @@ pub(crate) enum Open {
         attachment: Uuid,
         since: Option<crate::SemanticCursor>,
     },
+    CollaborationWatch {
+        attachment: Uuid,
+        since: Option<crate::collaboration::Cursor>,
+    },
 }
 
 impl Runtime {
@@ -193,6 +197,15 @@ async fn handle(
         .await
         .map_err(|_| Error::Busy)??;
     match opening {
+        Open::CollaborationWatch { attachment, since } => {
+            let result = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                _ = network::receive::<()>(&mut wire) => return Ok(()),
+                result = host.call(attachment, device, Access::READ_ONLY, Request::CollaborationWatch { since }) => result,
+            };
+            server::reply(&mut wire, result).await
+        }
         Open::SemanticWatch { attachment, since } => {
             let result = tokio::select! {
                 biased;

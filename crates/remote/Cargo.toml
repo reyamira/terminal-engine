@@ -60,7 +60,7 @@ http-body-util = { version = "0.1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 time = { version = "0.3", features = ["parsing"], optional = true }
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "net", "signal"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "net", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 futures-util = { version = "0.3", features = ["sink"] }
 bytes = "1"
@@ -72,7 +72,7 @@ blake3 = "1.8"
 lru = { version = "0.19", default-features = false }
 thiserror = "2"
 tempfile = "3"
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [dev-dependencies]
 iroh-relay = { version = "1.7", default-features = false, features = ["server", "tls-ring"] }

@@ -10,8 +10,9 @@
 //! temporary formatter buffers are bounded by `max_output_bytes`. Allocator
 //! overhead and caller-owned exports are additional.
 //! Disabling capture affects future entries; [`Document::clear`] removes old data.
-//! Memory erasure is not guaranteed. JSON exports include sensitive snapshots.
+//! Memory erasure is not guaranteed. Full exports include sensitive snapshots.
 //!
+//! [`Query`] provides structured filters; [`Document::export_json`] redacts by default.
 //! ```
 //! use terminal_engine::{Session, SessionOptions};
 //! use terminal_engine::document::Options;
@@ -29,8 +30,21 @@
 #[cfg(feature = "history-store")]
 mod archive;
 mod capture;
+mod comparison;
+mod export;
+mod query;
+mod subscription;
 #[cfg(feature = "history-store")]
-pub use archive::{Archive, ArchiveLimits, ArchivedCommand};
+pub use archive::{
+    Archive, ArchiveCursor, ArchiveLimits, ArchivePage, ArchiveQuery, ArchivedCommand,
+};
+pub use comparison::{Comparison, OutputComparison};
+pub use export::ExportPrivacy;
+pub use query::{
+    Availability, ExitFilter, HistoryMatch, Navigation, Order, Page, PageCursor, Query,
+    search_history,
+};
+pub use subscription::{Changes, Subscription};
 mod session;
 #[cfg(test)]
 mod tests;
@@ -177,6 +191,7 @@ pub struct Document {
     capture: bool,
     pending_screen: Option<Reference>,
     gaps: Gaps,
+    notifications: std::sync::OnceLock<std::sync::Arc<subscription::Notifications>>,
     // Highest command ID already active at opt-in, including suspended ancestors.
     initial_command: Option<u64>,
     private_through: Option<u64>,
@@ -202,6 +217,7 @@ impl Document {
                 started_mid_command: initial_command.is_some(),
                 ..Gaps::default()
             },
+            notifications: Default::default(),
             initial_command,
             private_through: None,
             screens_private: false,
@@ -309,6 +325,7 @@ impl Document {
         }
         self.commands.shrink_to_fit();
         self.pending_screen = None;
+        self.notify();
     }
 
     pub(crate) fn started_before_capture(&self, command_id: u64) -> bool {
@@ -403,10 +420,12 @@ impl Document {
             && self.options.capture_screens
             && boundary == Boundary::Completed)
             .then_some(reference);
+        self.notify();
     }
 
     pub(crate) fn reset(&mut self) {
         self.gaps.resets = self.gaps.resets.saturating_add(1);
+        self.notify();
     }
 
     fn evict(&mut self) {

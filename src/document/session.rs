@@ -109,6 +109,7 @@ impl Session {
                 document.private_through = Some(id);
             }
             document.capture = capture;
+            document.notify();
         }
         if !capture {
             effects.output_marks.clear_document_output();

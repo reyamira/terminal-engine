@@ -92,6 +92,22 @@ class LocalContracts(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         output = session.resolve_document(hits[0].reference)
         self.assertEqual(output.encode()[hits[0].start:hits[0].end], "é".encode())
+        query = te.DocumentQuery(
+            literal=None, exit=te.DocumentExitFilter.ANY(), boundary=None,
+            availability=te.DocumentAvailability.ANY, after=None, before=None,
+            order=te.DocumentOrder.OLDEST_FIRST,
+        )
+        page = session.document_page(query, None, 1)
+        self.assertEqual(page.commands[0].reference.sequence, hits[0].reference.sequence)
+        self.assertIsInstance(page.commands[0].output, te.DocumentOutput.AVAILABLE)
+        self.assertIn("public-é", page.commands[0].output.text)
+        safe_export = json.loads(session.export_document(query, False, False, 8192))
+        self.assertEqual(safe_export["commands"][0]["output"]["value"], "privacy")
+        self.assertNotIn("public-é", json.dumps(safe_export, ensure_ascii=False))
+        disclosed = json.loads(session.export_document(query, True, False, 8192))
+        self.assertIn("public-é", disclosed["commands"][0]["output"]["value"])
+        with self.assertRaises(te.BindingError):
+            session.export_document(query, True, False, 1)
         session.set_document_capture(False)
         session.send(b"second\r", None)
         session.wait_text("done", 3000).result()
@@ -101,9 +117,11 @@ class LocalContracts(unittest.TestCase):
         self.assertTrue(any(command.failed for command in session.command_history()))
         session.stop_document()
         self.assertEqual(session.resolve_document(hits[0].reference), output)
+        self.assertEqual(session.document_page(query, None, 1).commands[0].output.text, output)
         session.clear_document()
         self.assertIsNone(session.document_json())
         self.assertIsNone(session.resolve_document(hits[0].reference))
+        self.assertIsNone(session.document_page(query, None, 1))
 
     def test_controller_ownership_ime_and_paste_review(self):
         session = self.spawn(

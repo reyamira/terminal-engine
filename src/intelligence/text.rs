@@ -21,14 +21,7 @@ pub fn display_text(bytes: &[u8]) -> String {
     let decoded = String::from_utf8_lossy(bytes);
     let mut text = String::with_capacity(decoded.len().min(DISPLAY_BYTES));
     for character in decoded.chars() {
-        if character.is_control()
-            || matches!(character,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' |
-            '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' |
-            '\u{2028}'..='\u{202f}' | '\u{2060}'..='\u{206f}' | '\u{3164}' |
-            '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' |
-            '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
-        {
+        if !display_character(character) {
             continue;
         }
         if text.len() + character.len_utf8() > DISPLAY_BYTES {
@@ -37,4 +30,18 @@ pub fn display_text(bytes: &[u8]) -> String {
         text.push(character);
     }
     text
+}
+
+pub(super) fn is_display_text(value: &str) -> bool {
+    value.len() <= DISPLAY_BYTES && value.chars().all(display_character)
+}
+
+fn display_character(character: char) -> bool {
+    !character.is_control()
+        && !matches!(character,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' |
+            '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' |
+            '\u{2028}'..='\u{202f}' | '\u{2060}'..='\u{206f}' | '\u{3164}' |
+            '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' |
+            '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }

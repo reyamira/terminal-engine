@@ -40,6 +40,42 @@ pub struct Watch {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SemanticCursor {
+    pub session: String,
+    pub revision: u64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticWatch {
+    /// Omit for current host evidence and a snapshot. Otherwise resume this exact session.
+    #[serde(default)]
+    pub since: Option<SemanticCursor>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticSnapshot {
+    pub intelligence: terminal_engine::TerminalIntelligence,
+    pub active_command_id: Option<u64>,
+    pub commands: Vec<terminal_engine::SemanticCommand>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticUpdate {
+    pub cursor: SemanticCursor,
+    pub timeline: terminal_engine::SemanticTimelineBatch,
+    pub snapshot: Option<SemanticSnapshot>,
+}
+
+/// The shared remote response envelope, not a local replica observation.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticResult {
+    pub semantic_update: SemanticUpdate,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Send {
     /// Caller-generated UUID. Reuse only to query or deduplicate this exact input.
     pub id: String,
@@ -126,6 +162,12 @@ pub trait Remote {
     /// Read a persisted checkpoint. Requires explicit checkpoint and remote history permission.
     #[operation(exposures = exposures)]
     fn checkpoint(request: Empty) -> Result<Value, Failure>;
+    /// Read current host semantic evidence and a snapshot. Requires history permission.
+    #[operation(exposures = exposures)]
+    fn semantic_snapshot(request: Empty) -> Result<SemanticResult, Failure>;
+    /// Wait for one bounded semantic page. Gaps require resynchronization, not inferred transitions.
+    #[operation(exposures = exposures)]
+    fn semantic_watch(request: SemanticWatch) -> Result<SemanticResult, Failure>;
 }
 
 impl RemoteContract {

@@ -23,6 +23,9 @@ impl<S: HostedSessions> HostOwner<S> {
         for control in controls {
             if let Some(attached) = self.connections.remove(&control.connection) {
                 let _ = self.attachments.disconnect(&attached.handle);
+                if let Some(room) = self.collaboration.get_mut(&attached.handle.session_id()) {
+                    room.leave(control.connection);
+                }
                 self.notify(attached.handle.session_id());
             }
             let _ = control.reply.send(());
@@ -74,6 +77,20 @@ impl<S: HostedSessions> HostOwner<S> {
     pub(super) fn dispatch(&mut self, call: &mut Call) -> Result<Reply> {
         let connection = call.connection;
         let request = match &mut call.request {
+            HostRequest::RevokeControl(session) => {
+                self.attachments.revoke_writer(*session).map_err(remote)?;
+                for attached in self
+                    .connections
+                    .values_mut()
+                    .filter(|a| a.handle.session_id() == *session)
+                {
+                    attached.writer = None;
+                }
+                if let Some(room) = self.collaboration.get_mut(session) {
+                    room.set_writer(None);
+                }
+                return Ok(Reply::Response(Response::Ok));
+            }
             HostRequest::Writer(session) => {
                 if self.attachments.state(*session).is_none() {
                     return Err(invalid("unknown shared session"));
@@ -117,12 +134,27 @@ impl<S: HostedSessions> HostOwner<S> {
                 if self
                     .connections
                     .get(&connection)
+                    .is_none_or(|a| a.handle.session_id() != *session)
+                    && self.collaboration.get(session).is_some_and(|r| {
+                        r.participants.len() >= crate::collaboration::MAX_PARTICIPANTS
+                    })
+                {
+                    return Err(Error::Busy);
+                }
+                if self
+                    .connections
+                    .get(&connection)
                     .is_none_or(|attached| attached.handle.session_id() != *session)
                 {
                     if let Some(previous) = self.connections.remove(&connection) {
                         self.attachments
                             .disconnect(&previous.handle)
                             .map_err(remote)?;
+                        if let Some(room) =
+                            self.collaboration.get_mut(&previous.handle.session_id())
+                        {
+                            room.leave(connection);
+                        }
                         self.notify(previous.handle.session_id());
                     }
                     let handle = self.attachments.attach(*session).map_err(remote)?;
@@ -133,6 +165,11 @@ impl<S: HostedSessions> HostOwner<S> {
                             writer: None,
                         },
                     );
+                    self.collaboration.entry(*session).or_default().join(
+                        connection,
+                        call.peer,
+                        call.access,
+                    )?;
                 }
                 return Ok(Reply::Response(Response::Attached(*session)));
             }
@@ -148,6 +185,10 @@ impl<S: HostedSessions> HostOwner<S> {
             Request::Claim => {
                 let lease = self.attachments.claim_writer(&handle).map_err(remote)?;
                 self.connections.get_mut(&connection).unwrap().writer = Some(lease);
+                self.collaboration
+                    .get_mut(&session)
+                    .unwrap()
+                    .set_writer(Some(connection));
                 Response::Ok
             }
             Request::Release => {
@@ -155,7 +196,33 @@ impl<S: HostedSessions> HostOwner<S> {
                     self.attachments.release_writer(&writer).map_err(remote)?;
                     self.connections.get_mut(&connection).unwrap().writer = None;
                 }
+                self.collaboration.get_mut(&session).unwrap().set_writer(
+                    self.connections.iter().find_map(|(id, a)| {
+                        (a.handle.session_id() == session && a.writer.is_some()).then_some(*id)
+                    }),
+                );
                 Response::Ok
+            }
+            Request::Collaboration => Response::Collaboration(
+                self.collaboration[&session].snapshot(session, connection, None)?,
+            ),
+            Request::CollaborationWatch { since } => {
+                if call.expected.is_some_and(|expected| expected != handle) {
+                    return Err(invalid("attachment changed during collaboration watch"));
+                }
+                let room = &self.collaboration[&session];
+                let changed = room.changed.subscribe();
+                let snapshot = room.snapshot(session, connection, *since)?;
+                if since.is_some_and(|cursor| cursor == snapshot.cursor) {
+                    return Ok(Reply::Pending(handle, changed));
+                }
+                Response::Collaboration(snapshot)
+            }
+            Request::Collaborate(command) => {
+                self.collaborate(connection, call.access, session, command)?;
+                Response::Collaboration(
+                    self.collaboration[&session].snapshot(session, connection, None)?,
+                )
             }
             Request::Sync { since } | Request::View { since } => {
                 Response::Update(if visible_only {

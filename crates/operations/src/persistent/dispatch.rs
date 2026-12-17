@@ -126,6 +126,8 @@ impl ConnectionHandler<'_> {
             TerminalRequest::DocumentClear { request } => &mut request.session_id,
             TerminalRequest::DocumentHistory { request } => &mut request.session_id,
             TerminalRequest::DocumentSearch { request } => &mut request.session_id,
+            TerminalRequest::DocumentPage { request } => &mut request.session_id,
+            TerminalRequest::DocumentExport { request } => &mut request.session_id,
             TerminalRequest::Spawn { .. } | TerminalRequest::Delivery { .. } => unreachable!(),
         };
         let session_id = id.to_string();
@@ -184,9 +186,11 @@ impl ConnectionHandler<'_> {
 }
 
 macro_rules! forward_terminal {
-    ($method:ident, $type:ty, $variant:ident) => {
-        async fn $method(&mut self, request: $type) -> Result<JsonValue> {
-            self.terminal(TerminalRequest::$variant { request }).await
+    ($method:ident, $type:ty, $variant:ident => $result:ty) => {
+        async fn $method(&mut self, request: $type) -> Result<contract::Payload<$result>> {
+            self.terminal(TerminalRequest::$variant { request })
+                .await
+                .map(Into::into)
         }
     };
 }
@@ -323,19 +327,21 @@ impl SocketAsync for ConnectionHandler<'_> {
         state.sync(&attached.handle, cursor).map(Into::into)
     }
 
-    forward_terminal!(spawn, terminal::Spawn, Spawn);
-    forward_terminal!(observe, terminal::Observe, Observe);
-    forward_terminal!(diagnostics, terminal::Observe, Diagnostics);
-    forward_terminal!(capture, crate::capture::CaptureRequest, Capture);
-    forward_terminal!(send, terminal::Send, Send);
-    forward_terminal!(delivery, terminal::Delivery, Delivery);
-    forward_terminal!(wait, terminal::Wait, Wait);
-    forward_terminal!(interact, terminal::Interact, Interact);
-    forward_terminal!(resize, terminal::Resize, Resize);
-    forward_terminal!(terminate, terminal::Terminate, Terminate);
-    forward_terminal!(document_start, crate::document::Start, DocumentStart);
-    forward_terminal!(document_stop, terminal::Observe, DocumentStop);
-    forward_terminal!(document_clear, terminal::Observe, DocumentClear);
-    forward_terminal!(document_history, crate::document::History, DocumentHistory);
-    forward_terminal!(document_search, crate::document::Search, DocumentSearch);
+    forward_terminal!(spawn, terminal::Spawn, Spawn => terminal::Snapshot);
+    forward_terminal!(observe, terminal::Observe, Observe => terminal::Snapshot);
+    forward_terminal!(diagnostics, terminal::Observe, Diagnostics => terminal_engine::SessionDiagnostics);
+    forward_terminal!(capture, crate::capture::CaptureRequest, Capture => crate::capture::Captured);
+    forward_terminal!(send, terminal::Send, Send => terminal::Sent);
+    forward_terminal!(delivery, terminal::Delivery, Delivery => terminal_engine::InputDelivery);
+    forward_terminal!(wait, terminal::Wait, Wait => terminal::Snapshot);
+    forward_terminal!(interact, terminal::Interact, Interact => terminal::Interaction);
+    forward_terminal!(resize, terminal::Resize, Resize => terminal::Snapshot);
+    forward_terminal!(terminate, terminal::Terminate, Terminate => terminal::Terminated);
+    forward_terminal!(document_start, crate::document::Start, DocumentStart => crate::document::CaptureState);
+    forward_terminal!(document_stop, terminal::Observe, DocumentStop => crate::document::CaptureState);
+    forward_terminal!(document_clear, terminal::Observe, DocumentClear => crate::document::Cleared);
+    forward_terminal!(document_history, crate::document::History, DocumentHistory => crate::document::HistoryResult);
+    forward_terminal!(document_search, crate::document::Search, DocumentSearch => crate::document::SearchResult);
+    forward_terminal!(document_page, crate::document::PageRequest, DocumentPage => crate::document::PageResult);
+    forward_terminal!(document_export, crate::document::ExportRequest, DocumentExport => crate::document::ExportResult);
 }

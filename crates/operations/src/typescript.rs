@@ -111,5 +111,14 @@ fn json_lines(source: &mut String) {
 export function terminalCall<T extends TerminalTool>(tool: T, args: TerminalArguments<T>) {
   return { tool, arguments: args, contract: terminalContract };
 }
+export type TerminalFailure = { code: string; message: string };
+export type TerminalResponse<T extends TerminalTool> =
+  | { ok: true; result: TerminalResult<T> }
+  | { ok: false; error: TerminalFailure };
+/** Decode the transport JSON with a lossless codec before calling this helper. */
+export function terminalUnwrap<T extends TerminalTool>(response: TerminalResponse<T>): TerminalResult<T> {
+  if (!response.ok) throw Object.assign(new Error(response.error.message), { code: response.error.code });
+  return response.result;
+}
 "#);
 }

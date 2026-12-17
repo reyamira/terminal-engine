@@ -15,6 +15,12 @@ use serde_json::json;
 use std::{io::Write, time::Duration};
 
 impl Recording {
+    /// Visible initial viewport only; no hidden history, images, or continuation.
+    pub(crate) fn initial_ansi(&self) -> Result<String> {
+        self.validate()?;
+        initial_ansi(self.checkpoints[0].snapshot(), self.initial_viewport_row)
+    }
+
     /// Export asciicast v2 without input or hidden native state.
     /// Only the initial visible viewport is emitted as ANSI at time zero.
     /// A scrolled viewport is a static view with its cursor hidden; subsequent output
@@ -38,9 +44,8 @@ impl Recording {
         writer: &mut impl Write,
         options: AsciicastExportOptions,
     ) -> Result<()> {
-        self.validate()?;
+        let bootstrap = self.initial_ansi()?;
         let initial_snapshot = self.checkpoints[0].snapshot();
-        let bootstrap = initial_ansi(initial_snapshot, self.initial_viewport_row)?;
         let mut header = match options.version {
             AsciicastVersion::V2 => {
                 json!({"version":2,"width":self.size.columns,"height":self.size.rows,"duration":self.duration().as_secs_f64()})

@@ -331,3 +331,116 @@ fn restored_parent_reports_do_not_satisfy_fresh_interactive_waits() {
     matched(&agent, &scheduler);
     matched(&progress, &scheduler);
 }
+
+#[test]
+fn scoped_readiness_never_uses_another_contexts_program_or_progress() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    let ready = SignalCondition::ProgramInContext {
+        id: "tool".into(),
+        context_id: Some("container".into()),
+        state: crate::ProgramState::Idle,
+        kind: None,
+        progress: None,
+    };
+    let program = signal_wait(&scheduler, id, ready);
+    let progress = signal_wait(
+        &scheduler,
+        id,
+        SignalCondition::ProgressInContext {
+            context_id: Some("container".into()),
+            state: crate::ProgressSignalState::Set,
+            at_least: Some(100),
+        },
+    );
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]7501;state=idle:id=tool\x07\x1b]9;4;1;100\x07",
+    );
+    assert!(matches!(program.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(
+        progress.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]3008;start=container;type=container\x07",
+    );
+    assert!(matches!(program.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]7501;state=idle:id=tool\x07\x1b]9;4;1;100\x07",
+    );
+    matched(&program, &scheduler);
+    matched(&progress, &scheduler);
+    feed(&mut scheduler, id, b"\x1b]3008;end=container\x07");
+    assert!(matches!(program.poll(&scheduler), Ok(Poll::Pending { .. })));
+    assert!(matches!(
+        progress.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+}
+
+#[test]
+fn agent_task_waits_require_fresh_counts_from_the_selected_scope() {
+    let mut scheduler = Scheduler::default();
+    let id = attached(&mut scheduler);
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]26;CodeAgent=worker;TaskProgress=1/1\x07",
+    );
+    let task = Wait::after_input(
+        &mut scheduler,
+        id,
+        Condition::SignalState(SignalCondition::AgentTaskProgress {
+            code_agent: Some("worker".into()),
+            context_id: None,
+            at_least: 100,
+        }),
+        Duration::from_secs(1),
+        |session| session.send(b"next\r"),
+    )
+    .unwrap();
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]26;Status=finished;Detail=dGV4dA==\x07",
+    );
+    assert!(matches!(task.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(
+        &mut scheduler,
+        id,
+        concat!(
+            "\x1b]3008;start=remote;type=remote\x07",
+            "\x1b]26;CodeAgent=worker;Status=awaiting-input;TaskProgress=1/1\x07",
+        )
+        .as_bytes(),
+    );
+    let root_status = signal_wait(
+        &scheduler,
+        id,
+        SignalCondition::AgentStatusInContext {
+            code_agent: Some("worker".into()),
+            context_id: None,
+            status: crate::AgentStatus::AwaitingInput,
+        },
+    );
+    assert!(matches!(
+        root_status.poll(&scheduler),
+        Ok(Poll::Pending { .. })
+    ));
+    assert!(matches!(task.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(&mut scheduler, id, b"\x1b]3008;end=remote\x07");
+    assert!(matches!(task.poll(&scheduler), Ok(Poll::Pending { .. })));
+    feed(
+        &mut scheduler,
+        id,
+        b"\x1b]26;TaskProgress=1/1;Status=awaiting-input\x07",
+    );
+    matched(&task, &scheduler);
+    matched(&root_status, &scheduler);
+}

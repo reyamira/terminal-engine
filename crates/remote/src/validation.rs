@@ -15,6 +15,7 @@ pub(crate) enum Expected {
     Checkpoint,
     Semantic,
     SemanticUpdate(Option<crate::SemanticCursor>),
+    Collaboration(Option<crate::collaboration::Cursor>),
     Export(artifact::Kind),
     Artifact(artifact::Id, u64),
     Chunk(u64),
@@ -43,6 +44,8 @@ impl Expected {
             Request::Checkpoint => Self::Checkpoint,
             Request::Semantic => Self::Semantic,
             Request::SemanticWatch { since } => Self::SemanticUpdate(*since),
+            Request::Collaboration | Request::Collaborate(_) => Self::Collaboration(None),
+            Request::CollaborationWatch { since } => Self::Collaboration(*since),
             Request::Export { kind } => Self::Export(*kind),
             Request::Artifact { id, offset } => Self::Artifact(*id, *offset),
             Request::Download { offset, .. } => Self::Chunk(*offset),
@@ -64,6 +67,13 @@ impl Expected {
                 "semantic cursor belongs to another session".into(),
             ));
         }
+        if let Self::Collaboration(Some(since)) = &expected
+            && session.is_some_and(|session| session != since.session)
+        {
+            return Err(Error::Invalid(
+                "collaboration cursor belongs to another session".into(),
+            ));
+        }
         Ok(expected)
     }
 
@@ -83,6 +93,27 @@ impl Expected {
             | (Self::History, Response::History(_))
             | (Self::Checkpoint, Response::Checkpoint(_)) => true,
             (Self::Attached(expected), Response::Attached(actual)) => expected == actual,
+            (Self::Collaboration(since), Response::Collaboration(snapshot)) => {
+                session == Some(snapshot.cursor.session)
+                    && snapshot.participants.len() <= crate::collaboration::MAX_PARTICIPANTS
+                    && snapshot.annotations.len() <= crate::collaboration::MAX_ANNOTATIONS
+                    && snapshot.events.len() <= crate::collaboration::MAX_EVENTS
+                    && snapshot.participants.iter().any(|p| p.id == snapshot.you)
+                    && snapshot.writer.is_none_or(|id| {
+                        snapshot
+                            .participants
+                            .iter()
+                            .any(|p| p.id == id && p.can_control)
+                    })
+                    && since.is_none_or(|c| {
+                        snapshot.cursor.incarnation == c.incarnation
+                            && snapshot.cursor.revision > c.revision
+                    })
+                    && snapshot.events.iter().all(|event| {
+                        event.revision <= snapshot.cursor.revision
+                            && since.is_some_and(|c| event.revision > c.revision)
+                    })
+            }
             (
                 Self::Semantic,
                 Response::Semantic {

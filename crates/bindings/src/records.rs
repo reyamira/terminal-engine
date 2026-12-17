@@ -75,6 +75,8 @@ pub struct ProgramIntelligence {
     pub app_inherited: bool,
     pub title: String,
     pub message: String,
+    #[uniffi(default = None)]
+    pub context_id: Option<String>,
 }
 
 #[uniffi::remote(Record)]
@@ -276,6 +278,8 @@ pub struct AgentMetadata {
     pub task_progress: Option<AgentTaskProgress>,
     #[uniffi(default = 0)]
     pub status_revision: u64,
+    #[uniffi(default = 0)]
+    pub task_progress_revision: u64,
 }
 
 #[uniffi::remote(Enum)]

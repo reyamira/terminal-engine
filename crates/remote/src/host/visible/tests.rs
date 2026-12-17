@@ -28,6 +28,7 @@ fn owner() -> (HostOwner, SessionId) {
             scheduler,
             attachments,
             connections: HashMap::new(),
+            collaboration: HashMap::new(),
             ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
             fingerprint_key: [0; 32],
             artifacts: artifacts::Worker::default(),

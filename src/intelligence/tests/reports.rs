@@ -52,6 +52,7 @@ fn native_split_reports_deliver_all_fields_and_queries_use_the_pty() {
             app_inherited: false,
             title: "Plan".into(),
             message: "Apply?".into(),
+            context_id: None,
         }]
     );
     terminal.vt_write(b"\x1b]7501;?\x1b");

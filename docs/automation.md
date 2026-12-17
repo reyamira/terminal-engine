@@ -41,6 +41,7 @@ If the Bash profile already installs systemd's OSC 3008 prompt and command
 hooks, the engine uses them instead of reporting duplicate contexts.
 To check all three shells, run `cargo test --features pty --test shell_integration -- --ignored`.
 Set `shell_integration` to `false` for unmodified login-shell startup.
+Use `ShellIntegration::for_executable` to discover the bundled hook selection without launching a child. This does not verify its version. `sh` and other unmatched executables receive no bundled hook.
 The native-input bundle includes upstream Ghostty source, not just the files
 compiled into the engine. Review that archive separately before redistribution.
 
@@ -91,6 +92,12 @@ for a report after a known signal revision. A reported completion can precede
 another status in the same read. Combine conditions with `All` or `Any`.
 `Idle` measures output inactivity, not application readiness. `Exited` requires
 both process exit and final drainage. No condition silently falls back to text.
+
+For cooperating applications, use `SignalCondition::ProgramInContext` to match an exact program ID, explicit scope and reported state. `context_id: None` means the root, not any scope. An application's idle report can define its own readiness contract; terminal silence cannot.
+
+Use `ProgressInContext` for scoped OSC 9;4 progress. Use `AgentStatusInContext` for scoped TAP input or approval requests. Use `AgentTaskProgress` for scoped task-count thresholds. `after_input` requires new relevant reports and rejects restored ancestor evidence. Task-count waits require a new `TaskProgress` field, not merely a status or title patch.
+
+Cooperating applications can create bounded TAP reports with `AgentReport::encode_osc26`. The encoder returns bytes as a string; the application must write them to terminal output. It does not send terminal input or grant permission. See [terminal intelligence](intelligence.md) for the protocol catalog and report example.
 
 When received PTY output still needs parsing, `Wait::after_input`,
 `Capture::after_input` and guarded sends return `PendingOutput` before submitting

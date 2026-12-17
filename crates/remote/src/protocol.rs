@@ -28,6 +28,7 @@ impl Capabilities {
             "connection_replacement",
             "semantic_snapshot",
             "semantic_subscription",
+            "collaboration",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -61,6 +62,7 @@ impl NegotiatedProtocol {
                 capabilities.operations.remove("artifact_blobs");
                 capabilities.operations.remove("semantic_snapshot");
                 capabilities.operations.remove("semantic_subscription");
+                capabilities.operations.remove("collaboration");
                 capabilities
             },
         }
@@ -76,6 +78,9 @@ impl NegotiatedProtocol {
             Request::Download { .. } | Request::Upload { .. } => Some("files"),
             Request::Semantic => Some("semantic_snapshot"),
             Request::SemanticWatch { .. } => Some("semantic_subscription"),
+            Request::Collaboration
+            | Request::CollaborationWatch { .. }
+            | Request::Collaborate(_) => Some("collaboration"),
             _ => None,
         };
         if let Some(operation) = operation {
@@ -231,6 +236,12 @@ pub enum Request {
     SemanticWatch {
         since: Option<SemanticCursor>,
     },
+    /// Current connection-scoped presence and collaboration state.
+    Collaboration,
+    CollaborationWatch {
+        since: Option<crate::collaboration::Cursor>,
+    },
+    Collaborate(crate::collaboration::Command),
 }
 
 impl Request {
@@ -272,6 +283,7 @@ pub enum Response {
         commands: Vec<terminal_engine::SemanticCommand>,
     },
     SemanticUpdate(SemanticUpdate),
+    Collaboration(crate::collaboration::Snapshot),
 }
 
 /// Semantic revisions are independent of output, frame and signal revisions.

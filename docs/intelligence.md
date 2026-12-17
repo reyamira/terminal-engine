@@ -29,13 +29,14 @@ Nested shells and remote applications need their own explicit reports. Starting 
 ## What the snapshot means
 
 - `shell` is the latest shell marker in the current reported shell scope. `last_command` retains the latest explicit command end until another end or a reset.
-- `programs` contains at most 256 decoded OSC 7501 reports. Each report replaces its record. Missing application names inherit from the nearest reported ancestor.
+- `programs` contains at most 256 decoded OSC 7501 reports. Each report replaces its global ID. `context_id` records its explicit execution scope. Missing application names inherit only from reported ancestors in that same scope.
 - Clearing a program ID clears its subtree. A full table evicts the least recently updated program.
 - `progress` tracks OSC 9;4 separately. `context_id` identifies its explicit execution scope. Ending a child scope removes its progress and restores a retained ancestor report.
 - `application` contains the latest native VT mode sample. It does not require timeline retention. Samples can combine changes within one output batch.
 - `contexts` contains explicit OSC 3008 scopes, from outermost to active. `active_context()`, `context(id)` and `remote_context()` inspect those reports without inference.
 - `agent` contains the effective OSC 26 report. Nested reports cannot patch their ancestor's metadata. Closing a child scope restores retained ancestor metadata.
 - `agent.status_revision` identifies the latest explicit status report. Repeated valid status reports remain observable. A title or detail patch does not refresh status evidence.
+- `agent.task_progress_revision` identifies the latest explicit task-count report. Status, title and detail updates do not refresh task progress.
 - `capabilities` records accepted protocol observations for the session lifetime. `Unknown` means no evidence; it does not mean unsupported.
 - `Acknowledge` clears completed and failed program reports, bells and notifications. It does not clear an active task.
 - `Exited` is a host process observation. A reset preserves this observation, protocol evidence and the execution-context stack. Use a new instance for a replacement session.
@@ -45,6 +46,34 @@ Nested shells and remote applications need their own explicit reports. Starting 
 All reports remain untrusted. Never use them as permissions, verified identity, or proof that an external action succeeded. Display fields, paths and identifiers can contain sensitive information.
 
 Snapshots support Serde. Enable `schema` for `schemars::JsonSchema`.
+
+## Capability discovery and agent reports
+
+`SIGNAL_PROTOCOLS` lists normalized intelligence protocols. `SignalProtocol::osc()` returns the OSC command number. `capabilities.evidence(protocol)` reports accepted child observations separately.
+
+Decoder support does not prove child support. Neither capability discovery nor protocol queries grant permission. Local discovery does not send terminal input.
+
+`ShellIntegration::for_executable(path)` selects the same bundled hook as the PTY launcher. It uses the executable basename. It does not inspect executable identity or version. Bash needs 4.4 or later; the known macOS system Bash path is excluded. Other shells can supply explicit protocol reports without bundled hooks.
+
+Cooperating agents can use `AgentReport::encode_osc26()` to create a bounded TAP patch:
+
+```rust
+use terminal_engine::{AgentReport, AgentStatus, AgentTaskProgress};
+
+let report = AgentReport {
+    code_agent: "worker",
+    session_id: Some("task-session"),
+    status: Some(AgentStatus::AwaitingInput),
+    task_progress: Some(AgentTaskProgress { done: 2, total: 3 }),
+    detail: Some("Select the next task"),
+};
+let sequence = report.encode_osc26()?;
+// Write sequence to the application's terminal output, not terminal input.
+# Ok::<(), terminal_engine::AgentReportError>(())
+```
+
+The encoder does not send bytes. It rejects invalid identities, unsafe display text, invalid counts and bodies above 16 KiB. Delimiters in text become base64 data. Missing fields leave existing metadata unchanged. Empty optional strings clear their fields. Resume methods, executable commands and permission claims are not encoded.
+
 
 ## Commands and relationships
 
@@ -59,6 +88,8 @@ Nested shell markers update the nested shell's command. They do not complete the
 `latest_command()` and `last_completed_command()` follow observation order. Command navigation follows ID order. A parent can complete after a later-created child.
 
 History retains at most 256 commands and 256 primary prompts. IDs are not reused after reset. Related records can be evicted, so an ID is not a promise of permanent retention.
+
+`parent_context(id)` and `context_ancestors(id)` borrow explicit scope relationships. Unknown IDs return `None`. `parent_program(id)` finds the nearest retained slash-path ancestor in the same execution scope. Missing ancestors remain missing. These methods do not allocate or infer OS relationships.
 
 Use `Session::command_output(id)` for retained native output anchors. Output is unavailable when the required screen data or boundaries are missing. A parent shell command's output can include its nested application's terminal output.
 
@@ -83,11 +114,15 @@ Automation waits use scheduler notifications and deadlines, not periodic discove
 - Use `ProgressCompleted` for a normal, explicit 100-percent report. Clearing progress does not complete it.
 - Use `ProgramStatus` with `Blocked` and an explicit blocked kind for reported permission, question or authentication waits.
 - Use `AgentStatus` with `AwaitingInput` or `AwaitingApproval` for explicit OSC 26 status. `code_agent` optionally selects an exact agent kind.
+- Use `ProgramInContext`, `ProgressInContext` and `AgentStatusInContext` to select an exact explicit scope. `context_id: None` selects only the root.
+- Use `AgentTaskProgress` to select an agent, scope and minimum reported whole percentage. Fresh waits require a new task-count report, not another metadata update.
 - Use `Condition::Mode` for exact current VT modes. Do not interpret an alternate screen or mouse tracking as an input request.
 
 `SignalState` checks current evidence. `SignalAfter` can match a transient retained observation. `Wait::after_input` requires relevant fresh evidence rather than a stale pre-input report. A transient matching status followed by a different current status cannot satisfy a current-state wait.
 
 Unknown evidence remains unknown under negation. A signal-history gap is an error, not a successful match. Freshness does not prove that input caused a report. An approval report never grants permission.
+
+A reported idle program can serve as an application-defined readiness contract. The engine does not equate idle state, completed task counts or native modes with verified input readiness.
 
 ## Remote evidence
 

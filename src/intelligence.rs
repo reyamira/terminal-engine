@@ -3,7 +3,9 @@
 
 mod agent;
 mod commands;
+mod communication;
 mod context;
+mod discovery;
 mod event;
 mod history;
 #[cfg(feature = "session")]
@@ -19,7 +21,9 @@ pub use commands::{
     COMMAND_HISTORY_LIMIT, CommandBoundary, CommandHistory, CommandId, CommandRecord,
     PROMPT_HISTORY_LIMIT, PromptId, PromptRecord,
 };
+pub use communication::{AgentReport, AgentReportError};
 pub use context::{ContextExit, ContextExitReason, ExecutionContext, ExecutionContextKind};
+pub use discovery::{SIGNAL_PROTOCOLS, ShellIntegration, SignalProtocol};
 pub use event::Event;
 pub use history::{
     CapabilityEvidence, SIGNAL_HISTORY_LIMIT, SignalCapabilities, SignalMatch, SignalTransition,
@@ -90,6 +94,36 @@ impl TerminalIntelligence {
             .iter()
             .rev()
             .find(|context| context.kind == Some(ExecutionContextKind::Remote))
+    }
+
+    /// Explicit ancestors, excluding the selected context. Unknown IDs stay unknown.
+    pub fn context_ancestors(&self, id: &str) -> Option<&[ExecutionContext]> {
+        self.contexts
+            .iter()
+            .position(|context| context.id == id)
+            .map(|index| &self.contexts[..index])
+    }
+
+    pub fn parent_context(&self, id: &str) -> Option<&ExecutionContext> {
+        self.context_ancestors(id)?.last()
+    }
+
+    /// Nearest reported slash-path ancestor in the same explicit execution scope.
+    /// An absent intermediate record does not create an inferred program.
+    pub fn parent_program(&self, id: &str) -> Option<&ProgramIntelligence> {
+        let record = self.programs.iter().find(|program| program.id == id)?;
+        let mut ancestor = record.id.as_str();
+        while !ancestor.is_empty() {
+            ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if let Some(parent) = self
+                .programs
+                .iter()
+                .find(|program| program.id == ancestor && program.context_id == record.context_id)
+            {
+                return Some(parent);
+            }
+        }
+        None
     }
 }
 

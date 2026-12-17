@@ -62,6 +62,8 @@ async fn projected_and_typed_remote_calls_keep_authority_separate() {
                 ("resize", json!({"columns":90,"rows":30})),
                 ("history", json!({})),
                 ("checkpoint", json!({})),
+                ("semantic_snapshot", json!({})),
+                ("semantic_watch", json!({})),
             ] {
                 let error = operations
                     .call(surface.clone(), tool, arguments, CancellationToken::new())
@@ -88,7 +90,13 @@ async fn projected_and_typed_remote_calls_keep_authority_separate() {
         // Local grants cannot override the host's independently configured ACL.
         let (server, operations) = fixture(Permissions::all(), Access::READ_ONLY).await;
         attach(&operations).await;
-        for tool in ["claim", "history", "checkpoint"] {
+        for tool in [
+            "claim",
+            "history",
+            "checkpoint",
+            "semantic_snapshot",
+            "semantic_watch",
+        ] {
             assert!(
                 operations
                     .call(Surface::Cli, tool, json!({}), CancellationToken::new())
@@ -202,4 +210,42 @@ async fn remote_operations_exchange_ordered_updates_receipts_and_history() {
     })
     .await
     .expect("bounded remote update flow");
+}
+
+#[tokio::test]
+async fn semantic_operation_payloads_are_typed_host_evidence() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (server, operations) = fixture(Permissions::all(), Access::ALL).await;
+        attach(&operations).await;
+        let value = operations
+            .call(
+                Surface::Cli,
+                "semantic_snapshot",
+                json!({}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let typed: contract::SemanticResult = serde_json::from_value(value).unwrap();
+        assert!(typed.semantic_update.snapshot.is_some());
+        assert!(!typed.semantic_update.snapshot.unwrap().intelligence.replay);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let error = operations
+            .execute(
+                RemoteRequest::SemanticWatch {
+                    request: contract::SemanticWatch {
+                        since: Some(typed.semantic_update.cursor),
+                    },
+                },
+                cancelled,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "cancelled");
+        operations.close().await;
+        server.shutdown().await;
+    })
+    .await
+    .expect("bounded semantic operation contract");
 }

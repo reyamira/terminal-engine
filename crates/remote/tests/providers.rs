@@ -174,6 +174,41 @@ async fn independent_apps_publish_to_one_device_and_lose_only_their_own_routes()
         resized.unwrap();
         watched.unwrap();
         assert_eq!(replica.session().unwrap().info().columns, 95);
+        // Collaboration uses reverse independent streams too, not the publisher's
+        // ordered command stream. The host transfers the actual writer lease.
+        let controller = scoped.collaboration().await.unwrap();
+        let participant = writer.collaboration().await.unwrap();
+        let (changed, requested) = tokio::join!(
+            scoped.watch_collaboration(Some(controller.cursor)),
+            writer.collaborate(terminal_engine_remote::collaboration::Command::RequestControl),
+        );
+        assert_eq!(changed.unwrap().cursor.session, one);
+        let request = requested.unwrap().requests[0].id;
+        let approved = scoped
+            .collaborate(
+                terminal_engine_remote::collaboration::Command::DecideControl {
+                    request,
+                    approve: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(approved.writer, Some(participant.you));
+        assert!(
+            scoped
+                .call(Request::Resize {
+                    columns: 96,
+                    rows: 24
+                })
+                .await
+                .is_err()
+        );
+        writer
+            .collaborate(terminal_engine_remote::collaboration::Command::Handoff {
+                participant: controller.you,
+            })
+            .await
+            .unwrap();
         scoped.call(Request::Release).await.unwrap();
         writer.call(Request::Claim).await.unwrap();
         // Switching providers must release the previous lease before the reply.

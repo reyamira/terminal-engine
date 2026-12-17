@@ -98,5 +98,6 @@ impl Document {
             command.screen = screen;
             self.retained_bytes += bytes;
         }
+        self.notify();
     }
 }

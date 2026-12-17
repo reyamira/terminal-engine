@@ -120,6 +120,24 @@ impl RemoteOperations {
                 },
                 false,
             ),
+            RemoteRequest::SemanticSnapshot { .. } => {
+                self.permissions.authorize("history")?;
+                (Request::SemanticWatch { since: None }, false)
+            }
+            RemoteRequest::SemanticWatch { request } => {
+                self.permissions.authorize("history")?;
+                let since = request
+                    .since
+                    .map(|cursor| {
+                        Ok::<_, Failure>(terminal_engine_remote::SemanticCursor {
+                            session: session(cursor.session)?,
+                            revision: cursor.revision,
+                            enabled: cursor.enabled,
+                        })
+                    })
+                    .transpose()?;
+                (Request::SemanticWatch { since }, false)
+            }
             RemoteRequest::Send { request } => {
                 self.permissions.authorize("send")?;
                 let bytes = request.text.into_bytes();

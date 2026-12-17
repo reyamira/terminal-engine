@@ -254,6 +254,7 @@ impl<S> HostOwner<S> {
             scheduler,
             attachments: self.attachments,
             connections: self.connections,
+            collaboration: self.collaboration,
             ledger: self.ledger,
             fingerprint_key: self.fingerprint_key,
             artifacts: self.artifacts,
@@ -274,6 +275,7 @@ impl<S> HostOwner<S> {
             return false;
         }
         self.subscriptions.remove(&id);
+        self.collaboration.remove(&id);
         #[cfg(feature = "delivery-store")]
         self.generations.remove(&id);
         self.connections

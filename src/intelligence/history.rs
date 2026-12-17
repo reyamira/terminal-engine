@@ -51,6 +51,8 @@ pub enum SignalTransitionKind {
         state: ProgramState,
         kind: Option<BlockedKind>,
         progress: Option<u8>,
+        #[serde(default)]
+        context_id: Option<String>,
     },
     ClearProgram {
         id: String,
@@ -150,15 +152,16 @@ impl SignalHistory {
         let kind = match event {
             Event::Program {
                 id,
-                state,
+                state: program_state,
                 kind,
                 progress,
                 ..
             } => Kind::Program {
                 id: String::from_utf8_lossy(id).into_owned(),
-                state,
+                state: program_state,
                 kind,
                 progress,
+                context_id: state.contexts.last().map(|context| context.id.clone()),
             },
             Event::ClearProgram(id) => Kind::ClearProgram {
                 id: String::from_utf8_lossy(id).into_owned(),

@@ -73,7 +73,13 @@ impl Network {
     }
 
     pub async fn bind(self) -> Result<Endpoint> {
-        Self::finish_bind(self.builder(false)).await
+        Self::finish_bind(self.builder(false, false)).await
+    }
+
+    /// Bind a dedicated, explicitly enabled task-execution endpoint.
+    /// Terminal and device protocols are not advertised on this endpoint.
+    pub async fn bind_execution(self) -> Result<Endpoint> {
+        Self::finish_bind(self.builder(false, true)).await
     }
 
     /// Enable private device lookup and the pairing protocol explicitly.
@@ -83,14 +89,15 @@ impl Network {
         config: &crate::device::discovery::Discovery,
     ) -> Result<Endpoint> {
         let id = self.secret.public();
-        let builder = config.configure(self.builder(true), id).await?;
+        let builder = config.configure(self.builder(true, false), id).await?;
         Self::finish_bind(builder).await
     }
 
-    fn builder(self, device: bool) -> iroh::endpoint::Builder {
+    fn builder(self, device: bool, execution: bool) -> iroh::endpoint::Builder {
         let policy = RelayPolicy {
             relays: self.relays.iter().cloned().collect(),
             device,
+            execution,
         };
         let mut builder = Endpoint::builder(presets::Minimal);
         let relay_mode = if self.relays.is_empty() {
@@ -115,7 +122,11 @@ impl Network {
             .with_system_defaults()
             .disable_fallback()
             .build();
-        let mut alpns = vec![NEGOTIATION_ALPN.to_vec(), ALPN.to_vec()];
+        let mut alpns = if execution {
+            vec![crate::execution::ALPN.to_vec()]
+        } else {
+            vec![NEGOTIATION_ALPN.to_vec(), ALPN.to_vec()]
+        };
         #[cfg(feature = "device")]
         if device {
             alpns.push(crate::device::PAIR_ALPN.to_vec());
@@ -164,6 +175,7 @@ impl Network {
 struct RelayPolicy {
     relays: BTreeSet<RelayUrl>,
     device: bool,
+    execution: bool,
 }
 
 impl EndpointHooks for RelayPolicy {
@@ -172,7 +184,11 @@ impl EndpointHooks for RelayPolicy {
         addr: &'a EndpointAddr,
         alpn: &'a [u8],
     ) -> BeforeConnectOutcome {
-        let protocol = is_terminal_alpn(alpn);
+        let protocol = if self.execution {
+            alpn == crate::execution::ALPN
+        } else {
+            is_terminal_alpn(alpn)
+        };
         #[cfg(feature = "device")]
         let protocol = protocol || (self.device && alpn == crate::device::PAIR_ALPN);
         let permitted = (!addr.is_empty() || self.device)
@@ -349,3 +365,6 @@ mod negotiation_tests;
 
 #[cfg(test)]
 mod semantic_tests;
+
+#[cfg(test)]
+mod collaboration_tests;

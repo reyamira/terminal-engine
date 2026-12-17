@@ -239,3 +239,137 @@ fn native_nested_reports_retire_child_evidence_without_private_commands() {
     assert!(!retained.contains("private-action"));
     assert!(!retained.contains("cHJpdmF0ZS1hY3Rpb24="));
 }
+
+#[test]
+fn program_relationships_and_inheritance_stay_in_the_reported_scope() {
+    let mut state = Intelligence::default();
+    state.apply(Event::Program {
+        id: b"",
+        app: b"outer",
+        state: ProgramState::Working,
+        kind: None,
+        progress: None,
+        title: b"",
+        message: b"",
+    });
+    state.apply(Event::Context(b"start=remote;type=remote"));
+    state.apply(Event::Context(b"start=container;type=container"));
+    state.apply(program(b"build/test", ProgramState::Blocked, Some(50)));
+    let snapshot = state.snapshot();
+    let child = snapshot
+        .programs
+        .iter()
+        .find(|record| record.id == "build/test")
+        .unwrap();
+    assert_eq!(child.context_id.as_deref(), Some("container"));
+    assert!(child.app.is_empty());
+    assert!(snapshot.parent_program("build/test").is_none());
+    assert_eq!(snapshot.parent_context("container").unwrap().id, "remote");
+    assert!(snapshot.context_ancestors("missing").is_none());
+    state.apply(Event::Program {
+        id: b"build",
+        app: b"builder",
+        state: ProgramState::Working,
+        kind: None,
+        progress: None,
+        title: b"",
+        message: b"",
+    });
+    let snapshot = state.snapshot();
+    assert_eq!(snapshot.parent_program("build/test").unwrap().id, "build");
+    let child = snapshot
+        .programs
+        .iter()
+        .find(|record| record.id == "build/test")
+        .unwrap();
+    assert_eq!(child.app, "builder");
+    assert!(child.app_inherited);
+    assert!(
+        state
+            .signal_transitions(0)
+            .transitions
+            .iter()
+            .any(|transition| {
+                matches!(&transition.kind, SignalTransitionKind::Program { context_id, .. }
+            if context_id.as_deref() == Some("container"))
+            })
+    );
+    state.apply(Event::Context(b"end=remote"));
+    assert_eq!(state.snapshot().programs.len(), 1);
+    assert_eq!(state.snapshot().programs[0].context_id, None);
+}
+
+#[test]
+fn explicit_agent_reports_round_trip_without_control_injection() {
+    let report = AgentReport {
+        code_agent: "worker",
+        session_id: Some("session;with=delimiters"),
+        status: Some(AgentStatus::AwaitingInput),
+        task_progress: Some(AgentTaskProgress { done: 2, total: 3 }),
+        detail: Some("question;Status=finished"),
+    };
+    let encoded = report.encode_osc26().unwrap();
+    let mut state = Intelligence::default();
+    assert!(state.apply(Event::Agent(encoded[5..encoded.len() - 2].as_bytes())));
+    let metadata = state.snapshot().agent.unwrap();
+    assert_eq!(metadata.status, report.status);
+    assert_eq!(metadata.session_id.as_deref(), report.session_id);
+    assert_eq!(metadata.detail.as_deref(), report.detail);
+    assert_eq!(metadata.task_progress, report.task_progress);
+    assert_eq!(metadata.task_progress_revision, state.revision());
+    assert!(matches!(
+        AgentReport {
+            code_agent: "worker;Status=finished",
+            ..report
+        }
+        .encode_osc26(),
+        Err(AgentReportError::InvalidAgent)
+    ));
+    assert!(matches!(
+        AgentReport {
+            detail: Some("unsafe\x1b]26;CodeAgent="),
+            ..report
+        }
+        .encode_osc26(),
+        Err(AgentReportError::InvalidText)
+    ));
+    assert!(matches!(
+        AgentReport {
+            task_progress: Some(AgentTaskProgress { done: 2, total: 1 }),
+            ..report
+        }
+        .encode_osc26(),
+        Err(AgentReportError::InvalidTaskProgress)
+    ));
+    let progress_revision = metadata.task_progress_revision;
+    state.apply(Event::Agent(b"Status=running"));
+    assert_eq!(
+        state.snapshot().agent.unwrap().task_progress_revision,
+        progress_revision
+    );
+    state.apply(Event::Agent(b"TaskProgress=2/3"));
+    assert!(state.snapshot().agent.unwrap().task_progress_revision > progress_revision);
+}
+
+#[test]
+fn protocol_discovery_does_not_invent_child_support() {
+    let mut state = Intelligence::default();
+    assert!(SIGNAL_PROTOCOLS.iter().all(|protocol| {
+        state.capabilities().evidence(*protocol) == CapabilityEvidence::Unknown
+    }));
+    state.apply(Event::Agent(b"CodeAgent=worker"));
+    assert_eq!(
+        state.capabilities().evidence(SignalProtocol::Osc26),
+        CapabilityEvidence::Observed
+    );
+    assert_eq!(
+        state.capabilities().evidence(SignalProtocol::Osc7501),
+        CapabilityEvidence::Unknown
+    );
+    assert_eq!(
+        ShellIntegration::for_executable("/usr/bin/fish"),
+        Some(ShellIntegration::Fish)
+    );
+    assert_eq!(ShellIntegration::for_executable("/bin/sh"), None);
+    assert_eq!(ShellIntegration::for_executable("fish --interactive"), None);
+}

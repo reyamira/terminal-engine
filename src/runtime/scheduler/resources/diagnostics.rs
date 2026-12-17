@@ -84,6 +84,34 @@ pub struct SchedulerDiagnostics {
 }
 
 impl Scheduler {
+    /// Privacy-safe aggregate without allocating per-session diagnostic rows.
+    /// Memory walks run only on request. No text, IDs, limits or raw errors escape.
+    pub fn metrics(&self) -> Result<crate::observability::SchedulerMetrics> {
+        use crate::observability::{IoMetrics, ResourceMetrics, SchedulerMetrics};
+        let mut report = SchedulerMetrics {
+            sessions: self.sessions.len() as u64,
+            ready_sessions: self.ready.len() as u64,
+            service_calls: self.service_calls,
+            memory_pressure: self.memory_pressure.into(),
+            scheduling: self.statistics.into(),
+            ..SchedulerMetrics::default()
+        };
+        for entry in self.sessions.values() {
+            report.active_sessions += u64::from(entry.resources.active);
+            report.inactive_sessions += u64::from(!entry.resources.active);
+            report.compression_pending_sessions += u64::from(entry.resources.due.is_some());
+            report.resource_error_sessions += u64::from(entry.resources.error.is_some());
+            report
+                .resources
+                .merge(&ResourceMetrics::from(entry.session.memory_usage()?));
+            report.io.merge(&IoMetrics::new(
+                entry.session.throughput(),
+                &entry.session.diagnostics(),
+            ));
+        }
+        Ok(report)
+    }
+
     /// Cheap lifetime service counters, without walking native memory pages.
     pub fn service_statistics(&self) -> ServiceStatistics {
         self.statistics

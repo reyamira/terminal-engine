@@ -8,7 +8,7 @@ description = "Reusable host-executed terminal operation contracts with CLI and 
 repository = "https://github.com/reyamira/terminal-engine"
 keywords = ["terminal", "automation", "mcp", "cli", "operations"]
 categories = ["api-bindings", "command-line-utilities"]
-include = ["Cargo.toml", "src/**", "tests/**", "LICENSE-APACHE", "LICENSE-MIT"]
+include = ["Cargo.toml", "src/**", "tests/**", "typescript/**", "*.sh", "LICENSE-APACHE", "LICENSE-MIT"]
 
 [package.metadata.docs.rs]
 all-features = true

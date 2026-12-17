@@ -14,6 +14,8 @@ mod owner;
 pub use key::*;
 pub use local::*;
 mod records;
+mod semantics;
+pub use semantics::*;
 #[cfg(feature = "remote")]
 mod remote;
 

@@ -1,6 +1,7 @@
 use super::*;
 use terminal_engine::Session;
 
+mod collaboration;
 mod semantic;
 
 fn peer(byte: u8) -> EndpointId {
@@ -23,6 +24,7 @@ fn owner() -> (HostOwner, SessionId, SessionId) {
             scheduler,
             attachments,
             connections: HashMap::new(),
+            collaboration: HashMap::new(),
             ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
             fingerprint_key: [0; 32],
             artifacts: artifacts::Worker::default(),

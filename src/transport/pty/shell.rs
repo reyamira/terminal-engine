@@ -5,17 +5,17 @@ use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Write},
     os::unix::{
-        ffi::OsStrExt,
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
-    path::Path,
     process::Command,
 };
 
 const TERMINFO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ghostty.terminfo.bin"));
 const GHOSTTY_LICENSE: &[u8] =
     include_bytes!("../../../resources/ghostty/licenses/GHOSTTY-MIT.txt");
+
+use crate::ShellIntegration as Shell;
 
 /// Respect an explicit environment shell, then consult the account database.
 /// POSIX uses /bin/sh when the account has no configured login shell.
@@ -41,28 +41,6 @@ pub(crate) fn default_shell() -> io::Result<String> {
                 "account login shell must be UTF-8",
             )
         })
-}
-
-#[derive(Clone, Copy)]
-enum Shell {
-    Bash,
-    Zsh,
-    Fish,
-}
-
-impl Shell {
-    fn detect(executable: &str) -> Option<Self> {
-        // Apple's system Bash predates the supported hook facilities.
-        if cfg!(target_os = "macos") && executable == "/bin/bash" {
-            return None;
-        }
-        match Path::new(executable).file_name()?.as_bytes() {
-            b"bash" => Some(Self::Bash),
-            b"zsh" => Some(Self::Zsh),
-            b"fish" => Some(Self::Fish),
-            _ => None,
-        }
-    }
 }
 
 /// Kept by the PTY until its child is reaped. Never uses HOME, user caches, or shared files.
@@ -156,7 +134,7 @@ pub(crate) fn configure(
     integration: bool,
 ) -> io::Result<Option<Resources>> {
     let shell = if integration {
-        Shell::detect(executable)
+        Shell::for_executable(executable)
     } else {
         None
     };

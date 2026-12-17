@@ -31,14 +31,14 @@ async fn cached_attach_preserves_live_writers_but_never_restores_disconnected_le
             Err(Error::Busy)
         ));
 
-        let client = f.broker.state.lock().unwrap().slots[&(f.host.addr.id, Some(session), None)]
+        let client = f.broker.state.lock().unwrap().slots[&(f.host.addr.id, Some(session), f.app)]
             .client
             .get()
             .unwrap()
             .clone();
         client.disconnect().await;
         assert!(matches!(
-            f.call(f.other, session, Request::Attach { session }).await.unwrap(),
+            f.call(f.app, session, Request::Attach { session }).await.unwrap(),
             Response::Attached(attached) if attached == session
         ));
         for request in [
@@ -212,13 +212,13 @@ async fn cached_attach_revalidates_unshared_sessions_and_reshare_requires_an_exp
 
         owner.share(false).await;
         assert!(
-            f.call(f.other, session, Request::Attach { session })
+            f.call(f.app, session, Request::Attach { session })
                 .await
                 .is_err()
         );
         owner.share(true).await;
         assert!(matches!(
-            f.call(f.other, session, Request::Attach { session }).await.unwrap(),
+            f.call(f.app, session, Request::Attach { session }).await.unwrap(),
             Response::Attached(attached) if attached == session
         ));
         assert_ne!(f.server.active()[0].id, connection);
@@ -267,6 +267,9 @@ async fn cached_attach_revalidates_unshared_sessions_and_reshare_requires_an_exp
         f.call(f.app, session, Request::Attach { session })
             .await
             .unwrap();
+        f.call(f.other, session, Request::Attach { session })
+            .await
+            .unwrap();
         assert!(matches!(
             f.call(
                 f.other,
@@ -285,78 +288,4 @@ async fn cached_attach_revalidates_unshared_sessions_and_reshare_requires_an_exp
     })
     .await
     .unwrap();
-}
-
-#[tokio::test]
-async fn cancelled_cached_attach_drains_validation_and_restoration_without_reclaiming_a_writer() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for cancel_during_restore in [false, true] {
-            let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
-            let server = Network::direct(SecretKey::generate()).bind().await.unwrap();
-            server.set_alpns(vec![crate::TERMINAL_ALPN.to_vec()]);
-            let broker = Broker::new(endpoint);
-            let contact = Contact { name: "held attach".into(), addr: server.addr() };
-            let session: SessionId = serde_json::from_value(serde_json::json!(Uuid::new_v4())).unwrap();
-            let app = SecretKey::generate().public();
-            let other = SecretKey::generate().public();
-            let (arrived, arrival) = oneshot::channel();
-            let (resume, resumed) = oneshot::channel();
-            let peer = tokio::spawn({
-                let server = server.clone();
-                async move {
-                    let connection = crate::network::accept(server.accept().await.unwrap()).await.unwrap();
-                    let mut wire = crate::network::accept_stream(&connection).await.unwrap();
-                    for response in [Response::Sessions(vec![session]), Response::Attached(session), Response::Ok] {
-                        crate::network::receive::<Request>(&mut wire).await.unwrap();
-                        crate::network::send(&mut wire, &response).await.unwrap();
-                    }
-                    assert!(matches!(crate::network::receive::<Request>(&mut wire).await.unwrap(), Request::View { .. }));
-                    let mut pause = Some((arrived, resumed));
-                    if !cancel_during_restore {
-                        let (arrived, resumed) = pause.take().unwrap();
-                        arrived.send(()).unwrap();
-                        resumed.await.unwrap();
-                    }
-                    crate::network::send(&mut wire, &Response::Failure("attachment revoked".into())).await.unwrap();
-                    connection.closed().await;
-                    let connection = crate::network::accept(server.accept().await.unwrap()).await.unwrap();
-                    let mut wire = crate::network::accept_stream(&connection).await.unwrap();
-                    assert!(matches!(
-                        crate::network::receive::<crate::network::Opening>(&mut wire).await.unwrap(),
-                        crate::network::Opening::Replace { .. }
-                    ));
-                    crate::network::send(&mut wire, &Response::Sessions(vec![session])).await.unwrap();
-                    assert!(matches!(crate::network::receive::<Request>(&mut wire).await.unwrap(), Request::Attach { session: attached } if attached == session));
-                    if let Some((arrived, resumed)) = pause {
-                        arrived.send(()).unwrap();
-                        resumed.await.unwrap();
-                    }
-                    crate::network::send(&mut wire, &Response::Attached(session)).await.unwrap();
-                    // No input or implicit Claim may precede the new app's explicit Claim.
-                    assert!(matches!(crate::network::receive::<Request>(&mut wire).await.unwrap(), Request::Claim));
-                    crate::network::send(&mut wire, &Response::Ok).await.unwrap();
-                    assert!(matches!(crate::network::receive::<Request>(&mut wire).await.unwrap(), Request::Resize { .. }));
-                    crate::network::send(&mut wire, &Response::Ok).await.unwrap();
-                    connection.closed().await;
-                }
-            });
-            let access = grant(Access::ALL, None);
-            broker.call(app, &access, &contact, Some(session), Request::Claim).await.unwrap();
-            let mut attach = Box::pin(broker.call(other, &access, &contact, Some(session), Request::Attach { session }));
-            tokio::select! {
-                _ = arrival => {}
-                result = &mut attach => panic!("attach finished before cancellation: {result:?}"),
-            }
-            drop(attach);
-            resume.send(()).unwrap();
-            assert!(matches!(broker.call(app, &access, &contact, Some(session), Request::Input {
-                id: Uuid::new_v4(), bytes: b"stale".to_vec(),
-            }).await, Err(Error::Denied)));
-            broker.call(other, &access, &contact, Some(session), Request::Claim).await.unwrap();
-            broker.call(other, &access, &contact, Some(session), Request::Resize { columns: 90, rows: 24 }).await.unwrap();
-            broker.shutdown().await;
-            peer.await.unwrap();
-            server.close().await;
-        }
-    }).await.unwrap();
 }

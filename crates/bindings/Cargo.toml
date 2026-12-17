@@ -7,7 +7,7 @@ description = "UniFFI bindings for terminal-engine"
 license = "MIT OR Apache-2.0"
 rust-version = "1.96"
 repository = "https://github.com/reyamira/terminal-engine"
-include = ["Cargo.toml", "src/**", "python/**", "swift/**", "kotlin/**", "*.sh", "LICENSE-*"]
+include = ["Cargo.toml", "src/**", "examples/**", "python/**", "swift/**", "kotlin/**", "*.sh", "LICENSE-*"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -33,3 +33,7 @@ tempfile = "3.27"
 name = "terminal-engine-bindgen"
 path = "src/bin/bindgen.rs"
 required-features = ["bindgen"]
+
+[[example]]
+name = "remote_python"
+required-features = ["remote"]

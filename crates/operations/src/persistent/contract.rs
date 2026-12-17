@@ -8,6 +8,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use terminal_engine::attachment::SyncCursor;
 
+/// Already projected JSON with the shared terminal result schema.
+/// This avoids decoding and encoding payloads again in the socket adapter.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(bound = "")]
+#[serde(transparent)]
+pub struct Payload<T> {
+    value: JsonValue,
+    #[serde(skip)]
+    marker: std::marker::PhantomData<fn() -> T>,
+}
+impl<T> From<JsonValue> for Payload<T> {
+    fn from(value: JsonValue) -> Self {
+        Self {
+            value,
+            marker: std::marker::PhantomData,
+        }
+    }
+}
+impl<T: JsonSchema> JsonSchema for Payload<T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        T::schema_name()
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        T::schema_id()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        T::json_schema(generator)
+    }
+}
+
 pub fn surface() -> Surface {
     Surface::Named("socket".into())
 }
@@ -69,47 +99,77 @@ pub trait Socket {
     async fn sync(request: Sync) -> Result<JsonValue, Failure>;
     /// Start a PTY process and attach without claiming input. Requires spawn permission.
     #[operation(exposures = socket_only)]
-    async fn spawn(request: contract::Spawn) -> Result<JsonValue, Failure>;
+    async fn spawn(request: contract::Spawn) -> Result<Payload<contract::Snapshot>, Failure>;
     /// Read this connection's attached terminal state.
     #[operation(exposures = socket_only)]
-    async fn observe(request: contract::Observe) -> Result<JsonValue, Failure>;
+    async fn observe(request: contract::Observe) -> Result<Payload<contract::Snapshot>, Failure>;
     /// Read redacted native health for this connection's attached terminal.
     #[operation(exposures = socket_only)]
-    async fn diagnostics(request: contract::Observe) -> Result<JsonValue, Failure>;
+    async fn diagnostics(
+        request: contract::Observe,
+    ) -> Result<Payload<terminal_engine::SessionDiagnostics>, Failure>;
     /// Capture read-only native synchronization and condition evidence.
     #[operation(exposures = socket_only)]
-    async fn capture(request: capture::CaptureRequest) -> Result<JsonValue, Failure>;
+    async fn capture(
+        request: capture::CaptureRequest,
+    ) -> Result<Payload<capture::Captured>, Failure>;
     /// Send exact text. Requires host permission and this connection's input lease.
     #[operation(exposures = socket_only)]
-    async fn send(request: contract::Send) -> Result<JsonValue, Failure>;
+    async fn send(request: contract::Send) -> Result<Payload<contract::Sent>, Failure>;
     /// Query OS delivery of an input receipt; this does not prove child processing.
     #[operation(exposures = socket_only)]
-    async fn delivery(request: contract::Delivery) -> Result<JsonValue, Failure>;
+    async fn delivery(
+        request: contract::Delivery,
+    ) -> Result<Payload<terminal_engine::InputDelivery>, Failure>;
     /// Wait without blocking other connections; disconnect cancels this wait.
     #[operation(exposures = socket_only)]
-    async fn wait(request: contract::Wait) -> Result<JsonValue, Failure>;
+    async fn wait(request: contract::Wait) -> Result<Payload<contract::Snapshot>, Failure>;
     /// Execute ordered input and expectations. Requires host permission and input lease.
     #[operation(exposures = socket_only)]
-    async fn interact(request: contract::Interact) -> Result<JsonValue, Failure>;
+    async fn interact(
+        request: contract::Interact,
+    ) -> Result<Payload<contract::Interaction>, Failure>;
     /// Resize this connection's terminal. Requires host permission and input lease.
     #[operation(exposures = socket_only)]
-    async fn resize(request: contract::Resize) -> Result<JsonValue, Failure>;
+    async fn resize(request: contract::Resize) -> Result<Payload<contract::Snapshot>, Failure>;
     /// Terminate the attached process. Requires host permission and input lease.
     #[operation(exposures = socket_only)]
-    async fn terminate(request: contract::Terminate) -> Result<JsonValue, Failure>;
+    async fn terminate(
+        request: contract::Terminate,
+    ) -> Result<Payload<contract::Terminated>, Failure>;
     /// Begin bounded future command-output capture. Requires document permission, explicit consent, and input lease. Never captures screens.
     #[operation(exposures = socket_only)]
-    async fn document_start(request: document::Start) -> Result<JsonValue, Failure>;
+    async fn document_start(
+        request: document::Start,
+    ) -> Result<Payload<document::CaptureState>, Failure>;
     /// Stop future capture but retain history. Requires document permission and input lease.
     #[operation(exposures = socket_only)]
-    async fn document_stop(request: contract::Observe) -> Result<JsonValue, Failure>;
+    async fn document_stop(
+        request: contract::Observe,
+    ) -> Result<Payload<document::CaptureState>, Failure>;
     /// Stop capture and remove history. Requires document permission and input lease.
     #[operation(exposures = socket_only)]
-    async fn document_clear(request: contract::Observe) -> Result<JsonValue, Failure>;
+    async fn document_clear(
+        request: contract::Observe,
+    ) -> Result<Payload<document::Cleared>, Failure>;
     /// Read bounded command history explicitly. Requires document permission.
     #[operation(exposures = socket_only)]
-    async fn document_history(request: document::History) -> Result<JsonValue, Failure>;
+    async fn document_history(
+        request: document::History,
+    ) -> Result<Payload<document::HistoryResult>, Failure>;
     /// Search captured output with a case-sensitive literal. Requires document permission.
     #[operation(exposures = socket_only)]
-    async fn document_search(request: document::Search) -> Result<JsonValue, Failure>;
+    async fn document_search(
+        request: document::Search,
+    ) -> Result<Payload<document::SearchResult>, Failure>;
+    /// Query a bounded document page. Requires document permission.
+    #[operation(exposures = socket_only)]
+    async fn document_page(
+        request: document::PageRequest,
+    ) -> Result<Payload<document::PageResult>, Failure>;
+    /// Export bounded metadata or explicitly disclosed output. Never exports screens.
+    #[operation(exposures = socket_only)]
+    async fn document_export(
+        request: document::ExportRequest,
+    ) -> Result<Payload<document::ExportResult>, Failure>;
 }

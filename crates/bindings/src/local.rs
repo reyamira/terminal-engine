@@ -11,6 +11,8 @@ use terminal_engine::interaction as native;
 
 mod state;
 pub(super) use state::{Request, State};
+mod documents;
+pub use documents::*;
 
 pub(crate) fn invalid(message: impl ToString) -> BindingError {
     BindingError::Engine {

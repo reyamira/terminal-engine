@@ -130,4 +130,94 @@ impl Store {
         }
         Ok(entries)
     }
+
+    pub(super) fn query(
+        &self,
+        archive: uuid::Uuid,
+        query: &super::ArchiveQuery,
+        cursor: Option<&super::ArchiveCursor>,
+        limit: usize,
+        scan_limit: usize,
+    ) -> Result<super::ArchivePage> {
+        use crate::document::Order;
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let txn = self.db.begin_read().map_err(database_error)?;
+        let table = txn.open_table(COMMANDS).map_err(database_error)?;
+        let totals = txn.open_table(TOTALS).map_err(database_error)?;
+        let latest = totals
+            .get(0)
+            .map_err(database_error)?
+            .map_or(0, |value| value.value().0);
+        let high_water = cursor.map_or(latest, |cursor| cursor.high_water);
+        if high_water > latest || cursor.is_some_and(|cursor| cursor.position > high_water) {
+            return Err(Error::invalid("invalid history cursor position"));
+        }
+        let newest = query.query.order == Order::NewestFirst;
+        let bounds = if newest {
+            (
+                Unbounded,
+                cursor.map_or(Included(high_water), |cursor| Excluded(cursor.position)),
+            )
+        } else {
+            (
+                Excluded(cursor.map_or(0, |cursor| cursor.position)),
+                Included(high_water),
+            )
+        };
+        let mut range = table.range(bounds).map_err(database_error)?;
+        let oldest_available = table
+            .first()
+            .map_err(database_error)?
+            .map(|(key, _)| key.value());
+        let mut commands = Vec::new();
+        let mut scanned = 0;
+        let mut remaining = PAGE_BYTES;
+        let mut position = cursor.map_or(0, |cursor| cursor.position);
+        let mut byte_bound = false;
+        while scanned < scan_limit && commands.len() < limit {
+            let item = if newest {
+                range.next_back()
+            } else {
+                range.next()
+            };
+            let Some(item) = item else {
+                break;
+            };
+            let (key, value) = item.map_err(database_error)?;
+            if value.value().len() > remaining {
+                if scanned == 0 {
+                    return Err(Error::data("oversized archived command"));
+                }
+                byte_bound = true;
+                break;
+            }
+            remaining -= value.value().len();
+            scanned += 1;
+            position = key.value();
+            let command: ArchivedCommand = serde_json::from_slice(value.value())?;
+            if (query.sources.is_empty() || query.sources.contains(&command.source))
+                && query.query.matches(
+                    command.reference,
+                    command.boundary,
+                    command.exit_code,
+                    command.output.text(),
+                )
+            {
+                commands.push((position, command));
+            }
+        }
+        let more = byte_bound || range.next().transpose().map_err(database_error)?.is_some();
+        let next = more.then(|| super::ArchiveCursor {
+            archive,
+            high_water,
+            position,
+            query: query.clone(),
+        });
+        Ok(super::ArchivePage {
+            commands,
+            next,
+            scanned,
+            oldest_available,
+        })
+    }
 }

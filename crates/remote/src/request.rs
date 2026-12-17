@@ -9,6 +9,11 @@ impl Request {
             | Self::Input { .. }
             | Self::Key { .. }
             | Self::Receipt { .. }
+            | Self::Collaborate(
+                crate::collaboration::Command::RequestControl
+                | crate::collaboration::Command::DecideControl { .. }
+                | crate::collaboration::Command::Handoff { .. },
+            )
             | Self::Resize { .. } => access.write,
             Self::History { .. }
             | Self::Checkpoint
@@ -22,6 +27,9 @@ impl Request {
             | Self::Sync { .. }
             | Self::Watch { .. }
             | Self::View { .. }
+            | Self::Collaboration
+            | Self::CollaborationWatch { .. }
+            | Self::Collaborate(_)
             | Self::ViewWatch { .. } => true,
         };
         if allowed { Ok(()) } else { Err(Error::Denied) }
@@ -30,7 +38,10 @@ impl Request {
     pub(crate) fn is_subscription(&self) -> bool {
         matches!(
             self,
-            Self::Watch { .. } | Self::ViewWatch { .. } | Self::SemanticWatch { .. }
+            Self::Watch { .. }
+                | Self::ViewWatch { .. }
+                | Self::SemanticWatch { .. }
+                | Self::CollaborationWatch { .. }
         )
     }
 
@@ -54,6 +65,8 @@ impl Request {
                 | Self::History { .. }
                 | Self::Semantic
                 | Self::SemanticWatch { .. }
+                | Self::Collaboration
+                | Self::CollaborationWatch { .. }
                 | Self::Checkpoint
                 | Self::Download { .. }
                 | Self::Artifact { .. }

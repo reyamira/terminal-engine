@@ -326,3 +326,54 @@ async fn shared_signal_identifiers_preserve_published_68ba120_tags() {
         serialized_with_identifier(identifier, &signal).await;
     }
 }
+
+#[tokio::test]
+async fn collaboration_requests_round_trip_through_local_rpc_encoding() {
+    use crate::collaboration::{Command, Point, Selection};
+    assert_identifier(20, Request::Collaboration).await;
+    assert_identifier(
+        21,
+        Request::CollaborationWatch {
+            since: Some(crate::collaboration::Cursor {
+                session: session(),
+                incarnation: Uuid::from_u128(3),
+                revision: 7,
+            }),
+        },
+    )
+    .await;
+    let id = Uuid::from_u128(4);
+    let point = Point { row: 1, column: 2 };
+    let selection = Selection {
+        start: point,
+        end: point,
+    };
+    for command in [
+        Command::Presence {
+            name: "peer".into(),
+        },
+        Command::Cursor { point: Some(point) },
+        Command::Selection {
+            selection: Some(selection),
+        },
+        Command::RequestControl,
+        Command::CancelControl,
+        Command::DecideControl {
+            request: id,
+            approve: true,
+        },
+        Command::Handoff { participant: id },
+        Command::Annotate {
+            id,
+            selection,
+            text: "note".into(),
+        },
+        Command::RemoveAnnotation { id },
+        Command::Notify {
+            participant: Some(id),
+            text: "notice".into(),
+        },
+    ] {
+        assert_identifier(22, Request::Collaborate(command)).await;
+    }
+}

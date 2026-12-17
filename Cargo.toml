@@ -34,6 +34,7 @@ render-gpu = ["render-common", "dep:glyphon", "dep:wgpu", "dep:bytemuck", "dep:s
 automation = ["session", "dep:similar"]
 recording = ["session", "dep:asciicast-rs"]
 document = ["recording"]
+interchange = ["document", "dep:sha2"]
 history-store = ["document", "dep:redb", "dep:rustix", "rustix/fs", "rustix/process"]
 recognition = ["session", "dep:regex", "dep:linkify"]
 persistence = ["session", "dep:flate2", "dep:sha2"]

@@ -210,6 +210,13 @@ impl Client {
                 evidence.writer = WriterEvidence::Unclaimed
             }
             Response::Uncertain(_) => evidence.writer = WriterEvidence::Uncertain,
+            Response::Collaboration(snapshot) => {
+                evidence.writer = if snapshot.writer == Some(snapshot.you) {
+                    WriterEvidence::Claimed
+                } else {
+                    WriterEvidence::Unclaimed
+                };
+            }
             _ => {}
         }
         if matches!(request, Request::Input { .. } | Request::Key { .. }) {

@@ -1,10 +1,10 @@
-//! Shares fixed-session connections without sharing an app's writer authority.
+//! Isolated, fixed-session app connections on one device endpoint.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -21,7 +21,7 @@ use super::{Contact, Grant, now};
 #[cfg(test)]
 mod tests;
 
-type Key = (EndpointId, Option<SessionId>, Option<EndpointId>);
+type Key = (EndpointId, Option<SessionId>, EndpointId);
 
 // Leave room below the server's 32-client cap while old transports close.
 const HOST_SLOTS: usize = 16;
@@ -48,6 +48,7 @@ struct Slot {
     end: CancellationToken,
     users: AtomicUsize,
     last_used: AtomicU64,
+    collaboration: AtomicBool,
 }
 
 #[derive(Default)]
@@ -58,7 +59,6 @@ struct Ownership {
 }
 
 struct Writer {
-    app: EndpointId,
     expires: Option<u64>,
 }
 
@@ -87,9 +87,9 @@ impl Broker {
     ) -> Result<Response> {
         let session = authorize(grant, session, &request)?;
         let request = request.project_live(grant.session.is_some() && !grant.access.history);
-        // File staging belongs to a connection, so each app gets its own.
-        let file_app = request.is_file().then_some(app);
-        let key = (host.addr.id, session, file_app);
+        // Presence and control belong to one app. Never merge app identities into
+        // a shared terminal attachment, even when both apps have identical grants.
+        let key = (host.addr.id, session, app);
         let (slot, app_end, evicted) = {
             let mut state = self.state.lock().unwrap();
             if self.stop.is_cancelled() {
@@ -122,6 +122,7 @@ impl Broker {
                         end: self.stop.child_token(),
                         users: AtomicUsize::new(0),
                         last_used: AtomicU64::new(tick),
+                        collaboration: AtomicBool::new(false),
                     })
                 })
                 .clone();
@@ -129,6 +130,14 @@ impl Broker {
             slot.users.fetch_add(1, Ordering::Relaxed);
             (slot, app_end, evicted)
         };
+        if matches!(
+            &request,
+            Request::Collaboration | Request::CollaborationWatch { .. } | Request::Collaborate(_)
+        ) {
+            // A presence connection can receive control without making another call.
+            // Keep it live until its app is revoked or the host is forgotten.
+            slot.collaboration.store(true, Ordering::Release);
+        }
         let _pending = PendingSlot {
             broker: self,
             key,
@@ -167,9 +176,8 @@ impl Broker {
                 return client.call(request).await;
             }
             let ownership = slot.ordered.clone().lock_owned().await;
-            // Admission owns the ordered lock. Once admitted, an exchange drains
-            // even if its caller disappears; dropping it would close every app's
-            // shared transport and lose an unrelated writer's lease.
+            // Once admitted, an exchange drains even if its caller disappears.
+            // Its next command must never consume the cancelled call's response.
             if !grant.valid() || app_end.is_cancelled() {
                 return Err(Error::Denied);
             }
@@ -203,7 +211,7 @@ impl Broker {
                     let response = tokio::select! {
                         biased;
                         _ = end.cancelled() => Err(closed()),
-                        response = ordered_call(client, ownership, app, expires, request) => response,
+                        response = ordered_call(client, ownership, expires, request) => response,
                     };
                     // A cancelled caller has no response destination.
                     let _ = send.send(response);
@@ -230,10 +238,10 @@ impl Broker {
         }
     }
 
-    /// Cancel this app's calls before releasing its leases. Other apps keep
-    /// their watches and attachments on the same connections.
+    /// Cancel this app's calls before releasing its leases.
+    /// Other apps keep their own watches and attachments.
     pub async fn revoke(&self, app: EndpointId) {
-        let (slots, files) = {
+        let slots = {
             let mut state = self.state.lock().unwrap();
             if let Some(end) = state.apps.remove(&app) {
                 end.cancel();
@@ -241,35 +249,26 @@ impl Broker {
             let keys = state
                 .slots
                 .keys()
-                .filter(|(_, _, owner)| *owner == Some(app))
+                .filter(|(_, _, owner)| *owner == app)
                 .copied()
                 .collect::<Vec<_>>();
-            let files = keys
-                .into_iter()
+            keys.into_iter()
                 .filter_map(|key| state.slots.remove(&key))
-                .collect::<Vec<_>>();
-            (state.slots.values().cloned().collect::<Vec<_>>(), files)
+                .collect::<Vec<_>>()
         };
-        close_slots(files).await;
-        for slot in slots {
+        for slot in &slots {
+            slot.end.cancel();
             let mut ownership = slot.ordered.lock().await;
+            ownership.writer = None;
             if let Some(client) = slot.client.get() {
-                ownership.refresh(client);
-            }
-            if ownership
-                .writer
-                .as_ref()
-                .is_some_and(|writer| writer.app == app)
-            {
-                ownership.writer = None;
-                if let Some(client) = slot.client.get() {
-                    // If release fails, disconnect still prevents lease reuse.
-                    if client.call(Request::Release).await.is_err() {
-                        client.disconnect().await;
-                    }
+                // A handoff may have granted this attachment a lease after its last
+                // local call. Release with acknowledgement even without cached evidence.
+                if client.call(Request::Release).await.is_err() {
+                    client.disconnect().await;
                 }
             }
         }
+        close_slots(slots).await;
     }
 
     pub async fn forget(&self, host: EndpointId) {
@@ -327,7 +326,7 @@ impl Broker {
                 "session": session,
                 "app": app,
                 "lifecycle": lifecycle,
-                "writer": ownership.writer.as_ref().map(|writer| writer.app),
+                "writer": ownership.writer.as_ref().map(|_| app),
             }));
         }
         serde_json::json!({ "connections": connections })
@@ -391,6 +390,9 @@ impl Drop for ActiveSlot {
 
 impl Slot {
     fn evictable(&self) -> bool {
+        if self.collaboration.load(Ordering::Acquire) {
+            return false;
+        }
         if self.users.load(Ordering::Acquire) != 0 {
             return false;
         }
@@ -407,7 +409,6 @@ impl Slot {
 async fn ordered_call(
     client: Client,
     mut ownership: OwnedMutexGuard<Ownership>,
-    app: EndpointId,
     expires: Option<u64>,
     request: Request,
 ) -> Result<Response> {
@@ -450,22 +451,45 @@ async fn ordered_call(
         }
         ownership.writer = None;
     }
-    match &request {
-        Request::Claim => {
-            if ownership
-                .writer
-                .as_ref()
-                .is_some_and(|writer| writer.app != app)
-            {
-                return Err(Error::Busy);
-            }
+    let needs_writer = matches!(
+        &request,
+        Request::Claim
+            | Request::Release
+            | Request::Input { .. }
+            | Request::Key { .. }
+            | Request::Resize { .. }
+            | Request::Collaborate(
+                crate::collaboration::Command::Handoff { .. }
+                    | crate::collaboration::Command::DecideControl { .. }
+            )
+    );
+    if needs_writer
+        && client
+            .negotiated_protocol()
+            .await?
+            .capabilities
+            .supports("collaboration")
+    {
+        let snapshot = client.collaboration().await?;
+        ownership.refresh(&client);
+        ownership.writer = (snapshot.writer == Some(snapshot.you)).then_some(Writer { expires });
+        if matches!(&request, Request::Claim)
+            && snapshot.writer.is_some()
+            && ownership.writer.is_none()
+        {
+            return Err(Error::Busy);
         }
-        Request::Release | Request::Input { .. } | Request::Key { .. } | Request::Resize { .. } => {
-            if ownership
-                .writer
-                .as_ref()
-                .is_none_or(|writer| writer.app != app)
-            {
+    }
+    match &request {
+        Request::Release
+        | Request::Input { .. }
+        | Request::Key { .. }
+        | Request::Resize { .. }
+        | Request::Collaborate(
+            crate::collaboration::Command::Handoff { .. }
+            | crate::collaboration::Command::DecideControl { .. },
+        ) => {
+            if ownership.writer.is_none() {
                 return Err(Error::Denied);
             }
         }
@@ -491,8 +515,11 @@ async fn ordered_call(
         }
     }
     let response = response?;
+    if let Response::Collaboration(snapshot) = &response {
+        ownership.writer = (snapshot.writer == Some(snapshot.you)).then_some(Writer { expires });
+    }
     if claim {
-        ownership.writer = Some(Writer { app, expires });
+        ownership.writer = Some(Writer { expires });
     } else if release {
         ownership.writer = None;
     }

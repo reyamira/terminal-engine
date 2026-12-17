@@ -44,6 +44,19 @@ impl Host {
         matches!(&self.owner, Mailbox::Standalone(_))
     }
 
+    /// Owner-only revocation. Connected observers remain attached.
+    /// A peer's grant still determines whether it may make a new explicit claim.
+    pub async fn revoke_control(&self, session: SessionId) -> Result<()> {
+        self.ask(
+            Uuid::nil(),
+            crate::SecretKey::from_bytes(&[0; 32]).public(),
+            Access::ALL,
+            HostRequest::RevokeControl(session),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
     /// Inspect the current authoritative writer connection without claiming input.
     /// Correlate this UUID with `Server::active()`. Unknown sessions return an error.
     pub async fn writer(&self, session: SessionId) -> Result<Option<Uuid>> {

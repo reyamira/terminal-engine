@@ -1,0 +1,120 @@
+# Policy-controlled remote execution
+
+`terminal_engine_remote::execution` runs host-defined operations over authenticated Iroh connections.
+It does not expose terminal input as a task API.
+It does not accept remote executables, shell text, environment entries, or working directories.
+
+## Explicit opt-in
+
+Create an `execution::Server` and bind a dedicated endpoint with `Network::bind_execution()`.
+Ordinary `Network::bind()` and device endpoints do not advertise or dial the execution protocol.
+The execution ALPN is `terminal-engine/execution/1`.
+The endpoint retains the existing explicit-address and relay allowlist rules.
+No public relay or discovery service is enabled automatically.
+
+Register each authenticated peer key with `Service::set_grant` before accepting its requests.
+Unknown peers receive no execution access.
+Terminal read or writer permissions do not imply execution permissions.
+The host supplies operation names in each grant.
+Environment inspection and artifact access require separate grant flags.
+Tasks, results, cancellation, and history remain scoped to their submitting peer.
+
+## Host operations
+
+An `Operation` selects an absolute executable, an absolute working directory, fixed arguments, and a timeout.
+The host can include named parameters in argument templates.
+Every parameter value must exactly match the host's allowlist.
+Parameters become individual process arguments, not concatenated shell text.
+The host must not pass untrusted values to a shell interpreter.
+
+The child environment starts empty.
+Only host-configured environment entries and `TERMINAL_ENGINE_ARTIFACT_DIR` are supplied.
+Standard input is closed.
+The task cannot request inherited secrets or interactive terminal access.
+
+```rust,no_run
+use terminal_engine_remote::execution::{Argument, Operation, Policy, Server};
+
+# async fn example() -> terminal_engine_remote::Result<()> {
+let mut policy = Policy::default();
+let mut greeting = Operation::new("/usr/bin/printf", "/tmp");
+greeting.arguments = vec![Argument::Literal("hello\n".into())];
+policy.operations.insert("greeting".into(), greeting);
+let server = Server::start(policy).await?;
+// Register peer grants and serve an explicitly enabled execution endpoint.
+server.shutdown().await;
+# Ok(())
+# }
+```
+
+## Submission and supervision
+
+`Command` contains an operation name, allowlisted parameters, a UUID, and a sequence number.
+Use a fresh UUID and a strictly increasing sequence for each intentional invocation.
+`last_sequence` returns the peer's last accepted sequence after reconnection.
+Concurrent producers must coordinate sequence allocation and submission order.
+A retained identical command returns its original task without running it again.
+A changed command with the same UUID is denied.
+An old sequence remains rejected after result eviction or grant replacement.
+
+A network failure during submission can leave the outcome uncertain.
+Query the task UUID or retained history before starting another intentional invocation.
+Do not replace an uncertain command with a fresh UUID to retry it.
+
+The supervisor owns accepted tasks independently of client connections and listener shutdown.
+A disconnected client can reconnect, inspect its task, or cancel it.
+`wait` uses task notifications and a bounded long-poll deadline, not periodic process checks.
+Deadlines include queue time and cannot exceed the operation's host timeout.
+Queued cancellation completes immediately.
+Running cancellation kills the owned process group and reaps the leader.
+Grant removal, grant replacement, grant expiry, and supervisor shutdown cancel unfinished tasks.
+
+`Server::shutdown()` waits for worker cleanup.
+Dropping the server requests cancellation but cannot wait for cleanup.
+Keep the Tokio runtime alive until `shutdown()` completes.
+`Service::serve` borrows the endpoint; the caller must close that endpoint separately.
+Only one listener can serve a supervisor at a time.
+
+## Results, artifacts, and retention
+
+Results contain status, exit code, separate stdout and stderr captures, artifact descriptors, and collection errors.
+Output capture drains both pipes concurrently but retains only the configured byte ceiling for each pipe.
+`truncated` identifies byte-ceiling loss or an inherited pipe that did not close before final drain expired.
+Artifact failures remain explicit even when the process exits successfully.
+
+Each task receives a new private artifact directory through `TERMINAL_ENGINE_ARTIFACT_DIR`.
+Host artifact declarations select relative paths inside that directory.
+The working directory is never an artifact source.
+Previous runs and concurrent tasks therefore do not share an artifact output directory.
+Artifact reads reject symlinks, parent traversal, and non-regular files.
+The supervisor snapshots artifacts before deleting the temporary directory.
+Descriptors contain a size and BLAKE3 digest.
+Reads return at most `ARTIFACT_CHUNK` bytes and require both ownership and artifact permission.
+
+History pages contain metadata only and use the submitting peer's sequence as the page cursor.
+Results and immutable artifact snapshots share count and byte retention ceilings.
+Eviction removes the result and artifact bytes together.
+Queues, worker counts, connections, streams, output capture, artifact capture, and registered principals have explicit bounds.
+History and replay protection last only for this supervisor process.
+This module does not persist tasks across host process or operating-system restart.
+
+## Host ownership and security limits
+
+Execution runs with the host process's operating-system identity.
+This module is not a sandbox, container, filesystem permission boundary, or hostile-code executor.
+Only publish operations that are safe for every parameter value in their allowlists.
+Use a restricted account or an external sandbox when an operation needs stronger isolation.
+Captured output and artifacts can contain private information.
+Grant access only to trusted peers and only for the required operations.
+
+Working directories and installed executables remain host-owned resources.
+Concurrent operations can affect the same working directory unless the host selects isolated directories.
+The private artifact directory prevents accidental cross-task export; it does not restrict a trusted program's filesystem access.
+A malicious program with the same OS identity can deliberately read other host files or escape its process group.
+Programs must not escape their supervised process group.
+Group cleanup occurs before the leader is reaped, so numeric PID reuse cannot target a later process group.
+An escaped descendant cannot extend pipe capture indefinitely; final drain has a separate deadline.
+OS-level CPU, memory, filesystem, and disk quotas remain the host's responsibility.
+
+The supervised backend currently requires Unix.
+Other platforms reject server construction rather than claim incomplete process-tree supervision.

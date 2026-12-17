@@ -29,8 +29,12 @@ mod graphics;
 mod intelligence;
 #[cfg(feature = "session")]
 pub mod interaction;
+#[cfg(feature = "interchange")]
+pub mod interchange;
 #[cfg(feature = "session")]
 mod model;
+#[cfg(feature = "session")]
+pub mod observability;
 #[cfg(any(
     feature = "accessibility",
     feature = "recognition",

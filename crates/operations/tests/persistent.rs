@@ -556,6 +556,25 @@ fn document_capture_requires_connection_lease_and_explicit_consent() {
     let history = reader.call("document_history", json!({"limit":1}));
     assert_eq!(history["commands"][0]["output"]["value"], "public-output");
     assert!(history["commands"][0].get("screen").is_none());
+    let page = reader.call(
+        "document_page",
+        json!({"limit":1,"query":{"exit":"success"}}),
+    );
+    assert_eq!(page["commands"][0]["output"]["value"], "public-output");
+    let safe = reader.call("document_export", json!({"max_bytes":4096}));
+    assert!(
+        !safe["document_json"]
+            .as_str()
+            .unwrap()
+            .contains("public-output")
+    );
+    let disclosed = reader.call("document_export", json!({"max_bytes":4096,"output":true}));
+    assert!(
+        disclosed["document_json"]
+            .as_str()
+            .unwrap()
+            .contains("public-output")
+    );
     assert_eq!(
         reader.call("document_search", json!({"literal":"output"}))["matches"][0]["range"],
         json!({"start":7,"end":13})

@@ -23,6 +23,20 @@ These guides describe the current checkout. Use the matching release source for 
 Use path dependencies for unreleased features.
 Commands that use `scripts/`, `crates/`, or examples require a checkout or extracted source bundle.
 
+## Build a multi-device environment
+
+The following guides cover the unreleased 0.5 API. Start with the smallest
+capability that fits your application.
+
+- [Session mobility](https://github.com/reyamira/terminal-engine/blob/main/docs/session-mobility.md) reconnects to a live session. A reference identifies a session, not a credential.
+- [Workspaces](https://github.com/reyamira/terminal-engine/blob/main/docs/workspaces.md) group references across hosts. Keep pane layout in the application.
+- [Collaboration](https://github.com/reyamira/terminal-engine/blob/main/docs/collaboration.md) coordinates participants and control. Observing a session does not grant write access.
+- [Remote execution](https://github.com/reyamira/terminal-engine/blob/main/docs/execution.md) runs host-approved tasks through a separate, opt-in service.
+- [Documents](https://github.com/reyamira/terminal-engine/blob/main/docs/documents.md) support queries and updates across retained commands.
+- [Session interchange](https://github.com/reyamira/terminal-engine/blob/main/docs/interchange.md) transfers historical data, not a live process or its permissions.
+- [Observability](https://github.com/reyamira/terminal-engine/blob/main/docs/observability.md) exposes runtime metrics separately from terminal contents.
+- [Client interfaces](https://github.com/reyamira/terminal-engine/blob/main/docs/client-interfaces.md) describe Python and generated client support.
+
 ## Add the engine
 
 Keep all engine packages on the same version:
@@ -66,6 +80,7 @@ Cargo combines features requested by all dependents.
 | `automation` | Adds observation and waits to `session`. Does not require local process ownership. |
 | `recording` | Adds session capture, timed playback, seeking and asciicast exchange to `session`. |
 | `document` | Adds opt-in, bounded command history and historical output to `recording`. |
+| `interchange` | Adds versioned session import and export with integrity checks to `document`. |
 | `history-store` | Adds private, durable command results to `document` on Unix. |
 | `recognition` | Adds content detection for text and terminal cells to `session`. |
 | `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |

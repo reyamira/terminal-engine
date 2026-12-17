@@ -229,19 +229,35 @@ pub trait Terminal {
     fn terminate(request: Terminate) -> Result<Terminated, Failure>;
     /// Begin bounded future command-output capture. Requires document permission and explicit consent. Never captures screens.
     #[operation(exposures = exposures)]
-    fn document_start(request: crate::document::Start) -> Result<opcon::JsonValue, Failure>;
+    fn document_start(
+        request: crate::document::Start,
+    ) -> Result<crate::document::CaptureState, Failure>;
     /// Stop future command-output capture while retaining existing history.
     #[operation(exposures = exposures)]
-    fn document_stop(request: Observe) -> Result<opcon::JsonValue, Failure>;
+    fn document_stop(request: Observe) -> Result<crate::document::CaptureState, Failure>;
     /// Stop capture and remove retained history. Memory erasure is not guaranteed.
     #[operation(exposures = exposures)]
-    fn document_clear(request: Observe) -> Result<opcon::JsonValue, Failure>;
+    fn document_clear(request: Observe) -> Result<crate::document::Cleared, Failure>;
     /// Read a bounded page of explicitly captured command history. Requires document permission.
     #[operation(exposures = exposures)]
-    fn document_history(request: crate::document::History) -> Result<opcon::JsonValue, Failure>;
+    fn document_history(
+        request: crate::document::History,
+    ) -> Result<crate::document::HistoryResult, Failure>;
     /// Search explicitly captured command output with a case-sensitive literal. Requires document permission.
     #[operation(exposures = exposures)]
-    fn document_search(request: crate::document::Search) -> Result<opcon::JsonValue, Failure>;
+    fn document_search(
+        request: crate::document::Search,
+    ) -> Result<crate::document::SearchResult, Failure>;
+    /// Query a bounded document page. Cursors bind the query and exclude later appends.
+    #[operation(exposures = exposures)]
+    fn document_page(
+        request: crate::document::PageRequest,
+    ) -> Result<crate::document::PageResult, Failure>;
+    /// Export bounded document JSON. Output requires explicit disclosure; screens are never exported.
+    #[operation(exposures = exposures)]
+    fn document_export(
+        request: crate::document::ExportRequest,
+    ) -> Result<crate::document::ExportResult, Failure>;
 }
 
 impl TerminalRequest {
@@ -262,6 +278,8 @@ impl TerminalRequest {
             Self::DocumentClear { .. } => "document_clear",
             Self::DocumentHistory { .. } => "document_history",
             Self::DocumentSearch { .. } => "document_search",
+            Self::DocumentPage { .. } => "document_page",
+            Self::DocumentExport { .. } => "document_export",
         }
     }
 }

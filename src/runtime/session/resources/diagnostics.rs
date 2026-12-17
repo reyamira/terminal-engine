@@ -61,6 +61,17 @@ pub struct SessionDiagnostics {
 }
 
 impl Session {
+    /// Structured content-free resource and IO metrics. Walks native memory on
+    /// demand without parsing, rendering, decompressing or querying OS processes.
+    pub fn metrics(&self) -> crate::Result<crate::observability::SessionMetrics> {
+        let state = self.diagnostics();
+        Ok(crate::observability::SessionMetrics {
+            io: crate::observability::IoMetrics::new(self.throughput(), &state),
+            resources: self.memory_usage()?.into(),
+            state,
+        })
+    }
+
     /// What is waiting at the engine boundary, without serving a tick or
     /// inspecting foreground process details. No report proves execution.
     pub fn diagnostics(&self) -> SessionDiagnostics {

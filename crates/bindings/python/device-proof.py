@@ -169,6 +169,16 @@ def proof(binary):
             same_target = client.target(first)
             other_target = client.target(second)
             assert target.lease() == te.DeviceLeaseState.UNCLAIMED
+            semantic = target.semantic_snapshot()
+            assert semantic.cursor.session_id == first.session_id
+            assert semantic.snapshot is not None
+            try:
+                target.semantic_watch(semantic.cursor, 20)
+            except te.RemoteError.TimedOut:
+                pass
+            else:
+                raise AssertionError("idle target semantic watch did not time out")
+            assert target.lease() == te.DeviceLeaseState.UNCLAIMED
             denied(lambda: target.key(te.remote_input_id(), typed_key("no-claim")))
             target.claim()
             assert same_target.lease() == te.DeviceLeaseState.HELD

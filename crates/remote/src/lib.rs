@@ -6,15 +6,18 @@ pub mod artifact;
 #[cfg(feature = "blobs")]
 mod blobs;
 mod client;
+pub mod collaboration;
 #[cfg(feature = "delivery-store")]
 pub mod delivery;
 #[cfg(feature = "device")]
 pub mod device;
+pub mod execution;
 mod files;
 mod host;
 mod identity;
 mod keys;
 mod launch;
+pub mod mobility;
 mod network;
 mod protocol;
 mod replica;
@@ -24,7 +27,9 @@ mod server;
 #[cfg(feature = "device")]
 pub mod supervisor;
 pub mod target;
+pub mod telemetry;
 mod validation;
+pub mod workspace;
 
 pub use client::*;
 pub use files::Files;

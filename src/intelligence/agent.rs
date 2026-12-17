@@ -29,6 +29,9 @@ pub struct AgentMetadata {
     pub detail: Option<String>,
     pub task_list: Option<Vec<String>>,
     pub task_progress: Option<AgentTaskProgress>,
+    /// Latest explicit task-progress report, not a title, status or detail update.
+    #[serde(default)]
+    pub task_progress_revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +77,7 @@ impl AgentMetadata {
             detail: None,
             task_list: None,
             task_progress: None,
+            task_progress_revision: 0,
         }
     }
 }
@@ -122,7 +126,7 @@ pub(super) fn update(agent: &mut Option<AgentMetadata>, payload: &[u8], revision
                 let Some(id) = decode(value) else {
                     return false;
                 };
-                if display_text(id.as_bytes()) != id {
+                if !super::text::is_display_text(&id) {
                     return false;
                 }
                 patch.session_id = Some(Some(id));
@@ -146,6 +150,7 @@ pub(super) fn update(agent: &mut Option<AgentMetadata>, payload: &[u8], revision
         return agent.take().is_some();
     }
     let status_reported = patch.status.is_some();
+    let progress_reported = patch.task_progress.is_some();
 
     let code_changed = patch
         .code_agent
@@ -173,9 +178,12 @@ pub(super) fn update(agent: &mut Option<AgentMetadata>, payload: &[u8], revision
         if status_reported {
             next.status_revision = revision;
         }
+        if progress_reported {
+            next.task_progress_revision = revision;
+        }
         let changed = agent.as_ref() != Some(&next);
         *agent = Some(next);
-        return changed || status_reported;
+        return changed || status_reported || progress_reported;
     }
     let Some(agent) = agent.as_mut() else {
         return false;
@@ -184,7 +192,10 @@ pub(super) fn update(agent: &mut Option<AgentMetadata>, payload: &[u8], revision
     if status_reported {
         agent.status_revision = revision;
     }
-    changed || status_reported
+    if progress_reported {
+        agent.task_progress_revision = revision;
+    }
+    changed || status_reported || progress_reported
 }
 
 fn apply(agent: &mut AgentMetadata, patch: Patch) -> bool {

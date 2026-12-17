@@ -12,6 +12,8 @@ mod artifacts;
 pub(crate) mod owner;
 mod replica;
 pub(crate) use replica::SharedReplica;
+mod semantic;
+pub use semantic::*;
 
 type Result<T, E = RemoteError> = std::result::Result<T, E>;
 type ReplicaOwner = Rc<SharedReplica>;

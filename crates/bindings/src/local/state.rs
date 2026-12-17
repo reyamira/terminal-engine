@@ -15,6 +15,18 @@ pub(crate) enum Request {
     DocumentExport(Reply<Option<String>>),
     DocumentSearch(String, u32, Reply<Vec<DocumentMatch>>),
     DocumentResolve(document::Reference, Reply<Option<String>>),
+    DocumentPage(
+        document::Query,
+        Option<String>,
+        u32,
+        Reply<Option<DocumentPage>>,
+    ),
+    DocumentExportFiltered(
+        document::Query,
+        document::ExportPrivacy,
+        usize,
+        Reply<Option<Vec<u8>>>,
+    ),
     Create(bool, Reply<(u64, Arc<AtomicBool>, Arc<AtomicBool>)>),
     Ownership(u64, bool, Reply<()>),
     Dispatch(u64, native::InteractionEvent, Reply<InteractionResult>),
@@ -160,6 +172,27 @@ impl State {
                     .and_then(|doc| doc.resolve(reference))
                     .map(str::to_owned))
             }),
+            Request::DocumentPage(query, cursor, limit, reply) => session!(reply, |session| {
+                let active = session.document();
+                active
+                    .as_deref()
+                    .or(self.stopped_document.as_ref())
+                    .map(|doc| documents::page(doc, query, cursor, limit))
+                    .transpose()
+            }),
+            Request::DocumentExportFiltered(query, privacy, max_bytes, reply) => {
+                session!(reply, |session| {
+                    let active = session.document();
+                    active
+                        .as_deref()
+                        .or(self.stopped_document.as_ref())
+                        .map(|doc| {
+                            doc.export_json(&query, privacy, max_bytes)
+                                .map_err(crate::engine)
+                        })
+                        .transpose()
+                })
+            }
             Request::Create(view, reply) => session!(reply, |session| {
                 let target = if view {
                     let live = Arc::new(AtomicBool::new(true));

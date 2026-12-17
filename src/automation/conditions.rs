@@ -64,6 +64,34 @@ pub enum SignalCondition {
         code_agent: Option<String>,
         status: crate::AgentStatus,
     },
+    /// Exact program identity and explicit report scope. None selects the root.
+    ProgramInContext {
+        id: String,
+        context_id: Option<String>,
+        state: ProgramState,
+        #[serde(default)]
+        kind: Option<BlockedKind>,
+        #[serde(default)]
+        progress: Option<u8>,
+    },
+    /// OSC 9;4 from one exact execution scope, not a restored ancestor report.
+    ProgressInContext {
+        context_id: Option<String>,
+        state: ProgressSignalState,
+        at_least: Option<u8>,
+    },
+    /// TAP task counts from one explicit scope. This does not prove task success.
+    AgentTaskProgress {
+        code_agent: Option<String>,
+        context_id: Option<String>,
+        at_least: u8,
+    },
+    /// Exact TAP status in an explicit scope. None selects only the root.
+    AgentStatusInContext {
+        code_agent: Option<String>,
+        context_id: Option<String>,
+        status: crate::AgentStatus,
+    },
 }
 
 fn context_matches(
@@ -110,6 +138,7 @@ impl SignalCondition {
                     state: actual_state,
                     kind: actual_kind,
                     progress: actual_progress,
+                    ..
                 },
             ) if id == actual_id => {
                 state == actual_state
@@ -143,13 +172,70 @@ impl SignalCondition {
                 id.as_ref().is_none_or(|id| exit.context_id == *id)
                     && reason.is_none_or(|reason| exit.reason == Some(reason))
             }
-            (Self::AgentStatus { code_agent, status }, SignalTransitionKind::Agent(agent)) => {
+            (
+                Self::AgentStatus { code_agent, status }
+                | Self::AgentStatusInContext {
+                    code_agent, status, ..
+                },
+                SignalTransitionKind::Agent(agent),
+            ) => {
                 let agent = agent.as_ref()?;
                 let actual = agent.status?;
+                if let Self::AgentStatusInContext { context_id, .. } = self
+                    && agent.context_id != *context_id
+                {
+                    return None;
+                }
                 code_agent
                     .as_ref()
                     .is_none_or(|expected| *expected == agent.code_agent)
                     && actual == *status
+            }
+            (
+                Self::ProgramInContext {
+                    id,
+                    context_id,
+                    state,
+                    kind,
+                    progress,
+                },
+                SignalTransitionKind::Program {
+                    id: actual_id,
+                    context_id: actual_context,
+                    state: actual_state,
+                    kind: actual_kind,
+                    progress: actual_progress,
+                },
+            ) if id == actual_id && context_id == actual_context => {
+                state == actual_state
+                    && kind.is_none_or(|kind| *actual_kind == Some(kind))
+                    && progress.is_none_or(|progress| *actual_progress == Some(progress))
+            }
+            (
+                Self::ProgressInContext {
+                    context_id,
+                    state,
+                    at_least,
+                },
+                SignalTransitionKind::Progress(Some(progress)),
+            ) if *context_id == progress.context_id => {
+                progress.state == *state
+                    && at_least.is_none_or(|minimum| {
+                        progress.progress.is_some_and(|value| value >= minimum)
+                    })
+            }
+            (
+                Self::AgentTaskProgress {
+                    code_agent,
+                    context_id,
+                    at_least,
+                },
+                SignalTransitionKind::Agent(Some(agent)),
+            ) if *context_id == agent.context_id => {
+                code_agent
+                    .as_ref()
+                    .is_none_or(|code| *code == agent.code_agent)
+                    && agent.task_progress?.percent()? >= *at_least
             }
             _ => return None,
         })
@@ -204,13 +290,64 @@ impl SignalCondition {
                 id.as_ref().is_none_or(|id| exit.context_id == *id)
                     && reason.is_none_or(|reason| exit.reason == Some(reason))
             }
-            Self::AgentStatus { code_agent, status } => {
+            Self::AgentStatus { code_agent, status }
+            | Self::AgentStatusInContext {
+                code_agent, status, ..
+            } => {
                 let agent = signals.agent.as_ref()?;
                 agent.status?;
+                if let Self::AgentStatusInContext { context_id, .. } = self
+                    && agent.context_id != *context_id
+                {
+                    return None;
+                }
                 code_agent
                     .as_ref()
                     .is_none_or(|expected| *expected == agent.code_agent)
                     && agent.status == Some(*status)
+            }
+            Self::ProgramInContext {
+                id,
+                context_id,
+                state,
+                kind,
+                progress,
+            } => {
+                let program = signals
+                    .programs
+                    .iter()
+                    .find(|program| program.id == *id && program.context_id == *context_id)?;
+                program.state == *state
+                    && kind.is_none_or(|kind| program.kind == Some(kind))
+                    && progress.is_none_or(|progress| program.progress == Some(progress))
+            }
+            Self::ProgressInContext {
+                context_id,
+                state,
+                at_least,
+            } => {
+                let progress = signals.progress.as_ref()?;
+                if progress.context_id != *context_id {
+                    return None;
+                }
+                progress.state == *state
+                    && at_least.is_none_or(|minimum| {
+                        progress.progress.is_some_and(|value| value >= minimum)
+                    })
+            }
+            Self::AgentTaskProgress {
+                code_agent,
+                context_id,
+                at_least,
+            } => {
+                let agent = signals.agent.as_ref()?;
+                if agent.context_id != *context_id {
+                    return None;
+                }
+                code_agent
+                    .as_ref()
+                    .is_none_or(|code| *code == agent.code_agent)
+                    && agent.task_progress?.percent()? >= *at_least
             }
         })
     }
@@ -249,9 +386,16 @@ impl SignalCondition {
             ));
         }
         observed_after(session, after_revision, |kind| {
-            if matches!(self, Self::AgentStatus { .. })
-                && matches!(kind, SignalTransitionKind::Agent(Some(agent))
+            if matches!(
+                self,
+                Self::AgentStatus { .. } | Self::AgentStatusInContext { .. }
+            ) && matches!(kind, SignalTransitionKind::Agent(Some(agent))
                     if agent.status_revision <= after_revision)
+            {
+                None
+            } else if matches!(self, Self::AgentTaskProgress { .. })
+                && matches!(kind, SignalTransitionKind::Agent(Some(agent))
+                    if agent.task_progress_revision <= after_revision)
             {
                 None
             } else {
@@ -266,7 +410,12 @@ impl SignalCondition {
         }
         if matches!(
             self,
-            Self::AgentStatus { .. } | Self::Progress { .. } | Self::ProgressCompleted
+            Self::AgentStatus { .. }
+                | Self::AgentStatusInContext { .. }
+                | Self::AgentTaskProgress { .. }
+                | Self::Progress { .. }
+                | Self::ProgressInContext { .. }
+                | Self::ProgressCompleted
         ) {
             let mut result = Ok(None);
             session.signal_matches(|state| {
@@ -278,7 +427,11 @@ impl SignalCondition {
                                 current.context_id == observed.context_id
                                     && current.code_agent == observed.code_agent
                                     && current.session_id == observed.session_id
-                                    && observed.status_revision > after_revision
+                                    && if matches!(self, Self::AgentTaskProgress { .. }) {
+                                        observed.task_progress_revision > after_revision
+                                    } else {
+                                        observed.status_revision > after_revision
+                                    }
                             })
                         }
                         SignalTransitionKind::Progress(Some(observed)) => state

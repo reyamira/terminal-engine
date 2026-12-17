@@ -55,6 +55,12 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
             .preflight(&Request::Semantic)
             .is_err()
     );
+    assert!(selected.preflight(&Request::Collaboration).is_ok());
+    assert!(
+        crate::NegotiatedProtocol::legacy()
+            .preflight(&Request::Collaboration)
+            .is_err()
+    );
     assert!(
         crate::NegotiatedProtocol::legacy()
             .require("artifact_blobs")

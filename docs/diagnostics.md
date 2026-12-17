@@ -9,9 +9,11 @@ Do not parse error messages or treat silence as application readiness.
 | --- | --- | --- |
 | Rust session | `Session::diagnostics()` | Owner work, exit and drain state, transport pressure, byte counts, and protocol evidence |
 | Scheduler | `service_statistics()` and `diagnostics()` | Service work and reported resource use, not total process memory |
+| Privacy-safe observability | `Session::metrics()`, `Scheduler::metrics()`, and `observability` | Typed resource aggregates, latency histograms, and bounded content-free traces |
 | Owned PTY | `transport_diagnostics()` and `input_delivery(receipt)` | Queue pressure and admitted byte delivery, not child consumption |
 | Operations CLI, JSON lines, or MCP | `diagnostics` and `delivery` | The same host contracts, subject to operation grants |
 | Native remote connection | `Client::diagnostics().await` | Connection lifecycle, generation, negotiated support, routes, and command evidence |
+| Typed remote telemetry | `Client::telemetry()` and `telemetry::RemoteTelemetry` | Identifier-free local command evidence, connection transitions, and path health |
 | Fixed remote target | `TargetClient::diagnostics()` | Local lease evidence, synchronization, exit, drain, and the last uncertain input ID |
 | Python session | `diagnostics_json()` | Content-free session state |
 | Renderer | `fallback_diagnostic()` and `fallback_reason()` | Backend selection and fallback cause |
@@ -99,5 +101,7 @@ If a report needs such data, obtain consent and use private storage.
 
 For a useful report, include the package version, enabled features, operating system, owner model, structured error category, and relevant counters.
 State whether evidence came from compilation, a local process check, a network check, or physical GPU hardware.
+
+For bounded metrics, latency measurements, and lifecycle traces, see [observability](observability.md).
 
 See the [compatibility policy](compatibility.md) and [capability index](../README.md).

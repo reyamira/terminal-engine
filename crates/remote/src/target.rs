@@ -124,6 +124,79 @@ impl TargetClient {
         self.lease
     }
 
+    /// A credential-free reference for network targets. Local hosts need an
+    /// application-owned mapping to a stable owner key.
+    pub fn session_ref(&self) -> Option<crate::mobility::SessionRef> {
+        self.host().map(|owner| crate::mobility::SessionRef {
+            owner,
+            session: self.session,
+        })
+    }
+
+    /// Read host-authoritative membership without acquiring writer authority.
+    pub async fn collaboration(&mut self) -> Result<crate::collaboration::Snapshot> {
+        let response = self.read_request(Request::Collaboration).await?;
+        self.collaboration_response(response)
+    }
+
+    /// Change collaboration metadata. Any acquired writer authority still needs
+    /// an explicit `claim` acknowledgement before this handle can send input.
+    pub async fn collaborate(
+        &mut self,
+        command: crate::collaboration::Command,
+    ) -> Result<crate::collaboration::Snapshot> {
+        if matches!(command, crate::collaboration::Command::Handoff { .. }) {
+            return Err(Error::Invalid(
+                "use handoff to transfer writer authority".into(),
+            ));
+        }
+        let previous = self.begin_read()?;
+        // Metadata changes are not replayed. Cancellation can leave their outcome unknown.
+        let result = self
+            .target
+            .call(self.session, Request::Collaborate(command))
+            .await;
+        let response = self.finish_read(previous, result)?;
+        self.collaboration_response(response)
+    }
+
+    /// Atomically transfer the current writer to an attached participant.
+    /// Failure or cancellation leaves uncertain evidence and never reclaims control.
+    /// The successor explicitly calls `claim` to acknowledge its new authority.
+    pub async fn handoff(&mut self, participant: Uuid) -> Result<crate::collaboration::Snapshot> {
+        self.begin_write()?;
+        let response = self
+            .target
+            .call(
+                self.session,
+                Request::Collaborate(crate::collaboration::Command::Handoff { participant }),
+            )
+            .await?;
+        let snapshot = self.collaboration_response(response)?;
+        if snapshot.writer != Some(participant) {
+            return Err(unexpected());
+        }
+        self.target.reconnected();
+        self.lease = LeaseState::Unclaimed;
+        Ok(snapshot)
+    }
+
+    fn collaboration_response(
+        &mut self,
+        response: Response,
+    ) -> Result<crate::collaboration::Snapshot> {
+        let Response::Collaboration(snapshot) = response else {
+            return Err(unexpected());
+        };
+        if snapshot.cursor.session != self.session {
+            return Err(unexpected());
+        }
+        if self.lease == LeaseState::Held && snapshot.writer != Some(snapshot.you) {
+            self.lease = LeaseState::Unclaimed;
+        }
+        Ok(snapshot)
+    }
+
     /// Capture the current local replica without exposing mutable target identity.
     pub fn observation(&self) -> Result<terminal_engine::automation::Observation> {
         self.replica.observation()
@@ -143,6 +216,20 @@ impl TargetClient {
         } else {
             self.lease = previous;
         }
+        self.sync().await
+    }
+
+    /// Explicitly replace a direct connection and refresh the fixed attachment.
+    /// Never reclaim a writer or repeat pending input. Brokers own their routes.
+    pub async fn reconnect(&mut self) -> Result<()> {
+        self.check_open()?;
+        if self.lease == LeaseState::Held {
+            self.lease = LeaseState::Uncertain;
+        }
+        if let Some(client) = self.target.direct_client() {
+            client.reconnect().await?;
+        }
+        self.target.reconnected();
         self.sync().await
     }
 

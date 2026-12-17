@@ -20,7 +20,6 @@ pub struct Intelligence {
     suspended_agents: Vec<super::AgentMetadata>,
     // One progress report per explicit scope, including the root.
     progress_reports: Vec<ProgressSignal>,
-    pub(super) program_contexts: Vec<Option<String>>,
 }
 
 impl Intelligence {
@@ -560,7 +559,6 @@ impl Intelligence {
         self.primary_prompt = None;
         self.commands.reset();
         self.suspended_agents.clear();
-        self.program_contexts.clear();
         self.progress_reports.clear();
         self.state = TerminalIntelligence {
             revision: self.state.revision,

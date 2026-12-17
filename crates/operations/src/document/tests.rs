@@ -169,3 +169,104 @@ fn document_access_requires_host_permission_and_limits_validate_before_capture()
         assert!(scheduler.session(id).unwrap().document().is_none());
     }
 }
+
+#[test]
+fn document_pages_bind_queries_and_exports_require_disclosure() {
+    let mut scheduler = Scheduler::default();
+    let id = scheduler
+        .insert(Session::replay(SessionOptions::default()).unwrap())
+        .unwrap();
+    let mut operations = TerminalOperations::new(Permissions::all());
+    operations.set_latest(&scheduler, id).unwrap();
+    call(
+        &mut operations,
+        &mut scheduler,
+        "document_start",
+        json!({"capture_consent":true,"max_commands":8,"max_bytes":8192,"max_output_bytes":2048}),
+    )
+    .unwrap();
+    scheduler
+        .with_session(id, |session| {
+            session.feed(
+                b"\x1b]133;C\x07first\x1b]133;D;1\x07\r\n\x1b]133;C\x07second\x1b]133;D;0\x07",
+            )
+        })
+        .unwrap()
+        .1
+        .unwrap();
+    let first = call(
+        &mut operations,
+        &mut scheduler,
+        "document_page",
+        json!({"limit":1}),
+    )
+    .unwrap();
+    let typed: super::PageResult = serde_json::from_value(first.clone()).unwrap();
+    assert_eq!(typed.commands[0].exit_code, Some(1));
+    let next = first["next_cursor"].clone();
+    let second = call(
+        &mut operations,
+        &mut scheduler,
+        "document_page",
+        json!({"limit":1,"cursor":next}),
+    )
+    .unwrap();
+    assert_eq!(second["commands"][0]["output"]["value"], "second");
+    assert!(
+        call(
+            &mut operations,
+            &mut scheduler,
+            "document_page",
+            json!({"limit":1,"cursor":next,"query":{"exit":"success"}})
+        )
+        .is_err()
+    );
+    let export = call(
+        &mut operations,
+        &mut scheduler,
+        "document_export",
+        json!({"max_bytes":8192}),
+    )
+    .unwrap();
+    let safe: Value = serde_json::from_str(export["document_json"].as_str().unwrap()).unwrap();
+    assert_eq!(safe["commands"][0]["output"]["value"], "privacy");
+    assert!(!safe.to_string().contains("first"));
+    let export = call(
+        &mut operations,
+        &mut scheduler,
+        "document_export",
+        json!({"max_bytes":8192,"output":true,"query":{"exit":"success"}}),
+    )
+    .unwrap();
+    let disclosed: Value = serde_json::from_str(export["document_json"].as_str().unwrap()).unwrap();
+    assert_eq!(disclosed["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(disclosed["commands"][0]["output"]["value"], "second");
+    assert!(
+        call(
+            &mut operations,
+            &mut scheduler,
+            "document_export",
+            json!({"max_bytes":1})
+        )
+        .is_err()
+    );
+    let mut observer = TerminalOperations::new(Permissions::read_only());
+    observer.set_latest(&scheduler, id).unwrap();
+    assert_eq!(
+        call(&mut observer, &mut scheduler, "document_page", json!({}))
+            .unwrap_err()
+            .code,
+        "permission_denied"
+    );
+    assert_eq!(
+        call(
+            &mut observer,
+            &mut scheduler,
+            "document_export",
+            json!({"max_bytes":8192})
+        )
+        .unwrap_err()
+        .code,
+        "permission_denied"
+    );
+}

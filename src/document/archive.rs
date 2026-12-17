@@ -1,7 +1,9 @@
 //! Durable history contains completed command records, not native state, input or credentials.
 //! Queue admission is nonblocking. One writer batches commits across an operator's sessions.
 
+mod query;
 mod storage;
+pub use query::{ArchiveCursor, ArchivePage, ArchiveQuery};
 #[cfg(test)]
 mod tests;
 
@@ -70,6 +72,7 @@ struct Inner {
     queue: Option<mpsc::SyncSender<Work>>,
     state: Arc<State>,
     writer: Option<JoinHandle<()>>,
+    id: uuid::Uuid,
 }
 
 struct State {
@@ -107,6 +110,7 @@ impl Archive {
             queue: Some(queue),
             state,
             writer: Some(writer),
+            id: uuid::Uuid::new_v4(),
         })))
     }
 

@@ -104,6 +104,43 @@ impl TargetState {
         }
         result
     }
+
+    async fn semantic(
+        &self,
+        since: Option<terminal_engine_remote::SemanticCursor>,
+        timeout: Option<Duration>,
+    ) -> Result<crate::RemoteSemanticUpdate> {
+        let mut closed = self.closed.subscribe();
+        self.check_open()?;
+        let call = async {
+            match self
+                .client
+                .remote(
+                    self.host,
+                    Some(self.session),
+                    terminal_engine_remote::Request::SemanticWatch { since },
+                )
+                .await
+                .map_err(remote)?
+            {
+                terminal_engine_remote::Response::SemanticUpdate(update) => Ok(update.into()),
+                response => Err(crate::remote::unexpected(response)),
+            }
+        };
+        let read = async {
+            match timeout {
+                Some(timeout) => tokio::time::timeout(timeout, call)
+                    .await
+                    .map_err(|_| RemoteError::TimedOut)?,
+                None => call.await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = closed.changed() => Err(RemoteError::Closed),
+            result = read => result,
+        }
+    }
 }
 
 #[derive(uniffi::Enum)]
@@ -219,6 +256,33 @@ impl DeviceTarget {
         self.run(
             |target| async move { serde_json::to_string(&target.diagnostics()?).map_err(failed) },
         )
+    }
+
+    /// Read host semantic evidence without acquiring input ownership.
+    /// The host and approved application must both grant history access.
+    pub fn semantic_snapshot(&self) -> Result<crate::RemoteSemanticUpdate> {
+        self.run(|target| async move { target.semantic(None, None).await })
+    }
+
+    /// Resume one host semantic page without polling. Preserve the cursor on failure.
+    /// Target closure cancels this read without closing other targets.
+    pub fn semantic_watch(
+        &self,
+        since: crate::RemoteSemanticCursor,
+        timeout_ms: u32,
+    ) -> Result<crate::RemoteSemanticUpdate> {
+        if timeout_ms == 0 {
+            return Err(invalid("semantic watch timeout must be greater than zero"));
+        }
+        let since = since.native()?;
+        self.run(move |target| async move {
+            target
+                .semantic(
+                    Some(since),
+                    Some(Duration::from_millis(u64::from(timeout_ms))),
+                )
+                .await
+        })
     }
 
     /// Freeze an immutable export without claiming input. The existing history grant applies.

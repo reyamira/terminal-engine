@@ -3,6 +3,7 @@ use crate::{Access, Host, InputStatus, Launch, Network, SecretKey, Server};
 use std::{future::Future, process::Command, task::Poll, time::Duration};
 
 mod attachment;
+mod collaboration;
 mod semantic;
 
 struct Fixture {
@@ -183,7 +184,7 @@ async fn shared_writer_and_input_receipts_remain_app_owned() {
             .unwrap(),
             Response::Input(InputStatus::Accepted { .. })
         ));
-        // Revocation must release the shared connection's lease, not just clear
+        // Revocation must release the app connection's lease, not just clear
         // a local owner field or close the shared endpoint.
         f.broker.revoke(f.other).await;
         f.call(f.app, session, Request::Claim).await.unwrap();
@@ -732,7 +733,7 @@ async fn full_pool_refuses_to_evict_writers_but_forgets_reconnected_leases() {
             Err(Error::Busy)
         ));
         let client = f.broker.state.lock().unwrap().slots
-            [&(f.host.addr.id, Some(f.sessions[0]), None)]
+            [&(f.host.addr.id, Some(f.sessions[0]), f.app)]
             .client
             .get()
             .unwrap()
@@ -755,146 +756,6 @@ async fn full_pool_refuses_to_evict_writers_but_forgets_reconnected_leases() {
             .unwrap();
         assert!(!f.broker.endpoint.is_closed());
         f.finish().await;
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn admitted_reads_drain_after_cancellation_revocation_and_expiry() {
-    tokio::time::timeout(Duration::from_secs(8), async {
-        for mode in 0..4 {
-            let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
-            let server = Network::direct(SecretKey::generate()).bind().await.unwrap();
-            server.set_alpns(vec![crate::TERMINAL_ALPN.to_vec()]);
-            let broker = Broker::new(endpoint);
-            let contact = Contact {
-                name: "held responses".into(),
-                addr: server.addr(),
-            };
-            let session: SessionId =
-                serde_json::from_value(serde_json::json!(Uuid::new_v4())).unwrap();
-            let app = SecretKey::generate().public();
-            let reader = SecretKey::generate().public();
-            let (arrived, arrival) = oneshot::channel();
-            let (resume, resumed) = oneshot::channel();
-            let peer = tokio::spawn({
-                let server = server.clone();
-                async move {
-                    let connection = crate::network::accept(server.accept().await.unwrap())
-                        .await
-                        .unwrap();
-                    let mut wire = crate::network::accept_stream(&connection).await.unwrap();
-                    for response in [
-                        Response::Sessions(vec![session]),
-                        Response::Attached(session),
-                        Response::Ok,
-                    ] {
-                        crate::network::receive::<Request>(&mut wire).await.unwrap();
-                        crate::network::send(&mut wire, &response).await.unwrap();
-                    }
-                    assert!(matches!(
-                        crate::network::receive::<Request>(&mut wire).await.unwrap(),
-                        Request::Receipt { .. }
-                    ));
-                    arrived.send(()).unwrap();
-                    tokio::select! {
-                        _ = connection.closed() => {
-                            assert_eq!(mode, 3, "reader cancelled the writer transport");
-                            return;
-                        }
-                        result = resumed => result.unwrap(),
-                    }
-                    crate::network::send(&mut wire, &Response::Input(InputStatus::Unknown))
-                        .await
-                        .unwrap();
-                    // The discarded response must be drained before this mutation.
-                    assert!(matches!(
-                        crate::network::receive::<Request>(&mut wire).await.unwrap(),
-                        Request::Resize { columns: 90, .. }
-                    ));
-                    crate::network::send(&mut wire, &Response::Ok)
-                        .await
-                        .unwrap();
-                    connection.closed().await;
-                }
-            });
-            let access = grant(Access::ALL, None);
-            broker
-                .call(app, &access, &contact, Some(session), Request::Claim)
-                .await
-                .unwrap();
-            let mut read_access = access.clone();
-            if mode == 2 {
-                read_access.expires = Some(now() + 1);
-            }
-            let mut read = Box::pin(broker.call(
-                reader,
-                &read_access,
-                &contact,
-                Some(session),
-                Request::Receipt { id: Uuid::new_v4() },
-            ));
-            tokio::select! {
-                _ = arrival => {}
-                result = &mut read => panic!("read finished before admission: {result:?}"),
-            }
-            match mode {
-                0 => drop(read),
-                1 => {
-                    let revoke = broker.revoke(reader);
-                    tokio::pin!(revoke);
-                    pending_once(revoke.as_mut()).await;
-                    assert!(matches!(read.await, Err(Error::Denied)));
-                    resume.send(()).unwrap();
-                    revoke.await;
-                    broker
-                        .call(
-                            app,
-                            &access,
-                            &contact,
-                            Some(session),
-                            Request::Resize {
-                                columns: 90,
-                                rows: 24,
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    broker.shutdown().await;
-                    peer.await.unwrap();
-                    server.close().await;
-                    continue;
-                }
-                2 => assert!(matches!(read.await, Err(Error::Denied))),
-                3 => {
-                    drop(read);
-                    broker.shutdown().await;
-                    assert!(broker.tasks.lock().unwrap().is_empty());
-                    peer.await.unwrap();
-                    server.close().await;
-                    continue;
-                }
-                _ => unreachable!(),
-            }
-            resume.send(()).unwrap();
-            broker
-                .call(
-                    app,
-                    &access,
-                    &contact,
-                    Some(session),
-                    Request::Resize {
-                        columns: 90,
-                        rows: 24,
-                    },
-                )
-                .await
-                .unwrap();
-            broker.shutdown().await;
-            peer.await.unwrap();
-            server.close().await;
-        }
     })
     .await
     .unwrap();

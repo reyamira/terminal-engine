@@ -37,6 +37,9 @@ pub struct ProgramIntelligence {
     pub app_inherited: bool,
     pub title: String,
     pub message: String,
+    /// Explicit OSC 3008 scope at the report, not a process or authorization identity.
+    #[serde(default)]
+    pub context_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

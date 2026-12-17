@@ -285,6 +285,14 @@ impl TerminalOperations {
                 let id = self.id(scheduler, &request.session_id)?;
                 crate::document::search(scheduler, id, request)?
             }
+            TerminalRequest::DocumentPage { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                crate::document::page(scheduler, id, request)?
+            }
+            TerminalRequest::DocumentExport { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                crate::document::export(scheduler, id, request)?
+            }
         };
         Ok(Operation::Complete(result))
     }

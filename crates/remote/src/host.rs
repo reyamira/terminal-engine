@@ -1,4 +1,5 @@
 mod artifacts;
+mod collaboration;
 #[cfg(feature = "delivery-store")]
 mod delivery;
 mod dispatch;
@@ -82,6 +83,7 @@ enum HostRequest {
     Remote(Request),
     ValidateArtifact(ArtifactGuard),
     Writer(SessionId),
+    RevokeControl(SessionId),
 }
 
 enum Reply {
@@ -119,6 +121,7 @@ struct HostOwner<S = Scheduler> {
     scheduler: S,
     attachments: AttachmentRegistry<Rc<RefCell<Journal>>, ()>,
     connections: HashMap<Uuid, Attached>,
+    collaboration: HashMap<SessionId, crate::collaboration::Room>,
     // Only recent receipt evidence is retained. Never retain raw keystrokes.
     ledger: LruCache<InputKey, InputRecord>,
     fingerprint_key: [u8; 32],
@@ -337,6 +340,7 @@ impl<S> HostOwner<S> {
             scheduler,
             attachments: AttachmentRegistry::new(NonZeroUsize::new(1).unwrap()),
             connections: HashMap::new(),
+            collaboration: HashMap::new(),
             ledger: LruCache::new(NonZeroUsize::new(MAX_LEDGER).unwrap()),
             fingerprint_key: crate::SecretKey::generate().to_bytes(),
             artifacts: artifacts::Worker::default(),
