@@ -40,6 +40,23 @@ Use `--acceptance gizmo --gpu required` to require GPU coverage.
 All eight workspace packages target `0.7.0`, with exact local dependency versions.
 Seven packages support registry publication. The UniFFI host is not a registry crate.
 
+## Linux binary baseline
+
+For GNU/Linux tool and Node release builds, target glibc 2.28 instead of the build host's libc.
+Install `cargo-zigbuild` 0.25.0 alongside the pinned Zig toolchain.
+With native inputs configured, run:
+
+```sh
+export TERMINAL_ENGINE_GLIBC=2.28
+bash scripts/package-tools.sh
+node crates/node/scripts/build.mjs
+node crates/node/scripts/check-package.mjs
+```
+
+Both packagers check the linked ELF symbol versions before archiving.
+The version limit does not certify the host kernel, Node runtime or other shared libraries.
+Without this variable, local builds use the host toolchain.
+
 ## Prebuilt host tools
 
 Run `bash scripts/package-tools.sh` on the intended Linux build host with the native inputs above.

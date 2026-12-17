@@ -116,6 +116,7 @@ fn main() {
     );
 
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SYS_CPU");
+    println!("cargo:rerun-if-env-changed=TERMINAL_ENGINE_GLIBC");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SYS_OPTIMIZE");
     println!("cargo:rerun-if-env-changed=TARGET");
     println!("cargo:rerun-if-env-changed=HOST");
@@ -256,11 +257,17 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
         build.arg("--system").arg(&zig_system_dir);
     }
 
-    // Pass -Dtarget only for non-iOS cross targets; native builds let zig
-    // auto-detect the host. iOS builds run host-native inside the xcframework
-    // emit, so they must not pass -Dtarget or a global --sysroot.
-    if target != host && ios_platform.is_none() {
-        let zig_target = zig_target(target);
+    // Cargo strips the glibc suffix from TARGET. Zig must still select libc
+    // APIs for the requested baseline, even when target and host match.
+    let glibc = env::var("TERMINAL_ENGINE_GLIBC")
+        .ok()
+        .filter(|v| !v.is_empty() && target.ends_with("-linux-gnu"));
+    if (target != host || glibc.is_some()) && ios_platform.is_none() {
+        let mut zig_target = zig_target(target);
+        if let Some(version) = glibc {
+            zig_target.push('.');
+            zig_target.push_str(&version);
+        }
         build.arg(format!("-Dtarget={zig_target}"));
     }
 

@@ -19,12 +19,19 @@ if [[ ${CARGO_BUILD_TARGET:-$host} != "$host" ]]; then
 fi
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
 name=terminal-engine-tools-$version-$host
+build=(cargo build)
+baseline=${TERMINAL_ENGINE_GLIBC:-}
+if [[ -n $baseline ]]; then
+  [[ $baseline =~ ^2\.[0-9]+$ ]] || { echo 'Expected glibc 2.MINOR' >&2; exit 2; }
+  build=(cargo zigbuild --target "$host.$baseline")
+  name+=-glibc$baseline
+fi
 mkdir -p target/packages
 stage=$(mktemp -d target/packages/.tools.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 bundle=$stage/$name
 mkdir -p "$bundle"/{bin,clients,licenses}
-cargo build --release --locked --bins -p terminal-engine-operations -p terminal-engine-remote \
+"${build[@]}" --release --locked --bins -p terminal-engine-operations -p terminal-engine-remote \
   --features terminal-engine-operations/remote,terminal-engine-remote/directory,terminal-engine-remote/relay-server,terminal-engine-remote/blobs,terminal-engine-remote/delivery-store \
   --message-format=json-render-diagnostics | python3 -c '
 import json, pathlib, shutil, sys
@@ -49,7 +56,12 @@ if expected:
     readelf -hW "$binary" | grep -E 'Class:|Machine:'
     dynamic=$(readelf -dW "$binary")
     grep NEEDED <<< "$dynamic"
-    readelf -VW "$binary" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+    required=$(readelf -VW "$binary" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+    echo "$required"
+    if [[ -n $baseline ]] && ! printf '%s\n' "$required" "GLIBC_$baseline" | sort -Vc; then
+      echo "$binary requires $required, newer than glibc $baseline" >&2
+      exit 1
+    fi
     if grep -E 'RPATH|RUNPATH' <<< "$dynamic"; then
       echo "Unexpected runtime search path in $binary" >&2
       exit 1

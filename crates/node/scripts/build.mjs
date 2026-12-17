@@ -44,7 +44,12 @@ const env = {
   GHOSTTY_SOURCE_ARCHIVE: process.env.GHOSTTY_SOURCE_ARCHIVE ?? join(root, 'target/sources/ghostty.tar.gz'),
   GHOSTTY_ZIG_SYSTEM_DIR: process.env.GHOSTTY_ZIG_SYSTEM_DIR ?? join(root, 'target/sources/deps'),
 };
-if (!reuse) run('cargo', ['build', '--manifest-path', join(here, 'Cargo.toml'), '--release', '--locked', '--target', triple]);
+const baseline = process.env.TERMINAL_ENGINE_GLIBC;
+if (baseline && (!target.endsWith('-gnu') || !/^2\.\d+$/.test(baseline))) {
+  throw new Error('TERMINAL_ENGINE_GLIBC requires a GNU Linux target and a 2.MINOR version');
+}
+if (!reuse) run('cargo', [baseline ? 'zigbuild' : 'build', '--manifest-path', join(here, 'Cargo.toml'),
+  '--release', '--locked', '--target', baseline ? `${triple}.${baseline}` : triple]);
 const artifact = join(targetDir, triple, 'release',
   triple.includes('apple') ? 'libterminal_engine_node.dylib' : 'libterminal_engine_node.so');
 const pkg = JSON.parse(await readFile(join(here, 'package.json'), 'utf8'));
@@ -93,6 +98,10 @@ if (target.startsWith('linux-')) {
     needed: [...dynamic.matchAll(/\(NEEDED\).*\[([^\]]+)\]/g)].map(match => match[1]),
     ...(versions.length ? { minimumGlibc: versions.at(-1).slice(6) } : {}),
   };
+  if (baseline && (!linkage.minimumGlibc ||
+      linkage.minimumGlibc.localeCompare(baseline, 'en', { numeric: true }) > 0)) {
+    throw new Error(`Native addon requires glibc ${linkage.minimumGlibc}; expected at most ${baseline}`);
+  }
 } else {
   linkage = { libraries: inspect('otool', ['-L', artifact]), loadCommands: inspect('otool', ['-l', artifact]) };
 }
