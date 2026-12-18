@@ -138,11 +138,19 @@ impl GpuRenderer {
         let mut usage = GpuMemoryUsage {
             texture_bytes: if self.external_target { 0 } else { output },
             external_texture_bytes: if self.external_target { output } else { 0 },
+            // Positioned bindings retain immutable placement uniforms.
             buffer_bytes: self
                 .vertex_buffer
                 .size()
                 .saturating_add(self.text_renderer.allocation_bytes())
-                .saturating_add(self.viewport.allocation_bytes()),
+                .saturating_add(self.viewport.allocation_bytes())
+                .saturating_add(
+                    self.presentation_bindings
+                        .borrow()
+                        .values()
+                        .map(super::present::PresentationBinding::allocation_bytes)
+                        .sum::<u64>(),
+                ),
             cache_bytes: geometry_bytes.saturating_add(vector_bytes(&self.vertices)),
         };
         if self.paint_texture != self.texture {

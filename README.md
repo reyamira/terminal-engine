@@ -115,6 +115,7 @@ Cargo combines features requested by all dependents.
 | `pty` | Adds local process ownership and shell integration to `session`. Uses dedicated workers without `shared-io`. |
 | `png` | Adds automatic PNG decoding to `session`. |
 | `accessibility` | Adds screen-reader text and semantic navigation to `session`. |
+| `winit` | Translates Winit 0.30 window events for `interaction`. The host retains its event loop, shortcuts and clipboard. |
 | `render-cpu` | CPU screenshots with cosmic-text and tiny-skia. No WGPU or display required. |
 | `render-gpu` | Portable glyphon rendering on a WGPU 31 device and queue supplied by the caller. |
 | `vulkan-interop` | Linux Vulkan DMA-BUF import and export with explicit fences. No terminal session or Zig required. |
@@ -127,6 +128,10 @@ Cargo combines features requested by all dependents.
 | `persistence` | Adds compressed, versioned checkpoints and recovery to `session`. |
 | `native-offscreen` | Adds native Ghostty EGL texture and DMA-BUF output to `png` on Linux x86-64 GNU. |
 | `shared-io` | Selects adaptive kernel-backed sharding for owned PTYs. Enables `pty`. |
+
+For remote terminals with a synchronous UI, enable `driver` on `terminal-engine-remote`.
+The driver moves network work off the UI thread and keeps views with their local owner.
+Use the `device` feature as well for broker connections.
 
 ## Diagnostics and errors
 

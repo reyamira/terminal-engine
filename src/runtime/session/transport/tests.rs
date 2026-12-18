@@ -63,6 +63,17 @@ fn attached_and_replay_reject_owned_delivery_guarantees_without_writing() {
         );
         assert_eq!(
             session
+                .paste_with_receipt(&mut b"approved".to_vec(), false, 64)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            session.focus_with_receipt(true, 64).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            session
                 .input_delivery(InputReceipt {
                     session_id: session.id(),
                     start: 0,
@@ -143,6 +154,59 @@ fn waiting_session() -> Session {
     let mut command = std::process::Command::new("/bin/sh");
     command.args(["-c", "while read -r line; do :; done"]);
     Session::spawn_command(SessionOptions::default(), command).unwrap()
+}
+
+#[cfg(feature = "pty")]
+#[test]
+fn typed_admission_rejects_entire_paste_and_preserves_reviewed_state() {
+    let mut session = waiting_session();
+    session.feed(b"\x1b[?2004h").unwrap();
+    session.set_preedit("composition").unwrap();
+    let mut bytes = b"a\nb".to_vec();
+    assert_eq!(
+        session
+            .paste_with_receipt(&mut bytes, false, 64)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput,
+    );
+    assert_eq!(
+        session.paste_with_receipt(&mut bytes, true, 14).unwrap(),
+        None
+    );
+    session
+        .set_transport_limits(TransportLimits {
+            input_bytes: Some(0),
+            input_spool_bytes: Some(0),
+            output_bytes: None,
+        })
+        .unwrap();
+    assert_eq!(
+        session
+            .paste_with_receipt(&mut bytes, true, 64)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded,
+    );
+    assert_eq!(
+        session
+            .transport_diagnostics()
+            .unwrap()
+            .accepted_input_bytes,
+        0
+    );
+    assert_eq!(session.info().preedit, "composition");
+    session
+        .set_transport_limits(TransportLimits::default())
+        .unwrap();
+    let receipt = session
+        .paste_with_receipt(&mut bytes, true, 64)
+        .unwrap()
+        .unwrap();
+    assert_eq!((receipt.start, receipt.end), (0, 15));
+    assert!(session.info().preedit.is_empty());
+    let focus = session.focus_with_receipt(true, 0).unwrap().unwrap();
+    assert_eq!((focus.start, focus.end), (15, 15));
 }
 
 #[cfg(all(feature = "pty", feature = "recording"))]

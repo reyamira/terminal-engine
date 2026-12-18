@@ -6,6 +6,7 @@ fn main() {
         feature = "shared-io",
         feature = "png",
         feature = "accessibility",
+        feature = "winit",
         feature = "render-cpu",
         feature = "render-gpu",
         feature = "automation",

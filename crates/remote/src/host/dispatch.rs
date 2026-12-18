@@ -301,7 +301,11 @@ impl<S: HostedSessions> HostOwner<S> {
                     self.sync(session, Some(*since))?
                 })
             }
-            Request::Input { .. } | Request::Key { .. } => {
+            Request::Input { .. }
+            | Request::Key { .. }
+            | Request::Paste { .. }
+            | Request::Mouse { .. }
+            | Request::Focus { .. } => {
                 self.submit_input(connection, call.peer, call.access, session, request)?
             }
             Request::Receipt { id } => {

@@ -149,6 +149,31 @@ async fn request_identifiers_preserve_published_68ba120_tags() {
                 }),
             },
         ),
+        (
+            25,
+            Request::Paste {
+                id,
+                bytes: b"approved\n".to_vec(),
+                approved: true,
+                bracketed: true,
+            },
+        ),
+        (
+            26,
+            Request::Mouse {
+                id,
+                event: terminal_engine::MouseInput {
+                    action: "press".into(),
+                    button: "left".into(),
+                    column: 0,
+                    row: 0,
+                    column_fraction: 0.5,
+                    row_fraction: 0.5,
+                    modifiers: 0,
+                },
+            },
+        ),
+        (27, Request::Focus { id, focused: true }),
     ];
     for (identifier, request) in requests {
         assert_identifier(identifier, request).await;

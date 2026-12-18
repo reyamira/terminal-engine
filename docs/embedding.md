@@ -166,6 +166,123 @@ Check `status` and `truncated` before using the result.
 Defaults remain 30 seconds and 1 MiB of retained output.
 See the [execute example](../examples/execute.rs) for result handling.
 
+### Integrate Winit 0.30
+
+The optional `winit` feature adds `terminal_engine::winit_adapter`.
+This feature requires the source checkout until a release includes it.
+It adds no dependency to builds that leave the feature disabled.
+
+```toml
+[dependencies]
+terminal-engine = { path = "../terminal-engine", default-features = false, features = ["pty", "winit"] }
+winit = "0.30"
+```
+
+Keep one `WinitAdapter` and `InteractionController` per input stream.
+The adapter translates framework events, not application shortcuts or input authority.
+The same events work with local and remote interaction controllers.
+
+```rust,no_run
+use terminal_engine::{
+    Session,
+    interaction::{InteractionController, InteractionTarget},
+    winit_adapter::{WinitAdapter, WinitGeometry},
+};
+use winit::event::WindowEvent;
+
+fn input(
+    adapter: &mut WinitAdapter,
+    controller: &mut InteractionController,
+    session: &mut Session,
+    event: &WindowEvent,
+) -> terminal_engine::Result<()> {
+    let geometry = WinitGeometry {
+        origin: (8, 8),
+        cell: (10, 20),
+        grid: (120, 40),
+    };
+    for input in adapter.normalize(event, geometry) {
+        let effect = controller.handle(
+            InteractionTarget::Session(session),
+            input,
+            std::time::Instant::now(),
+        )?;
+        // Handle clipboard requests and other effects under host policy.
+        let _ = effect;
+    }
+    Ok(())
+}
+```
+
+Grant input ownership through the controller before sending terminal input.
+Deliver the actual window focus state after each ownership change.
+Use physical pixels for `origin` and `cell`.
+Update geometry after font, size or scale-factor changes.
+Initial pointer presses and wheel events outside the viewport produce no input.
+Captured pointer movement retains signed cell coordinates outside the viewport.
+
+Handle shortcuts before `normalize`.
+Call `suppress_key` for a consumed press; it also suppresses repeats and release.
+Set pointer `force_selection` and wheel `force_local` under host policy.
+The adapter does not assign these actions to Shift.
+Before changing targets, dispatch `InteractionEvent::Cancel`, then call `adapter.reset()`.
+Focus loss clears framework state and lets the controller release held terminal input.
+
+Enable Winit IME events with `window.set_ime_allowed(true)`.
+Update `window.set_ime_cursor_area` from the displayed terminal cursor.
+Use `preedit()` and `preedit_cursor()` for composition display.
+IME commits preserve Unicode, including private-use characters.
+Physical named macOS function keys lose platform placeholder text.
+
+Wheel pixels become fractional cell deltas; line deltas retain their fractions.
+The adapter reverses Winit's sign, so positive deltas move right and down.
+Each device event is clamped to 256 cells per axis; excess movement is discarded.
+The interaction controller owns fractional remainders and terminal routing.
+
+Winit already maps native scancodes to [cross-platform physical keys](https://docs.rs/winit/0.30/winit/keyboard/enum.PhysicalKey.html).
+Its [modifier supplement](https://docs.rs/winit/0.30/winit/platform/modifier_supplement/index.html) supplies unmodified layout text on supported desktop platforms.
+The adapter leaves unavailable unshifted codepoints unset.
+Winit supplies no consumed-modifier mask or lock-state flags.
+The adapter estimates consumed Shift and layout-changing Ctrl+Alt text.
+Hosts with an exact consumed mask can replace `KeyInput::consumed_modifiers` before dispatch.
+The [kbd-winit bridge](https://docs.rs/kbd-winit/latest/kbd_winit/) targets hotkeys and adds another key enum.
+It does not replace terminal text, consumed-modifier or IME handling.
+The adapter therefore keeps one explicit Winit-to-engine physical-key map.
+
+Use an event-loop proxy for wakes, not periodic output checks:
+
+```rust,no_run
+use terminal_engine::{
+    SessionService,
+    winit_adapter::{control_flow, event_loop_waker},
+};
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+
+#[derive(Clone)]
+enum Wake { Terminal }
+
+fn connect(service: &mut SessionService, proxy: EventLoopProxy<Wake>) {
+    service.set_waker(event_loop_waker(proxy, Wake::Terminal));
+}
+
+fn prepare_wait(
+    service: &SessionService,
+    interaction_deadline: Option<std::time::Instant>,
+    event_loop: &ActiveEventLoop,
+) {
+    let deadline = service.next_deadline().into_iter()
+        .chain(interaction_deadline).min();
+    event_loop.set_control_flow(control_flow(deadline));
+}
+```
+
+Connect the waker before checking ready work.
+Service sessions on the owner thread when the user event arrives.
+Deliver `InteractionEvent::Deadline` when the interaction deadline expires.
+Merge engine, interaction and host deadlines before waiting.
+Recompute deadlines after each service turn; no deadline means `ControlFlow::Wait`.
+The helpers neither request redraws nor create timers.
+
 ## Stop an owned terminal
 
 For event loops, call `Session::request_shutdown(grace_period)` and keep

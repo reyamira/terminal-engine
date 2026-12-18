@@ -189,6 +189,10 @@ async fn app_disconnect_and_device_restart_preserve_sessions_but_not_writer_leas
         assert!(local.call(Request::Claim).await.is_err());
         writer.call(Request::Release).await.unwrap();
         local.call(Request::Claim).await.unwrap();
+        assert!(matches!(
+            local.focus(Uuid::new_v4(), true).await.unwrap(),
+            InputStatus::Accepted { .. }
+        ));
         local.call(Request::Release).await.unwrap();
         writer.call(Request::Claim).await.unwrap();
         writer

@@ -13,6 +13,8 @@ pub mod collaboration;
 pub mod delivery;
 #[cfg(feature = "device")]
 pub mod device;
+#[cfg(feature = "driver")]
+pub mod driver;
 mod engine_error;
 pub mod execution;
 mod files;
@@ -50,6 +52,7 @@ pub use replica::{Replica, SyncOutcome};
 pub use semantic::SemanticSubscription;
 pub use server::Active;
 pub use server::Server;
+pub use terminal_engine::MouseInput;
 pub use terminal_engine::SessionId;
 pub use uuid::Uuid;
 

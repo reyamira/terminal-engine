@@ -176,7 +176,7 @@ registry-directory = ["registry-device", "terminal-engine-remote/directory"]
 registry-blobs = ["terminal-engine-remote/blobs"]
 registry-history = ["terminal-engine-remote/history-store"]
 registry-delivery = ["terminal-engine-remote/delivery-store"]
-registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop", "registry-directory", "registry-blobs", "registry-history", "registry-delivery"]
+registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop", "terminal-engine/winit", "terminal-engine-remote/driver", "registry-directory", "registry-blobs", "registry-history", "registry-delivery"]
 ''')
 (consumer / 'src' / 'main.rs').write_text('''use terminal_engine::{ReadFormat, ReadScope, Session, SessionOptions};
 use terminal_engine_operations::{Permissions, TerminalOperations};

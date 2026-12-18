@@ -36,7 +36,7 @@ source=$(cd -- "$source" && pwd)
 native_features=$features
 [[ $acceptance == none ]] || native_features+=,pty
 case ",$native_features," in
-  *,session,*|*,pty,*|*,shared-io,*|*,png,*|*,accessibility,*|*,render-cpu,*|*,render-gpu,*|*,automation,*|*,recording,*|*,document,*|*,interchange,*|*,history-store,*|*,recognition,*|*,persistence,*|*,native-offscreen,*)
+  *,session,*|*,pty,*|*,shared-io,*|*,png,*|*,accessibility,*|*,winit,*|*,render-cpu,*|*,render-gpu,*|*,automation,*|*,recording,*|*,document,*|*,interchange,*|*,history-store,*|*,recognition,*|*,persistence,*|*,native-offscreen,*)
     [[ -n ${GHOSTTY_SOURCE_ARCHIVE:-}${GHOSTTY_SOURCE_DIR:-} && -d ${GHOSTTY_ZIG_SYSTEM_DIR:-} ]] || {
       printf 'Native features require GHOSTTY_SOURCE_ARCHIVE or GHOSTTY_SOURCE_DIR, plus GHOSTTY_ZIG_SYSTEM_DIR.\n' >&2
       exit 2
@@ -85,7 +85,7 @@ fixtures=$source/scripts/fixtures/external-consumer
 check=$consumer/check
 write_manifest "$check" terminal-engine-external-check
 printf "terminal-engine = { path = '%s', default-features = false }\n\n[features]\n" "$source" >> "$check/Cargo.toml"
-for feature in session pty shared-io png schema accessibility render-cpu render-gpu automation recording document interchange history-store recognition persistence native-offscreen vulkan-interop; do
+for feature in session pty shared-io png schema accessibility winit render-cpu render-gpu automation recording document interchange history-store recognition persistence native-offscreen vulkan-interop; do
   printf '%s = ["terminal-engine/%s"]\n' "$feature" "$feature" >> "$check/Cargo.toml"
 done
 cp -- "$fixtures/check.rs" "$check/src/main.rs"

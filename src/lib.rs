@@ -50,6 +50,8 @@ mod runtime;
 mod terminal;
 #[cfg(feature = "session")]
 pub mod transport;
+#[cfg(feature = "winit")]
+pub mod winit_adapter;
 
 #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
 use graphics::render_core;

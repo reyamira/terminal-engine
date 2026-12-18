@@ -43,7 +43,10 @@ impl Expected {
             Request::Sync { since } | Request::View { since } => Self::Update(*since),
             Request::Watch { since } | Request::ViewWatch { since } => Self::Update(Some(*since)),
             Request::Input { bytes, .. } => Self::Input(Some(bytes.len() as u64)),
-            Request::Key { .. } => Self::Key,
+            Request::Key { .. }
+            | Request::Paste { .. }
+            | Request::Mouse { .. }
+            | Request::Focus { .. } => Self::Key,
             Request::Receipt { .. } => Self::Input(None),
             Request::History { .. } => Self::History,
             Request::Checkpoint => Self::Checkpoint,

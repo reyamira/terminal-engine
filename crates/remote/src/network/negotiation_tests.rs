@@ -73,6 +73,39 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
             .require("artifact_blobs")
             .is_err()
     );
+    for request in [
+        Request::Paste {
+            id: crate::Uuid::new_v4(),
+            bytes: b"approved".to_vec(),
+            approved: true,
+            bracketed: false,
+        },
+        Request::Mouse {
+            id: crate::Uuid::new_v4(),
+            event: terminal_engine::MouseInput {
+                action: "press".into(),
+                button: "left".into(),
+                column: 0,
+                row: 0,
+                column_fraction: 0.5,
+                row_fraction: 0.5,
+                modifiers: 0,
+            },
+        },
+        Request::Focus {
+            id: crate::Uuid::new_v4(),
+            focused: true,
+        },
+    ] {
+        assert!(selected.preflight(&request).is_ok());
+        assert!(
+            crate::NegotiatedProtocol::legacy()
+                .preflight(&request)
+                .is_err()
+        );
+        assert!(request.authorize(crate::Access::READ_ONLY, None).is_err());
+        assert!(!request.is_safe_read());
+    }
     let capabilities: crate::Capabilities =
         serde_json::from_str(r#"{"operations":["future_extension","physical_key"]}"#).unwrap();
     assert!(capabilities.supports("future_extension"));

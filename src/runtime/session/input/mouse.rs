@@ -47,6 +47,25 @@ impl Session {
         self.mouse_with_budget(request, usize::MAX).map(|_| ())
     }
 
+    /// Admit one live-mode report atomically, including a receipt for an empty encoding.
+    /// None means the encoded report exceeded `max_bytes`; no input was admitted.
+    pub fn mouse_with_receipt(
+        &mut self,
+        request: MouseInput,
+        max_bytes: usize,
+    ) -> Result<Option<crate::InputReceipt>> {
+        self.transport_diagnostics()?;
+        let mut receipt = None;
+        match self.admit_mouse(request, max_bytes, &mut receipt, true) {
+            Ok(_) => Ok(receipt),
+            Err(error) if receipt.is_some() => {
+                self.effects.borrow_mut().reply_error = Some(error);
+                Ok(receipt)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Return None without submitting input or committing buttons when encoding exceeds the budget.
     /// A rejection resets native motion deduplication so later real input cannot be suppressed.
     pub(crate) fn mouse_with_budget(
@@ -63,6 +82,16 @@ impl Session {
         budget: usize,
         receipt: &mut Option<crate::InputReceipt>,
     ) -> Result<Option<usize>> {
+        self.admit_mouse(request, budget, receipt, false)
+    }
+
+    fn admit_mouse(
+        &mut self,
+        request: MouseInput,
+        budget: usize,
+        receipt: &mut Option<crate::InputReceipt>,
+        receipt_empty: bool,
+    ) -> Result<Option<usize>> {
         self.outbound.live()?;
         let pointer = if self.effects.borrow().stream.captures_input() {
             Some(serde_json::to_value(&request)?)
@@ -76,8 +105,16 @@ impl Session {
             self.mouse_encoder.reset();
             return Ok(None);
         }
+        if !self.encoded.is_empty() || receipt_empty {
+            match self.submit_tracked(&self.encoded) {
+                Ok(admitted) => *receipt = admitted,
+                Err(error) => {
+                    self.mouse_encoder.reset();
+                    return Err(error);
+                }
+            }
+        }
         if !self.encoded.is_empty() {
-            *receipt = self.submit_tracked(&self.encoded)?;
             self.observe_input(crate::stream::InputOrigin::Mouse, &self.encoded);
         }
         if let Some(pointer) = pointer {

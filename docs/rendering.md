@@ -135,6 +135,47 @@ for native output or `render` for a full presentation. Call `submit` once.
 Dropping a batch discards its commands and forces fresh draws next time.
 Do not interleave other updates on the same pool while a batch is open.
 
+For split panes, call `GpuBatch::render_at` with a `PresentationRect` in physical
+pixels. The engine places the source at the rectangle's top left without scaling.
+It clips larger grids and fills uncovered pixels when a grid is smaller.
+It also clips the rectangle to the target. Empty or off-target rectangles do nothing.
+Pixels outside the rectangle stay unchanged.
+This lets a remote viewer display a host grid without changing the host's size.
+The host should show the remote grid size and indicate when the viewport clips it.
+
+Use `GpuBatch::clear` for each acquired swapchain image, then render its panes.
+Use `fill_rect` for host decorations in margins outside terminal content.
+Keep focus marks outside cell rows so they cannot hide text.
+Set each renderer's focus to `pane_focused && window_focused`.
+Query renderer deadlines after submitting the batch.
+
+```rust,no_run
+# #[cfg(feature = "render-gpu")]
+# fn draw(resources: &terminal_engine::wgpu_renderer::GpuResources,
+#         renderer: &mut terminal_engine::wgpu_renderer::GpuRenderer,
+#         view: &mut terminal_engine::View,
+#         surface: &terminal_engine::wgpu_renderer::wgpu::Texture) -> terminal_engine::Result<()> {
+use terminal_engine::wgpu_renderer::{GpuBatch, PresentationRect};
+let mut batch = GpuBatch::new(resources)?;
+batch.clear(surface, [0, 0, 0, 255])?;
+batch.render_at(renderer, view, surface,
+    PresentationRect { x: 8, y: 32, width: 640, height: 400 },
+    [0, 0, 0, 255])?;
+batch.submit()?;
+# Ok(())
+# }
+```
+
+Outside a batch, use `GpuRenderer::encode_present_at` with the same arguments.
+Positioned targets require `RENDER_ATTACHMENT` and single-sample 2D RGBA8 or BGRA8,
+with either Unorm or sRGB encoding. All handles must belong to the same device.
+Fill colors use straight-alpha sRGB bytes. The engine premultiplies their code values.
+Presentation replaces pixels; it does not blend terminal content over the target.
+For sRGB attachments, the engine applies the exact sRGB transfer function first.
+This preserves native terminal bytes, including translucent pixels.
+Stable placements reuse their uniform buffer. Changed placements retain immutable
+parameters, so multiple presentations in one encoder cannot overwrite earlier draws.
+
 For a compositor texture that preserves its contents, keep one `PresentationTarget`
 per texture and call `GpuBatch::render_damage`. The engine combines adjacent
 changed rows. It copies RGBA8 regions or draws with a scissor for conversion.

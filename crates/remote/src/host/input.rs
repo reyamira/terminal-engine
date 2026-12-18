@@ -23,6 +23,37 @@ impl<S: HostedSessions> HostOwner<S> {
                     .expect("key event serialization into a hasher cannot fail");
                 *id
             }
+            Request::Paste {
+                id,
+                bytes,
+                approved,
+                bracketed,
+            } => {
+                if !approved {
+                    return Err(invalid("paste requires explicit approval"));
+                }
+                if bytes.len() > MAX_INPUT {
+                    return Err(invalid("paste exceeds MAX_INPUT"));
+                }
+                fingerprint.update(b"terminal-engine remote approved paste v1\0");
+                fingerprint.update(&[u8::from(*approved), u8::from(*bracketed)]);
+                fingerprint.update(bytes);
+                *id
+            }
+            Request::Mouse { id, event } => {
+                if event.action.len() > 16 || event.button.len() > 16 {
+                    return Err(invalid("mouse action or button exceeds limit"));
+                }
+                fingerprint.update(b"terminal-engine remote mouse input v1\0");
+                serde_json::to_writer(&mut fingerprint, event)
+                    .map_err(|error| Error::Invalid(error.to_string()))?;
+                *id
+            }
+            Request::Focus { id, focused } => {
+                fingerprint.update(b"terminal-engine remote focus input v1\0");
+                fingerprint.update(&[u8::from(*focused)]);
+                *id
+            }
             _ => unreachable!("input request required"),
         };
         fingerprint.update(id.as_bytes());
@@ -61,13 +92,25 @@ impl<S: HostedSessions> HostOwner<S> {
                     };
                     session.keyboard_with_receipt(input, MAX_INPUT)
                 }
+                Request::Paste {
+                    bytes, bracketed, ..
+                } => session.paste_with_receipt(bytes, *bracketed, MAX_INPUT),
+                Request::Mouse { event, .. } => {
+                    let input = crate::MouseInput {
+                        action: std::mem::take(&mut event.action),
+                        button: std::mem::take(&mut event.button),
+                        ..*event
+                    };
+                    session.mouse_with_receipt(input, MAX_INPUT)
+                }
+                Request::Focus { focused, .. } => session.focus_with_receipt(*focused, MAX_INPUT),
                 _ => unreachable!("input request required"),
             })
             .expect("attached session exists")
             .1;
         let result = match result {
             Ok(Some(receipt)) => Ok(receipt),
-            Ok(None) => return Err(invalid("encoded key exceeds MAX_INPUT")),
+            Ok(None) => return Err(invalid("encoded input exceeds MAX_INPUT")),
             Err(error) => Err(error),
         };
         let record = InputRecord {

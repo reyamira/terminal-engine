@@ -20,13 +20,15 @@ const LOCAL: &[u8] = b"terminal-engine/control/2";
 const TYPED_LOCAL: &[u8] = b"terminal-engine/control/2/errors/1";
 const ENGINE_LOCAL: &[u8] = b"terminal-engine/control/2/errors/2";
 const REMOTE_LOCAL: &[u8] = b"terminal-engine/control/2/errors/3";
+// Typed input requires this extension before any new Request identifier is sent.
+const INPUT_LOCAL: &[u8] = b"terminal-engine/control/2/input/1";
 
 pub(super) fn engine_errors(conn: &Connection) -> bool {
     conn.alpn() == ENGINE_LOCAL || remote_errors(conn)
 }
 
 pub(super) fn remote_errors(conn: &Connection) -> bool {
-    conn.alpn() == REMOTE_LOCAL
+    conn.alpn() == REMOTE_LOCAL || conn.alpn() == INPUT_LOCAL
 }
 const DEADLINE: Duration = Duration::from_secs(15);
 const PART: usize = 256 * 1024;
@@ -80,7 +82,10 @@ enum Part {
 
 impl Part {
     fn failure(error: Error, alpn: &[u8]) -> Self {
-        let typed = alpn == TYPED_LOCAL || alpn == ENGINE_LOCAL || alpn == REMOTE_LOCAL;
+        let typed = alpn == TYPED_LOCAL
+            || alpn == ENGINE_LOCAL
+            || alpn == REMOTE_LOCAL
+            || alpn == INPUT_LOCAL;
         match error {
             Error::Denied => Self::Denied,
             Error::Busy => Self::Busy,
@@ -88,10 +93,12 @@ impl Part {
             Error::Invalid(message) if typed => Self::Invalid(message),
             Error::Disconnected(message) if typed => Self::Disconnected(message),
             Error::Io(error) if typed => Self::Io(error.to_string()),
-            Error::Engine(error) if alpn == ENGINE_LOCAL || alpn == REMOTE_LOCAL => {
+            Error::Engine(error)
+                if alpn == ENGINE_LOCAL || alpn == REMOTE_LOCAL || alpn == INPUT_LOCAL =>
+            {
                 Self::Engine(error.into())
             }
-            Error::Persistence(error) if alpn == REMOTE_LOCAL => {
+            Error::Persistence(error) if alpn == REMOTE_LOCAL || alpn == INPUT_LOCAL => {
                 Self::Remote(Error::Persistence(error).into())
             }
             // Legacy clients keep their original Failure text. Remote strings
@@ -155,6 +162,7 @@ pub(super) async fn loopback(key: SecretKey) -> Result<Endpoint> {
         .portmapper_config(PortmapperConfig::Disabled)
         .net_report_config(NetReportConfig::minimal())
         .alpns(vec![
+            INPUT_LOCAL.to_vec(),
             REMOTE_LOCAL.to_vec(),
             ENGINE_LOCAL.to_vec(),
             TYPED_LOCAL.to_vec(),
@@ -234,13 +242,14 @@ impl DeviceClient {
 
     async fn connect_local(&self) -> Result<Connection> {
         let options = ConnectOptions::new().with_additional_alpns(vec![
+            REMOTE_LOCAL.to_vec(),
             ENGINE_LOCAL.to_vec(),
             TYPED_LOCAL.to_vec(),
             LOCAL.to_vec(),
         ]);
         timeout(DEADLINE, async {
             self.endpoint
-                .connect_with_opts(self.local_addr(), REMOTE_LOCAL, options)
+                .connect_with_opts(self.local_addr(), INPUT_LOCAL, options)
                 .await
                 .map_err(lost)?
                 .await
@@ -270,6 +279,18 @@ impl DeviceClient {
     ) -> Result<T> {
         let conn = self.connect_local().await?;
         let _exchange = LocalExchange(conn.clone());
+        if matches!(
+            &command,
+            Control::Remote {
+                request: Request::Paste { .. } | Request::Mouse { .. } | Request::Focus { .. },
+                ..
+            }
+        ) && conn.alpn() != INPUT_LOCAL
+        {
+            return Err(invalid(
+                "local device does not support typed input; upgrade the device",
+            ));
+        }
         let rpc = irpc::Client::<LocalProtocol>::boxed(conn);
         let watch = match &command {
             Control::Remote { request, .. } => request.is_subscription(),

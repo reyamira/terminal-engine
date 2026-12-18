@@ -19,6 +19,9 @@ use crate::{Error, MAX_FRAME, Result};
 pub const ALPN: &[u8] = b"terminal-engine/remote/2";
 /// Optional application negotiation, with the unchanged version-2 ALPN as fallback.
 pub const NEGOTIATION_ALPN: &[u8] = b"terminal-engine/remote/2/capabilities/1";
+// Server preference is significant: legacy-first disables optional operations
+// even when both ends support negotiation.
+pub(crate) const TERMINAL_PROTOCOLS: [&[u8]; 2] = [NEGOTIATION_ALPN, ALPN];
 
 // Authenticated application close codes. Existing peers still see a normal QUIC
 // application close; new clients distinguish permanent rejection from an outage.
@@ -26,7 +29,7 @@ pub(crate) const DENIED_CLOSE: u32 = 2;
 pub(crate) const INVALID_CLOSE: u32 = 3;
 
 pub(crate) fn is_terminal_alpn(alpn: &[u8]) -> bool {
-    alpn == ALPN || alpn == NEGOTIATION_ALPN
+    TERMINAL_PROTOCOLS.contains(&alpn)
 }
 
 const REQUEST_FRAME: usize = 128 * 1024;
@@ -80,7 +83,7 @@ impl Network {
     }
 
     pub async fn bind(self) -> Result<Endpoint> {
-        Self::finish_bind(self.builder(&[NEGOTIATION_ALPN, ALPN], false)).await
+        Self::finish_bind(self.builder(&TERMINAL_PROTOCOLS, false)).await
     }
 
     /// Bind terminal traffic with faster direct-to-relay failover.
@@ -91,7 +94,7 @@ impl Network {
     /// Retain and close this endpoint when shared clients and servers stop.
     pub async fn bind_with_fast_failover(self) -> Result<Endpoint> {
         let relay_enabled = !self.relays.is_empty();
-        let mut builder = self.builder(&[NEGOTIATION_ALPN, ALPN], false);
+        let mut builder = self.builder(&TERMINAL_PROTOCOLS, false);
         if relay_enabled {
             builder = builder.transport_config(failover_transport(FAST_FAILOVER_HEARTBEAT));
         }

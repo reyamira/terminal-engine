@@ -6,6 +6,7 @@ use std::{
     num::NonZeroUsize,
     rc::Rc,
 };
+mod combined;
 mod extended;
 mod failures;
 

@@ -29,6 +29,7 @@ pub use budget::GpuMemoryUsage;
 pub use damage::{PresentationDamageStats, PresentationReceipt, PresentationTarget};
 pub use effects::PostprocessShader;
 pub use managed::*;
+pub use present::PresentationRect;
 pub use readback::Readback;
 pub use resources::{DeviceLossNotifier, GpuResources};
 pub use wgpu;
@@ -104,7 +105,9 @@ pub struct GpuRenderer {
     paint_texture: wgpu::Texture,
     paint_binding: wgpu::BindGroup,
     view: wgpu::TextureView,
-    presentation_bindings: RefCell<HashMap<wgpu::TextureFormat, wgpu::BindGroup>>,
+    presentation_bindings: RefCell<
+        HashMap<(wgpu::TextureFormat, present::PresentationKind), present::PresentationBinding>,
+    >,
     external_target: bool,
     images: images::Images,
     effects: effects::EffectsState,

@@ -33,9 +33,9 @@ impl Exchange {
         evidence: &Arc<std::sync::Mutex<CommandEvidence>>,
         request: &Request,
     ) -> Self {
-        if let Request::Input { id, .. } | Request::Key { id, .. } = request {
+        if let Some(id) = request.input_id() {
             evidence.lock().unwrap().input = Some(DeliveryEvidence {
-                id: *id,
+                id,
                 state: DeliveryState::Pending,
             });
         }
@@ -252,7 +252,7 @@ impl Client {
             }
             _ => {}
         }
-        if matches!(request, Request::Input { .. } | Request::Key { .. }) {
+        if request.input_id().is_some() {
             if let Some(input) = &mut evidence.input {
                 input.state = match response {
                     Response::RemoteFailure(failure) if failure.is_uncertain() => {

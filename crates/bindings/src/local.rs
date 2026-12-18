@@ -415,6 +415,7 @@ fn effect(value: native::InteractionEffect) -> Result<InteractionEffect> {
             contains_line_breaks,
             contains_controls,
             bracketed,
+            ..
         } => InteractionEffect::ReviewPaste {
             token: Arc::new(PasteToken { native: token }),
             byte_len: byte_len as u64,

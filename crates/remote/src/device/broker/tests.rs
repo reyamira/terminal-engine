@@ -156,6 +156,25 @@ async fn shared_writer_and_input_receipts_remain_app_owned() {
                 id,
                 event: event.clone(),
             },
+            Request::Paste {
+                id,
+                bytes: b"approved".to_vec(),
+                approved: true,
+                bracketed: false,
+            },
+            Request::Mouse {
+                id,
+                event: terminal_engine::MouseInput {
+                    action: "press".into(),
+                    button: "left".into(),
+                    column: 0,
+                    row: 0,
+                    column_fraction: 0.5,
+                    row_fraction: 0.5,
+                    modifiers: 0,
+                },
+            },
+            Request::Focus { id, focused: true },
             Request::Resize {
                 columns: 90,
                 rows: 25,
@@ -170,6 +189,63 @@ async fn shared_writer_and_input_receipts_remain_app_owned() {
             f.call(f.other, session, Request::Claim).await,
             Err(Error::Busy)
         ));
+        // Each typed input uses the same app-private UUID namespace as literal input.
+        for request in [
+            Request::Paste {
+                id: Uuid::new_v4(),
+                bytes: b"approved".to_vec(),
+                approved: true,
+                bracketed: false,
+            },
+            Request::Mouse {
+                id: Uuid::new_v4(),
+                event: terminal_engine::MouseInput {
+                    action: "move".into(),
+                    button: "none".into(),
+                    column: 0,
+                    row: 0,
+                    column_fraction: 0.5,
+                    row_fraction: 0.5,
+                    modifiers: 0,
+                },
+            },
+            Request::Focus {
+                id: Uuid::new_v4(),
+                focused: true,
+            },
+        ] {
+            let typed_id = request.input_id().unwrap();
+            let Response::Input(InputStatus::Accepted { receipt, .. }) =
+                f.call(f.app, session, request.clone()).await.unwrap()
+            else {
+                panic!("typed receipt")
+            };
+            let Response::Input(InputStatus::Accepted {
+                receipt: duplicate, ..
+            }) = f.call(f.app, session, request).await.unwrap()
+            else {
+                panic!("duplicate typed receipt")
+            };
+            assert_eq!(receipt, duplicate);
+            assert!(matches!(
+                f.call(f.other, session, Request::Receipt { id: typed_id })
+                    .await
+                    .unwrap(),
+                Response::Input(InputStatus::Unknown)
+            ));
+            assert!(matches!(
+                f.broker
+                    .call(
+                        f.app,
+                        &grant(Access::READ_ONLY, None),
+                        &f.host,
+                        Some(session),
+                        Request::Receipt { id: typed_id }
+                    )
+                    .await,
+                Err(Error::Denied)
+            ));
+        }
         f.call(f.app, session, Request::Release).await.unwrap();
         f.call(f.other, session, Request::Claim).await.unwrap();
         assert!(matches!(

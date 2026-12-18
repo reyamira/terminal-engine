@@ -212,10 +212,7 @@ impl<S: HostedSessions> HostOwner<S> {
             HostRequest::Remote(request) => request,
             _ => return Some(call),
         };
-        if !matches!(
-            request,
-            Request::Input { .. } | Request::Key { .. } | Request::Receipt { .. }
-        ) {
+        if request.input_id().is_none() && !matches!(request, Request::Receipt { .. }) {
             return Some(call);
         }
         let prepare = (|| {
@@ -225,10 +222,8 @@ impl<S: HostedSessions> HostOwner<S> {
             let handle = self.attached(call.connection)?;
             let session = handle.session_id();
             let id = match request {
-                Request::Receipt { id } | Request::Input { id, .. } | Request::Key { id, .. } => {
-                    *id
-                }
-                _ => unreachable!(),
+                Request::Receipt { id } => *id,
+                _ => request.input_id().expect("input or receipt request"),
             };
             // A live ledger entry already has a durable reservation.
             if let Some(input) = self.ledger.peek(&(call.peer, session, id)) {

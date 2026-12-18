@@ -20,6 +20,7 @@
 
 mod events;
 mod pointer;
+mod remote;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,7 @@ mod tests;
 use crate::{Error, GestureInput, Result, Session, SessionId, View};
 use crate::{KeyAction, KeyInput, PhysicalKey};
 pub use events::*;
+pub use remote::{RemoteInteractionIntent, RemoteInteractionResult, RemoteInteractionState};
 use std::time::{Duration, Instant};
 pub use target::InteractionTarget;
 
@@ -54,6 +56,8 @@ pub struct InteractionController {
     ownership: InputOwnership,
     // Compared only for stream continuity; never reused to authorize an event.
     lease_identity: Option<crate::attachment::WriterLease>,
+    remote_identity: Option<(SessionId, u64)>,
+    deferred_cancel: Option<(bool, bool)>,
     focused: bool,
     composing: bool,
     capture: Option<Capture>,
@@ -83,6 +87,8 @@ impl InteractionController {
             ownership: InputOwnership::ReadOnly,
             focused: false,
             lease_identity: None,
+            remote_identity: None,
+            deferred_cancel: None,
             composing: false,
             capture: None,
             pointer: None,
@@ -107,15 +113,17 @@ impl InteractionController {
     /// Grant or revoke standalone host input ownership. Changes require a fresh focus event.
     /// Revocation cancels pending paste and IME, even if release reporting fails.
     /// Failed releases are not retried. Regaining input requires fresh focus.
-    /// Views reject ownership grants.
+    /// Bare views reject ownership grants; combined session-view targets accept them.
     pub fn set_input_ownership(
         &mut self,
         mut target: InteractionTarget<'_>,
         ownership: InputOwnership,
     ) -> Result<()> {
-        self.check(&target)?;
-        if ownership == InputOwnership::Owned && self.binding.1 {
-            return Err(Error::invalid("views cannot own terminal input"));
+        self.check(&mut target)?;
+        if ownership == InputOwnership::Owned && !target.has_writer() {
+            return Err(Error::invalid(
+                "an observer-only target cannot own terminal input",
+            ));
         }
         if ownership != self.ownership
             || ownership == InputOwnership::ReadOnly
@@ -125,10 +133,7 @@ impl InteractionController {
             self.lose_focus(&mut target)?;
         }
         if ownership == InputOwnership::Owned {
-            target
-                .writer()
-                .unwrap()
-                .claim_interaction(self.token_namespace)?;
+            target.claim_interaction(self.token_namespace)?;
         }
         self.ownership = ownership;
         Ok(())
@@ -148,17 +153,45 @@ impl InteractionController {
         Ok(())
     }
 
-    fn check(&self, target: &InteractionTarget<'_>) -> Result<()> {
-        if target.identity() != self.binding {
-            return Err(Error::invalid(
-                "interaction target belongs to another session or view binding",
-            ));
+    fn check(&mut self, target: &mut InteractionTarget<'_>) -> Result<()> {
+        let result = target.validate().and_then(|()| {
+            if target.identity() != self.binding {
+                Err(Error::invalid(
+                    "interaction target belongs to another session or view binding",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        if result.is_err() {
+            // Defer releases until the original target is available; never touch an unrelated writer.
+            self.deferred_cancel = Some(self.deferred_cancel.unwrap_or((
+                self.focused,
+                self.ownership == InputOwnership::Owned || self.remote_identity.is_some(),
+            )));
+            self.ownership = InputOwnership::ReadOnly;
+            self.lease_identity = None;
+            self.remote_identity = None;
+            self.focused = false;
+            self.autoscroll_due = None;
+            self.paste = None;
+            self.scroll_remainder = (0.0, 0.0);
+            self.scroll_route = None;
+        } else if let Some((focused, needs_writer)) = self.deferred_cancel {
+            if needs_writer && !target.has_writer() {
+                return Err(Error::invalid(
+                    "revoked interaction requires its source writer for cancellation",
+                ));
+            }
+            self.deferred_cancel = None;
+            self.focused = focused;
+            self.lose_focus(target)?;
         }
-        Ok(())
+        result
     }
 
     fn input_denial(&self, target: &InteractionTarget<'_>) -> Option<IgnoreReason> {
-        if self.ownership != InputOwnership::Owned || target.identity().1 {
+        if self.ownership != InputOwnership::Owned || !target.has_writer() {
             Some(IgnoreReason::ReadOnly)
         } else if !self.focused || !target.is_interaction_owner(self.token_namespace) {
             Some(IgnoreReason::Unfocused)
@@ -178,16 +211,13 @@ impl InteractionController {
         now: Instant,
         authorize: impl FnOnce(SessionId) -> bool,
     ) -> Result<InteractionEffect> {
-        self.check(&target)?;
-        let owned = !self.binding.1 && authorize(target.source());
+        self.check(&mut target)?;
+        let owned = target.has_writer() && authorize(target.source());
         if !owned || !target.is_interaction_owner(self.token_namespace) {
             self.lose_focus(&mut target)?;
         }
         if owned {
-            target
-                .writer()
-                .unwrap()
-                .claim_interaction(self.token_namespace)?;
+            target.claim_interaction(self.token_namespace)?;
         }
         let previous = self.ownership;
         self.ownership = if owned {
@@ -211,8 +241,8 @@ impl InteractionController {
         registry: &crate::attachment::AttachmentRegistry<S, D>,
         lease: &crate::attachment::WriterLease,
     ) -> Result<InteractionEffect> {
-        self.check(&target)?;
-        let authorized = !self.binding.1
+        self.check(&mut target)?;
+        let authorized = target.has_writer()
             && registry
                 .validate_writer(lease)
                 .is_ok_and(|id| id == target.source());
@@ -237,8 +267,11 @@ impl InteractionController {
         event: InteractionEvent,
         now: Instant,
     ) -> Result<InteractionEffect> {
-        self.check(&target)?;
-        if self.focused && !self.binding.1 && !target.is_interaction_owner(self.token_namespace) {
+        self.check(&mut target)?;
+        if self.focused
+            && self.ownership == InputOwnership::Owned
+            && !target.is_interaction_owner(self.token_namespace)
+        {
             self.lose_focus(&mut target)?;
         }
         use InteractionEffect as Effect;
@@ -264,7 +297,8 @@ impl InteractionController {
                     self.held_keys
                         .retain(|key| key.physical_key != release.physical_key);
                 }
-                let sent = self.input_session(&mut target)?.keyboard(input);
+                self.claim_input(&mut target)?;
+                let sent = target.keyboard(input);
                 if released && sent.is_err() {
                     let _ = self.lose_focus(&mut target);
                 }
@@ -286,7 +320,8 @@ impl InteractionController {
                 if let Some(reason) = self.input_denial(&target) {
                     return Ok(Effect::Ignored(reason));
                 }
-                self.input_session(&mut target)?.commit_text(&text)?;
+                self.claim_input(&mut target)?;
+                target.commit_text(text)?;
                 self.composing = false;
                 Ok(Effect::InputSent)
             }
@@ -294,8 +329,10 @@ impl InteractionController {
                 if let Some(reason) = self.input_denial(&target) {
                     return Ok(Effect::Ignored(reason));
                 }
-                self.input_session(&mut target)?.set_preedit(&text)?;
-                self.composing = !text.is_empty();
+                self.claim_input(&mut target)?;
+                let composing = !text.is_empty();
+                target.preedit(text)?;
+                self.composing = composing;
                 Ok(Effect::PreeditChanged)
             }
             Event::Focus(focused) => {
@@ -307,10 +344,8 @@ impl InteractionController {
                 }
                 if !self.focused {
                     if self.ownership == InputOwnership::Owned {
-                        if let Some(session) = target.writer() {
-                            session.claim_interaction(self.token_namespace)?;
-                            session.focus(true)?;
-                        }
+                        target.claim_interaction(self.token_namespace)?;
+                        target.focus(true)?;
                     }
                     self.focused = true;
                 }
@@ -374,7 +409,7 @@ impl InteractionController {
                 else {
                     return Ok(Effect::Ignored(IgnoreReason::StalePaste));
                 };
-                pending.bracketed = target.writer().unwrap().input_modes()?.bracketed_paste;
+                pending.bracketed = target.input_modes()?.bracketed_paste;
                 pending.bytes = Some(bytes);
                 Ok(Self::review_paste(pending))
             }
@@ -394,7 +429,7 @@ impl InteractionController {
                     self.paste = None;
                     return Ok(Effect::None);
                 }
-                let bracketed = target.writer().unwrap().input_modes()?.bracketed_paste;
+                let bracketed = target.input_modes()?.bracketed_paste;
                 if self.paste.as_ref().unwrap().bracketed != bracketed {
                     let token = self.next_paste_token();
                     let pending = self.paste.as_mut().unwrap();
@@ -403,8 +438,8 @@ impl InteractionController {
                     return Ok(Self::review_paste(pending));
                 }
                 let pending = self.paste.take().unwrap();
-                self.input_session(&mut target)?
-                    .paste(pending.bytes.as_deref().unwrap())?;
+                self.claim_input(&mut target)?;
+                target.paste(pending.bytes.unwrap(), pending.bracketed)?;
                 self.composing = false;
                 Ok(Effect::InputSent)
             }
@@ -432,16 +467,15 @@ impl InteractionController {
         InteractionEffect::ReviewPaste {
             token: pending.token,
             byte_len: bytes.len(),
+            preview: paste_preview(bytes),
             contains_line_breaks: bytes.iter().any(|b| matches!(b, b'\r' | b'\n')),
             contains_controls: bytes.iter().any(|b| b.is_ascii_control()),
             bracketed: pending.bracketed,
         }
     }
 
-    fn input_session<'a>(&self, target: &'a mut InteractionTarget<'_>) -> Result<&'a mut Session> {
-        let session = target.writer().expect("input ownership requires a session");
-        session.claim_interaction(self.token_namespace)?;
-        Ok(session)
+    fn claim_input(&self, target: &mut InteractionTarget<'_>) -> Result<()> {
+        target.claim_interaction(self.token_namespace)
     }
 
     fn cancel_drag(&mut self, target: &mut InteractionTarget<'_>) -> Result<()> {
@@ -460,8 +494,7 @@ impl InteractionController {
                 Some(Capture::Application(bits))
                     if target.is_interaction_owner(self.token_namespace) =>
                 {
-                    let session = target.writer().unwrap();
-                    let size = session.info();
+                    let (columns, rows) = target.size();
                     let buttons = [
                         MouseButton::Left,
                         MouseButton::Middle,
@@ -469,22 +502,22 @@ impl InteractionController {
                         MouseButton::Eight,
                         MouseButton::Nine,
                     ];
-                    let released = session.mouse_batch(
+                    let released = target.mouse_batch(
                         buttons
                             .into_iter()
                             .filter(|button| bits & pointer::button_bit(*button) != 0)
                             .map(|button| crate::MouseInput {
                                 action: "release".into(),
                                 button: button.name().into(),
-                                column: pointer.column.clamp(0, size.columns as i32 - 1) as u32,
-                                row: pointer.row.clamp(0, size.rows as i32 - 1) as u32,
+                                column: pointer.column.clamp(0, columns as i32 - 1) as u32,
+                                row: pointer.row.clamp(0, rows as i32 - 1) as u32,
                                 column_fraction: pointer.column_fraction,
                                 row_fraction: pointer.row_fraction,
                                 modifiers: pointer.modifiers,
                             }),
                     );
                     // Forget native button state even when delivery is uncertain.
-                    session.reset_mouse_capture();
+                    target.reset_mouse_capture();
                     released?;
                 }
                 _ => {}
@@ -500,10 +533,7 @@ impl InteractionController {
         // A stale controller must never release a newer owner's keys.
         let keys =
             if target.is_interaction_owner(self.token_namespace) && !self.held_keys.is_empty() {
-                target
-                    .writer()
-                    .unwrap()
-                    .keyboard_batch(self.held_keys.drain(..))
+                target.keyboard_batch(self.held_keys.drain(..))
             } else {
                 self.held_keys.clear();
                 Ok(())
@@ -511,9 +541,7 @@ impl InteractionController {
         let drag = self.cancel_drag(target);
         let preedit = if self.composing {
             self.composing = false;
-            target.writer().map_or(Ok(()), |session| {
-                session.clear_interaction_preedit(self.token_namespace)
-            })
+            target.clear_preedit(self.token_namespace)
         } else {
             Ok(())
         };
@@ -528,11 +556,7 @@ impl InteractionController {
         let report = self.focused && target.is_interaction_owner(self.token_namespace);
         self.focused = false;
         let cancelled = self.cancel(target);
-        let focus = if report {
-            target.writer().unwrap().focus(false)
-        } else {
-            Ok(())
-        };
+        let focus = if report { target.focus(false) } else { Ok(()) };
         cancelled.and(focus)
     }
 
@@ -547,4 +571,16 @@ impl InteractionController {
             modifiers: pointer.modifiers & 4,
         }
     }
+}
+
+fn paste_preview(bytes: &[u8]) -> String {
+    const LIMIT: usize = 256;
+    let mut preview = String::with_capacity(bytes.len().min(LIMIT));
+    for &byte in bytes.iter().take(LIMIT) {
+        preview.extend(std::ascii::escape_default(byte).map(char::from));
+    }
+    if bytes.len() > LIMIT {
+        preview.push_str("...");
+    }
+    preview
 }

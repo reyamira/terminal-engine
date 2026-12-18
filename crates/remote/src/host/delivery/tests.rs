@@ -41,7 +41,7 @@ fn receipt(response: Response) -> InputReceipt {
 }
 
 #[tokio::test]
-async fn durable_literal_and_physical_key_ids_admit_once_and_keep_checkpoint_recovery() {
+async fn durable_input_ids_admit_once_and_keep_checkpoint_recovery() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("delivery.redb");
@@ -66,6 +66,26 @@ async fn durable_literal_and_physical_key_ids_admit_once_and_keep_checkpoint_rec
         assert_eq!(next.start, first.end);
         assert_eq!(next, repeated);
         assert!(matches!(host.call(connection, peer(), Access::ALL, Request::Input { id: key_id, bytes: vec![13] }).await, Err(Error::Invalid(_))));
+        let mut typed_receipts = Vec::new();
+        for request in [
+            Request::Paste {
+                id: Uuid::new_v4(), bytes: b"private-paste-canary-19d550".to_vec(),
+                approved: true, bracketed: false,
+            },
+            Request::Mouse {
+                id: Uuid::new_v4(),
+                event: terminal_engine::MouseInput {
+                    action: "press".into(), button: "left".into(), column: 0, row: 0,
+                    column_fraction: 0.5, row_fraction: 0.5, modifiers: 0,
+                },
+            },
+            Request::Focus { id: Uuid::new_v4(), focused: true },
+        ] {
+            let typed_id = request.input_id().unwrap();
+            let admitted = receipt(host.call(connection, peer(), Access::ALL, request.clone()).await.unwrap());
+            assert_eq!(receipt(host.call(connection, peer(), Access::ALL, request).await.unwrap()), admitted);
+            typed_receipts.push((typed_id, admitted));
+        }
         let Response::Checkpoint(bytes) = host.call(connection, peer(), Access::ALL, Request::Checkpoint).await.unwrap() else { panic!("checkpoint") };
         host.call(connection, peer(), Access::ALL, Request::Receipt { id }).await.unwrap();
         host.call(connection, peer(), Access::ALL, Request::Release).await.unwrap();
@@ -80,9 +100,16 @@ async fn durable_literal_and_physical_key_ids_admit_once_and_keep_checkpoint_rec
         drop(store);
         let reopened = Store::open(&path, Default::default()).unwrap();
         assert!(matches!(reopened.get(peer(), key_id).unwrap().unwrap().state, State::Accepted { receipt, .. } if receipt == next));
+        for (id, expected) in typed_receipts {
+            assert!(matches!(
+                reopened.get(peer(), id).unwrap().unwrap().state,
+                State::Accepted { receipt, .. } if receipt == expected
+            ));
+        }
         // Neither key text, literal bytes, nor echoed output may enter this metadata store.
         let disk = std::fs::read(&path).unwrap();
         assert!(!disk.windows(b"private-input-canary-19d550".len()).any(|window| window == b"private-input-canary-19d550"));
+        assert!(!disk.windows(b"private-paste-canary-19d550".len()).any(|window| window == b"private-paste-canary-19d550"));
     }).await.expect("delivery owner deadline");
 }
 

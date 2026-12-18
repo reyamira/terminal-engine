@@ -73,6 +73,28 @@ async fn interrupted_local_reads_stay_retryable_but_writes_are_uncertain() {
                 id: crate::Uuid::new_v4(),
                 bytes: b"once".to_vec(),
             },
+            Request::Paste {
+                id: crate::Uuid::new_v4(),
+                bytes: b"approved".to_vec(),
+                approved: true,
+                bracketed: false,
+            },
+            Request::Mouse {
+                id: crate::Uuid::new_v4(),
+                event: terminal_engine::MouseInput {
+                    action: "press".into(),
+                    button: "left".into(),
+                    column: 0,
+                    row: 0,
+                    column_fraction: 0.5,
+                    row_fraction: 0.5,
+                    modifiers: 0,
+                },
+            },
+            Request::Focus {
+                id: crate::Uuid::new_v4(),
+                focused: true,
+            },
         ] {
             let safe = request.is_safe_read();
             let call = client.request::<Value>(Control::Remote {
@@ -141,7 +163,7 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
                 else {
                     panic!("expected management request");
                 };
-                assert_eq!(conn.alpn(), REMOTE_LOCAL);
+                assert_eq!(conn.alpn(), INPUT_LOCAL);
                 message
                     .tx
                     .send(Part::failure(error, conn.alpn()))
@@ -242,6 +264,58 @@ async fn legacy_local_failures_stay_remote_and_never_replay() {
     })
     .await
     .expect("legacy local RPC compatibility deadline");
+}
+
+#[tokio::test]
+async fn typed_input_refuses_legacy_local_protocol_before_sending_request_bytes() {
+    timeout(Duration::from_secs(3), async {
+        let server = loopback(SecretKey::generate()).await.unwrap();
+        server.set_alpns(vec![REMOTE_LOCAL.to_vec()]);
+        let client = DeviceClient::new(server.addr(), SecretKey::generate())
+            .await
+            .unwrap();
+        for request in [
+            Request::Paste {
+                id: crate::Uuid::new_v4(),
+                bytes: b"approved".to_vec(),
+                approved: true,
+                bracketed: false,
+            },
+            Request::Mouse {
+                id: crate::Uuid::new_v4(),
+                event: terminal_engine::MouseInput {
+                    action: "press".into(),
+                    button: "left".into(),
+                    column: 0,
+                    row: 0,
+                    column_fraction: 0.5,
+                    row_fraction: 0.5,
+                    modifiers: 0,
+                },
+            },
+            Request::Focus {
+                id: crate::Uuid::new_v4(),
+                focused: true,
+            },
+        ] {
+            let call = client.request::<Value>(Control::Remote {
+                host: server.id(),
+                session: None,
+                request,
+            });
+            let accept = async {
+                let connection = server.accept().await.unwrap().await.unwrap();
+                // A stream would mean a new Postcard tag escaped to the old daemon.
+                assert!(connection.accept_bi().await.is_err());
+            };
+            let (result, ()) = tokio::join!(call, accept);
+            assert!(matches!(result, Err(Error::Invalid(_))));
+        }
+        client.close().await;
+        server.close().await;
+    })
+    .await
+    .expect("typed local preflight deadline");
 }
 
 #[tokio::test]

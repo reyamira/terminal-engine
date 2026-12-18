@@ -26,7 +26,8 @@ pub(super) struct Resources {
     pub rectangles: wgpu::RenderPipeline,
     pub resolve: wgpu::RenderPipeline,
     pub native_images: super::images::ImageResources,
-    pub presentation: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pub presentation:
+        HashMap<(wgpu::TextureFormat, super::present::PresentationKind), wgpu::RenderPipeline>,
     pub loss: DeviceLossNotifier,
     pub active_batch: Option<u64>,
     pub managed_allocations: Vec<Weak<Cell<super::managed::Allocation>>>,
@@ -271,6 +272,28 @@ pub(super) fn pipeline(
     blend: Option<wgpu::BlendState>,
     vertices: bool,
 ) -> wgpu::RenderPipeline {
+    pipeline_entry(
+        device,
+        source,
+        format,
+        blend,
+        vertices,
+        if !vertices && format.has_srgb_suffix() {
+            "fs_srgb"
+        } else {
+            "fs_main"
+        },
+    )
+}
+
+pub(super) fn pipeline_entry(
+    device: &wgpu::Device,
+    source: &'static str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    vertices: bool,
+    fragment: &'static str,
+) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("terminal shader"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -295,11 +318,7 @@ pub(super) fn pipeline(
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some(if !vertices && format.has_srgb_suffix() {
-                "fs_srgb"
-            } else {
-                "fs_main"
-            }),
+            entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,

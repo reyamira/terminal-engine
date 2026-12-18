@@ -1,6 +1,9 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
-use super::TargetClient;
+use super::{TargetClient, TargetControl};
 #[cfg(feature = "device")]
 use crate::device::DeviceClient;
 use crate::{
@@ -40,7 +43,7 @@ enum Backend {
     Remote {
         client: Client,
         host: EndpointId,
-        generation: u64,
+        generation: AtomicU64,
     },
     #[cfg(feature = "device")]
     Device {
@@ -53,12 +56,12 @@ struct Local {
     host: Arc<Host>,
     access: Access,
     peer: EndpointId,
-    connection: Option<Uuid>,
+    connection: Mutex<Option<Uuid>>,
 }
 
 impl Drop for Local {
     fn drop(&mut self) {
-        if let Some(id) = self.connection.take() {
+        if let Some(id) = self.connection.get_mut().unwrap().take() {
             // Use the same lossless cleanup lane as a dropped network connection.
             drop(self.host.queue_disconnect(id));
         }
@@ -80,7 +83,7 @@ impl Target {
             host,
             access,
             peer: key.public(),
-            connection: None,
+            connection: Mutex::new(None),
         }))
     }
 
@@ -89,7 +92,7 @@ impl Target {
         let host = addr.id;
         let client = Client::connect(network, addr).await?;
         Ok(Self(Backend::Remote {
-            generation: client.generation(),
+            generation: AtomicU64::new(client.generation()),
             client,
             host,
         }))
@@ -132,18 +135,24 @@ impl Target {
     }
 
     /// Select a session and verify the attachment without taking input control.
-    pub async fn attach(mut self, session: SessionId) -> Result<TargetClient> {
-        if let Backend::Local(local) = &mut self.0 {
-            local.connection = Some(Uuid::new_v4());
-        }
-        // The broker selects its attachment on each call; the other transports
-        // require an explicit attachment before the initial state transfer.
-        if self.kind() != TargetKind::Device {
-            self.call(session, Request::Attach { session }).await?;
-        }
-        let mut handle = TargetClient::bound(self, session);
+    pub async fn attach(self, session: SessionId) -> Result<TargetClient> {
+        let control = self.attach_control(session).await?;
+        let mut handle = TargetClient::from_control(control);
         handle.sync().await?;
         Ok(handle)
+    }
+
+    /// Verify a fixed, read-only attachment without constructing a terminal replica.
+    pub async fn attach_control(self, session: SessionId) -> Result<TargetControl> {
+        if let Backend::Local(local) = &self.0 {
+            *local.connection.lock().unwrap() = Some(Uuid::new_v4());
+        }
+        match self.call(session, Request::Attach { session }).await? {
+            Response::Attached(attached) if attached == session => {}
+            _ => return Err(unexpected()),
+        }
+        self.reconnected();
+        Ok(TargetControl::bound(self, session))
     }
 
     pub(super) async fn call(&self, session: SessionId, request: Request) -> Result<Response> {
@@ -151,16 +160,14 @@ impl Target {
         match &self.0 {
             Backend::Local(local) => {
                 let expected = Expected::new(session, &request)?;
+                let connection = local
+                    .connection
+                    .lock()
+                    .unwrap()
+                    .ok_or_else(|| crate::Error::Disconnected("local target closed".into()))?;
                 let response = local
                     .host
-                    .call(
-                        local.connection.ok_or_else(|| {
-                            crate::Error::Disconnected("local target closed".into())
-                        })?,
-                        local.peer,
-                        local.access,
-                        request,
-                    )
+                    .call(connection, local.peer, local.access, request)
                     .await?;
                 expected.validate(session, response)
             }
@@ -178,21 +185,31 @@ impl Target {
         }
     }
 
-    pub(super) fn reconnected(&mut self) -> bool {
+    pub(super) fn has_reconnected(&self) -> bool {
+        match &self.0 {
+            Backend::Remote {
+                client, generation, ..
+            } => client.generation() != generation.load(Ordering::SeqCst),
+            _ => false,
+        }
+    }
+
+    pub(super) fn reconnected(&self) -> bool {
         if let Backend::Remote {
             client, generation, ..
-        } = &mut self.0
+        } = &self.0
         {
             let current = client.generation();
-            return std::mem::replace(generation, current) != current;
+            return generation.swap(current, Ordering::SeqCst) != current;
         }
         false
     }
 
-    pub(super) async fn disconnect(&mut self) {
-        match &mut self.0 {
+    pub(super) async fn disconnect(&self) {
+        match &self.0 {
             Backend::Local(local) => {
-                if let Some(id) = local.connection.take() {
+                let connection = local.connection.lock().unwrap().take();
+                if let Some(id) = connection {
                     local.host.disconnect(id).await;
                 }
             }

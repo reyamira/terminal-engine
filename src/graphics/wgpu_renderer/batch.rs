@@ -1,6 +1,6 @@
 use super::{
-    GpuRenderer, GpuResources, PresentationDamageStats, PresentationReceipt, PresentationTarget,
-    Result, Source, invalid,
+    GpuRenderer, GpuResources, PresentationDamageStats, PresentationReceipt, PresentationRect,
+    PresentationTarget, Result, Source, invalid,
 };
 use std::rc::Rc;
 
@@ -63,6 +63,61 @@ impl<'a> GpuBatch<'a> {
     ) -> Result<()> {
         let index = self.encode_renderer(renderer, source.into())?;
         let result = self.renderers[index].encode_present(self.encoder.as_mut().unwrap(), target);
+        self.finish_encode(result)
+    }
+
+    /// Update and present inside a host viewport without scaling terminal cells.
+    /// See [`GpuRenderer::encode_present_at`] for clipping and fill behavior.
+    pub fn render_at<'s>(
+        &mut self,
+        renderer: &'a mut GpuRenderer,
+        source: impl Into<Source<'s>>,
+        target: &wgpu::Texture,
+        rect: PresentationRect,
+        fill: [u8; 4],
+    ) -> Result<()> {
+        let index = self.encode_renderer(renderer, source.into())?;
+        let result = self.renderers[index].encode_present_at(
+            self.encoder.as_mut().unwrap(),
+            target,
+            rect,
+            fill,
+        );
+        self.finish_encode(result)
+    }
+
+    /// Replace a target's pixels with a straight-alpha sRGB color.
+    pub fn clear(&mut self, target: &wgpu::Texture, color: [u8; 4]) -> Result<()> {
+        self.fill_rect(
+            target,
+            PresentationRect {
+                x: 0,
+                y: 0,
+                width: target.width(),
+                height: target.height(),
+            },
+            color,
+        )
+    }
+
+    /// Replace pixels inside a clipped host rectangle, without changing its margins.
+    /// The target requires RENDER_ATTACHMENT. Colors use straight-alpha sRGB bytes.
+    pub fn fill_rect(
+        &mut self,
+        target: &wgpu::Texture,
+        rect: PresentationRect,
+        color: [u8; 4],
+    ) -> Result<()> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let result = super::present::encode_fill(
+            &self.resources,
+            self.encoder.as_mut().unwrap(),
+            target,
+            rect,
+            color,
+        );
         self.finish_encode(result)
     }
 

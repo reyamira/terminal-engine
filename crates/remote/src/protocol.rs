@@ -23,6 +23,9 @@ impl Capabilities {
     pub(crate) fn native(files: bool) -> Self {
         let mut operations = [
             "physical_key",
+            "typed_paste",
+            "typed_mouse",
+            "typed_focus",
             "artifacts",
             "visible_view",
             "connection_replacement",
@@ -63,6 +66,9 @@ impl NegotiatedProtocol {
             capabilities: {
                 let mut capabilities = Capabilities::native(true);
                 capabilities.operations.remove("artifact_blobs");
+                capabilities.operations.remove("typed_paste");
+                capabilities.operations.remove("typed_mouse");
+                capabilities.operations.remove("typed_focus");
                 capabilities.operations.remove("semantic_snapshot");
                 capabilities.operations.remove("semantic_subscription");
                 capabilities.operations.remove("collaboration");
@@ -79,6 +85,9 @@ impl NegotiatedProtocol {
     pub fn preflight(&self, request: &Request) -> crate::Result<()> {
         let operation = match request {
             Request::Key { .. } => Some("physical_key"),
+            Request::Paste { .. } => Some("typed_paste"),
+            Request::Mouse { .. } => Some("typed_mouse"),
+            Request::Focus { .. } => Some("typed_focus"),
             Request::Export { .. } | Request::Artifact { .. } => Some("artifacts"),
             Request::View { .. } | Request::ViewWatch { .. } => Some("visible_view"),
             Request::Download { .. } | Request::Upload { .. } => Some("files"),
@@ -187,8 +196,8 @@ impl Access {
     };
 }
 
-/// Requests operate on one connection's current attachment. `Input` and `Key`
-/// identifiers must be fresh for each intentional write. On uncertainty only query `Receipt`.
+/// Requests operate on one connection's current attachment. Input identifiers must
+/// be fresh for each intentional write. On uncertainty only query `Receipt`.
 // Postcard uses declaration order for local RPC identifiers. Preserve the
 // published order and append new variants; JSON names do not pin these tags.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -279,6 +288,25 @@ pub enum Request {
     /// Detach only when this connection is not the writer.
     /// Returns `Ok` when detached, or `Attached` when writer authority prevents eviction.
     DetachIdle,
+    /// Paste only after explicit approval for the reviewed bracketed-paste mode.
+    /// A mode change rejects the entire paste; obtain new approval before retrying.
+    Paste {
+        id: Uuid,
+        #[serde(with = "binary")]
+        bytes: Vec<u8>,
+        approved: bool,
+        bracketed: bool,
+    },
+    /// Encode pointer input with the host terminal's current modes and geometry.
+    Mouse {
+        id: Uuid,
+        event: terminal_engine::MouseInput,
+    },
+    /// Encode focus reporting only when the host terminal requests it.
+    Focus {
+        id: Uuid,
+        focused: bool,
+    },
 }
 
 impl Request {
@@ -289,6 +317,17 @@ impl Request {
     pub(crate) fn attachment(&self) -> Option<SessionId> {
         match self {
             Self::Attach { session } | Self::AttachControlled { session, .. } => Some(*session),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn input_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Input { id, .. }
+            | Self::Key { id, .. }
+            | Self::Paste { id, .. }
+            | Self::Mouse { id, .. }
+            | Self::Focus { id, .. } => Some(*id),
             _ => None,
         }
     }

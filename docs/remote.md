@@ -87,8 +87,8 @@ Cancellable calls return `None` on cancellation, or `Some(outcome)` on success.
 `Synchronizer` includes the outcome in `SynchronizationState::Synchronized(outcome)`.
 Foreign clients receive `RemoteObservation.outcome` with the same three cases.
 
-Use these pins once this candidate is published. Until then, use matching path dependencies
-for `../terminal-engine` and `../terminal-engine/crates/remote`. RC.1 lacks these outcomes.
+The following registry pins cover the RC.2 observation API. For newer features such as
+`driver` and structured pointer input, use matching packages built from this checkout.
 
 ```toml
 [dependencies]
@@ -99,9 +99,24 @@ terminal-engine-remote = "=1.0.0-rc.2"
 Direct PTY connections need no optional remote features.
 Optional features:
 
+- `driver` runs a remote attachment without blocking the UI event loop. Add `device` for broker connections.
 - `directory` includes `device` and the directory database.
 - `device` enables device services without the directory database.
 - `blobs` enables streaming exports independently.
+
+### Integrate a UI event loop
+
+Use `TargetClient` for an async owner. For a synchronous window loop, enable `driver` instead.
+Install a nonblocking wake callback. On notification, service updates on the replica's owning thread.
+Replace local views after a full sync. Reset pointer capture, held keys and paste approval on a new grant or view.
+
+Keep clipboard access and approval in the frontend. Send structured mouse, focus and paste input only to peers that support it.
+The host encodes input for its current terminal modes. Do not downgrade a rejected paste to raw bytes.
+If paste mode changes, request a new review instead of reusing the previous approval.
+
+Queue admission is not delivery. Retain the input UUID until you have delivery evidence.
+If a request outcome is uncertain, query its receipt. Never repeat the input based on missing evidence.
+Reconnect read-only and claim the writer explicitly. A disconnected pane may still show its last local frame.
 
 With the optional `history-store` feature, set `"history": true` and
 `"history_store": "/private/path/history.redb"` in the standalone host config.

@@ -32,8 +32,8 @@ impl InteractionController {
             None => {
                 can_input
                     && !event.force_selection
-                    && target.writer().is_some_and(|s| s.is_alive())
-                    && target.writer().unwrap().input_modes()?.mouse_tracking
+                    && target.is_alive()
+                    && target.input_modes()?.mouse_tracking
             }
         };
         if application {
@@ -41,13 +41,10 @@ impl InteractionController {
                 Some(Capture::Application(bits)) => bits,
                 _ => 0,
             };
-            if old_buttons == 0 && matches!(event.action, PointerAction::Release(_)) {
+            if let PointerAction::Release(button) = event.action
+                && old_buttons & button_bit(button) == 0
+            {
                 return Ok(InteractionEffect::Ignored(IgnoreReason::NoCapture));
-            }
-            if let PointerAction::Release(button) = event.action {
-                if old_buttons & button_bit(button) == 0 {
-                    return Ok(InteractionEffect::Ignored(IgnoreReason::NoCapture));
-                }
             }
             let (action, button, buttons) = match event.action {
                 PointerAction::Press(button) => {
@@ -58,15 +55,12 @@ impl InteractionController {
                 }
                 PointerAction::Move => ("move", pressed_button(old_buttons), old_buttons),
             };
-            let session = target.writer().unwrap();
-            let changed_owner = !session.is_interaction_owner(self.token_namespace);
-            session.claim_interaction(self.token_namespace)?;
-            let size = session.info();
-            // Normalize only a new authorized stream, preserving native hover
-            // deduplication and every button within a captured sequence.
+            let changed_owner = !target.is_interaction_owner(self.token_namespace);
+            target.claim_interaction(self.token_namespace)?;
+            let (columns, rows) = target.size();
             if self.normalize_pointer || changed_owner {
-                session.reset_mouse_capture();
                 self.normalize_pointer = false;
+                target.reset_mouse_capture();
             }
             let releasing = matches!(event.action, PointerAction::Release(_));
             if releasing {
@@ -75,17 +69,17 @@ impl InteractionController {
                 self.pointer = Some(event);
                 self.autoscroll_due = None;
             }
-            let sent = session.mouse(MouseInput {
+            let sent = target.mouse(MouseInput {
                 action: action.into(),
                 button: button.into(),
-                column: event.column.clamp(0, size.columns as i32 - 1) as u32,
-                row: event.row.clamp(0, size.rows as i32 - 1) as u32,
+                column: event.column.clamp(0, columns as i32 - 1) as u32,
+                row: event.row.clamp(0, rows as i32 - 1) as u32,
                 column_fraction: event.column_fraction,
                 row_fraction: event.row_fraction,
                 modifiers: event.modifiers,
             });
             if releasing && sent.is_err() {
-                session.reset_mouse_capture();
+                target.reset_mouse_capture();
                 let _ = self.lose_focus(target);
             }
             sent?;
@@ -204,9 +198,8 @@ impl InteractionController {
             return Ok(InteractionEffect::None);
         }
         let route = if !event.force_local && self.input_denial(target).is_none() {
-            let session = target.writer().unwrap();
-            let modes = session.input_modes()?;
-            if !session.is_alive() {
+            let modes = target.input_modes()?;
+            if !target.is_alive() {
                 0
             } else if modes.mouse_tracking {
                 1
@@ -220,8 +213,8 @@ impl InteractionController {
         };
         if route != 0 {
             // Reject bad geometry before changing accumulated fractions.
-            let size = target.writer().unwrap().info();
-            if event.column >= size.columns || event.row >= size.rows {
+            let (columns, rows) = target.size();
+            if event.column >= columns || event.row >= rows {
                 return Err(Error::invalid("scroll position lies outside the terminal"));
             }
         }
@@ -240,7 +233,7 @@ impl InteractionController {
         }
         let result = match route {
             1 => {
-                let session = self.input_session(target)?;
+                self.claim_input(target)?;
                 let inputs = [
                     (x, "wheel_left", "wheel_right"),
                     (y, "wheel_up", "wheel_down"),
@@ -257,11 +250,11 @@ impl InteractionController {
                         modifiers: event.modifiers,
                     })
                 });
-                session.mouse_batch(inputs)?;
+                target.mouse_batch(inputs)?;
                 InteractionEffect::InputSent
             }
             2 => {
-                let session = self.input_session(target)?;
+                self.claim_input(target)?;
                 let inputs = [
                     (x, PhysicalKey::ArrowLeft, PhysicalKey::ArrowRight),
                     (y, PhysicalKey::ArrowUp, PhysicalKey::ArrowDown),
@@ -278,7 +271,7 @@ impl InteractionController {
                         composing: false,
                     })
                 });
-                session.keyboard_batch(inputs)?;
+                target.keyboard_batch(inputs)?;
                 InteractionEffect::InputSent
             }
             _ if y != 0 => {

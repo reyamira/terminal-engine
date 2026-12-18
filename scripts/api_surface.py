@@ -12,7 +12,7 @@ BOUNDARIES = {
     "terminal-engine": (
         "serde_core",
         "libghostty_vt schemars serde_json",
-        "accesskit render_interop uuid wgpu wgpu_types",
+        "accesskit render_interop uuid wgpu wgpu_types winit",
     ),
     "terminal-engine-operations": (
         "opcon schemars serde_core serde_json terminal_engine",

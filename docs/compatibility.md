@@ -57,6 +57,7 @@ Use the engine's re-exports when possible. Do not assume that two installed vers
 | Structured terminal reports | With default features disabled, the core exposes Serde traits but not Ghostty, WGPU or Iroh. |
 | Sessions and native rendering | Native VT types belong to session features. Use the exact sibling crates selected by the engine. Raw native layouts are not a persistence format. |
 | GPU and accessibility | `render-gpu` exposes `terminal_engine::wgpu_renderer::wgpu`. `accessibility` exposes AccessKit trees. Neither belongs in default builds. Keep platform-specific Vulkan types in the interop integration. |
+| Window events | Only the optional `winit` feature exposes Winit 0.30 types. Other hosts can use `interaction` directly without a window dependency. |
 | Remote access | Use the remote crate's `EndpointAddr`, `EndpointId`, `RelayUrl` and `SecretKey`. Iroh, Tokio and cancellation types belong to the remote and service interfaces, not the core. |
 | Operations | Use `terminal_engine_operations::Surface` for Opcon. MCP handlers and asynchronous adapters carry additional runtime dependencies. Use the process protocol when Rust dependency versions must vary independently. |
 
@@ -97,11 +98,14 @@ A dependency can enable `shared-io` even if another dependency disables default 
 | Native remote transport | New peers negotiate a common protocol version and capabilities. This checkout supports protocol 2. |
 | Legacy remote transport | `terminal-engine/remote/2` peers retain a limited feature set without optional negotiation. |
 | Older endpoints | Compatibility does not extend to 0.1.3 endpoints. Upgrade both ends before attachment. |
-| Device local broker | Prefer `terminal-engine/control/2/errors/3`. Negotiate older error formats with older applications. |
+| Device local broker | Prefer `terminal-engine/control/2/input/1` for structured input. Older protocols retain their existing commands and error formats. |
 | Operations contracts | Pin a trusted projected contract identity for the selected CLI, socket, or MCP surface. |
 
 Wire versions are independent of crate release numbers.
 Use `Client::negotiated_protocol()` or `preflight()` to check optional implementation support before requesting an operation.
+The host must advertise `typed_paste`, `typed_mouse` or `typed_focus` for the corresponding operation.
+New clients refuse these operations on older routes. They never substitute raw input.
+An earlier receipt establishes neither new writer authority nor permission to repeat the operation.
 Legacy peers do not advertise optional blob streams.
 Build both ends from the same checkout when native synchronization is required.
 A protocol match does not make arbitrary native checkpoints portable.

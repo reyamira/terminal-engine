@@ -117,15 +117,82 @@ impl Session {
         Ok(())
     }
 
-    pub fn focus(&mut self, focused: bool) -> Result<()> {
-        if focused {
-            let mut state = self.effects.borrow_mut();
-            state.apply_intelligence(IntelligenceEvent::Acknowledge);
+    /// Admit an approved paste atomically using the current authoritative mode.
+    /// `reviewed_bracketed` must match the mode shown during approval.
+    /// Encoding sanitizes `bytes` in place. None means the byte limit rejected the paste.
+    pub fn paste_with_receipt(
+        &mut self,
+        bytes: &mut [u8],
+        reviewed_bracketed: bool,
+        max_bytes: usize,
+    ) -> Result<Option<crate::InputReceipt>> {
+        self.transport_diagnostics()?;
+        self.outbound.live()?;
+        self.check_reply()?;
+        let bracketed = self.terminal.mode(Mode::BRACKETED_PASTE)?;
+        if bracketed != reviewed_bracketed {
+            return Err(crate::Error::invalid(
+                "paste mode changed; review and approve the paste again",
+            ));
         }
-        if !focused {
+        let Some(capacity) = bytes.len().checked_add(if bracketed { 12 } else { 0 }) else {
+            return Ok(None);
+        };
+        if capacity > max_bytes {
+            return Ok(None);
+        }
+        self.encoded.resize(capacity, 0);
+        let size = libghostty_vt::paste::encode(bytes, bracketed, &mut self.encoded)?;
+        self.encoded.truncate(size);
+        let receipt = self.submit_tracked(&self.encoded)?;
+        self.observe_input(InputOrigin::Paste, &self.encoded);
+        let finish = (|| {
             self.clear_preedit();
-            self.refresh()?;
+            self.terminal.scroll_viewport(ScrollViewport::Bottom)?;
+            self.changed();
+            self.refresh()
+        })();
+        if let Err(error) = finish {
+            self.effects.borrow_mut().reply_error = Some(error);
         }
+        Ok(receipt)
+    }
+
+    /// Admit a focus report using live modes, retaining zero-byte delivery evidence.
+    /// None means the encoded report exceeded `max_bytes`; no input was admitted.
+    pub fn focus_with_receipt(
+        &mut self,
+        focused: bool,
+        max_bytes: usize,
+    ) -> Result<Option<crate::InputReceipt>> {
+        self.transport_diagnostics()?;
+        self.outbound.live()?;
+        let mut bytes = [0; 8];
+        let size = if self.terminal.mode(Mode::FOCUS_EVENT)? {
+            let event = if focused {
+                libghostty_vt::focus::Event::Gained
+            } else {
+                libghostty_vt::focus::Event::Lost
+            };
+            event.encode(&mut bytes)?
+        } else {
+            0
+        };
+        if size > max_bytes {
+            return Ok(None);
+        }
+        let receipt = self.submit_tracked(&bytes[..size])?;
+        if size != 0 {
+            self.observe_input(InputOrigin::Focus, &bytes[..size]);
+        }
+        if let Err(error) = self.apply_focus(focused) {
+            self.effects.borrow_mut().reply_error = Some(error);
+        }
+        Ok(receipt)
+    }
+
+    pub fn focus(&mut self, focused: bool) -> Result<()> {
+        self.apply_focus(focused)?;
         if !self.is_alive() || !self.terminal.mode(Mode::FOCUS_EVENT)? {
             return Ok(());
         }
@@ -143,6 +210,18 @@ impl Session {
                 .input(crate::stream::InputOrigin::Focus, &bytes[..size]);
         }
         self.check_reply()
+    }
+
+    fn apply_focus(&mut self, focused: bool) -> Result<()> {
+        if focused {
+            self.effects
+                .borrow_mut()
+                .apply_intelligence(IntelligenceEvent::Acknowledge);
+        } else {
+            self.clear_preedit();
+            self.refresh()?;
+        }
+        Ok(())
     }
 }
 

@@ -222,6 +222,25 @@ impl Broker {
                     id: self.input_id(app, id),
                     event,
                 },
+                Request::Paste {
+                    id,
+                    bytes,
+                    approved,
+                    bracketed,
+                } => Request::Paste {
+                    id: self.input_id(app, id),
+                    bytes,
+                    approved,
+                    bracketed,
+                },
+                Request::Mouse { id, event } => Request::Mouse {
+                    id: self.input_id(app, id),
+                    event,
+                },
+                Request::Focus { id, focused } => Request::Focus {
+                    id: self.input_id(app, id),
+                    focused,
+                },
                 Request::Receipt { id } => Request::Receipt {
                     id: self.input_id(app, id),
                 },
@@ -566,6 +585,9 @@ async fn ordered_call(
         Request::Claim
             | Request::Input { .. }
             | Request::Key { .. }
+            | Request::Paste { .. }
+            | Request::Mouse { .. }
+            | Request::Focus { .. }
             | Request::Resize { .. }
             | Request::Collaborate(
                 crate::collaboration::Command::Handoff { .. }
@@ -592,6 +614,9 @@ async fn ordered_call(
     match &request {
         Request::Input { .. }
         | Request::Key { .. }
+        | Request::Paste { .. }
+        | Request::Mouse { .. }
+        | Request::Focus { .. }
         | Request::Resize { .. }
         | Request::Collaborate(
             crate::collaboration::Command::Handoff { .. }

@@ -7,6 +7,9 @@ impl Request {
             Self::Claim
             | Self::Input { .. }
             | Self::Key { .. }
+            | Self::Paste { .. }
+            | Self::Mouse { .. }
+            | Self::Focus { .. }
             | Self::Receipt { .. }
             | Self::Collaborate(
                 crate::collaboration::Command::RequestControl

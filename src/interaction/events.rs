@@ -1,6 +1,6 @@
 use crate::{KeyInput, SearchResult, SessionId};
 
-/// A host grant, never inferred from terminal output. Views remain read-only.
+/// A host grant, never inferred from terminal output. Observer-only targets remain read-only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InputOwnership {
     #[default]
@@ -153,9 +153,13 @@ pub enum InteractionEffect {
     SearchChanged(SearchResult),
     WriteClipboard(String),
     ReadClipboard(PasteToken),
+    /// Metadata and a bounded ASCII-escaped preview, never permission to send input.
+    #[non_exhaustive]
     ReviewPaste {
         token: PasteToken,
         byte_len: usize,
+        /// At most 256 source bytes, escaped to ASCII for a safe host review label.
+        preview: String,
         contains_line_breaks: bool,
         contains_controls: bool,
         bracketed: bool,

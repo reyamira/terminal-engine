@@ -34,6 +34,7 @@ name = "reliability_tailnet"
 required-features = ["tailnet"]
 
 [features]
+driver = []
 device = ["dep:irpc", "dep:iroh-tickets", "iroh/metrics"]
 discovery = ["device", "dep:iroh-mdns-address-lookup"]
 relay-server = ["device", "dep:iroh-relay", "dep:rustls"]

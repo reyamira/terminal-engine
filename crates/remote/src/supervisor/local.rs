@@ -52,10 +52,9 @@ impl Local {
             .clear_address_lookup()
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .net_report_config(iroh::endpoint::NetReportConfig::minimal())
-            .alpns(vec![
-                crate::TERMINAL_ALPN.to_vec(),
-                crate::NEGOTIATION_ALPN.to_vec(),
-            ])
+            .alpns(Vec::from(
+                crate::network::TERMINAL_PROTOCOLS.map(<[u8]>::to_vec),
+            ))
             .bind()
             .await
             .map_err(|e| crate::Error::Disconnected(e.to_string()))?;
