@@ -40,6 +40,10 @@ use crate::{
 #[doc(inline)]
 pub use ffi::TerminalScrollbar as Scrollbar;
 
+#[cfg(all(feature = "osc-context", feature = "kitty-graphics"))]
+#[doc(hidden)]
+pub mod image_exchange;
+
 /// Opaque handle to a terminal instance.
 #[derive(Debug)]
 pub struct Terminal<'alloc: 'cb, 'cb> {

@@ -111,8 +111,8 @@ pub use resources::{PtyDiagnostics, SessionDiagnostics, SessionWork, WorkerKind}
 pub use session::transport::*;
 #[cfg(feature = "session")]
 pub use session::view::{
-    ReviewCell, ReviewPoint, ReviewRow, ReviewSearch, ReviewSearchProgress, ReviewSelection,
-    ReviewSnapshot, View,
+    ImageDecodeStats, ReviewCell, ReviewPoint, ReviewRow, ReviewSearch, ReviewSearchProgress,
+    ReviewSelection, ReviewSnapshot, View,
 };
 #[cfg(feature = "session")]
 pub use session::{CheckpointContinuation, Session};

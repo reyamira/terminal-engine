@@ -154,6 +154,73 @@ pub enum ReplyPolicy {
     Disabled,
 }
 
+/// Application grants for Kitty images. Host resources are denied by default.
+///
+/// Apply this builder with [`SessionOptions::with_image_policy`]. The session
+/// stores only the existing image options, not a second policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImagePolicy {
+    storage_limit: Option<u64>,
+    file_access: bool,
+    temp_file_access: bool,
+    shared_memory_access: bool,
+}
+
+impl ImagePolicy {
+    /// Limit decoded image bytes per screen. Zero disables the protocol.
+    #[must_use]
+    pub fn with_storage_limit(mut self, bytes_per_screen: u64) -> Self {
+        self.storage_limit = Some(bytes_per_screen);
+        self
+    }
+
+    /// Permit image reads from host files under the engine's account.
+    #[must_use]
+    pub fn with_file_access(mut self, allowed: bool) -> Self {
+        self.file_access = allowed;
+        self
+    }
+
+    /// Permit image reads and deletion of validated temporary image files.
+    #[must_use]
+    pub fn with_temp_file_access(mut self, allowed: bool) -> Self {
+        self.temp_file_access = allowed;
+        self
+    }
+
+    /// Permit image reads and unlinking of named host shared-memory objects.
+    #[must_use]
+    pub fn with_shared_memory_access(mut self, allowed: bool) -> Self {
+        self.shared_memory_access = allowed;
+        self
+    }
+}
+
+/// Effective local Kitty graphics capabilities for the active screen.
+///
+/// Access fields include the native grant, protocol enablement and platform
+/// support. They do not grant access or describe a remote peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct GraphicsCapabilities {
+    /// The native storage limit is nonzero, so Kitty commands are enabled.
+    pub enabled: bool,
+    /// Effective decoded image budget in bytes per screen.
+    pub image_storage_limit: u64,
+    /// Images can arrive directly in terminal output.
+    pub direct: bool,
+    /// The session can load host image files.
+    pub file_access: bool,
+    /// The session can load and delete validated temporary image files.
+    pub temp_file_access: bool,
+    /// The session can load and unlink named host shared-memory objects.
+    pub shared_memory_access: bool,
+    /// This target supports the native POSIX shared-memory medium.
+    /// This does not imply that the session grants access.
+    pub shared_memory_supported: bool,
+}
+
 /// Session settings. Start with [`Self::default`] or [`Self::bounded`], then use
 /// fluent methods or change public fields. Session creation validates geometry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -269,6 +336,18 @@ impl SessionOptions {
     #[must_use]
     pub fn with_image_storage_limit(mut self, bytes_per_screen: u64) -> Self {
         self.image_storage_limit = bytes_per_screen;
+        self
+    }
+
+    /// Replace grants. Keep the current budget unless the policy specifies one.
+    #[must_use]
+    pub fn with_image_policy(mut self, policy: ImagePolicy) -> Self {
+        if let Some(limit) = policy.storage_limit {
+            self.image_storage_limit = limit;
+        }
+        self.image_file_access = policy.file_access;
+        self.image_temp_file_access = policy.temp_file_access;
+        self.image_shared_memory_access = policy.shared_memory_access;
         self
     }
 

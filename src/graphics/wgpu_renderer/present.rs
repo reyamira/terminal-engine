@@ -214,6 +214,7 @@ impl GpuRenderer {
         rect: PresentationRect,
         fill: [u8; 4],
     ) -> Result<()> {
+        let _measurement = self.performance.start(performance::Stage::Presentation);
         if let Some(error) = self.device_loss() {
             return Err(error);
         }
@@ -222,6 +223,11 @@ impl GpuRenderer {
         let Some(clipped) = rect.clipped(target) else {
             return Ok(());
         };
+        self.performance.update(|stats| {
+            stats.presentation_calls += 1;
+            stats.presentation_regions += 1;
+            stats.presentation_pixels += u64::from(clipped.width) * u64::from(clipped.height);
+        });
         let mut shared = self.resources.0.borrow_mut();
         let device = shared.device.clone();
         let pipeline = pipeline(&mut shared, target.format(), PresentationKind::Positioned);
@@ -302,10 +308,18 @@ impl GpuRenderer {
         target: &wgpu::Texture,
         regions: impl Iterator<Item = damage::DamageRect> + Clone,
     ) -> Result<()> {
+        let _measurement = self.performance.start(performance::Stage::Presentation);
         self.validate_presentation_target(target)?;
         if regions.clone().next().is_none() {
             return Ok(());
         }
+        self.performance.update(|stats| {
+            stats.presentation_calls += 1;
+            for region in regions.clone() {
+                stats.presentation_regions += 1;
+                stats.presentation_pixels += u64::from(region.width) * u64::from(region.height);
+            }
+        });
         if target.format().remove_srgb_suffix() == FORMAT
             && target.usage().contains(wgpu::TextureUsages::COPY_DST)
         {

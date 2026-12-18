@@ -186,8 +186,8 @@ fn image_accounting_and_disable_cover_both_native_screens() {
     let memory = session.memory_usage().unwrap();
     assert_eq!(memory.primary.image_bytes, 3);
     assert_eq!(memory.alternate.image_bytes, 3);
-    assert_eq!(memory.views.native_image_bytes, 6);
-    assert_eq!(memory.native_image_bytes(), 12);
+    assert_eq!(memory.views.native_image_bytes, 0);
+    assert_eq!(memory.native_image_bytes(), 6);
     let mut limits = session.resource_limits().unwrap();
     limits.image_bytes_per_screen = 0;
     session.set_resource_limits(limits).unwrap();

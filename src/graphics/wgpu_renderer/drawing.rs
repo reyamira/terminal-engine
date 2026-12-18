@@ -142,6 +142,11 @@ impl GpuRenderer {
         let changed =
             self.images
                 .update(&mut source, &self.scene.options, &self.device, &self.queue)?;
+        let _measurement = self
+            .performance
+            .start(super::performance::Stage::Composition);
+        self.performance
+            .update(|stats| stats.composition_updates += 1);
         self.scene.update_layers(&mut source, Some(changed))?;
         let mut shared = self.resources.0.borrow_mut();
         self.viewport
@@ -154,6 +159,8 @@ impl GpuRenderer {
             self.scene.dirty.clear();
             self.scene.dirty.extend(0..self.scene.rows.len());
         }
+        self.performance
+            .update(|stats| stats.dirty_rows += self.scene.dirty.len() as u64);
         if self.scene.dirty.is_empty() {
             return Ok(());
         }

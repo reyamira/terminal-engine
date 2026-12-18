@@ -322,6 +322,7 @@ pub fn write(
     terminal: &mut Terminal<'_, '_>,
     effects: &RefCell<Effects>,
     mut bytes: &[u8],
+    views: &mut crate::session::view::ViewFeed,
 ) -> Result<()> {
     use libghostty_vt::terminal::Boundary;
     while let Some(first) = bytes.first() {
@@ -345,7 +346,7 @@ pub fn write(
         if let Some(document) = &mut effects.borrow_mut().document {
             document.capture_screen(terminal);
         }
-        let stop = terminal.vt_write_until(bytes, Boundary::OSC_START | Boundary::OSC_END)?;
+        let stop = views.write(terminal, bytes, Boundary::OSC_START | Boundary::OSC_END)?;
         let consumed = stop.as_ref().map_or(bytes.len(), |stop| stop.consumed);
         effects
             .borrow_mut()

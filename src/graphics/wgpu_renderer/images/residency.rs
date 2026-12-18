@@ -86,6 +86,7 @@ impl Images {
                         && image.texture.width() == resource.width
                         && image.texture.height() == resource.height
                 }) {
+                    self.performance.update(|stats| stats.image_cache_hits += 1);
                     return Ok(());
                 }
                 // A lone renderer cannot reuse a peer's texture. Avoid a full
@@ -99,6 +100,7 @@ impl Images {
                 if let Some(image) =
                     key.and_then(|key| self.shared.borrow().get(&key).and_then(Weak::upgrade))
                 {
+                    self.performance.update(|stats| stats.image_cache_hits += 1);
                     self.textures.insert(
                         resource.id,
                         CachedImage {
@@ -117,6 +119,7 @@ impl Images {
                     queue,
                     &self.pipeline,
                     &self.sampler,
+                    &self.performance,
                 ));
                 let key = key.unwrap_or_else(|| ImageKey::Private(Rc::as_ptr(&image)));
                 self.shared.borrow_mut().insert(key, Rc::downgrade(&image));

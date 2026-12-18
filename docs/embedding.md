@@ -133,6 +133,57 @@ The default event journal retains all events in an anonymous file.
 Public fields remain available for other settings and unlimited retention.
 Event payloads and snapshots can contain sensitive text.
 
+### Choose an image policy
+
+`ImagePolicy` groups application grants and the image budget.
+It sets the existing `SessionOptions` fields, without storing a second policy.
+Later builder calls or field changes take precedence.
+
+```rust
+use terminal_engine::{ImagePolicy, SessionOptions};
+
+let images = ImagePolicy::default()
+    .with_storage_limit(16 * 1024 * 1024)
+    .with_temp_file_access(true);
+let options = SessionOptions::bounded().with_image_policy(images);
+```
+
+The default policy accepts inline image data but denies host files, temporary files and shared memory.
+The example grants temporary-file access only.
+When the application trusts the output source, use `with_file_access(true)` or `with_shared_memory_access(true)` for those grants.
+These grants use the engine's host account.
+Temporary-file transfers can delete validated files.
+Shared-memory transfers can unlink named objects.
+The engine checks temporary files against its temporary-directory rules.
+These checks do not create a process sandbox.
+
+The session loads and decodes each transmitted image once. Attached views share the root pixels.
+Views never reopen paths or shared memory. They keep separate placements, selection, scrolling and animation edits.
+Snapshot restoration can temporarily allocate a second copy. Matching roots share storage again after restoration.
+Image budgets apply per screen. Session memory accounting counts shared pixels once.
+
+Enable `session.set_image_decode_tracking(true)` to start fresh counters.
+`session.image_decode_stats()` reports completed payloads, decoded bytes and elapsed decode time.
+This excludes file I/O, queries, failed decodes and presentation. Disable tracking to stop clock reads.
+
+Call `session.graphics_capabilities()?` for the effective local Kitty image capabilities.
+The report reads native state, including scheduler budget changes and replay restrictions.
+It reports `image_storage_limit`, `enabled`, `direct`, `file_access`, `temp_file_access`, `shared_memory_access` and `shared_memory_supported`.
+Zero storage disables Kitty commands and makes all effective access fields false.
+`shared_memory_supported` reports target support, independent of the budget and grant.
+Windows, Android and targets without POSIX shared memory report no shared-memory access.
+Target support does not prove that a sandbox or operating system will permit a particular resource.
+
+Kitty queries use the same native permissions as image transfers.
+A query attempts image decoding and reports success or failure without storing the image.
+It can still read granted host resources and consume temporary files or shared-memory objects.
+When storage is disabled, the engine sends no Kitty response.
+Automatic responses also require a live transport and `ReplyPolicy::Native`.
+
+Recording playback and portable imports remove host-resource grants, even when supplied options enable them.
+Native snapshots do not preserve grants.
+An application that restores trusted native state must supply its own policy.
+
 ### Execute a literal command
 
 Enable `pty` and `automation` for one-shot commands:

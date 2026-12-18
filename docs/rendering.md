@@ -214,6 +214,39 @@ on the render options and `offset_x` on the typography settings.
 See the [rendering parity audit](https://github.com/reyamira/terminal-engine/blob/main/docs/rendering-parity.md) before replacing
 the native renderer.
 
+## Opt-in WGPU pipeline measurements
+
+Call `renderer.set_performance_tracking(true)` to enable per-renderer CPU measurements.
+Tracking is disabled by default. Disabled tracking does not read a clock,
+request GPU timestamps, or wait for GPU completion.
+Read cumulative values with `performance_stats()`. Use `take_performance_stats()`
+to read and reset them. Both return `None` while tracking is disabled.
+Changing the tracking setting clears the measurements.
+
+`PipelinePerformanceStats` separates three CPU intervals:
+
+- `image_upload_cpu`: source texture allocation, RGB expansion, queue writes,
+  and binding creation. It excludes protocol processing, image decoding,
+  resource validation, content hashing, and GPU transfer completion.
+- `composition_cpu`: scene preparation, glyph work, and terminal command encoding
+  after image update. It excludes source image uploads and presentation encoding.
+- `presentation_encode_cpu`: presentation validation, resource preparation,
+  and copy or draw encoding. It excludes queue submission and GPU execution.
+
+The upload counters report new source textures and RGBA bytes queued.
+Cache hits count reused textures during image resource validation.
+An unchanged frame can skip that validation and add no cache hits.
+Composition counters report attempts and rows selected for repaint.
+Presentation counters report nonempty calls, encoded rectangles, and their pixel areas.
+Overlapping rectangles count again. Host-only `GpuBatch::clear` and `fill_rect`
+operations do not belong to a renderer and are not included.
+
+Measurements include work from failed or discarded encodes.
+They do not prove successful submission, GPU completion, surface presentation,
+display refresh, or scanout. Collect input and decode timings separately.
+Use GPU timestamp queries or an explicit completion wait for GPU measurements;
+do not label these CPU intervals as GPU execution time.
+
 ## Rendering checks
 
 Run `cargo run --release --locked --no-default-features --features render-cpu,render-gpu --example gpu_portability -- --backend vulkan`

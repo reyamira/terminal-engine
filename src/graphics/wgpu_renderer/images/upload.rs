@@ -9,7 +9,9 @@ impl Image {
         queue: &wgpu::Queue,
         pipeline: &wgpu::RenderPipeline,
         sampler: &wgpu::Sampler,
+        performance: &std::rc::Rc<super::super::performance::Performance>,
     ) -> Self {
+        let _measurement = performance.start(super::super::performance::Stage::ImageUpload);
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("native Kitty resource"),
             size: wgpu::Extent3d {
@@ -46,6 +48,10 @@ impl Image {
             },
             target.size(),
         );
+        performance.update(|stats| {
+            stats.image_uploads += 1;
+            stats.image_upload_bytes += u64::from(resource.width) * u64::from(resource.height) * 4;
+        });
         let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("native Kitty resource binding"),
             layout: &pipeline.get_bind_group_layout(0),

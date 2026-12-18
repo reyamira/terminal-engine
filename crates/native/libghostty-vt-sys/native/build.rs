@@ -5,6 +5,8 @@ use std::{
 
 #[path = "build/compile.rs"]
 mod compile;
+#[path = "build/images.rs"]
+mod images;
 #[path = "build/opengl.rs"]
 mod opengl;
 #[path = "source.rs"]
@@ -25,6 +27,9 @@ pub fn stage_source(out: &Path, stage: &Path) {
     if cfg!(feature = "osc-context") {
         shell::adapt(stage);
         terminal::enable_context(stage);
+        if cfg!(feature = "kitty-graphics") {
+            images::adapt(stage);
+        }
     }
 }
 

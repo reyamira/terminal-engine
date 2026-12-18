@@ -401,3 +401,182 @@ fn shared_frames_preserve_graphemes_spacers_and_blanks_after_reuse() {
         }
     }
 }
+
+fn assert_shared_image(owner: &Session, views: &[&View], id: u32, pixels: &[u8]) {
+    owner
+        .with_image(id, |image| {
+            assert_eq!(image.pixels, pixels);
+            for view in views {
+                view.with_image(id, |replica| {
+                    assert_eq!(replica.pixels, pixels);
+                    assert_eq!(replica.pixels.as_ptr(), image.pixels.as_ptr());
+                })
+                .unwrap();
+            }
+        })
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn external_images_are_consumed_only_by_the_authorized_owner() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::Write;
+
+    for medium in ['t', 's', 'f'] {
+        for allowed in [false, true] {
+            let mut file = if medium == 's' {
+                tempfile::Builder::new()
+                    .prefix("terminal-engine-view-")
+                    .tempfile_in("/dev/shm")
+                    .unwrap()
+            } else {
+                tempfile::Builder::new()
+                    .prefix("tty-graphics-protocol-")
+                    .tempfile()
+                    .unwrap()
+            };
+            file.write_all(&[12, 34, 56]).unwrap();
+            let name = if medium == 's' {
+                format!("/{}", file.path().file_name().unwrap().to_str().unwrap())
+            } else {
+                file.path().to_str().unwrap().to_owned()
+            };
+            let command = format!(
+                "\x1b_Ga=t,f=24,i=17,s=1,v=1,t={medium},S=3,q=2;{}\x1b\\",
+                STANDARD.encode(name)
+            );
+            let mut owner = Session::replay(SessionOptions {
+                columns: 8,
+                rows: 2,
+                cell_width: 1,
+                cell_height: 1,
+                image_file_access: allowed && medium == 'f',
+                image_temp_file_access: allowed && medium == 't',
+                image_shared_memory_access: allowed && medium == 's',
+                ..SessionOptions::default()
+            })
+            .unwrap();
+            owner.set_image_decode_tracking(true);
+            let first = owner.view().unwrap();
+            let mut detached = owner.view().unwrap();
+            detached.scroll(ScrollNavigation::Top).unwrap();
+            assert!(!Rc::ptr_eq(&first.replica, &detached.replica));
+
+            // Ghostty dispatches the APC at ESC, before the trailing backslash.
+            let split = command.len() - 2;
+            owner.feed(&command.as_bytes()[..split]).unwrap();
+            assert_eq!(owner.image_decode_stats().unwrap().images, 0);
+            assert!(file.path().exists());
+            owner.feed(&command.as_bytes()[split..]).unwrap();
+            let stats = owner.image_decode_stats().unwrap();
+            if allowed {
+                assert_eq!(file.path().exists(), medium == 'f', "medium {medium}");
+                assert_eq!((stats.images, stats.decoded_bytes), (1, 3));
+                assert_shared_image(&owner, &[&first, &detached], 17, &[12, 34, 56]);
+                assert_eq!(owner.memory_usage().unwrap().native_image_bytes(), 3);
+                // Reuse the old name: replica updates must not reopen or unlink it.
+                if medium == 'f' {
+                    std::fs::remove_file(file.path()).unwrap();
+                }
+                std::fs::File::create_new(file.path())
+                    .unwrap()
+                    .write_all(&[90, 80, 70])
+                    .unwrap();
+                owner.feed(b"after").unwrap();
+                assert_shared_image(&owner, &[&first, &detached], 17, &[12, 34, 56]);
+                assert_eq!(std::fs::read(file.path()).unwrap(), [90, 80, 70]);
+            } else {
+                assert_eq!((stats.images, stats.decoded_bytes), (0, 0));
+                assert!(owner.with_image(17, |_| ()).is_err());
+                assert_eq!(std::fs::read(file.path()).unwrap(), [12, 34, 56]);
+            }
+            drop(owner);
+            for view in [&first, &detached] {
+                if allowed {
+                    view.with_image(17, |image| assert_eq!(image.pixels, [12, 34, 56]))
+                        .unwrap();
+                } else {
+                    assert!(view.with_image(17, |_| ()).is_err());
+                }
+                let replica = view.replica.borrow();
+                assert!(!replica.terminal.is_kitty_image_from_file_allowed().unwrap());
+                assert!(
+                    !replica
+                        .terminal
+                        .is_kitty_image_from_shared_mem_allowed()
+                        .unwrap()
+                );
+                assert!(
+                    replica
+                        .terminal
+                        .kitty_image_temp_file_dir()
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_images_share_one_decode_across_split_commands_and_animation_edits() {
+    let mut owner = session(8, 2);
+    assert!(owner.image_decode_stats().is_none());
+    owner.set_image_decode_tracking(true);
+    let first = owner.view().unwrap();
+    let mut detached = owner.view().unwrap();
+    detached.scroll(ScrollNavigation::Top).unwrap();
+    assert!(!Rc::ptr_eq(&first.replica, &detached.replica));
+    owner
+        .feed(
+            b"\x1b_Ga=t,f=32,i=1,s=1,v=1,q=2;/wAA/w==\x1b\\\
+              \x1b_Ga=t,f=24,i=2,s=1,v=1,q=2;BAUG\x1b\\",
+        )
+        .unwrap();
+    assert_shared_image(&owner, &[&first, &detached], 1, &[255, 0, 0, 255]);
+    assert_shared_image(&owner, &[&first, &detached], 2, &[4, 5, 6]);
+    let stats = owner.image_decode_stats().unwrap();
+    assert_eq!((stats.images, stats.decoded_bytes), (2, 7));
+    owner
+        .feed(b"\x1b_Ga=t,f=24,i=3,s=2,v=1,m=1,q=2;AQ")
+        .unwrap();
+    owner.feed(b"ID\x1b\\").unwrap();
+    assert_eq!(owner.image_decode_stats().unwrap().images, 2);
+    assert!(owner.with_image(3, |_| ()).is_err());
+    owner.feed(b"\x1b_Gm=0,q=2;BAUG\x1b\\tail").unwrap();
+    assert_shared_image(&owner, &[&first, &detached], 3, &[1, 2, 3, 4, 5, 6]);
+    let stats = owner.image_decode_stats().unwrap();
+    assert_eq!((stats.images, stats.decoded_bytes), (3, 13));
+    owner
+        .feed(b"\x1b_Ga=t,f=32,i=1,s=1,v=1,q=2;AP8A/w==\x1b\\")
+        .unwrap();
+    assert_shared_image(&owner, &[&first, &detached], 1, &[0, 255, 0, 255]);
+    owner
+        .feed(
+            b"\x1b_Ga=f,f=32,i=1,s=1,v=1,z=60,q=2;AAD//w==\x1b\\\
+              \x1b_Ga=f,f=32,i=1,r=1,s=1,v=1,q=2;//8A/w==\x1b\\",
+        )
+        .unwrap();
+    // Editing a shared frame must not mutate another terminal's storage early.
+    // All replicas must nevertheless receive the completed edit.
+    for view in [&first, &detached] {
+        view.with_image(1, |image| assert_eq!(image.pixels, [255, 255, 0, 255]))
+            .unwrap();
+    }
+    owner
+        .with_image(1, |image| assert_eq!(image.pixels, [255, 255, 0, 255]))
+        .unwrap();
+    let edited = owner.image_decode_stats().unwrap();
+    assert_eq!((edited.images, edited.decoded_bytes), (6, 25));
+    assert!(edited.decode_time >= stats.decode_time);
+    owner.set_image_decode_tracking(false);
+    assert!(owner.image_decode_stats().is_none());
+    drop(owner);
+    for view in [&first, &detached] {
+        view.with_image(1, |image| assert_eq!(image.pixels, [255, 255, 0, 255]))
+            .unwrap();
+        view.with_image(3, |image| assert_eq!(image.pixels, [1, 2, 3, 4, 5, 6]))
+            .unwrap();
+    }
+}

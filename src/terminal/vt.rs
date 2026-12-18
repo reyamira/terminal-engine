@@ -12,7 +12,7 @@ pub(crate) use shell::osc633_continuation;
 
 use crate::{
     Result,
-    model::{SessionOptions, Theme, ThemeReport},
+    model::{GraphicsCapabilities, SessionOptions, Theme, ThemeReport},
 };
 use libghostty_vt::{
     Terminal,
@@ -91,13 +91,34 @@ pub fn configure(
     )?;
     terminal.set_continuation_max_bytes(CONTINUATION_BASELINE.clone()?)?;
     terminal.set_kitty_image_from_file_allowed(options.image_file_access)?;
-    let temp_dir = std::env::temp_dir();
-    terminal.set_kitty_image_temp_file_dir(
-        options.image_temp_file_access.then_some(temp_dir.as_path()),
-    )?;
+    if options.image_temp_file_access {
+        terminal.set_kitty_image_temp_file_dir(Some(std::env::temp_dir().as_path()))?;
+    } else {
+        terminal.set_kitty_image_temp_file_dir(None)?;
+    }
     terminal.set_kitty_image_from_shared_mem_allowed(options.image_shared_memory_access)?;
     terminal.set_title_report_enabled(true)?;
     Ok(())
+}
+
+/// Read native state instead of keeping a second copy of application grants.
+pub(crate) fn graphics_capabilities(terminal: &Terminal<'_, '_>) -> Result<GraphicsCapabilities> {
+    let image_storage_limit = terminal.kitty_image_storage_limit()?;
+    let enabled = image_storage_limit != 0;
+    // Native shm_open requires libc and excludes Android and Windows. The
+    // supported Unix native builds link libc; other targets have no POSIX shm.
+    let shared_memory_supported = cfg!(all(unix, not(target_os = "android")));
+    Ok(GraphicsCapabilities {
+        enabled,
+        image_storage_limit,
+        direct: enabled,
+        file_access: enabled && terminal.is_kitty_image_from_file_allowed()?,
+        temp_file_access: enabled && terminal.kitty_image_temp_file_dir()?.is_some(),
+        shared_memory_access: enabled
+            && shared_memory_supported
+            && terminal.is_kitty_image_from_shared_mem_allowed()?,
+        shared_memory_supported,
+    })
 }
 
 fn unpack_rgb(color: u32) -> Rgb {
@@ -188,4 +209,42 @@ pub fn optional_text(bytes: &[u8]) -> Option<String> {
 
 pub fn rgb(color: Rgb) -> u32 {
     ((color.r as u32) << 16) | ((color.g as u32) << 8) | color.b as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ImagePolicy;
+
+    #[test]
+    fn graphics_report_tracks_native_grants_and_disabled_storage() {
+        let restricted = SessionOptions::bounded()
+            .with_image_storage_limit(0)
+            .with_image_policy(ImagePolicy::default().with_file_access(true));
+        assert_eq!(restricted.image_storage_limit, 0);
+        let mut terminal = Terminal::new(4, 2).unwrap();
+        let options = SessionOptions::default().with_image_policy(
+            ImagePolicy::default()
+                .with_storage_limit(4096)
+                .with_file_access(true)
+                .with_temp_file_access(true)
+                .with_shared_memory_access(true),
+        );
+        configure(&mut terminal, &options).unwrap();
+        let enabled = graphics_capabilities(&terminal).unwrap();
+        assert!(enabled.file_access);
+        assert!(enabled.temp_file_access);
+
+        terminal.set_kitty_image_from_file_allowed(false).unwrap();
+        assert!(!graphics_capabilities(&terminal).unwrap().file_access);
+
+        terminal.set_kitty_image_storage_limit(Some(0)).unwrap();
+        let disabled = graphics_capabilities(&terminal).unwrap();
+        assert_eq!(disabled.image_storage_limit, 0);
+        assert!(!disabled.enabled);
+        assert!(!disabled.direct);
+        assert!(!disabled.file_access);
+        assert!(!disabled.temp_file_access);
+        assert!(!disabled.shared_memory_access);
+    }
 }

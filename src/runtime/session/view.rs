@@ -23,6 +23,7 @@ pub use review::{
     ReviewSnapshot,
 };
 
+pub use replica::ImageDecodeStats;
 use replica::Replica;
 pub(crate) use replica::ViewFeed;
 

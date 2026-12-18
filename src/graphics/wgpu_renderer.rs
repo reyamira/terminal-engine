@@ -11,6 +11,7 @@ mod drawing;
 mod effects;
 mod images;
 mod managed;
+mod performance;
 mod present;
 mod readback;
 mod recovery;
@@ -29,6 +30,7 @@ pub use budget::GpuMemoryUsage;
 pub use damage::{PresentationDamageStats, PresentationReceipt, PresentationTarget};
 pub use effects::PostprocessShader;
 pub use managed::*;
+pub use performance::PipelinePerformanceStats;
 pub use present::PresentationRect;
 pub use readback::Readback;
 pub use resources::{DeviceLossNotifier, GpuResources};
@@ -121,6 +123,7 @@ pub struct GpuRenderer {
     previous_output: Option<wgpu::Texture>,
     previous_output_external: bool,
     presentation_damage: damage::DamageState,
+    performance: Rc<performance::Performance>,
     text_epoch: u64,
 }
 
@@ -172,6 +175,8 @@ impl GpuRenderer {
         let vertex_capacity = 256;
         let vertex_buffer = Self::vertex_buffer(&shared.device, vertex_capacity);
         drop(group);
+        let images = images::Images::new(&shared.device, &shared.native_images);
+        let performance = images.performance.clone();
         Ok(Self {
             resources: resources.clone(),
             text_group,
@@ -183,7 +188,7 @@ impl GpuRenderer {
             view,
             presentation_bindings: RefCell::new(HashMap::new()),
             external_target: false,
-            images: images::Images::new(&shared.device, &shared.native_images),
+            images,
             effects: Default::default(),
             scene: Scene::new(text, options),
             viewport,
@@ -196,6 +201,7 @@ impl GpuRenderer {
             previous_output_external: false,
             presentation_damage: damage::DamageState::default(),
             text_epoch: 0,
+            performance,
         })
     }
 

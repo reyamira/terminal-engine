@@ -146,6 +146,12 @@ impl Session {
         self.id
     }
 
+    /// Effective local Kitty image grants and budget, read from native state.
+    /// Scheduler limits and replay restrictions are reflected in this report.
+    pub fn graphics_capabilities(&self) -> Result<crate::GraphicsCapabilities> {
+        vt::graphics_capabilities(&self.terminal)
+    }
+
     #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
     pub(crate) fn render_sync_metadata(
         &mut self,

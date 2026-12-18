@@ -287,11 +287,11 @@ impl Session {
             for &(end, at) in reads {
                 let part = &bytes[start..end];
                 self.effects.borrow_mut().stream.output(at, part);
-                vt::write(&mut self.terminal, &self.effects, part)?;
+                vt::write(&mut self.terminal, &self.effects, part, &mut self.views)?;
                 start = end;
             }
         } else {
-            vt::write(&mut self.terminal, &self.effects, bytes)?;
+            vt::write(&mut self.terminal, &self.effects, bytes, &mut self.views)?;
         }
         {
             let mut effects = self.effects.borrow_mut();
@@ -304,7 +304,6 @@ impl Session {
         {
             self.last_output = Some(Instant::now());
         }
-        self.views.write(bytes);
         if self.mode() != SessionMode::Replay {
             self.output_revision = self.output_revision.saturating_add(1);
         }

@@ -83,6 +83,7 @@ pub(super) struct Images {
     placements_generation: u64,
     geometry: (u32, u32, u32, u32, u32),
     limits: (u64, usize),
+    pub(super) performance: Rc<super::performance::Performance>,
 }
 
 /// One native image pipeline per device resource pool, shared by every view.
@@ -112,6 +113,7 @@ impl Images {
             placements_generation: 0,
             geometry: (0, 0, 0, 0, 0),
             limits: (0, 0),
+            performance: Rc::default(),
         }
     }
     fn buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {

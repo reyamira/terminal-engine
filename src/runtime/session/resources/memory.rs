@@ -35,6 +35,7 @@ impl From<libghostty_vt::terminal::ScreenMemoryUsage> for ScreenMemoryAccounting
 pub struct ViewMemoryAccounting {
     pub count: usize,
     pub native_page_resident_bytes: u64,
+    /// Additional image bytes, excluding roots shared with the source or another replica.
     pub native_image_bytes: u64,
     /// View frame, subscription and replica capacities, excluding native render/search state.
     /// Already included in SessionMemoryUsage::accounted_rust_capacity_bytes.
@@ -138,7 +139,7 @@ impl Session {
     /// Also visits retained frame cells and recording events/checkpoints. Query on demand, not after each write.
     pub fn memory_usage(&self) -> Result<SessionMemoryUsage> {
         let usage = self.terminal.memory_usage()?;
-        let views = self.views.memory_usage()?;
+        let views = self.views.memory_usage(&self.terminal)?;
         let rust_bytes = self
             .encoded
             .capacity()

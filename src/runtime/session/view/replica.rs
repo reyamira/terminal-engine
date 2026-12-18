@@ -82,6 +82,7 @@ impl Replica {
             source.scrollback_max_bytes()?,
             source.scrollback_max_lines()?,
         )?;
+        libghostty_vt::terminal::image_exchange::share_snapshot(source, &mut terminal);
         terminal.set_kitty_image_from_file_allowed(false)?;
         terminal.set_kitty_image_temp_file_dir(None)?;
         terminal.set_kitty_image_from_shared_mem_allowed(false)?;
@@ -135,11 +136,35 @@ impl Replica {
     }
 }
 
+/// Owner-side Kitty image decodes, before placement and GPU upload.
+/// Excludes transport I/O, protocol queries and failed decodes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ImageDecodeStats {
+    /// Completed root images and animation frame payloads.
+    pub images: u64,
+    pub decoded_bytes: u64,
+    /// Elapsed time in decompression, format decoding and pixel validation.
+    pub decode_time: std::time::Duration,
+}
+
+impl Session {
+    /// Start fresh counters when enabling tracking. Disabled by default.
+    pub fn set_image_decode_tracking(&mut self, enabled: bool) {
+        self.views.decode = enabled.then(ImageDecodeStats::default);
+    }
+
+    pub fn image_decode_stats(&self) -> Option<ImageDecodeStats> {
+        self.views.decode
+    }
+}
+
 /// Session-owned weak subscriptions. No view keeps its source session alive.
 #[derive(Default)]
 pub(crate) struct ViewFeed {
     replicas: Rc<RefCell<Vec<Weak<RefCell<Replica>>>>>,
     frames: RefCell<Vec<Weak<RefCell<FrameMemory>>>>,
+    decode: Option<ImageDecodeStats>,
 }
 
 impl ViewFeed {
@@ -186,7 +211,11 @@ impl ViewFeed {
         replicas.push(Rc::downgrade(replica));
     }
 
-    pub(crate) fn memory_usage(&self) -> Result<resources::ViewMemoryAccounting> {
+    pub(crate) fn memory_usage(
+        &self,
+        source: &Terminal<'_, '_>,
+    ) -> Result<resources::ViewMemoryAccounting> {
+        use libghostty_vt::terminal::image_exchange::duplicate_bytes;
         let mut replicas = self.replicas.borrow_mut();
         replicas.retain(|replica| replica.strong_count() != 0);
         let mut frames = self.frames.borrow_mut();
@@ -200,6 +229,10 @@ impl ViewFeed {
             ..Default::default()
         };
         let mut captured = HashSet::new();
+        let mut pixels = HashSet::new();
+        if !replicas.is_empty() {
+            duplicate_bytes(source, &mut pixels);
+        }
         for replica in replicas.iter().filter_map(Weak::upgrade) {
             let replica = replica.borrow();
             let native = replica.terminal.memory_usage()?;
@@ -210,7 +243,8 @@ impl ViewFeed {
             usage.native_image_bytes = usage
                 .native_image_bytes
                 .saturating_add(native.primary.image_bytes)
-                .saturating_add(native.alternate.image_bytes);
+                .saturating_add(native.alternate.image_bytes)
+                .saturating_sub(duplicate_bytes(&replica.terminal, &mut pixels));
             usage.accounted_rust_capacity_bytes = usage
                 .accounted_rust_capacity_bytes
                 .saturating_add(size_of::<RefCell<Replica>>() + 2 * size_of::<usize>())
@@ -279,14 +313,33 @@ impl ViewFeed {
         });
     }
 
-    pub(crate) fn write(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
+    // Stop at the native APC boundary so two images in one read never
+    // overwrite each other's transfer. No output log or pathname is retained.
+    pub(crate) fn write(
+        &mut self,
+        terminal: &mut Terminal<'_, '_>,
+        bytes: &[u8],
+        boundaries: libghostty_vt::terminal::Boundary,
+    ) -> Result<Option<libghostty_vt::terminal::WriteStop>> {
+        use libghostty_vt::terminal::image_exchange::ImageTurn;
+        let share = !self.replicas.borrow().is_empty();
+        if !share && self.decode.is_none() {
+            return Ok(terminal.vt_write_until(bytes, boundaries)?);
         }
-        self.update(|replica| {
-            replica.terminal.vt_write(bytes);
-            Ok(())
-        });
+        let mut turn =
+            ImageTurn::capture(terminal, bytes, boundaries, share, self.decode.is_some())?;
+        if let (Some(stats), Some((bytes, elapsed))) = (&mut self.decode, turn.decoded) {
+            stats.images = stats.images.saturating_add(1);
+            stats.decoded_bytes = stats.decoded_bytes.saturating_add(bytes as u64);
+            stats.decode_time = stats.decode_time.saturating_add(elapsed);
+        }
+        if share {
+            self.update(|replica| {
+                turn.mirror(&mut replica.terminal);
+                Ok(())
+            });
+        }
+        Ok(turn.stop)
     }
 
     pub(crate) fn resize(&self, columns: u32, rows: u32, cell_width: u32, cell_height: u32) {
