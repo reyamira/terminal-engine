@@ -44,6 +44,190 @@ Use `import` only for archived output. Do not compare imported data with fresh c
 The comparison uses medians, absolute floors and observed variation. By default, regressions are advisory.
 Use `--fail-on-regression` for matched environments. Exit status 2 indicates invalid or incomparable inputs.
 
+## Regression budgets for the 1.x contract
+
+These budgets apply to matched release builds on the reference host.
+They are local admission limits, not portable latency guarantees.
+Keep the workload inputs, compiler, features, allocator, storage, GPU, and CPU settings unchanged.
+Keep both binaries under the same filename in separate directories.
+Alternate revision order between runs.
+Run one workload at a time on an idle host.
+Use at least three independent process runs; use five when a result needs review.
+Keep raw stdout, stderr, build settings, and binary hashes with the captures.
+
+`--release-comparison` requires matching complete workloads and recorded host/build context.
+It rejects missing hashes, mixed binaries within a case, duplicate run IDs, and identical binaries across revisions.
+It requires at least three runs, even with `--min-runs 1`.
+Imported stdout and legacy PTY captures cannot pass this check without original capture provenance.
+A distinct hash proves distinct executable bytes, not correct build flags or an idle host.
+The build label remains an operator declaration.
+
+Relative gates compare per-case medians and scaled median absolute deviation.
+`perf.py` uses 20%, an absolute unit floor, and three times measured noise.
+`pty-perf.py` uses 15% for latency, throughput, and CPU; memory uses 10%.
+PTY resource counts have no relative or absolute allowance.
+Idle voluntary context switches allow one extra switch before the relative gate reports a signal.
+
+Explicit `--budget FIELD:LIMIT` checks every candidate run.
+Lower-is-better fields have ceilings; throughput fields have floors.
+One failing run fails the budget, even when the median passes.
+Noise cannot widen an absolute budget.
+A missing budget field is invalid input, not a skipped check.
+Equality passes.
+Budget failures exit 1.
+`perf.py` relative signals still need `--fail-on-regression` to exit 1.
+Invalid or incomparable input exits 2.
+
+### Matched evidence and admission limits
+
+The reference evidence is `target/perf-match-080-069f503`.
+It compares 0.8.0 with `069f503`, not 0.9.0 with a proposed 1.x release.
+The harness used identical workload sources, alternating revision order, matching features, and matching release settings.
+`build-context.txt` records the compiler, sources, features, locks, and profile.
+`SHA256SUMS` records ten distinct executable hashes.
+The original remote echo result was isolated again under `echo/`.
+Sharded 16- and 64-PTY cases were isolated again under `isolated/`.
+Do not combine repeated investigations as independent evidence of a release improvement.
+
+The table uses all recorded runs, not only the best run.
+Times use microseconds.
+The limits include headroom for the recorded variation.
+
+| Area and fixed workload | Recorded envelope, both revisions | Absolute candidate budget |
+| --- | ---: | --- |
+| PTY, dedicated/sharded, 1/4/16/64 sessions, `single_max_us` | ≤475.01 | 500 |
+| Same PTYs, finite competing burst, `mixed_max_us` | ≤751.09 | 1000 |
+| Same PTYs, finite half-busy bursts, `half_busy_max_us` | ≤2050.35 | 5000 |
+| Same PTYs, idle CPU per 100 ms, `idle_cpu_us` | ≤29.92 | 100 |
+| Same PTYs, idle voluntary context switches | 1 | 3 |
+| Session, one cycle, 64 lines, 1/4/64 views, `cycle_0_view_capture_us` | ≤344.11 | 500 |
+| Same session, `recorded_feed_p99_us` / `scrollback_search_p99_us` | ≤303.81 / ≤290.37 | 500 / 500 |
+| Same session, `torn_journal_recovery_p99_us` | ≤453.45 | 1000 |
+| Intelligence, 256 rounds ×94 bytes, `feed_us` / `snapshot_us` | ≤1883.22 / ≤27.66 | 2500 / 50 |
+| Journal, 64×256-byte frames, sync every frame, `feed_us` / `flush_us` | ≤422.76 / ≤85162.44 | 1000 / 100000 |
+| Same journal, `stop_us` / `total_us` / `recovery_us` | ≤2395.26 / ≤122946.49 / ≤1081.83 | 5000 / 150000 / 2000 |
+| Local remote, 33 echoes and 16384 bulk bytes, `echo_p99_us` | ≤323 | 750 |
+| Same remote, `reattach_and_sync_us` / `echo_mib_s` | ≤1069 / ≥24.38 MiB/s | 2000 / ≥20 MiB/s |
+| CPU render scale, four fixed cases, `total_us` / `p95_us` | ≤34400 / ≤35340 | 40000 / 45000 |
+| GPU render scale, same cases, `total_us` / `p95_us` | ≤6117 / ≤8525 | 8000 / 10000 |
+
+Rendering scale includes blocking RGBA readback.
+Its four cases include eight 800×528 panes, two 1600×1056 workloads, and one 3840×2156 repaint.
+These limits do not apply to direct surface presentation or GPU submission alone.
+Relative gates still apply separately to each case.
+The scaling checks compare each PTY or view count with the same count.
+They do not assume linear scaling or permit a faster small case to offset a slower large case.
+The intelligence fixture measures local feed and snapshot work, not model inference.
+Remote evidence uses loopback, not a WAN, route change, or remote host.
+Journal limits depend on the original filesystem and durability policy.
+They include durable stop; fast feed time cannot replace that check.
+
+Check archived non-PTY captures without rerunning benchmarks:
+
+```sh
+base=target/perf-match-080-069f503
+(cd "$base" && sha256sum -c SHA256SUMS)
+python3 scripts/perf.py compare \
+  "$base/remaining/intelligence-080.jsonl" "$base/remaining/intelligence-069f503.jsonl" \
+  --release-comparison --fail-on-regression --budget feed_us:2500 --budget snapshot_us:50
+python3 scripts/perf.py compare \
+  "$base/remaining/journal-080.jsonl" "$base/remaining/journal-069f503.jsonl" \
+  --release-comparison --fail-on-regression \
+  --budget feed_us:1000 --budget flush_us:100000 --budget stop_us:5000 \
+  --budget total_us:150000 --budget recovery_us:2000
+python3 scripts/perf.py compare \
+  "$base/echo/remote-080.jsonl" "$base/echo/remote-069f503.jsonl" \
+  --release-comparison --fail-on-regression \
+  --budget echo_p99_us:750 --budget reattach_and_sync_us:2000 --budget echo_mib_s:20
+for views in 1 4 64; do
+  python3 scripts/perf.py compare \
+    "$base/results/session-$views-080.jsonl" "$base/results/session-$views-069f503.jsonl" \
+    --release-comparison --fail-on-regression \
+    --budget cycle_0_view_capture_us:500 --budget recorded_feed_p99_us:500 \
+    --budget scrollback_search_p99_us:500 --budget torn_journal_recovery_p99_us:1000
+done
+python3 scripts/perf.py compare \
+  "$base/remaining/render-cpu-080.jsonl" "$base/remaining/render-cpu-069f503.jsonl" \
+  --release-comparison --fail-on-regression --budget total_us:40000 --budget p95_us:45000
+python3 scripts/perf.py compare \
+  "$base/remaining/render-gpu-080.jsonl" "$base/remaining/render-gpu-069f503.jsonl" \
+  --release-comparison --fail-on-regression --budget total_us:8000 --budget p95_us:10000
+```
+
+The matched intelligence and journal fixture emits flat JSON.
+Its source is `target/perf-match-080-069f503/common/signals_journal.rs`.
+Use the existing JSON capture interface when repeating those workloads:
+
+```sh
+label='release,opt3,lto-off,cgu16;shared-io,png,schema,recording,automation,persistence,document,render-cpu,render-gpu'
+python3 scripts/perf.py record --workload json --label "$label" \
+  --identity case --identity rounds --identity cycle_bytes \
+  --metric feed_us:us:lower --metric snapshot_us:us:lower \
+  --runs 3 --warmups 1 --output intelligence-before.jsonl \
+  -- "$base/bin/080/signals_journal" intelligence 256
+python3 scripts/perf.py record --workload json --label "$label" \
+  --identity case --identity frames --identity payload_bytes \
+  --metric feed_us:us:lower --metric flush_us:us:lower --metric stop_us:us:lower \
+  --metric total_us:us:lower --metric recovery_us:us:lower \
+  --runs 3 --warmups 1 --output journal-before.jsonl \
+  -- "$base/bin/080/signals_journal" journal "$base" 64 256
+```
+
+Capture the other revision with the same inputs and new output paths.
+Use the same workload source when building new candidate fixtures.
+Do not compare changed fixture semantics under the same label.
+
+The archived PTY records predate executable hashes and independent run IDs in captured JSONL.
+Their manifest and harness provide historical context, but the new release gate rejects these records.
+Do not add fabricated provenance to make them pass.
+Use ordinary comparison only to inspect their recorded measurements.
+
+### Sustained fairness and idle limits
+
+Schema 1 PTY workloads use finite competing bursts.
+They cannot prove sustained scheduler fairness.
+Schema 2 keeps bulk producers active while probes run.
+Use at least two PTYs with `--require-bulk-progress`.
+This option rejects schema 1, absent busy peers, and zero measured competing bulk progress.
+It checks every run, including bulk bytes during probe windows and completed bulk requests.
+Budget probe maxima as well as throughput to detect starvation in either direction.
+
+For a small schema 2 check, capture four sharded PTYs from each revision:
+
+```sh
+python3 scripts/pty-perf.py record --binary before/pty_scale --label release,shared-io \
+  --backend sharded --sessions 4 --runs 3 --warmups 1 --output before-pty.jsonl
+python3 scripts/pty-perf.py record --binary after/pty_scale --label release,shared-io \
+  --backend sharded --sessions 4 --runs 3 --warmups 1 --output after-pty.jsonl
+python3 scripts/pty-perf.py compare before-pty.jsonl after-pty.jsonl \
+  --release-comparison --require-bulk-progress \
+  --budget single_max_us:500 --budget mixed_max_us:1000 --budget half_busy_max_us:5000 \
+  --budget printable_mixed_max_us:5000 --budget escape_mixed_max_us:5000 \
+  --budget idle_cpu_us:100 --budget idle_voluntary_context_switches:3
+```
+
+The printable and escape-heavy limits are schema 2 admission limits, not measurements from the schema 1 archive.
+The small four-PTY check does not prove fairness at 64 PTYs or under unbounded load.
+Run additional explicit counts only when the change affects scaling.
+One-PTY results cannot establish fairness between sessions.
+Voluntary context switches are a process-level idle wakeup proxy.
+They are not kernel wakeups, interrupt counts, child activity, or power measurements.
+The fixed 100 ms window makes CPU and switch budgets comparable.
+
+Released-owner endurance budgets remain separate from timing comparisons.
+Default growth limits are zero descriptors, zero threads, 32768 KiB RSS, 65536 KiB VM, and 2048 KiB malloc in-use space.
+The runner checks every released checkpoint against warmed state.
+It also requires no child or PTY descriptor retention.
+RSS limits include allocator caches; they do not prove live-object growth or hours-long stability.
+Captures record the binary hash, CPU affinity, allocator settings, and selected resource budgets.
+
+Check the comparators without engine workloads:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-perf.py
+```
+
+
 ## On-demand fault and endurance checks
 
 On Linux, build `pty_scale` with `shared-io` and run:
@@ -70,19 +254,19 @@ export CARGO_TARGET_DIR=$PWD/target/graphics
 export GHOSTTY_SOURCE_ARCHIVE=$PWD/target/sources/ghostty.tar.gz
 export GHOSTTY_ZIG_SYSTEM_DIR=$PWD/target/sources/deps
 export CARGO_NET_OFFLINE=true
-cargo build --release --example pty_scale --example session_perf --features recording
+cargo build --release --locked --example pty_scale --example session_perf --features recording
 
 python3 scripts/pty-perf.py record \
   --binary target/graphics/release/examples/pty_scale \
   --output target/pty-baseline.jsonl \
-  --sessions 1 4 16 64 256 --runs 3 --warmups 0
+  --sessions 1 4 16 64 --runs 3 --warmups 0
 
 python3 scripts/pty-perf.py record \
   --binary target/graphics/release/examples/pty_scale \
   --output target/pty-endurance.jsonl \
   --sessions 16 64 --runs 1 --warmups 0 --cycles 3
 
-for views in 1 4 64 256; do
+for views in 1 4 64; do
   target/graphics/release/examples/session_perf 3 512 "$views" \
     > "target/session-views-${views}.json"
 done
@@ -150,9 +334,11 @@ Trimming changes subsequent cycles. These captures diagnose memory ownership; th
 
 Startup ends after every ready byte reaches the terminal parser. Probe latency starts before queuing input and ends after its output reaches the parser.
 
-Single-user probes keep other PTYs idle. Parallel probes address every PTY. Mixed probes compete with one 64 KiB NUL producer.
-
-Half-busy rounds assign NUL bursts to half the PTYs. Work rotates between rounds to avoid a fixed preferred peer.
+Single-user probes keep other PTYs idle.
+Schema 1 mixed probes compete with one finite 64 KiB NUL burst.
+Schema 2 mixed probes keep one NUL producer active until every probe finishes.
+Half-busy rounds assign bulk work to half the PTYs and rotate peers between windows.
+Schema 2 also measures printable and escape-heavy competing producers.
 
 Throughput measures aggregate bytes delivered to terminal parsers, including transport and scheduling. It is not child write throughput or rendered frame rate.
 

@@ -67,6 +67,15 @@ Use the matching client for CLI, socket, MCP or remote CLI requests.
 Check the printed archive digest against a trusted copy before extraction.
 Inside the extracted directory, run `sha256sum -c SHA256SUMS`.
 Inspect `bin/terminal-engine-operations manifest --surface cli` without starting a terminal.
+To exercise the bundled operations host, run these commands in the extracted tools directory with Python 3.11 or newer:
+
+```sh
+python3 clients/integration.py --binary ./bin/terminal-engine-operations --surface cli
+python3 clients/integration.py --binary ./bin/terminal-engine-operations --surface mcp
+```
+
+These examples start local PTYs under your account. See the [permissions and protocol examples](operations.md).
+
 The archive targets the build host, not every system with the same processor.
 Read `PLATFORM.txt` for each executable's architecture, required shared libraries and highest referenced glibc version.
 The packager uses GNU `readelf` and rejects embedded runtime search paths.
@@ -103,6 +112,17 @@ sources. Review changes with `--inventory`. A matching inventory detects
 drift, not license compatibility. See `resources/ghostty/NOTICE-dependencies.txt`
 before redistributing binaries.
 
+The reviewed inventory covers the primary Cargo workspace. For a source distribution, also inspect the independent consumers:
+
+```sh
+python3 scripts/check-licenses.py --distribution --inventory > target/distribution-inventory.json
+```
+
+Fetch the locked crates for each workspace first. The report combines external Cargo packages by name, version and source.
+It rejects conflicting checksums or license declarations. Do not replace the primary inventory with this larger report.
+It does not inventory historical fixture generators, system packages, Python packages or npm dependencies.
+Review the terms and required notices of the components you actually distribute.
+
 For a dependency review, use `cargo-deny` with every workspace member and feature.
 The default package selection misses optional remote and binding dependencies.
 The standalone workspaces have independent lockfiles.
@@ -110,7 +130,7 @@ The standalone workspaces have independent lockfiles.
 ```sh
 (
   set -e
-  for dir in . crates/node crates/wasm crates/bindings/examples/interop scripts/iroh-lab scripts/patchbay fuzz; do
+  for dir in . crates/node crates/wasm crates/bindings/examples/interop scripts/iroh-lab scripts/patchbay fuzz examples/gpu-terminal; do
     cargo deny --manifest-path "$dir/Cargo.toml" --workspace --all-features --locked check advisories sources
   done
 )
@@ -157,9 +177,9 @@ The gate uses `cargo-hack`, `cargo-semver-checks` and `cargo-public-api`
 with a nightly Rust toolchain. Compare against a published version, not a Git ref.
 Review each package's additions, removals and signature changes under
 `$CARGO_TARGET_DIR/api-diff/0.2.1/` (default `target/graphics/api-diff/0.2.1/`).
-The reports show changes even when the version bump permits breaking changes
-and the semver checker skips compatibility lints. They compare the combined
-feature surface, not availability under individual Cargo features.
+The reports include full, default and no-default-feature surfaces for each published library.
+Version-aware semver checks enforce release policy. Breaking releases also retain a compatible-release diagnostic.
+Review the [Rust API gate](development.md#rust-api-review-and-release-checks) for report formats, experimental boundaries and limits.
 The API tools share an isolated Cargo dependency build without linking Ghostty.
 Public diffs exclude private and hidden items. Semver checks need both.
 The gate caches the two published views separately and regenerates the candidate.

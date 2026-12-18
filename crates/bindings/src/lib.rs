@@ -34,6 +34,26 @@ use terminal_engine::automation::{Cancel, owner::Owner};
 
 uniffi::setup_scaffolding!();
 
+/// Identify the compiled native API, independently of package or source metadata.
+#[uniffi::export]
+pub fn native_build_info() -> String {
+    let mut features = vec!["local"];
+    if cfg!(feature = "remote") {
+        features.push("remote");
+    }
+    if cfg!(feature = "device") {
+        features.push("device");
+    }
+    if cfg!(feature = "directory") {
+        features.push("directory");
+    }
+    serde_json::json!({
+        "engine_version": env!("CARGO_PKG_VERSION"),
+        "features": features,
+    })
+    .to_string()
+}
+
 type Result<T, E = BindingError> = std::result::Result<T, E>;
 type Reply<T> = mpsc::SyncSender<Result<T>>;
 type Receipts = Arc<Mutex<Vec<Arc<InputReceipt>>>>;

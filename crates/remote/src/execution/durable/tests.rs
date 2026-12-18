@@ -58,7 +58,12 @@ fn unknown_and_incomplete_execution_schemas_cannot_reset_sequence_protection() {
 
 #[test]
 fn malformed_completion_or_future_record_never_becomes_recovered_success() {
-    for corruption in ["completion_time", "result_status", "future_field"] {
+    for corruption in [
+        "completion_time",
+        "result_status",
+        "zero_sequence",
+        "future_field",
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let journal = Journal::open(&directory.path().join("execution.redb")).unwrap();
         let (peer, command, mut task) = reservation();
@@ -71,6 +76,10 @@ fn malformed_completion_or_future_record_never_becomes_recovered_success() {
         match corruption {
             "completion_time" => value["task"]["finished_unix_ms"] = serde_json::Value::Null,
             "result_status" => value["result"]["status"] = "failed".into(),
+            "zero_sequence" => {
+                value["command"]["sequence"] = 0.into();
+                value["task"]["sequence"] = 0.into();
+            }
             _ => value["future_authority"] = true.into(),
         }
         let bytes = serde_json::to_vec(&value).unwrap();
@@ -129,4 +138,24 @@ fn changed_artifact_payload_fails_closed_before_recovery_returns_data() {
         journal.recover(&Limits::default()),
         Err(Error::Uncertain(_))
     ));
+}
+
+#[test]
+fn recovered_sequences_are_unique_per_principal_not_across_principals() {
+    for same_principal in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&directory.path().join("execution.redb")).unwrap();
+        let (first, command, task) = reservation();
+        journal.reserve(first, &command, &task).unwrap();
+        let (second, command, task) = reservation();
+        journal
+            .reserve(if same_principal { first } else { second }, &command, &task)
+            .unwrap();
+        let recovered = journal.recover(&Limits::default());
+        if same_principal {
+            assert!(matches!(recovered, Err(Error::Uncertain(_))));
+        } else {
+            assert_eq!(recovered.unwrap().tasks.len(), 2);
+        }
+    }
 }

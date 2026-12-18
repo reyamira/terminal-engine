@@ -234,6 +234,35 @@ async fn pending_once<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) {
 }
 
 #[tokio::test]
+async fn revocation_cancels_a_call_waiting_for_admission_without_reauthorizing_it() {
+    let endpoint = super::super::rpc::loopback(SecretKey::generate())
+        .await
+        .unwrap();
+    let broker = Broker::new(endpoint);
+    let app = SecretKey::generate().public();
+    let host = Contact {
+        name: "uncontacted".into(),
+        addr: crate::EndpointAddr::new(SecretKey::generate().public()),
+    };
+    let grant = grant(Access::ALL, None);
+    let admission = broker.admission.lock().await;
+    let call = broker.call(app, &grant, &host, None, Request::List);
+    tokio::pin!(call);
+    pending_once(call.as_mut()).await;
+    broker.revoke(app).await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), &mut call)
+            .await
+            .unwrap(),
+        Err(Error::Denied)
+    ));
+    drop(admission);
+    assert!(broker.state.lock().unwrap().slots.is_empty());
+    assert!(!broker.state.lock().unwrap().apps.contains_key(&app));
+    broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn watches_do_not_retarget_or_own_the_writer_lease() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let f = Fixture::new().await;

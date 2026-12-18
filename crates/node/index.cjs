@@ -18,6 +18,16 @@ else {
     throw new Error('Cannot load terminal-engine native package for ' + target + '. Install optional dependencies for this platform.', { cause: error });
   }
 }
+const expectedVersion = require('./package.json').version;
+if (typeof native.nativeBuildInfo !== 'function') {
+  throw new Error('Native terminal-engine library has no build metadata. Rebuild or reinstall matching ' + expectedVersion + ' packages.');
+}
+const nativeInfo = JSON.parse(native.nativeBuildInfo());
+if (nativeInfo.engine_version !== expectedVersion ||
+    JSON.stringify(nativeInfo.features) !== JSON.stringify(['local'])) {
+  throw new Error('Native terminal-engine library does not match @terminal-engine/node ' + expectedVersion +
+    '. Rebuild or reinstall matching JavaScript and native packages.');
+}
 
 class EngineError extends Error {
   constructor(code, message, options) {

@@ -142,12 +142,13 @@ pub fn callbacks(
     })?;
     let clipboard_reads = effects.clone();
     terminal.on_clipboard_read(move |_, request| {
-        let mimes: Vec<_> = request.mimes().collect();
+        let mime_count = request.mimes().len();
         let result = {
             let mut state = clipboard_reads.borrow_mut();
             if !state.clipboard_read {
                 Err(ClipboardReadError::Denied)
             } else if let Some(provider) = state.clipboard_provider.as_mut() {
+                let mimes: Vec<_> = request.mimes().collect();
                 provider.read(request.location(), &mimes, request.list())
             } else {
                 Err(ClipboardReadError::Unsupported)
@@ -162,7 +163,7 @@ pub fn callbacks(
         };
         clipboard_reads.borrow_mut().push("clipboard_request", json!({
             "operation":"read", "location":clipboard_location(request.location()), "status":status,
-            "mime_count":mimes.len(), "list":request.list(),
+            "mime_count":mime_count, "list":request.list(),
         }));
         match result {
             Ok(data) => {
@@ -186,16 +187,16 @@ pub fn callbacks(
     })?;
     let clipboard_writes = effects.clone();
     terminal.on_clipboard_write(move |_, request| {
-        let contents: Vec<_> = request.contents().collect();
-        let bytes = contents
-            .iter()
-            .map(|content| content.data.len())
-            .sum::<usize>();
+        let mime_count = request.contents().len();
+        let bytes = request.contents().fold(0usize, |total, content| {
+            total.saturating_add(content.data.len())
+        });
         let result = {
             let mut state = clipboard_writes.borrow_mut();
             if !state.clipboard_write {
                 Err(ClipboardWriteError::Denied)
             } else if let Some(provider) = state.clipboard_provider.as_mut() {
+                let contents: Vec<_> = request.contents().collect();
                 provider.write(request.location(), &contents)
             } else {
                 Err(ClipboardWriteError::Unsupported)
@@ -211,7 +212,7 @@ pub fn callbacks(
         };
         clipboard_writes.borrow_mut().push("clipboard_request", json!({
             "operation":"write", "location":clipboard_location(request.location()), "status":status,
-            "mime_count":contents.len(), "bytes":bytes,
+            "mime_count":mime_count, "bytes":bytes,
         }));
         request.reply(result).finish();
     })?;

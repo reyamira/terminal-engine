@@ -105,7 +105,13 @@ impl Output {
                 shared.capacity.notify();
             }
         });
-        shared.queue.lock().unwrap().account.local.register(&wake);
+        shared
+            .queue
+            .lock()
+            .unwrap()
+            .account
+            .local
+            .register(&wake, Kind::Output);
         *shared.capacity_wake.lock().unwrap() = Some(wake);
         Ok(Self(shared))
     }
@@ -154,7 +160,7 @@ impl Output {
             old.release(Kind::Output, queue.bytes as u64);
         }
         if let Some(wake) = &*self.0.capacity_wake.lock().unwrap() {
-            budget.register(wake);
+            budget.register(wake, Kind::Output);
         }
         drop(queue);
         self.0.capacity.notify();
@@ -329,7 +335,7 @@ impl Output {
         if was_full && queue.bytes < queue.target {
             self.0.capacity.notify();
         }
-        let wake = queue.account.wakes();
+        let wake = queue.account.wakes(Kind::Output);
         drop(queue);
         wake();
         Some(chunk)
@@ -356,14 +362,15 @@ impl Output {
     /// nonblocking: the owner never waits behind a blocking OS read.
     pub(super) fn read(&self, reader: &mut impl Read) -> io::Result<Option<usize>> {
         let mut queue = self.0.queue.lock().unwrap();
-        if queue.closed || queue.bytes >= queue.target || queue.account.available(Kind::Output) == 0
-        {
+        if queue.closed || queue.bytes >= queue.target {
             return Ok(None);
         }
         let allowed = (queue.target - queue.bytes)
             .min(CHUNK_BYTES)
             .min(queue.account.available(Kind::Output).min(usize::MAX as u64) as usize);
-        if !queue.account.reserve(Kind::Output, allowed as u64) {
+        // Shared credit can disappear between availability checks. Never
+        // read an empty slice: the worker would mistake its zero for EOF.
+        if allowed == 0 || !queue.account.reserve(Kind::Output, allowed as u64) {
             return Ok(None);
         }
         let new = queue.sealed
@@ -409,7 +416,7 @@ impl Output {
         }
         queue.account.release(Kind::Output, (allowed - read) as u64);
         queue.update_pressure();
-        let capacity_wake = queue.account.wakes();
+        let capacity_wake = queue.account.wakes(Kind::Output);
         drop(queue);
         if read < allowed {
             capacity_wake();
@@ -440,7 +447,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         let queue = self.queue.get_mut().unwrap();
         queue.account.release(Kind::Output, queue.bytes as u64);
-        queue.account.wakes()();
+        queue.account.wakes(Kind::Output)();
     }
 }
 
@@ -516,6 +523,91 @@ mod tests {
         first.recycle(chunk);
         drop(second);
         assert_eq!(budget.diagnostics().output_bytes, 0);
+    }
+
+    #[test]
+    fn contested_aggregate_credit_never_reads_false_eof() {
+        let budget = TransportBudget::new(TransportLimits {
+            output_bytes: Some(1),
+            ..Default::default()
+        });
+        let gate = Arc::new(std::sync::Barrier::new(4));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let budget = budget.clone();
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    let output = Output::new().unwrap();
+                    output.set_budget(budget).unwrap();
+                    let mut reader = io::repeat(b'x');
+                    gate.wait();
+                    for _ in 0..1000 {
+                        if let Some(count) = output.read(&mut reader).unwrap() {
+                            assert_eq!(count, 1, "exhausted admission is not transport EOF");
+                            let chunk = output.take().unwrap();
+                            assert_eq!(&chunk.bytes[..chunk.used], b"x");
+                            output.recycle(chunk);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(budget.diagnostics().output_bytes, 0);
+    }
+
+    #[test]
+    fn aggregate_capacity_keeps_input_and_output_readiness_independent() {
+        let budget = TransportBudget::new(TransportLimits {
+            input_bytes: Some(1),
+            output_bytes: Some(1),
+            ..Default::default()
+        });
+        let output = Output::new().unwrap();
+        output.set_budget(budget.clone()).unwrap();
+        let (input, mut consumer) = super::super::input::channel().unwrap();
+        input.set_budget(budget.clone()).unwrap();
+        let (sender, wakes) = std::sync::mpsc::channel();
+        input.set_waker(Arc::new(move || {
+            let _ = sender.send(());
+        }));
+        output.drain_notification().unwrap();
+
+        input.submit(b"a").unwrap();
+        let bytes = consumer.next_chunk().unwrap().unwrap();
+        consumer.delivered(bytes.len());
+        assert!(wakes.try_recv().is_ok());
+        while wakes.try_recv().is_ok() {}
+        // Freeing input admission must not wake an unrelated output reader.
+        assert_eq!(
+            poll(
+                &mut [PollFd::new(output.as_fd(), PollFlags::POLLIN)],
+                PollTimeout::ZERO,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(output.read(&mut &b"x"[..]).unwrap(), Some(1));
+        assert!(!output.can_read());
+        output.take().unwrap();
+        assert!(output.can_read());
+        // Draining output must not schedule otherwise idle input consumers.
+        assert!(wakes.try_recv().is_err());
+        output.drain_notification().unwrap();
+
+        // Reconfiguring shared ceilings still wakes both independent owners.
+        budget.set_limits(TransportLimits::default());
+        assert!(wakes.try_recv().is_ok());
+        assert_eq!(
+            poll(
+                &mut [PollFd::new(output.as_fd(), PollFlags::POLLIN)],
+                PollTimeout::ZERO,
+            )
+            .unwrap(),
+            1
+        );
     }
 
     #[test]

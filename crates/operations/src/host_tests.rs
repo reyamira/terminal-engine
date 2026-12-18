@@ -59,6 +59,35 @@ impl ApplicationSync for App {
 }
 
 #[test]
+fn document_grants_do_not_authorize_unknown_operations() {
+    let permissions = Permissions::read_only().allow("document").unwrap();
+    for operation in [
+        "document_start",
+        "document_stop",
+        "document_clear",
+        "document_history",
+        "document_search",
+        "document_page",
+        "document_export",
+    ] {
+        permissions.authorize(operation).unwrap();
+    }
+    for operation in ["document_execute", "document_", "send", "spawn"] {
+        assert_eq!(
+            permissions.authorize(operation).unwrap_err().code,
+            "permission_denied"
+        );
+    }
+    assert_eq!(
+        Permissions::all()
+            .authorize("document_execute")
+            .unwrap_err()
+            .code,
+        "permission_denied"
+    );
+}
+
+#[test]
 fn composed_service_uses_existing_host_scheduler_and_structured_input() {
     let input = Arc::new(Mutex::new(Vec::new()));
     let mut scheduler = Scheduler::default();

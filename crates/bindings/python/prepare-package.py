@@ -131,7 +131,33 @@ def main():
         if stale.exists():
             shutil.rmtree(stale)
     package.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(module, package / "__init__.py")
+    source = module.read_text()
+    statements = ast.parse(source).body
+    prologue = max(
+        (node.end_lineno for node in statements
+         if isinstance(node, ast.ImportFrom) and node.module == "__future__"),
+        default=0,
+    )
+    lines = source.splitlines(keepends=True)
+    # Validate the generated API against the library before assigning a version.
+    native = json.loads(subprocess.check_output(
+        [sys.executable, "-I", "-c",
+         "import json, sys; sys.path.insert(0, sys.argv[1]); "
+         "import terminal_engine_bindings as te; print(te.native_build_info())",
+         str(args.generated.resolve())],
+        text=True,
+    ))
+    if native["features"] != features:
+        parser.error("Native library features do not match the generated API")
+    (package / "__init__.py").write_text(
+        "".join(lines[:prologue])
+        + "\nfrom ._runtime import validate_library as _validate_library\n"
+        "_validate_library()\n" + "".join(lines[prologue:])
+        + "\nfrom ._runtime import validate_api as _validate_api\n"
+        "_validate_api(native_build_info())\n"
+        "del _validate_library, _validate_api\n"
+    )
+    shutil.copyfile(Path(__file__).with_name("runtime.py"), package / "_runtime.py")
     # Dereference the generator's symlink. Wheels must work without the checkout.
     shutil.copyfile(library, package / library_name)
     workspace = json.loads(
@@ -152,6 +178,10 @@ def main():
         for p in workspace["packages"]
         if p["name"] == "terminal-engine-bindings"
     )
+    if native["engine_version"] != version:
+        parser.error(
+            f"Native library version {native['engine_version']} does not match source version {version}"
+        )
     # Derive the variant from the generated API, including when --library is used.
     # Local versions distinguish incompatible native feature sets in wheel names.
     variant = features[-1]

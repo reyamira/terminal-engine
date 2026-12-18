@@ -8,6 +8,8 @@ universal macOS compatibility. Build on a compatible target system.
 
 Run the local PTY reference: python -m terminal_engine_bindings.example local
 Show installed features: python -m terminal_engine_bindings.example features
+Run a program and print its final screen:
+python -m terminal_engine_bindings.example run /usr/bin/printf 'hello\n'
 The terminal-engine-example command provides the same interface.
 
 Wheel versions have a +local, +remote, +device, or +directory suffix. Every variant
@@ -79,6 +81,17 @@ def local():
         session.shutdown()
 
 
+def run_program(program, arguments, timeout_ms):
+    """Run a literal program with a bounded wait and retain its final screen."""
+    session = te.Session.spawn(program, arguments, 80, 24, None)
+    try:
+        final = session.wait_exit(timeout_ms).result()
+        print(final.text.rstrip())
+        return final.exit_code
+    finally:
+        session.shutdown()
+
+
 def remote(options, session_id=None):
     """Read an approved remote session, without taking writer control."""
     options = {**options, "secret_key": bytes(options["secret_key"])}
@@ -105,6 +118,10 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("features", help="Show installed version and native features")
     commands.add_parser("local", help="Exchange input with a local PTY")
+    run_parser = commands.add_parser("run", help="Run a program and print its final terminal screen")
+    run_parser.add_argument("--timeout-ms", type=int, default=30000)
+    run_parser.add_argument("program")
+    run_parser.add_argument("arguments", nargs=argparse.REMAINDER)
     remote_parser = commands.add_parser(
         "remote", help="Read an approved remote session"
     )
@@ -122,6 +139,10 @@ def main():
         print(json.dumps(features(), indent=2))
     elif args.command == "local":
         local()
+    elif args.command == "run":
+        if not 0 <= args.timeout_ms <= 0xFFFFFFFF:
+            parser.error("--timeout-ms must be between 0 and 4294967295")
+        raise SystemExit(run_program(args.program, args.arguments, args.timeout_ms))
     else:
         if "remote" not in features()["features"]:
             parser.error(

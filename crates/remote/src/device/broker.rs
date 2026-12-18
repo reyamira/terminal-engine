@@ -99,15 +99,34 @@ impl Broker {
         // Presence and control belong to one app. Never merge app identities into
         // a shared terminal attachment, even when both apps have identical grants.
         let key = (host.addr.id, session, app);
-        // Serialize admission while the host atomically checks an eviction candidate.
-        let admission = self.admission.clone().lock_owned().await;
-        let admission = self.make_room(key, admission).await?;
-        let (slot, app_end) = {
+        // Capture this call's approval generation before waiting for admission.
+        // Revocation must also cancel calls that have not created a slot yet.
+        let app_end = {
             let mut state = self.state.lock().unwrap();
             if self.stop.is_cancelled() {
                 return Err(closed());
             }
-            let app_end = state.apps.entry(app).or_default().clone();
+            state.apps.entry(app).or_default().clone()
+        };
+        let admitted = async {
+            let admission = self.admission.clone().lock_owned().await;
+            self.make_room(key, admission).await
+        };
+        let admission = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return Err(closed()),
+            _ = app_end.cancelled() => return Err(Error::Denied),
+            _ = crate::server::wait_expiry(grant.expires) => return Err(Error::Denied),
+            admission = admitted => admission?,
+        };
+        let slot = {
+            let mut state = self.state.lock().unwrap();
+            if self.stop.is_cancelled() {
+                return Err(closed());
+            }
+            if app_end.is_cancelled() || !grant.valid() {
+                return Err(Error::Denied);
+            }
             state.tick = state.tick.saturating_add(1);
             let tick = state.tick;
             let slot = state
@@ -126,7 +145,7 @@ impl Broker {
                 .clone();
             slot.last_used.store(tick, Ordering::Relaxed);
             slot.users.fetch_add(1, Ordering::Relaxed);
-            (slot, app_end)
+            slot
         };
         drop(admission);
         if matches!(

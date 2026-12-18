@@ -12,9 +12,11 @@ context; do not mix them with fresh captures. For old rendering scale stdout, se
 --render-backend cpu|gpu when importing. The json workload accepts flat JSONL:
 declare inputs with --identity FIELD and outputs with --metric FIELD:UNIT:lower|higher
 (units: us, ms, kib, mib_s, bytes, count). Existing command output stays unchanged.
-Comparisons are advisory unless --fail-on-regression is explicit. A signal needs
-both relative/absolute floors and a scaled MAD noise margin. Rerun flagged cases
-in isolation; this is not statistical proof. Exit 2 means invalid/incomparable data.
+Relative comparisons are advisory unless --fail-on-regression is explicit. A signal
+needs relative/absolute floors and a scaled MAD margin. Explicit --budget limits
+check every candidate run without noise allowances; breaches exit 1. Use
+--release-comparison to reject absent provenance and identical binaries.
+Rerun flagged cases in isolation. Exit 2 means invalid/incomparable data.
 """
 
 import argparse
@@ -29,6 +31,8 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+
+from perf_budget import check_budgets, comparison_options, release_pair
 
 UNITS = {"us": 100, "ms": 0.1, "kib": 1024, "mib_s": 1, "bytes": 1024, "count": 1}
 
@@ -327,6 +331,9 @@ def capture(args):
                 save_run(
                     output, records, args, context, run - args.warmups, command, digest
                 )
+    with open(command[0], "rb") as binary:
+        if hashlib.file_digest(binary, "sha256").hexdigest() != digest:
+            raise ValueError("binary changed during capture; discard this output")
     print(
         f"Recorded {args.runs} runs of {args.workload} in {args.output}",
         file=sys.stderr,
@@ -354,7 +361,9 @@ def read_cases(path):
                 or not record["metrics"]
             ):
                 raise ValueError(f"{path}: invalid capture; use record or import")
-            number(record["run"], "run")
+            run = record["run"]
+            if isinstance(run, bool) or not isinstance(run, int) or run < 0:
+                raise ValueError(f"{path}: run must be a nonnegative integer")
             for name, metric in record["metrics"].items():
                 if not isinstance(metric, dict):
                     raise ValueError(f"{path}: invalid metric {name}")
@@ -399,6 +408,7 @@ def compare(args):
             "case, command, label or host mismatch; compare the same complete workloads"
         )
     signals = 0
+    budget_failures = 0
     for key in sorted(baseline):
         before, after = baseline[key], candidate[key]
         identity = json.loads(key)
@@ -407,6 +417,8 @@ def compare(args):
             raise ValueError(
                 f"{case}: need at least {args.min_runs} independent runs in each capture"
             )
+        if args.release_comparison:
+            release_pair(before, after)
         shape = lambda record: {
             name: (metric["unit"], metric["direction"])
             for name, metric in record["metrics"].items()
@@ -420,6 +432,18 @@ def compare(args):
             raise ValueError(f"{case}: metric sets, units or directions differ")
         print(
             f"Case {identity['workload']}: {json.dumps(case, sort_keys=True)}; runs={len(before)}/{len(after)}"
+        )
+        budget_failures += check_budgets(
+            {
+                name: (
+                    (max if direction == "lower" else min)(
+                        record["metrics"][name]["value"] for record in after
+                    ),
+                    direction,
+                )
+                for name, (_, direction) in expected.items()
+            },
+            args.budget,
         )
         for name, (unit, direction) in sorted(expected.items()):
             old, old_noise = median_noise(
@@ -441,9 +465,9 @@ def compare(args):
                     f"  {'REVIEW' if signal else 'ok'} {name}: {old:.3f} -> {new:.3f} {unit}; worse={worse:.3f}, margin={margin:.3f}"
                 )
     print(
-        f"Compared {len(baseline)} cases; {signals} advisory regression signals. Rerun flagged cases in isolation."
+        f"Compared {len(baseline)} cases; {signals} advisory regression signals; {budget_failures} budget failures. Rerun flagged cases in isolation."
     )
-    return int(bool(signals) and args.fail_on_regression)
+    return int(bool(budget_failures) or (bool(signals) and args.fail_on_regression))
 
 
 def positive(value):
@@ -560,6 +584,7 @@ def main():
         action="store_true",
         help="opt in to exit 1 for review signals; default is advisory exit 0",
     )
+    comparison_options(check)
     check.set_defaults(action=compare)
     args = parser.parse_args()
     if hasattr(args, "floor"):

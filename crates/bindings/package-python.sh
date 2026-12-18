@@ -8,7 +8,8 @@ Generate bindings, build a platform wheel, and verify its installed local PTY AP
 in a temporary environment outside the checkout. No publishing occurs.
 Generator options include --remote, --device, --directory, --features, --profile,
 --out-dir, and --library. Requires Python 3.11+, build, setuptools>=77, wheel>=0.45,
-and venv with ensurepip. Use PYTHON to select a prepared build environment.
+venv with ensurepip, patch, and tarfile extraction-filter support. Use PYTHON to
+select an updated Python build environment.
 --remote-proof runs the real direct-host remote_python fixture with the installed
 remote wheel. Pass its release executable, built with the remote feature.
 --device-proof runs installed device contracts against real local CLI processes.

@@ -25,7 +25,8 @@ pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 struct BudgetState {
     limits: TransportLimits,
     usage: TransportUsage,
-    wakes: Arc<Vec<Weak<dyn Fn() + Send + Sync>>>,
+    // Input admission and output capacity are independent readiness sources.
+    wakes: [Arc<Vec<Weak<dyn Fn() + Send + Sync>>>; 2],
 }
 
 /// A shared aggregate budget. Clones account against the same ceilings.
@@ -50,7 +51,11 @@ impl TransportBudget {
             state.limits = limits;
             state.wakes.clone()
         };
-        for wake in wakes.iter().filter_map(Weak::upgrade) {
+        for wake in wakes
+            .iter()
+            .flat_map(|group| group.iter())
+            .filter_map(Weak::upgrade)
+        {
             wake();
         }
     }
@@ -62,9 +67,9 @@ impl TransportBudget {
 
 #[cfg(feature = "pty")]
 impl TransportBudget {
-    pub(crate) fn register(&self, wake: &Wake) {
+    pub(crate) fn register(&self, wake: &Wake, kind: Kind) {
         let mut state = self.0.lock().unwrap();
-        let wakes = Arc::make_mut(&mut state.wakes);
+        let wakes = Arc::make_mut(&mut state.wakes[kind.wake_index()]);
         wakes.retain(|wake| wake.strong_count() != 0);
         if !wakes
             .iter()
@@ -104,6 +109,17 @@ impl TransportBudget {
 
     pub(crate) fn notify(&self) {
         let wakes = self.0.lock().unwrap().wakes.clone();
+        for wake in wakes
+            .iter()
+            .flat_map(|group| group.iter())
+            .filter_map(Weak::upgrade)
+        {
+            wake();
+        }
+    }
+
+    fn notify_kind(&self, kind: Kind) {
+        let wakes = self.0.lock().unwrap().wakes[kind.wake_index()].clone();
         for wake in wakes.iter().filter_map(Weak::upgrade) {
             wake();
         }
@@ -120,6 +136,16 @@ pub(crate) enum Kind {
     Input,
     Spool,
     Output,
+}
+
+#[cfg(feature = "pty")]
+impl Kind {
+    fn wake_index(self) -> usize {
+        match self {
+            Self::Input | Self::Spool => 0,
+            Self::Output => 1,
+        }
+    }
 }
 
 #[cfg(feature = "pty")]
@@ -187,13 +213,13 @@ impl Account {
         }
     }
 
-    pub(crate) fn wakes(&self) -> impl FnOnce() + use<> {
+    pub(crate) fn wakes(&self, kind: Kind) -> impl FnOnce() + use<> {
         let local = self.local.clone();
         let aggregate = self.aggregate.clone();
         move || {
-            local.notify();
+            local.notify_kind(kind);
             if let Some(budget) = aggregate {
-                budget.notify();
+                budget.notify_kind(kind);
             }
         }
     }

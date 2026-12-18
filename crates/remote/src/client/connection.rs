@@ -86,6 +86,7 @@ impl Client {
     }
 
     /// Replace the transport with bounded retry backoff and restore attachment.
+    /// Dial attempts share a ten-second budget after acquiring the command lock.
     /// Writer authority and input are never restored or replayed.
     pub async fn reconnect(&self) -> Result<()> {
         self.reconnect_inner(true).await
@@ -133,42 +134,41 @@ impl Client {
             inner: &self.inner,
             complete: false,
         };
-        let mut error = disconnected();
-        for delay in RETRY_DELAYS {
-            if !delay.is_zero() {
-                self.until_closed(async {
+        let reconnect = async {
+            let mut error = disconnected();
+            for delay in RETRY_DELAYS {
+                if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
-                    Ok(())
-                })
-                .await?;
-            }
-            for addr in &state.routes {
-                match self
-                    .until_closed(deadline(
+                }
+                for addr in &state.routes {
+                    match deadline(
                         self.establish(addr.clone(), state.attachment.as_ref(), state.binding),
                         DIAL_TIMEOUT,
-                    ))
+                    )
                     .await
-                {
-                    Ok(live) => {
-                        let connection = live.connection.clone();
-                        state.binding = Some(network::binding(&connection)?);
-                        state.live = Some(live);
-                        self.inner.lifecycle.send_replace(Lifecycle::Connected);
-                        transition.complete = true;
-                        self.monitor(connection);
-                        return Ok(());
-                    }
-                    Err(failure) => {
-                        if !transport_error(&failure) {
-                            return Err(failure);
+                    {
+                        Ok(live) => {
+                            let connection = live.connection.clone();
+                            state.binding = Some(network::binding(&connection)?);
+                            state.live = Some(live);
+                            self.inner.lifecycle.send_replace(Lifecycle::Connected);
+                            transition.complete = true;
+                            self.monitor(connection);
+                            return Ok(());
                         }
-                        error = failure;
+                        Err(failure) => {
+                            if !transport_error(&failure) {
+                                return Err(failure);
+                            }
+                            error = failure;
+                        }
                     }
                 }
             }
-        }
-        Err(error)
+            Err(error)
+        };
+        self.until_closed(deadline(reconnect, REQUEST_TIMEOUT))
+            .await
     }
 
     async fn establish(

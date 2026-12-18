@@ -14,6 +14,12 @@ use std::sync::{
 };
 use terminal_engine_bindings as engine;
 
+// The JavaScript loader checks this before exposing session methods.
+#[napi]
+pub fn native_build_info() -> String {
+    engine::native_build_info()
+}
+
 // Finalizers must not join PTY/owner threads on the JavaScript event loop.
 fn cleanup() -> Result<&'static mpsc::Sender<Arc<engine::Session>>> {
     static CLEANUP: LazyLock<std::io::Result<mpsc::Sender<Arc<engine::Session>>>> =

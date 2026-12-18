@@ -30,6 +30,7 @@ pub struct AsciicastImportOptions {
     pub checkpoint_interval: Duration,
     /// Decode the native extension only when the file comes from a trusted source.
     /// Standard imports ignore it completely and use the portable ANSI bootstrap.
+    /// This does not grant image file, temporary-file or shared-memory host access.
     pub trust_native_snapshot: bool,
 }
 

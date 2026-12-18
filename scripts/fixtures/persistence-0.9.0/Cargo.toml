@@ -1,0 +1,14 @@
+[package]
+name = "released-persistence-fixtures"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+terminal-engine = { version = "=0.9.0", default-features = false, features = ["recording", "persistence", "png"] }
+
+[[bin]]
+name = "released-persistence-fixtures"
+path = "../persistence-0.8.0/producer.rs"

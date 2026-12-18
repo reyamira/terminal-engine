@@ -71,6 +71,91 @@ fn duplicate_authorization_fields_are_not_collapsed_during_format_validation() {
     assert!(Registry::open(&dir).is_err());
 }
 
+#[test]
+fn duplicate_identity_maps_cannot_replace_grants_or_ticket_cutoffs() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("device");
+    initialize(&dir).unwrap();
+    let mut state = load(&dir).unwrap();
+    let peer = SecretKey::generate().public();
+    state.invalidated.insert(peer, 2);
+    state.generation = 2;
+    state.revoked.insert(peer);
+    save(&dir, &state).unwrap();
+    let original = fs::read_to_string(dir.join(STATE)).unwrap();
+    let id = serde_json::to_string(&peer).unwrap();
+    let duplicate = original.replace(
+        &format!("\"invalidated\":{{{id}:2}}"),
+        &format!("\"invalidated\":{{{id}:2,{id}:1}}"),
+    );
+    assert_ne!(duplicate, original);
+    fs::write(dir.join(STATE), &duplicate).unwrap();
+    assert!(Registry::open(&dir).is_err());
+    assert_eq!(fs::read_to_string(dir.join(STATE)).unwrap(), duplicate);
+}
+
+#[test]
+fn current_invitation_scope_is_required_without_changing_written_or_legacy_data() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("device");
+    initialize(&dir).unwrap();
+    let registry = Registry::open(&dir).unwrap();
+    let address = crate::EndpointAddr::new(load(&dir).unwrap().device);
+    let grant = Grant {
+        access: crate::Access::READ_ONLY,
+        session: Some(serde_json::from_value(serde_json::json!(crate::Uuid::new_v4())).unwrap()),
+        expires: Some(crate::device::now() + 60),
+    };
+    let ticket = registry
+        .share(
+            address,
+            Identity {
+                name: "guest".into(),
+                grant,
+            },
+            60,
+        )
+        .unwrap();
+    let original = serde_json::to_value(load(&dir).unwrap()).unwrap();
+    // Current 0.9 writers include both fields and remain readable after reopening.
+    let reopened = Registry::open(&dir).unwrap();
+    assert!(
+        reopened
+            .redeem_guest(SecretKey::generate().public(), &ticket)
+            .unwrap()
+    );
+    let mut nonautomatic = original.clone();
+    nonautomatic["invitations"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap()["automatic"] = false.into();
+    write_invalid(&dir, &nonautomatic);
+    for field in ["generation", "guest"] {
+        let mut value = original.clone();
+        value["invitations"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        write_invalid(&dir, &value);
+    }
+    let mut legacy = original;
+    legacy["version"] = 1.into();
+    for invitation in legacy["invitations"].as_object_mut().unwrap().values_mut() {
+        let fields = invitation.as_object_mut().unwrap();
+        fields.remove("generation");
+        fields.remove("guest");
+    }
+    fs::write(dir.join(STATE), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(Registry::open(&dir).is_ok());
+}
+
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 #[test]
 fn uncertain_directory_publication_preserves_both_complete_generations() {

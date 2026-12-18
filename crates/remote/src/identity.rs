@@ -3,7 +3,7 @@ use rustix::fs::{Mode, OFlags, open};
 use std::{
     fs::File,
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -20,7 +20,7 @@ pub fn generate_key(path: &Path) -> Result<EndpointId> {
     Ok(secret.public())
 }
 
-/// Read a private 32-byte device key. Key files cannot be symlinks or shared.
+/// Read a private 32-byte device key. Symlinks, hard links and shared files are rejected.
 pub fn read_key(path: &Path) -> Result<SecretKey> {
     let fd = open(
         path,
@@ -30,7 +30,11 @@ pub fn read_key(path: &Path) -> Result<SecretKey> {
     .map_err(std::io::Error::from)?;
     let mut file = File::from(fd);
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 || metadata.len() != 32 {
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.nlink() != 1
+        || metadata.len() != 32
+    {
         return Err(Error::Invalid(
             "expected a private 32-byte key file (mode 0600)".into(),
         ));

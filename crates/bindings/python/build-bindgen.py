@@ -25,6 +25,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, required=True)
     args = parser.parse_args()
+    if not hasattr(tarfile, "data_filter"):
+        parser.error("Use an updated Python 3.11+ with tarfile extraction-filter support")
     root = Path(__file__).resolve().parents[3]
     lock = (root / "Cargo.lock").read_bytes()
     package = next(

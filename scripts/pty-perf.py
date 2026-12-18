@@ -10,12 +10,15 @@ features, host, CPU settings and idle system for both captures. Example:
 Existing flat pty_scale JSONL files also work. Their host/build compatibility is
 not recorded; the operator must check it. Do not mix raw and captured records.
 Compare uses per-case medians, relative and absolute floors, and a MAD noise
-margin. These are review signals, not proof of statistical significance. Rerun
-flagged cases before acting. Exit codes: 0 no regressions, 1 regressions, 2 invalid
-or incomparable input. Nothing runs automatically in CI.
+margin. Explicit --budget limits check every candidate run without noise allowances.
+Use --release-comparison with labelled captures to reject absent provenance and
+identical binaries. Use --require-bulk-progress for sustained schema 2 fairness.
+Rerun flagged cases before acting. Exit codes: 0 no regressions, 1 regressions,
+2 invalid or incomparable input. Nothing runs automatically in CI.
 """
 
 import argparse
+import hashlib
 import os
 import json
 import math
@@ -26,6 +29,8 @@ import sys
 from collections import defaultdict
 from itertools import chain
 from pathlib import Path
+
+from perf_budget import check_budgets, comparison_options, release_pair
 
 
 LATENCY_PREFIXES = ("startup", "single", "parallel_probe", "mixed", "half_busy", "nul", "printable", "escape", "exit")
@@ -57,6 +62,8 @@ V2_WORKLOAD_FIELDS = {
 OPTIONAL_METRICS = {
     **{f"{prefix}_cpu_us": "cpu" for prefix in ("idle", "active", "shutdown")},
     **{f"{prefix}_{kind}": "resources" for prefix in ("idle", "active", "final") for kind in ("threads", "fds")},
+    **{f"{prefix}_max_us": "latency" for prefix in (*LATENCY_PREFIXES, "printable_mixed", "escape_mixed")},
+    "idle_voluntary_context_switches": "wakeups",
 }
 IDENTITY = ("schema_version", "backend", "sessions", "shard_limit", "cpus", "burst_bytes", "mixed_busy_peers")
 # Before endurance support, every process ran one cycle without explicit trimming.
@@ -85,6 +92,10 @@ def validate_numbers(record, source):
     if not isinstance(record, dict):
         raise ValueError(f"{source}: expected a JSON object")
     for key, value in record.items():
+        if key == "_perf_binary_sha256":
+            if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+                raise ValueError(f"{source}: invalid binary SHA-256")
+            continue
         if key == "_perf_context":
             if not isinstance(value, dict):
                 raise ValueError(f"{source}: invalid capture context")
@@ -119,7 +130,14 @@ def read_cases(path):
             if line.strip():
                 source = f"{path}:{line_number}"
                 record = validate(json.loads(line), source)
-                cases[case_key(record)].append(record)
+                key = case_key(record)
+                if "_perf_run" in record:
+                    run = record["_perf_run"]
+                    if isinstance(run, bool) or not isinstance(run, int) or run < 0:
+                        raise ValueError(f"{source}: invalid independent run ID")
+                    if any(previous.get("_perf_run") == run for previous in cases[key]):
+                        raise ValueError(f"{source}: duplicate independent run ID")
+                cases[key].append(record)
     if not cases:
         raise ValueError(f"{path}: no benchmark records")
     return cases
@@ -136,17 +154,23 @@ def describe(key):
 
 def capture(args):
     binary = str(Path(args.binary).resolve(strict=True))
+    with open(binary, "rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     context = {
         "host": platform.node(),
         "system": platform.system(),
         "release": platform.release(),
         "machine": platform.machine(),
+        "cpus": os.cpu_count(),
+        "label": args.label,
     }
     context["allocator_environment"] = {
         key: os.environ[key]
         for key in ("LD_PRELOAD", "GLIBC_TUNABLES", "MALLOC_ARENA_MAX", "MALLOC_CONF")
         if key in os.environ
     }
+    if hasattr(os, "sched_getaffinity"):
+        context["cpu_affinity"] = sorted(os.sched_getaffinity(0))
     cpuinfo = Path("/proc/cpuinfo")
     if cpuinfo.exists():
         for line in cpuinfo.read_text().splitlines():
@@ -176,10 +200,15 @@ def capture(args):
                         if args.cycles > 1 and (record.get("endurance_cycle"), record.get("endurance_cycles")) != (cycle, args.cycles):
                             raise ValueError("pty_scale returned different endurance cycle metadata")
                         if run >= args.warmups:
+                            record["_perf_binary_sha256"] = digest
+                            record["_perf_run"] = run - args.warmups
                             record["_perf_context"] = context
                             output.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
                             output.flush()
                 print(f"Recorded {args.runs} runs: {backend}, sessions={count}", file=sys.stderr)
+    with open(binary, "rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError("binary changed during capture; discard this output")
     return 0
 
 
@@ -201,6 +230,8 @@ def compare(args):
             print(f"{name}: {describe(key)}")
     if not matching:
         raise ValueError("no matching cases (check workload, schema, CPU count and capture context)")
+    if args.release_comparison and (missing or added):
+        raise ValueError("release comparisons require the same complete case set")
     # Do not report success if part of the requested comparison was omitted.
     if (missing or added) and not args.allow_unmatched:
         raise ValueError("unmatched cases; use --allow-unmatched to compare only the intersection")
@@ -210,8 +241,39 @@ def compare(args):
     regressions = 0
     for key in sorted(matching):
         before, after = baseline[key], candidate[key]
+        if args.release_comparison:
+            release_pair(
+                before, after, digest_key="_perf_binary_sha256", run_key="_perf_run",
+                context_key="_perf_context", label_key=None,
+            )
+        if args.require_bulk_progress:
+            for record in chain(before, after):
+                if record["schema_version"] != 2:
+                    raise ValueError("sustained fairness requires schema 2; schema 1 has finite competing bursts")
+                for prefix in MIXED_PREFIXES:
+                    if record[f"{prefix}_busy_peers"] < 1:
+                        raise ValueError(f"{prefix}: sustained fairness requires competing busy peers")
+                    if any(
+                        record[f"{prefix}_{suffix}"] <= 0
+                        for suffix in ("probe_window_busy_bytes", "busy_completions")
+                    ):
+                        raise ValueError(f"{prefix}: no measured competing bulk progress during probes")
+        available = {
+            metric: kind
+            for metric, kind in chain(SCHEMA_METRICS[before[0]["schema_version"]].items(), OPTIONAL_METRICS.items())
+            if all(metric in record for record in chain(before, after))
+        }
         print(f"Case: {describe(key)}; runs={len(before)}/{len(after)}")
-        case_regressions = 0
+        case_regressions = check_budgets(
+            {
+                metric: (
+                    (min if kind == "throughput" else max)(record[metric] for record in after),
+                    "higher" if kind == "throughput" else "lower",
+                )
+                for metric, kind in available.items()
+            },
+            args.budget,
+        )
         if before[0]["schema_version"] == 2:
             for prefix in MIXED_PREFIXES:
                 for suffix in ("probe_window_busy_bytes", "busy_completions"):
@@ -322,6 +384,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     record = commands.add_parser("record", help="run an existing release pty_scale binary; never build")
     record.add_argument("--binary", required=True)
+    record.add_argument("--label", default="", help="matching build profile and features; required for release comparisons")
     record.add_argument("--output", required=True, help="new JSONL file; must not exist")
     record.add_argument("--backend", action="append", choices=("default", "dedicated", "sharded"), help="repeat to select backends; default: dedicated and sharded")
     record.add_argument("--sessions", nargs="+", type=positive_int, default=[1, 4, 16, 64, 256])
@@ -338,12 +401,15 @@ def main():
     check.add_argument("--min-runs", type=positive_int, default=3)
     check.add_argument("--allow-unmatched", action="store_true")
     check.add_argument("--details", action="store_true", help="also show metrics below the regression gates")
+    comparison_options(check)
+    check.add_argument("--require-bulk-progress", action="store_true", help="require schema 2 and competing bulk progress in every busy probe case")
     for kind, percent, floor, unit in (
         ("latency", 15, 100, "microseconds"),
         ("throughput", 15, 1, "MiB/s"),
         ("memory", 10, 1024, "KiB"),
         ("cpu", 15, 100, "CPU microseconds"),
         ("resources", 0, 0, "threads or descriptors"),
+        ("wakeups", 0, 1, "voluntary context switches per idle window"),
     ):
         check.add_argument(f"--{kind}-percent", type=nonnegative, default=percent, help=f"relative regression gate (default: {percent}%%)")
         check.add_argument(f"--{kind}-floor", type=nonnegative, default=floor, help=f"absolute regression gate in {unit} (default: {floor})")
@@ -356,7 +422,7 @@ def main():
     args = parser.parse_args()
     try:
         return args.action(args)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             print(error.stderr, file=sys.stderr, end="")

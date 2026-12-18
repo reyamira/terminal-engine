@@ -19,6 +19,46 @@ The guides on `main` describe the current checkout and can include unreleased ad
 Use the matching release source for registry consumers.
 Use path dependencies when you need unreleased features.
 
+## Contract for 1.x
+
+These rules start with the first stable 1.0 release. A release candidate is for testing, not a stable baseline.
+Until then, use the pre-1.0 rules above.
+
+| Surface | Compatibility within 1.x |
+| --- | --- |
+| Public Rust APIs in published crates | Preserve documented import paths, feature names, defaults, ownership, cancellation and error semantics. Hidden internals, examples and build scripts are not integration APIs. |
+| External Rust types | A breaking change to a public parameter, return type, trait bound or re-export is a breaking engine change. Keep the old interface or defer the change to the next major version. |
+| CLI, MCP and Opcon | Preserve documented commands, flags, tool identifiers, required arguments and machine-readable results. Help, diagnostics and human-readable formatting may change. |
+| Remote sessions | Support the 1.0 negotiated protocol and common capabilities between any two 1.x peers. A capability requires both peers and permission. Reject incompatible versions before session mutation. |
+| Service IPC | Upgrade the local broker and its applications together. This is not the remote compatibility window. |
+| Recordings and journals | A newer 1.x reader must read supported 1.x output or provide a documented lossless migration. Older readers need not understand newer formats. Native payload restrictions still apply. |
+| Persistent stores | Back up before upgrading. New readers must open supported 1.x stores or provide an explicit migration. Never initialize an empty replacement on validation failure. Downgrade by restoring the backup with the old binary. |
+| Native state | Checkpoints, parser internals, raw FFI layouts and GPU handles require compatible builds. No promise of portable process, memory or device state. |
+
+Patch releases fix defects without changing required inputs. Minor releases may add opt-in features and new operations.
+Deprecate a stable API with its replacement and migration instructions. Keep it available until the next major release.
+Do not extend exhaustive Rust enums or add required public struct fields in a compatible release.
+Reject unsafe or invalid inputs even if an earlier version accepted them. Document such corrections and recovery steps in the upgrade notes.
+
+The current Rust floor is 1.96. Raise it only in a minor or major release, with advance notice and an updated `rust-version`.
+Check the supported feature combinations on the declared toolchain. A newer transitive dependency can require a different lockfile.
+
+Operation pins identify an exact projection, not a range of compatible versions.
+An additive operation can change the fingerprint. Compare the new manifest with the trusted old one before regenerating or changing pins.
+Never retry an unverified operation without its pin.
+
+## Client support tiers
+
+| Tier | Interfaces | Upgrade rule |
+| --- | --- | --- |
+| Stable from 1.0 | Published Rust APIs, documented CLI, MCP and Opcon operations | Use the 1.x contracts above. This does not stabilize generated machine code or a Rust dynamic ABI. |
+| Supported source integrations | Python and Node.js | Install the wrapper and native binary as one matching build. Rebuild for each target and test the application before upgrading. |
+| Preview | WASM recording replay | Use the matching JavaScript glue and WASM binary. No browser PTY or remote host guarantee. |
+| Experimental | C reference adapter | No stable C ABI. Rebuild the header, adapter and client together. |
+| Outside the 1.0 commitments | Swift and Kotlin examples | Host-specific generation only. No mobile SDK or binary compatibility promise. |
+
+Support does not imply publication to PyPI or npm. See [client interfaces](client-interfaces.md) and [packaging](distribution.md).
+
 ## Rust contracts and errors
 
 Use documented public APIs and feature gates, not internal module locations.

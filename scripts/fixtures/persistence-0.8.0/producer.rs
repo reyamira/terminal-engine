@@ -1,4 +1,4 @@
-//! Fixture producer: run with the exact crates.io terminal-engine =0.8.0 release.
+//! Fixture producer: each invoking manifest pins an exact crates.io release.
 //! Features: recording, persistence, png; default features disabled.
 use std::{
     cell::RefCell,

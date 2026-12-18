@@ -9,6 +9,12 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
 
+# Independently locked consumers of workspace crates, not frozen release fixtures.
+CONSUMERS = (
+    "scripts/iroh-lab", "scripts/patchbay", "crates/wasm",
+    "crates/bindings/examples/interop", "crates/node", "fuzz", "examples/gpu-terminal",
+)
+
 
 def workspace():
     root = ROOT / "Cargo.toml"
@@ -82,8 +88,7 @@ def prepare(version):
             print(f"Updated {path.relative_to(ROOT)}")
 
     # Cargo owns the lockfile format. Resolve only against cached dependencies.
-    for directory in (ROOT, ROOT / "scripts/iroh-lab", ROOT / "scripts/patchbay",
-                      ROOT / "crates/wasm", ROOT / "crates/bindings/examples/interop", node, ROOT / "fuzz"):
+    for directory in (ROOT, *(ROOT / path for path in CONSUMERS)):
         subprocess.run(["cargo", "metadata", "--offline", "--all-features", "--format-version=1"],
                        cwd=directory, stdout=subprocess.DEVNULL, check=True)
     print(f"Prepared {version}. Review and commit the candidate before the final check.")

@@ -144,12 +144,14 @@ impl Journal {
                 return Err(storage("task bound exceeded"));
             }
             let mut records = Vec::new();
+            let mut sequences = std::collections::HashSet::new();
             for row in table.iter().map_err(storage)? {
                 let (key, value) = row.map_err(storage)?;
                 let mut record: Record = serde_json::from_slice(value.value()).map_err(storage)?;
                 if key.value() != record.command.id.as_bytes()
                     || record.task.id != record.command.id
                     || record.task.sequence != record.command.sequence
+                    || record.command.sequence == 0
                     || record.task.operation != record.command.operation
                     || !peers.iter().any(|(peer, sequence)| {
                         *peer == record.owner && *sequence >= record.command.sequence
@@ -160,6 +162,7 @@ impl Journal {
                         .result
                         .as_ref()
                         .is_some_and(|result| result.status != record.task.status)
+                    || !sequences.insert((record.owner, record.command.sequence))
                 {
                     return Err(storage("task identity or reservation mismatch"));
                 }

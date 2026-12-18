@@ -20,13 +20,16 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// Replay never grants image file, temporary-file or shared-memory access from output.
     pub fn new(recording: Recording, options: SessionOptions) -> Result<Self> {
         Self::from_shared(Arc::new(recording), options)
     }
 
     /// Independent replay state over one immutable timeline, without copying payloads.
-    pub fn from_shared(recording: Arc<Recording>, options: SessionOptions) -> Result<Self> {
+    /// Host-resource image access stays disabled, including after seeks.
+    pub fn from_shared(recording: Arc<Recording>, mut options: SessionOptions) -> Result<Self> {
         recording.validate()?;
+        options.restrict_replay_host_resources();
         let session = recording.checkpoints[0].restore(options.clone())?;
         let mut playback = Self {
             recording,

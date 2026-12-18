@@ -43,14 +43,17 @@ while IFS= read -r package; do
   done <<< "$files"
 done <<< "$packages"
 cp Cargo.lock "$bundle/Cargo.lock"
-cp -R scripts docs "$bundle/"
+# A local tool build can leave binaries and absolute host paths under scripts/.
+tar --exclude=target --exclude=__pycache__ --exclude='*.pyc' -cf - scripts docs | tar -xf - -C "$bundle"
 # Replay has its own wasm32 lockfile. Exclude generated browser and build output.
 mkdir -p "$bundle/crates/wasm/example"
 cp -R crates/wasm/{Cargo.toml,Cargo.lock,package.json,build.sh,src,checks} "$bundle/crates/wasm/"
 cp crates/wasm/example/{index.html,replay.js} "$bundle/crates/wasm/example/"
 # Cargo omits nested workspaces from their parent's package list.
+mkdir -p "$bundle/examples/gpu-terminal"
+cp -R examples/gpu-terminal/{Cargo.toml,Cargo.lock,src} "$bundle/examples/gpu-terminal/"
 mkdir -p "$bundle/crates/node" "$bundle/crates/bindings/examples/interop"
-cp -R crates/node/{Cargo.toml,Cargo.lock,build.rs,package.json,package-lock.json,index.cjs,index.d.ts,src,scripts,tests,licenses} "$bundle/crates/node/"
+cp -R crates/node/{Cargo.toml,Cargo.lock,build.rs,package.json,package-lock.json,index.cjs,index.d.ts,example.cjs,src,scripts,tests,licenses} "$bundle/crates/node/"
 cp crates/node/LICENSE-* "$bundle/crates/node/"
 cp crates/bindings/examples/interop/{Cargo.toml,Cargo.lock,*.rs,*.c,*.h,*.sh} "$bundle/crates/bindings/examples/interop/"
 cp -R crates/bindings/conformance "$bundle/crates/bindings/"

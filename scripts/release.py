@@ -410,7 +410,7 @@ def version_argument(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("prepare", help="update versions, exact pins, current references and three lockfiles").add_argument("version", type=version_argument)
+    commands.add_parser("prepare", help="update versions, exact pins, current references and consumer lockfiles").add_argument("version", type=version_argument)
     commands.add_parser("check", help="resume content-matched checks and one registry rehearsal").add_argument("baseline", type=version_argument)
     publication = commands.add_parser("publish", help="UPLOAD to crates.io from verified, clean, pushed main only")
     publication.add_argument("version", type=version_argument)

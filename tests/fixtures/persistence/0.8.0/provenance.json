@@ -8,6 +8,29 @@
   "target": "x86_64-unknown-linux-gnu",
   "native": {"version": "1.1.0", "build": "", "pointer_width": 64, "little_endian": true, "png": true},
   "regenerate": "cargo run --release --locked --manifest-path scripts/fixtures/persistence-0.8.0/Cargo.toml -- tests/fixtures/persistence/0.8.0",
+  "additional_producers": [
+    {
+      "producer": "crates.io terminal-engine 0.9.0, not a workspace path dependency",
+      "crate_url": "https://static.crates.io/crates/terminal-engine/terminal-engine-0.9.0.crate",
+      "crate_sha256": "88deb935ecafdebfdb579e5848c697922fa118f509f5a16c46794d37dc69de88",
+      "release_git_commit": "2e1e3b349e188d81a3b247ce7ca453778dcf424e",
+      "manifest": "scripts/fixtures/persistence-0.9.0/Cargo.toml",
+      "regenerate": "mkdir -p target/released-persistence-0.9.0 && cargo run --release --locked --manifest-path scripts/fixtures/persistence-0.9.0/Cargo.toml -- target/released-persistence-0.9.0",
+      "verify": "TERMINAL_ENGINE_RELEASE_FIXTURES=$PWD/target/released-persistence-0.9.0 cargo test --release --locked --no-default-features --features recording,persistence,png --lib compatibility::",
+      "notes": [
+        "Uses the same producer.rs scenario, including its version-independent 0.8 text labels.",
+        "The checkpoint envelope, journal and recording formats are unchanged; no duplicate format fixtures are retained.",
+        "Fresh 0.9.0 artifacts are consumed by the same compatibility tests through TERMINAL_ENGINE_RELEASE_FIXTURES.",
+        "Hashes below identify the verified producer run, not deterministic regeneration output."
+      ],
+      "sha256": {
+        "checkpoint-full.bin": "56f823fea67611edfe41027af1f200746d9143a8e6f149fbd449cc6bfb92e242",
+        "checkpoint-delta.bin": "de8e497a46a0c9e5f935f35153705aa45dc024a08c85a26bde998bd1da64d4af",
+        "recording.json": "4f15c6ef5eca4f33a387fc07be59871bbe8bf961f434bb8f9947fb9d77d2ef61",
+        "journal.bin": "80976e552a658e9cce5b475b4f77543c63233854aa48b5d0350915dfe3692aa5"
+      }
+    }
+  ],
   "notes": [
     "All four data files are unmodified output from the released producer.rs APIs.",
     "UUIDs and monotonic event timestamps vary on regeneration; terminal contents and asserted contracts do not.",

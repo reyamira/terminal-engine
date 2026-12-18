@@ -139,6 +139,13 @@ mod linux {
         let mut metrics = Metrics::default();
         let start = Instant::now();
         let mut batch = Batch::spawn(backend, count, true)?;
+        // Admit only a quarter of the queues at once. All peers must still
+        // drain: shared-capacity competition must not strand a slow consumer.
+        let output_budget = OUTPUT_LIMIT * count.div_ceil(4) as u64;
+        batch.budget.set_limits(TransportLimits {
+            output_bytes: Some(output_budget),
+            ..Default::default()
+        });
         let sent = Instant::now();
         let mut pending = HashMap::with_capacity(count);
         for &id in &batch.ids {
@@ -165,6 +172,7 @@ mod linux {
             }
         }
         metrics.number("slow_bytes", completed.bytes as f64);
+        metrics.number("slow_output_budget_bytes", output_budget as f64);
         metrics.number("slow_backpressured_sessions", count as f64);
         metrics.latencies("slow", &mut completed.completions);
         workload::exit(&mut batch.scheduler, &batch.ids)?;

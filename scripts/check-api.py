@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare published Rust APIs without compiling or linking Ghostty."""
+"""Compare published Rust contracts without compiling or linking Ghostty."""
 
 import argparse
 import hashlib
@@ -16,22 +16,88 @@ import api_surface
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VT = {"terminal-engine-vt", "terminal-engine-vt-sys"}
-VT_FEATURES = ["kitty-graphics", "osc-context", "offscreen"]
+# Keep the released package boundary explicit: deleting a workspace member must
+# not silently delete its compatibility check. New published crates join here.
+RELEASED = {
+    "terminal-engine", "terminal-engine-vt", "terminal-engine-vt-sys",
+    "terminal-engine-render-interop", "terminal-engine-glyphon",
+    "terminal-engine-operations", "terminal-engine-remote",
+}
+# These select native linking or generator binaries, not additional Rust APIs.
+BUILD_FEATURES = {
+    "terminal-engine-vt": {"link-dynamic", "pkg-config"},
+    "terminal-engine-vt-sys": {"link-dynamic", "pkg-config", "bindgen-tool"},
+}
 CARGO = ["cargo", "+nightly"]
+FEATURE_SETS = ("all", "default", "minimal")
 
 
-def packages(manifest, target):
+def packages(manifest, target, *, workspace=False):
     result = subprocess.check_output([
         *CARGO, "metadata", "--format-version=1", "--manifest-path", manifest,
-        *(["--locked", "--no-deps"] if manifest == ROOT / "Cargo.toml" else ["--filter-platform", target]),
+        *(["--locked", "--no-deps"] if workspace else ["--filter-platform", target]),
     ])
-    return {p["name"]: p for p in json.loads(result)["packages"] if p["publish"] != []}
+    metadata = json.loads(result)
+    members = set(metadata["workspace_members"])
+    return {p["name"]: p for p in metadata["packages"]
+            if not workspace or p["id"] in members}
 
 
-def baseline_manifest(directory, version, names, target):
-    # Resolve a real registry consumer, not local workspace paths. Ask Cargo for
-    # the *old* features: removed features matter, newly added ones don't exist.
+def api_features(package):
+    return sorted(package["features"].keys() - BUILD_FEATURES.get(package["name"], set()))
+
+
+def default_features(package):
+    """Expand local aliases, retaining dependency feature edges for review."""
+    features = package["features"]
+    expanded = set()
+    pending = list(features.get("default", []))
+    while pending:
+        feature = pending.pop()
+        if feature not in expanded:
+            expanded.add(feature)
+            pending.extend(features.get(feature, []))
+    return sorted(expanded)
+
+
+def manifest_surface(package):
+    return {
+        "version": package["version"],
+        "rust_version": package["rust_version"],
+        "features": package["features"],
+        "default_features": default_features(package),
+        "dependencies": [{key: dep[key] for key in
+                          ("name", "rename", "req", "kind", "optional", "uses_default_features", "features", "target")}
+                         for dep in package["dependencies"]],
+    }
+
+
+def manifest_breaks(old, new):
+    removed = old["features"].keys() - new["features"].keys()
+    defaults = set(default_features(old)) - set(default_features(new))
+    return ([f"removed feature: {name}" for name in sorted(removed)]
+            + [f"removed default feature edge: {name}" for name in sorted(defaults)])
+
+
+def permits_breaking(old, new):
+    before = tuple(map(int, old["version"].split(".")))
+    after = tuple(map(int, new["version"].split(".")))
+    return after[0] > before[0] or (before[0] == after[0] == 0 and after[1] > before[1])
+
+
+def semver_check(baseline, candidate, report, *options):
+    result = subprocess.run(["cargo", "semver-checks", *options,
+                             "--baseline-rustdoc", baseline, "--current-rustdoc", candidate],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    report.write_bytes(result.stdout)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stdout.flush()
+    return result.returncode
+
+
+def baseline_manifest(directory, version, name, target, feature_set):
+    # Each consumer selects one crate. A shared consumer unifies unrelated
+    # default/optional features and hides feature-specific API removals.
     directory.mkdir(parents=True, exist_ok=True)
     manifest = directory / "Cargo.toml"
     (directory / "lib.rs").touch()
@@ -44,87 +110,133 @@ edition = "2024"
 path = "lib.rs"
 [dependencies]
 '''
-    manifest.write_text(header + ''.join(f'{name} = "={version}"\n' for name in names))
+    manifest.write_text(header + f'{name} = "={version}"\n')
     published = packages(manifest, target)
-    dependencies = []
-    for name in names:
-        old = published[name]
-        if old["version"] != version or old["source"] != "registry+https://github.com/rust-lang/crates.io-index":
-            raise SystemExit(f"expected {name} {version} from crates.io")
-        features = VT_FEATURES if name in VT else sorted(old["features"])
-        dependencies.append(f'{name} = {{ version = "={version}", default-features = false, features = {json.dumps(features)} }}\n')
-    manifest.write_text(header + ''.join(dependencies))
-    # Populate the lockfile with the optional dependencies before using --locked.
-    packages(manifest, target)
-    return manifest, published
+    old = published[name]
+    if old["version"] != version or old["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+        raise SystemExit(f"expected {name} {version} from crates.io")
+    if feature_set != "default":
+        features = api_features(old) if feature_set == "all" else []
+        manifest.write_text(header + f'{name} = {{ version = "={version}", default-features = false, features = {json.dumps(features)} }}\n')
+        # Populate the lockfile before using --locked.
+        packages(manifest, target)
+    return manifest, old
 
 
-def render(manifest, selected, destination, target, build, *, current):
-    # DOCS_RS bypasses Zig in the sys crate. Keep both build directories private:
-    # normal Cargo jobs must never see a native build script that skipped linking.
+def render(manifest, package, destination, target, build, feature_set, *, current):
+    # DOCS_RS bypasses Zig in the sys crate. Normal Cargo jobs must never
+    # see a native build script that skipped linking.
     env = dict(os.environ, DOCS_RS="1", CARGO_TARGET_DIR=str(build), CARGO_BUILD_BUILD_DIR=str(build))
-    for name, package in selected.items():
-        library = next(t["name"] for t in package["targets"] if "lib" in t["kind"])
-        command = [*CARGO, "rustdoc", "--locked", "--lib", "--manifest-path", manifest,
-                   "--target", target, "-p", name]
-        if current:
-            command += (["--no-default-features", "--features", ",".join(VT_FEATURES)]
-                        if name in VT else ["--all-features"])
-        # cargo-public-api treats private JSON items as public. Semver checks
-        # need those items to reason about visibility and sealed public traits.
-        for view, flags in (("public", []), ("semver", ["--document-private-items", "--document-hidden-items"])):
-            subprocess.run([*command, "--", "-Zunstable-options", "--output-format=json", *flags],
-                           check=True, env=env)
-            output = destination / f"{name}.{view}.json"
-            shutil.copyfile(build / target / "doc" / f"{library}.json", output.with_suffix(".tmp"))
-            output.with_suffix(".tmp").replace(output)
+    library = next(t["name"] for t in package["targets"] if "lib" in t["kind"] or "rlib" in t["kind"])
+    command = [*CARGO, "rustdoc", "--release", "--locked", "--lib", "--manifest-path", manifest,
+               "--target", target, "-p", package["name"]]
+    if current and feature_set != "default":
+        command += ["--no-default-features"]
+        if feature_set == "all" and (features := api_features(package)):
+            command += ["--features", ",".join(features)]
+    # Public inventory omits private/hidden items. Semver analysis needs them
+    # to reason about visibility and sealed public traits.
+    for view, flags in (("public", []), ("semver", ["--document-private-items", "--document-hidden-items"])):
+        subprocess.run([*command, "--", "-Zunstable-options", "--output-format=json", *flags], check=True, env=env)
+        output = destination / f"{package['name']}.{view}.json"
+        shutil.copyfile(build / target / "doc" / f"{library}.json", output.with_suffix(".tmp"))
+        output.with_suffix(".tmp").replace(output)
 
 
-def compare(version):
+def compare(version, names, feature_sets):
+    # Fail before generating JSON if a required tool is missing. Record exact
+    # versions next to the reports; nightly JSON schemas change independently.
+    tools = {"rustc": subprocess.check_output(["rustc", "+nightly", "-Vv"], text=True)}
+    for command in ("public-api", "semver-checks"):
+        tools[command] = subprocess.check_output(["cargo", command, "--version"], text=True).strip()
     target = subprocess.check_output(["rustc", "+nightly", "--print", "host-tuple"], text=True).strip()
     root = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target/graphics")).resolve() / "api-diff"
     reports = root / version
     reports.mkdir(parents=True, exist_ok=True)
-    current = packages(ROOT / "Cargo.toml", target)
+    workspace = packages(ROOT / "Cargo.toml", target, workspace=True)
+    current = {name: p for name, p in workspace.items() if p["publish"] != []}
+    if missing := RELEASED - current.keys():
+        raise SystemExit(f"Released packages disappeared: {', '.join(sorted(missing))}")
+    if unknown := current.keys() - RELEASED:
+        raise SystemExit(f"Classify new published packages in RELEASED: {', '.join(sorted(unknown))}")
+    if names and (unknown := set(names) - current.keys()):
+        raise SystemExit(f"Unknown published packages: {', '.join(sorted(unknown))}")
+    selected = sorted(names or current)
+    (reports / "tools.json").write_text(json.dumps({"target": target, **tools}, indent=2) + "\n")
+    # Unpublished bindings have no registry baseline. Do not pretend their
+    # generated ABI is covered by the published Rust compatibility check.
+    (reports / "workspace.json").write_text(json.dumps({
+        name: {"boundary": "published" if p["publish"] != [] else "unpublished",
+               **manifest_surface(p)} for name, p in workspace.items()
+    }, sort_keys=True, indent=2) + "\n")
     key = hashlib.sha256(Path(__file__).read_bytes())
-    key.update(subprocess.check_output(["rustc", "+nightly", "-Vv"]))
-    key.update(json.dumps([target, sorted(current), {k: v for k, v in os.environ.items()
-                          if k.endswith(("RUSTFLAGS", "RUSTDOCFLAGS"))}], sort_keys=True).encode())
+    key.update(json.dumps([target, tools, {k: v for k, v in os.environ.items()
+                                        if k.endswith(("RUSTFLAGS", "RUSTDOCFLAGS"))}], sort_keys=True).encode())
     baseline = reports / "baseline" / key.hexdigest()
     build = root / "metadata-build"
-    # Group native crates separately so the engine cannot enable extra VT flags.
-    for label, names in (("vt", sorted(VT)), ("all", sorted(current.keys() - VT))):
-        if not all((baseline / f"{name}.{view}.json").is_file()
-                   for name in names for view in ("public", "semver")):
-            manifest, old = baseline_manifest(baseline / label, version, names, target)
-            render(manifest, {name: old[name] for name in names}, baseline, target, build, current=False)
-        else:
-            print(f"Cached {version} baseline: {', '.join(names)}", flush=True)
-    render(ROOT / "Cargo.toml", current, reports, target, build, current=True)
     failed = []
-    for name in sorted(current):
-        print(f"\nPublic API changes: {name} since {version}", flush=True)
-        public = f"{name}.public.json"
-        api_surface.report(baseline / public, reports / public, reports / f"{name}.surface.json")
-        diff = subprocess.check_output([*CARGO, "public-api", "--color", "never", "--omit", "blanket-impls",
-                                        "diff", baseline / public, reports / public])
-        (reports / f"{name}.txt").write_bytes(diff)
-        sys.stdout.buffer.write(diff)
-        sys.stdout.flush()
-        semver = f"{name}.semver.json"
-        result = subprocess.run(["cargo", "semver-checks", "--baseline-rustdoc", baseline / semver,
-                                 "--current-rustdoc", reports / semver])
-        if result.returncode:
-            failed.append(name)
+    for feature_set in feature_sets:
+        destination = reports if feature_set == "all" else reports / feature_set
+        old_docs = baseline / feature_set
+        destination.mkdir(parents=True, exist_ok=True)
+        old_docs.mkdir(parents=True, exist_ok=True)
+        for name in selected:
+            metadata = old_docs / f"{name}.metadata.json"
+            if not metadata.is_file() or not all((old_docs / f"{name}.{view}.json").is_file() for view in ("public", "semver")):
+                manifest, old = baseline_manifest(old_docs / name, version, name, target, feature_set)
+                render(manifest, old, old_docs, target, build, feature_set, current=False)
+                metadata.write_text(json.dumps(old))
+            else:
+                old = json.loads(metadata.read_bytes())
+                print(f"Cached {version} baseline: {name} ({feature_set})", flush=True)
+            manifest_report = {"baseline": manifest_surface(old), "candidate": manifest_surface(current[name]),
+                               "breaking_changes": manifest_breaks(old, current[name])}
+            (destination / f"{name}.features.json").write_text(json.dumps(manifest_report, sort_keys=True, indent=2) + "\n")
+            breaking_release = permits_breaking(old, current[name])
+            if manifest_report["breaking_changes"]:
+                if not breaking_release:
+                    failed.append(f"{name} ({feature_set} features)")
+                print("\n".join(manifest_report["breaking_changes"]), flush=True)
+            render(ROOT / "Cargo.toml", current[name], destination, target, build, feature_set, current=True)
+            print(f"\nPublic API changes: {name} since {version} ({feature_set})", flush=True)
+            public = f"{name}.public.json"
+            api_surface.report(old_docs / public, destination / public, destination / f"{name}.surface.json")
+            diff = subprocess.check_output([*CARGO, "public-api", "--color", "never", "--omit", "blanket-impls",
+                                            "diff", old_docs / public, destination / public])
+            (destination / f"{name}.txt").write_bytes(diff)
+            sys.stdout.buffer.write(diff)
+            sys.stdout.flush()
+            semver = f"{name}.semver.json"
+            # Let the maintained checker apply version-aware release policy.
+            # Never reinterpret a generic failure code as a compatibility lint.
+            status = semver_check(old_docs / semver, destination / semver,
+                                  destination / f"{name}.semver.txt")
+            compatible_status = None
+            if breaking_release:
+                # A permitted breaking release normally skips compatibility
+                # lints. Preserve a separate diagnostic run for API review.
+                compatible_status = semver_check(
+                    old_docs / semver, destination / semver,
+                    destination / f"{name}.compatible.txt", "--release-type", "minor")
+            (destination / f"{name}.status.json").write_text(json.dumps({
+                "release_policy": "versioned", "semver_exit_code": status,
+                "compatible_diagnostic_exit_code": compatible_status,
+                "breaking_release": breaking_release,
+                "manifest_breaks": manifest_report["breaking_changes"],
+            }, indent=2) + "\n")
+            if status:
+                failed.append(f"{name} ({feature_set})")
     if failed:
-        raise SystemExit(f"Semver checks failed: {', '.join(failed)}")
+        raise SystemExit(f"Compatibility checks failed: {', '.join(failed)}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline")
+    parser.add_argument("--package", action="append", help="check one published crate; repeat to select more")
+    parser.add_argument("--feature-set", choices=FEATURE_SETS, action="append", help="select a focused surface; default: all three")
     args = parser.parse_args()
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.baseline):
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", args.baseline):
         parser.error("expected a published X.Y.Z version")
     os.chdir(ROOT)
-    compare(args.baseline)
+    compare(args.baseline, args.package, list(dict.fromkeys(args.feature_set or FEATURE_SETS)))

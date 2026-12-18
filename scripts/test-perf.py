@@ -1,137 +1,142 @@
 #!/usr/bin/env python3
-"""Fast checks for false signals, mismatched workloads, and incomplete captures."""
+"""Fast capture-integrity and budget checks; no engine workloads or builds."""
 
-import contextlib
-import io
+import copy
+import importlib.util
 import json
-import runpy
+from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
 
-perf = runpy.run_path(str(Path(__file__).with_name("perf.py")))
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("pty_perf", HERE / "pty-perf.py")
+pty = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pty)
 
 
-class RegressionTests(unittest.TestCase):
+class Comparisons(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.args = SimpleNamespace(
-            baseline=str(Path(self.directory.name) / "before.jsonl"),
-            candidate=str(Path(self.directory.name) / "after.jsonl"),
-            min_runs=3,
-            percent=20,
-            noise_multiplier=3,
-            floor={},
-            details=False,
-            fail_on_regression=False,
-        )
+        self.context = {"host": "test", "system": "Linux", "release": "test", "machine": "test", "label": "release,shared-io"}
 
-    def records(self, values, unit="us", direction="lower"):
-        return [
-            dict(
-                schema_version=1,
-                workload="json",
-                label="release",
-                context=None,
-                identity={"lines": 64},
-                run=run,
-                metrics={"work": perf["measurement"](value, unit, direction)},
-            )
-            for run, value in enumerate(values)
-        ]
+    def records(self, kind, digest):
+        records = []
+        for run in range(3):
+            if kind == "perf":
+                record = {
+                    "schema_version": 1, "workload": "json", "identity": {"rounds": 4},
+                    "context": self.context, "label": "release,shared-io", "run": run,
+                    "binary_sha256": digest, "command": ["example", "4"],
+                    "metrics": {
+                        "latency_us": {"value": 10, "unit": "us", "direction": "lower"},
+                        "speed": {"value": 100, "unit": "mib_s", "direction": "higher"},
+                    },
+                }
+            else:
+                fields = set(pty.IDENTITY) | set(pty.SCHEMA_METRICS[2]) | pty.V2_WORKLOAD_FIELDS | pty.MIXED_OUTPUT_FIELDS
+                record = dict.fromkeys(fields, 1)
+                record.update(schema_version=2, backend=6, sessions=4, cpus=2, shard_limit=0,
+                              single_max_us=10, idle_voluntary_context_switches=1,
+                              _perf_binary_sha256=digest, _perf_run=run, _perf_context=self.context)
+            records.append(record)
+        return records
 
-    def compare(self, before, after):
-        for path, records in (
-            (self.args.baseline, before),
-            (self.args.candidate, after),
-        ):
-            Path(path).write_text(
-                "".join(json.dumps(record) + "\n" for record in records)
-            )
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            status = perf["compare"](self.args)
-        return status, output.getvalue()
+    def compare(self, kind, before, after, *options):
+        paths = [Path(self.directory.name) / name for name in ("before.jsonl", "after.jsonl")]
+        for path, records in zip(paths, (before, after)):
+            path.write_text("".join(json.dumps(record) + "\n" for record in records))
+        script = HERE / ("perf.py" if kind == "perf" else "pty-perf.py")
+        result = subprocess.run([sys.executable, str(script), "compare", *map(str, paths), *options], capture_output=True, text=True, timeout=5)
+        self.assertNotIn("Traceback", result.stderr)
+        return result
 
-    def test_signal_is_advisory_unless_requested(self):
-        before, after = self.records([1000] * 3), self.records([2000] * 3)
-        status, output = self.compare(before, after)
-        self.assertEqual(status, 0)
-        self.assertIn("REVIEW work", output)
-        self.args.fail_on_regression = True
-        self.assertEqual(self.compare(before, after)[0], 1)
+    def test_release_provenance(self):
+        for kind in ("perf", "pty"):
+            before, after = self.records(kind, "a" * 64), self.records(kind, "b" * 64)
+            with self.subTest(kind=kind, case="distinct"):
+                self.assertEqual(self.compare(kind, before, after, "--release-comparison").returncode, 0)
+            with self.subTest(kind=kind, case="same"):
+                result = self.compare(kind, before, before, "--release-comparison")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("same binary", result.stderr)
+            for failure in ("missing", "mixed", "duplicate", "imported", "unlabelled", "too_few", "host", "case"):
+                invalid = copy.deepcopy(after)
+                digest_key = "binary_sha256" if kind == "perf" else "_perf_binary_sha256"
+                run_key = "run" if kind == "perf" else "_perf_run"
+                context_key = "context" if kind == "perf" else "_perf_context"
+                if failure == "missing":
+                    del invalid[0][digest_key]
+                elif failure == "mixed":
+                    invalid[0][digest_key] = "c" * 64
+                elif failure == "duplicate":
+                    invalid[1][run_key] = 0
+                elif failure == "imported":
+                    for record in invalid:
+                        record[context_key] = None if kind == "perf" else {}
+                elif failure == "unlabelled":
+                    for record in invalid:
+                        if kind == "perf":
+                            record["label"] = ""
+                        else:
+                            record[context_key]["label"] = ""
+                elif failure == "too_few":
+                    invalid.pop()
+                elif failure == "host":
+                    invalid[0][context_key]["host"] = "other"
+                else:
+                    if kind == "perf":
+                        invalid[0]["identity"]["rounds"] = 8
+                    else:
+                        invalid[0]["sessions"] = 8
+                with self.subTest(kind=kind, case=failure):
+                    self.assertEqual(self.compare(kind, before, invalid, "--release-comparison", "--min-runs", "1").returncode, 2)
 
-    def test_direction_floors_noise_and_outlier(self):
-        self.args.fail_on_regression = True
-        for old, new, expected in (
-            ([1000] * 3, [1001] * 3, 0),
-            ([1000] * 3, [1000, 1000, 100000], 0),
-            ([500, 1000, 1500], [1000, 1500, 2000], 0),
-            ([0] * 3, [500] * 3, 1),
-        ):
-            with self.subTest(old=old, new=new):
-                self.assertEqual(
-                    self.compare(self.records(old), self.records(new))[0], expected
-                )
-        self.assertEqual(
-            self.compare(
-                self.records([100] * 3, "mib_s", "higher"),
-                self.records([50] * 3, "mib_s", "higher"),
-            )[0],
-            1,
-        )
+    def test_absolute_budgets_ignore_relative_noise_gates(self):
+        for kind, field, limit in (("perf", "latency_us", 10), ("pty", "single_max_us", 10), ("pty", "idle_voluntary_context_switches", 1)):
+            before, after = self.records(kind, "a" * 64), self.records(kind, "b" * 64)
+            with self.subTest(kind=kind, field=field, case="boundary"):
+                self.assertEqual(self.compare(kind, before, after, "--budget", f"{field}:{limit}").returncode, 0)
+            if kind == "perf":
+                after[0]["metrics"][field]["value"] = limit + 1
+            else:
+                after[0][field] = limit + 1
+            with self.subTest(kind=kind, field=field, case="breach"):
+                self.assertEqual(self.compare(kind, before, after, "--budget", f"{field}:{limit}", "--noise-multiplier", "1000").returncode, 1)
+            with self.subTest(kind=kind, field=field, case="missing"):
+                self.assertEqual(self.compare(kind, before, after, "--budget", "absent:1").returncode, 2)
 
-    def test_missing_cases_metrics_and_independent_runs_fail(self):
-        before = self.records([1000] * 3)
-        for change in ("identity", "context", "metrics", "run"):
-            after = self.records([1000] * 3)
-            after[0][change] = {"different": 1} if change != "run" else 1
-            with self.subTest(change=change), self.assertRaises((ValueError, KeyError)):
-                self.compare(before, after)
-        with self.assertRaisesRegex(ValueError, "at least 3"):
-            self.compare(before[:2], before)
+    def test_throughput_floor(self):
+        before, after = self.records("perf", "a" * 64), self.records("perf", "b" * 64)
+        self.assertEqual(self.compare("perf", before, after, "--budget", "speed:100").returncode, 0)
+        after[0]["metrics"]["speed"]["value"] = 99
+        self.assertEqual(self.compare("perf", before, after, "--budget", "speed:100").returncode, 1)
 
-    def test_session_inputs_separate_policies_but_not_journal_sizes(self):
-        args = SimpleNamespace(workload="session", identity=[], metric=[])
-        raw = dict(
-            schema_version=1,
-            cycles=2,
-            lines=64,
-            views=4,
-            journal_policy=0,
-            recorded_feed_p95_us=1000,
-            journal_bytes=1234,
-        )
-        first = perf["normalize"](json.dumps(raw), args)[0]
-        raw.update(journal_policy=1, journal_bytes=4567)
-        second = perf["normalize"](json.dumps(raw), args)[0]
-        self.assertNotEqual(first["identity"], second["identity"])
-        self.assertNotIn("journal_bytes", first["identity"])
-        self.assertEqual(first["diagnostics"]["journal_bytes"], 1234)
-        raw["recorded_feed_p95_us"] = float("nan")
-        with self.assertRaisesRegex(ValueError, "finite nonnegative"):
-            perf["normalize"](json.dumps(raw), args)
-
-    def test_json_adapter_keeps_explicit_units_and_inputs(self):
-        args = SimpleNamespace(
-            workload="json", identity=["frames"], metric=[["fps", "count", "higher"]]
-        )
-        record = perf["normalize"]('{"frames":7,"fps":900,"encoded_bytes":512}', args)[
-            0
-        ]
-        self.assertEqual(record["identity"], {"frames": 7})
-        self.assertEqual(record["metrics"]["fps"]["direction"], "higher")
-        with self.assertRaisesRegex(ValueError, "duplicate cases"):
-            perf["normalize"]('{"frames":7,"fps":900}\n{"frames":7,"fps":800}', args)
-
-    def test_truncated_remote_output_is_not_a_capture(self):
-        with self.assertRaisesRegex(ValueError, "complete local remote_perf"):
-            perf["normalize"](
-                "phase=direct samples=33 echo_median_us=100 echo_p95_us=200 echo_p99_us=300 echo_max_us=400\n",
-                SimpleNamespace(workload="remote"),
-            )
+    def test_sustained_fairness_requires_actual_bulk_progress(self):
+        before, after = self.records("pty", "a" * 64), self.records("pty", "b" * 64)
+        self.assertEqual(self.compare("pty", before, after, "--require-bulk-progress").returncode, 0)
+        for record in after:
+            record["mixed_probe_window_busy_bytes"] = 0
+        result = self.compare("pty", before, after, "--require-bulk-progress")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no measured competing bulk progress", result.stderr)
+        for records in (before, after):
+            for record in records:
+                record["schema_version"] = 1
+                record["mixed_probe_window_busy_bytes"] = 1
+        result = self.compare("pty", before, after, "--require-bulk-progress")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("sustained fairness requires schema 2", result.stderr)
+        for records in (before, after):
+            for record in records:
+                record["schema_version"] = 2
+                record["mixed_probe_window_busy_bytes"] = 1
+                record["mixed_busy_peers"] = 0
+        result = self.compare("pty", before, after, "--require-bulk-progress")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("requires competing busy peers", result.stderr)
 
 
 if __name__ == "__main__":

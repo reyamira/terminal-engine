@@ -73,7 +73,7 @@ for surface in cli socket mcp; do
   "$ops" typescript --surface "$surface" > "$bundle/clients/$surface.ts"
   "$ops" manifest --surface "$surface" > "$bundle/clients/$surface.json"
 done
-cp crates/operations/typescript/wire-codec.ts "$bundle/clients/"
+cp crates/operations/typescript/wire-codec.ts crates/operations/examples/integration.py "$bundle/clients/"
 "$ops" remote typescript --surface cli > "$bundle/clients/remote.ts"
 "$ops" remote manifest --surface cli > "$bundle/clients/remote.json"
 cp LICENSE-* scripts/license-inventory.json resources/ghostty/NOTICE*.txt resources/ghostty/licenses/* "$bundle/licenses/"

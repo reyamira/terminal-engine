@@ -12,16 +12,20 @@ See the [roadmap to 1.0](https://github.com/reyamira/terminal-engine/blob/main/d
 | --- | --- | --- |
 | Embed sessions and views | [Embedded application guide](https://github.com/reyamira/terminal-engine/blob/main/docs/embedding.md) | `session`, or `pty` for owned processes |
 | Run commands without a window | [Headless automation guide](https://github.com/reyamira/terminal-engine/blob/main/docs/automation.md) | `automation` and `pty` |
-| Use JSON lines, MCP, or a local socket | [Operations interfaces](https://github.com/reyamira/terminal-engine/blob/main/docs/automation.md#optional-interfaces) | `terminal-engine-operations` |
+| Run CLI and MCP clients or a remote host/client pair | [Runnable integrations](https://github.com/reyamira/terminal-engine/blob/main/docs/operations.md) | `terminal-engine-operations`, `terminal-engine-remote` |
+| Use a persistent local socket | [Operations interfaces](https://github.com/reyamira/terminal-engine/blob/main/docs/automation.md#optional-interfaces) | `terminal-engine-operations` |
 | Connect to remote or container terminals | [Remote guide](https://github.com/reyamira/terminal-engine/blob/main/docs/remote.md) | `terminal-engine-remote`, or `remote` process adapters |
 | Share a device service between applications | [Device guide](https://github.com/reyamira/terminal-engine/blob/main/docs/device.md) | Remote crate's `device` feature |
 | Keep shells outside the application | [Supervisor guide](https://github.com/reyamira/terminal-engine/blob/main/docs/supervisor.md) | Remote crate's `device` feature |
 | Embed sessions in Python | [Python guide](https://github.com/reyamira/terminal-engine/blob/main/docs/python.md) | UniFFI module and native library |
+| Embed local PTYs in Node.js | [Native Node.js](https://github.com/reyamira/terminal-engine/blob/main/docs/client-interfaces.md#native-nodejs) | JavaScript wrapper and matching native addon |
+| Replay a recording in a browser | [Browser replay](https://github.com/reyamira/terminal-engine/blob/main/docs/client-interfaces.md#browser-replay) | Optional WASM preview |
 | Capture screenshots or present views | [Rendering and accessibility](https://github.com/reyamira/terminal-engine/blob/main/docs/rendering.md) | `render-cpu`, `render-gpu`, `accessibility` |
 | Record, retain command results, or recover state | [Recording and recovery](https://github.com/reyamira/terminal-engine/blob/main/docs/recording-recovery.md) | `recording`, `document`, `persistence` |
 | Read explicit terminal activity reports | [Terminal intelligence](https://github.com/reyamira/terminal-engine/blob/main/docs/intelligence.md) | Pure Rust core, or automatic session tracking |
 
 These guides describe the current checkout. Use the matching release source for a published API.
+See [runnable examples](https://github.com/reyamira/terminal-engine/blob/main/docs/examples.md) and the [client support tiers](https://github.com/reyamira/terminal-engine/blob/main/docs/compatibility.md#client-support-tiers).
 Use path dependencies for unreleased features.
 Commands that use `scripts/`, `crates/`, or examples require a checkout or extracted source bundle.
 

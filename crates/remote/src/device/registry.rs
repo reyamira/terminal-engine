@@ -23,16 +23,55 @@ const MAX_TICKET: usize = 64 * 1024;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
+    #[serde(deserialize_with = "unique_map")]
     pub devices: HashMap<EndpointId, Identity>,
+    #[serde(deserialize_with = "unique_map")]
     pub apps: HashMap<EndpointId, Identity>,
     /// Dedicated publishing keys have no broker or device privileges.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_map")]
     pub publishers: HashMap<EndpointId, Identity>,
+    #[serde(deserialize_with = "unique_map")]
     pub pending: HashMap<EndpointId, Identity>,
+    #[serde(deserialize_with = "unique_map")]
     pub hosts: HashMap<EndpointId, Contact>,
     /// Temporary session guests are not enrolled devices.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_map")]
     pub guests: HashMap<EndpointId, GuestGrant>,
+}
+
+// Duplicate decoded identities must not silently replace an earlier grant.
+fn unique_map<'de, D, K, V>(deserializer: D) -> std::result::Result<HashMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Eq + std::hash::Hash,
+    V: Deserialize<'de>,
+{
+    struct UniqueMap<K, V>(std::marker::PhantomData<(K, V)>);
+    impl<'de, K, V> serde::de::Visitor<'de> for UniqueMap<K, V>
+    where
+        K: Deserialize<'de> + Eq + std::hash::Hash,
+        V: Deserialize<'de>,
+    {
+        type Value = HashMap<K, V>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a map without duplicate identities")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut entries: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut map = HashMap::new();
+            while let Some((key, value)) = entries.next_entry()? {
+                if map.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate registry identity"));
+                }
+            }
+            Ok(map)
+        }
+    }
+    deserializer.deserialize_map(UniqueMap(std::marker::PhantomData))
 }
 
 /// Inbound policy only. A write grant is not a writer lease or evidence of attachment.
@@ -62,6 +101,7 @@ struct State {
     device: EndpointId,
     owner: EndpointId,
     snapshot: Snapshot,
+    #[serde(deserialize_with = "unique_map")]
     invitations: HashMap<String, Invitation>,
     #[serde(default)]
     revoked: HashSet<EndpointId>,
@@ -69,7 +109,7 @@ struct State {
     require_explicit_approval: bool,
     #[serde(default)]
     generation: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_map")]
     invalidated: HashMap<EndpointId, u64>,
     #[serde(default)]
     tailnet: HashSet<EndpointId>,
@@ -126,10 +166,14 @@ impl State {
             .invalidated
             .values()
             .any(|generation| *generation == 0 || *generation > self.generation)
-            || self
-                .invitations
-                .values()
-                .any(|invitation| invitation.generation > self.generation)
+            || self.invitations.values().any(|invitation| {
+                invitation.generation > self.generation
+                    || (invitation.guest
+                        && (!invitation.automatic
+                            || invitation.identity.grant.session.is_none()
+                            || invitation.identity.grant.expires.is_none()
+                            || invitation.identity.grant.access.files))
+            })
             || self
                 .revoked
                 .iter()
@@ -233,6 +277,7 @@ pub struct Registry {
 
 impl Registry {
     /// Open an initialized private registry. This never creates or repairs keys.
+    /// Current invitation authorization fields are required; version 1 stores remain readable.
     pub fn open(dir: &Path) -> Result<Self> {
         let state = storage::load(dir)?;
         Ok(Self {

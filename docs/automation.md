@@ -138,6 +138,9 @@ provider is not an empty control tree. Never infer buttons from terminal text.
 Neither interface changes the dependencies of applications that use only
 `terminal-engine`.
 
+See [CLI, MCP and remote examples](operations.md) for independently runnable clients,
+permission checks, build commands, and a separate remote host and client.
+
 `terminal-engine-operations` shares `spawn`, `observe`, `send`, `wait`,
 `delivery`, `interact`, `capture`, `diagnostics`, `resize` and `terminate` across interfaces.
 Disable default features to embed the contracts and host execution alone.
@@ -200,12 +203,11 @@ other requests or establish trust in the identity the server returns.
 Use a lossless JSON codec for 64-bit revisions. The CLI uses `executable`
 and `session`; MCP uses `program` and `id`. Exposure does not grant authority.
 
-```sh
-cargo run -p terminal-engine-operations -- --allow spawn batch <<'EOF'
-{"tool":"spawn","arguments":{"executable":"/bin/echo","args":["ready"]}}
-{"tool":"wait","arguments":{"condition":"exited","timeout_ms":3000}}
-EOF
-```
+Run the real CLI and MCP clients in
+[`crates/operations/examples/integration.py`](../crates/operations/examples/integration.py).
+They check denied operations, then use only `spawn` and `send` grants.
+Both clients verify output and a drained zero exit from a disposable PTY.
+See [operations examples](operations.md) for the exact commands and MCP application configuration.
 
 Use `repl` for interactive commands or `mcp` for a single trusted MCP client.
 Sessions last only for the host process. Control operations require an explicit
@@ -214,52 +216,16 @@ Operation permissions do not sandbox programs or isolate clients.
 
 ## Keep sessions alive across client disconnects
 
-Start a local host in one terminal. Use a private directory owned by your
-user (mode `0700`). The host can create the final directory.
-
-```sh
-cargo build -p terminal-engine-operations
-target/debug/terminal-engine-operations --allow-control serve --socket "$HOME/.terminal-engine/host.sock"
-```
-
-In each client terminal, run:
-
-```sh
-target/debug/terminal-engine-operations connect --socket "$HOME/.terminal-engine/host.sock" repl
-```
-
-In the first client, enter `spawn --executable /bin/sh`, then `claim`.
-In the second, use `list`, `attach --session UUID` and `observe`. Replace
-`UUID` with the session ID. Only the input owner can send, resize or terminate.
-To transfer control, enter `release` in the first client and `claim` in the
-second. Detaching, switching sessions or disconnecting releases ownership.
-
-The socket trusts clients under your user account. All clients share the
-host's operation grants. A lease prevents competing input, not access to
-terminal contents. Stopping the host closes its sessions. A host restart
-does not restore running processes.
+Use the persistent local host when sessions must outlive a client connection.
+See [persistent local sessions](operations.md#persistent-local-sessions) for
+host and client commands, private directory requirements, and input ownership.
+Stopping the host closes its sessions. Restarting it does not restore processes.
 
 ## Persistent socket updates and limits
 
-For a persistent Unix host, use `serve --socket PATH` in a private directory.
-Run `connect --socket PATH --attach UUID sync` for the full observation.
-Pass its cursor as JSON with `sync --cursor JSON` to request subsequent changes.
-Apply updates in order. Delete the top-level fields listed in `delta.remove`
-when present, then replace the fields in `delta.set`. A full response replaces all state.
-A stale cursor can require a full response and never grants input ownership.
-Use `claim` on the new connection before sending input. Reconnection requires
-the host to remain alive; it does not resurrect a terminated process.
-
-The socket limits each request and response to 1 MiB. If the updates do not
-fit, `sync` returns full state. If that also exceeds the limit, it returns
-`response_too_large` without a cursor. Keep the previous cursor on error.
-An oversized response does not undo an operation. Never retry uncertain input.
-
-The host admits 64 clients and queues up to 16 requests per client.
-Queued and active requests share an 8 MiB byte budget. Idle connections have
-no deadline. After the first byte, a client has 60 seconds to finish a line.
-The host allows 5 seconds to write a reply. Overload or timeout closes the
-connection, not the session.
+See [persistent local sessions](operations.md#persistent-local-sessions) for
+cursor application, reconnect rules, frame limits, admission limits, and deadlines.
+A response failure does not undo an operation. Never retry uncertain input.
 
 ## Related guidance
 

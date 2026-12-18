@@ -1,8 +1,120 @@
 # Python sessions and clients
 
-Use this path to embed the engine in Python through UniFFI.
-Generate bindings and their native library from the same source revision.
-A wheel built locally describes its build host, not every compatible operating system.
+Use Python to embed local terminal sessions or connect to an approved remote host.
+The supported Python runtime is Python 3.10 or later on 64-bit Linux and macOS.
+Build tools require an updated Python 3.11 or later, `patch`, Rust, Zig, and the native prerequisites in [development](development.md).
+The build interpreter must provide `tarfile.data_filter` for safe source extraction.
+Python has no runtime package dependencies.
+The wheel includes its generated UniFFI module and native library.
+
+## Install an independent package
+
+Build and verify a wheel from the matching source checkout:
+
+```sh
+python3 -m venv target/python-tools
+target/python-tools/bin/python -m pip install build 'setuptools>=77' 'wheel>=0.45'
+PYTHON="$PWD/target/python-tools/bin/python" \
+  bash crates/bindings/package-python.sh --out-dir target/python-local
+```
+
+The script uses a locked release build and verifies installation outside the checkout.
+It does not publish a package.
+It requires `venv` with `ensurepip` and local POSIX PTYs.
+If Vim is installed, verification also starts Vim, resizes its terminal, and exits it through terminal input.
+No display server or GPU is required.
+
+Install the resulting wheel in an application environment:
+
+```sh
+python3 -m venv /tmp/terminal-engine-app
+/tmp/terminal-engine-app/bin/python -m pip install --no-index --no-deps \
+  target/python-local/wheels/terminal_engine_bindings-0.9.0+local-*.whl
+cd /tmp
+/tmp/terminal-engine-app/bin/terminal-engine-example features
+/tmp/terminal-engine-app/bin/terminal-engine-example local
+/tmp/terminal-engine-app/bin/terminal-engine-example run /usr/bin/printf 'hello\n'
+```
+
+`run` executes a literal program with separate arguments.
+It prints the final terminal screen and returns the child's exit code.
+Its default deadline is 30 seconds.
+Use `run --timeout-ms 5000 PROGRAM ARGUMENT...` to select another deadline.
+It does not forward host keyboard input or provide a graphical terminal.
+For interactive applications, use `Session` input and observation methods directly.
+
+For example, this starts a real Vim session without user configuration:
+
+```python
+import terminal_engine_bindings as te
+
+session = te.Session.spawn(
+    "vim", ["-Nu", "NONE", "-n", "-i", "NONE", "-c", "echo 'vim-ready'"],
+    80, 24, None,
+)
+try:
+    session.wait_text("vim-ready", 3000).result()
+    session.resize(100, 30)
+    session.send(b":q!\r", None)
+    final = session.wait_exit(3000).result()
+    assert final.exit_code == 0 and final.output_drained
+finally:
+    session.shutdown()
+```
+
+### Versions, features, and upgrades
+
+Wheel versions include `+local`, `+remote`, `+device`, or `+directory`.
+Each variant includes local PTYs.
+Remote adds authenticated host connections; device and directory add their corresponding client APIs.
+Select a variant when building with `--remote`, `--device`, or `--directory`.
+Use a separate `--out-dir` for each variant.
+Variants replace each other; Python extras cannot enable native features.
+
+To upgrade, install the complete new wheel with `pip install --upgrade --force-reinstall --no-deps PATH_TO_WHEEL`.
+Use the same options when replacing one feature variant with another.
+Restart Python processes after replacement.
+Do not replace only the shared library or generated module.
+The builder rejects native versions or features that do not match the source and generated API.
+On import, packaged clients check the native digest, operating system, architecture, compiled version, and feature set.
+UniFFI also checks interface signatures.
+These checks detect accidental mismatches; they do not authenticate an untrusted wheel.
+`native_build_info()` returns the compiled engine version and feature list as JSON.
+
+### Platform boundaries
+
+Supported package hosts are Linux and macOS on x86-64 or ARM64.
+Build each wheel on a compatible native host.
+The platform tag describes that host; it does not certify manylinux, musllinux, universal2, or older macOS compatibility.
+Linux libc and linked system libraries must satisfy the built library's requirements.
+Cross-target libraries, 32-bit hosts, and Windows packages are not supported by this builder.
+The wheel uses ctypes, so its native code does not depend on a CPython minor-version ABI.
+Linux verification does not prove macOS, ARM64, or another libc works.
+Review the wheel's redistribution notices before distributing it.
+
+### Verify optional native clients
+
+Build a direct-host fixture and verify a directory-enabled wheel:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/graphics"
+cargo build --release --locked --manifest-path crates/bindings/Cargo.toml \
+  --features bindgen,directory --example remote_python
+PYTHON="$PWD/target/python-tools/bin/python" \
+  bash crates/bindings/package-python.sh --directory \
+  --out-dir target/python-directory \
+  --remote-proof "$PWD/target/graphics/release/examples/remote_python"
+```
+
+These commands use the default `CARGO_TARGET_DIR` of `target/graphics`.
+If you set another target directory, use its fixture path.
+The fixture creates private host credentials and runs a real terminal on the same machine.
+It does not use an external network peer or relay.
+The installed wheel exercises authenticated input, observations, semantic subscriptions, cancellation, and permission checks.
+Its feature manifest must contain `local`, `remote`, `device`, and `directory`, in that order.
+For device and directory operations, also pass `--device-proof PATH_TO_TERMINAL_ENGINE_DEVICE`.
+Build that CLI with the matching `device` or `directory` feature.
+Its proof starts temporary local device services and closes them after verification.
 
 ## Start with a local session
 
@@ -14,6 +126,8 @@ bash crates/bindings/generate-bindings.sh python
 
 The default output directory is `target/bindings/python`.
 Keep its generated module and shared library together on `PYTHONPATH`.
+Generation copies the native library into that output directory.
+Later builds for another feature variant do not replace that copy.
 Use the [Python proof](../crates/bindings/python/proof.py) as a complete PTY example.
 Its basic session lifecycle is:
 
@@ -146,8 +260,9 @@ Such re-entry raises `BindingError.ReentrantCall`.
 ## Updating generated clients
 
 Regenerate every language module after changing the native library or selected features.
-UniFFI checks interface signatures, but it does not make mismatched record layouts compatible.
-Never mix generated code from published `0.3.0` with this checkout's library.
+Install generated code and its native library together.
+UniFFI signature checks do not make incompatible record layouts compatible.
+Do not mix generated modules or libraries from different releases.
 
 Added record fields have binding constructor defaults:
 `CommandInfo.parent_id`, `ProgressSignal.context_id`, and `TerminalIntelligence.application` default to `None`.

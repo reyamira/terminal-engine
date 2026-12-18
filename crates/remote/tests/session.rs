@@ -13,6 +13,15 @@ fn key_files_are_private_and_never_overwritten() {
     assert_eq!(read_key(&path).unwrap().public(), id);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(read_key(&path).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let linked = dir.path().join("linked-key");
+    std::fs::hard_link(&path, &linked).unwrap();
+    assert!(read_key(&path).is_err());
+    assert!(read_key(&linked).is_err());
+    std::fs::remove_file(&linked).unwrap();
+    assert_eq!(read_key(&path).unwrap().public(), id);
+    std::os::unix::fs::symlink(&path, &linked).unwrap();
+    assert!(read_key(&linked).is_err());
 }
 
 #[tokio::test]

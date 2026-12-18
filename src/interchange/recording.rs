@@ -100,7 +100,7 @@ impl Recording {
         self.events.last().map_or(Duration::ZERO, |event| event.at)
     }
 
-    /// Replay portable content under the caller's policy, without a transport.
+    /// Replay portable content without a transport or host image-resource access.
     /// Imported metadata and semantic entries are never applied as host actions.
     pub fn replay(
         &self,
@@ -113,6 +113,8 @@ impl Recording {
 
     /// `trust_native_snapshot` must come from the host, not archive metadata.
     /// Native decoding is unsuitable for files from an untrusted source.
+    /// This trusts only native decoding. File, temporary-file and shared-memory
+    /// image access stay disabled, even when enabled in `options`.
     pub fn replay_with_native_trust(
         &self,
         position: Duration,
@@ -121,6 +123,9 @@ impl Recording {
         limits: Limits,
     ) -> Result<Replay> {
         self.validate(limits)?;
+        // A live session's resource grants must not follow its options into
+        // imported output. Temporary image transfers can also delete host files.
+        options.restrict_replay_host_resources();
         let size = self.initial_size;
         options.columns = size.columns;
         options.rows = size.rows;

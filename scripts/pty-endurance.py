@@ -23,6 +23,7 @@ This does not test recovery from killing the engine or contain escaped descendan
 import argparse
 import contextlib
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -170,13 +171,19 @@ def main():
     enable_subreaper()
     environment = dict(os.environ, PTY_SCALE_CYCLES=str(args.cycles), PTY_ENDURANCE_WARMUPS=str(args.warmups),
                        PTY_ENDURANCE_PAUSE_MS=str(args.pause_ms), PERF_MALLOC_TRIM="0")
+    with open(binary, "rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     context = {
         "host": platform.node(), "system": platform.system(), "release": platform.release(),
         "machine": platform.machine(), "binary": binary,
+        "binary_sha256": digest,
+        "cpus": os.cpu_count(),
         "allocator_environment": {key: environment[key] for key in
                                   ("LD_PRELOAD", "GLIBC_TUNABLES", "MALLOC_ARENA_MAX", "MALLOC_CONF") if key in environment},
         "budgets": {key: value for key, value in vars(args).items() if key.startswith("max_")},
     }
+    if hasattr(os, "sched_getaffinity"):
+        context["cpu_affinity"] = sorted(os.sched_getaffinity(0))
     failures = []
     output = open(args.output, "x", encoding="utf-8") if args.output else contextlib.nullcontext(sys.stdout)
     with output as stream:
@@ -196,6 +203,9 @@ def main():
                     stream.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
                     stream.flush()
                 print(f"Checked {backend}: {count} sessions x {args.cycles} cycles; no orphan descendants", file=sys.stderr)
+    with open(binary, "rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError("binary changed during endurance capture; discard this output")
     for failure in failures:
         print(f"FAIL: {failure}", file=sys.stderr)
     return int(bool(failures))

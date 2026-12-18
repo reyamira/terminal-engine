@@ -55,6 +55,10 @@ missing stop or an incomplete final frame separately from invalid data.
 `Playback::from_shared` lets observers share one immutable recording.
 Replay never sends captured input, pointer metadata or replies to a process.
 
+Playback and asciicast import disable image file, temporary-file and shared-memory access.
+This also applies to document replay, seeks and imports that permit native snapshots.
+Native snapshot trust permits decoding, not access to host resources from recorded output.
+
 Raw `Session::snapshot()` bytes contain only native VT state. To resume parsing
 across a split OSC 26, 3008 or 633 terminator, also capture `checkpoint_continuation()`
 at the same boundary and use `restore_with_continuation`. Recording checkpoints
@@ -101,6 +105,52 @@ With `persistence`, capture `persistence::Metadata` with the host's Unix timesta
 Pass one session's checkpoints to `persistence::recover` in chronological order. Inspect the diagnostics before restoring the latest intact snapshot. `persistence::Retention::plan` accounts for dependencies between checkpoints when applying age, count and size limits.
 
 Restore only trusted snapshots. SHA-256 detects corruption but cannot authenticate the writer. The host controls storage, permissions, encryption and restart. Restoration creates a replay session, never a running process.
+
+### Storage failure and restart
+
+Treat a journal write or synchronization failure as permanent for that writer.
+Do not retry input or append to the failed journal.
+The terminal can continue after capture stops.
+Release disk space before starting a new journal with a new path.
+
+After reopening a failed journal, inspect `status` and `valid_bytes`.
+`Open` means EOF occurred between frames without a stop.
+`IncompleteTail` means recovery discarded an unfinished final length or payload.
+Malformed complete frames fail recovery instead of silently losing events.
+Journal version 1 and recording JSON have no checksum.
+They cannot detect every valid-JSON byte change.
+
+Save the recovered recording with `to_json` for playback.
+To continue capture, seek playback to its end and start a new journal from that replay session.
+This preserves terminal state, not the former process, transport or input authority.
+Keep the original journal for diagnosis until the recovered recording is stored safely.
+
+For checkpoints, write a new temporary file, synchronize it, rename it atomically, then synchronize its parent directory.
+Keep the previous durable checkpoint until the replacement is durable.
+Never use an unwritten or partially written checkpoint as an incremental base.
+Recovery can retain an earlier intact checkpoint when a later write is incomplete.
+The engine does not write checkpoint files.
+
+### Upgrade checks
+
+Envelope recovery supports checkpoint versions 1 and 2.
+Native recording JSON supports versions 1 and 2; journal recovery supports version 1.
+Native build identity must still match.
+Rebasing an envelope or saving recording JSON does not convert an incompatible native snapshot.
+Trusted checkpoint restoration applies current host policy.
+Recorded playback instead disables image host-resource access.
+
+The released producer manifests under `scripts/fixtures/` pin exact crates.io versions.
+Both producers share one scenario and the stored `0.8.0` format fixtures.
+The `0.9.0` producer creates fresh artifacts without duplicate stored fixtures.
+Set `TERMINAL_ENGINE_RELEASE_FIXTURES` to their directory when running the compatibility tests.
+Producer identity and hashes are recorded in `tests/fixtures/persistence/0.8.0/provenance.json`.
+
+Disk-exhaustion tests are opt-in.
+Run them only with `TERMINAL_ENGINE_ENOSPC_DIR` on a private, bounded filesystem.
+A 64 KiB private tmpfs gives real `ENOSPC` without filling host storage.
+The tests cover durable-prefix recovery and restart for all journal durability policies.
+They also check that a failed checkpoint replacement leaves the previous durable checkpoint intact.
 
 ## Finding commands and content
 

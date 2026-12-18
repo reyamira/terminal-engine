@@ -512,3 +512,87 @@ async fn cancelled_real_server_watches_release_auxiliary_capacity() {
     .await
     .expect("cancelled watch capacity recovery deadline");
 }
+
+#[tokio::test]
+async fn cancelling_reconnect_closes_setup_and_preserves_recovery() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = legacy_peer::bind(network()).await;
+        let addr = endpoint.addr();
+        let peer_endpoint = endpoint.clone();
+        let (observed, received) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (previous, _send, _recv) = accept(&peer_endpoint).await;
+            previous.closed().await;
+            let setup = peer_endpoint.accept().await.unwrap().await.unwrap();
+            let (_send, mut recv) = setup.accept_bi().await.unwrap();
+            receive::<serde_json::Value>(&mut recv).await;
+            observed.send(()).unwrap();
+            // Cancellation must close an unpublished transport, not leave it idle.
+            setup.closed().await;
+            let (recovered, mut send_stream, mut recv) = accept(&peer_endpoint).await;
+            assert!(matches!(receive::<Request>(&mut recv).await, Request::List));
+            send(&mut send_stream, &Response::Sessions(Vec::new())).await;
+            recovered.closed().await;
+        });
+        let client = Client::connect(network(), addr).await.unwrap();
+        let mut reconnect = Box::pin(client.reconnect());
+        tokio::select! {
+            result = &mut reconnect => panic!("setup completed without a reply: {result:?}"),
+            result = received => result.unwrap(),
+        }
+        assert_eq!(client.lifecycle(), Lifecycle::Reconnecting);
+        drop(reconnect);
+        assert_eq!(client.lifecycle(), Lifecycle::Disconnected);
+        assert!(matches!(
+            client.call(Request::List).await.unwrap(),
+            Response::Sessions(_)
+        ));
+        client.close().await;
+        peer.await.unwrap();
+        endpoint.close().await;
+    })
+    .await
+    .expect("cancelled reconnect recovery deadline");
+}
+
+#[tokio::test]
+async fn closing_shared_client_interrupts_reconnect_and_queued_calls() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = legacy_peer::bind(network()).await;
+        let peer_endpoint = endpoint.clone();
+        let (observed, received) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (previous, _send, _recv) = accept(&peer_endpoint).await;
+            previous.closed().await;
+            let setup = peer_endpoint.accept().await.unwrap().await.unwrap();
+            let (_send, mut recv) = setup.accept_bi().await.unwrap();
+            receive::<serde_json::Value>(&mut recv).await;
+            observed.send(()).unwrap();
+            setup.closed().await;
+        });
+        let owned_endpoint = network().bind().await.unwrap();
+        let client = Client::connect_on(owned_endpoint.clone(), endpoint.addr())
+            .await
+            .unwrap();
+        let mut reconnect = Box::pin(client.reconnect());
+        tokio::select! {
+            result = &mut reconnect => panic!("setup completed without a reply: {result:?}"),
+            result = received => result.unwrap(),
+        }
+        let mut queued = Box::pin(client.call(Request::List));
+        tokio::select! { biased;
+            result = &mut queued => panic!("queued read completed: {result:?}"),
+            () = std::future::ready(()) => {},
+        }
+        let ((), replacement, queued) = tokio::join!(client.close(), reconnect, queued);
+        assert!(replacement.is_err());
+        assert!(queued.is_err());
+        assert_eq!(client.lifecycle(), Lifecycle::Closed);
+        assert!(!owned_endpoint.is_closed());
+        peer.await.unwrap();
+        owned_endpoint.close().await;
+        endpoint.close().await;
+    })
+    .await
+    .expect("shared client close deadline");
+}

@@ -138,6 +138,13 @@ fn validate_format(value: &serde_json::Value) -> Result<()> {
     {
         for invitation in invitations.values() {
             identity(&invitation["identity"])?;
+            if version == Some(u64::from(VERSION))
+                && ["generation", "guest"]
+                    .iter()
+                    .any(|field| invitation.get(field).is_none())
+            {
+                return Err(invalid("stored invitation is missing its enrollment scope"));
+            }
         }
     }
     Ok(())

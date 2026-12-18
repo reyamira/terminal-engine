@@ -176,6 +176,34 @@ queues the final update. If all slots are pending, new submissions return
 `Busy`. Never reuse an input ID, even after eviction. The receipt records
 PTY delivery, not child consumption.
 
+Replacement dials share one 10-second budget after acquiring the command lock.
+Each dial has a 3-second limit. Route count does not multiply the total budget.
+Cancelling replacement closes its unfinished transport and leaves the client disconnected.
+A later safe read can reconnect. Cancelling a queued call does not cancel the active call.
+Closing a client interrupts replacement, queued calls, and active watches.
+Closing a shared client does not close its caller-owned endpoint.
+
+For an on-demand Linux fault workload, run:
+
+```sh
+bash scripts/remote-faults.sh
+```
+
+The runner needs `unshare`, `ip`, and `nft`, with unprivileged user namespaces enabled.
+It refuses the parent network namespace and requires a loopback-only namespace.
+It uses temporary identities and real PTYs, without external peers or services.
+It tests three UDP interruptions, an expired connection, eight-candidate retry exhaustion,
+and `SIGKILL` during client and host watches. It checks child-reported effects,
+saved receipts, writer exclusion, cancellation, and clean host restart.
+The runner also checks lost acknowledgements, exact-predecessor replacement,
+and auxiliary-stream capacity recovery through the focused recovery tests.
+
+The process workload uses a test-only one-second QUIC idle timeout and 100 ms keepalives.
+Its three short interruptions last 60 ms each. These values do not change production defaults.
+The workload checks local fault contracts, not WAN latency, memory budgets, or disk exhaustion.
+The retry-budget check repeats one address eight times; it does not test route diversity.
+Host restart loses live PTYs and in-memory receipts. Unknown evidence never authorizes input replay.
+
 `Client::negotiated_protocol().await?` reports implementation support, not
 permissions. Legacy peers do not advertise optional blob streams. For network
 changes use `network_change()`; on platform wake use `resume()`. To replace

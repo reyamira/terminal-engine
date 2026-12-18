@@ -23,11 +23,12 @@ where
 
 impl Recording {
     /// Import asciicast v1, v2 or v3. Input and native extensions are ignored.
-    /// Caller-supplied terminal policy remains in force while output is parsed.
+    /// Image file, temporary-file and shared-memory access stay disabled during import and playback.
     pub fn from_asciicast(bytes: &[u8], session_options: SessionOptions) -> Result<Self> {
         Self::from_asciicast_with_options(bytes, session_options, AsciicastImportOptions::default())
     }
 
+    /// Native snapshot trust permits decoding only, never host-resource access from recorded output.
     pub fn from_asciicast_with_options(
         bytes: &[u8],
         session_options: SessionOptions,
@@ -154,6 +155,7 @@ impl ImportBuilder {
         options: AsciicastImportOptions,
         extension: Option<NativeExtension>,
     ) -> Result<Self> {
+        session_options.restrict_replay_host_resources();
         session_options.columns = size.columns;
         session_options.rows = size.rows;
         let (mut session, skipped_bootstrap, initial_viewport_row, initial_continuation) =

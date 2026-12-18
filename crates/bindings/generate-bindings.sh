@@ -12,7 +12,8 @@ Build once, then generate each language below DIR (default: target/bindings).
 --library reuses a built library and requires an existing bindgen executable.
 BINDGEN_BIN overrides the Swift/Kotlin generator. Generated files stay outside source.
 Python builds an isolated, patched generator from the locked UniFFI source archive.
-It requires patch and Python 3.11+; the native library keeps its upstream UniFFI version.
+It requires patch and an updated Python 3.11+ with tarfile extraction-filter support.
+The native library keeps its upstream UniFFI version.
 Fresh builds reject Cargo target configurations that change the host artifact directory.
 HELP
 }
@@ -110,6 +111,11 @@ for language in "${languages[@]}"; do
         cp "$binding_root/python/uniffi-NOTICE" "$destination/uniffi-source/NOTICE"
         cp "$binding_root/../native/libghostty-vt-sys/licenses/MPL-2.0" "$destination/uniffi-source/"
     fi
-    ln -sfn "$library" "$destination/$library_name"
+    # Keep each generated API paired with its library across later Cargo builds.
+    temporary_library="$(mktemp "$destination/.native-library.XXXXXX")"
+    trap 'rm -f -- "$temporary_library"' EXIT
+    cp -p "$library" "$temporary_library"
+    mv -f "$temporary_library" "$destination/$library_name"
+    trap - EXIT
 done
 printf '%s\n' "$out_dir"

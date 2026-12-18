@@ -72,6 +72,7 @@ Use `revoke guest ID` to end access or `revoke invitation TICKET` before redempt
 `revoke device ID` also prevents automatic enrollment with older invitations.
 Other devices can still redeem those invitations. After a grant expires, use
 a fresh invitation. `forget ID` only removes an outbound contact.
+Revocation also cancels application calls waiting for broker capacity.
 `diagnostics` shows local counters.
 
 ## Authorize applications
@@ -104,6 +105,7 @@ An app identity proves possession of its key, not the name of the executable.
 Use a separate OS account or sandbox for the service if apps are untrusted.
 Never give apps access to `owner.key`, `device.key` or the registry. File
 permissions alone cannot isolate processes running as the same user.
+Credential readers reject symlinks, hard links and files with group or other permissions.
 
 ## Publish sessions from separate local processes
 
@@ -200,6 +202,13 @@ Protect backups as private keys. Rotation changes the public identity;
 revoke the old ID and approve the new one on other hosts. Recovery restores
 device identity and contacts, not old approvals or invitations. Reapprove
 apps and clients. Restarting the host does not restore running processes.
+
+The service rejects malformed authorization stores without repairing them.
+Current invitations must retain their guest role and revocation generation.
+Duplicate identity entries are rejected instead of replacing earlier grants.
+Version 1 stores keep their migration path; current 0.9 stores remain readable.
+If a store is damaged, stop the service and use a known private backup with `recover`.
+Recovery requires new approvals; do not remove authorization fields to make a store open.
 
 ## Optional private infrastructure
 

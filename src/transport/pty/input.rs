@@ -95,7 +95,7 @@ impl Shared {
             let account = self.account.lock().unwrap();
             let usage = account.local.diagnostics();
             account.release(Kind::Input, usage.input_bytes);
-            let account_wake = account.wakes();
+            let account_wake = account.wakes(Kind::Input);
             drop(account);
             account_wake();
             self.clear_closed_spool();
@@ -124,7 +124,7 @@ impl Shared {
             return;
         }
         account.release(Kind::Spool, bytes);
-        let wake = account.wakes();
+        let wake = account.wakes(Kind::Spool);
         drop(account);
         wake();
     }
@@ -151,7 +151,7 @@ impl Drop for Shared {
         let usage = account.local.diagnostics();
         account.release(Kind::Input, usage.input_bytes);
         account.release(Kind::Spool, usage.input_spool_bytes);
-        account.wakes()();
+        account.wakes(Kind::Input)();
     }
 }
 
@@ -249,7 +249,7 @@ impl Input {
                         account.release(Kind::Spool, reserved);
                     }
                 }
-                let wake = account.wakes();
+                let wake = account.wakes(Kind::Input);
                 drop(account);
                 if let Err(error) = &truncate {
                     self.shared.fail(error);
@@ -301,16 +301,16 @@ impl Input {
         }
         let configured = configure()?;
         if let Some(wake) = &*self.shared.capacity_wake.lock().unwrap() {
-            budget.register(wake);
+            budget.register(wake, Kind::Input);
         }
         account.aggregate = Some(budget);
         Ok(configured)
     }
     pub(crate) fn set_waker(&self, wake: Wake) {
         let account = self.shared.account.lock().unwrap();
-        account.local.register(&wake);
+        account.local.register(&wake, Kind::Input);
         if let Some(budget) = &account.aggregate {
-            budget.register(&wake);
+            budget.register(&wake, Kind::Input);
         }
         *self.shared.capacity_wake.lock().unwrap() = Some(wake.clone());
         drop(account);
@@ -364,7 +364,7 @@ impl Consumer {
         if !self.shared.closed.load(Ordering::Acquire) {
             account.release(Kind::Input, bytes as u64);
         }
-        let wake = account.wakes();
+        let wake = account.wakes(Kind::Input);
         drop(account);
         wake();
     }
@@ -389,7 +389,7 @@ impl Consumer {
         let reclaimed = queue.consume(count as u64);
         if reclaimed != 0 {
             account.release(Kind::Spool, reclaimed);
-            let wake = account.wakes();
+            let wake = account.wakes(Kind::Spool);
             drop(account);
             drop(queue);
             wake();

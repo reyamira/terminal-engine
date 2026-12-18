@@ -52,6 +52,35 @@ for suffix in ('LICENSE-MIT', 'LICENSE-APACHE', 'notices/native/NOTICE',
                'notices/uniffi/uniffi-bulk.patch'):
     assert any(file.endswith('.dist-info/licenses/' + suffix) for file in files), suffix
 print(json.dumps({'installed_package': str(root), **info}))
+
+# Reject mixed installations before any terminal session can start.
+import shutil
+import subprocess
+import tempfile
+with tempfile.TemporaryDirectory(prefix='terminal-engine-mismatch-') as temporary:
+    destination = Path(temporary) / 'terminal_engine_bindings'
+    shutil.copytree(root, destination)
+    manifest = destination / '_build.json'
+    original = manifest.read_text()
+    def rejected(fragment):
+        result = subprocess.run(
+            [sys.executable, '-I', '-c',
+             'import sys; sys.path.insert(0, sys.argv[1]); import terminal_engine_bindings',
+             temporary], capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode != 0 and fragment in result.stderr, result.stderr
+    mismatched = json.loads(original)
+    mismatched['engine_version'] = '0.0.0'
+    manifest.write_text(json.dumps(mismatched))
+    rejected('native version or features do not match')
+    mismatched = json.loads(original)
+    mismatched['features'] = ['not-a-native-feature']
+    manifest.write_text(json.dumps(mismatched))
+    rejected('native version or features do not match')
+    manifest.write_text(original)
+    with (destination / libraries[0].name).open('ab') as library:
+        library.write(b'mismatch')
+    rejected('native library does not match this wheel')
 """
 
 
@@ -183,6 +212,22 @@ def main():
             directory,
             environment,
         )
+        run(
+            [str(python.parent / "terminal-engine-example"), "run",
+             "/bin/sh", "-c", "printf packaged-command"],
+            directory,
+            environment,
+        )
+        application_proof = directory / "applications.py"
+        shutil.copyfile(Path(__file__).with_name("applications.py"), application_proof)
+        run([str(python), "-I", str(application_proof)], directory, environment)
+        exited = subprocess.run(
+            [str(python.parent / "terminal-engine-example"), "run",
+             "/bin/sh", "-c", "printf failed-command; exit 7"],
+            cwd=directory, env=environment, capture_output=True, text=True, timeout=10,
+        )
+        if exited.returncode != 7 or "failed-command" not in exited.stdout:
+            raise AssertionError("Packaged CLI lost the child exit code or final screen")
         if fixture:
             proof = directory / "remote-proof.py"
             shutil.copyfile(Path(__file__).with_name("remote-proof.py"), proof)

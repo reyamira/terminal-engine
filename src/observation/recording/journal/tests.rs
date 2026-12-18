@@ -270,45 +270,70 @@ impl Write for Failing {
 }
 #[test]
 fn failed_incremental_write_keeps_prefix_and_never_retries_accepted_input() {
-    let bytes = Buffer::default();
-    let remaining = Rc::new(RefCell::new(None));
-    let host = Buffer::default();
-    let mut source = Session::attach(options(), host.clone()).unwrap();
-    let handle = source
-        .start_recording_to(
-            Failing {
-                bytes: bytes.clone(),
-                remaining: remaining.clone(),
-            },
-            JournalOptions {
-                record_input: true,
-                ..JournalOptions::default()
-            },
-        )
-        .unwrap();
-    source.feed(b"prefix").unwrap();
-    *remaining.borrow_mut() = Some(7);
-    assert!(source.send(b"secret").is_err());
-    assert!(!source.is_streaming());
-    assert!(handle.check().is_err());
-    assert!(handle.marker("must not append").is_err());
-    source.send(b"later").unwrap();
-    assert_eq!(&*host.0.borrow(), b"secretlater");
-    let recovered = read(&bytes.0.borrow());
-    assert_eq!(recovered.status, RecoveryStatus::IncompleteTail);
-    assert!(
-        !recovered
-            .recording
-            .events()
-            .iter()
-            .any(|event| matches!(event.kind, Event::Input { .. }))
-    );
-    let mut playback = Playback::new(recovered.recording, options()).unwrap();
-    playback.seek(playback.duration()).unwrap();
-    assert_eq!(
-        playback.session().read("screen", "plain").unwrap(),
-        "prefix"
-    );
+    // Include a clean frame boundary, each torn length prefix, and a torn payload.
+    for writable_bytes in [0, 1, 2, 3, 4, 7] {
+        let bytes = Buffer::default();
+        let remaining = Rc::new(RefCell::new(None));
+        let host = Buffer::default();
+        let mut source = Session::attach(options(), host.clone()).unwrap();
+        let handle = source
+            .start_recording_to(
+                Failing {
+                    bytes: bytes.clone(),
+                    remaining: remaining.clone(),
+                },
+                JournalOptions {
+                    record_input: true,
+                    ..JournalOptions::default()
+                },
+            )
+            .unwrap();
+        source.feed(b"prefix").unwrap();
+        *remaining.borrow_mut() = Some(writable_bytes);
+        assert!(source.send(b"secret").is_err());
+        assert!(!source.is_streaming());
+        assert!(handle.check().is_err());
+        assert!(handle.marker("must not append").is_err());
+        source.send(b"later").unwrap();
+        assert_eq!(&*host.0.borrow(), b"secretlater");
+        let recovered = read(&bytes.0.borrow());
+        assert_eq!(
+            recovered.status,
+            if writable_bytes == 0 {
+                RecoveryStatus::Open
+            } else {
+                RecoveryStatus::IncompleteTail
+            }
+        );
+        assert!(
+            !recovered
+                .recording
+                .events()
+                .iter()
+                .any(|event| matches!(event.kind, Event::Input { .. }))
+        );
+        let mut playback = Playback::new(recovered.recording, options()).unwrap();
+        playback.seek(playback.duration()).unwrap();
+        assert_eq!(
+            playback.session().read("screen", "plain").unwrap(),
+            "prefix"
+        );
+        let restarted = Buffer::default();
+        playback
+            .session_mut()
+            .start_recording_to(restarted.clone(), JournalOptions::default())
+            .unwrap();
+        playback.session_mut().feed(b" restarted").unwrap();
+        playback.session_mut().stop_stream().unwrap();
+        let recovered = read(&restarted.0.borrow());
+        assert_eq!(recovered.status, RecoveryStatus::Complete);
+        let mut playback = Playback::new(recovered.recording, options()).unwrap();
+        playback.seek(playback.duration()).unwrap();
+        assert_eq!(
+            playback.session().read("screen", "plain").unwrap(),
+            "prefix restarted"
+        );
+    }
 }
 
 #[test]
@@ -464,5 +489,105 @@ fn durability_policies_preserve_flush_stop_and_torn_tail_recovery() {
         let mut playback = Playback::new(recovered.recording, options()).unwrap();
         playback.seek(playback.duration()).unwrap();
         assert_eq!(playback.session().read("screen", "plain").unwrap(), "ABC");
+    }
+}
+
+// Run only on a private, bounded filesystem. The write attempt is capped at 32 frames.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires TERMINAL_ENGINE_ENOSPC_DIR on a private 64 KiB filesystem"]
+fn disk_exhaustion_recovers_complete_prefix_and_restarts_in_a_new_journal() {
+    let root = std::env::var_os("TERMINAL_ENGINE_ENOSPC_DIR").expect("private bounded filesystem");
+    for durability in [
+        JournalDurability::EveryFrame,
+        JournalDurability::GroupCommit {
+            max_frames: 2,
+            max_bytes: 65536,
+        },
+        JournalDurability::OnFlush,
+    ] {
+        let directory = tempfile::tempdir_in(&root).unwrap();
+        let path = directory.path().join("full.journal");
+        let mut source = Session::replay(options()).unwrap();
+        let handle = source
+            .start_durable_recording(
+                &path,
+                JournalOptions {
+                    durability,
+                    ..JournalOptions::default()
+                },
+            )
+            .unwrap();
+        source.feed(b"acknowledged prefix").unwrap();
+        handle.flush().unwrap();
+        let acknowledged = std::fs::metadata(&path).unwrap().len();
+        let output = vec![b'x'; 8192];
+        let mut failed = false;
+        for _ in 0..32 {
+            source.feed(&output).unwrap();
+            if let Err(error) = handle.flush() {
+                assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+                failed = true;
+                break;
+            }
+        }
+        assert!(
+            failed,
+            "filesystem did not fill within the bounded write attempt"
+        );
+        assert_eq!(
+            handle.check().unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(handle.marker("must not retry").is_err());
+        assert!(source.stop_stream().is_err());
+        source.feed(b"terminal remains usable").unwrap();
+        let recovered = JournalRecovery::read(
+            std::fs::File::open(&path).unwrap(),
+            JournalReadLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            recovered.status,
+            RecoveryStatus::Open | RecoveryStatus::IncompleteTail
+        ));
+        assert!(recovered.valid_bytes >= acknowledged);
+        let mut playback = Playback::new(recovered.recording, options()).unwrap();
+        playback.seek(Duration::MAX).unwrap();
+        // Release space only after reopening and validating the failed journal.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let restart = directory.path().join("restart.journal");
+        playback
+            .session_mut()
+            .start_durable_recording(
+                &restart,
+                JournalOptions {
+                    durability,
+                    ..JournalOptions::default()
+                },
+            )
+            .unwrap();
+        playback.session_mut().feed(b"\r\nrestarted").unwrap();
+        playback.session_mut().stop_stream().unwrap();
+        let recovered = JournalRecovery::read(
+            std::fs::File::open(&restart).unwrap(),
+            JournalReadLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(recovered.status, RecoveryStatus::Complete);
+        let mut playback = Playback::new(recovered.recording, options()).unwrap();
+        playback.seek(Duration::MAX).unwrap();
+        assert!(
+            playback
+                .session()
+                .read("screen", "plain")
+                .unwrap()
+                .ends_with("restarted")
+        );
     }
 }

@@ -17,6 +17,21 @@ Run the local [live example](../examples/live.rs) from a source checkout:
 cargo run --release --locked --example live
 ```
 
+## Decide what the application trusts
+
+| Input | Engine boundary | Application responsibility |
+| --- | --- | --- |
+| PTY output, OSC and semantic events | Parse and attribute reports. A process can print its own claims. | Do not authorize a command, payment, path or identity from displayed text or event metadata. |
+| Clipboard and hyperlinks | Clipboard access defaults to denied. A link describes a target, not approval to open it. | Require user intent. Check the actual destination and scheme, not only the label. |
+| Recorded output | Playback cannot grant new access to host image files or shared memory. | Keep captures private. Use portable imports for untrusted data, not native snapshots. |
+| Live native restore | The caller supplies the host policy. Restoring state does not restore access rights. | Authenticate the source and check build compatibility. Do not copy permissive options from another session. |
+| Remote operations | Transport identity, capabilities, permissions and writer ownership are separate checks. | Protect enrollment credentials, revoke lost devices and obtain a new writer grant after reconnect. |
+| Input delivery | A receipt tracks admission or delivery, not execution. | Retain the request ID. Resolve uncertain outcomes before repeating a side effect. |
+
+Treat a local PTY as code execution under the host account, not a sandbox.
+Limit the environment, file descriptors and filesystem access before starting untrusted programs.
+See [terminal intelligence](intelligence.md#clipboard-and-hyperlinks), [device authorization](device.md) and [recovery](recording-recovery.md).
+
 ## Embedding
 
 For example, a tool that only processes shell events needs no native toolchain:

@@ -331,7 +331,12 @@ impl Store {
         let table = txn.open_table(RECORDS).map_err(storage)?;
         let mut records = Vec::new();
         let now = now_millis();
-        for row in table.iter().map_err(storage)? {
+        let first = key(peer, Uuid::from_bytes([0; 16]));
+        let last = key(peer, Uuid::from_bytes([u8::MAX; 16]));
+        for row in table
+            .range(first.as_slice()..=last.as_slice())
+            .map_err(storage)?
+        {
             let (key, value) = row.map_err(storage)?;
             let mut record = Record::decode(key.value(), value.value())?;
             if record.evidence.peer == peer && !self.expired(&record.evidence, now) {

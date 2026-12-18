@@ -92,6 +92,18 @@ name = "host"
 required-features = ["session"]
 
 [[example]]
+name = "interactive"
+required-features = ["pty"]
+
+[[example]]
+name = "recording"
+required-features = ["recording"]
+
+[[example]]
+name = "intelligence"
+required-features = ["session"]
+
+[[example]]
 name = "live"
 required-features = ["pty"]
 

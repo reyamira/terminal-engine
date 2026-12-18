@@ -522,3 +522,24 @@ fn mismatched_eviction_index_cannot_delete_another_peers_evidence() {
         Err(Error::Uncertain(_))
     ));
 }
+
+#[test]
+fn peer_listing_does_not_decode_another_peers_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("delivery.redb"), Options::default()).unwrap();
+    let first = record(peer(1));
+    let second = record(peer(2));
+    store.reserve(&first).unwrap();
+    store.reserve(&second).unwrap();
+    let txn = store.db.begin_write().unwrap();
+    txn.open_table(RECORDS)
+        .unwrap()
+        .insert(
+            key(peer(2), second.evidence.id).as_slice(),
+            b"invalid".as_slice(),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(store.list(peer(1)).unwrap(), vec![first.evidence]);
+    assert!(matches!(store.list(peer(2)), Err(Error::Uncertain(_))));
+}

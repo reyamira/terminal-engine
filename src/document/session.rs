@@ -6,12 +6,14 @@ impl Document {
     /// Build history by replaying every retained recording event in stream order.
     /// Input events remain metadata and never reach a process. Native recording
     /// snapshots must come from a trusted source, as with ordinary playback.
+    /// Recorded output cannot use image file, temporary-file or shared-memory host access.
     pub fn from_recording(
         recording: &crate::recording::Recording,
-        session_options: crate::SessionOptions,
+        mut session_options: crate::SessionOptions,
         options: Options,
     ) -> Result<Self> {
         recording.validate()?;
+        session_options.restrict_replay_host_resources();
         let checkpoint = &recording.checkpoints()[0];
         let mut session = match checkpoint.continuation() {
             Some(continuation) => Session::restore_with_continuation(

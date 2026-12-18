@@ -207,3 +207,67 @@ The native terminal already handles clipboard exchanges, cell hyperlinks and ter
 - ENQ and XTVERSION replies identify the configured terminal implementation. They do not establish a child's identity, readiness or work result.
 
 Possible extensions include metadata-only clipboard audit events and additional documented OSC 633 properties. Each extension needs bounded retention, explicit source information and privacy review. Keep unknown properties unknown; do not infer their meaning from screen text.
+
+## Embedder trust boundaries
+
+Terminal output can contain hostile escape sequences and sensitive data.
+Framing checks, text limits and display filtering do not authenticate the child.
+Keep child reports separate from host grants and verified process evidence.
+Do not execute commands, approve requests or change permissions from a reported status.
+
+Normalized intelligence display text removes controls and invisible formatting.
+Raw terminal events, recording bytes, paths and hyperlink URIs are not safe display strings.
+Escape them for the destination UI, log format or markup language.
+Do not feed exported text directly into another live terminal.
+
+### Clipboard and hyperlinks
+
+Clipboard reads and writes default to denied.
+Each direction needs its own `SessionOptions` grant and a host `ClipboardProvider`.
+These are session-wide grants, not proof of a requesting program's identity.
+An allowed clipboard read can disclose clipboard contents to any child that can write terminal output.
+Keep grants narrow and disable them for untrusted sessions.
+Providers must validate MIME data and apply their own size, format and platform rules.
+An empty write clears the clipboard; it is not an absent request.
+Clipboard event records contain status and counts, not clipboard contents.
+Raw recordings can still contain clipboard escape payloads or echoed clipboard data.
+
+`LinkIntent` contains an untrusted destination, even after explicit activation.
+The engine does not open the URI or authorize a launcher.
+Parse the URI and allow only schemes required by the host application.
+Reject controls and ambiguous destinations before display or launch.
+Treat file paths, custom schemes and executable handlers as separate permissions.
+Do not use a shell to open links.
+Show the actual destination before a sensitive external action.
+
+### Retention, export and replay
+
+Titles, directories, agent IDs, context metadata and task labels can expose private information.
+Signal journals and semantic timelines can retain earlier values after the current value changes.
+Limit retention and access before enabling capture.
+Disabling capture does not erase copies already read, logged or exported.
+
+Interchange disclosure controls whole categories, not individual secrets.
+Raw recording output includes OSC reports, clipboard payloads and in-band images.
+Native snapshots can contain hidden screens, scrollback and parser state.
+Input redaction cannot remove input echoed into output.
+Metadata redaction does not remove metadata embedded in an allowed recording or semantic timeline.
+Review each allowed category before export.
+
+Interchange integrity checks detect corruption, not a trusted sender.
+Portable replay keeps recorded input inert and disables host file, temporary-file and shared-memory image access.
+`trust_native_snapshot` authorizes native decoding only; it does not restore those resource grants.
+Native snapshot decoding remains unsuitable for untrusted sources.
+Apply explicit byte, dimension, image and duration limits to imported data.
+
+### Operations grants
+
+`terminal_engine_operations::Permissions` grants runtime operations, not caller identity or session isolation.
+Read-only operations can still disclose visible text and intelligence.
+The host must authenticate callers and restrict which sessions each service can reach.
+Schema validation, contract fingerprints and MCP annotations do not grant authority.
+Document capture also requires explicit consent; workflow input requires both workflow and send permission.
+An `interact` grant permits its input actions without a separate send grant.
+Drop or cancel pending work when its host authority ends.
+Cancellation cannot retract input already submitted to a transport.
+

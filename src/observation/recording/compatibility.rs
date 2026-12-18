@@ -4,6 +4,15 @@ use crate::{SessionMode, SessionOptions};
 const RECORDING: &[u8] = include_bytes!("../../../tests/fixtures/persistence/0.8.0/recording.json");
 const JOURNAL: &[u8] = include_bytes!("../../../tests/fixtures/persistence/0.8.0/journal.bin");
 
+fn fixture(name: &str, bundled: &'static [u8]) -> std::borrow::Cow<'static, [u8]> {
+    match std::env::var_os("TERMINAL_ENGINE_RELEASE_FIXTURES") {
+        Some(directory) => std::fs::read(std::path::Path::new(&directory).join(name))
+            .expect("published fixture")
+            .into(),
+        None => bundled.into(),
+    }
+}
+
 fn replay(recording: Recording, text: &str) {
     assert!(recording.events().iter().any(|event| {
         matches!(&event.kind, Event::Input { bytes } if bytes == b"\xff\0private\r")
@@ -56,7 +65,8 @@ fn replay(recording: Recording, text: &str) {
 
 #[test]
 fn released_0_8_recording_replays_seeks_and_roundtrips_without_sending_input() {
-    let recording = Recording::from_json(RECORDING).unwrap();
+    let bytes = fixture("recording.json", RECORDING);
+    let recording = Recording::from_json(&bytes).unwrap();
     let rewritten = recording.to_json().unwrap();
     replay(
         Recording::from_json(&rewritten).unwrap(),
@@ -92,7 +102,8 @@ fn released_0_8_recording_replays_seeks_and_roundtrips_without_sending_input() {
 
 #[test]
 fn released_0_8_recording_rejects_unknown_versions_and_damaged_state() {
-    let original: serde_json::Value = serde_json::from_slice(RECORDING).unwrap();
+    let bytes = fixture("recording.json", RECORDING);
+    let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     for mutate in [
         |value: &mut serde_json::Value| value["version"] = u32::MAX.into(),
         |value: &mut serde_json::Value| {
@@ -106,7 +117,7 @@ fn released_0_8_recording_rejects_unknown_versions_and_damaged_state() {
         mutate(&mut value);
         assert!(Recording::from_json(&serde_json::to_vec(&value).unwrap()).is_err());
     }
-    assert!(Recording::from_json(&RECORDING[..RECORDING.len() - 1]).is_err());
+    assert!(Recording::from_json(&bytes[..bytes.len() - 1]).is_err());
     let mut value = original;
     value["checkpoints"][0]["snapshot"] = serde_json::json!([255]);
     let recording = Recording::from_json(&serde_json::to_vec(&value).unwrap()).unwrap();
@@ -115,7 +126,8 @@ fn released_0_8_recording_rejects_unknown_versions_and_damaged_state() {
 
 #[test]
 fn legacy_prefix_still_checks_watermarks_after_continuation_metadata_begins() {
-    let mut value: serde_json::Value = serde_json::from_slice(RECORDING).unwrap();
+    let bytes = fixture("recording.json", RECORDING);
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     value["checkpoints"][0]
         .as_object_mut()
         .unwrap()
@@ -127,37 +139,42 @@ fn legacy_prefix_still_checks_watermarks_after_continuation_metadata_begins() {
     assert!(Recording::from_json(&serde_json::to_vec(&value).unwrap()).is_err());
 }
 
-fn journal_frames() -> Vec<usize> {
+fn journal_frames(journal: &[u8]) -> Vec<usize> {
     let mut frames = Vec::new();
     let mut offset = 8;
-    while offset < JOURNAL.len() {
+    while offset < journal.len() {
         frames.push(offset);
-        let length = u32::from_le_bytes(JOURNAL[offset..offset + 4].try_into().unwrap()) as usize;
+        let length = u32::from_le_bytes(journal[offset..offset + 4].try_into().unwrap()) as usize;
         offset += 4 + length;
     }
-    assert_eq!(offset, JOURNAL.len());
+    assert_eq!(offset, journal.len());
     frames
 }
 
-fn rewrite_journal_frame(index: usize, change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let frames = journal_frames();
+fn rewrite_journal_frame(
+    journal: &[u8],
+    index: usize,
+    change: impl FnOnce(&mut serde_json::Value),
+) -> Vec<u8> {
+    let frames = journal_frames(journal);
     let offset = frames[index];
-    let end = frames.get(index + 1).copied().unwrap_or(JOURNAL.len());
-    let mut value = serde_json::from_slice(&JOURNAL[offset + 4..end]).unwrap();
+    let end = frames.get(index + 1).copied().unwrap_or(journal.len());
+    let mut value = serde_json::from_slice(&journal[offset + 4..end]).unwrap();
     change(&mut value);
     let payload = serde_json::to_vec(&value).unwrap();
-    let mut bytes = JOURNAL[..offset].to_vec();
+    let mut bytes = journal[..offset].to_vec();
     bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&payload);
-    bytes.extend_from_slice(&JOURNAL[end..]);
+    bytes.extend_from_slice(&journal[end..]);
     bytes
 }
 
 #[test]
 fn released_0_8_journal_recovers_and_migrates_to_native_recording() {
-    let recovered = JournalRecovery::read(JOURNAL, JournalReadLimits::default()).unwrap();
+    let journal = fixture("journal.bin", JOURNAL);
+    let recovered = JournalRecovery::read(journal.as_ref(), JournalReadLimits::default()).unwrap();
     assert_eq!(recovered.status, RecoveryStatus::Complete);
-    assert_eq!(recovered.valid_bytes, JOURNAL.len() as u64);
+    assert_eq!(recovered.valid_bytes, journal.len() as u64);
     assert!(
         recovered
             .side_events
@@ -183,31 +200,35 @@ fn released_0_8_journal_recovers_and_migrates_to_native_recording() {
 
 #[test]
 fn released_0_8_journal_only_discards_incomplete_final_frames() {
-    let frames = journal_frames();
+    let journal = fixture("journal.bin", JOURNAL);
+    let journal = journal.as_ref();
+    let frames = journal_frames(journal);
     for &offset in &frames[1..] {
-        let open = JournalRecovery::read(&JOURNAL[..offset], JournalReadLimits::default()).unwrap();
+        let open = JournalRecovery::read(&journal[..offset], JournalReadLimits::default()).unwrap();
         assert_eq!(open.status, RecoveryStatus::Open);
         assert_eq!(open.valid_bytes, offset as u64);
         for cut in [offset + 1, offset + 4, offset + 5] {
             let recovered =
-                JournalRecovery::read(&JOURNAL[..cut], JournalReadLimits::default()).unwrap();
+                JournalRecovery::read(&journal[..cut], JournalReadLimits::default()).unwrap();
             assert_eq!(recovered.status, RecoveryStatus::IncompleteTail);
             assert_eq!(recovered.valid_bytes, offset as u64);
         }
     }
     for bytes in [
-        rewrite_journal_frame(0, |value| value["version"] = u32::MAX.into()),
-        rewrite_journal_frame(0, |value| {
+        rewrite_journal_frame(journal, 0, |value| value["version"] = u32::MAX.into()),
+        rewrite_journal_frame(journal, 0, |value| {
             value["checkpoint"]["continuation"]["version"] = u32::MAX.into()
         }),
-        rewrite_journal_frame(1, |value| value["event"]["type"] = "future_event".into()),
+        rewrite_journal_frame(journal, 1, |value| {
+            value["event"]["type"] = "future_event".into()
+        }),
     ] {
         assert!(JournalRecovery::read(bytes.as_slice(), JournalReadLimits::default()).is_err());
     }
-    let mut corrupt = JOURNAL.to_vec();
+    let mut corrupt = journal.to_vec();
     corrupt[frames[1] + 4] = 0xff;
     assert!(JournalRecovery::read(corrupt.as_slice(), JournalReadLimits::default()).is_err());
-    let mut trailing = JOURNAL.to_vec();
+    let mut trailing = journal.to_vec();
     trailing.push(0);
     assert!(JournalRecovery::read(trailing.as_slice(), JournalReadLimits::default()).is_err());
 }

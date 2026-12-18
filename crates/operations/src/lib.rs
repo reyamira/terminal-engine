@@ -117,6 +117,9 @@ pub use host::{Operation, OperationPoll, PendingOperation, TerminalOperations};
 pub use opcon::Surface;
 
 /// Runtime authority, independent of argument projection and tool annotations.
+/// Read-only calls can disclose terminal text and metadata from reachable sessions.
+/// The host must authenticate callers and restrict session access separately.
+/// Grants authorize admission; cancel pending work when host authority ends.
 #[derive(Clone, Default)]
 pub struct Permissions {
     control: BTreeSet<String>,
@@ -167,7 +170,16 @@ impl Permissions {
         if matches!(
             operation,
             "observe" | "wait" | "capture" | "delivery" | "diagnostics"
-        ) || (operation.starts_with("document_") && self.control.contains("document"))
+        ) || (matches!(
+            operation,
+            "document_start"
+                | "document_stop"
+                | "document_clear"
+                | "document_history"
+                | "document_search"
+                | "document_page"
+                | "document_export"
+        ) && self.control.contains("document"))
             || self.control.contains(operation)
         {
             Ok(())

@@ -688,6 +688,66 @@ fn malformed_timelines_and_checkpoint_boundaries_return_errors() {
 }
 
 #[test]
+fn recorded_output_cannot_reuse_live_host_image_grants_during_import_or_seek() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::Write;
+
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&[12, 34, 56]).unwrap();
+    let path = STANDARD.encode(file.path().to_str().unwrap());
+    let sequence = format!("\x1b_Ga=t,f=24,s=1,v=1,i=17,t=f;{path}\x1b\\");
+    let live_options = SessionOptions {
+        image_file_access: true,
+        image_temp_file_access: true,
+        image_shared_memory_access: true,
+        ..options()
+    };
+    let mut live = Session::replay(live_options.clone()).unwrap();
+    live.feed(sequence.as_bytes()).unwrap();
+    assert_eq!(
+        live.with_image(17, |image| image.pixels.to_vec()).unwrap(),
+        [12, 34, 56]
+    );
+
+    let mut source = Session::replay(options()).unwrap();
+    source.start_recording(Options::default()).unwrap();
+    source.feed(sequence.as_bytes()).unwrap();
+    let recording = source.stop_recording().unwrap();
+    let cast = recording
+        .to_asciicast_with_options(AsciicastExportOptions {
+            include_native_snapshot: true,
+            ..AsciicastExportOptions::default()
+        })
+        .unwrap();
+    let mut recordings = vec![recording];
+    for trust_native_snapshot in [false, true] {
+        recordings.push(
+            Recording::from_asciicast_with_options(
+                cast.as_bytes(),
+                live_options.clone(),
+                AsciicastImportOptions {
+                    trust_native_snapshot,
+                    checkpoint_interval: Duration::ZERO,
+                    ..AsciicastImportOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+    }
+    for recording in recordings {
+        // JSON roundtrips cannot lose the replay boundary.
+        let recording = Recording::from_json(&recording.to_json().unwrap()).unwrap();
+        let mut playback = Playback::new(recording, live_options.clone()).unwrap();
+        playback.play();
+        playback.advance(Duration::MAX).unwrap();
+        assert!(playback.session().with_image(17, |_| ()).is_err());
+        playback.seek(Duration::ZERO).unwrap();
+        playback.seek(Duration::MAX).unwrap();
+        assert!(playback.session().with_image(17, |_| ()).is_err());
+    }
+}
+
+#[test]
 fn recording_restores_initial_and_seek_extension_continuations() {
     for report in [
         b"\x1b]26;CodeAgent=codex\x1b".as_slice(),

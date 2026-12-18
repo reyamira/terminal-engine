@@ -17,16 +17,20 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "scripts/license-inventory.json"
 
 
-def inventory():
+def packages_for(directory):
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--offline", "--locked", "--all-features",
-         "--format-version", "1"], cwd=ROOT, text=True))
+         "--format-version", "1"], cwd=directory, text=True))
     packages = {(p["name"], p["version"], p.get("source")): p
                 for p in metadata["packages"]}
-    locked = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
+    locked = tomllib.loads((directory / "Cargo.lock").read_text())["package"]
     rows = []
     for entry in locked:
         key = (entry["name"], entry["version"], entry.get("source"))
+        # Standalone test tools are local inputs, not third-party dependencies.
+        if directory != ROOT and key[2] is None:
+            packages.pop(key)
+            continue
         package = packages.pop(key, None)
         if package is None:
             raise ValueError(f"Locked package absent from all-feature metadata: {key}")
@@ -41,6 +45,22 @@ def inventory():
         rows.append([*key, entry.get("checksum"), package["license"]])
     if packages:
         raise ValueError("Metadata contains packages absent from Cargo.lock")
+    return rows
+
+
+def inventory(distribution=False):
+    rows = packages_for(ROOT)
+    if distribution:
+        sys.dont_write_bytecode = True
+        from release_versions import CONSUMERS
+
+        seen = {tuple(row[:3]): row for row in rows}
+        for path in CONSUMERS:
+            for row in packages_for(ROOT / path):
+                key = tuple(row[:3])
+                if seen.setdefault(key, row) != row:
+                    raise ValueError(f"Conflicting checksum or license for {key} in {path}")
+        rows = list(seen.values())
     # These sources are outside Cargo's registry licensing metadata.
     paths = set(ROOT.glob("LICENSE*"))
     for directory in ("crates", "resources/ghostty"):
@@ -66,9 +86,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", action="store_true",
                         help="emit current inventory instead of comparing it")
+    parser.add_argument("--distribution", action="store_true",
+                        help="include independently locked consumers in --inventory")
     args = parser.parse_args()
+    if args.distribution and not args.inventory:
+        parser.error("--distribution requires --inventory; the reviewed baseline covers the root workspace")
     try:
-        current = inventory()
+        current = inventory(args.distribution)
         if args.inventory:
             print(json.dumps(current, indent=2))
         elif current != json.loads(BASELINE.read_text()):

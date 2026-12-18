@@ -152,6 +152,16 @@ pub struct SessionOptions {
     pub image_shared_memory_access: bool,
 }
 
+#[cfg(feature = "recording")]
+impl SessionOptions {
+    /// Replay cannot inherit live-session grants to host image resources.
+    pub(crate) fn restrict_replay_host_resources(&mut self) {
+        self.image_file_access = false;
+        self.image_temp_file_access = false;
+        self.image_shared_memory_access = false;
+    }
+}
+
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {

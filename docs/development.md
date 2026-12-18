@@ -114,6 +114,66 @@ scripts/iroh-lab/transfer-bench.sh "${CARGO_TARGET_DIR:-scripts/iroh-lab/target}
 This requires unprivileged user and network namespaces, `ip`, `tc`, `ethtool`
 and `ping`. The experiment changes only the isolated loopback interface.
 
+## Rust API review and release checks
+
+Compare published Rust APIs with a registry release, not a Git revision:
+
+```sh
+python3 scripts/check-api.py 0.9.0
+```
+
+The gate requires nightly Rust, `cargo-public-api` and `cargo-semver-checks`.
+It checks every published workspace library with full API features, default
+features, and no default features. Each baseline consumer selects one crate.
+This prevents feature unification from hiding a removed default or optional API.
+Native linking and binding-generator features do not add Rust APIs and stay excluded.
+The full VT surface includes its optional allocator, PNG, logging and tracing APIs.
+The allocator feature needs Rust 1.100 or newer, even though other APIs support 1.96.
+
+For a focused change, select one crate and one feature set:
+
+```sh
+python3 scripts/check-api.py 0.9.0 --package terminal-engine --feature-set minimal
+python3 scripts/check-api-test.py
+```
+
+Do not use a focused result as evidence for the full release gate.
+The default report directory is `target/graphics/api-diff/0.9.0/`.
+`CARGO_TARGET_DIR` changes its parent. Default and minimal reports have separate subdirectories.
+Review `.txt` API diffs, `.surface.json` enum and foreign-type inventories,
+`.features.json` manifests, and `.status.json` results.
+`tools.json` records tool versions. `workspace.json` records published and unpublished package boundaries.
+Published baseline JSON stays cached; candidate JSON is always rebuilt.
+The isolated release-profile rustdoc build sets `DOCS_RS` only to skip native linking.
+It provides no runtime, native ABI, GPU, wire-format or generated-binding proof.
+
+The maintained semver checker applies the candidate's version-aware release policy.
+Same-version and patch checks remain strict. A `1.x` minor release cannot remove existing APIs.
+A `0.x` minor bump or a major bump permits breaking changes.
+For those releases, a separate compatible-release diagnostic still runs and saves `.compatible.txt`.
+Its nonzero status can mean a lint or a tool error; it is not a machine-readable break classification.
+The version-aware check remains the authoritative gate and fails on tool errors.
+Removed Cargo features and default feature edges fail unless the version permits breaking changes.
+Review new defaults, dependency requirements and MSRV changes in the manifest reports.
+For `1.x`, preserve existing constructors, struct literals, exhaustive matches,
+trait implementations, auto traits, feature availability and public dependency types.
+Closed enums and public fields constrain future additions.
+An optional feature does not make its published Rust API experimental.
+
+Unpublished UniFFI bindings have no registry Rust baseline.
+Node and browser crates use separate workspaces and remain outside this Rust release gate.
+Their generated interfaces need separate consumer checks.
+Standalone Iroh labs also remain experimental and outside the published API contract.
+Existing optional APIs in published crates remain checked, including directory and native rendering APIs.
+
+Review behavior as well as signatures. Keep session and view mutation on their owner thread.
+Wake callbacks must return promptly. Retain leases, guards and backing buffers for their documented lifetime.
+Use typed error categories, not display text, for decisions.
+Cancellation stops future work; it cannot retract submitted input.
+A timeout does not prove cancellation, delivery or process completion.
+Dependency type changes can break callers even when local function names stay unchanged.
+The foreign-type inventory includes explicit impl headers and generic bounds, but macro expansion can still hide coupling.
+
 ## Related guidance
 
 See [diagnostics and errors](diagnostics.md), [compatibility and stability](compatibility.md), and the [capability index](../README.md).

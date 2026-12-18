@@ -1,4 +1,5 @@
 import { readFile, mkdir, copyFile, writeFile, readdir, cp, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -58,6 +59,15 @@ await rm(nativeDir, { recursive: true, force: true });
 await mkdir(nativeDir, { recursive: true });
 await copyFile(artifact, join(nativeDir, 'terminal-engine.node'));
 await copyFile(artifact, join(here, 'terminal-engine.' + target + '.node'));
+const hostTarget = [process.platform, process.arch, process.platform === 'linux'
+  ? (process.report.getReport().header.glibcVersionRuntime ? 'gnu' : 'musl') : undefined].filter(Boolean).join('-');
+if (target === hostTarget) {
+  const native = createRequire(import.meta.url)(join(here, 'terminal-engine.' + target + '.node'));
+  const info = typeof native.nativeBuildInfo === 'function' ? JSON.parse(native.nativeBuildInfo()) : null;
+  if (info?.engine_version !== pkg.version || JSON.stringify(info.features) !== JSON.stringify(['local'])) {
+    throw new Error('Native build version or features do not match the Node package; build without --reuse');
+  }
+}
 for (const license of ['LICENSE-APACHE', 'LICENSE-MIT']) {
   await copyFile(join(root, license), join(here, license));
   await copyFile(join(root, license), join(nativeDir, license));

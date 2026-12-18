@@ -398,3 +398,96 @@ fn native_initial_state_preserves_pending_vt_parser_only_with_host_trust() {
         .unwrap();
     assert_eq!(portable.session.read("screen", "plain").unwrap(), "mred");
 }
+
+#[test]
+fn imported_replay_cannot_load_host_images_with_live_session_grants() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::Write;
+
+    let media: &[char] = if cfg!(target_os = "linux") {
+        &['f', 't', 's']
+    } else {
+        &['f']
+    };
+    for medium in media {
+        // Linux POSIX shared-memory names map to private files in /dev/shm.
+        // Both fixtures contain only this test's three-byte RGB pixel.
+        let mut file = if *medium == 's' {
+            tempfile::Builder::new()
+                .prefix("terminal-engine-test-")
+                .tempfile_in("/dev/shm")
+                .unwrap()
+        } else {
+            tempfile::Builder::new()
+                .prefix("tty-graphics-protocol-")
+                .tempfile()
+                .unwrap()
+        };
+        file.write_all(&[12, 34, 56]).unwrap();
+        let name = if *medium == 's' {
+            format!("/{}", file.path().file_name().unwrap().to_str().unwrap())
+        } else {
+            file.path().to_str().unwrap().to_owned()
+        };
+        let path = STANDARD.encode(name);
+        let sequence = format!("\x1b_Ga=t,f=24,s=1,v=1,i=17,t={medium},S=3;{path}\x1b\\");
+        let live_options = SessionOptions {
+            image_file_access: true,
+            image_temp_file_access: true,
+            image_shared_memory_access: true,
+            ..options()
+        };
+        // Prove each native transport reads the fixture before testing denial.
+        let mut live = Session::replay(live_options.clone()).unwrap();
+        live.feed(sequence.as_bytes()).unwrap();
+        assert_eq!(
+            live.with_image(17, |image| image.pixels.to_vec())
+                .unwrap_or_else(|error| panic!("medium {medium}: {error}")),
+            [12, 34, 56]
+        );
+        // Native temporary-file and shared-memory transfers can unlink their
+        // resources. Restore only our fixture before testing restricted replay.
+        std::fs::write(file.path(), [12, 34, 56]).unwrap();
+        let snapshot = Session::replay(options()).unwrap().snapshot().unwrap();
+        let recording = Recording {
+            initial_size: size(),
+            initial_ansi: sequence.clone(),
+            events: vec![
+                RecordedEvent {
+                    at: Duration::ZERO,
+                    kind: Event::Started,
+                },
+                RecordedEvent {
+                    at: Duration::ZERO,
+                    kind: Event::Output {
+                        bytes: sequence.into_bytes(),
+                    },
+                },
+                RecordedEvent {
+                    at: Duration::ZERO,
+                    kind: Event::Stopped,
+                },
+            ],
+            native_initial: Some(NativeState {
+                snapshot,
+                continuation: None,
+            }),
+            retention_stop: None,
+        };
+        for trust_native in [false, true] {
+            let replay = recording
+                .replay_with_native_trust(
+                    Duration::MAX,
+                    live_options.clone(),
+                    trust_native,
+                    Limits::default(),
+                )
+                .unwrap();
+            assert!(
+                replay.session.with_image(17, |_| ()).is_err(),
+                "medium {medium}, native trust {trust_native}"
+            );
+            assert_eq!(std::fs::read(file.path()).unwrap(), [12, 34, 56]);
+        }
+    }
+}
