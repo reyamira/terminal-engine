@@ -98,13 +98,7 @@ fn portable_roundtrip_combines_history_timeline_dimensions_and_binary_output() {
         .replay(Duration::MAX, options(), Limits::default())
         .unwrap();
     assert_eq!(replay.session.mode(), SessionMode::Replay);
-    assert!(
-        replay
-            .session
-            .read("screen", "plain")
-            .unwrap()
-            .contains("hello")
-    );
+    assert!(replay.session.screen_text().unwrap().contains("hello"));
     assert_eq!(replay.session.frame().unwrap().columns, 24);
     assert_eq!(replay.session.frame().unwrap().rows, 4);
 }
@@ -219,7 +213,7 @@ fn input_and_native_grants_are_independent_and_input_never_reaches_playback() {
     let portable = recording
         .replay(Duration::MAX, options(), Limits::default())
         .unwrap();
-    assert_eq!(portable.session.read("screen", "plain").unwrap(), "visible");
+    assert_eq!(portable.session.screen_text().unwrap(), "visible");
     assert!(
         recording
             .replay_with_native_trust(Duration::MAX, options(), true, Limits::default())
@@ -392,11 +386,11 @@ fn native_initial_state_preserves_pending_vt_parser_only_with_host_trust() {
     let native = recording
         .replay_with_native_trust(Duration::MAX, options(), true, Limits::default())
         .unwrap();
-    assert_eq!(native.session.read("screen", "plain").unwrap(), "red");
+    assert_eq!(native.session.screen_text().unwrap(), "red");
     let portable = recording
         .replay(Duration::MAX, options(), Limits::default())
         .unwrap();
-    assert_eq!(portable.session.read("screen", "plain").unwrap(), "mred");
+    assert_eq!(portable.session.screen_text().unwrap(), "mred");
 }
 
 #[test]

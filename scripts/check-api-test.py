@@ -208,14 +208,14 @@ class ForeignTypes(unittest.TestCase):
         foreign = {"resolved_path": {"id": 90}}
         doc = {
             "index": {
-                "1": item("struct", {"generics": {"bound": foreign}}),
+                "1": item("struct", {"kind": "unit", "generics": {"bound": foreign}}),
                 "2": item("impl", {"blanket_impl": None, "is_synthetic": False,
                                     "trait": {"id": 91}, "for": {"id": 1}}, "default"),
                 "3": item("impl", {"blanket_impl": {"generic": "T"}, "is_synthetic": False,
                                     "trait": {"id": 92}}, "default"),
                 # Unreachable enums must not crash inventory generation.
                 "4": item("enum", {}),
-                "5": {**item("enum", {}), "attrs": ["non_exhaustive"]},
+                "5": {**item("enum", {"variants": []}), "attrs": ["non_exhaustive"]},
             },
             "paths": {
                 "1": {"crate_id": 0, "path": ["local", "Public"]},
@@ -232,6 +232,101 @@ class ForeignTypes(unittest.TestCase):
             result = api_surface.surface(path)
         self.assertEqual(result["external_types"], {"foreign": ["foreign::Bound", "foreign::Trait"]})
         self.assertEqual(result["enums"], {"local::Open": "open"})
+
+
+class ConstructionContracts(unittest.TestCase):
+    @staticmethod
+    def item(name, kind, data, *, attrs=(), visibility="public"):
+        return {"name": name, "crate_id": 0, "visibility": visibility,
+                "attrs": list(attrs), "inner": {kind: data}}
+
+    @staticmethod
+    def inventory(index, paths):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "public.json"
+            path.write_text(json.dumps({
+                "index": index, "paths": paths, "external_crates": {},
+            }))
+            return api_surface.surface(path)
+
+    def test_struct_literals_respect_shape_privacy_and_non_exhaustive(self):
+        index = {
+            "20": self.item("value", "struct_field", "u8"),
+            "21": self.item("secret", "struct_field", "u8", visibility="default"),
+        }
+        cases = [
+            ("Named", {"plain": {"fields": [20], "has_stripped_fields": False}},
+             (), True, ["value"], False),
+            ("OpenNamed", {"plain": {"fields": [20], "has_stripped_fields": False}},
+             ("non_exhaustive",), False, ["value"], False),
+            ("Stripped", {"plain": {"fields": [20], "has_stripped_fields": True}},
+             (), False, ["value"], True),
+            ("Private", {"plain": {"fields": [20, 21], "has_stripped_fields": False}},
+             (), False, ["value"], True),
+            ("Tuple", {"tuple": [20]}, (), True, ["0"], False),
+            ("OpenTuple", {"tuple": [20]}, ("non_exhaustive",), False, ["0"], False),
+            ("PrivateTuple", {"tuple": [20, None]}, (), False, ["0"], True),
+            ("Unit", "unit", (), True, [], False),
+            ("OpenUnit", "unit", ("non_exhaustive",), False, [], False),
+            ("Empty", {"plain": {"fields": [], "has_stripped_fields": False}},
+             (), True, [], False),
+        ]
+        paths = {}
+        expected = {}
+        for identifier, (name, shape, attrs, constructible, fields, private) in enumerate(cases):
+            index[str(identifier)] = self.item(name, "struct", {"kind": shape}, attrs=attrs)
+            paths[str(identifier)] = {"crate_id": 0, "path": ["local", name]}
+            expected[f"local::{name}"] = {
+                "kind": shape if isinstance(shape, str) else next(iter(shape)),
+                "extensibility": "open" if attrs else "closed",
+                "constructible": constructible,
+                "public_fields": fields,
+                "has_private_fields": private,
+            }
+        # Public definitions without a reachable rustdoc path are not consumer APIs.
+        index["30"] = self.item("Unreachable", "struct", {"kind": "unit"})
+        self.assertEqual(self.inventory(index, paths)["structs"], expected)
+
+    def test_variant_extensibility_is_independent_of_parent_enum(self):
+        index = {
+            "1": self.item("Open", "enum", {"variants": [3, 4]}, attrs=("non_exhaustive",)),
+            "2": self.item("Closed", "enum", {"variants": [5, 6, 7, 8]}),
+            "3": self.item("Unit", "variant", {"kind": "plain"}, visibility="default"),
+            "4": self.item("Tuple", "variant", {"kind": {"tuple": [20]}},
+                           visibility="default"),
+            "5": self.item("OpenUnit", "variant", {"kind": "plain"},
+                           attrs=("non_exhaustive",), visibility="default"),
+            "6": self.item("OpenTuple", "variant", {"kind": {"tuple": [20]}},
+                           attrs=("non_exhaustive",), visibility="default"),
+            "7": self.item("Named", "variant",
+                           {"kind": {"struct": {"fields": [21], "has_stripped_fields": False}}},
+                           visibility="default"),
+            "8": self.item("OpenNamed", "variant",
+                           {"kind": {"struct": {"fields": [21], "has_stripped_fields": False}}},
+                           attrs=("non_exhaustive",), visibility="default"),
+            "20": self.item("0", "struct_field", "u8", visibility="default"),
+            "21": self.item("value", "struct_field", "u8", visibility="default"),
+        }
+        paths = {
+            "1": {"crate_id": 0, "path": ["local", "Open"]},
+            "2": {"crate_id": 0, "path": ["local", "Closed"]},
+        }
+        result = self.inventory(index, paths)
+        self.assertEqual(result["enums"], {"local::Open": "open", "local::Closed": "closed"})
+        expected = {
+            "local::Open::Unit": ("unit", "closed", True, []),
+            "local::Open::Tuple": ("tuple", "closed", True, ["0"]),
+            "local::Closed::OpenUnit": ("unit", "open", False, []),
+            "local::Closed::OpenTuple": ("tuple", "open", False, ["0"]),
+            "local::Closed::Named": ("struct", "closed", True, ["value"]),
+            "local::Closed::OpenNamed": ("struct", "open", False, ["value"]),
+        }
+        self.assertEqual(result["variants"], {
+            name: {"kind": kind, "extensibility": extensibility,
+                   "constructible": constructible, "public_fields": fields,
+                   "has_private_fields": False}
+            for name, (kind, extensibility, constructible, fields) in expected.items()
+        })
 
 
 if __name__ == "__main__":

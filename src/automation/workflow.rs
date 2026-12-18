@@ -28,6 +28,7 @@ pub const DEFAULT_MAX_INPUT_BYTES_PER_POLL: usize = 64 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct WorkflowSpec {
     pub steps: Vec<WorkflowStep>,
     pub timeout: Duration,
@@ -59,6 +60,7 @@ fn default_max_output_bytes() -> usize {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct WorkflowStep {
     pub id: String,
     pub session: SessionId,
@@ -69,6 +71,18 @@ pub struct WorkflowStep {
     #[serde(default)]
     pub when: Option<BranchDependency>,
     pub action: WorkflowAction,
+}
+
+impl WorkflowStep {
+    pub fn new(id: impl Into<String>, session: SessionId, action: WorkflowAction) -> Self {
+        Self {
+            id: id.into(),
+            session,
+            dependencies: Vec::new(),
+            when: None,
+            action,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,27 +98,32 @@ pub struct BranchDependency {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum WorkflowAction {
+    #[non_exhaustive]
     Wait {
         condition: Condition,
     },
     /// Count distinct subscription deliveries, retaining only the last observation.
     /// A delivery can cover several retained transitions; this is not a journal drain.
+    #[non_exhaustive]
     Subscribe {
         condition: Condition,
         matches: usize,
     },
     /// Test once when dependencies complete. A pending or unknown condition is false.
+    #[non_exhaustive]
     Branch {
         condition: Condition,
     },
     /// Submit literal bytes once, atomically within the poll byte budget.
     /// A guard detects stale state; it does not authorize input.
+    #[non_exhaustive]
     Input {
         bytes: Vec<u8>,
         guard: RevisionGuard,
     },
     /// Use a successful same-session observation as the input revision guard.
     /// This observation step is also an implicit dependency.
+    #[non_exhaustive]
     InputFrom {
         bytes: Vec<u8>,
         step: String,
@@ -112,9 +131,35 @@ pub enum WorkflowAction {
     Capture,
 }
 
+impl WorkflowAction {
+    pub fn wait(condition: Condition) -> Self {
+        Self::Wait { condition }
+    }
+
+    pub fn subscribe(condition: Condition, matches: usize) -> Self {
+        Self::Subscribe { condition, matches }
+    }
+
+    pub fn branch(condition: Condition) -> Self {
+        Self::Branch { condition }
+    }
+
+    pub fn input(bytes: Vec<u8>, guard: RevisionGuard) -> Self {
+        Self::Input { bytes, guard }
+    }
+
+    pub fn input_from(bytes: Vec<u8>, step: impl Into<String>) -> Self {
+        Self::InputFrom {
+            bytes,
+            step: step.into(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum WorkflowStatus {
     Succeeded,
     Failed,
@@ -125,6 +170,7 @@ pub enum WorkflowStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum WorkflowStepStatus {
     Pending,
     Running,
@@ -138,6 +184,7 @@ pub enum WorkflowStepStatus {
 /// Serializable evidence from applied state. Text remains untrusted data.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WorkflowObservation {
     pub revisions: RevisionGuard,
     pub visible_text: String,
@@ -147,17 +194,18 @@ pub struct WorkflowObservation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum WorkflowValue {
-    Observation {
-        observation: WorkflowObservation,
-    },
+    #[non_exhaustive]
+    Observation { observation: WorkflowObservation },
+    #[non_exhaustive]
     Subscription {
         matches: usize,
         observation: WorkflowObservation,
     },
-    Branch {
-        matched: bool,
-    },
+    #[non_exhaustive]
+    Branch { matched: bool },
+    #[non_exhaustive]
     Input {
         bytes: usize,
         receipt: Option<InputReceipt>,
@@ -166,6 +214,7 @@ pub enum WorkflowValue {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WorkflowStepResult {
     pub id: String,
     pub session: SessionId,
@@ -179,6 +228,7 @@ pub struct WorkflowStepResult {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WorkflowOutput {
     pub status: WorkflowStatus,
     /// Results retain specification order, not completion order.

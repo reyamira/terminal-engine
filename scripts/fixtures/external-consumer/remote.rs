@@ -53,7 +53,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         terminal
             .replica()
             .session()?
-            .read("screen", "plain")?
+            .screen_text()?
             .contains("got:remote")
     );
     let page = terminal.history(None, 1).await?;

@@ -11,10 +11,10 @@ mod tests;
 pub use crate::render_core::{
     Appearance, CellColor, CursorRenderState, CursorShape, EmojiPresentation, FrameCaptureOptions,
     ImeAttribute, ImeComposition, ImeRect, ImeStyle, ImeUnderline, RenderOptions, RenderableFrame,
-    ShapingBoundary, SynchronizedOutputState, Typography, background::*,
+    ShapingBoundary, Source, SynchronizedOutputState, Typography, background::*,
 };
 use crate::render_core::{
-    Rectangle, Scene, SharedText, Source, TextResources, appearance::blend_pixel, rgb,
+    Rectangle, Scene, SharedText, TextResources, appearance::blend_pixel, rgb,
 };
 use crate::{Error, ErrorKind, Frame, Result, Session, View};
 use std::{cell::RefCell, path::Path, rc::Rc};

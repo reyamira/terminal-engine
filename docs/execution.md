@@ -50,6 +50,12 @@ server.shutdown().await;
 # }
 ```
 
+Create `Operation` and `Command` with their constructors.
+Create `Policy`, `Limits`, and `Grant` with `Default`, then change their public fields.
+These extensible types do not permit external struct literals.
+Execution statuses and outcomes can gain variants.
+Use a fallback when matching them and `..` when matching outcome fields.
+
 ## Submission and supervision
 
 `Command` contains an operation name, allowlisted parameters, a UUID, and a sequence number.
@@ -83,6 +89,7 @@ Only one listener can serve a supervisor at a time.
 `Coordinator::new(parallel_hosts)` accepts between one and 32 concurrent hosts.
 `run` takes existing authenticated `Client` connections, one `HostPlan` per peer, one absolute Tokio deadline, and a cancellation token.
 Each plan contains explicit commands with caller-assigned UUIDs and strictly increasing sequences.
+Build each plan with `HostPlan::new(client, commands)`.
 Groups permit at most 64 hosts and 256 commands.
 Validation rejects duplicate peers, duplicate task UUIDs within a host, and unordered sequences before submission.
 Coordinate other producers and concurrent groups separately; the coordinator does not reserve remote sequences.

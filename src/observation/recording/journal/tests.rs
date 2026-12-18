@@ -166,7 +166,7 @@ fn journal_roundtrip_preserves_continuation_origins_pointer_privacy_and_shared_r
                 &second.shared_recording()
             ));
             first.seek(first.duration()).unwrap();
-            assert_eq!(first.session().read("screen", "plain").unwrap(), "RED");
+            assert_eq!(first.session().screen_text().unwrap(), "RED");
             assert_eq!(first.session().info().columns, 12);
             assert_eq!(first.exit_code(), Some(7));
             assert_eq!(first.session().mode(), SessionMode::Replay);
@@ -178,7 +178,7 @@ fn journal_roundtrip_preserves_continuation_origins_pointer_privacy_and_shared_r
             second.seek(Duration::ZERO).unwrap();
             assert_eq!(second.session().info().columns, 20);
             assert_eq!(second.exit_code(), None);
-            assert_eq!(second.session().read("screen", "plain").unwrap(), "");
+            assert_eq!(second.session().screen_text().unwrap(), "");
         }
     }
 }
@@ -219,7 +219,7 @@ fn incomplete_tail_recovers_only_complete_events_and_reader_bounds_precede_alloc
         assert_eq!(recovered.valid_bytes, start as u64);
         let mut playback = Playback::new(recovered.recording, options()).unwrap();
         playback.seek(playback.duration()).unwrap();
-        assert_eq!(playback.session().read("screen", "plain").unwrap(), "A");
+        assert_eq!(playback.session().screen_text().unwrap(), "A");
     }
     assert_eq!(read(&bytes[..end]).status, RecoveryStatus::Open);
     let mut malicious = bytes[..boundaries[0].1].to_vec();
@@ -314,10 +314,7 @@ fn failed_incremental_write_keeps_prefix_and_never_retries_accepted_input() {
         );
         let mut playback = Playback::new(recovered.recording, options()).unwrap();
         playback.seek(playback.duration()).unwrap();
-        assert_eq!(
-            playback.session().read("screen", "plain").unwrap(),
-            "prefix"
-        );
+        assert_eq!(playback.session().screen_text().unwrap(), "prefix");
         let restarted = Buffer::default();
         playback
             .session_mut()
@@ -330,7 +327,7 @@ fn failed_incremental_write_keeps_prefix_and_never_retries_accepted_input() {
         let mut playback = Playback::new(recovered.recording, options()).unwrap();
         playback.seek(playback.duration()).unwrap();
         assert_eq!(
-            playback.session().read("screen", "plain").unwrap(),
+            playback.session().screen_text().unwrap(),
             "prefix restarted"
         );
     }
@@ -350,10 +347,7 @@ fn journal_started_after_exit_retains_the_existing_terminal_and_exit_status() {
     let mut playback = Playback::new(recovered.recording, options()).unwrap();
     playback.seek(playback.duration()).unwrap();
     assert_eq!(playback.exit_code(), Some(9));
-    assert_eq!(
-        playback.session().read("screen", "plain").unwrap(),
-        "finished"
-    );
+    assert_eq!(playback.session().screen_text().unwrap(), "finished");
 }
 
 #[cfg(unix)]
@@ -405,7 +399,7 @@ fn durable_pending_byte_retention_stops_without_writing_a_partial_frame() {
     assert_eq!(recovered.status, RecoveryStatus::Open);
     assert_eq!(recovered.recording.events().len(), 2);
     let playback = Playback::new(recovered.recording, options()).unwrap();
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "");
+    assert_eq!(playback.session().screen_text().unwrap(), "");
 }
 
 #[cfg(unix)]
@@ -478,7 +472,7 @@ fn durability_policies_preserve_flush_stop_and_torn_tail_recovery() {
         assert_eq!(opened.status, RecoveryStatus::Open);
         let mut playback = Playback::new(opened.recording, options()).unwrap();
         playback.seek(playback.duration()).unwrap();
-        assert_eq!(playback.session().read("screen", "plain").unwrap(), "AB");
+        assert_eq!(playback.session().screen_text().unwrap(), "AB");
         source.feed(b"C").unwrap();
         source.stop_stream().unwrap();
         handle.check().unwrap();
@@ -488,7 +482,7 @@ fn durability_policies_preserve_flush_stop_and_torn_tail_recovery() {
         assert_eq!(recovered.status, RecoveryStatus::IncompleteTail);
         let mut playback = Playback::new(recovered.recording, options()).unwrap();
         playback.seek(playback.duration()).unwrap();
-        assert_eq!(playback.session().read("screen", "plain").unwrap(), "ABC");
+        assert_eq!(playback.session().screen_text().unwrap(), "ABC");
     }
 }
 
@@ -585,7 +579,7 @@ fn disk_exhaustion_recovers_complete_prefix_and_restarts_in_a_new_journal() {
         assert!(
             playback
                 .session()
-                .read("screen", "plain")
+                .screen_text()
                 .unwrap()
                 .ends_with("restarted")
         );

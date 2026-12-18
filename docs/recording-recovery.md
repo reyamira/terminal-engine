@@ -69,6 +69,7 @@ metadata is opaque and limited to 16 KiB. Do not store credentials or permission
 Enable `recording` to capture a session from its current state.
 `start_recording` keeps the timeline and seek checkpoints in memory without a limit.
 Use `start_recording_with_limits` to bound retained heap capacity and event count.
+Construct `RetentionLimits` with `RetentionLimits::new(max_events, max_heap_bytes)`; both bounds remain explicit.
 The budget does not cap temporary snapshot memory or process RSS.
 If the initial snapshot cannot fit, capture fails to start.
 After an automatic stop, `recording_status()` returns `Some(status)` with the
@@ -81,7 +82,7 @@ use terminal_engine::{recording::{Playback, Options, RetentionLimits}, Session, 
 let mut session = Session::replay(SessionOptions::default())?;
 session.start_recording_with_limits(
     Options::default(),
-    RetentionLimits { max_events: 100_000, max_heap_bytes: 64 * 1024 * 1024 },
+    RetentionLimits::new(100_000, 64 * 1024 * 1024),
 )?;
 session.feed(b"first line\r\n")?;
 session.resize(100, 30, 8, 16)?;

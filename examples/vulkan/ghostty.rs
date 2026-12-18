@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use terminal_engine::{
-    EglDevice, GpuDmabufLease, GpuDmabufPool, GpuPendingDmabuf, GpuRenderer, Session,
+    EglDevice, GpuDmabufLease, GpuDmabufPool, GpuPendingDmabuf, NativeGpuRenderer, Session,
     SessionOptions, wgpu_renderer::Readback,
 };
 
@@ -75,7 +75,7 @@ fn main() -> Result<()> {
     let (device, queue) = pollster::block_on(vulkan::device(Path::new(&node)))?;
     let mut owner = EglDevice::new(&node)?;
     // Both producer and Vulkan consumer selected the same exact Linux DRM device.
-    let mut gpu = unsafe { GpuRenderer::from_egl("monospace", 14.0, owner.handles())? };
+    let mut gpu = unsafe { NativeGpuRenderer::from_egl("monospace", 14.0, owner.handles())? };
     println!("producer_graphics={}", gpu.graphics_info()?);
     let metrics = gpu.metrics();
     let mut session = Session::replay({

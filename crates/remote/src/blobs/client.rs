@@ -108,7 +108,9 @@ impl Client {
         match network::receive::<Response>(&mut wire).await? {
             Response::Ok => {}
             Response::Failure(message) => return Err(Error::Remote(message)),
+            Response::Uncertain(message) => return Err(Error::Uncertain(message)),
             Response::EngineFailure(failure) => return Err(failure.into_error()),
+            Response::RemoteFailure(failure) => return Err(failure.into_error()),
             _ => return Err(invalid("expected blob acknowledgement")),
         }
         let hashes = transfer.hashes();

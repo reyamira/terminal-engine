@@ -22,12 +22,7 @@ fn unchanged_geometry_preserves_synchronized_output() {
     assert!(!session.terminal.mode(Mode::SYNC_OUTPUT).unwrap());
     assert_eq!(session.terminal.width_px().unwrap(), 220);
     assert_eq!(session.terminal.height_px().unwrap(), 63);
-    assert!(
-        session
-            .read("screen", "plain")
-            .unwrap()
-            .contains("retained")
-    );
+    assert!(session.screen_text().unwrap().contains("retained"));
 }
 
 #[test]
@@ -49,7 +44,7 @@ fn prompt_redraw_capability_keeps_width_resize_from_reflowing_stale_prompts() {
             .feed(b"prompt-width=123456\r\n> \x1b]133;B\x07echo")
             .unwrap();
         session.resize(10, 6, 10, 20).unwrap();
-        let text = session.read("screen", "plain").unwrap();
+        let text = session.screen_text().unwrap();
         assert!(text.contains("output"), "{text:?}");
         if redraw {
             assert!(
@@ -320,7 +315,7 @@ fn owned_resize_answers_queued_queries_at_the_old_geometry() {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap();
     }
-    let text = session.read("screen", "plain").unwrap();
+    let text = session.screen_text().unwrap();
     assert!(text.contains("old-size-ok"), "{text:?}");
     assert!(text.contains("new-size-ok"), "{text:?}");
 }

@@ -288,8 +288,10 @@ async fn kitty_expansion_over_the_encoded_limit_admits_no_prefix() {
         expanded.unshifted_codepoint = Some('x');
         expanded.text = "x".repeat(MAX_INPUT);
         let id = Uuid::new_v4();
-        assert!(matches!(client.key(id, expanded).await,
-            Err(Error::Remote(message)) if message.contains("encoded key exceeds MAX_INPUT")));
+        assert!(matches!(
+            client.key(id, expanded).await,
+            Err(Error::Invalid(_))
+        ));
         assert!(matches!(
             client.call(Request::Receipt { id }).await.unwrap(),
             Response::Input(InputStatus::Unknown)

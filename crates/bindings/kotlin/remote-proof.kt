@@ -21,7 +21,7 @@ object RemoteProof {
                         try {
                             observer.semanticSnapshot()
                             error("observer bypassed history permission")
-                        } catch (_: RemoteException.Failed) {
+                        } catch (_: RemoteException.Denied) {
                             // The host rejects history access for this authenticated observer.
                         }
                         client.subscribeSemantic(null).use { subscription ->

@@ -61,6 +61,7 @@ pub(super) async fn serve(
                     let session = ConnectionState {
                         id, peer, grant: &grant, service: &service,
                         engine_errors: std::sync::atomic::AtomicBool::new(false),
+                        remote_errors: std::sync::atomic::AtomicBool::new(false),
                         #[cfg(feature = "blobs")]
                         attachment: tokio::sync::RwLock::new(()),
                         #[cfg(feature = "blobs")]
@@ -179,6 +180,12 @@ impl ConnectionState<'_> {
                     result
                         .as_ref()
                         .is_ok_and(|protocol| protocol.capabilities.supports("engine_errors")),
+                    std::sync::atomic::Ordering::Release,
+                );
+                self.remote_errors.store(
+                    result
+                        .as_ref()
+                        .is_ok_and(|protocol| protocol.capabilities.supports("remote_errors")),
                     std::sync::atomic::Ordering::Release,
                 );
                 result?;

@@ -1,7 +1,7 @@
 use super::{Args, Deadline, Result, colored, resources, session, update};
 use std::sync::mpsc;
 use terminal_engine::{
-    EglDevice, GpuRenderer as EglRenderer, SelectionInput,
+    EglDevice, NativeGpuRenderer as EglRenderer, SelectionInput,
     dmabuf::vulkan,
     rendering::{Backend, GpuBackend, RenderOptions as PolicyOptions, RenderPolicy, Renderer},
     wgpu_renderer::{GpuResources, RenderOptions, wgpu},

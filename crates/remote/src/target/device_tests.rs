@@ -55,8 +55,8 @@ async fn precancelled_waits_preserve_replica_and_acknowledged_lease() {
     target.lease = LeaseState::Held;
     let cancel = CancellationToken::new();
     cancel.cancel();
-    assert!(!target.watch_cancellable(&cancel).await.unwrap());
-    assert!(!target.sync_cancellable(&cancel).await.unwrap());
+    assert_eq!(target.watch_cancellable(&cancel).await.unwrap(), None);
+    assert_eq!(target.sync_cancellable(&cancel).await.unwrap(), None);
     assert_eq!(target.lease(), LeaseState::Held);
     assert_eq!(target.replica().cursor(), None);
     // A fresh wait is still possible. Dropping it cannot retain false lease evidence.

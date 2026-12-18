@@ -113,7 +113,10 @@ impl Client {
             Ok(response) => {
                 if matches!(
                     response,
-                    Response::Failure(_) | Response::Uncertain(_) | Response::EngineFailure(_)
+                    Response::Failure(_)
+                        | Response::Uncertain(_)
+                        | Response::EngineFailure(_)
+                        | Response::RemoteFailure(_)
                 ) {
                     exchange.complete();
                     self.record_response(previous, request, &response);
@@ -189,7 +192,10 @@ impl Client {
             Ok(response) => {
                 if matches!(
                     response,
-                    Response::Failure(_) | Response::Uncertain(_) | Response::EngineFailure(_)
+                    Response::Failure(_)
+                        | Response::Uncertain(_)
+                        | Response::EngineFailure(_)
+                        | Response::RemoteFailure(_)
                 ) {
                     if let Some(guard) = &mut exchange {
                         guard.complete();
@@ -234,6 +240,9 @@ impl Client {
                 evidence.writer = WriterEvidence::Unclaimed
             }
             Response::Uncertain(_) => evidence.writer = WriterEvidence::Uncertain,
+            Response::RemoteFailure(failure) if failure.is_uncertain() => {
+                evidence.writer = WriterEvidence::Uncertain;
+            }
             Response::Collaboration(snapshot) => {
                 evidence.writer = if snapshot.writer == Some(snapshot.you) {
                     WriterEvidence::Claimed
@@ -246,8 +255,13 @@ impl Client {
         if matches!(request, Request::Input { .. } | Request::Key { .. }) {
             if let Some(input) = &mut evidence.input {
                 input.state = match response {
+                    Response::RemoteFailure(failure) if failure.is_uncertain() => {
+                        DeliveryState::Uncertain
+                    }
                     Response::Input(crate::InputStatus::Accepted { .. }) => DeliveryState::Accepted,
-                    Response::Failure(_) | Response::EngineFailure(_) => DeliveryState::Rejected,
+                    Response::Failure(_)
+                    | Response::EngineFailure(_)
+                    | Response::RemoteFailure(_) => DeliveryState::Rejected,
                     _ => DeliveryState::Uncertain,
                 };
             }
@@ -277,6 +291,7 @@ pub(super) fn response_result(response: Response) -> Result<Response> {
         Response::Failure(message) => Err(Error::Remote(message)),
         Response::Uncertain(message) => Err(Error::Uncertain(message)),
         Response::EngineFailure(failure) => Err(failure.into_error()),
+        Response::RemoteFailure(failure) => Err(failure.into_error()),
         other => Ok(other),
     }
 }

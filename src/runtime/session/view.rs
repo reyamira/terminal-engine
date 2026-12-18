@@ -1,7 +1,7 @@
 use super::{Session, SessionId, inspection};
 use crate::{
     Result,
-    model::{Frame, ScrollNavigation, SearchResult, SelectionInput},
+    model::{Frame, ReadFormat, ReadScope, ScrollNavigation, SearchResult, SelectionInput},
     vt,
 };
 use libghostty_vt::{screen::Screen, terminal::ScrollViewport};
@@ -308,8 +308,7 @@ impl View {
         Ok(result)
     }
 
-    pub fn read(&self, scope: &str, format: &str) -> Result<String> {
-        let format = inspection::parse_format(format)?;
+    pub fn read(&self, scope: ReadScope, format: ReadFormat) -> Result<String> {
         let replica = self.replica.borrow();
         replica.check()?;
         inspection::read(
@@ -325,6 +324,11 @@ impl View {
                     .map_err(crate::Error::from)
             },
         )
+    }
+
+    /// Read plain text from the active screen, independent of viewport scrolling.
+    pub fn screen_text(&self) -> Result<String> {
+        self.read(ReadScope::Screen, ReadFormat::Plain)
     }
 
     /// Borrow native Kitty pixels from this observer's active screen.

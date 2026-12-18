@@ -124,10 +124,10 @@ fn main() -> terminal_engine::Result<()> {
                 session.feed(block)?;
             }
             feed_samples.push(feed.elapsed());
-            let expected = session.read("screen", "plain")?;
+            let expected = session.screen_text()?;
             let capture = Instant::now();
             for observer in &mut observers {
-                assert_eq!(observer.read("screen", "plain")?, expected);
+                assert_eq!(observer.screen_text()?, expected);
                 black_box(observer.frame()?);
             }
             metrics.duration(&format!("{prefix}_view_capture_us"), capture.elapsed());
@@ -152,7 +152,7 @@ fn main() -> terminal_engine::Result<()> {
             let mut playback = recording::Playback::new(recovered.recording, options.clone())?;
             playback.seek(playback.duration())?;
             recovery_samples.push(recovery.elapsed());
-            assert_eq!(playback.session().read("screen", "plain")?, expected);
+            assert_eq!(playback.session().screen_text()?, expected);
             std::fs::remove_file(path)?;
         }
         metrics.usage(&prefix, before, Usage::read()?, start.elapsed());
@@ -269,10 +269,7 @@ fn journal_comparison(
             assert_eq!(recovered.status, status);
             let mut playback = recording::Playback::new(recovered.recording, options.clone())?;
             playback.seek(playback.duration())?;
-            assert_eq!(
-                playback.session().read("screen", "plain")?,
-                session.read("screen", "plain")?
-            );
+            assert_eq!(playback.session().screen_text()?, session.screen_text()?);
         }
     }
     metrics.print()

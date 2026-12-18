@@ -65,14 +65,14 @@ impl Request {
                 "Workflow timeout_ms must be from 1 through 86400000.",
             ));
         }
-        Ok(WorkflowSpec {
-            steps: self.steps,
-            timeout: Duration::from_millis(self.timeout_ms),
-            max_concurrency: self.max_concurrency,
-            max_steps_per_poll: self.max_steps_per_poll,
-            max_input_bytes_per_poll: self.max_input_bytes_per_poll,
-            max_output_bytes: self.max_output_bytes,
-        })
+        let mut spec = WorkflowSpec::default();
+        spec.steps = self.steps;
+        spec.timeout = Duration::from_millis(self.timeout_ms);
+        spec.max_concurrency = self.max_concurrency;
+        spec.max_steps_per_poll = self.max_steps_per_poll;
+        spec.max_input_bytes_per_poll = self.max_input_bytes_per_poll;
+        spec.max_output_bytes = self.max_output_bytes;
+        Ok(spec)
     }
 }
 

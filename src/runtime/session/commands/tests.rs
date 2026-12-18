@@ -58,7 +58,11 @@ fn output_stops_at_wrap_and_expires_when_pruned() -> Result<()> {
     assert_eq!(session.last_command_output()?.as_deref(), Some("abcdefgh"));
     // Ghostty prunes complete pages. A narrow grid can fit thousands of rows.
     session.feed(&b"\r\nx".repeat(16_384))?;
-    assert!(!session.read("history", "plain")?.contains("abcdefgh"));
+    assert!(
+        !session
+            .read(crate::ReadScope::History, crate::ReadFormat::Plain)?
+            .contains("abcdefgh")
+    );
     assert_eq!(session.last_command_output()?, None);
     assert!(session.search_commands("abcdefgh")?.is_empty());
     assert!(!session.scroll_to_command(command.id)?);
@@ -150,13 +154,13 @@ fn command_and_prompt_navigation_follow_retained_native_anchors() -> Result<()> 
     assert!(session.scroll_to_prompt(first_prompt)?);
     assert!(
         session
-            .read("viewport", "plain")?
+            .read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)?
             .starts_with("first-prompt")
     );
     assert!(session.scroll_to_command(second.id)?);
     assert!(
         session
-            .read("viewport", "plain")?
+            .read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)?
             .starts_with("second-output")
     );
     assert!(session.selection_text()?.is_empty());

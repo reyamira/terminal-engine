@@ -67,7 +67,7 @@ pub(super) fn run() -> Result<()> {
         session.feed(black_box(&bytes))?;
         Ok(bytes.len())
     })?;
-    let expected = session.read("screen", "plain")?;
+    let expected = session.screen_text()?;
     assert!(expected.contains("compile example"));
     for count in [1, 4] {
         let mut observed = Session::replay(options())?;
@@ -84,7 +84,7 @@ pub(super) fn run() -> Result<()> {
             },
         )?;
         for view in &views {
-            assert_eq!(expected, view.read("screen", "plain")?);
+            assert_eq!(expected, view.screen_text()?);
         }
         black_box(&views);
     }
@@ -169,10 +169,7 @@ pub(super) fn run() -> Result<()> {
         Ok(snapshot.len())
     })?;
     let restored = Session::restore(&snapshot, options())?;
-    assert_eq!(
-        session.read("screen", "plain")?,
-        restored.read("screen", "plain")?
-    );
+    assert_eq!(session.screen_text()?, restored.screen_text()?);
 
     #[cfg(feature = "recording")]
     recording(&bytes)?;
@@ -239,10 +236,7 @@ fn checkpoints(session: &Session, snapshot: &[u8]) -> Result<()> {
     let restored = decoded
         .restore(options())
         .map_err(|error| error.to_string())?;
-    assert_eq!(
-        session.read("screen", "plain")?,
-        restored.read("screen", "plain")?
-    );
+    assert_eq!(session.screen_text()?, restored.screen_text()?);
     Ok(())
 }
 

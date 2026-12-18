@@ -61,7 +61,7 @@ fn run_journey(backend: Backend) {
     // This deadline bounds the whole interaction; it does not pace or poll it.
     let deadline = Instant::now() + Duration::from_secs(3);
     wait_until(&mut scheduler, id, deadline, backend, |session| {
-        session.read("screen", "plain").unwrap().contains("Value:")
+        session.screen_text().unwrap().contains("Value:")
     });
     scheduler
         .with_session(id, |session| {
@@ -71,7 +71,7 @@ fn run_journey(backend: Backend) {
         .unwrap();
     wait_until(&mut scheduler, id, deadline, backend, |session| {
         session
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("Updated value: 42\nConfirm (yes/no):")
     });
@@ -89,7 +89,7 @@ fn run_journey(backend: Backend) {
 
     let session = scheduler.session(id).unwrap();
     assert_eq!(session.info().exit_code, Some(0), "{backend:?}");
-    let screen = session.read("screen", "plain").unwrap();
+    let screen = session.screen_text().unwrap();
     assert_eq!(
         screen.trim(),
         "Updated value: 42\nCommitted: 42; size: 8 52",
@@ -117,7 +117,7 @@ fn wait_until(
         assert!(
             Instant::now() < deadline,
             "{backend:?}: terminal did not reach the expected state: {:?}",
-            session.read("screen", "plain").unwrap()
+            session.screen_text().unwrap()
         );
         assert!(
             scheduler.wait(Some(deadline.saturating_duration_since(Instant::now()))),

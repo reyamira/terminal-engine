@@ -30,7 +30,12 @@ pub(crate) enum Request {
     Create(bool, Reply<(u64, Arc<AtomicBool>, Arc<AtomicBool>)>),
     Ownership(u64, bool, Reply<()>),
     Dispatch(u64, native::InteractionEvent, Reply<InteractionResult>),
-    ReadView(u64, String, String, Reply<String>),
+    ReadView(
+        u64,
+        terminal_engine::ReadScope,
+        terminal_engine::ReadFormat,
+        Reply<String>,
+    ),
     ViewRevision(u64, Reply<u64>),
 }
 struct Target {
@@ -249,7 +254,7 @@ impl State {
                         .get(&key)
                         .and_then(|target| target.view.as_ref())
                         .ok_or(BindingError::Closed)
-                        .and_then(|view| view.read(&scope, &format).map_err(crate::engine)),
+                        .and_then(|view| view.read(scope, format).map_err(crate::engine)),
                 );
             }
             Request::ViewRevision(key, reply) => {

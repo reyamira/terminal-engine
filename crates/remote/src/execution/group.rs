@@ -4,32 +4,38 @@ use tokio_util::sync::CancellationToken;
 
 /// Commands for one authenticated host, in strictly increasing sequence order.
 /// Other producers must coordinate their sequences separately.
+#[non_exhaustive]
 pub struct HostPlan {
     pub client: Client,
     pub commands: Vec<Command>,
 }
 
+impl HostPlan {
+    pub fn new(client: Client, commands: Vec<Command>) -> Self {
+        Self { client, commands }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StopReason {
     Cancelled,
     Deadline,
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CommandOutcome {
     /// No submission was attempted.
     NotSubmitted,
-    Completed {
-        task: Task,
-        result: TaskResult,
-    },
+    #[non_exhaustive]
+    Completed { task: Task, result: TaskResult },
     /// The task can still be running. An uncertain submission has no task reply.
-    Failed {
-        task: Option<Task>,
-        error: Error,
-    },
+    #[non_exhaustive]
+    Failed { task: Option<Task>, error: Error },
     /// Cancellation is best effort within the original deadline. Without a task
     /// reply, submission is uncertain, even if the cancellation request failed.
+    #[non_exhaustive]
     Stopped {
         task: Option<Task>,
         reason: StopReason,
@@ -38,12 +44,14 @@ pub enum CommandOutcome {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct CommandReport {
     pub command: Command,
     pub outcome: CommandOutcome,
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct HostReport {
     pub peer: EndpointId,
     pub commands: Vec<CommandReport>,

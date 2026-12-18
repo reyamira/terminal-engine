@@ -81,7 +81,7 @@ fn loopback_sshd_input_resize_exit_and_trust() {
     assert_eq!(rejected.info().exit_code, Some(255));
     assert!(
         rejected
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("Host key verification failed")
     );
@@ -97,7 +97,7 @@ fn loopback_sshd_input_resize_exit_and_trust() {
     assert_eq!(rejected.info().exit_code, Some(255));
     assert!(
         rejected
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("Permission denied")
     );

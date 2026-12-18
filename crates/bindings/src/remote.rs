@@ -4,7 +4,7 @@ use crate::{InputDelivery, InputReceipt, Observation, owner::convert_observation
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 use terminal_engine_remote::{
     Client, Cursor, EndpointAddr, EndpointId, InputStatus, Network, Replica, Request, Response,
-    SecretKey, Uuid,
+    SecretKey, SyncOutcome, Uuid,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -20,7 +20,7 @@ type ReplicaOwner = Rc<SharedReplica>;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum RemoteError {
-    #[error("invalid remote configuration: {detail}")]
+    #[error("invalid remote request or configuration: {detail}")]
     Invalid { detail: String },
     #[error("remote engine operation failed: {detail}")]
     Engine {
@@ -38,6 +38,28 @@ pub enum RemoteError {
     Overloaded,
     #[error("remote watch timed out")]
     TimedOut,
+    #[error("remote access denied")]
+    Denied,
+    #[error("remote service is busy")]
+    Busy,
+    #[error("remote checkpoint failed: {detail}")]
+    Persistence {
+        category: PersistenceErrorCategory,
+        detail: String,
+    },
+}
+
+#[derive(Debug, uniffi::Enum)]
+pub enum PersistenceErrorCategory {
+    InvalidEnvelope,
+    UnsupportedVersion,
+    IncompatibleNative,
+    Integrity,
+    LimitExceeded,
+    Compression,
+    MissingBase,
+    InvalidDelta,
+    NativeSnapshot,
 }
 
 pub(crate) fn failed(error: impl std::fmt::Display) -> RemoteError {
@@ -48,6 +70,28 @@ pub(crate) fn failed(error: impl std::fmt::Display) -> RemoteError {
 
 pub(crate) fn remote(error: terminal_engine_remote::Error) -> RemoteError {
     match error {
+        terminal_engine_remote::Error::Invalid(detail) => RemoteError::Invalid { detail },
+        terminal_engine_remote::Error::Denied => RemoteError::Denied,
+        terminal_engine_remote::Error::Busy => RemoteError::Busy,
+        terminal_engine_remote::Error::Persistence(error) => {
+            use terminal_engine::persistence::ErrorKind;
+            let category = match error.kind {
+                ErrorKind::InvalidEnvelope => PersistenceErrorCategory::InvalidEnvelope,
+                ErrorKind::UnsupportedVersion => PersistenceErrorCategory::UnsupportedVersion,
+                ErrorKind::IncompatibleNative => PersistenceErrorCategory::IncompatibleNative,
+                ErrorKind::Integrity => PersistenceErrorCategory::Integrity,
+                ErrorKind::LimitExceeded => PersistenceErrorCategory::LimitExceeded,
+                ErrorKind::Compression => PersistenceErrorCategory::Compression,
+                ErrorKind::MissingBase => PersistenceErrorCategory::MissingBase,
+                ErrorKind::InvalidDelta => PersistenceErrorCategory::InvalidDelta,
+                ErrorKind::NativeSnapshot => PersistenceErrorCategory::NativeSnapshot,
+                _ => return failed(error),
+            };
+            RemoteError::Persistence {
+                category,
+                detail: error.message,
+            }
+        }
         terminal_engine_remote::Error::Uncertain(detail) => RemoteError::Uncertain { detail },
         terminal_engine_remote::Error::Engine(error) => match crate::engine(error) {
             crate::BindingError::Engine { category, detail } => {
@@ -81,9 +125,18 @@ pub struct RemoteCursor {
     pub sequence: u64,
 }
 
+/// A full checkpoint replaces the local session and invalidates derived handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RemoteSyncOutcome {
+    Full,
+    Delta,
+    Unchanged,
+}
+
 #[derive(uniffi::Record)]
 pub struct RemoteObservation {
     pub cursor: RemoteCursor,
+    pub outcome: RemoteSyncOutcome,
     pub observation: Observation,
 }
 
@@ -372,10 +425,14 @@ pub(crate) fn input_status(status: InputStatus) -> RemoteInputStatus {
             receipt: Arc::new(InputReceipt { native: receipt }),
             delivery,
         },
+        _ => RemoteInputStatus::Unknown,
     }
 }
 
-pub(crate) fn replica_observation(replica: &mut Replica) -> Result<RemoteObservation> {
+pub(crate) fn replica_observation(
+    replica: &mut Replica,
+    outcome: SyncOutcome,
+) -> Result<RemoteObservation> {
     let Cursor { session, sequence } = replica
         .cursor()
         .ok_or_else(|| failed("missing remote cursor"))?;
@@ -391,6 +448,12 @@ pub(crate) fn replica_observation(replica: &mut Replica) -> Result<RemoteObserva
         cursor: RemoteCursor {
             session_id: session.to_string(),
             sequence,
+        },
+        outcome: match outcome {
+            SyncOutcome::Full => RemoteSyncOutcome::Full,
+            SyncOutcome::Delta => RemoteSyncOutcome::Delta,
+            SyncOutcome::Unchanged => RemoteSyncOutcome::Unchanged,
+            _ => return Err(failed("unsupported synchronization outcome")),
         },
         observation,
     })

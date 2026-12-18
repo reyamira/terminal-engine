@@ -79,6 +79,7 @@ impl Workspace {
 
 /// Bounds cover the entire catalog, including archived groups.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Limits {
     pub max_workspaces: usize,
     pub max_members_per_workspace: usize,

@@ -48,7 +48,7 @@ impl RenderSource<'_> {
     #[cfg(feature = "native-offscreen")]
     pub(super) fn render_gpu<'g>(
         &mut self,
-        gpu: &'g mut crate::GpuRenderer,
+        gpu: &'g mut crate::NativeGpuRenderer,
     ) -> Result<Option<crate::GpuFrame<'g>>> {
         match self {
             Self::Session(session) => session.render_gpu(gpu),

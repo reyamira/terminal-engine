@@ -43,7 +43,7 @@ fn real_command_roundtrip_and_replay_never_execute_again() {
             .session()
             .view()
             .unwrap()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("hello")
     );

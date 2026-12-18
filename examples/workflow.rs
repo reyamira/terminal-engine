@@ -14,44 +14,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for id in ["first", "second"] {
         let mut command = Command::new("printf");
         command.args(["%s\\n", id]);
-        steps.push(WorkflowStep {
-            id: id.into(),
-            session: scheduler.spawn_command(Default::default(), command)?,
-            dependencies: vec![],
-            when: None,
-            action: WorkflowAction::Wait {
-                condition: Condition::Exited,
-            },
-        });
+        steps.push(WorkflowStep::new(
+            id,
+            scheduler.spawn_command(Default::default(), command)?,
+            WorkflowAction::wait(Condition::Exited),
+        ));
     }
 
     let mut listener = Command::new("/bin/sh");
     listener.args(["-c", "read -r message && test \"$message\" = drained"]);
     let receiver = scheduler.spawn_command(Default::default(), listener)?;
-    steps.push(WorkflowStep {
-        id: "notify".into(),
-        session: receiver,
-        dependencies: vec!["first".into(), "second".into()],
-        when: None,
-        action: WorkflowAction::Input {
-            guard: RevisionGuard::capture(scheduler.session(receiver).unwrap()),
-            bytes: b"drained\r".to_vec(),
-        },
-    });
-    steps.push(WorkflowStep {
-        id: "receiver_exit".into(),
-        session: receiver,
-        dependencies: vec!["notify".into()],
-        when: None,
-        action: WorkflowAction::Wait {
-            condition: Condition::Exited,
-        },
-    });
-    let spec = WorkflowSpec {
-        steps,
-        timeout: Duration::from_secs(5),
-        ..Default::default()
-    };
+    let mut notify = WorkflowStep::new(
+        "notify",
+        receiver,
+        WorkflowAction::input(
+            b"drained\r".to_vec(),
+            RevisionGuard::capture(scheduler.session(receiver).unwrap()),
+        ),
+    );
+    notify.dependencies = vec!["first".into(), "second".into()];
+    steps.push(notify);
+    let mut receiver_exit = WorkflowStep::new(
+        "receiver_exit",
+        receiver,
+        WorkflowAction::wait(Condition::Exited),
+    );
+    receiver_exit.dependencies = vec!["notify".into()];
+    steps.push(receiver_exit);
+    let mut spec = WorkflowSpec::default();
+    spec.steps = steps;
+    spec.timeout = Duration::from_secs(5);
     let output = Workflow::new(&scheduler, spec)?.run(&mut scheduler, |_, _| Ok(()))?;
     for step in &output.steps {
         println!("{}: {:?}", step.id, step.status);

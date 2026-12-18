@@ -38,10 +38,24 @@ For example, a tool that only processes shell events needs no native toolchain:
 
 ```toml
 [dependencies]
-terminal-engine = { path = "../terminal-engine", default-features = false }
+terminal-engine = { version = "=1.0.0-rc.1", default-features = false }
 ```
 
-Cargo combines features requested by dependents. Use one Ghostty source across the workspace. Cargo rejects two `links = "ghostty-vt"` packages, even when the versions match. An existing host can keep its PTY and use `session` without `pty`, but must replace its native emulator. A workspace with several engine clients should use `[workspace.dependencies]` and forward optional features from the clients that need them. For publication to crates.io, the engine and both native dependencies need registry releases first.
+For local sessions, enable `pty`:
+
+```toml
+[dependencies]
+terminal-engine = { version = "=1.0.0-rc.1", default-features = false, features = ["pty"] }
+```
+
+Registry builds resolve the matching native packages automatically. Do not add them as separate dependencies.
+For a source checkout, replace `version` with `path = "../terminal-engine"`.
+
+Cargo combines features requested by dependents. Use one Ghostty source across the workspace.
+Cargo rejects two `links = "ghostty-vt"` packages, even when the versions match.
+An existing host can keep its PTY and use `session` without `pty`, but must replace its native emulator.
+A workspace with several engine clients should use `[workspace.dependencies]`.
+Forward optional features from clients that need them.
 
 Choose the owner of the stream:
 
@@ -74,7 +88,80 @@ Call `View::review()` for revision-scoped review state. Use that revision for
 or a stale revision instead of reusing old coordinates. `review_set_needle`
 starts a search; `review_follow_live` returns to the live viewport.
 
-Set explicit scrollback, image and event limits for untrusted streams. By default, scrollback and images have no configured cap and the event journal uses an anonymous file. `event_retention: Some(0)` disables journal retention without disabling intelligence. Event payloads and snapshots can contain sensitive text.
+### Configure a session
+
+Start with finite retention limits for streams that need a bounded resource profile:
+
+```rust
+use terminal_engine::SessionOptions;
+
+let options = SessionOptions::bounded()
+    .with_size(120, 40)
+    .with_cell_size(10, 20)
+    .with_shell("/bin/sh")
+    .with_cwd("/work/project")
+    .with_scrollback_lines(5_000);
+```
+
+`with_size` sets columns and rows. `with_cell_size` sets pixel dimensions.
+Session creation validates these dimensions.
+A directory on a supplied `Command` takes precedence over `with_cwd`.
+`spawn_command` uses that command, not `with_shell`.
+
+`SessionOptions::bounded()` changes only these defaults:
+
+| Resource | Limit |
+| --- | --- |
+| Scrollback bytes | 8 MiB native budget |
+| Scrollback lines | Approximately 10,000 lines |
+| Decoded Kitty images | 16 MiB per screen, 32 MiB across both screens |
+| Event journal | Newest 1,024 events in memory; no disk journal |
+
+Native scrollback pruning uses whole pages. Event payload sizes vary.
+This profile does not cap total process memory or the owned PTY queue.
+Scheduler policies can further restrict native limits.
+
+Use `with_scrollback_bytes`, `with_scrollback_lines`, `with_image_storage_limit` and `with_event_retention` to change these limits.
+Zero disables the corresponding retention or image storage.
+Disabling event retention does not disable intelligence.
+
+`SessionOptions::default()` remains unchanged: scrollback and images have no configured cap.
+The default event journal retains all events in an anonymous file.
+Public fields remain available for other settings and unlimited retention.
+Event payloads and snapshots can contain sensitive text.
+
+### Execute a literal command
+
+Enable `pty` and `automation` for one-shot commands:
+
+```toml
+[dependencies]
+terminal-engine = { version = "=1.0.0-rc.1", default-features = false, features = ["pty", "automation"] }
+```
+
+```rust,no_run
+use std::{process::Command, time::Duration};
+use terminal_engine::automation::{ExecuteOptions, execute};
+
+let mut command = Command::new("printf");
+command.args(["%s\n", "hello from a PTY"]);
+let output = execute(
+    command,
+    ExecuteOptions::default()
+        .with_timeout(Duration::from_secs(5))
+        .with_output_limit(4096),
+)?;
+assert!(output.success());
+println!("{:?}", String::from_utf8_lossy(&output.output));
+# Ok::<(), terminal_engine::automation::Error>(())
+```
+
+Arguments remain literal. Configure arguments, environment and working directory on `Command`.
+`with_timeout` covers execution and final output drain. Owned PTY cleanup can exceed that deadline.
+`with_output_limit` limits retained bytes, not bytes drained. Zero discards output.
+Check `status` and `truncated` before using the result.
+Defaults remain 30 seconds and 1 MiB of retained output.
+See the [execute example](../examples/execute.rs) for result handling.
 
 ## Stop an owned terminal
 

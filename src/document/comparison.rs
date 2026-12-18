@@ -6,12 +6,15 @@ use std::ops::Range;
 /// Unchanged prefixes and suffixes are excluded. Ranges always fall on UTF-8 boundaries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum OutputComparison {
     Equal,
+    #[non_exhaustive]
     Changed {
         before: Range<usize>,
         after: Range<usize>,
     },
+    #[non_exhaustive]
     Unavailable {
         before: Option<Unavailable>,
         after: Option<Unavailable>,
@@ -19,6 +22,7 @@ pub enum OutputComparison {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct Comparison {
     pub before: Reference,
     pub after: Reference,

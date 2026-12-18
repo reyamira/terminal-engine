@@ -5,14 +5,26 @@ use serde::{Deserialize, Serialize};
 /// capacity, event payloads, snapshots and checkpoint continuation buffers.
 /// Native snapshot creation and allocator overhead are not retained heap bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RetentionLimits {
     pub max_events: usize,
     pub max_heap_bytes: usize,
 }
 
+impl RetentionLimits {
+    /// Set both required ceilings. Capture validates them before retaining data.
+    pub const fn new(max_events: usize, max_heap_bytes: usize) -> Self {
+        Self {
+            max_events,
+            max_heap_bytes,
+        }
+    }
+}
+
 /// The limit that stopped capture. The retained recording is a replayable prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RetentionLimit {
     Events,
     HeapBytes,
@@ -20,6 +32,7 @@ pub enum RetentionLimit {
 
 /// Current capture state, including an automatic stop that awaits retrieval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RetentionStatus {
     pub limits: Option<RetentionLimits>,
     pub stopped: Option<RetentionLimit>,

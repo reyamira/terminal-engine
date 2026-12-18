@@ -401,7 +401,7 @@ fn coordinated_shutdown_keeps_siblings_serviced_and_reports_request_failures() {
         assert!(
             scheduler
                 .with_session(id, |session| {
-                    session.read("screen", "plain").unwrap().contains(marker)
+                    session.screen_text().unwrap().contains(marker)
                 })
                 .unwrap()
                 .1
@@ -495,10 +495,7 @@ fn coordinated_live_shutdown_drains_query_replies_and_escalates_without_serial_w
     assert!(
         scheduler
             .with_session(ids[0], |session| {
-                session
-                    .read("screen", "plain")
-                    .unwrap()
-                    .contains("FINAL graceful")
+                session.screen_text().unwrap().contains("FINAL graceful")
             })
             .unwrap()
             .1

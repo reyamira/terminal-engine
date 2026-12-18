@@ -37,7 +37,7 @@ fn replay(recording: Recording, text: &str) {
     assert_eq!(playback.session().mode(), SessionMode::Replay);
     playback.play();
     playback.advance(Duration::MAX).unwrap();
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), text);
+    assert_eq!(playback.session().screen_text().unwrap(), text);
     assert_eq!(playback.exit_code(), Some(7));
     assert_eq!(
         (
@@ -49,7 +49,7 @@ fn replay(recording: Recording, text: &str) {
     playback.seek(Duration::ZERO).unwrap();
     assert_eq!(playback.exit_code(), None);
     playback.seek(Duration::MAX).unwrap();
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), text);
+    assert_eq!(playback.session().screen_text().unwrap(), text);
     assert_eq!(playback.exit_code(), Some(7));
     if let Some((at, completed_at)) = pending_extension {
         playback.seek(at).unwrap();
@@ -94,7 +94,7 @@ fn released_0_8_recording_replays_seeks_and_roundtrips_without_sending_input() {
     let mut playback = Playback::new(imported, SessionOptions::default()).unwrap();
     playback.seek(Duration::MAX).unwrap();
     assert_eq!(
-        playback.session().read("screen", "plain").unwrap(),
+        playback.session().screen_text().unwrap(),
         "recorded 0.8 RED"
     );
     assert_eq!(playback.exit_code(), Some(7));

@@ -268,7 +268,7 @@ fn large_observation_stress_keeps_aggregate_retention_within_both_limits() {
     let text_bytes = scheduler
         .session(id)
         .unwrap()
-        .read("viewport", "plain")
+        .read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)
         .unwrap()
         .len();
     assert!(text_bytes >= 32 * 1024);

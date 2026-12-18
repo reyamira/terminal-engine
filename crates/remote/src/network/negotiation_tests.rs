@@ -19,7 +19,8 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
             Negotiation {
                 minimum,
                 maximum,
-                engine_errors: true
+                engine_errors: true,
+                remote_errors: true,
             }
             .select(crate::Capabilities::native(false))
             .is_err()
@@ -29,6 +30,7 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
         minimum: 1,
         maximum: 3,
         engine_errors: true,
+        remote_errors: true,
     }
     .select(crate::Capabilities::native(false))
     .unwrap();
@@ -74,25 +76,44 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
     let capabilities: crate::Capabilities =
         serde_json::from_str(r#"{"operations":["future_extension","physical_key"]}"#).unwrap();
     assert!(capabilities.supports("future_extension"));
-    let old: Negotiation = serde_json::from_str(r#"{"minimum":2,"maximum":2}"#).unwrap();
-    assert!(
-        !old.select(crate::Capabilities::native(false))
-            .unwrap()
-            .capabilities
-            .supports("engine_errors")
-    );
-    assert!(
-        Negotiation::current()
-            .select(crate::Capabilities::native(false))
-            .unwrap()
-            .capabilities
-            .supports("engine_errors")
-    );
-    assert!(
-        !crate::NegotiatedProtocol::legacy()
-            .capabilities
-            .supports("engine_errors")
-    );
+    for operation in ["engine_errors", "remote_errors"] {
+        let old: Negotiation = serde_json::from_str(r#"{"minimum":2,"maximum":2}"#).unwrap();
+        assert!(
+            !old.select(crate::Capabilities::native(false))
+                .unwrap()
+                .capabilities
+                .supports(operation)
+        );
+        assert!(
+            Negotiation::current()
+                .select(crate::Capabilities::native(false))
+                .unwrap()
+                .capabilities
+                .supports(operation)
+        );
+        assert!(
+            !crate::NegotiatedProtocol::legacy()
+                .capabilities
+                .supports(operation)
+        );
+    }
+    for (engine_errors, remote_errors) in [(false, true), (true, false)] {
+        let selected = Negotiation {
+            engine_errors,
+            remote_errors,
+            ..Negotiation::current()
+        }
+        .select(crate::Capabilities::native(false))
+        .unwrap();
+        assert_eq!(
+            selected.capabilities.supports("engine_errors"),
+            engine_errors
+        );
+        assert_eq!(
+            selected.capabilities.supports("remote_errors"),
+            remote_errors
+        );
+    }
 }
 
 #[tokio::test]
@@ -389,4 +410,128 @@ async fn engine_io_failure_is_not_retried_and_keeps_the_command_stream() {
     })
     .await
     .expect("engine errors must not start transport recovery");
+}
+
+#[tokio::test]
+async fn remote_failures_preserve_delivery_evidence_and_command_streams() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
+        let address = loopback(&endpoint);
+        let accepting = endpoint.clone();
+        let peer = tokio::spawn(async move {
+            let connection = accept(accepting.accept().await.unwrap()).await.unwrap();
+            let mut wire = accept_stream(&connection).await.unwrap();
+            let Opening::Negotiate { negotiate } = receive(&mut wire).await.unwrap() else {
+                panic!("expected negotiation");
+            };
+            let selected = negotiate
+                .select(crate::Capabilities::native(false))
+                .unwrap();
+            assert!(selected.capabilities.supports("remote_errors"));
+            send(
+                &mut wire,
+                &crate::protocol::NegotiationReply::Supported(selected),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                receive::<Request>(&mut wire).await.unwrap(),
+                Request::List
+            ));
+            send(&mut wire, &Response::Sessions(vec![])).await.unwrap();
+            for error in [
+                Error::Denied,
+                Error::Busy,
+                Error::Invalid("access denied".into()),
+                Error::Uncertain("query the receipt".into()),
+            ] {
+                assert!(matches!(
+                    receive::<Request>(&mut wire).await.unwrap(),
+                    Request::Input { .. }
+                ));
+                crate::server::reply(&mut wire, Err(error), true, true)
+                    .await
+                    .unwrap();
+            }
+            let mut watch = accept_stream(&connection).await.unwrap();
+            assert!(matches!(
+                receive::<Request>(&mut watch).await.unwrap(),
+                Request::Watch { .. }
+            ));
+            crate::server::reply(&mut watch, Err(Error::Denied), true, true)
+                .await
+                .unwrap();
+            assert!(matches!(
+                receive::<Request>(&mut wire).await.unwrap(),
+                Request::List
+            ));
+            crate::server::reply(
+                &mut wire,
+                Err(terminal_engine::persistence::Error {
+                    kind: terminal_engine::persistence::ErrorKind::Integrity,
+                    message: "disconnected: misleading diagnostics".into(),
+                }
+                .into()),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                receive::<Request>(&mut wire).await.unwrap(),
+                Request::List
+            ));
+            send(&mut wire, &Response::Sessions(vec![])).await.unwrap();
+            connection.closed().await;
+        });
+        let client = Client::connect(Network::direct(SecretKey::generate()), address)
+            .await
+            .unwrap();
+        for index in 0..4 {
+            let error = client
+                .call(Request::Input {
+                    id: crate::Uuid::new_v4(),
+                    bytes: vec![b'x'],
+                })
+                .await
+                .unwrap_err();
+            match (index, error) {
+                (0, Error::Denied)
+                | (1, Error::Busy)
+                | (2, Error::Invalid(_))
+                | (3, Error::Uncertain(_)) => {}
+                (_, error) => panic!("lost remote failure category: {error:?}"),
+            }
+            assert_eq!(
+                client.diagnostics().await["commands"]["input"]["state"],
+                if index == 3 { "uncertain" } else { "rejected" },
+            );
+        }
+        assert!(matches!(
+            client
+                .call(Request::Watch {
+                    since: crate::Cursor {
+                        session: serde_json::from_value(serde_json::json!(crate::Uuid::new_v4()))
+                            .unwrap(),
+                        sequence: 0,
+                    },
+                })
+                .await,
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            client.call(Request::List).await,
+            Err(Error::Persistence(error))
+                if error.kind == terminal_engine::persistence::ErrorKind::Integrity
+        ));
+        assert!(matches!(
+            client.call(Request::List).await.unwrap(),
+            Response::Sessions(_)
+        ));
+        client.close().await;
+        peer.await.unwrap();
+        endpoint.close().await;
+    })
+    .await
+    .expect("remote application errors must not start recovery or replay input");
 }

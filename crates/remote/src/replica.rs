@@ -4,6 +4,19 @@ use terminal_engine::{
     persistence::{Limits, RecoveredSnapshot},
 };
 
+/// What a successful synchronization changed in the local replica.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SyncOutcome {
+    /// A checkpoint replaced the local session, even if its cursor did not change.
+    /// Rebind session-derived views, renderers, and event subscriptions.
+    Full,
+    /// Retained changes updated the existing local session.
+    Delta,
+    /// The local session and lifecycle state did not change.
+    Unchanged,
+}
+
 /// Local, process-free copy of one trusted host's session. It never answers
 /// terminal queries. Only the host can send replies to the PTY.
 #[derive(Default)]
@@ -48,23 +61,23 @@ impl Replica {
     }
 
     /// Request retained changes. A journal gap automatically yields a full checkpoint.
-    pub async fn sync(&mut self, client: &Client) -> Result<()> {
+    pub async fn sync(&mut self, client: &Client) -> Result<SyncOutcome> {
         self.receive(client, Request::Sync { since: self.cursor })
             .await
     }
 
     /// Sleep until a new output, resize or lifecycle event. First call loads full state.
-    pub async fn watch(&mut self, client: &Client) -> Result<()> {
+    pub async fn watch(&mut self, client: &Client) -> Result<SyncOutcome> {
         let Some(since) = self.cursor else {
             return self.sync(client).await;
         };
         if self.is_complete() {
-            return Ok(());
+            return Ok(SyncOutcome::Unchanged);
         }
         self.receive(client, Request::Watch { since }).await
     }
 
-    async fn receive(&mut self, client: &Client, request: Request) -> Result<()> {
+    async fn receive(&mut self, client: &Client, request: Request) -> Result<SyncOutcome> {
         let Response::Update(update) = client.call(request).await? else {
             return Err(Error::Invalid("expected a terminal update".into()));
         };
@@ -73,27 +86,28 @@ impl Replica {
 
     /// Only apply updates from a trusted host. The native snapshot must match
     /// the local build. After a failed incremental update the next sync is full.
-    pub fn apply(&mut self, update: Update) -> Result<()> {
+    /// A full checkpoint always replaces the session. Rebind its derived handles.
+    pub fn apply(&mut self, update: Update) -> Result<SyncOutcome> {
         let next = update.cursor;
-        match update.change {
+        let outcome = match update.change {
             Change::Full(bytes) => {
-                let snapshot = RecoveredSnapshot::decode(&bytes, None, &Limits::default())
-                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                let snapshot = RecoveredSnapshot::decode(&bytes, None, &Limits::default())?;
                 if snapshot.metadata().source_session_id != next.session {
                     return Err(Error::Invalid("checkpoint session mismatch".into()));
                 }
-                self.session = Some(
-                    snapshot
-                        .restore({
-                            let mut options: SessionOptions = Default::default();
-                            options.reply_policy = ReplyPolicy::Disabled;
-                            options.event_retention = Some(256);
-                            options
-                        })
-                        .map_err(|e| Error::Invalid(e.to_string()))?,
-                );
+                self.session = Some(snapshot.restore({
+                    let mut options: SessionOptions = Default::default();
+                    options.reply_policy = ReplyPolicy::Disabled;
+                    options.event_retention = Some(256);
+                    options
+                })?);
+                SyncOutcome::Full
             }
             Change::Delta(events) => {
+                let unchanged = events.is_empty()
+                    && self.exited == update.exited
+                    && self.drained == update.drained
+                    && self.exit_code == update.exit_code;
                 // Do not let partial application or a stale range become a new base.
                 let previous = self.cursor.take();
                 let mut session = self
@@ -123,12 +137,74 @@ impl Replica {
                     }
                 }
                 self.session = Some(session);
+                if unchanged {
+                    SyncOutcome::Unchanged
+                } else {
+                    SyncOutcome::Delta
+                }
             }
-        }
+        };
         self.cursor = Some(next);
         self.exited = update.exited;
         self.drained = update.drained;
         self.exit_code = update.exit_code;
-        Ok(())
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use terminal_engine::persistence::{Checkpoint, Metadata, Options};
+
+    #[test]
+    fn same_cursor_checkpoint_replaces_session_but_empty_delta_does_not() {
+        let mut source = Session::replay(Default::default()).unwrap();
+        source.feed(b"snapshot").unwrap();
+        let metadata = Metadata::capture(&source, 0);
+        let checkpoint = Checkpoint::capture(&mut source, metadata, None, &Options::default())
+            .unwrap()
+            .into_bytes();
+        let update = Update {
+            cursor: Cursor {
+                session: source.id(),
+                sequence: 0,
+            },
+            change: Change::Full(checkpoint),
+            exited: false,
+            drained: false,
+            exit_code: None,
+        };
+        let mut replica = Replica::new();
+        assert_eq!(replica.apply(update.clone()).unwrap(), SyncOutcome::Full);
+        let first = replica.session().unwrap().id();
+        assert_eq!(replica.apply(update.clone()).unwrap(), SyncOutcome::Full);
+        let replacement = replica.session().unwrap().id();
+        assert_ne!(first, replacement);
+        assert_eq!(replica.cursor(), Some(update.cursor));
+        assert_eq!(
+            replica
+                .apply(Update {
+                    change: Change::Delta(Vec::new()),
+                    ..update.clone()
+                })
+                .unwrap(),
+            SyncOutcome::Unchanged
+        );
+        assert_eq!(replica.session().unwrap().id(), replacement);
+        assert_eq!(
+            replica
+                .apply(Update {
+                    cursor: Cursor {
+                        sequence: 1,
+                        ..update.cursor
+                    },
+                    change: Change::Delta(vec![Delta::Output(b"delta".to_vec())]),
+                    ..update
+                })
+                .unwrap(),
+            SyncOutcome::Delta
+        );
+        assert_eq!(replica.session().unwrap().id(), replacement);
     }
 }

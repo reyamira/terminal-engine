@@ -17,6 +17,7 @@ const READY: u8 = 1;
 
 /// All three versions survive a conflict. No conflicting import changes the catalog.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Conflicts {
     pub common: Snapshot,
     pub local: Snapshot,
@@ -25,6 +26,7 @@ pub struct Conflicts {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Stopped {
     Cancelled,
     Conflicts(Conflicts),

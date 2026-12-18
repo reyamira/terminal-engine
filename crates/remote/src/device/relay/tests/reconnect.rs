@@ -53,7 +53,7 @@ async fn input(client: &Client, id: Uuid, bytes: &[u8]) -> terminal_engine::Inpu
 
 async fn output(replica: &mut Replica, client: &Client, expected: &str) -> String {
     loop {
-        let screen = replica.session().unwrap().read("screen", "plain").unwrap();
+        let screen = replica.session().unwrap().screen_text().unwrap();
         assert!(!screen.contains("BAD-INPUT"));
         if screen.lines().any(|line| line.trim_end() == expected) {
             return screen;

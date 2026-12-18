@@ -535,7 +535,7 @@ async fn ordered_call(
                     "unexpected attachment validation response".into(),
                 ));
             }
-            Err(Error::Remote(_)) => {
+            Err(Error::Remote(_) | Error::Invalid(_)) => {
                 // A failed probe cannot prove whether the remote still owns a writer.
                 // Retire that connection before restoring its attachment, never its lease.
                 let restored = client.reconnect().await;

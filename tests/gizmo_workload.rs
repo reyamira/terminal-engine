@@ -78,11 +78,7 @@ fn until(
 
 fn text_arrived(scheduler: &mut Scheduler, id: SessionId, text: &str) -> Result<()> {
     until(scheduler, |scheduler| {
-        Ok(scheduler
-            .session(id)
-            .unwrap()
-            .read("screen", "plain")?
-            .contains(text))
+        Ok(scheduler.session(id).unwrap().screen_text()?.contains(text))
     })
 }
 
@@ -153,7 +149,7 @@ fn finish(scheduler: &mut Scheduler, ids: [SessionId; 2]) -> Result<()> {
     for id in ids {
         let session = scheduler.session(id).unwrap();
         assert_eq!(session.info().exit_code, Some(0));
-        assert!(session.read("screen", "plain")?.contains("FINAL"));
+        assert!(session.screen_text()?.contains("FINAL"));
     }
     Ok(())
 }
@@ -200,8 +196,8 @@ fn gizmo_split_panes_keep_history_copy_search_and_input_independent() -> Result<
         assert!(row(held, 3).starts_with("READY"));
         assert!(row(tail.frame()?, 3).starts_with("TAIL"));
         assert!(row(history.frame()?, 0).starts_with("build-01"));
-        assert!(shell_view.read("screen", "plain")?.contains("shell-pane"));
-        assert!(!shell_view.read("screen", "plain")?.contains("build-11"));
+        assert!(shell_view.screen_text()?.contains("shell-pane"));
+        assert!(!shell_view.screen_text()?.contains("build-11"));
 
         mutate(&mut scheduler, build, |session| {
             session.resize(48, 6, 10, 20)
@@ -223,10 +219,7 @@ fn gizmo_split_panes_keep_history_copy_search_and_input_independent() -> Result<
         })?;
         text_arrived(&mut scheduler, build, "INPUT:reviewed input")?;
         assert_eq!(scheduler.session(build).unwrap().info().preedit, "");
-        assert!(
-            tail.read("screen", "plain")?
-                .contains("INPUT:reviewed input")
-        );
+        assert!(tail.screen_text()?.contains("INPUT:reviewed input"));
         assert_eq!(
             history.viewport_offset()?,
             history.scrollback_rows()? as u64
@@ -240,16 +233,13 @@ fn gizmo_split_panes_keep_history_copy_search_and_input_independent() -> Result<
         assert_eq!(history.source_id(), shell);
         assert_eq!(history.selection_text()?, "");
         assert_eq!(history.viewport_offset()?, 0);
-        assert_eq!(
-            history.read("screen", "plain")?,
-            shell_view.read("screen", "plain")?
-        );
+        assert_eq!(history.screen_text()?, shell_view.screen_text()?);
         assert_eq!(history.search("build-03", None)?.total_matches, 0);
 
         finish(&mut scheduler, [build, shell])?;
         drop(scheduler);
-        assert!(tail.read("screen", "plain")?.contains("FINAL"));
-        assert!(history.read("screen", "plain")?.contains("FINAL"));
+        assert!(tail.screen_text()?.contains("FINAL"));
+        assert!(history.screen_text()?.contains("FINAL"));
     }
     Ok(())
 }
@@ -258,11 +248,11 @@ fn gizmo_split_panes_keep_history_copy_search_and_input_independent() -> Result<
 mod gpu {
     use super::*;
     use std::hash::{DefaultHasher, Hasher};
-    use terminal_engine::{EglDevice, GpuRenderer};
+    use terminal_engine::{EglDevice, NativeGpuRenderer};
 
-    fn renderer(device: &EglDevice) -> Result<GpuRenderer> {
+    fn renderer(device: &EglDevice) -> Result<NativeGpuRenderer> {
         // SAFETY: The test closes every renderer before closing this EGL device.
-        let renderer = unsafe { GpuRenderer::from_egl("monospace", 10.0, device.handles())? };
+        let renderer = unsafe { NativeGpuRenderer::from_egl("monospace", 10.0, device.handles())? };
         let graphics = renderer.graphics_info()?.to_ascii_lowercase();
         if ["llvmpipe", "softpipe", "swrast", "software"]
             .iter()
@@ -364,7 +354,7 @@ mod gpu {
                 frame.release()?;
             }
             assert_eq!(history.selection_text()?, "");
-            assert!(history.read("screen", "plain")?.starts_with("shell-pane"));
+            assert!(history.screen_text()?.starts_with("shell-pane"));
             assert_eq!(history_gpu.stats()?.readbacks, 0);
             assert_eq!(tail_gpu.stats()?.readbacks, 0);
             finish(&mut scheduler, [build, shell])?;

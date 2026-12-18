@@ -112,22 +112,32 @@ fn projection_removes_concealed_cells_links_metadata_and_inactive_state() {
     assert_eq!(frame.lines[2].cells[11].text, " ");
     assert_eq!(frame.lines[3].cells[0].text, "界");
     assert_eq!(frame.lines[3].cells[2].text, "Q");
-    let text = view.read("screen", "plain").unwrap();
+    let text = view.screen_text().unwrap();
     assert!(!text.contains("secret"));
     assert!(!text.contains("private"));
     assert!(
         !view
-            .read("screen", "vt")
+            .read(
+                terminal_engine::ReadScope::Screen,
+                terminal_engine::ReadFormat::Vt
+            )
             .unwrap()
             .contains("private.invalid")
     );
-    assert!(view.read("history", "plain").unwrap().is_empty());
+    assert!(
+        view.read(
+            terminal_engine::ReadScope::History,
+            terminal_engine::ReadFormat::Plain
+        )
+        .unwrap()
+        .is_empty()
+    );
     projected.feed(b"\x1b[?1049l").unwrap();
     assert!(
         !projected
             .view()
             .unwrap()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("private")
     );
@@ -180,7 +190,7 @@ fn projected_cursor_requires_full_normal_sync_and_watch_before_resuming_deltas()
             .unwrap()
             .view()
             .unwrap()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap();
         assert!(text.contains("primary-upda"));
         assert!(!text.contains("public"));

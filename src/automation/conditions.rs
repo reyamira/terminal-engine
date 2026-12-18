@@ -676,7 +676,11 @@ impl Condition {
                     return Ok(None);
                 }
                 if visible.is_none() {
-                    *visible = Some(session.read("viewport", "plain").map_err(Error::Session)?);
+                    *visible = Some(
+                        session
+                            .read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)
+                            .map_err(Error::Session)?,
+                    );
                 }
                 let current = visible.as_deref().unwrap();
                 match wait

@@ -107,7 +107,7 @@ async fn automatic_sync_follows_events_and_cancels_without_reclaim() -> Result<(
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let run = synchronizer.run(&cancel, |target, state| {
-            if state == SynchronizationState::Synchronized
+            if matches!(state, SynchronizationState::Synchronized(_))
                 && target.observation().unwrap().session.columns == 101
             {
                 stop.cancel();

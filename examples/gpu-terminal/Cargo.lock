@@ -2251,6 +2251,7 @@ version = "1.0.0-rc.1"
 dependencies = [
  "bitflags 2.13.2",
  "int-enum",
+ "png 0.18.1",
  "terminal-engine-vt-sys",
 ]
 

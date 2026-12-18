@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Cursor, EndpointId, Error, Result, SessionId,
+    Cursor, EndpointId, Error, Result, SessionId, SyncOutcome,
     target::{Target, TargetClient},
 };
 
@@ -145,7 +145,8 @@ impl RecoverySignal {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SynchronizationState {
-    Synchronized,
+    /// A refresh completed. `Full` requires rebinding session-derived handles.
+    Synchronized(SyncOutcome),
     /// Bounded transport recovery failed. Wait for a platform event or explicit retry.
     Offline(String),
     Complete,
@@ -229,10 +230,10 @@ impl Synchronizer {
                 }, if !offline => result,
             };
             match result {
-                Ok(()) => {
+                Ok(outcome) => {
                     offline = false;
                     needs_sync = false;
-                    changed(&self.target, SynchronizationState::Synchronized);
+                    changed(&self.target, SynchronizationState::Synchronized(outcome));
                 }
                 Err(error @ (Error::Disconnected(_) | Error::Io(_))) => {
                     offline = true;

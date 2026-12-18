@@ -74,12 +74,7 @@ fn assert_retained_inspection(session: &mut Session, expected_input_error: &str)
     theme.background = Some(0xffffff);
     session.set_theme(&theme).unwrap();
     assert_eq!(session.theme().unwrap().defaults.background, Some(0xffffff));
-    assert!(
-        session
-            .read("screen", "plain")
-            .unwrap()
-            .contains("retained")
-    );
+    assert!(session.screen_text().unwrap().contains("retained"));
     let selected = session
         .select(SelectionInput {
             kind: "all".into(),

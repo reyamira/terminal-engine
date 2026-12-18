@@ -251,7 +251,7 @@ async fn reconnect_restores_attachment_but_not_writer_authority() {
                     bytes: b"must not write\n".to_vec()
                 })
                 .await,
-            Err(Error::Remote(_))
+            Err(Error::Invalid(_))
         ));
         let Response::Input(InputStatus::Accepted {
             receipt: recovered, ..

@@ -128,7 +128,11 @@ fn gpu_views_keep_scroll_selection_search_and_leases_independent() -> Result<()>
     assert_eq!(frame.info().context, context);
     host.present(&mut frame)?;
     frame.release()?;
-    assert!(history.read("viewport", "plain")?.starts_with("first"));
+    assert!(
+        history
+            .read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)?
+            .starts_with("first")
+    );
     host.close()?;
     first_gpu.close()?;
     second_gpu.close()?;

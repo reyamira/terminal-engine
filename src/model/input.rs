@@ -80,6 +80,7 @@ impl KittyKeyboardFlags {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct KeyboardOptions {
     #[serde(default)]
     pub macos_option_as_alt: MacosOptionAsAlt,
@@ -102,6 +103,7 @@ pub enum MacosOptionAsAlt {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct GestureOptions {
     /// Native nanosecond storage supports at most u64::MAX / 1_000_000 milliseconds.
     pub multi_click_interval_ms: u64,

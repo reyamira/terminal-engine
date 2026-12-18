@@ -40,8 +40,8 @@ fn same_feed_completion_freezes_outputs_and_screens_before_rewrites() -> Result<
     let first = commands[0]
         .restore_screen(SessionOptions::default())?
         .expect("native screen snapshot");
-    assert!(first.read("screen", "plain")?.contains("first"));
-    assert!(!first.read("screen", "plain")?.contains("second"));
+    assert!(first.screen_text()?.contains("first"));
+    assert!(!first.screen_text()?.contains("second"));
     assert_eq!(document.search("second").next().unwrap().range, 0..6);
     assert_eq!(
         document.resolve(document.search("first").next().unwrap().reference),

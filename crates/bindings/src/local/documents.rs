@@ -4,6 +4,7 @@ pub use document::{Boundary as DocumentBoundary, Unavailable as DocumentUnavaila
 use terminal_engine::document;
 
 #[uniffi::remote(Enum)]
+#[non_exhaustive]
 pub enum DocumentBoundary {
     Completed,
     Prompt,
@@ -12,6 +13,7 @@ pub enum DocumentBoundary {
     ContextExit,
 }
 #[uniffi::remote(Enum)]
+#[non_exhaustive]
 pub enum DocumentUnavailable {
     Privacy,
     MissingStart,

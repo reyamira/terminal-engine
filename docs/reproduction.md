@@ -8,6 +8,9 @@ Enable `automation`, `recording`, and `pty` to use `automation::reproduction`.
 use std::{collections::BTreeMap, time::Duration};
 use terminal_engine::automation::reproduction::{self, Inputs, Options, OutputCapture, Value};
 
+let mut options = Options::default();
+options.timeout = Duration::from_secs(2);
+options.output = OutputCapture::Retain { max_bytes: 16 * 1024 };
 let captured = reproduction::capture(
     Inputs {
         program: "/usr/bin/printf".into(),
@@ -16,11 +19,7 @@ let captured = reproduction::capture(
         environment: BTreeMap::new(),
         artifacts: BTreeMap::from([("source_revision".into(), "reviewed-revision".into())]),
     },
-    Options {
-        timeout: Duration::from_secs(2),
-        output: OutputCapture::Retain { max_bytes: 16 * 1024 },
-        ..Options::default()
-    },
+    options,
 )?;
 assert!(captured.verify()?.is_empty());
 let bytes = captured.to_json()?;
@@ -61,6 +60,8 @@ The API does not persist files. Applications own storage permissions, encryption
 ## Bounds and completion
 
 `Options` bounds execution time, input bytes, input field counts, terminal cells, retained output bytes, recording events, and recording heap bytes.
+Create `Options` with `Default`, then change its public fields.
+Use `recording::RetentionLimits::new(max_events, max_heap_bytes)` when replacing recording limits; both bounds remain required.
 
 The existing executor drains excess output without retaining it. Its deadline covers execution and output drain. Owned PTY cleanup can extend beyond the deadline.
 

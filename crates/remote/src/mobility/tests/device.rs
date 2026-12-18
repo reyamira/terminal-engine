@@ -96,10 +96,10 @@ async fn daemon_restart_recovers_read_only_and_app_revocation_is_fatal() -> Resu
             result
         };
         let restart = async {
-            assert_eq!(
+            assert!(matches!(
                 state(&mut received).await,
-                SynchronizationState::Synchronized
-            );
+                SynchronizationState::Synchronized(_)
+            ));
             let LocalDevice {
                 directory,
                 daemon,
@@ -116,10 +116,10 @@ async fn daemon_restart_recovers_read_only_and_app_revocation_is_fatal() -> Resu
                 Device::start(&directory.path().join("device"), Config::default()).await?;
             app.replace_local_addr(restored.local_addr().clone())?;
             signal.notify(RecoveryEvent::Retry);
-            assert_eq!(
+            assert!(matches!(
                 state(&mut received).await,
-                SynchronizationState::Synchronized
-            );
+                SynchronizationState::Synchronized(_)
+            ));
             control(
                 &directory.path().join("device"),
                 Control::RevokeApp { id: app.id() },
@@ -176,10 +176,10 @@ async fn upstream_outage_goes_offline_then_restarts_without_writer_reclaim() -> 
             result
         };
         let restart = async {
-            assert_eq!(
+            assert!(matches!(
                 state(&mut received).await,
-                SynchronizationState::Synchronized
-            );
+                SynchronizationState::Synchronized(_)
+            ));
             server.shutdown().await;
             endpoint.close().await;
             assert!(matches!(
@@ -191,10 +191,10 @@ async fn upstream_outage_goes_offline_then_restarts_without_writer_reclaim() -> 
             let server = Server::on_shared_endpoint(endpoint.clone(), retained, peers, None)?;
             local.remember(server.addr()).await?;
             signal.notify(RecoveryEvent::NetworkChanged);
-            assert_eq!(
+            assert!(matches!(
                 state(&mut received).await,
-                SynchronizationState::Synchronized
-            );
+                SynchronizationState::Synchronized(_)
+            ));
             // Rejection comes from the real upstream host, across the broker and RPC.
             server.set_access(local.daemon.id(), None);
             finished.await.unwrap();

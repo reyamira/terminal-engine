@@ -20,8 +20,8 @@ use crate::device::DeviceClient;
 #[cfg(feature = "device")]
 use crate::{EndpointAddr, SecretKey};
 use crate::{
-    EndpointId, Error, InputStatus, Replica, Request, Response, Result, SessionId, Uuid,
-    validation::unexpected,
+    EndpointId, Error, InputStatus, Replica, Request, Response, Result, SessionId, SyncOutcome,
+    Uuid, validation::unexpected,
 };
 
 /// Local lease evidence, not a promise that a remote lease is still live.
@@ -225,7 +225,7 @@ impl TargetClient {
 
     /// Refresh after platform wake. Notify the direct endpoint when owned here.
     /// A new connection never restores a writer claim or repeats pending input.
-    pub async fn resume(&mut self) -> Result<()> {
+    pub async fn resume(&mut self) -> Result<SyncOutcome> {
         let previous = self.begin_read()?;
         if let Some(client) = self.target.direct_client() {
             let result = client.resume().await;
@@ -238,7 +238,7 @@ impl TargetClient {
 
     /// Explicitly replace a direct connection and refresh the fixed attachment.
     /// Never reclaim a writer or repeat pending input. Brokers own their routes.
-    pub async fn reconnect(&mut self) -> Result<()> {
+    pub async fn reconnect(&mut self) -> Result<SyncOutcome> {
         self.check_open()?;
         if self.lease == LeaseState::Held {
             self.lease = LeaseState::Uncertain;
@@ -250,7 +250,8 @@ impl TargetClient {
         self.sync().await
     }
 
-    pub async fn sync(&mut self) -> Result<()> {
+    /// Refresh the replica. On `Full`, rebind session-derived views and renderers.
+    pub async fn sync(&mut self) -> Result<SyncOutcome> {
         self.refresh(Request::Sync {
             since: self.replica.cursor(),
         })
@@ -259,11 +260,11 @@ impl TargetClient {
 
     /// Wait for one update; an empty replica first receives a full sync.
     /// Dropping the future cancels the wait without changing the target.
-    pub async fn watch(&mut self) -> Result<()> {
+    pub async fn watch(&mut self) -> Result<SyncOutcome> {
         self.check_open()?;
         match self.replica.cursor() {
             None => self.sync().await,
-            Some(_) if self.replica.is_complete() => Ok(()),
+            Some(_) if self.replica.is_complete() => Ok(SyncOutcome::Unchanged),
             Some(since) => self.refresh(Request::Watch { since }).await,
         }
     }
@@ -309,7 +310,7 @@ impl TargetClient {
         self.finish_read(previous, result)
     }
 
-    async fn refresh(&mut self, request: Request) -> Result<()> {
+    async fn refresh(&mut self, request: Request) -> Result<SyncOutcome> {
         let previous = self.begin_read()?;
         let result = match self.target.call(self.session, request).await {
             Ok(Response::Update(update)) => self.replica.apply(update),
@@ -319,25 +320,31 @@ impl TargetClient {
         self.finish_read(previous, result)
     }
 
-    /// Return false on cancellation. The same target can wait again afterward.
+    /// Return `None` on cancellation; otherwise preserve the synchronization outcome.
     /// A cancellation already requested sends no request and preserves lease evidence.
-    pub async fn sync_cancellable(&mut self, cancel: &CancellationToken) -> Result<bool> {
+    pub async fn sync_cancellable(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SyncOutcome>> {
         self.check_open()?;
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Ok(false),
-            result = self.sync() => result.map(|()| true),
+            _ = cancel.cancelled() => Ok(None),
+            result = self.sync() => result.map(Some),
         }
     }
 
-    /// Return false on cancellation, or true when a watch completes successfully.
+    /// Return `None` on cancellation; otherwise preserve the synchronization outcome.
     /// Completion includes a full initial sync or an already complete replica.
-    pub async fn watch_cancellable(&mut self, cancel: &CancellationToken) -> Result<bool> {
+    pub async fn watch_cancellable(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SyncOutcome>> {
         self.check_open()?;
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Ok(false),
-            result = self.watch() => result.map(|()| true),
+            _ = cancel.cancelled() => Ok(None),
+            result = self.watch() => result.map(Some),
         }
     }
 

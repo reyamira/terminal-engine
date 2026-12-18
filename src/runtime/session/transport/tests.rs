@@ -135,7 +135,7 @@ fn input_receipt_and_captured_output_have_distinct_delivery_boundaries() {
     while !session.output_barrier_reached(barrier).unwrap() {
         assert!(session.consume_output().unwrap() > 0);
     }
-    assert!(session.read("screen", "plain").unwrap().contains("hello"));
+    assert!(session.screen_text().unwrap().contains("hello"));
 }
 
 #[cfg(feature = "pty")]

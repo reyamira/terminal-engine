@@ -120,7 +120,9 @@ impl Observation {
     /// Capture current state without servicing the scheduler or waiting for output.
     /// The owner must service pending output first when a drained snapshot is needed.
     pub fn capture(session: &Session) -> crate::Result<Self, Error> {
-        let visible_text = session.read("viewport", "plain").map_err(Error::Session)?;
+        let visible_text = session
+            .read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)
+            .map_err(Error::Session)?;
         Self::with_text(session, visible_text)
     }
 

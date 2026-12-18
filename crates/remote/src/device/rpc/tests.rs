@@ -124,6 +124,14 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
                 )),
                 "engine",
             ),
+            (
+                terminal_engine::persistence::Error {
+                    kind: terminal_engine::persistence::ErrorKind::Integrity,
+                    message: spoofed.clone(),
+                }
+                .into(),
+                "persistence",
+            ),
         ] {
             let call = client.call(Control::Hosts);
             let answer = async {
@@ -133,7 +141,7 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
                 else {
                     panic!("expected management request");
                 };
-                assert_eq!(conn.alpn(), ENGINE_LOCAL);
+                assert_eq!(conn.alpn(), REMOTE_LOCAL);
                 message
                     .tx
                     .send(Part::failure(error, conn.alpn()))
@@ -155,6 +163,13 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
                         terminal_engine::ErrorKind::Io(std::io::ErrorKind::NotConnected)
                     );
                     assert_eq!(error.to_string(), spoofed);
+                }
+                ("persistence", Err(Error::Persistence(error))) => {
+                    assert_eq!(
+                        error.kind,
+                        terminal_engine::persistence::ErrorKind::Integrity
+                    );
+                    assert_eq!(error.message, spoofed);
                 }
                 (_, other) => panic!("lost {kind} error classification: {other:?}"),
             }
@@ -205,6 +220,19 @@ async fn legacy_local_failures_stay_remote_and_never_replay() {
                     terminal_engine::Error::new(terminal_engine::ErrorKind::Rejected, "rejected")
                         .into(),
                     alpn
+                ),
+                Part::Failure(_)
+            ));
+        }
+        for alpn in [LOCAL, TYPED_LOCAL, ENGINE_LOCAL] {
+            assert!(matches!(
+                Part::failure(
+                    terminal_engine::persistence::Error {
+                        kind: terminal_engine::persistence::ErrorKind::Integrity,
+                        message: "invalid checkpoint".into(),
+                    }
+                    .into(),
+                    alpn,
                 ),
                 Part::Failure(_)
             ));

@@ -49,6 +49,7 @@ pub enum OutputCapture {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Options {
     pub timeout: Duration,
     pub columns: u32,
@@ -73,10 +74,7 @@ impl Default for Options {
             max_input_fields: 1024,
             max_input_bytes: 64 * 1024,
             output: OutputCapture::Omit,
-            recording_limits: recording::RetentionLimits {
-                max_events: 4,
-                max_heap_bytes: 2 * 1024 * 1024,
-            },
+            recording_limits: recording::RetentionLimits::new(4, 2 * 1024 * 1024),
         }
     }
 }
@@ -269,7 +267,7 @@ impl Capture {
         {
             recording::apply_event(&mut session, &event.kind, &mut exit_code)?;
         }
-        session.view()?.read("screen", "plain")
+        session.view()?.screen_text()
     }
 
     fn output_bytes(&self) -> impl Iterator<Item = u8> + '_ {
@@ -415,7 +413,7 @@ pub fn capture(mut inputs: Inputs, options: Options) -> crate::Result<Capture> {
         ExecutionStatus::Cancelled => Completion::Cancelled,
     };
     session.feed(&output.output)?;
-    let final_text = session.view()?.read("screen", "plain")?;
+    let final_text = session.view()?.screen_text()?;
     let recording = session
         .stop_recording()
         .ok_or("reproduction recording missing")?;

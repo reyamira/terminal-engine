@@ -110,14 +110,11 @@ fn bounded_capture_stops_at_a_replayable_prefix_without_replacing_it() {
     );
     let mut playback = Playback::new(recording, options()).unwrap();
     playback.seek(Duration::MAX).unwrap();
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "A");
+    assert_eq!(playback.session().screen_text().unwrap(), "A");
     playback.session_mut().feed(b"1mRESUMED").unwrap();
-    assert_eq!(
-        playback.session().read("screen", "plain").unwrap(),
-        "ARESUMED"
-    );
+    assert_eq!(playback.session().screen_text().unwrap(), "ARESUMED");
     playback.seek(Duration::ZERO).unwrap();
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "");
+    assert_eq!(playback.session().screen_text().unwrap(), "");
     assert!(session.recording_status().is_none());
     session.start_recording(Options::default()).unwrap();
 }
@@ -153,7 +150,7 @@ fn checkpoint_memory_stop_preserves_the_already_captured_output() {
     );
     let mut playback = Playback::new(recording, options()).unwrap();
     playback.seek(Duration::MAX).unwrap();
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "A");
+    assert_eq!(playback.session().screen_text().unwrap(), "A");
 }
 
 #[test]
@@ -215,7 +212,7 @@ fn bounded_input_keeps_privacy_and_stops_before_copying_an_oversized_event() {
     );
     let mut playback = Playback::new(recording, options()).unwrap();
     playback.seek(Duration::MAX).unwrap();
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "");
+    assert_eq!(playback.session().screen_text().unwrap(), "");
 }
 
 #[test]
@@ -243,18 +240,18 @@ fn playback_seeks_across_native_parser_checkpoint_resize_input_and_exit() {
     fixed_times(&mut recording);
     let mut playback = Playback::new(recording, options()).unwrap();
     playback.seek(Duration::from_secs(2)).unwrap();
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "RED");
+    assert_eq!(playback.session().screen_text().unwrap(), "RED");
     assert_eq!(playback.session().mode(), SessionMode::Replay);
     assert!(!playback.session().is_alive());
     playback.seek(Duration::from_secs(5)).unwrap();
     assert_eq!(playback.session().info().columns, 12);
     assert_eq!(playback.session().info().rows, 4);
     assert_eq!(playback.exit_code(), Some(7));
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "RED");
+    assert_eq!(playback.session().screen_text().unwrap(), "RED");
     playback.seek(Duration::ZERO).unwrap();
     assert_eq!(playback.session().info().columns, 20);
     assert_eq!(playback.exit_code(), None);
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "");
+    assert_eq!(playback.session().screen_text().unwrap(), "");
 }
 
 #[test]
@@ -356,7 +353,7 @@ fn exit_replay_closes_unfinished_commands_in_linear_playback_and_seek() {
             assert!(
                 !playback
                     .session()
-                    .read("screen", "plain")
+                    .screen_text()
                     .unwrap()
                     .contains("DO NOT REPLAY INPUT")
             );
@@ -395,10 +392,10 @@ fn playback_speed_and_position_use_explicit_elapsed_time_without_sleeping() {
     assert!(playback.next_deadline().is_some());
     playback.advance(Duration::from_millis(500)).unwrap();
     assert_eq!(playback.position(), Duration::from_secs(1));
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "A");
+    assert_eq!(playback.session().screen_text().unwrap(), "A");
     playback.advance(Duration::from_secs(1)).unwrap();
     assert_eq!(playback.position(), Duration::from_secs(3));
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "AB");
+    assert_eq!(playback.session().screen_text().unwrap(), "AB");
     playback.advance(Duration::MAX).unwrap();
     assert_eq!(playback.position(), Duration::from_secs(4));
     assert!(playback.is_finished());
@@ -443,7 +440,7 @@ fn asciicast_import_handles_relative_times_and_opt_in_input() {
     playback.seek(Duration::MAX).unwrap();
     assert_eq!(playback.session().info().columns, 10);
     assert_eq!(playback.exit_code(), Some(4));
-    assert_eq!(playback.session().read("screen", "plain").unwrap(), "A");
+    assert_eq!(playback.session().screen_text().unwrap(), "A");
 }
 
 #[test]
@@ -455,19 +452,21 @@ fn standard_asciicast_preserves_visible_initial_state_and_ignores_native_extensi
     recorder.input(b"SECRET");
     let recording = recorder.finish();
     session.feed(b"AFTER").unwrap();
-    let expected_vt = session.read("screen", "vt").unwrap();
+    let expected_vt = session
+        .read(crate::ReadScope::Screen, crate::ReadFormat::Vt)
+        .unwrap();
     let cast = recording.to_asciicast().unwrap();
     assert!(!cast.contains("terminal_engine"));
     assert!(!cast.contains("SECRET"));
     let imported = Recording::from_asciicast(cast.as_bytes(), options()).unwrap();
     let mut playback = Playback::new(imported, options()).unwrap();
     playback.seek(Duration::MAX).unwrap();
+    assert_eq!(playback.session().screen_text().unwrap(), "BEFOREAFTER");
     assert_eq!(
-        playback.session().read("screen", "plain").unwrap(),
-        "BEFOREAFTER"
-    );
-    assert_eq!(
-        playback.session().read("screen", "vt").unwrap(),
+        playback
+            .session()
+            .read(crate::ReadScope::Screen, crate::ReadFormat::Vt)
+            .unwrap(),
         expected_vt
     );
 
@@ -477,7 +476,7 @@ fn standard_asciicast_preserves_visible_initial_state_and_ignores_native_extensi
         Playback::new(imported, options())
             .unwrap()
             .session()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap(),
         "SAFE"
     );
@@ -514,10 +513,16 @@ fn standard_asciicast_omits_prior_history_unless_native_export_is_consented() {
         let mut playback = Playback::new(imported, options()).unwrap();
         playback.seek(Duration::MAX).unwrap();
         assert_eq!(
-            playback.session().read("screen", "plain").unwrap(),
+            playback.session().screen_text().unwrap(),
             "PUBLIC ONE\nPUBLIC TWO\nPUBLIC THREE"
         );
-        assert_eq!(playback.session().read("history", "plain").unwrap(), "");
+        assert_eq!(
+            playback
+                .session()
+                .read(crate::ReadScope::History, crate::ReadFormat::Plain)
+                .unwrap(),
+            ""
+        );
 
         let consented = recording
             .to_asciicast_with_options(AsciicastExportOptions {
@@ -537,7 +542,10 @@ fn standard_asciicast_omits_prior_history_unless_native_export_is_consented() {
         .unwrap();
         let playback = Playback::new(imported, options()).unwrap();
         assert_eq!(
-            playback.session().read("history", "plain").unwrap(),
+            playback
+                .session()
+                .read(crate::ReadScope::History, crate::ReadFormat::Plain)
+                .unwrap(),
             "PRIOR_SECRET"
         );
     }
@@ -578,10 +586,16 @@ fn standard_asciicast_bounds_scrolled_viewport_and_omits_hidden_cursor_state() {
         let mut playback = Playback::new(imported, options()).unwrap();
         playback.seek(Duration::MAX).unwrap();
         assert_eq!(
-            playback.session().read("screen", "plain").unwrap(),
+            playback.session().screen_text().unwrap(),
             "VIEW A\nVIEW B\nVIEW C"
         );
-        assert_eq!(playback.session().read("history", "plain").unwrap(), "");
+        assert_eq!(
+            playback
+                .session()
+                .read(crate::ReadScope::History, crate::ReadFormat::Plain)
+                .unwrap(),
+            ""
+        );
     }
 }
 
@@ -615,27 +629,18 @@ fn trusted_native_asciicast_preserves_inactive_screen_only_with_explicit_permiss
     )
     .unwrap();
     let mut playback = Playback::new(imported, options()).unwrap();
-    assert_eq!(
-        playback.session().read("screen", "plain").unwrap(),
-        "VISIBLE"
-    );
+    assert_eq!(playback.session().screen_text().unwrap(), "VISIBLE");
     playback.session_mut().feed(b"\x1b[?1049l").unwrap();
-    assert_eq!(
-        playback.session().read("screen", "plain").unwrap(),
-        "PRIVATE PRIMARY"
-    );
+    assert_eq!(playback.session().screen_text().unwrap(), "PRIVATE PRIMARY");
     let standard = Recording::from_asciicast(cast.as_bytes(), options()).unwrap();
     let mut playback = Playback::new(standard, options()).unwrap();
     playback.seek(Duration::MAX).unwrap();
-    assert_eq!(
-        playback.session().read("screen", "plain").unwrap().trim(),
-        "VISIBLE"
-    );
+    assert_eq!(playback.session().screen_text().unwrap().trim(), "VISIBLE");
     playback.session_mut().feed(b"\x1b[?1049l").unwrap();
     assert!(
         !playback
             .session()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("PRIVATE PRIMARY")
     );
@@ -658,7 +663,7 @@ fn asciicast_joins_split_utf8_without_loss_and_rejects_arbitrary_bytes() {
         let imported = Recording::from_asciicast(cast.as_bytes(), options()).unwrap();
         let mut playback = Playback::new(imported, options()).unwrap();
         playback.seek(Duration::MAX).unwrap();
-        assert_eq!(playback.session().read("screen", "plain").unwrap(), "😀!");
+        assert_eq!(playback.session().screen_text().unwrap(), "😀!");
     }
     let mut recorder = self::recorder(&mut session, false);
     recorder.output(b"\xff");
@@ -813,10 +818,7 @@ fn legacy_recording_without_continuation_remains_readable() {
     let recording = Recording::from_json(&serde_json::to_vec(&value).unwrap()).unwrap();
     let mut playback = Playback::new(recording, options()).unwrap();
     playback.seek(playback.duration()).unwrap();
-    assert_eq!(
-        playback.session().read("screen", "plain").unwrap(),
-        "legacy"
-    );
+    assert_eq!(playback.session().screen_text().unwrap(), "legacy");
 }
 
 #[test]

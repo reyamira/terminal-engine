@@ -63,7 +63,7 @@ fn frames_do_not_borrow_the_source_or_block_output() {
     owner.feed(b"\r\nafter").unwrap();
     assert_eq!(frame.lines[0].cells[0].text, "b");
     assert_eq!(other.frame().unwrap().lines[1].cells[0].text, "a");
-    assert!(view.read("screen", "plain").unwrap().contains("after"));
+    assert!(view.screen_text().unwrap().contains("after"));
     assert_eq!(view.frame().unwrap().lines[1].cells[0].text, "a");
     owner.feed(b"\rnext").unwrap();
     assert_eq!(view.frame().unwrap().lines[1].cells[0].text, "n");
@@ -205,12 +205,16 @@ fn observers_keep_independent_anchors_and_selection_after_output() {
     assert_eq!(history.selection_text().unwrap(), "first");
     assert!(
         history
-            .read("viewport", "plain")
+            .read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)
             .unwrap()
             .starts_with("first")
     );
     assert_eq!(tail.viewport_offset().unwrap(), 0);
-    assert!(tail.read("viewport", "plain").unwrap().contains("fourth"));
+    assert!(
+        tail.read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)
+            .unwrap()
+            .contains("fourth")
+    );
     assert_eq!(history.search("first", None).unwrap().total_matches, 1);
     assert_eq!(tail.search("fourth", None).unwrap().total_matches, 1);
 }
@@ -227,14 +231,14 @@ fn detaching_preserves_partial_input_reflow_and_owner_drop() {
     assert_eq!(history.select(word(0, 0)).unwrap(), "first");
     owner.feed(b"\x82\xac\r\nfourth").unwrap();
     assert_eq!(history.selection_text().unwrap(), "first");
-    let screen = owner.read("screen", "plain").unwrap();
+    let screen = owner.screen_text().unwrap();
     for view in [&history, &first_tail, &second_tail] {
-        assert_eq!(view.read("screen", "plain").unwrap(), screen);
+        assert_eq!(view.screen_text().unwrap(), screen);
     }
     owner.resize(6, 3, 1, 1).unwrap();
-    let screen = owner.read("screen", "plain").unwrap();
+    let screen = owner.screen_text().unwrap();
     for view in [&mut history, &mut first_tail, &mut second_tail] {
-        assert_eq!(view.read("screen", "plain").unwrap(), screen);
+        assert_eq!(view.screen_text().unwrap(), screen);
         let frame = view.frame().unwrap();
         assert_eq!((frame.columns, frame.rows), (6, 3));
     }
@@ -284,17 +288,11 @@ fn continuation_and_reflow_follow_the_source() {
     owner.feed(b"\xe2").unwrap();
     let mut view = owner.view().unwrap();
     owner.feed(b"\x82\xacabcdefgh").unwrap();
-    assert_eq!(
-        view.read("screen", "plain").unwrap(),
-        owner.read("screen", "plain").unwrap()
-    );
+    assert_eq!(view.screen_text().unwrap(), owner.screen_text().unwrap());
     owner.resize(4, 3, 1, 1).unwrap();
     let frame = view.frame().unwrap();
     assert_eq!((frame.columns, frame.rows), (4, 3));
-    assert_eq!(
-        view.read("screen", "plain").unwrap(),
-        owner.read("screen", "plain").unwrap()
-    );
+    assert_eq!(view.screen_text().unwrap(), owner.screen_text().unwrap());
 }
 
 #[test]
@@ -318,8 +316,11 @@ fn replicas_keep_storage_limits_without_file_access() {
         owner.feed(b"row\r\n").unwrap();
     }
     assert_eq!(
-        view.read("history", "plain").unwrap(),
-        owner.read("history", "plain").unwrap()
+        view.read(crate::ReadScope::History, crate::ReadFormat::Plain)
+            .unwrap(),
+        owner
+            .read(crate::ReadScope::History, crate::ReadFormat::Plain)
+            .unwrap()
     );
     let replica = view.replica.borrow();
     assert_eq!(replica.terminal.kitty_image_storage_limit().unwrap(), 0);
@@ -358,7 +359,7 @@ fn rebinding_drops_old_content_and_subscriptions() {
     assert_eq!(view.selection_text().unwrap(), "");
     assert!(view.search("private", Some("next")).is_err());
     first.feed(b" secret").unwrap();
-    let text = view.read("screen", "plain").unwrap();
+    let text = view.screen_text().unwrap();
     assert!(text.contains("other"));
     assert!(!text.contains("private"));
     assert!(!text.contains("secret"));

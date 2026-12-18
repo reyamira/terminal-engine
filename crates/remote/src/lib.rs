@@ -2,6 +2,8 @@
 //! Only pair trusted hosts: initial synchronization can contain native terminal data.
 //! Unscoped live access includes scrollback, even with document capture disabled.
 //! Session grants without history are visible-only. Peer keys identify devices.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 pub mod artifact;
 #[cfg(feature = "blobs")]
 mod blobs;
@@ -21,6 +23,7 @@ mod launch;
 pub mod mobility;
 mod network;
 mod protocol;
+mod remote_error;
 mod replica;
 mod request;
 mod semantic;
@@ -42,7 +45,8 @@ pub use keys::{KeyAction, KeyInput, PhysicalKey};
 pub use launch::Capture;
 pub use network::{ALPN as TERMINAL_ALPN, NEGOTIATION_ALPN, Network};
 pub use protocol::*;
-pub use replica::Replica;
+pub use remote_error::RemoteFailure;
+pub use replica::{Replica, SyncOutcome};
 pub use semantic::SemanticSubscription;
 pub use server::Active;
 pub use server::Server;
@@ -69,6 +73,9 @@ pub enum Error {
     /// A local or host engine failure, not a connection failure to retry.
     #[error(transparent)]
     Engine(#[from] terminal_engine::Error),
+    /// A checkpoint failure, not a connection failure to retry.
+    #[error(transparent)]
+    Persistence(#[from] terminal_engine::persistence::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

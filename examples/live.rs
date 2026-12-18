@@ -14,10 +14,7 @@ fn main() -> terminal_engine::Result<()> {
     ]);
     let id = sessions.spawn_command(SessionOptions::default(), command)?;
     let observer = sessions.session(id).unwrap().view()?;
-    sessions
-        .with_session(id, |s| s.send(b"hello\r"))
-        .unwrap()
-        .1?;
+    sessions.send(id, b"hello\r")?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let now = Instant::now();
@@ -34,7 +31,7 @@ fn main() -> terminal_engine::Result<()> {
                     .intelligence()
                     .process
                     .ok_or("missing exit observation")?;
-                let screen = observer.read("screen", "plain")?;
+                let screen = observer.screen_text()?;
                 assert_eq!(exit.exit_code, 7);
                 assert!(screen.contains("received: hello"));
                 println!("{screen}\nprocess exit: {}", exit.exit_code);

@@ -183,7 +183,15 @@ async fn serve(
             Some(_) = streams.next(), if !streams.is_empty() => {},
             stream = network::accept_stream(&conn), if streams.len() < server::MAX_PROVIDER_STREAMS => {
                 let Ok(wire) = stream else { break };
-                streams.push(handle(wire, &host, &sessions, &stop, conn.remote_id(), super::rpc::engine_errors(&conn)));
+                streams.push(handle(
+                    wire,
+                    &host,
+                    &sessions,
+                    &stop,
+                    conn.remote_id(),
+                    super::rpc::engine_errors(&conn),
+                    super::rpc::remote_errors(&conn),
+                ));
             }
         }
     }
@@ -199,6 +207,7 @@ async fn handle(
     stop: &CancellationToken,
     device: EndpointId,
     engine_errors: bool,
+    remote_errors: bool,
 ) -> Result<()> {
     let opening = timeout(DEADLINE, network::receive::<Open>(&mut wire))
         .await
@@ -215,7 +224,7 @@ async fn handle(
                 _ = network::receive::<()>(&mut wire) => return Ok(()),
                 result = host.call(attachment, device, Access::READ_ONLY, Request::CollaborationWatch { since }) => result,
             };
-            server::reply(&mut wire, result, engine_errors).await
+            server::reply(&mut wire, result, engine_errors, remote_errors).await
         }
         Open::SemanticWatch { attachment, since } => {
             let result = tokio::select! {
@@ -229,7 +238,7 @@ async fn handle(
                     Request::SemanticWatch { since },
                 ) => result,
             };
-            server::reply(&mut wire, result, engine_errors).await
+            server::reply(&mut wire, result, engine_errors, remote_errors).await
         }
         Open::Watch {
             attachment,
@@ -247,7 +256,7 @@ async fn handle(
                 _ = network::receive::<()>(&mut wire) => return Ok(()),
                 result = host.call(attachment, device, Access::READ_ONLY, request) => result,
             };
-            server::reply(&mut wire, result, engine_errors).await
+            server::reply(&mut wire, result, engine_errors, remote_errors).await
         }
         Open::Attach {
             session,
@@ -294,6 +303,7 @@ async fn handle(
                         &mut wire,
                         host.call(id, peer, access, request).await,
                         engine_errors,
+                        remote_errors,
                     )
                     .await?;
                 }

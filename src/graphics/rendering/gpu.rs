@@ -4,7 +4,8 @@ use crate::Result;
 impl Renderer {
     pub(super) fn initialize_gpu(&mut self) -> Result<()> {
         let font = &self.options.gpu_font;
-        let mut gpu = crate::GpuRenderer::new(&font.family, font.points).map_err(native_error)?;
+        let mut gpu =
+            crate::NativeGpuRenderer::new(&font.family, font.points).map_err(native_error)?;
         gpu.set_font(font).map_err(native_error)?;
         gpu.set_appearance(&self.options.gpu_appearance)
             .map_err(native_error)?;
@@ -35,7 +36,7 @@ impl Renderer {
 
 pub(super) fn capture(
     source: &mut RenderSource<'_>,
-    gpu: &mut crate::GpuRenderer,
+    gpu: &mut crate::NativeGpuRenderer,
     max_pixels: u64,
 ) -> Result<RgbaImage> {
     let pixels = match source {

@@ -23,7 +23,7 @@ EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features native-offscree
 
 The `ingest` example measures parsing, views, frame updates, recognition and snapshots. Add `-- --timing` or `-- --memory` to run one group. Compare the same release profile, hardware and workloads. This does not measure PTY or presentation latency.
 
-With `native-offscreen`, keep one `GpuRenderer` per view. Call `View::render_gpu`
+With `native-offscreen`, keep one `NativeGpuRenderer` per view. Call `View::render_gpu`
 for a frame lease or `capture_gpu` for readback. Continue servicing the owner
 and honor each `gpu_deadline`, even while hidden. `View::set_gpu_font` and
 `set_gpu_appearance` affect presentation only. The session owns the terminal
@@ -58,6 +58,19 @@ exit batch and owner teardown. CPU and memory exclude child processes.
 Memory cases use fresh processes with 16 sessions each. Linux RSS includes allocator and shared-page effects. `accounted_bytes()` counts selected native allocations, view replicas, frame buffers and active recording storage. It is not an RSS estimate. A stopped recording belongs to the caller.
 
 The `native-offscreen` feature requires native Linux x86_64 GNU, EGL, desktop OpenGL 4.3+, GBM, Fontconfig, FreeType and HarfBuzz. See the [native build guide](https://github.com/reyamira/terminal-engine/blob/main/crates/native/libghostty-vt-sys/README.md) for build and redistribution requirements.
+
+The external consumer gate checks a separate Cargo graph without workspace patches.
+For a focused interchange check, run:
+
+```sh
+scripts/check-external-consumer.sh --features interchange
+```
+
+This feature requires cached native inputs: `GHOSTTY_SOURCE_ARCHIVE` or
+`GHOSTTY_SOURCE_DIR`, plus `GHOSTTY_ZIG_SYSTEM_DIR`.
+The fixture checks portable playback, binary output, dimensions, disclosure,
+byte limits and integrity failures through the public API.
+It needs no PTY, display server or network connection.
 
 The engine adapts Gizmo's terminal core and native bindings. Keep the original `UPSTREAM`, `LICENSE`, native notices, and `resources/ghostty/NOTICE.txt` with their sources. Bundled components retain their own licenses.
 
@@ -143,8 +156,8 @@ Use canonical `X.Y.Z` or `X.Y.Z-rc.N` versions, with a positive RC number.
 Do not use a focused result as evidence for the full release gate.
 The default report directory is `target/graphics/api-diff/0.9.0/`.
 `CARGO_TARGET_DIR` changes its parent. Default and minimal reports have separate subdirectories.
-Review `.txt` API diffs, `.surface.json` enum and foreign-type inventories,
-`.features.json` manifests, and `.status.json` results.
+Review `.txt` API diffs, `.surface.json` construction, extensibility and foreign-type
+inventories, `.features.json` manifests, and `.status.json` results.
 `tools.json` records tool versions. `workspace.json` records published and unpublished package boundaries.
 Published baseline JSON stays cached; candidate JSON is always rebuilt.
 The isolated release-profile rustdoc build sets `DOCS_RS` only to skip native linking.
@@ -164,6 +177,10 @@ Review new defaults, dependency requirements and MSRV changes in the manifest re
 For `1.x`, preserve existing constructors, struct literals, exhaustive matches,
 trait implementations, auto traits, feature availability and public dependency types.
 Closed enums and public fields constrain future additions.
+The surface inventory records public struct shapes, public fields, private-field
+restrictions and external construction syntax. Constructor methods remain in the API diff.
+It records each variant's extensibility separately from its parent enum.
+An open enum can still have closed variants that consumers construct and match.
 An optional feature does not make its published Rust API experimental.
 
 Unpublished UniFFI bindings have no registry Rust baseline.

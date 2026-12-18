@@ -15,16 +15,13 @@ fn main() -> terminal_engine::Result<()> {
     // Output and initial snapshots can contain secrets, even with input disabled.
     session.start_recording_with_limits(
         Options::default(),
-        RetentionLimits {
-            max_events: 64,
-            max_heap_bytes: 8 * 1024 * 1024,
-        },
+        RetentionLimits::new(64, 8 * 1024 * 1024),
     )?;
     session.feed(b"\x1b[?25lfirst frame\r\n")?;
-    let first = session.read("screen", "plain")?;
+    let first = session.screen_text()?;
     session.resize(52, 4, 8, 16)?;
     session.feed(b"\x1b[32mrecorded output\x1b[0m\r\n")?;
-    let expected = session.read("screen", "plain")?;
+    let expected = session.screen_text()?;
     let recording = session.stop_recording().ok_or("missing recording")?;
     if recording.retention_stop_reason().is_some() {
         return Err("recording exceeded its retention limit".into());
@@ -46,16 +43,16 @@ fn main() -> terminal_engine::Result<()> {
         .at;
     let mut playback = Playback::new(restored, options)?;
     playback.seek(playback.duration())?;
-    assert_eq!(playback.session().read("screen", "plain")?, expected);
+    assert_eq!(playback.session().screen_text()?, expected);
     assert!(playback.session().intelligence().replay);
     playback.seek(first_output)?;
-    assert_eq!(playback.session().read("screen", "plain")?, first);
+    assert_eq!(playback.session().screen_text()?, first);
     playback.seek(playback.duration())?;
     println!(
         "recorded {} events, {} JSON bytes; backward/forward seek matched",
         playback.recording().events().len(),
         bytes.len()
     );
-    println!("{}", playback.session().read("screen", "plain")?);
+    println!("{}", playback.session().screen_text()?);
     Ok(())
 }

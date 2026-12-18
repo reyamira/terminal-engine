@@ -1,7 +1,10 @@
 use super::{format_selection, selection_match};
 use crate::{
     Result,
-    model::{CursorDefaultStyle, CursorDefaults, ScrollNavigation, SearchResult, SelectionInput},
+    model::{
+        CursorDefaultStyle, CursorDefaults, ReadFormat, ReadScope, ScrollNavigation, SearchResult,
+        SelectionInput,
+    },
 };
 use libghostty_vt::{
     Terminal,
@@ -144,39 +147,30 @@ pub(super) fn search(
     })
 }
 
-pub(super) fn parse_format(format: &str) -> Result<Format> {
-    match format {
-        "plain" => Ok(Format::Plain),
-        "vt" => Ok(Format::Vt),
-        "html" => Ok(Format::Html),
-        _ => Err(crate::Error::invalid("format must be plain, vt, or html")),
-    }
-}
-
 pub(super) fn read(
     terminal: &Terminal<'_, '_>,
     columns: u32,
     rows: u32,
-    scope: &str,
-    format: Format,
+    scope: ReadScope,
+    format: ReadFormat,
     history_rows: impl FnOnce() -> Result<usize>,
 ) -> Result<String> {
     let (start, end) = match scope {
-        "viewport" => (
+        ReadScope::Viewport => (
             Point::Viewport(Coordinate { x: 0, y: 0 }),
             Point::Viewport(Coordinate {
                 x: (columns - 1) as u16,
                 y: rows - 1,
             }),
         ),
-        "screen" => (
+        ReadScope::Screen => (
             Point::Active(Coordinate { x: 0, y: 0 }),
             Point::Active(Coordinate {
                 x: (columns - 1) as u16,
                 y: rows - 1,
             }),
         ),
-        "history" => {
+        ReadScope::History => {
             let rows = history_rows()?;
             if rows == 0 {
                 return Ok(String::new());
@@ -191,14 +185,14 @@ pub(super) fn read(
                 }),
             )
         }
-        _ => {
-            return Err(crate::Error::invalid(
-                "scope must be viewport, screen, or history",
-            ));
-        }
     };
     let start = terminal.grid_ref(start)?;
     let end = terminal.grid_ref(end)?;
+    let format = match format {
+        ReadFormat::Plain => Format::Plain,
+        ReadFormat::Vt => Format::Vt,
+        ReadFormat::Html => Format::Html,
+    };
     format_selection(terminal, Some(terminal.select(start, end, false)), format)
 }
 

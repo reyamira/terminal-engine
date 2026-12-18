@@ -131,7 +131,7 @@ fn check_stalled_producers() {
                     .unwrap();
             }
         }
-        assert!(session.read("screen", "plain").unwrap().contains("end"));
+        assert!(session.screen_text().unwrap().contains("end"));
     }
 }
 
@@ -248,12 +248,11 @@ sys.exit(7)
                 Some(crate::ProcessTermination::Exited { code: 7 })
             );
             if exit_first {
-                assert!(
-                    session
-                        .read("screen", "plain")
-                        .unwrap()
-                        .contains(if darwin_exit { "x" } else { "earlylate" })
-                );
+                assert!(session.screen_text().unwrap().contains(if darwin_exit {
+                    "x"
+                } else {
+                    "earlylate"
+                }));
                 if !darwin_exit {
                     let command = session.last_completed_command().unwrap();
                     assert!(command.started_at.is_some());

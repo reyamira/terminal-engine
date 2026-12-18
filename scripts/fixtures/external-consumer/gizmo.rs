@@ -174,12 +174,12 @@ fn main() -> Result {
     );
     assert!(
         first
-            .read("screen", "plain")?
+            .screen_text()?
             .contains("final-drain-marker")
     );
     assert!(
         second
-            .read("screen", "plain")?
+            .screen_text()?
             .contains("final-drain-marker")
     );
     for (renderer, view) in [
@@ -200,17 +200,17 @@ fn main() -> Result {
     drop(scheduler.remove(id));
     assert!(
         second
-            .read("screen", "plain")?
+            .screen_text()?
             .contains("final-drain-marker")
     );
     let mut replacement = Session::replay(SessionOptions::default())?;
     replacement.feed(b"new binding")?;
     first.bind(&replacement)?;
     assert_eq!(first.source_id(), replacement.id());
-    assert!(first.read("screen", "plain")?.contains("new binding"));
+    assert!(first.screen_text()?.contains("new binding"));
     assert!(
         !first
-            .read("screen", "plain")?
+            .screen_text()?
             .contains("final-drain-marker")
     );
     println!(

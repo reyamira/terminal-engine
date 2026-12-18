@@ -198,7 +198,7 @@ fn shell_integration_child() {
     );
     assert!(
         session
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .lines()
             .any(|line| line.trim() == "TE_STARTUP:login/interactive/hook:END"),
@@ -372,7 +372,7 @@ fn wait_for(
             panic!(
                 "timed out waiting for {description}; state: {:?}; screen:\n{}",
                 session.activity_intelligence(),
-                session.read("screen", "plain").unwrap()
+                session.screen_text().unwrap()
             );
         }
     }

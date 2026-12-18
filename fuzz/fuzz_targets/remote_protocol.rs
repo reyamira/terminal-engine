@@ -69,8 +69,8 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(replica.is_complete(), exited && drained);
     assert_eq!(replica.exit_code(), exited.then_some(7));
     assert_eq!(
-        source.read("screen", "vt").unwrap(),
-        replica.session().unwrap().read("screen", "vt").unwrap()
+        source.read(terminal_engine::ReadScope::Screen, terminal_engine::ReadFormat::Vt).unwrap(),
+        replica.session().unwrap().read(terminal_engine::ReadScope::Screen, terminal_engine::ReadFormat::Vt).unwrap()
     );
     let stale = Update {
         cursor: Cursor {

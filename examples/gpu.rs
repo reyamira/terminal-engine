@@ -4,10 +4,12 @@
 //! `EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features native-offscreen --example gpu`
 //! Add `LIBGL_ALWAYS_SOFTWARE=1` to select Mesa software rendering.
 use std::time::{Duration, Instant};
-use terminal_engine::{GpuRenderer, PresentationSchedule, Scheduler, Session, SessionOptions};
+use terminal_engine::{
+    NativeGpuRenderer, PresentationSchedule, Scheduler, Session, SessionOptions,
+};
 
 fn main() -> terminal_engine::Result<()> {
-    let mut gpu = GpuRenderer::new("monospace", 14.0)?;
+    let mut gpu = NativeGpuRenderer::new("monospace", 14.0)?;
     println!("{}", gpu.graphics_info()?);
     let metrics = gpu.metrics();
     let columns = 48;

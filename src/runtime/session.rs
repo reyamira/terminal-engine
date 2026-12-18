@@ -61,6 +61,31 @@ pub(crate) fn temporary_file() -> io::Result<std::fs::File> {
 
 /// A session owns its VT and optional PTY on one engine thread.
 /// Replayed VT state never impersonates a running process.
+///
+/// # Choose an owner
+///
+/// - Use `Session::spawn` for a shell or `Session::spawn_command` for a literal
+///   command (`pty`). For several processes, use [`crate::Scheduler`].
+/// - Use [`Self::attach`] with a [`crate::HostTransport`] when the host owns I/O.
+/// - Use [`Self::replay`] and [`Self::feed`] to inspect bytes without a process.
+///
+/// # Work with a live session
+///
+/// Send input with [`Self::send`]. Delivery does not prove command success.
+/// Read the active screen with [`Self::screen_text`], or create a [`Self::view`]
+/// for independent scrolling, selection and presentation. Use [`Self::intelligence`]
+/// for explicit activity reports, never as authorization.
+///
+/// Keep servicing output after process exit. Check [`Self::termination`] and
+/// final output drainage separately. With `pty`, use `request_shutdown` in
+/// an event loop or `shutdown_and_drain` when the owner can block.
+///
+/// # Optional capabilities
+///
+/// Choose retention budgets in [`SessionOptions`] before accepting untrusted
+/// output. Enable `automation` for waits, `document` for command history,
+/// `recording` for capture or `persistence` for checkpoints. A checkpoint
+/// restores terminal state, not the process or its permissions.
 pub struct Session {
     id: SessionId,
     resources: resources::ResourceCounters,

@@ -13,8 +13,20 @@ fn main() -> terminal_engine::Result<()> {
     let mut view = session.view()?;
     view.scroll(ScrollNavigation::Top)?;
     session.feed(b"\r\nfourth")?;
-    println!("observer:\n{}", view.read("viewport", "plain")?);
-    println!("primary:\n{}", session.read("viewport", "plain")?);
+    println!(
+        "observer:\n{}",
+        view.read(
+            terminal_engine::ReadScope::Viewport,
+            terminal_engine::ReadFormat::Plain
+        )?
+    );
+    println!(
+        "primary:\n{}",
+        session.read(
+            terminal_engine::ReadScope::Viewport,
+            terminal_engine::ReadFormat::Plain
+        )?
+    );
     assert_eq!(session.info().viewport_offset, 0);
     assert!(view.viewport_offset()? > 0);
     assert_eq!(
@@ -22,10 +34,7 @@ fn main() -> terminal_engine::Result<()> {
         Some(7)
     );
     let restored = Session::restore(&session.snapshot()?, options)?;
-    assert_eq!(
-        session.read("screen", "plain")?,
-        restored.read("screen", "plain")?
-    );
+    assert_eq!(session.screen_text()?, restored.screen_text()?);
     assert!(restored.intelligence().last_command.is_none());
     assert_ne!(restored.id(), session.id());
     Ok(())

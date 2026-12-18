@@ -1,7 +1,10 @@
 use super::{CheckedWriter, Session, inspection};
 use crate::{
     Result,
-    model::{CellPosition, ScrollNavigation, SearchMatch, SearchResult, SelectionInput},
+    model::{
+        CellPosition, ReadFormat, ReadScope, ScrollNavigation, SearchMatch, SearchResult,
+        SelectionInput,
+    },
 };
 use libghostty_vt::{
     Terminal,
@@ -73,15 +76,20 @@ impl Session {
             .map_err(crate::Error::from)
     }
 
-    pub fn read(&self, scope: &str, format: &str) -> Result<String> {
+    pub fn read(&self, scope: ReadScope, format: ReadFormat) -> Result<String> {
         inspection::read(
             &self.terminal,
             self.columns,
             self.rows,
             scope,
-            inspection::parse_format(format)?,
+            format,
             || Ok(self.scrollback_rows as usize),
         )
+    }
+
+    /// Read plain text from the active screen, independent of viewport scrolling.
+    pub fn screen_text(&self) -> Result<String> {
+        self.read(ReadScope::Screen, ReadFormat::Plain)
     }
 }
 

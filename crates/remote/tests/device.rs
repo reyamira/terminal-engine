@@ -686,7 +686,7 @@ async fn device_soak() {
             while !replica
                 .session()
                 .unwrap()
-                .read("screen", "plain")
+                .screen_text()
                 .unwrap()
                 .contains(&marker)
             {

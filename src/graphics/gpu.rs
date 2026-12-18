@@ -3,7 +3,7 @@ pub(crate) mod egl;
 mod pools;
 
 use crate::{
-    EglDevice, GpuDmabufLease, GpuDmabufPool, GpuFontOptions, GpuPendingDmabuf, GpuRenderer,
+    EglDevice, GpuDmabufLease, GpuDmabufPool, GpuFontOptions, GpuPendingDmabuf, NativeGpuRenderer,
     Result, Session,
 };
 use std::{
@@ -77,7 +77,7 @@ pub struct PoolState {
 /// Retire storage before dropping uncertain consumer guards, including on EOF.
 pub struct GpuProducer {
     pools: BTreeMap<u64, Pool>,
-    renderer: GpuRenderer,
+    renderer: NativeGpuRenderer,
     device: Option<EglDevice>,
     node: String,
     node_device: u64,
@@ -109,7 +109,7 @@ impl GpuProducer {
         let device = EglDevice::new(node)?;
         // SAFETY: This object closes pools and renderer before its EGL device.
         let renderer =
-            unsafe { GpuRenderer::from_egl(&font.family, font.points, device.handles())? };
+            unsafe { NativeGpuRenderer::from_egl(&font.family, font.points, device.handles())? };
         let mut owner = Self {
             pools: BTreeMap::new(),
             renderer,
@@ -136,10 +136,10 @@ impl GpuProducer {
         owner.renderer.set_visible(false);
         Ok(owner)
     }
-    pub fn renderer(&self) -> &GpuRenderer {
+    pub fn renderer(&self) -> &NativeGpuRenderer {
         &self.renderer
     }
-    pub fn renderer_mut(&mut self) -> &mut GpuRenderer {
+    pub fn renderer_mut(&mut self) -> &mut NativeGpuRenderer {
         &mut self.renderer
     }
     pub fn node_device(&self) -> u64 {

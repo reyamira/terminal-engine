@@ -27,7 +27,7 @@ struct RemoteBindingProof {
         do {
             _ = try observer.semanticSnapshot()
             preconditionFailure("observer bypassed history permission")
-        } catch RemoteError.Failed {
+        } catch RemoteError.Denied {
             // The host rejects history access for this authenticated observer.
         }
         let subscription = try client.subscribeSemantic(since: nil)

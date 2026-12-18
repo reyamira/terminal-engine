@@ -380,6 +380,8 @@ impl ObserverView {
         self.controller.clone()
     }
     pub fn read(&self, scope: String, format: String) -> Result<String> {
+        let scope = scope.parse().map_err(crate::engine)?;
+        let format = format.parse().map_err(crate::engine)?;
         self.controller
             .session
             .local(|reply| Request::ReadView(self.controller.id, scope, format, reply))

@@ -13,6 +13,7 @@ pub struct CommandKey {
 
 /// Evidence from explicit shell boundaries. Timing is local observation time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ExecutionMetadata {
     pub parent_id: Option<u64>,
     pub prompt_id: Option<u64>,
@@ -21,6 +22,7 @@ pub struct ExecutionMetadata {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Outcome {
     Success,
     Failure,
@@ -39,6 +41,7 @@ impl Outcome {
 
 /// Capture diagnostics describe evidence gaps, not parsed error messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Diagnostics {
     pub incomplete: bool,
     pub exit_status_unknown: bool,
@@ -46,6 +49,7 @@ pub struct Diagnostics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ExecutionResult {
     pub outcome: Outcome,
     pub boundary: Boundary,
@@ -86,16 +90,17 @@ impl ExecutionResult {
 /// A borrowed UTF-8 byte window. `next` is an exclusive continuation offset.
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum OutputWindow<'a> {
+    #[non_exhaustive]
     Available {
         text: &'a str,
         range: Range<usize>,
         total_bytes: usize,
         next: Option<usize>,
     },
-    Unavailable {
-        reason: Unavailable,
-    },
+    #[non_exhaustive]
+    Unavailable { reason: Unavailable },
 }
 
 impl Output {
@@ -127,6 +132,7 @@ impl Output {
 
 /// Bounded machine-readable evidence; no native snapshot or hidden full output.
 #[derive(Debug, Serialize)]
+#[non_exhaustive]
 pub struct CommandResult<'a> {
     pub reference: Reference,
     pub command_id: u64,

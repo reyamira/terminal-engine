@@ -95,6 +95,7 @@ impl Default for Options {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Unavailable {
     Privacy,
     MissingStart,
@@ -123,6 +124,7 @@ impl Output {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Boundary {
     Completed,
     Prompt,

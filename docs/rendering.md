@@ -36,7 +36,18 @@ Match the renderer and terminal cell sizes for image alignment. The example
 writes `target/headless.png`. Screenshots and accessibility trees can reveal
 sensitive terminal output.
 
+The `png` feature decodes PNG input from the Kitty graphics protocol.
+It does not control screenshot PNG export. `render-cpu` includes that export
+without `png`. Enable `png` with `render-gpu` when terminal applications send
+PNG images. The `gpu-terminal` example enables both features.
+
 ## Choosing a presentation path
+
+`wgpu_renderer::GpuRenderer` is the portable renderer for an application-owned
+WGPU device. The root `NativeGpuRenderer` is the native Ghostty EGL renderer,
+available only with `native-offscreen`. They are separate rendering paths.
+`Session::render_gpu`, `View::render_gpu` and `Scheduler::present_gpu` use the
+native renderer, not portable WGPU.
 
 With `render-cpu`, use `rendering::Renderer::new(policy, options)` for CPU
 screenshots or native EGL. Add `native-offscreen` on Linux x86-64 GNU for EGL.
@@ -255,6 +266,10 @@ and use physical pixels from the top left. The host owns OS text input.
 Live sessions and independent views use their own search matches. Selection
 takes precedence. Plain `Frame` excludes search state and image storage.
 For detached rendering, call `RenderableFrame::capture` with `FrameCaptureOptions`.
+Use `headless::Source` in CPU-only builds or `wgpu_renderer::Source` with WGPU.
+Both names expose the same capture source type. For example,
+`headless::Source::View(&mut view).capture(&options)` creates a detached capture
+without enabling `render-gpu`.
 Use `render_captured(&capture)` on CPU or `render(&capture)` on WGPU.
 
 For styled text, call `set_composition(Some(composition))`. Convert platform
@@ -277,7 +292,7 @@ Kitty placement compositing runs on the GPU for WGPU, including scaled crops.
 `RenderOptions::background_image` takes host-provided RGBA pixels for either
 backend. The background covers the viewport, not the surrounding padding.
 
-Only use trusted application code with `GpuRenderer::set_postprocess_shaders`.
+Only use trusted application code with `wgpu_renderer::GpuRenderer::set_postprocess_shaders`.
 Never pass WGSL from terminal output. Each `PostprocessShader` defines
 `fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32>`. Supply time
 with `set_postprocess_time` and schedule frames in the host. Active effects

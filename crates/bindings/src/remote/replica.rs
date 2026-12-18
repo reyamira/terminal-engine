@@ -106,30 +106,33 @@ impl SharedReplica {
             .1
             .cursor()
             .is_some_and(|current| current.is_projected() != update.cursor.is_projected());
-        if switching {
+        let outcome = if switching {
             // Never merge a delta or an overlapping initial read across grants.
             if since.is_none() || !matches!(update.change, Change::Full(_)) {
                 return Err(failed("projection change requires a fresh checkpoint"));
             }
-            state.1.apply(update).map_err(remote)?;
+            let outcome = state.1.apply(update).map_err(remote)?;
             // The owner applies replies serially. Invalidate requests started
             // under the old grant before another ready reply can be selected.
             self.changed.send_replace(());
+            outcome
         } else {
-            apply(&mut state.1, since, update)?;
-        }
-        replica_observation(&mut state.1)
+            apply(&mut state.1, since, update)?
+        };
+        replica_observation(&mut state.1, outcome)
     }
 }
 
-fn apply(replica: &mut Replica, since: Option<Cursor>, mut update: Update) -> Result<()> {
+fn apply(replica: &mut Replica, since: Option<Cursor>, mut update: Update) -> Result<SyncOutcome> {
     if let Some(current) = replica.cursor() {
         if current.session != update.cursor.session {
             return Err(failed("terminal update belongs to another session"));
         }
         // Another request can already have applied all or part of this reply.
-        if update.cursor.sequence <= current.sequence {
-            return Ok(());
+        if update.cursor.sequence < current.sequence
+            || (update.cursor.sequence == current.sequence && since != Some(current))
+        {
+            return Ok(SyncOutcome::Unchanged);
         }
         if let Change::Delta(events) = &mut update.change {
             let base = since.ok_or_else(|| failed("delta requires a request cursor"))?;
@@ -229,10 +232,28 @@ mod tests {
         apply(&mut replica, Some(cursor), delta(12, &[b"A", b"B"])).unwrap();
         apply(&mut replica, Some(cursor), full).unwrap();
         apply(&mut replica, Some(cursor), delta(11, &[b"A"])).unwrap();
-        let observation = replica_observation(&mut replica).unwrap();
+        let observation = replica_observation(&mut replica, SyncOutcome::Unchanged).unwrap();
         assert_eq!(observation.cursor.sequence, 12);
         assert!(observation.observation.text.contains("baseAB"));
         assert!(!observation.observation.text.contains("baseAAB"));
+    }
+
+    #[tokio::test]
+    async fn same_cursor_checkpoint_reports_replacement_instead_of_unchanged() {
+        let full = checkpoint();
+        let shared = SharedReplica::new(Some(full.cursor.session));
+        let first = shared
+            .synchronize(false, |_| async { Ok(Response::Update(full.clone())) })
+            .await
+            .unwrap();
+        let local = shared.state.borrow().1.session().unwrap().id();
+        let replacement = shared
+            .synchronize(false, |_| async { Ok(Response::Update(full)) })
+            .await
+            .unwrap();
+        assert_eq!(replacement.cursor.sequence, first.cursor.sequence);
+        assert_eq!(replacement.outcome, RemoteSyncOutcome::Full);
+        assert_ne!(shared.state.borrow().1.session().unwrap().id(), local);
     }
 
     #[test]

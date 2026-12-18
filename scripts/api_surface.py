@@ -1,4 +1,4 @@
-"""Review enum extensibility and foreign types using the release's public rustdoc JSON."""
+"""Review construction, extensibility and foreign types in public rustdoc JSON."""
 
 import json
 from collections import defaultdict
@@ -69,10 +69,43 @@ def referenced_ids(value):
                 yield from referenced_ids(child)
 
 
+def construction(item, index, *, variant=False):
+    """Describe external construction syntax, not constructor methods or inhabitation."""
+    data = item['inner']['variant' if variant else 'struct']
+    shape = data['kind']
+    fields = []
+    private = False
+    if isinstance(shape, str):
+        kind = 'unit'
+    else:
+        kind, payload = next(iter(shape.items()))
+        if kind == 'tuple':
+            identifiers = payload
+        else:
+            identifiers = payload['fields']
+            private = payload['has_stripped_fields']
+        for position, identifier in enumerate(identifiers):
+            field = index.get(str(identifier))
+            if field is None or (not variant and field['visibility'] != 'public'):
+                private = True
+            else:
+                fields.append(str(position) if kind == 'tuple' else field['name'])
+    extensibility = 'open' if 'non_exhaustive' in item['attrs'] else 'closed'
+    return {
+        'kind': kind,
+        'extensibility': extensibility,
+        'constructible': extensibility == 'closed' and not private,
+        'public_fields': fields,
+        'has_private_fields': private,
+    }
+
+
 def surface(path):
     doc = json.loads(path.read_bytes())
     paths = doc['paths']
     enums = {}
+    structs = {}
+    variants = {}
     exposures = defaultdict(set)
     for identifier, item in doc['index'].items():
         if item['crate_id'] != 0:
@@ -88,6 +121,13 @@ def surface(path):
         if kind == 'enum' and identifier in paths:
             name = '::'.join(paths[identifier]['path'])
             enums[name] = 'open' if 'non_exhaustive' in item['attrs'] else 'closed'
+            for variant_id in data['variants']:
+                variant = doc['index'][str(variant_id)]
+                variants[f"{name}::{variant['name']}"] = construction(
+                    variant, doc['index'], variant=True)
+        elif kind == 'struct' and identifier in paths:
+            name = '::'.join(paths[identifier]['path'])
+            structs[name] = construction(item, doc['index'])
         # Type definitions and impl headers also carry bounds and associated
         # types. Looking only at functions misses dependency coupling there.
         if kind not in {
@@ -103,7 +143,12 @@ def surface(path):
             crate = doc['external_crates'][str(target['crate_id'])]['name']
             if crate not in {'core', 'alloc', 'std'}:
                 exposures[crate].add('::'.join(target['path']))
-    return {'enums': enums, 'external_types': {k: sorted(v) for k, v in exposures.items()}}
+    return {
+        'enums': enums,
+        'structs': structs,
+        'variants': variants,
+        'external_types': {k: sorted(v) for k, v in exposures.items()},
+    }
 
 
 def report(baseline, current, destination, *, package, feature_set, baseline_package, current_package):

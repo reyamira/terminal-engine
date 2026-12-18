@@ -23,7 +23,7 @@ fn standalone_frame_presentation_sleeps_until_output_or_renderer_deadline() {
     let text = scheduler
         .present(&mut schedule, |session| {
             session.frame()?;
-            let text = session.read("screen", "plain")?;
+            let text = session.screen_text()?;
             Ok((text, Some(deadline)))
         })
         .unwrap();
@@ -65,7 +65,7 @@ fn standalone_frame_presentation_sleeps_until_output_or_renderer_deadline() {
     scheduler
         .present(&mut schedule, |session| {
             session.frame()?;
-            assert!(session.read("screen", "plain")?.contains("updated"));
+            assert!(session.screen_text()?.contains("updated"));
             Ok(((), None))
         })
         .unwrap();
@@ -158,7 +158,7 @@ fn replacement_and_unwind_keep_scheduler_identity_and_readiness() {
         scheduler
             .session(new)
             .unwrap()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("after-unwind")
     );

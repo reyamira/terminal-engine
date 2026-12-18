@@ -100,12 +100,7 @@ async fn attach(client: &Client) -> Result<Cursor> {
     client.call(Request::Claim).await?;
     let mut replica = Replica::new();
     replica.sync(client).await?;
-    while replica
-        .session()?
-        .read("screen", "plain")?
-        .trim()
-        .is_empty()
-    {
+    while replica.session()?.screen_text()?.trim().is_empty() {
         replica.watch(client).await?;
     }
     Ok(replica.cursor().unwrap())

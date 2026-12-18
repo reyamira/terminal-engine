@@ -1,6 +1,6 @@
 use super::{Args, COLUMNS, ROWS, Result};
 use terminal_engine::{
-    EglDevice, GpuRenderer as EglRenderer, Session,
+    EglDevice, NativeGpuRenderer as EglRenderer, Session,
     dmabuf::vulkan,
     wgpu_renderer::{GpuRenderer, GpuResources, Readback, RenderOptions},
 };

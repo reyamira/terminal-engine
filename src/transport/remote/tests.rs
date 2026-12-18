@@ -27,20 +27,15 @@ fn wait_until(session: &mut Session, ready: impl Fn(&Session) -> bool) {
         assert!(
             session.is_alive() || !session.output_drained(),
             "remote client exited before the expected output: {:?}",
-            session.read("screen", "plain")
+            session.screen_text()
         );
         let remaining = deadline
             .checked_duration_since(Instant::now())
-            .unwrap_or_else(|| {
-                panic!(
-                    "remote interaction timed out: {:?}",
-                    session.read("screen", "plain")
-                )
-            });
+            .unwrap_or_else(|| panic!("remote interaction timed out: {:?}", session.screen_text()));
         receiver.recv_timeout(remaining).unwrap_or_else(|error| {
             panic!(
                 "remote interaction failed: {error}: {:?}",
-                session.read("screen", "plain")
+                session.screen_text()
             )
         });
     }
@@ -54,20 +49,17 @@ pub(super) fn wait_for_exit(session: &mut Session) {
 
 pub(super) fn exercise(mut session: Session) {
     wait_until(&mut session, |session| {
-        session.read("screen", "plain").unwrap().contains("READY")
+        session.screen_text().unwrap().contains("READY")
     });
     session.send(b"~. ' $(printf not-expanded); &\n").unwrap();
     wait_until(&mut session, |session| {
-        session
-            .read("screen", "plain")
-            .unwrap()
-            .contains("RESIZE-READY")
+        session.screen_text().unwrap().contains("RESIZE-READY")
     });
     session.resize(91, 31, 10, 20).unwrap();
     // Wake shells that defer a trapped signal while a read is blocked.
     session.send(b"go\n").unwrap();
     wait_for_exit(&mut session);
-    let screen = session.read("screen", "plain").unwrap();
+    let screen = session.screen_text().unwrap();
     assert!(
         screen.contains("VALUE=<~. ' $(printf not-expanded); &>"),
         "{screen}"

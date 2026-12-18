@@ -283,7 +283,7 @@ async fn input(client: &Client, id: Uuid, bytes: &[u8]) -> Result<()> {
 
 async fn expect(replica: &mut Replica, client: &Client, expected: &str) -> Result<()> {
     loop {
-        let screen = replica.session()?.read("screen", "plain")?;
+        let screen = replica.session()?.screen_text()?;
         if screen.contains("WAN-BAD-INPUT") {
             return Err("unexpected PTY input".into());
         }

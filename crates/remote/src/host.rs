@@ -278,10 +278,10 @@ impl Host {
                         if recording {
                             session.start_recording_with_limits(
                                 terminal_engine::recording::Options::default(),
-                                terminal_engine::recording::RetentionLimits {
-                                    max_events: 16384,
-                                    max_heap_bytes: 8 * 1024 * 1024,
-                                },
+                                terminal_engine::recording::RetentionLimits::new(
+                                    16384,
+                                    8 * 1024 * 1024,
+                                ),
                             )?;
                         }
                         session.start_stream(

@@ -88,7 +88,7 @@ impl Wait {
         let signal_revision = session.activity_revisions().1;
         let event_cursor = session.event_cursor();
         let visible_text = capture_text
-            .then(|| session.read("viewport", "plain"))
+            .then(|| session.read(crate::ReadScope::Viewport, crate::ReadFormat::Plain))
             .transpose()
             .map_err(Error::Session)?;
         self.check_status(Instant::now())?;

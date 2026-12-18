@@ -19,9 +19,14 @@ use tokio::time::timeout;
 const LOCAL: &[u8] = b"terminal-engine/control/2";
 const TYPED_LOCAL: &[u8] = b"terminal-engine/control/2/errors/1";
 const ENGINE_LOCAL: &[u8] = b"terminal-engine/control/2/errors/2";
+const REMOTE_LOCAL: &[u8] = b"terminal-engine/control/2/errors/3";
 
 pub(super) fn engine_errors(conn: &Connection) -> bool {
-    conn.alpn() == ENGINE_LOCAL
+    conn.alpn() == ENGINE_LOCAL || remote_errors(conn)
+}
+
+pub(super) fn remote_errors(conn: &Connection) -> bool {
+    conn.alpn() == REMOTE_LOCAL
 }
 const DEADLINE: Duration = Duration::from_secs(15);
 const PART: usize = 256 * 1024;
@@ -69,11 +74,13 @@ enum Part {
     Io(String),
     // Appended only after ENGINE_LOCAL negotiation.
     Engine(crate::EngineFailure),
+    // Appended only after REMOTE_LOCAL negotiation.
+    Remote(crate::RemoteFailure),
 }
 
 impl Part {
     fn failure(error: Error, alpn: &[u8]) -> Self {
-        let typed = alpn == TYPED_LOCAL || alpn == ENGINE_LOCAL;
+        let typed = alpn == TYPED_LOCAL || alpn == ENGINE_LOCAL || alpn == REMOTE_LOCAL;
         match error {
             Error::Denied => Self::Denied,
             Error::Busy => Self::Busy,
@@ -81,7 +88,12 @@ impl Part {
             Error::Invalid(message) if typed => Self::Invalid(message),
             Error::Disconnected(message) if typed => Self::Disconnected(message),
             Error::Io(error) if typed => Self::Io(error.to_string()),
-            Error::Engine(error) if alpn == ENGINE_LOCAL => Self::Engine(error.into()),
+            Error::Engine(error) if alpn == ENGINE_LOCAL || alpn == REMOTE_LOCAL => {
+                Self::Engine(error.into())
+            }
+            Error::Persistence(error) if alpn == REMOTE_LOCAL => {
+                Self::Remote(Error::Persistence(error).into())
+            }
             // Legacy clients keep their original Failure text. Remote strings
             // are never parsed as typed errors, even on the new protocol.
             other => Self::Failure(other.to_string()),
@@ -143,6 +155,7 @@ pub(super) async fn loopback(key: SecretKey) -> Result<Endpoint> {
         .portmapper_config(PortmapperConfig::Disabled)
         .net_report_config(NetReportConfig::minimal())
         .alpns(vec![
+            REMOTE_LOCAL.to_vec(),
             ENGINE_LOCAL.to_vec(),
             TYPED_LOCAL.to_vec(),
             LOCAL.to_vec(),
@@ -220,11 +233,14 @@ impl DeviceClient {
     }
 
     async fn connect_local(&self) -> Result<Connection> {
-        let options =
-            ConnectOptions::new().with_additional_alpns(vec![TYPED_LOCAL.to_vec(), LOCAL.to_vec()]);
+        let options = ConnectOptions::new().with_additional_alpns(vec![
+            ENGINE_LOCAL.to_vec(),
+            TYPED_LOCAL.to_vec(),
+            LOCAL.to_vec(),
+        ]);
         timeout(DEADLINE, async {
             self.endpoint
-                .connect_with_opts(self.local_addr(), ENGINE_LOCAL, options)
+                .connect_with_opts(self.local_addr(), REMOTE_LOCAL, options)
                 .await
                 .map_err(lost)?
                 .await
@@ -322,6 +338,7 @@ impl DeviceClient {
                     Part::Busy => return Err(Error::Busy),
                     Part::Uncertain(e) => return Err(Error::Uncertain(e)),
                     Part::Engine(failure) => return Err(failure.into_error()),
+                    Part::Remote(failure) => return Err(failure.into_error()),
                     Part::Data(data) | Part::End(data) => data,
                 };
                 if bytes.len() + data.len() > MAX_REPLY {

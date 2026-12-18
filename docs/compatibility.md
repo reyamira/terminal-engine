@@ -97,7 +97,7 @@ A dependency can enable `shared-io` even if another dependency disables default 
 | Native remote transport | New peers negotiate a common protocol version and capabilities. This checkout supports protocol 2. |
 | Legacy remote transport | `terminal-engine/remote/2` peers retain a limited feature set without optional negotiation. |
 | Older endpoints | Compatibility does not extend to 0.1.3 endpoints. Upgrade both ends before attachment. |
-| Device local broker | Prefer `terminal-engine/control/2/errors/2`. Negotiate older error formats with older applications. |
+| Device local broker | Prefer `terminal-engine/control/2/errors/3`. Negotiate older error formats with older applications. |
 | Operations contracts | Pin a trusted projected contract identity for the selected CLI, socket, or MCP surface. |
 
 Wire versions are independent of crate release numbers.
@@ -170,6 +170,21 @@ Select `device` to build `terminal-engine-supervisor`.
 `device::lock` returns a `StateLock` guard. Hold it for the entire operation.
 Dropping it releases the lock immediately, including during a fork.
 
+### Changes after `1.0.0-rc.1`
+
+- For plain active screen text, use `session.screen_text()` or `view.screen_text()`.
+  For other reads, pass `ReadScope::{Screen, Viewport, History}` and `ReadFormat::{Plain, Vt, Html}` variants instead of strings.
+  The viewport follows the observer's scroll position. The active screen does not.
+- Import `NativeGpuRenderer` for native EGL. The portable renderer remains `wgpu_renderer::GpuRenderer`.
+- Check the remote synchronization outcome. On `SyncOutcome::Full`, recreate views from the replacement local session.
+  The host identity can stay the same even though the local session changed.
+- Peers negotiate `remote_errors` separately from `engine_errors`. The local broker uses
+  `terminal-engine/control/2/errors/3` for typed denial, busy, invalid input and persistence failures.
+  Older peers can still return text. Never infer retry safety from that text or from an unknown error.
+- Start evolving options with `Default`. For required inputs use constructors such as
+  `WorkflowStep::new` and `RetentionLimits::new`. Include `..` when matching extensible payloads.
+  Unknown workflow results do not establish success.
+
 ### Migrating from `0.9.0` to the next release
 
 These are Rust source changes. They do not introduce a new protocol or persistence format.
@@ -217,7 +232,7 @@ Use `SIGNAL_PROTOCOLS` to enumerate the current decoders. A new Rust variant sti
 
 Remote `Error`, `Request` and `Response` also require fallback arms.
 Peers negotiate `engine_errors` before sending typed engine failures. Earlier peers retain string failures.
-Local control prefers `terminal-engine/control/2/errors/2` and accepts the two previous protocols.
+Local control added `terminal-engine/control/2/errors/2` for engine errors and retains earlier formats.
 Do not retry a command merely because an engine error reports I/O failure. It is not a transport disconnect.
 
 Use `Error::kind()` for GPU recovery decisions. Device loss, recovery required, out-of-memory and timeout are distinct.

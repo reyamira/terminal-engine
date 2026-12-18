@@ -169,3 +169,31 @@ fn invalid_key_fails_before_starting_a_runtime() {
     });
     assert!(matches!(result, Err(RemoteError::Invalid { .. })));
 }
+
+#[test]
+fn remote_errors_keep_actionable_categories_and_uncertainty() {
+    use terminal_engine::persistence::{Error as PersistenceError, ErrorKind};
+    use terminal_engine_remote::Error;
+    assert!(matches!(remote(Error::Denied), RemoteError::Denied));
+    assert!(matches!(remote(Error::Busy), RemoteError::Busy));
+    assert!(matches!(
+        remote(Error::Invalid("access denied".into())),
+        RemoteError::Invalid { detail } if detail == "access denied"
+    ));
+    assert!(matches!(
+        remote(PersistenceError {
+            kind: ErrorKind::Integrity,
+            message: "checkpoint mismatch".into(),
+        }.into()),
+        RemoteError::Persistence { category: PersistenceErrorCategory::Integrity, detail }
+            if detail == "checkpoint mismatch"
+    ));
+    assert!(matches!(
+        remote(Error::Uncertain("query the receipt".into())),
+        RemoteError::Uncertain { .. }
+    ));
+    assert!(matches!(
+        remote(Error::Remote("access denied".into())),
+        RemoteError::Failed { .. }
+    ));
+}

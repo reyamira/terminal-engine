@@ -498,14 +498,17 @@ fn visible_updates_drop_history_metadata_and_inactive_screen() {
     assert!(recovered.metadata().title.is_empty());
     assert!(recovered.metadata().cwd.is_none());
     let mut visible = recovered.restore(SessionOptions::default()).unwrap();
-    let screen = visible.view().unwrap().read("screen", "plain").unwrap();
+    let screen = visible.view().unwrap().screen_text().unwrap();
     assert!(screen.contains("public-visible"));
     assert!(!screen.contains("private"));
     assert!(
         visible
             .view()
             .unwrap()
-            .read("history", "plain")
+            .read(
+                terminal_engine::ReadScope::History,
+                terminal_engine::ReadFormat::Plain
+            )
             .unwrap()
             .is_empty()
     );
@@ -514,7 +517,7 @@ fn visible_updates_drop_history_metadata_and_inactive_screen() {
         !visible
             .view()
             .unwrap()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("private")
     );
@@ -633,10 +636,7 @@ fn recording_export_seals_real_output_without_input_capture() {
             source
                 .start_recording_with_limits(
                     terminal_engine::recording::Options::default(),
-                    terminal_engine::recording::RetentionLimits {
-                        max_events: 100,
-                        max_heap_bytes: 1024 * 1024,
-                    },
+                    terminal_engine::recording::RetentionLimits::new(100, 1024 * 1024),
                 )
                 .unwrap();
             source.feed(b"recorded-output").unwrap();

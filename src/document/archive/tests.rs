@@ -69,7 +69,7 @@ fn archive_failure_never_interrupts_the_terminal() -> Result<()> {
     session.feed(b"\x1b]133;C\x07abc\x1b]133;D;0\x07")?;
     assert!(archive.flush().is_err());
     session.feed(b"still alive")?;
-    assert!(session.read("screen", "plain")?.contains("still alive"));
+    assert!(session.screen_text()?.contains("still alive"));
     assert!(archive.page(0, 1)?.is_empty());
     Ok(())
 }

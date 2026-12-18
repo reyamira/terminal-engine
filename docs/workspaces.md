@@ -221,6 +221,8 @@ Both workspace exchange protocols carry these snapshots without changing their r
 Catalog limits bound workspace count, total membership, per-workspace membership, metadata bytes, and serialized file bytes.
 Archived groups count toward those limits.
 Batch limits bound retained attachment count, concurrent operations, and each member's deadline.
+Create `Limits` and `BatchLimits` with `Default`, then change their public fields.
+Their fields can grow without requiring caller changes.
 The deadline includes route resolution and attachment or recovery.
 The same bounds apply to authenticated discovery.
 Cancellation stops pending work without repeating input or discarding retained clients.

@@ -3,7 +3,7 @@ use super::egl_present::Presenter;
 use super::{Args, CASES, COLUMNS, ROWS, Result, Run, report, save, session, workload};
 use std::time::Instant;
 use terminal_engine::{
-    EglDevice, GpuRenderer as EglRenderer, Session, View,
+    EglDevice, NativeGpuRenderer as EglRenderer, Session, View,
     dmabuf::vulkan,
     wgpu_renderer::{
         GpuBatch, GpuRenderer, GpuResources, PresentationTarget, Readback, RenderOptions, wgpu,

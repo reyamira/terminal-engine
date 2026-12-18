@@ -54,7 +54,7 @@ fn until(session: &mut Session, rx: &mpsc::Receiver<()>, condition: impl Fn(&mut
 
 fn ready(session: &mut Session, rx: &mpsc::Receiver<()>) {
     until(session, rx, |session| {
-        session.read("screen", "plain").unwrap().contains("READY")
+        session.screen_text().unwrap().contains("READY")
     });
 }
 
@@ -80,12 +80,7 @@ fn graceful_shutdown_retains_final_output_status_and_host_waker() {
             Some(ProcessTermination::Exited { code: 17 })
         );
         assert!(outcome.output_drained && !outcome.timed_out);
-        assert!(
-            session
-                .read("screen", "plain")
-                .unwrap()
-                .contains("FINAL OUTPUT")
-        );
+        assert!(session.screen_text().unwrap().contains("FINAL OUTPUT"));
         // Shutdown must retain the registered host callback, including later requests.
         session.request_shutdown(Duration::ZERO).unwrap();
         rx.recv_timeout(LIMIT).unwrap();
@@ -127,11 +122,10 @@ fn shutdown_kills_descendant_after_direct_child_was_reaped() {
             "import os,signal\nr,w=os.pipe()\npid=os.fork()\nif pid==0:\n os.close(r)\n signal.signal(signal.SIGHUP,signal.SIG_IGN)\n os.write(w,b'R')\n os.close(w)\n while True: signal.pause()\nos.close(w)\nos.read(r,1)\nprint('CHILD',pid,flush=True)\nos._exit(23)\n",
         );
         until(&mut session, &rx, |session| {
-            session.termination().is_some()
-                && session.read("screen", "plain").unwrap().contains("CHILD")
+            session.termination().is_some() && session.screen_text().unwrap().contains("CHILD")
         });
         assert!(!session.output_drained());
-        let screen = session.read("screen", "plain").unwrap();
+        let screen = session.screen_text().unwrap();
         let pid: i32 = screen
             .split_whitespace()
             .skip_while(|part| *part != "CHILD")
@@ -210,12 +204,7 @@ fn shutdown_drains_already_exited_process_without_replacing_status() {
             Some(ProcessTermination::Exited { code: 31 })
         );
         assert!(outcome.output_drained && !outcome.timed_out);
-        assert!(
-            session
-                .read("screen", "plain")
-                .unwrap()
-                .contains("final-before-exit")
-        );
+        assert!(session.screen_text().unwrap().contains("final-before-exit"));
     });
 }
 

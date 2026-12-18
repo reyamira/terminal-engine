@@ -148,7 +148,7 @@ async fn exercise(client: &Client) -> Result {
     while !replica.is_complete() {
         replica.watch(client).await?;
     }
-    let screen = replica.session()?.read("screen", "plain")?;
+    let screen = replica.session()?.screen_text()?;
     if replica.exit_code() != Some(0)
         || !screen.lines().any(|line| line.trim_end() == "REMOTE:ready")
     {

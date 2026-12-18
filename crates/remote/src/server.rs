@@ -6,7 +6,7 @@ mod streams;
 pub(crate) use authorization::wait_expiry;
 use authorization::{Grant, unexpired};
 use connection::serve;
-#[cfg(feature = "device")]
+#[cfg(any(feature = "device", test))]
 pub(crate) use streams::reply;
 
 #[cfg(feature = "device")]
@@ -361,6 +361,7 @@ struct ConnectionState<'a> {
     grant: &'a Grant,
     service: &'a Service,
     engine_errors: std::sync::atomic::AtomicBool,
+    remote_errors: std::sync::atomic::AtomicBool,
     #[cfg(feature = "blobs")]
     attachment: tokio::sync::RwLock<()>,
     #[cfg(feature = "blobs")]

@@ -150,11 +150,7 @@ fn retirement_error_retains_real_pool_ownership() -> Result<()> {
     assert!(producer.completion_fds().next().is_none());
     assert!(producer.attach(22, true).is_err());
     assert_eq!(producer.pool_states().count(), 1);
-    assert!(
-        session
-            .read("screen", "plain")?
-            .contains("GPU retirement ownership")
-    );
+    assert!(session.screen_text()?.contains("GPU retirement ownership"));
     producer.close()?;
     let retained_fd = ready.into_iter().next().unwrap().fd;
     assert!(std::fs::File::from(retained_fd).metadata()?.len() > 0);

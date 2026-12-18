@@ -145,7 +145,7 @@ async fn input(client: &Client, id: Uuid, bytes: &[u8]) -> Result<terminal_engin
 
 async fn output(replica: &mut Replica, client: &Client, expected: &str) -> Result<()> {
     loop {
-        let screen = replica.session()?.read("screen", "plain")?;
+        let screen = replica.session()?.screen_text()?;
         assert!(!screen.contains("BAD-INPUT"));
         if screen.lines().any(|line| line.trim_end() == expected) {
             return Ok(());

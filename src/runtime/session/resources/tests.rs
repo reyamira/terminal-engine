@@ -168,7 +168,7 @@ fn disabling_history_uses_native_pruning_and_preserves_screen() {
     limits.image_bytes_per_screen = 0;
     session.set_resource_limits(limits).unwrap();
     assert_eq!(session.info().scrollback_rows, 0);
-    assert!(session.read("screen", "plain").unwrap().contains("current"));
+    assert!(session.screen_text().unwrap().contains("current"));
     assert_eq!(session.resource_limits().unwrap().scrollback_bytes, Some(0));
     assert_eq!(session.resource_limits().unwrap().image_bytes_per_screen, 0);
 }

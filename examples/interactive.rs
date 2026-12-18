@@ -132,7 +132,12 @@ fn run() -> terminal_engine::Result<i32> {
                 write!(
                     stdout,
                     "\x1b[?25l\x1b[H\x1b[2J{}\x1b[{};{}H{}",
-                    session.read("screen", "vt")?.replace('\n', "\r\n"),
+                    session
+                        .read(
+                            terminal_engine::ReadScope::Screen,
+                            terminal_engine::ReadFormat::Vt
+                        )?
+                        .replace('\n', "\r\n"),
                     u32::from(cursor.row) + 1,
                     u32::from(cursor.column) + 1,
                     if cursor.visible { "\x1b[?25h" } else { "" }

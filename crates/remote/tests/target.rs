@@ -149,7 +149,7 @@ async fn embedded_owner_keeps_private_sessions_and_survives_a_local_detach() -> 
     sessions.get_mut(&id).unwrap().feed(b" still live").unwrap();
     assert!(
         sessions[&id]
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("owner text still live")
     );

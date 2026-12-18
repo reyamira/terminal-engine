@@ -9,7 +9,7 @@ mod egl_consumer;
 
 use std::{os::fd::AsRawFd, time::Instant};
 use terminal_engine::{
-    EglDevice, GpuDmabufPool, GpuPendingDmabuf, GpuRenderer, Session, SessionOptions,
+    EglDevice, GpuDmabufPool, GpuPendingDmabuf, NativeGpuRenderer, Session, SessionOptions,
 };
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
@@ -45,7 +45,8 @@ fn main() -> Result<()> {
     }
     let mut producer_device = EglDevice::new(&node)?;
     // The owned EGL host outlives every renderer and its shared consumers.
-    let mut gpu = unsafe { GpuRenderer::from_egl("monospace", 14.0, producer_device.handles())? };
+    let mut gpu =
+        unsafe { NativeGpuRenderer::from_egl("monospace", 14.0, producer_device.handles())? };
     println!("graphics={} node={node}", gpu.graphics_info()?);
     let metrics = gpu.metrics();
     let mut session = Session::replay({

@@ -41,12 +41,7 @@ fn final_output_survives_exit_and_bounded_service() {
     let session = scheduler.session(id).unwrap();
     assert_eq!(session.info().exit_code, Some(7));
     assert!(session.info().scrollback_rows > 29_900);
-    assert!(
-        session
-            .read("screen", "plain")
-            .unwrap()
-            .contains("final-marker")
-    );
+    assert!(session.screen_text().unwrap().contains("final-marker"));
 }
 
 #[test]
@@ -102,7 +97,7 @@ fn host_mutation_is_serviced_after_unwind() {
         scheduler
             .session(id)
             .unwrap()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("host-marker")
     );

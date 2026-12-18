@@ -277,6 +277,13 @@ impl Scheduler {
         Some((session.id(), result))
     }
 
+    /// Send input on the owner thread and refresh scheduling afterward.
+    pub fn send(&mut self, id: SessionId, bytes: &[u8]) -> Result<()> {
+        self.with_session(id, |session| session.send(bytes))
+            .ok_or_else(|| crate::Error::invalid("session is not scheduled"))?
+            .1
+    }
+
     /// Detach notifications and return ownership with the currently applied resource limits.
     pub fn remove(&mut self, id: SessionId) -> Option<Session> {
         let session = self.take_entry(id)?.session;

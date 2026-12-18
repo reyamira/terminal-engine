@@ -301,7 +301,7 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
                     ensure!(
                         !replica
                             .session()?
-                            .read("screen", "plain")?
+                            .screen_text()?
                             .contains("BAD-INPUT"),
                         "PTY received unexpected input"
                     );
@@ -484,7 +484,7 @@ pub(super) async fn expect_output(
     expected: &str,
 ) -> Result<()> {
     loop {
-        let screen = replica.session()?.read("screen", "plain")?;
+        let screen = replica.session()?.screen_text()?;
         if screen.lines().any(|line| line.trim_end() == expected) {
             return Ok(());
         }

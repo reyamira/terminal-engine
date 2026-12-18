@@ -14,6 +14,8 @@ impl Session {
     /// Read native viewport, screen, or history text in a supported native format.
     /// This is sensitive terminal content, unlike diagnostics_json().
     pub fn read(&self, scope: String, format: String) -> Result<String> {
+        let scope = scope.parse().map_err(crate::engine)?;
+        let format = format.parse().map_err(crate::engine)?;
         self.request(|reply| owner::Request::Read(scope, format, reply))
     }
 

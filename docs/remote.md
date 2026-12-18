@@ -72,17 +72,29 @@ across client crashes, save your own UUID before calling `input(id, bytes)`.
 `send` generates an ID and keeps the last unconfirmed ID in `diagnostics()`.
 Never infer command execution from an input acknowledgement.
 
+`sync()` and `watch()` return `SyncOutcome`: `Full`, `Delta`, or `Unchanged`.
+`Full` replaces the local `Session`, even when the host cursor is unchanged.
+Rebind views, renderers, and event subscriptions to `replica().session()?` after `Full`.
+`Delta` keeps the local session. `Unchanged` means no local state changed.
+`resume()` and `reconnect()` also return this outcome.
+Cancellable calls return `None` on cancellation, or `Some(outcome)` on success.
+`Synchronizer` includes the outcome in `SynchronizationState::Synchronized(outcome)`.
+Foreign clients receive `RemoteObservation.outcome` with the same three cases.
+
 For the published version:
 
 ```toml
 [dependencies]
 terminal-engine = "=1.0.0-rc.1"
-terminal-engine-remote = { version = "=1.0.0-rc.1", features = ["directory", "blobs"] }
+terminal-engine-remote = "=1.0.0-rc.1"
 ```
 
-The remote crate requires neither feature for direct PTY connections.
-`directory` includes `device`. Use `device` alone to omit the directory database.
-`blobs` enables the streaming export path independently.
+Direct PTY connections need no optional remote features.
+Optional features:
+
+- `directory` includes `device` and the directory database.
+- `device` enables device services without the directory database.
+- `blobs` enables streaming exports independently.
 
 With the optional `history-store` feature, set `"history": true` and
 `"history_store": "/private/path/history.redb"` in the standalone host config.
@@ -167,6 +179,8 @@ replace existing files. File grants do not sandbox a shell with write access.
 
 In Rust, use `Client::call` with `List`, `Attach`, then `Claim` for input.
 Use `Replica::sync` followed by `Replica::watch` until `is_complete()`.
+These methods return the same `SyncOutcome` as `TargetClient`.
+After `Full`, rebind session-derived handles to `replica.session()?`.
 The host sends ordered changes or a full snapshot after a gap. A reconnect
 restores the attachment, never the writer grant. Keep the UUID of each input.
 After an uncertain write, query `Receipt` rather than sending again. Missing

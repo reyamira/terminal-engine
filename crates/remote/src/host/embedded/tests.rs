@@ -208,7 +208,7 @@ fn interleaved_sessions_apply_contiguous_deltas_and_reshare_rejects_stale_cursor
                 .unwrap()
                 .view()
                 .unwrap()
-                .read("screen", "plain")
+                .screen_text()
                 .unwrap()
                 .contains(text)
         );
@@ -338,7 +338,7 @@ fn watch_observes_output_published_before_its_pending_reply_is_received() {
             .unwrap()
             .view()
             .unwrap()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("early")
     );

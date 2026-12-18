@@ -79,6 +79,7 @@ fn release_negotiation_tolerates_extensions_but_never_enables_unoffered_errors()
     let offer: crate::protocol::Negotiation = serde_json::from_slice(&old_offer).unwrap();
     let selected = offer.select(crate::Capabilities::native(false)).unwrap();
     assert!(!selected.capabilities.supports("engine_errors"));
+    assert!(!selected.capabilities.supports("remote_errors"));
     let old_selected: released::protocol::NegotiationReply = serde_json::from_slice(
         &serde_json::to_vec(&crate::protocol::NegotiationReply::Supported(selected)).unwrap(),
     )
@@ -96,6 +97,7 @@ fn release_negotiation_tolerates_extensions_but_never_enables_unoffered_errors()
     let selected: crate::NegotiatedProtocol =
         serde_json::from_slice(&serde_json::to_vec(&selected).unwrap()).unwrap();
     assert!(!selected.capabilities.supports("engine_errors"));
+    assert!(!selected.capabilities.supports("remote_errors"));
 
     let extended = json!({"version":2,"legacy":false,"future_metadata":true,
         "capabilities":{"operations":["future_extension"],"future_metadata":true}});
@@ -371,9 +373,8 @@ async fn incompatible_replies_stop_before_initialization_without_retry() {
     .expect("incompatible negotiation must not enter transport retries");
 }
 
-#[cfg(feature = "device")]
 #[tokio::test]
-async fn released_response_reader_receives_engine_errors_as_string_failures() {
+async fn released_response_reader_receives_typed_errors_as_legacy_results() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
         let address = loopback(&endpoint);
@@ -396,22 +397,38 @@ async fn released_response_reader_receives_engine_errors_as_string_failures() {
             .await
             .unwrap();
             for wrapped in [false, true] {
-                assert!(matches!(
-                    receive::<Request>(&mut wire).await.unwrap(),
-                    Request::List
-                ));
-                let failure = terminal_engine::Error::new(
-                    terminal_engine::ErrorKind::Unsupported,
-                    "engine operation unsupported",
-                );
-                let result = if wrapped {
-                    Ok(Response::EngineFailure(failure.into()))
-                } else {
-                    Err(Error::Engine(failure))
-                };
-                crate::server::reply(&mut wire, result, engine_errors)
-                    .await
-                    .unwrap();
+                for error in [
+                    Error::Denied,
+                    Error::Busy,
+                    Error::Invalid("bad request".into()),
+                    terminal_engine::persistence::Error {
+                        kind: terminal_engine::persistence::ErrorKind::Integrity,
+                        message: "checkpoint failed".into(),
+                    }
+                    .into(),
+                    terminal_engine::Error::new(
+                        terminal_engine::ErrorKind::Unsupported,
+                        "engine operation unsupported",
+                    )
+                    .into(),
+                    Error::Uncertain("query the receipt".into()),
+                ] {
+                    assert!(matches!(
+                        receive::<Request>(&mut wire).await.unwrap(),
+                        Request::List
+                    ));
+                    let result = if wrapped {
+                        Ok(match error {
+                            Error::Engine(error) => Response::EngineFailure(error.into()),
+                            error => Response::RemoteFailure(error.into()),
+                        })
+                    } else {
+                        Err(error)
+                    };
+                    crate::server::reply(&mut wire, result, engine_errors, false)
+                        .await
+                        .unwrap();
+                }
             }
             connection.closed().await;
         });
@@ -431,13 +448,18 @@ async fn released_response_reader_receives_engine_errors_as_string_failures() {
         let _: released::protocol::NegotiationReply =
             released::receive(&mut receive).await.unwrap();
         for _ in 0..2 {
+            for _ in 0..5 {
+                released::send(&mut send, &released::protocol::Request::List).await;
+                assert!(matches!(
+                    released::receive(&mut receive).await.unwrap(),
+                    released::protocol::Response::Failure(_)
+                ));
+            }
             released::send(&mut send, &released::protocol::Request::List).await;
-            let released::protocol::Response::Failure(message) =
-                released::receive(&mut receive).await.unwrap()
-            else {
-                panic!("typed errors must not reach released readers");
-            };
-            assert!(message.contains("engine operation unsupported"));
+            assert!(matches!(
+                released::receive(&mut receive).await.unwrap(),
+                released::protocol::Response::Uncertain(message) if message == "query the receipt"
+            ));
         }
         connection.close(0u32.into(), b"done");
         peer.await.unwrap();

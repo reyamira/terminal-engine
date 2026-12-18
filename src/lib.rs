@@ -1,4 +1,5 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(any(feature = "session", not(doctest)), doc = include_str!("../README.md"))]
 //! Single-owner Ghostty sessions with built-in terminal intelligence.
 //! Use an owned PTY, attach an existing host transport, or replay bytes without a process.
 //! Terminal reports and snapshot contents are data, not authorization.
@@ -154,12 +155,16 @@ pub struct ResumeProgram {
     pub cwd: std::path::PathBuf,
 }
 
+/// Native Ghostty EGL renderer. For a caller-owned WGPU device, use
+/// `wgpu_renderer::GpuRenderer` with `render-gpu` instead.
+#[cfg(feature = "native-offscreen")]
+pub use libghostty_vt::offscreen::GpuRenderer as NativeGpuRenderer;
 #[cfg(feature = "native-offscreen")]
 pub use libghostty_vt::offscreen::{
     GpuAppearance, GpuColor, GpuDeviceState, GpuDmabuf, GpuDmabufLease, GpuDmabufPool,
     GpuDmabufStats, GpuEglContext, GpuError, GpuErrorKind, GpuFontOptions, GpuFrame, GpuFrameInfo,
     GpuHost, GpuImeRect, GpuMetrics, GpuPendingDmabuf, GpuPendingSnapshot, GpuPixels,
-    GpuRenderLimits, GpuRenderer, GpuStats, GpuSynchronizedOutput,
+    GpuRenderLimits, GpuStats, GpuSynchronizedOutput,
 };
 
 #[cfg(feature = "native-offscreen")]

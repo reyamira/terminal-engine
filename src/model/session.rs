@@ -3,6 +3,54 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
+/// Terminal rows to read without changing the viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReadScope {
+    Viewport,
+    Screen,
+    History,
+}
+
+impl std::str::FromStr for ReadScope {
+    type Err = crate::Error;
+
+    fn from_str(value: &str) -> crate::Result<Self> {
+        match value {
+            "viewport" => Ok(Self::Viewport),
+            "screen" => Ok(Self::Screen),
+            "history" => Ok(Self::History),
+            _ => Err(crate::Error::invalid(
+                "scope must be viewport, screen, or history",
+            )),
+        }
+    }
+}
+
+/// Encoding for terminal text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReadFormat {
+    Plain,
+    Vt,
+    Html,
+}
+
+impl std::str::FromStr for ReadFormat {
+    type Err = crate::Error;
+
+    fn from_str(value: &str) -> crate::Result<Self> {
+        match value {
+            "plain" => Ok(Self::Plain),
+            "vt" => Ok(Self::Vt),
+            "html" => Ok(Self::Html),
+            _ => Err(crate::Error::invalid("format must be plain, vt, or html")),
+        }
+    }
+}
+
 pub(crate) fn dimensions(columns: u32, rows: u32) -> crate::Result<(u16, u16)> {
     let columns = u16::try_from(columns)
         .ok()
@@ -106,7 +154,8 @@ pub enum ReplyPolicy {
     Disabled,
 }
 
-/// Session settings. Start with [`Self::default`] and change the required fields.
+/// Session settings. Start with [`Self::default`] or [`Self::bounded`], then use
+/// fluent methods or change public fields. Session creation validates geometry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
@@ -152,6 +201,84 @@ pub struct SessionOptions {
     pub image_temp_file_access: bool,
     #[serde(default)]
     pub image_shared_memory_access: bool,
+}
+
+impl SessionOptions {
+    /// Start with finite retention limits and otherwise unchanged defaults.
+    ///
+    /// Scrollback uses an 8 MiB byte budget and approximately 10,000 lines.
+    /// Decoded Kitty images use at most 16 MiB per screen (32 MiB across both).
+    /// The event journal retains the newest 1,024 events in memory, not on disk.
+    ///
+    /// Native scrollback pruning uses whole pages. Event payload sizes vary.
+    /// These limits do not cap total process memory or the owned PTY queue.
+    /// A scheduler can further restrict native resource limits.
+    pub fn bounded() -> Self {
+        Self::default()
+            .with_scrollback_bytes(8 * 1024 * 1024)
+            .with_scrollback_lines(10_000)
+            .with_image_storage_limit(16 * 1024 * 1024)
+            .with_event_retention(1024)
+    }
+
+    /// Set grid dimensions. Session creation validates native and PTY bounds.
+    #[must_use]
+    pub fn with_size(mut self, columns: u32, rows: u32) -> Self {
+        self.columns = columns;
+        self.rows = rows;
+        self
+    }
+
+    /// Set cell dimensions in pixels. Session creation validates pixel bounds.
+    #[must_use]
+    pub fn with_cell_size(mut self, width: u32, height: u32) -> Self {
+        self.cell_width = width;
+        self.cell_height = height;
+        self
+    }
+
+    /// Select the interactive shell. `spawn_command` uses its supplied command.
+    #[must_use]
+    pub fn with_shell(mut self, shell: impl Into<String>) -> Self {
+        self.shell = Some(shell.into());
+        self
+    }
+
+    /// Set the working directory. A supplied command's directory takes precedence.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    /// Limit scrollback lines at native page granularity. Zero disables history.
+    #[must_use]
+    pub fn with_scrollback_lines(mut self, lines: usize) -> Self {
+        self.scrollback_max_lines = Some(lines);
+        self
+    }
+
+    /// Set the native scrollback byte budget. Zero disables history.
+    #[must_use]
+    pub fn with_scrollback_bytes(mut self, bytes: usize) -> Self {
+        self.scrollback_max_bytes = Some(bytes);
+        self
+    }
+
+    /// Limit decoded Kitty image bytes per screen. Zero disables images.
+    #[must_use]
+    pub fn with_image_storage_limit(mut self, bytes_per_screen: u64) -> Self {
+        self.image_storage_limit = bytes_per_screen;
+        self
+    }
+
+    /// Retain the newest events in memory. Zero disables journal retention.
+    /// This does not disable intelligence or impose an event-payload byte limit.
+    #[must_use]
+    pub fn with_event_retention(mut self, events: usize) -> Self {
+        self.event_retention = Some(events);
+        self
+    }
 }
 
 #[cfg(feature = "recording")]

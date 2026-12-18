@@ -34,12 +34,9 @@ fn released_0_8_checkpoint_chain_restores_and_rebases_to_current_format() {
     let base = RecoveredSnapshot::decode(full, None, &limits).unwrap();
     assert_eq!(base.metadata().captured_at_unix_ms, 8000);
     let mut restored = base.restore(SessionOptions::default()).unwrap();
-    assert_eq!(restored.read("screen", "plain").unwrap(), "released 0.8");
+    assert_eq!(restored.screen_text().unwrap(), "released 0.8");
     restored.feed(b"1mRED").unwrap();
-    assert_eq!(
-        restored.read("screen", "plain").unwrap(),
-        "released 0.8 RED"
-    );
+    assert_eq!(restored.screen_text().unwrap(), "released 0.8 RED");
 
     assert_eq!(
         RecoveredSnapshot::decode(delta, None, &limits)
@@ -68,10 +65,7 @@ fn released_0_8_checkpoint_chain_restores_and_rebases_to_current_format() {
     assert!(restored.intelligence().agent.is_none());
     restored.feed(b"\\").unwrap();
     assert_eq!(restored.intelligence().agent.unwrap().code_agent, "codex");
-    assert_eq!(
-        restored.read("screen", "plain").unwrap(),
-        "released 0.8 RED"
-    );
+    assert_eq!(restored.screen_text().unwrap(), "released 0.8 RED");
 }
 
 #[test]
@@ -176,10 +170,7 @@ fn disk_exhaustion_preserves_the_durable_checkpoint_until_replacement_is_stored(
         .restore(SessionOptions::default())
         .unwrap();
     restored.feed(b"1mRED").unwrap();
-    assert_eq!(
-        restored.read("screen", "plain").unwrap(),
-        "released 0.8 RED"
-    );
+    assert_eq!(restored.screen_text().unwrap(), "released 0.8 RED");
 
     filler.set_len(0).unwrap();
     let metadata = Metadata::capture(&restored, 9000);
@@ -196,8 +187,5 @@ fn disk_exhaustion_preserves_the_durable_checkpoint_until_replacement_is_stored(
         .unwrap()
         .restore(SessionOptions::default())
         .unwrap();
-    assert_eq!(
-        restored.read("screen", "plain").unwrap(),
-        "released 0.8 RED"
-    );
+    assert_eq!(restored.screen_text().unwrap(), "released 0.8 RED");
 }

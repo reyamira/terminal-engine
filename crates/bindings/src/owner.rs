@@ -24,7 +24,11 @@ pub(super) enum Request {
         Option<RevisionGuard>,
         Reply<Arc<InputReceipt>>,
     ),
-    Read(String, String, Reply<String>),
+    Read(
+        terminal_engine::ReadScope,
+        terminal_engine::ReadFormat,
+        Reply<String>,
+    ),
     Diagnostics(Reply<serde_json::Value>),
     TimelineCapacity(u32, Reply<u32>),
     Timeline(u64, Reply<String>),
@@ -272,7 +276,7 @@ impl Handler for BindingOwner {
                 let result = scheduler
                     .session(id)
                     .ok_or(BindingError::Closed)
-                    .and_then(|session| session.read(&scope, &format).map_err(engine));
+                    .and_then(|session| session.read(scope, format).map_err(engine));
                 let _ = reply.send(result);
             }
             Request::Diagnostics(reply) => {

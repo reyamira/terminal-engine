@@ -6,9 +6,9 @@
 //!
 //! let mut command = Command::new("git");
 //! command.args(["status", "--short"]).current_dir("/work/project");
-//! let mut options = ExecuteOptions::default();
-//! options.timeout = Duration::from_secs(5);
-//! options.max_output_bytes = 64 * 1024;
+//! let options = ExecuteOptions::default()
+//!     .with_timeout(Duration::from_secs(5))
+//!     .with_output_limit(64 * 1024);
 //! let output = execute(command, options)?;
 //! assert!(output.success());
 //! print!("{}", String::from_utf8_lossy(&output.output));
@@ -40,6 +40,24 @@ pub struct ExecuteOptions {
     pub max_output_bytes: usize,
     pub columns: u32,
     pub rows: u32,
+}
+
+impl ExecuteOptions {
+    /// Set the total execution and output-drain deadline.
+    /// Owned PTY cleanup can extend past this deadline.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Retain at most this many bytes from the merged PTY stream.
+    /// Zero discards output. Excess bytes still drain without blocking the child.
+    #[must_use]
+    pub fn with_output_limit(mut self, bytes: usize) -> Self {
+        self.max_output_bytes = bytes;
+        self
+    }
 }
 
 impl Default for ExecuteOptions {
@@ -237,11 +255,9 @@ mod tests {
     use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
 
     fn options(limit: usize) -> ExecuteOptions {
-        ExecuteOptions {
-            timeout: Duration::from_secs(2),
-            max_output_bytes: limit,
-            ..ExecuteOptions::default()
-        }
+        ExecuteOptions::default()
+            .with_timeout(Duration::from_secs(2))
+            .with_output_limit(limit)
     }
 
     fn shell(script: &str) -> Command {
@@ -346,10 +362,7 @@ mod tests {
     fn timeout_cancellation_and_drop_reap_owned_children() {
         let execution = Execute::start(
             shell("IFS= read -r ignored"),
-            ExecuteOptions {
-                timeout: Duration::from_millis(20),
-                ..options(16)
-            },
+            options(16).with_timeout(Duration::from_millis(20)),
         )
         .unwrap();
         let child = pid(&execution);

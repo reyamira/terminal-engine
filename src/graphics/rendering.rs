@@ -43,6 +43,7 @@ pub enum Backend {
 
 /// The selected GPU implementation, if [`Renderer::backend`] is [`Backend::Gpu`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GpuBackend {
     Native,
     Portable,
@@ -50,6 +51,7 @@ pub enum GpuBackend {
 
 /// The GPU operation that caused automatic CPU fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FallbackStage {
     Initialization,
     DeviceFailure,
@@ -92,13 +94,16 @@ pub struct Renderer {
     #[cfg(feature = "render-gpu")]
     portable: Option<portable::State>,
     #[cfg(feature = "native-offscreen")]
-    gpu: Option<crate::GpuRenderer>,
+    gpu: Option<crate::NativeGpuRenderer>,
     #[cfg(feature = "native-offscreen")]
     source: Option<crate::SessionId>,
 }
 
 /// A native texture lease. CPU-only builds cannot construct this type.
-/// With `native-offscreen`, [`Texture::native_mut`] supports native GPU consumers.
+#[cfg_attr(
+    feature = "native-offscreen",
+    doc = "Use [`Texture::native_mut`] for native GPU access."
+)]
 pub struct Texture<'a> {
     #[cfg(feature = "native-offscreen")]
     frame: crate::GpuFrame<'a>,
@@ -343,14 +348,14 @@ impl Renderer {
     /// Access the selected native backend for host creation and diagnostics.
     /// `None` means CPU or portable GPU is selected.
     #[cfg(feature = "native-offscreen")]
-    pub fn gpu(&self) -> Option<&crate::GpuRenderer> {
+    pub fn gpu(&self) -> Option<&crate::NativeGpuRenderer> {
         self.gpu.as_ref()
     }
 
     /// Direct native changes affect subsequent renders. Do not close or detach
     /// this renderer manually; use `rebind_gpu` or a new policy renderer instead.
     #[cfg(feature = "native-offscreen")]
-    pub fn gpu_mut(&mut self) -> Option<&mut crate::GpuRenderer> {
+    pub fn gpu_mut(&mut self) -> Option<&mut crate::NativeGpuRenderer> {
         self.gpu.as_mut()
     }
 

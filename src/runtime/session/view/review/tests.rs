@@ -140,7 +140,9 @@ fn review_search_navigates_wrapped_graphemes_without_moving_viewport() {
         .unwrap();
     let mut view = owner.view().unwrap();
     let owner_revision = owner.revision();
-    let viewport = view.read("viewport", "plain").unwrap();
+    let viewport = view
+        .read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)
+        .unwrap();
     view.review_set_needle("界e\u{301}XYZ").unwrap();
     assert_eq!(finish_search(&mut view).search.total_matches, 1);
     view.review_navigate_match(true).unwrap();
@@ -165,7 +167,11 @@ fn review_search_navigates_wrapped_graphemes_without_moving_viewport() {
         view.review_matches().unwrap(),
         vec![review.search.selected_match.unwrap()]
     );
-    assert_eq!(view.read("viewport", "plain").unwrap(), viewport);
+    assert_eq!(
+        view.read(crate::ReadScope::Viewport, crate::ReadFormat::Plain)
+            .unwrap(),
+        viewport
+    );
     assert_eq!(owner.revision(), owner_revision);
 
     view.review_set_needle("MATCH").unwrap();

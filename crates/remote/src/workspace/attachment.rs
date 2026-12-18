@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Connection fan-out and per-member deadlines, including route resolution.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct BatchLimits {
     pub max_attached: usize,
     pub max_parallel: usize,
@@ -45,6 +46,7 @@ impl BatchLimits {
 }
 
 /// An authenticated membership check, not a cached reachability claim or a grant.
+#[non_exhaustive]
 pub struct Discovery {
     pub member: Member,
     pub available: Result<bool>,
@@ -216,9 +218,9 @@ impl Batch {
                 };
                 async move {
                     let result = match &mut attachment.client {
-                        Some(client) => {
-                            bounded(cancel, limits.member_timeout, client.resume()).await
-                        }
+                        Some(client) => bounded(cancel, limits.member_timeout, client.resume())
+                            .await
+                            .map(|_| ()),
                         None => match route {
                             Some(route) => bounded(
                                 cancel,

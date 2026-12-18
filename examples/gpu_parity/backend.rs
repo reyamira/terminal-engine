@@ -1,6 +1,6 @@
 use super::{Args, COLUMNS, ROWS, Result};
 use terminal_engine::{
-    EglDevice, GpuAppearance, GpuColor, GpuRenderer, Session,
+    EglDevice, GpuAppearance, GpuColor, NativeGpuRenderer, Session,
     dmabuf::vulkan,
     headless::{Appearance, CellColor, RenderOptions},
     rendering::{RenderPolicy, Renderer},
@@ -9,7 +9,7 @@ use terminal_engine::{
 
 pub enum Backend {
     Egl {
-        renderer: GpuRenderer,
+        renderer: NativeGpuRenderer,
         device: EglDevice,
         generation: u64,
         identity: String,
@@ -43,8 +43,9 @@ impl Backend {
             "egl" => {
                 let device = EglDevice::new(args.node.to_str().ok_or("DRM path is not UTF-8")?)?;
                 // SAFETY: this thread owns the EGL host until after the renderer closes.
-                let renderer =
-                    unsafe { GpuRenderer::from_egl(&args.family, args.points, device.handles())? };
+                let renderer = unsafe {
+                    NativeGpuRenderer::from_egl(&args.family, args.points, device.handles())?
+                };
                 let identity = renderer.graphics_info()?.to_string();
                 if ["llvmpipe", "softpipe", "swrast"]
                     .iter()

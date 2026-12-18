@@ -7,6 +7,6 @@ publish = false
 [workspace]
 
 [dependencies]
-terminal-engine = { path = "../..", default-features = false, features = ["pty", "render-gpu"] }
+terminal-engine = { path = "../..", default-features = false, features = ["pty", "png", "render-gpu"] }
 winit = "0.30"
 pollster = "1"

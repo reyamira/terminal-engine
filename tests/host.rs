@@ -135,10 +135,7 @@ fn recording_distinguishes_accepted_input_from_terminal_replies() -> terminal_en
         playback.seek(duration)?;
         assert_eq!(playback.exit_code(), Some(7));
         assert_eq!(playback.session().info().columns, 25);
-        assert_eq!(
-            playback.session().read("screen", "plain")?.trim(),
-            "only output"
-        );
+        assert_eq!(playback.session().screen_text()?.trim(), "only output");
         assert_eq!(
             host.bytes.borrow().as_slice(),
             b"private\x1b[1;1R\x1b[200~example\x1b[201~"
@@ -194,7 +191,7 @@ fn rejected_resize_and_snapshot_cannot_transfer_process_ownership() {
     assert_ne!(session.id(), replay.id());
     assert_eq!(replay.mode(), SessionMode::Replay);
     assert_eq!(replay.info().columns, 25);
-    assert!(replay.read("screen", "plain").unwrap().contains("retained"));
+    assert!(replay.screen_text().unwrap().contains("retained"));
     assert!(replay.intelligence().last_command.is_none());
     assert!(replay.send(b"ignored").is_err());
     replay.feed(b"\x1b[6n").unwrap();
@@ -245,12 +242,7 @@ fn attached_termination_preserves_status_and_seals_the_transport() {
         );
         assert!(!session.is_alive());
         assert!(session.output_drained());
-        assert!(
-            session
-                .read("screen", "plain")
-                .unwrap()
-                .contains("final output")
-        );
+        assert!(session.screen_text().unwrap().contains("final output"));
         assert!(session.feed(b"late output").is_err());
         assert!(session.send(b"late input").is_err());
         assert!(host.bytes.borrow().is_empty());

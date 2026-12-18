@@ -71,7 +71,7 @@ fn native_roundtrip_preserves_continuation_and_uses_current_policy() {
         assert!(!restored.clipboard_read_enabled());
         assert!(!restored.clipboard_write_enabled());
         restored.feed(b"1m red").unwrap();
-        let text = restored.read("screen", "plain").unwrap();
+        let text = restored.screen_text().unwrap();
         assert!(text.contains("hello red"), "{text:?}");
         assert!(!text.contains("1m"));
     }

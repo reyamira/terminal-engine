@@ -197,7 +197,7 @@ fn inactive_caps_prune_history_without_stopping_output_service() {
         scheduler
             .session(id)
             .unwrap()
-            .read("screen", "plain")
+            .screen_text()
             .unwrap()
             .contains("new")
     );

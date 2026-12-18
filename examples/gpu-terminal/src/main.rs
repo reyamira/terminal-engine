@@ -207,7 +207,7 @@ impl Terminal {
                 self.scheduler
                     .session(self.id)
                     .unwrap()
-                    .read("screen", "plain")?
+                    .screen_text()?
             );
             if code != 0 {
                 return Err(format!("child exited with {code}").into());

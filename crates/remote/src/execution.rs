@@ -45,6 +45,7 @@ pub enum Argument {
 /// Host-only configuration. No executable, directory, environment, or argument
 /// template is accepted from a remote request. The child environment starts empty.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Operation {
     pub program: PathBuf,
     pub directory: PathBuf,
@@ -73,6 +74,7 @@ impl Operation {
 
 /// Resource ceilings apply across all peers, not once per connection.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Limits {
     pub workers: usize,
     pub queue: usize,
@@ -100,6 +102,7 @@ impl Default for Limits {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Policy {
     pub operations: BTreeMap<String, Operation>,
     pub limits: Limits,
@@ -108,6 +111,7 @@ pub struct Policy {
 /// A local grant binds permissions to the peer key authenticated by Iroh.
 /// Replacing or removing a grant cancels that peer's unfinished tasks.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Grant {
     pub operations: BTreeSet<String>,
     pub environment: bool,
@@ -117,6 +121,7 @@ pub struct Grant {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Command {
     /// Fresh identifier per intentional invocation.
     pub id: Uuid,
@@ -143,6 +148,7 @@ impl Command {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Status {
     Queued,
     Running,
@@ -161,6 +167,7 @@ impl Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Task {
     pub id: Uuid,
     pub sequence: u64,
@@ -172,6 +179,7 @@ pub struct Task {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Capture {
     #[serde(with = "crate::protocol::binary")]
     pub bytes: Vec<u8>,
@@ -181,6 +189,7 @@ pub struct Capture {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Artifact {
     pub name: String,
     pub size: u64,
@@ -188,6 +197,7 @@ pub struct Artifact {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TaskResult {
     pub status: Status,
     pub exit_code: Option<i32>,
@@ -198,6 +208,7 @@ pub struct TaskResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ArtifactRange {
     pub artifact: Artifact,
     pub offset: u64,
@@ -206,6 +217,7 @@ pub struct ArtifactRange {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OperationInfo {
     pub name: String,
     pub parameters: BTreeMap<String, BTreeSet<String>>,
@@ -213,6 +225,7 @@ pub struct OperationInfo {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Environment {
     pub os: String,
     pub architecture: String,

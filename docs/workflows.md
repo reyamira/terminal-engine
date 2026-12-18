@@ -36,36 +36,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SessionOptions::default(), parallel,
     )?)?;
 
-    let mut workflow = Workflow::new(&scheduler, WorkflowSpec {
-        timeout: Duration::from_secs(3),
-        steps: vec![
-            WorkflowStep {
-                id: "ready".into(), session: first,
-                dependencies: vec![], when: None,
-                action: WorkflowAction::Wait {
-                    condition: Condition::VisibleText("ready".into()),
-                },
-            },
-            WorkflowStep {
-                id: "parallel_exit".into(), session: second,
-                dependencies: vec![], when: None,
-                action: WorkflowAction::Wait { condition: Condition::Exited },
-            },
-            WorkflowStep {
-                id: "input".into(), session: first,
-                dependencies: vec!["parallel_exit".into()], when: None,
-                action: WorkflowAction::InputFrom {
-                    bytes: b"answer\n".to_vec(), step: "ready".into(),
-                },
-            },
-            WorkflowStep {
-                id: "first_exit".into(), session: first,
-                dependencies: vec!["input".into()], when: None,
-                action: WorkflowAction::Wait { condition: Condition::Exited },
-            },
-        ],
-        ..WorkflowSpec::default()
-    })?;
+    let mut input = WorkflowStep::new(
+        "input", first, WorkflowAction::input_from(b"answer\n".to_vec(), "ready"),
+    );
+    input.dependencies = vec!["parallel_exit".into()];
+    let mut first_exit = WorkflowStep::new(
+        "first_exit", first, WorkflowAction::wait(Condition::Exited),
+    );
+    first_exit.dependencies = vec!["input".into()];
+    let mut spec = WorkflowSpec::default();
+    spec.timeout = Duration::from_secs(3);
+    spec.steps = vec![
+        WorkflowStep::new(
+            "ready", first, WorkflowAction::wait(Condition::VisibleText("ready".into())),
+        ),
+        WorkflowStep::new(
+            "parallel_exit", second, WorkflowAction::wait(Condition::Exited),
+        ),
+        input,
+        first_exit,
+    ];
+    let mut workflow = Workflow::new(&scheduler, spec)?;
     let output = workflow.run(&mut scheduler, |_, _| Ok(()))?;
     assert_eq!(output.status, WorkflowStatus::Succeeded);
     println!("{}", serde_json::to_string_pretty(&output)?);
@@ -84,6 +75,12 @@ Results retain specification order.
 Ready steps can run across sessions, up to `max_concurrency`.
 A running wait or subscription occupies a concurrency slot.
 Set this limit high enough for independent producers and their concurrent waits.
+
+Create steps with `WorkflowStep::new` and actions with their named constructors.
+Create `WorkflowSpec` with `Default`, then change its public fields.
+These types permit future fields without requiring caller changes.
+Match extensible workflow statuses and values with a fallback.
+Include `..` when matching value fields.
 
 | Action | Behavior |
 |---|---|

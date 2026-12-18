@@ -6,7 +6,10 @@ pub use feed::DirectoryUpdate;
 use std::collections::HashMap;
 
 use super::{Control, DeviceClient};
-use crate::{EndpointId, Error, InputStatus, Replica, Request, Response, Result, SessionId, Uuid};
+use crate::{
+    EndpointId, Error, InputStatus, Replica, Request, Response, Result, SessionId, SyncOutcome,
+    Uuid,
+};
 
 use crate::validation::{self, unexpected};
 
@@ -43,12 +46,13 @@ impl DeviceClient {
 
     /// Apply retained changes, or a full checkpoint when the host's journal has a gap.
     /// A replica already bound to another session is rejected without changing it.
+    /// Recreate local views after [`SyncOutcome::Full`].
     pub async fn sync(
         &self,
         host: EndpointId,
         session: SessionId,
         replica: &mut Replica,
-    ) -> Result<()> {
+    ) -> Result<SyncOutcome> {
         let since = replica_cursor(session, replica)?;
         self.receive(host, session, replica, Request::Sync { since })
             .await
@@ -60,12 +64,12 @@ impl DeviceClient {
         host: EndpointId,
         session: SessionId,
         replica: &mut Replica,
-    ) -> Result<()> {
+    ) -> Result<SyncOutcome> {
         let Some(since) = replica_cursor(session, replica)? else {
             return self.sync(host, session, replica).await;
         };
         if replica.is_complete() {
-            return Ok(());
+            return Ok(SyncOutcome::Unchanged);
         }
         self.receive(host, session, replica, Request::Watch { since })
             .await
@@ -77,7 +81,7 @@ impl DeviceClient {
         session: SessionId,
         replica: &mut Replica,
         request: Request,
-    ) -> Result<()> {
+    ) -> Result<SyncOutcome> {
         match self.remote(host, Some(session), request).await? {
             Response::Update(update) => replica.apply(update),
             _ => Err(unexpected()),

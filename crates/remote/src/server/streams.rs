@@ -39,7 +39,13 @@ impl ConnectionState<'_> {
                 }
                 Ok(()) => self.host_call(request).await,
             };
-            reply(&mut wire, result, self.engine_errors()).await?;
+            reply(
+                &mut wire,
+                result,
+                self.engine_errors(),
+                self.remote_errors(),
+            )
+            .await?;
         }
     }
 
@@ -79,7 +85,13 @@ impl ConnectionState<'_> {
                 _ => Err(Error::Invalid("use the ordered command stream".into())),
             },
         };
-        reply(&mut wire, result, self.engine_errors()).await
+        reply(
+            &mut wire,
+            result,
+            self.engine_errors(),
+            self.remote_errors(),
+        )
+        .await
     }
 
     #[cfg(feature = "blobs")]
@@ -111,9 +123,23 @@ impl ConnectionState<'_> {
         };
         let _permit = match prepare() {
             Ok(permit) => permit,
-            Err(error) => return reply(&mut wire, Err(error), self.engine_errors()).await,
+            Err(error) => {
+                return reply(
+                    &mut wire,
+                    Err(error),
+                    self.engine_errors(),
+                    self.remote_errors(),
+                )
+                .await;
+            }
         };
-        reply(&mut wire, Ok(Response::Ok), self.engine_errors()).await?;
+        reply(
+            &mut wire,
+            Ok(Response::Ok),
+            self.engine_errors(),
+            self.remote_errors(),
+        )
+        .await?;
         crate::blobs::send(
             &mut wire,
             &transfer,
@@ -139,20 +165,34 @@ impl ConnectionState<'_> {
         self.engine_errors
             .load(std::sync::atomic::Ordering::Acquire)
     }
+
+    fn remote_errors(&self) -> bool {
+        self.remote_errors
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 pub(crate) async fn reply(
     wire: &mut network::Wire,
     result: Result<Response>,
     engine_errors: bool,
+    remote_errors: bool,
 ) -> Result<()> {
     let value = match result {
         Ok(Response::EngineFailure(failure)) if !engine_errors => {
             Response::Failure(failure.message())
         }
+        Ok(Response::RemoteFailure(failure)) if failure.is_uncertain() => {
+            Response::Uncertain(failure.message())
+        }
+        Ok(Response::RemoteFailure(failure)) if !remote_errors => {
+            Response::Failure(failure.into_error().to_string())
+        }
         Ok(response) => response,
         Err(Error::Uncertain(message)) => Response::Uncertain(message),
         Err(Error::Engine(error)) if engine_errors => Response::EngineFailure(error.into()),
+        Err(Error::Engine(error)) => Response::Failure(error.to_string()),
+        Err(other) if remote_errors => Response::RemoteFailure(other.into()),
         Err(other) => Response::Failure(other.to_string()),
     };
     timeout(REPLY, network::send(wire, &value))

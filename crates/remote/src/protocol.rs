@@ -30,6 +30,7 @@ impl Capabilities {
             "semantic_subscription",
             "collaboration",
             "engine_errors",
+            "remote_errors",
             "controlled_attachments",
         ]
         .into_iter()
@@ -67,6 +68,7 @@ impl NegotiatedProtocol {
                 capabilities.operations.remove("collaboration");
                 capabilities.operations.remove("controlled_attachments");
                 capabilities.operations.remove("engine_errors");
+                capabilities.operations.remove("remote_errors");
                 capabilities
             },
         }
@@ -115,6 +117,9 @@ pub(crate) struct Negotiation {
     /// Both peers must opt in before sending appended engine-error response tags.
     #[serde(default)]
     pub engine_errors: bool,
+    /// Both peers must opt in before sending appended remote-error response tags.
+    #[serde(default)]
+    pub remote_errors: bool,
 }
 
 impl Negotiation {
@@ -123,6 +128,7 @@ impl Negotiation {
             minimum: PROTOCOL_VERSION,
             maximum: PROTOCOL_VERSION,
             engine_errors: true,
+            remote_errors: true,
         }
     }
 
@@ -140,6 +146,9 @@ impl Negotiation {
         }
         if !self.engine_errors {
             capabilities.operations.remove("engine_errors");
+        }
+        if !self.remote_errors {
+            capabilities.operations.remove("remote_errors");
         }
         Ok(NegotiatedProtocol {
             version: PROTOCOL_VERSION,
@@ -322,6 +331,8 @@ pub enum Response {
     Collaboration(crate::collaboration::Snapshot),
     /// Sent only when both peers negotiated `engine_errors`.
     EngineFailure(crate::EngineFailure),
+    /// Sent only when both peers negotiated `remote_errors`.
+    RemoteFailure(crate::RemoteFailure),
 }
 
 /// Semantic revisions are independent of output, frame and signal revisions.
@@ -369,6 +380,7 @@ pub struct Update {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Change {
     /// A full, host-produced persistence checkpoint. Restore only from trusted peers.
     Full(#[serde(with = "binary")] Vec<u8>),
@@ -408,6 +420,7 @@ pub struct HistoryEntry {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum InputStatus {
     /// Missing or expired evidence does not establish that the input was lost.
     Unknown,

@@ -248,6 +248,7 @@ async fn response_identifiers_preserve_published_68ba120_tags() {
                     .into(),
             ),
         ),
+        (17, Response::RemoteFailure(crate::Error::Busy.into())),
     ];
     for (identifier, response) in responses {
         assert_identifier(identifier, response).await;

@@ -75,6 +75,9 @@ def prepare(version):
     for path in documentation:
         text = re.sub(r'All eight workspace packages target `' + VERSION_PATTERN + r'`',
                       f'All eight workspace packages target `{version}`', path.read_text())
+        if path == ROOT / "README.md":
+            text = re.sub(r'(github\.com/reyamira/terminal-engine/blob/v)' + VERSION_PATTERN + r'(?=/)',
+                          lambda match: match[1] + version, text)
         text = re.sub(r'(`terminal-engine-(?:glyphon|vt|vt-sys)` )' + VERSION_PATTERN + r'(?=[\s,`]|$)',
                       lambda match: match[1] + version, text)
         text = re.sub(r'(?m)^(.*terminal-engine.*?"=)' + VERSION_PATTERN + '"',
