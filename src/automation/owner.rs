@@ -31,6 +31,7 @@ pub trait Handler: 'static {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StartError<E> {
     Thread(io::Error),
     Initialize(E),
@@ -59,6 +60,7 @@ impl<E: std::error::Error + 'static> std::error::Error for StartError<E> {
 
 /// Admission and dispatch limits for one scheduler owner.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct OwnerConfig {
     pub mailbox_capacity: NonZeroUsize,
     pub requests_per_turn: NonZeroUsize,

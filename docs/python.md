@@ -65,6 +65,11 @@ finally:
 ### Versions, features, and upgrades
 
 Wheel versions include `+local`, `+remote`, `+device`, or `+directory`.
+Wheel metadata uses PEP 440 versions; `engine_version` keeps the exact engine SemVer.
+For engine `1.0.0-rc.1`, the local wheel version is `1.0.0rc1+local`.
+Other variants use `1.0.0rc1+remote`, `1.0.0rc1+device`, or `1.0.0rc1+directory`.
+Use the normalized version in wheel filenames and `pip` version requirements.
+Native runtime checks compare the raw engine version, not the wheel version.
 Each variant includes local PTYs.
 Remote adds authenticated host connections; device and directory add their corresponding client APIs.
 Select a variant when building with `--remote`, `--device`, or `--directory`.

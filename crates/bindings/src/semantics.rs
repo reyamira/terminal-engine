@@ -43,6 +43,7 @@ pub enum SessionMode {
 }
 
 #[uniffi::remote(Enum)]
+#[non_exhaustive]
 pub enum SemanticEvent {
     Signal(SignalTransitionKind),
     Program(ProgramIntelligence),
@@ -57,6 +58,7 @@ pub enum SemanticEvent {
 }
 
 #[uniffi::remote(Enum)]
+#[non_exhaustive]
 pub enum SignalTransitionKind {
     Program {
         id: String,

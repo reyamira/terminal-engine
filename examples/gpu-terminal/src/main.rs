@@ -25,7 +25,8 @@ struct Terminal {
     schedule: PresentationSchedule,
     id: SessionId,
     modifiers: ModifiersState,
-    minimized: bool,
+    zero_sized: bool,
+    occluded: bool,
     exit: Option<i32>,
     frames: u64,
 }
@@ -57,13 +58,9 @@ impl Terminal {
         )?;
         let resources = GpuResources::new(&device, &queue);
         resources.install_device_lost_callback();
-        let renderer = GpuRenderer::new(
-            &resources,
-            RenderOptions {
-                padding: 0,
-                ..Default::default()
-            },
-        )?;
+        let mut render_options = RenderOptions::default();
+        render_options.padding = 0;
+        let renderer = GpuRenderer::new(&resources, render_options)?;
         let (cell_width, cell_height) = renderer.cell_size();
         window.set_resize_increments(Some(winit::dpi::PhysicalSize::new(cell_width, cell_height)));
         let size = window.inner_size();
@@ -73,13 +70,11 @@ impl Terminal {
             .get_default_config(&adapter, columns * cell_width, rows * cell_height)
             .ok_or("surface has no supported configuration")?;
         surface.configure(&device, &config);
-        let options = SessionOptions {
-            columns,
-            rows,
-            cell_width,
-            cell_height,
-            ..Default::default()
-        };
+        let mut options = SessionOptions::default();
+        options.columns = columns;
+        options.rows = rows;
+        options.cell_width = cell_width;
+        options.cell_height = cell_height;
         let mut scheduler = Scheduler::default();
         let id = if let Some(program) = command.first() {
             let mut child = std::process::Command::new(program);
@@ -103,14 +98,15 @@ impl Terminal {
             schedule: PresentationSchedule::new(id),
             id,
             modifiers: ModifiersState::empty(),
-            minimized: false,
+            zero_sized: false,
+            occluded: false,
             exit: None,
             frames: 0,
         })
     }
     fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) -> Result<()> {
-        self.minimized = size.width == 0 || size.height == 0;
-        if self.minimized {
+        self.zero_sized = size.width == 0 || size.height == 0;
+        if self.zero_sized {
             return Ok(());
         }
         let (width, height) = self.renderer.cell_size();
@@ -130,6 +126,9 @@ impl Terminal {
         self.window.request_redraw();
         Ok(())
     }
+    fn can_present(&self) -> bool {
+        !self.zero_sized && !self.occluded && self.window.is_minimized() != Some(true)
+    }
     fn service(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         for update in self.scheduler.service() {
             if let Some(error) = update.error {
@@ -147,14 +146,20 @@ impl Terminal {
                 );
             }
         }
-        if !self.minimized
+        // A hidden window may never receive RedrawRequested. Present the final
+        // drained screen here when possible, then finish without another wake.
+        if self.exit.is_some() {
+            return self.redraw(event_loop);
+        }
+        let can_present = self.can_present();
+        if can_present
             && self
                 .scheduler
                 .presentation_ready(&self.schedule, Instant::now())?
         {
             self.window.request_redraw();
         }
-        let deadline = if self.minimized {
+        let deadline = if !can_present {
             self.scheduler.next_deadline()
         } else {
             self.scheduler.presentation_deadline(&self.schedule)?
@@ -163,21 +168,21 @@ impl Terminal {
         Ok(())
     }
     fn redraw(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        if self.minimized {
-            return Ok(());
+        if !self.can_present() {
+            return self.finish_exit(event_loop);
         }
-        let frame = match self.surface.get_current_texture() {
+        let mut state = self.surface.get_current_texture();
+        if matches!(state, wgpu::CurrentSurfaceTexture::Outdated) {
+            self.surface.configure(&self.device, &self.config);
+            self.schedule.invalidate();
+            state = self.surface.get_current_texture();
+        }
+        let frame = match state {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                self.schedule.invalidate();
-                self.window.request_redraw();
-                return Ok(());
-            }
             wgpu::CurrentSurfaceTexture::Occluded => {
-                self.minimized = true;
-                return Ok(());
+                self.occluded = true;
+                return self.finish_exit(event_loop);
             }
             state => return Err(format!("surface acquisition failed: {state:?}").into()),
         };
@@ -192,6 +197,9 @@ impl Terminal {
         self.window.pre_present_notify();
         self.queue.present(frame);
         self.frames += 1;
+        self.finish_exit(event_loop)
+    }
+    fn finish_exit(&self, event_loop: &ActiveEventLoop) -> Result<()> {
         if let Some(code) = self.exit {
             println!("process exit: {code}; presented {} frames", self.frames);
             println!(
@@ -213,7 +221,7 @@ impl Terminal {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => self.resize(size)?,
             WindowEvent::Occluded(occluded) => {
-                self.minimized = occluded;
+                self.occluded = occluded;
                 if !occluded {
                     self.window.request_redraw();
                 }

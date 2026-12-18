@@ -25,6 +25,7 @@ pub enum TerminalMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SignalCondition {
     ShellPhase(ShellPhase),
     CommandCompleted {

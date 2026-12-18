@@ -1165,6 +1165,7 @@ pub enum ClipboardLocation {
 /// the reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, int_enum::IntEnum)]
 #[repr(i32)]
+#[non_exhaustive]
 pub enum ClipboardWriteError {
     /// The clipboard write was denied by policy or the user.
     Denied = ffi::ClipboardWriteResult::DENIED,

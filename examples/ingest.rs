@@ -16,12 +16,13 @@ const BLOCKS: usize = 16;
 const SESSIONS: usize = 16;
 
 fn options() -> SessionOptions {
-    SessionOptions {
-        columns: 80,
-        rows: 24,
-        event_retention: Some(0),
-        scrollback_max_lines: Some(256),
-        ..Default::default()
+    {
+        let mut options: SessionOptions = Default::default();
+        options.columns = 80;
+        options.rows = 24;
+        options.event_retention = Some(0);
+        options.scrollback_max_lines = Some(256);
+        options
     }
 }
 

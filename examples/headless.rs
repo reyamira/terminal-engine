@@ -9,13 +9,14 @@ use terminal_engine::{
 fn main() -> terminal_engine::Result<()> {
     let options = RenderOptions::default();
     let renderer = Renderer::new(options.clone())?;
-    let mut session = Session::replay(SessionOptions {
-        columns: 92,
-        rows: 26,
-        cell_width: options.cell_width,
-        cell_height: options.cell_height,
-        shell_integration: false,
-        ..SessionOptions::default()
+    let mut session = Session::replay({
+        let mut configured: SessionOptions = SessionOptions::default();
+        configured.columns = 92;
+        configured.rows = 26;
+        configured.cell_width = options.cell_width;
+        configured.cell_height = options.cell_height;
+        configured.shell_integration = false;
+        configured
     })?;
     session.set_theme(&Theme {
         foreground: Some(0xd5deef),

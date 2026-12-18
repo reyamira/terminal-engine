@@ -31,6 +31,7 @@ pub struct InputDelivery {
 }
 
 #[uniffi::remote(Enum)]
+#[non_exhaustive]
 pub enum IntelligenceSource {
     ProgramStatus,
     ExecutionContext,
@@ -103,6 +104,7 @@ pub enum ShellPromptKind {
 }
 
 #[uniffi::remote(Enum)]
+#[non_exhaustive]
 pub enum ShellProtocol {
     Osc133,
     Osc633,

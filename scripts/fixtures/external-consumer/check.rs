@@ -17,9 +17,16 @@ fn main() {
         feature = "native-offscreen"
     ))]
     {
-        let session =
-            terminal_engine::Session::replay(terminal_engine::SessionOptions::default()).unwrap();
+        let mut options = terminal_engine::SessionOptions::default();
+        options.columns = 37;
+        options.rows = 5;
+        options.cell_width = 8;
+        options.cell_height = 16;
+        options.event_retention = Some(7);
+        let session = terminal_engine::Session::replay(options).unwrap();
         assert_eq!(session.mode(), terminal_engine::SessionMode::Replay);
+        assert_eq!((session.info().columns, session.info().rows), (37, 5));
+        assert_eq!((session.info().cell_width, session.info().cell_height), (8, 16));
         #[cfg(any(feature = "document", feature = "history-store"))]
         {
             let mut session = session;

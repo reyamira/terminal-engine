@@ -106,8 +106,10 @@ pub enum ReplyPolicy {
     Disabled,
 }
 
+/// Session settings. Start with [`Self::default`] and change the required fields.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct SessionOptions {
     pub shell: Option<String>,
     pub cwd: Option<PathBuf>,

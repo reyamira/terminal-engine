@@ -38,13 +38,14 @@ impl ViewRenderer for headless::Target {
 }
 
 fn fixture((cell_width, cell_height): (u32, u32)) -> Result<(Session, View)> {
-    let mut session = Session::replay(SessionOptions {
-        columns: 80,
-        rows: 24,
-        cell_width,
-        cell_height,
-        shell_integration: false,
-        ..Default::default()
+    let mut session = Session::replay({
+        let mut options: SessionOptions = Default::default();
+        options.columns = 80;
+        options.rows = 24;
+        options.cell_width = cell_width;
+        options.cell_height = cell_height;
+        options.shell_integration = false;
+        options
     })?;
     session.set_theme(&Theme {
         foreground: Some(0xd5deef),
@@ -133,10 +134,11 @@ fn memory(label: &str) {
 
 fn main() -> Result<()> {
     let (gpu, output) = arguments()?;
-    let options = headless::RenderOptions {
-        padding: 0,
-        font_family: "FantasqueSansM Nerd Font Mono".into(),
-        ..Default::default()
+    let options = {
+        let mut options: headless::RenderOptions = Default::default();
+        options.padding = 0;
+        options.font_family = "FantasqueSansM Nerd Font Mono".into();
+        options
     };
     if gpu {
         #[cfg(feature = "render-gpu")]

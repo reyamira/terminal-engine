@@ -42,10 +42,11 @@ fn run() -> terminal_engine::Result<i32> {
         None
     };
     let mut scheduler = Scheduler::default();
-    let options = SessionOptions {
-        columns: size.as_ref().map_or(80, |s| u32::from(s.ws_col).max(1)),
-        rows: size.as_ref().map_or(24, |s| u32::from(s.ws_row).max(1)),
-        ..Default::default()
+    let options = {
+        let mut options: SessionOptions = Default::default();
+        options.columns = size.as_ref().map_or(80, |s| u32::from(s.ws_col).max(1));
+        options.rows = size.as_ref().map_or(24, |s| u32::from(s.ws_row).max(1));
+        options
     };
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let id = if let Some(program) = arguments.first() {

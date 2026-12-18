@@ -114,6 +114,74 @@ class Comparisons(unittest.TestCase):
         after[0]["metrics"]["speed"]["value"] = 99
         self.assertEqual(self.compare("perf", before, after, "--budget", "speed:100").returncode, 1)
 
+    def test_budget_fields_need_only_candidate_measurements(self):
+        for kind, field, limit in (("perf", "latency_us", 10), ("perf", "speed", 100), ("pty", "single_max_us", 10), ("pty", "idle_voluntary_context_switches", 1)):
+            for missing_runs in ((0,), (0, 1, 2)):
+                before, after = self.records(kind, "a" * 64), self.records(kind, "b" * 64)
+                for run in missing_runs:
+                    del (before[run]["metrics"] if kind == "perf" else before[run])[field]
+                with self.subTest(kind=kind, field=field, missing_runs=missing_runs):
+                    result = self.compare(kind, before, after, "--budget", f"{field}:{limit}", "--details")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"budget ok {field}:", result.stdout)
+                    self.assertNotIn(f"ok: {field}:", result.stdout)
+                    if kind == "perf":
+                        after[0]["metrics"][field]["value"] = limit - 1 if field == "speed" else limit + 1
+                    else:
+                        after[0][field] = limit + 1
+                    result = self.compare(kind, before, after, "--budget", f"{field}:{limit}")
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(f"BUDGET FAIL {field}:", result.stdout)
+
+    def test_budget_rejects_missing_and_invalid_candidate_measurements(self):
+        for kind, field, limit in (("perf", "latency_us", 10), ("pty", "single_max_us", 10)):
+            for missing_runs in ((0,), (0, 1, 2)):
+                before, after = self.records(kind, "a" * 64), self.records(kind, "b" * 64)
+                for run in missing_runs:
+                    del (after[run]["metrics"] if kind == "perf" else after[run])[field]
+                with self.subTest(kind=kind, missing_runs=missing_runs):
+                    self.assertEqual(self.compare(kind, before, after, "--budget", f"{field}:{limit}").returncode, 2)
+            for value in (float("nan"), float("inf"), -1, None, True, "10"):
+                before, after = self.records(kind, "a" * 64), self.records(kind, "b" * 64)
+                if kind == "perf":
+                    after[0]["metrics"][field]["value"] = value
+                else:
+                    after[0][field] = value
+                with self.subTest(kind=kind, value=value):
+                    self.assertEqual(self.compare(kind, before, after, "--budget", f"{field}:{limit}").returncode, 2)
+            for value in ("nan", "inf", "-1", "invalid"):
+                with self.subTest(kind=kind, limit=value):
+                    self.assertEqual(self.compare(kind, before, self.records(kind, "b" * 64), "--budget", f"{field}:{value}").returncode, 2)
+
+    def test_generic_relative_metrics_keep_matching_definitions(self):
+        for failure in ("missing", "unit", "direction"):
+            before, after = self.records("perf", "a" * 64), self.records("perf", "b" * 64)
+            if failure == "missing":
+                del before[0]["metrics"]["latency_us"]
+                options = ()
+            else:
+                before[0]["metrics"]["latency_us"][failure] = "ms" if failure == "unit" else "higher"
+                options = ("--budget", "latency_us:10")
+            with self.subTest(failure=failure):
+                self.assertEqual(self.compare("perf", before, after, *options).returncode, 2)
+
+    def test_candidate_only_budget_keeps_other_relative_gates(self):
+        for kind, field, other, value in (("perf", "latency_us", "speed", 1), ("pty", "single_max_us", "single_p95_us", 1000)):
+            before, after = self.records(kind, "a" * 64), self.records(kind, "b" * 64)
+            for record in before:
+                del (record["metrics"] if kind == "perf" else record)[field]
+            for record in after:
+                if kind == "perf":
+                    record["metrics"][other]["value"] = value
+                else:
+                    record[other] = value
+            options = ("--fail-on-regression",) if kind == "perf" else ()
+            with self.subTest(kind=kind):
+                result = self.compare(kind, before, after, "--budget", f"{field}:10", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"budget ok {field}:", result.stdout)
+                self.assertIn(f"{'REVIEW' if kind == 'perf' else 'REGRESSION:'} {other}:", result.stdout)
+
     def test_sustained_fairness_requires_actual_bulk_progress(self):
         before, after = self.records("pty", "a" * 64), self.records("pty", "b" * 64)
         self.assertEqual(self.compare("pty", before, after, "--require-bulk-progress").returncode, 0)

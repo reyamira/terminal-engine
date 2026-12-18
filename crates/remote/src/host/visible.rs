@@ -17,18 +17,19 @@ impl<S: HostedSessions> HostOwner<S> {
         // scrollback viewport. Only visible cell text crosses this boundary.
         let mut view = source.view()?;
         let frame = view.frame()?;
-        let mut visible = Session::replay(SessionOptions {
-            columns: info.columns,
-            rows: info.rows,
-            cell_width: info.cell_width,
-            cell_height: info.cell_height,
-            reply_policy: ReplyPolicy::Disabled,
-            semantic_capture: SemanticCapture::Disabled,
-            scrollback_max_lines: Some(0),
-            scrollback_max_bytes: Some(0),
-            event_retention: Some(0),
-            image_storage_limit: 0,
-            ..Default::default()
+        let mut visible = Session::replay({
+            let mut options: SessionOptions = Default::default();
+            options.columns = info.columns;
+            options.rows = info.rows;
+            options.cell_width = info.cell_width;
+            options.cell_height = info.cell_height;
+            options.reply_policy = ReplyPolicy::Disabled;
+            options.semantic_capture = SemanticCapture::Disabled;
+            options.scrollback_max_lines = Some(0);
+            options.scrollback_max_bytes = Some(0);
+            options.event_retention = Some(0);
+            options.image_storage_limit = 0;
+            options
         })?;
         let mut safe = Vec::new();
         for (row, line) in frame.lines.iter().enumerate() {

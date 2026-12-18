@@ -162,11 +162,12 @@ fn shell_integration_child() {
     );
     let initial_directory = env::current_dir().unwrap();
     let changed_directory = PathBuf::from(env::var_os("TE_CHANGED_DIRECTORY").unwrap());
-    let mut session = Session::spawn(SessionOptions {
-        shell: Some(shell.into_string().unwrap()),
-        cwd: Some(initial_directory.clone()),
-        shell_integration: true,
-        ..Default::default()
+    let mut session = Session::spawn({
+        let mut options: SessionOptions = Default::default();
+        options.shell = Some(shell.into_string().unwrap());
+        options.cwd = Some(initial_directory.clone());
+        options.shell_integration = true;
+        options
     })
     .unwrap();
     let (sender, receiver) = mpsc::sync_channel(1);

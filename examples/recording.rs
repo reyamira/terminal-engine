@@ -5,10 +5,11 @@ use terminal_engine::{
 };
 
 fn main() -> terminal_engine::Result<()> {
-    let options = SessionOptions {
-        columns: 48,
-        rows: 4,
-        ..Default::default()
+    let options = {
+        let mut options: SessionOptions = Default::default();
+        options.columns = 48;
+        options.rows = 4;
+        options
     };
     let mut session = Session::replay(options.clone())?;
     // Output and initial snapshots can contain secrets, even with input disabled.

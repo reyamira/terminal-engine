@@ -26,6 +26,7 @@ use std::time::Duration;
 
 /// Controls data capture. Checkpoints contain complete native VT state.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     /// May contain passwords or other secrets. Disabled by default.
     pub record_input: bool,
@@ -52,6 +53,7 @@ pub struct Size {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Event {
     Started,
     Output { bytes: Vec<u8> },

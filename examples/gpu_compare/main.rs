@@ -145,13 +145,14 @@ struct Run {
 }
 
 fn session(cell: (u32, u32)) -> Result<Session> {
-    let mut session = Session::replay(SessionOptions {
-        columns: COLUMNS,
-        rows: ROWS,
-        cell_width: cell.0,
-        cell_height: cell.1,
-        shell_integration: false,
-        ..Default::default()
+    let mut session = Session::replay({
+        let mut options: SessionOptions = Default::default();
+        options.columns = COLUMNS;
+        options.rows = ROWS;
+        options.cell_width = cell.0;
+        options.cell_height = cell.1;
+        options.shell_integration = false;
+        options
     })?;
     session.set_theme(&Theme {
         foreground: Some(0xd5deef),

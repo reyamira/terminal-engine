@@ -214,9 +214,10 @@ pub(super) fn device_loss(
         notifier.notify(reason, message);
         let _ = send.try_send(());
     });
-    let policy = PolicyOptions {
-        cpu: options.clone(),
-        ..Default::default()
+    let policy = {
+        let mut configured: PolicyOptions = Default::default();
+        configured.cpu = options.clone();
+        configured
     };
     let mut auto = Renderer::new_with_gpu(RenderPolicy::Auto, policy.clone(), &resources)?;
     let mut strict = Renderer::new_with_gpu(RenderPolicy::Gpu, policy.clone(), &resources)?;

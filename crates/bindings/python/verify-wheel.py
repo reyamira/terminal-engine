@@ -19,6 +19,8 @@ import tempfile
 import venv
 import zipfile
 
+from packaging.version import Version
+
 INSTALLED_CHECK = """
 import json
 import hashlib
@@ -32,7 +34,8 @@ root = Path(te.__file__).resolve().parent
 assert root.is_relative_to(Path(sys.prefix).resolve()), root
 info = features()
 assert distribution('terminal-engine-bindings').version == info['version']
-assert info['version'] == info['engine_version'] + '+' + info['variant']
+assert info['version'].endswith('+' + info['variant']), info
+assert json.loads(te.native_build_info())['engine_version'] == info['engine_version'], info
 expected = ['local']
 for feature, symbol in [('remote', 'RemoteClient'), ('device', 'DeviceClient'),
                         ('directory', 'DeviceDirectoryEntry')]:
@@ -114,6 +117,9 @@ def main():
         ):
             parser.error("Wheel contains duplicate or unsafe archive paths")
         info = json.loads(archive.read("terminal_engine_bindings/_build.json"))
+        expected_version = str(Version(f"{info['engine_version']}+{info['variant']}"))
+        if info["version"] != expected_version:
+            parser.error("Wheel version does not match its normalized engine version and variant")
         metadata_paths = [name for name in names if name.endswith(".dist-info/WHEEL")]
         if len(metadata_paths) != 1:
             parser.error("Expected exactly one wheel metadata directory")

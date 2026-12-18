@@ -28,6 +28,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ErrorKind {
     InvalidEnvelope,
     UnsupportedVersion,
@@ -149,6 +150,7 @@ impl Default for Limits {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     pub compression: Compression,
     /// Zero produces only full snapshots. Reaching this depth starts a new full snapshot.

@@ -68,13 +68,14 @@ fn main() -> Result<()> {
         pollster::block_on(vulkan::explicit_sync_device(Path::new(&node)))?;
     let options = RenderOptions::default();
     let (width, height) = options.dimensions(columns, rows)?;
-    let mut session = Session::replay(SessionOptions {
-        columns,
-        rows,
-        cell_width: options.cell_width,
-        cell_height: options.cell_height,
-        shell_integration: false,
-        ..Default::default()
+    let mut session = Session::replay({
+        let mut configured: SessionOptions = Default::default();
+        configured.columns = columns;
+        configured.rows = rows;
+        configured.cell_width = options.cell_width;
+        configured.cell_height = options.cell_height;
+        configured.shell_integration = false;
+        configured
     })?;
     session.feed(b"\x1b[?25l\x1b[44;97mGLYPHON DMA-BUF EXPORT\x1b[0m\r\n\x1b[41m RED \x1b[42m GREEN \x1b[44m BLUE \x1b[0m\r\nUnicode: \xce\xbb \xe4\xb8\xad\r\n")?;
     let resources = GpuResources::new(&producer, &producer_queue);

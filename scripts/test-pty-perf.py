@@ -25,6 +25,7 @@ class ComparisonTests(unittest.TestCase):
             baseline=str(Path(self.directory.name) / "before.jsonl"),
             candidate=str(Path(self.directory.name) / "after.jsonl"),
             min_runs=3, allow_unmatched=False, details=False,
+            budget=[], release_comparison=False, require_bulk_progress=False,
             latency_percent=15, latency_floor=100,
             throughput_percent=15, throughput_floor=1,
             memory_percent=10, memory_floor=1024, noise_multiplier=3,

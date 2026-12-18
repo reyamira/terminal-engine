@@ -48,11 +48,12 @@ fn run_journey(backend: Backend) {
         .current_dir(home.path());
     let id = scheduler
         .spawn_command(
-            SessionOptions {
-                columns: 40,
-                rows: 6,
-                shell_integration: false,
-                ..SessionOptions::default()
+            {
+                let mut options: SessionOptions = SessionOptions::default();
+                options.columns = 40;
+                options.rows = 6;
+                options.shell_integration = false;
+                options
             },
             command,
         )

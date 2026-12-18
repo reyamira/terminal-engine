@@ -13,13 +13,14 @@ pub fn spawn(scheduler: &mut Scheduler, cell_width: u32, cell_height: u32) -> Re
     let mut command = Command::new("/bin/sh");
     command.args(["-c", CHILD]);
     Ok(scheduler.spawn_command(
-        SessionOptions {
-            columns: 40,
-            rows: 8,
-            cell_width,
-            cell_height,
-            shell_integration: false,
-            ..Default::default()
+        {
+            let mut options: SessionOptions = Default::default();
+            options.columns = 40;
+            options.rows = 8;
+            options.cell_width = cell_width;
+            options.cell_height = cell_height;
+            options.shell_integration = false;
+            options
         },
         command,
     )?)

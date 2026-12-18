@@ -423,13 +423,18 @@ def compare(args):
             name: (metric["unit"], metric["direction"])
             for name, metric in record["metrics"].items()
         }
-        expected = shape(before[0])
-        if any(
-            shape(record) != expected
-            for records in (before, after)
-            for record in records
+        candidate_shape = shape(after[0])
+        budget_fields = {name for name, _ in args.budget}
+        if any(shape(record) != candidate_shape for record in after) or any(
+            any(candidate_shape.get(name) != spec for name, spec in shape(record).items())
+            or candidate_shape.keys() - record["metrics"].keys() - budget_fields
+            for record in before
         ):
             raise ValueError(f"{case}: metric sets, units or directions differ")
+        expected = {
+            name: spec for name, spec in candidate_shape.items()
+            if all(name in record["metrics"] for record in before)
+        }
         print(
             f"Case {identity['workload']}: {json.dumps(case, sort_keys=True)}; runs={len(before)}/{len(after)}"
         )
@@ -441,7 +446,7 @@ def compare(args):
                     ),
                     direction,
                 )
-                for name, (_, direction) in expected.items()
+                for name, (_, direction) in candidate_shape.items()
             },
             args.budget,
         )

@@ -13,9 +13,10 @@ async fn fixture(permissions: Permissions, access: Access) -> (Server, RemoteOpe
     command.args(["-c", r#"printf '\033]133;C\007ready\n'; IFS= read -r value; printf 'reply:%s\n\033]133;D;0\007' "$value"; IFS= read -r hold"#]);
     let host = Host::new(vec![Launch {
         command,
-        options: SessionOptions {
-            shell_integration: false,
-            ..Default::default()
+        options: {
+            let mut options = SessionOptions::default();
+            options.shell_integration = false;
+            options
         },
         history: Some(Default::default()),
     }])

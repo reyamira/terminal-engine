@@ -5,6 +5,7 @@ use std::{
 
 /// An error that occurred while preparing text for rendering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PrepareError {
     AtlasFull,
 }
@@ -19,6 +20,7 @@ impl Error for PrepareError {}
 
 /// An error that occurred while rendering text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RenderError {
     RemovedFromAtlas,
     ScreenResolutionChanged,

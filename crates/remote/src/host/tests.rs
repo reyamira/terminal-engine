@@ -288,9 +288,10 @@ fn read_only_cannot_claim_and_receipts_are_peer_scoped() {
 async fn reconnect_receipt_lookup_and_duplicate_input_never_resend() {
     let host = Host::new(vec![Launch {
         command: Command::new("/bin/cat"),
-        options: SessionOptions {
-            shell_integration: false,
-            ..SessionOptions::default()
+        options: {
+            let mut options = SessionOptions::default();
+            options.shell_integration = false;
+            options
         },
         history: None,
     }])

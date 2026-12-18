@@ -25,6 +25,7 @@ use std::{
 
 /// Limits apply between transport buffers; parsing one buffer is atomic.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct SchedulerConfig {
     pub bytes_per_session: NonZeroUsize,
     pub time_per_session: Duration,

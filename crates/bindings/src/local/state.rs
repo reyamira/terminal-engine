@@ -106,13 +106,14 @@ impl State {
                 .scroll_to_command(terminal_engine::CommandId(command))
                 .map_err(crate::engine)),
             Request::DocumentStart(options, reply) => session!(reply, |session| {
+                let mut document_options = document::Options::default();
+                document_options.max_commands = options.max_commands as usize;
+                document_options.max_bytes = options.max_bytes.try_into().map_err(invalid)?;
+                document_options.max_output_bytes =
+                    options.max_output_bytes.try_into().map_err(invalid)?;
+                document_options.capture_screens = options.capture_screens;
                 session
-                    .start_document(document::Options {
-                        max_commands: options.max_commands as usize,
-                        max_bytes: options.max_bytes.try_into().map_err(invalid)?,
-                        max_output_bytes: options.max_output_bytes.try_into().map_err(invalid)?,
-                        capture_screens: options.capture_screens,
-                    })
+                    .start_document(document_options)
                     .map_err(crate::engine)?;
                 self.stopped_document = None;
                 Ok(())

@@ -120,12 +120,13 @@ impl TerminalOperations {
             TerminalRequest::Spawn { request } => {
                 let mut command = std::process::Command::new(request.program);
                 command.args(request.args);
-                let options = SessionOptions {
-                    cwd: request.cwd.map(Into::into),
-                    columns: request.columns,
-                    rows: request.rows,
-                    shell_integration: false,
-                    ..SessionOptions::default()
+                let options = {
+                    let mut options: SessionOptions = SessionOptions::default();
+                    options.cwd = request.cwd.map(Into::into);
+                    options.columns = request.columns;
+                    options.rows = request.rows;
+                    options.shell_integration = false;
+                    options
                 };
                 let id = scheduler
                     .spawn_command(options, command)

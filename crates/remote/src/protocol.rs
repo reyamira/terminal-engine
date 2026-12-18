@@ -377,6 +377,7 @@ pub enum Change {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Delta {
     Output(#[serde(with = "binary")] Vec<u8>),
     Resize {

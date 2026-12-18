@@ -33,9 +33,10 @@ async fn remote_cli_keeps_one_attachment_and_claim_for_batch_calls() {
         ]);
         let host = Host::new(vec![Launch {
             command: child,
-            options: SessionOptions {
-                shell_integration: false,
-                ..Default::default()
+            options: {
+                let mut options = SessionOptions::default();
+                options.shell_integration = false;
+                options
             },
             history: Some(Default::default()),
         }])

@@ -21,6 +21,52 @@ fn first_native_lookup_freezes_handlers_without_preventing_sessions() {
     assert_eq!(session.frame().unwrap().lines[0].cells[0].width, 2);
 }
 
+#[test]
+fn configured_session_settings_survive_serialization_and_attachment() {
+    use terminal_engine::{ReplyPolicy, SemanticCapture};
+
+    let mut options = SessionOptions::default();
+    options.columns = 37;
+    options.rows = 5;
+    options.cell_width = 8;
+    options.cell_height = 16;
+    options.shell_integration = false;
+    options.identity.term_program = "external-host".into();
+    options.semantic_capture = SemanticCapture::Full;
+    options.reply_policy = ReplyPolicy::Disabled;
+    options.image_storage_limit = 4096;
+    options.scrollback_max_bytes = Some(8192);
+    options.scrollback_max_lines = Some(32);
+    options.event_retention = Some(7);
+    options.clipboard_read = true;
+    options.clipboard_write = true;
+    options.image_file_access = true;
+    options.image_temp_file_access = true;
+    options.image_shared_memory_access = true;
+    let encoded = serde_json::to_value(&options).unwrap();
+    assert_eq!(encoded["reply_policy"], "disabled");
+    assert_eq!(encoded["semantic_capture"], "full");
+    assert_eq!(encoded["identity"]["term_program"], "external-host");
+    let restored: SessionOptions = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(restored.clone()).unwrap(), encoded);
+    assert_eq!(restored.image_storage_limit, 4096);
+    assert_eq!(restored.scrollback_max_bytes, Some(8192));
+    assert_eq!(restored.scrollback_max_lines, Some(32));
+    assert_eq!(restored.event_retention, Some(7));
+    assert!(restored.clipboard_read && restored.clipboard_write);
+    assert!(restored.image_file_access);
+    assert!(restored.image_temp_file_access);
+    assert!(restored.image_shared_memory_access);
+
+    let host = Host::default();
+    let mut session = Session::attach(restored, host.clone()).unwrap();
+    let info = session.info();
+    assert_eq!((info.columns, info.rows), (37, 5));
+    assert_eq!((info.cell_width, info.cell_height), (8, 16));
+    session.feed(b"\x1b[6n").unwrap();
+    assert!(host.bytes.borrow().is_empty());
+}
+
 #[derive(Clone, Default)]
 struct Host {
     bytes: Rc<RefCell<Vec<u8>>>,
@@ -54,10 +100,11 @@ fn recording_distinguishes_accepted_input_from_terminal_replies() -> terminal_en
     for record_input in [false, true] {
         let host = Host::default();
         let mut session = Session::attach(SessionOptions::default(), host.clone())?;
-        session.start_recording(Options {
-            record_input,
-            checkpoint_interval: Duration::ZERO,
-            ..Default::default()
+        session.start_recording({
+            let mut options: Options = Default::default();
+            options.record_input = record_input;
+            options.checkpoint_interval = Duration::ZERO;
+            options
         })?;
         session.send(b"private")?;
         session.feed(b"\x1b[6n\x1b[?2004h")?;

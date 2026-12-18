@@ -119,6 +119,7 @@ pub enum InteractionEffect {
 
 pub use native::{IgnoreReason, ScrollAxesEvent, ScrollEvent};
 #[uniffi::remote(Enum)]
+#[non_exhaustive]
 pub enum IgnoreReason {
     ReadOnly,
     Unfocused,
@@ -424,6 +425,11 @@ fn effect(value: native::InteractionEffect) -> Result<InteractionEffect> {
             uri: link.uri,
         },
         E::Ignored(reason) => InteractionEffect::Ignored { reason },
+        effect => {
+            return Err(crate::internal(format!(
+                "unsupported interaction effect: {effect:?}"
+            )));
+        }
     })
 }
 fn deadline(controller: &native::InteractionController) -> Option<u64> {

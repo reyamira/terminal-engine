@@ -86,6 +86,7 @@ pub enum SearchDirection {
 pub struct PasteToken(pub(super) SessionId, pub(super) u64);
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum InteractionEvent {
     Keyboard(KeyInput),
     CommitText(String),
@@ -121,6 +122,7 @@ pub enum InteractionEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IgnoreReason {
     ReadOnly,
     Unfocused,
@@ -140,6 +142,7 @@ pub struct LinkIntent {
 
 /// No variant accesses a platform clipboard or opens a URL.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum InteractionEffect {
     None,
     InputSent,

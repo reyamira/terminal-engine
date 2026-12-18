@@ -24,15 +24,16 @@ pub enum Backend {
 
 pub fn options(args: &Args, appearance: Appearance) -> RenderOptions {
     let cell = args.cell.expect("parent supplies measured metrics");
-    RenderOptions {
-        font_family: args.family.clone(),
-        font_size: args.points * 96.0 / 72.0,
-        cell_width: cell.0,
-        cell_height: cell.1,
-        baseline: args.baseline,
-        padding: 0,
-        appearance,
-        ..Default::default()
+    {
+        let mut options: RenderOptions = Default::default();
+        options.font_family = args.family.clone();
+        options.font_size = args.points * 96.0 / 72.0;
+        options.cell_width = cell.0;
+        options.cell_height = cell.1;
+        options.baseline = args.baseline;
+        options.padding = 0;
+        options.appearance = appearance;
+        options
     }
 }
 
@@ -76,9 +77,11 @@ impl Backend {
                 let resources = GpuResources::new(&device, &queue);
                 let renderer = Renderer::new_with_gpu(
                     RenderPolicy::Gpu,
-                    terminal_engine::rendering::RenderOptions {
-                        cpu: options(args, Appearance::default()),
-                        ..Default::default()
+                    {
+                        let mut configured: terminal_engine::rendering::RenderOptions =
+                            Default::default();
+                        configured.cpu = options(args, Appearance::default());
+                        configured
                     },
                     &resources,
                 )?;
@@ -88,13 +91,11 @@ impl Backend {
                     identity,
                 })
             })?,
-            "cpu" => Self::Cpu(Renderer::new(
-                RenderPolicy::Cpu,
-                terminal_engine::rendering::RenderOptions {
-                    cpu: options(args, Appearance::default()),
-                    ..Default::default()
-                },
-            )?),
+            "cpu" => Self::Cpu(Renderer::new(RenderPolicy::Cpu, {
+                let mut configured: terminal_engine::rendering::RenderOptions = Default::default();
+                configured.cpu = options(args, Appearance::default());
+                configured
+            })?),
             _ => return Err("unknown backend".into()),
         })
     }
@@ -117,9 +118,10 @@ impl Backend {
     }
 
     pub fn configure(&mut self, args: &Args, appearance: Appearance) -> Result<()> {
-        let render = terminal_engine::rendering::RenderOptions {
-            cpu: options(args, appearance),
-            ..Default::default()
+        let render = {
+            let mut configured: terminal_engine::rendering::RenderOptions = Default::default();
+            configured.cpu = options(args, appearance);
+            configured
         };
         match self {
             Self::Egl { renderer, .. } => {

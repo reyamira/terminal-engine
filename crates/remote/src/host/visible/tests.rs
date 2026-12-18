@@ -4,10 +4,11 @@ use crate::Replica;
 fn owner() -> (HostOwner, SessionId) {
     let journal = Rc::new(RefCell::new(Journal::default()));
     let sink = journal.clone();
-    let mut source = Session::replay(SessionOptions {
-        columns: 12,
-        rows: 4,
-        ..SessionOptions::default()
+    let mut source = Session::replay({
+        let mut options: SessionOptions = SessionOptions::default();
+        options.columns = 12;
+        options.rows = 4;
+        options
     })
     .unwrap();
     source

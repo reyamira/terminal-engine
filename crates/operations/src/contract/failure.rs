@@ -81,6 +81,7 @@ impl From<automation::Error> for Failure {
             automation::Error::Session(error) | automation::Error::Driver(error) => {
                 return Self::from(error);
             }
+            _ => "automation_error",
         };
         Self::new(code, error)
     }
@@ -103,6 +104,7 @@ impl From<WorkflowError> for Failure {
             WorkflowErrorCode::OutputLimit => "output_limit",
             WorkflowErrorCode::DependencyFailed => "dependency_failed",
             WorkflowErrorCode::BranchNotSelected => "branch_not_selected",
+            _ => "workflow_error",
         };
         Self::new(code, error)
     }

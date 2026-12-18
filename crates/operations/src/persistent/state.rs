@@ -16,6 +16,7 @@ pub(super) fn attachment_error(error: AttachmentError) -> Failure {
             AttachmentError::StaleAttachment => "stale_attachment",
             AttachmentError::WriterOwned => "input_owned",
             AttachmentError::StaleWriter => "input_required",
+            _ => "attachment_error",
         },
         error,
     )

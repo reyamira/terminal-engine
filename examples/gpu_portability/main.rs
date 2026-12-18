@@ -127,13 +127,14 @@ fn transparent_smoke(
     let mut options = options.clone();
     options.appearance.background_opacity = 0.5;
     options.appearance.background_opacity_cells = true;
-    let mut session = Session::replay(SessionOptions {
-        columns: 24,
-        rows: 7,
-        cell_width: options.cell_width,
-        cell_height: options.cell_height,
-        shell_integration: false,
-        ..Default::default()
+    let mut session = Session::replay({
+        let mut configured: SessionOptions = Default::default();
+        configured.columns = 24;
+        configured.rows = 7;
+        configured.cell_width = options.cell_width;
+        configured.cell_height = options.cell_height;
+        configured.shell_integration = false;
+        configured
     })?;
     session.feed(
         concat!(
@@ -324,13 +325,14 @@ fn resize_smoke(
     options.padding = 2;
     options.appearance.background_opacity = 0.5;
     options.appearance.background_opacity_cells = true;
-    let mut session = Session::replay(SessionOptions {
-        columns: 7,
-        rows: 3,
-        cell_width: options.cell_width,
-        cell_height: options.cell_height,
-        shell_integration: false,
-        ..Default::default()
+    let mut session = Session::replay({
+        let mut configured: SessionOptions = Default::default();
+        configured.columns = 7;
+        configured.rows = 3;
+        configured.cell_width = options.cell_width;
+        configured.cell_height = options.cell_height;
+        configured.shell_integration = false;
+        configured
     })?;
     session.feed(b"\x1b[?25l\x1b[48;2;20;40;180m\x1b[2J\x1b[Hresize\x1b[0m")?;
     let mut renderer = resources.renderer(options.clone())?;
@@ -406,15 +408,17 @@ fn rebind(
     use terminal_engine::rendering::{GpuBackend, RenderPolicy, Renderer};
     let mut renderer = Renderer::new_with_gpu(
         RenderPolicy::Gpu,
-        terminal_engine::rendering::RenderOptions {
-            cpu: options.clone(),
-            ..Default::default()
+        {
+            let mut configured: terminal_engine::rendering::RenderOptions = Default::default();
+            configured.cpu = options.clone();
+            configured
         },
         resources,
     )?;
-    let policy = terminal_engine::rendering::RenderOptions {
-        cpu: options,
-        ..Default::default()
+    let policy = {
+        let mut configured: terminal_engine::rendering::RenderOptions = Default::default();
+        configured.cpu = options;
+        configured
     };
     let mut auto = Renderer::new_with_gpu(RenderPolicy::Auto, policy.clone(), resources)?;
     let mut cpu = Renderer::new(RenderPolicy::Cpu, policy)?;
@@ -523,18 +527,20 @@ fn smoke(args: Args) -> Result<()> {
         pollster::block_on(adapter.request_device(&GpuResources::recommended_device_descriptor()))?;
     let resources = GpuResources::new(&device, &queue);
     resources.install_device_lost_callback();
-    let options = RenderOptions {
-        padding: 2,
-        show_cursor: false,
-        ..Default::default()
+    let options = {
+        let mut options: RenderOptions = Default::default();
+        options.padding = 2;
+        options.show_cursor = false;
+        options
     };
-    let mut session = Session::replay(SessionOptions {
-        columns: 12,
-        rows: 3,
-        cell_width: options.cell_width,
-        cell_height: options.cell_height,
-        shell_integration: false,
-        ..Default::default()
+    let mut session = Session::replay({
+        let mut configured: SessionOptions = Default::default();
+        configured.columns = 12;
+        configured.rows = 3;
+        configured.cell_width = options.cell_width;
+        configured.cell_height = options.cell_height;
+        configured.shell_integration = false;
+        configured
     })?;
     session
         .feed(b"\x1b[?25l\x1b[48;2;20;40;180m\x1b[2J\x1b[H\x1b[48;2;20;160;40mGPU text\x1b[0m")?;

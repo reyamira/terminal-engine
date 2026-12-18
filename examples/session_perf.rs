@@ -67,10 +67,11 @@ fn main() -> terminal_engine::Result<()> {
     }
     let trim = metrics::trim_requested()?;
     let history_limit = lines.checked_add(24).ok_or("line count overflow")?;
-    let options = SessionOptions {
-        scrollback_max_lines: Some(history_limit),
-        event_retention: Some(0),
-        ..Default::default()
+    let options = {
+        let mut options: SessionOptions = Default::default();
+        options.scrollback_max_lines = Some(history_limit);
+        options.event_retention = Some(0);
+        options
     };
     let block = b"baseline needle: compile source/main.rs status=ok\r\n";
     let directory = tempfile::tempdir()?;
@@ -209,10 +210,11 @@ fn journal_comparison(
     let directory = tempfile::tempdir_in(directory)?;
     let mut payload = vec![b'x'; payload_bytes];
     *payload.last_mut().unwrap() = b'\n';
-    let options = SessionOptions {
-        scrollback_max_lines: Some(32),
-        event_retention: Some(0),
-        ..Default::default()
+    let options = {
+        let mut options: SessionOptions = Default::default();
+        options.scrollback_max_lines = Some(32);
+        options.event_retention = Some(0);
+        options
     };
     let mut metrics = metrics::Metrics::default();
     metrics.number("schema_version", 1);

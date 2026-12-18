@@ -2,10 +2,11 @@
 use terminal_engine::{ScrollNavigation, Session, SessionOptions};
 
 fn main() -> terminal_engine::Result<()> {
-    let options = SessionOptions {
-        rows: 2,
-        event_retention: Some(32),
-        ..Default::default()
+    let options = {
+        let mut options: SessionOptions = Default::default();
+        options.rows = 2;
+        options.event_retention = Some(32);
+        options
     };
     let mut session = Session::replay(options.clone())?;
     session.feed(b"first\r\nsecond\r\nthird\x1b]133;D;7\x07")?;

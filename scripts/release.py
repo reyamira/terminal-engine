@@ -24,12 +24,11 @@ import urllib.error
 import urllib.request
 
 sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
-from release_versions import prepare, workspace
+from release_versions import parse_version, prepare, workspace
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "target/release-driver"
 STAGES = ("fmt", "licenses", "api", "features", "registry")
-VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 DIGEST_CACHE = {}
 
 
@@ -95,6 +94,7 @@ def packages(version=None):
     if len(versions) != 1 or (version is not None and versions != {version}):
         raise ReleaseError(f"Workspace versions do not match {version or 'each other'}: {versions}")
     current = next(iter(versions))
+    parse_version(current)
     members = {path.parent.resolve() for path in manifests}
     for path, data in manifests.items():
         tables = [data, *data.get("target", {}).values()]
@@ -402,8 +402,10 @@ def verify(version):
 
 
 def version_argument(value):
-    if not VERSION.fullmatch(value):
-        raise argparse.ArgumentTypeError("Expected a stable MAJOR.MINOR.PATCH version")
+    try:
+        parse_version(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
     return value
 
 

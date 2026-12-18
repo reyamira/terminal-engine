@@ -4,6 +4,7 @@ use std::{collections::VecDeque, time::Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LifecycleEvent {
     Subscribed,
     Exited,
@@ -48,6 +49,7 @@ pub enum RecoveryOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "category", content = "event", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TraceKind {
     Lifecycle(LifecycleEvent),
     Render(RenderOutcome),

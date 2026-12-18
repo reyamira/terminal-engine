@@ -48,13 +48,14 @@ fn main() -> Result<()> {
     let mut gpu = unsafe { GpuRenderer::from_egl("monospace", 14.0, producer_device.handles())? };
     println!("graphics={} node={node}", gpu.graphics_info()?);
     let metrics = gpu.metrics();
-    let mut session = Session::replay(SessionOptions {
-        columns,
-        rows,
-        cell_width: metrics.width,
-        cell_height: metrics.height,
-        shell_integration: false,
-        ..SessionOptions::default()
+    let mut session = Session::replay({
+        let mut options: SessionOptions = SessionOptions::default();
+        options.columns = columns;
+        options.rows = rows;
+        options.cell_width = metrics.width;
+        options.cell_height = metrics.height;
+        options.shell_integration = false;
+        options
     })?;
     // Distinct top/bottom and RGB regions expose inversion, channel-order and pitch errors.
     session.feed(b"\x1b[?25l\x1b[44;97mNative EGL / DMA-BUF pixel equivalence\x1b[0m\r\n\x1b[41m RED \x1b[42m GREEN \x1b[44m BLUE \x1b[0m\r\nUnicode: \xe2\x94\x8c\xe2\x94\x80\xe2\x94\x90 \xce\xbb \xe4\xb8\xad\r\n")?;

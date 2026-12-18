@@ -22,11 +22,12 @@ impl Capture {
             command.args(args);
             launches.push(Launch {
                 command,
-                options: SessionOptions {
-                    event_retention: Some(256),
-                    scrollback_max_bytes: Some(8 << 20),
-                    image_storage_limit: 4 << 20,
-                    ..Default::default()
+                options: {
+                    let mut options: SessionOptions = Default::default();
+                    options.event_retention = Some(256);
+                    options.scrollback_max_bytes = Some(8 << 20);
+                    options.image_storage_limit = 4 << 20;
+                    options
                 },
                 history: self.history.then(document::Options::default),
             });

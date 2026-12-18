@@ -72,6 +72,7 @@ pub struct Wait {
 /// Ordered input and native-state expectations under one total timeout.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum Action {
     Send {
         text: String,

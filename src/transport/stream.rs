@@ -17,6 +17,7 @@ pub use writer::JsonLines;
 /// Enabling a sink exposes raw output (including any echo). Client input and
 /// terminal responses require separate consent: either can contain secrets.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct Options {
     pub input: bool,
     pub replies: bool,

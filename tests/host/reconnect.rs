@@ -16,9 +16,10 @@ fn reconnect_recovers_public_history_but_not_pending_input()
     let host = Host::default();
     let mut session = Session::attach(SessionOptions::default(), host.clone())?;
     let id = session.id();
-    session.start_document(Options {
-        max_commands: 2,
-        ..Options::default()
+    session.start_document({
+        let mut options: Options = Options::default();
+        options.max_commands = 2;
+        options
     })?;
     // Publish references, not a second copy of sensitive command text.
     let mut clients = AttachmentRegistry::new(NonZeroUsize::new(1).unwrap());

@@ -6,23 +6,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 
 sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
 import api_surface
+from release_versions import parse_version
 
 
 ROOT = Path(__file__).resolve().parents[1]
 # Keep the released package boundary explicit: deleting a workspace member must
 # not silently delete its compatibility check. New published crates join here.
-RELEASED = {
-    "terminal-engine", "terminal-engine-vt", "terminal-engine-vt-sys",
-    "terminal-engine-render-interop", "terminal-engine-glyphon",
-    "terminal-engine-operations", "terminal-engine-remote",
-}
+RELEASED = set(api_surface.BOUNDARIES)
 # These select native linking or generator binaries, not additional Rust APIs.
 BUILD_FEATURES = {
     "terminal-engine-vt": {"link-dynamic", "pkg-config"},
@@ -47,17 +43,65 @@ def api_features(package):
     return sorted(package["features"].keys() - BUILD_FEATURES.get(package["name"], set()))
 
 
-def default_features(package):
-    """Expand local aliases, retaining dependency feature edges for review."""
+def expanded_features(package, selected):
+    """Follow local aliases, retaining unknown and dependency feature edges."""
     features = package["features"]
+    optional_dependencies = {dep.get("rename") or dep["name"]
+                             for dep in package.get("dependencies", []) if dep["optional"]}
     expanded = set()
-    pending = list(features.get("default", []))
+    pending = list(selected)
     while pending:
         feature = pending.pop()
         if feature not in expanded:
             expanded.add(feature)
             pending.extend(features.get(feature, []))
-    return sorted(expanded)
+            if "/" in feature:
+                alias, _ = feature.split("/", 1)
+                # Strong edges enable an optional dependency's same-named feature.
+                if alias in optional_dependencies and alias in features:
+                    pending.append(alias)
+    return expanded
+
+
+def default_features(package):
+    return sorted(expanded_features(package, package["features"].get("default", [])))
+
+
+def feature_edges(package, name):
+    """Resolve feature effects, including Cargo's dependency activation rules."""
+    expanded = expanded_features(package, [name])
+    dependencies = package.get("dependencies", [])
+    enabled = {dep.get("rename") or dep["name"] for dep in dependencies if not dep["optional"]}
+    for edge in expanded:
+        if edge.startswith("dep:"):
+            enabled.add(edge[4:])
+        elif "/" in edge:
+            alias, _ = edge.split("/", 1)
+            if not alias.endswith("?"):
+                enabled.add(alias)
+
+    effects = {f"dep:{alias}" for alias in enabled}
+    for dependency in dependencies:
+        alias = dependency.get("rename") or dependency["name"]
+        if alias in enabled:
+            effects.update(f"{alias}/{feature}" for feature in dependency["features"])
+            if dependency["uses_default_features"]:
+                effects.add(f"{alias}/default")
+    for edge in expanded - {name}:
+        if "/" in edge:
+            alias, feature = edge.split("/", 1)
+            if alias.endswith("?") and alias[:-1] in enabled:
+                edge = f"{alias[:-1]}/{feature}"
+        effects.add(edge)
+    return effects
+
+
+def removed_feature_edges(old, new, name):
+    before = feature_edges(old, name)
+    after = feature_edges(new, name)
+    # A strong dependency feature also preserves a formerly conditional edge.
+    return sorted(edge for edge in before - after
+                  if not ("?/" in edge and edge.replace("?/", "/", 1) in after))
 
 
 def manifest_surface(package):
@@ -74,14 +118,19 @@ def manifest_surface(package):
 
 def manifest_breaks(old, new):
     removed = old["features"].keys() - new["features"].keys()
-    defaults = set(default_features(old)) - set(default_features(new))
-    return ([f"removed feature: {name}" for name in sorted(removed)]
-            + [f"removed default feature edge: {name}" for name in sorted(defaults)])
+    changes = [f"removed feature: {name}" for name in sorted(removed)]
+    if "default" in old["features"] or "default" in new["features"]:
+        changes.extend(f"removed default feature edge: {edge}"
+                       for edge in removed_feature_edges(old, new, "default"))
+    for name in sorted((old["features"].keys() & new["features"].keys()) - {"default"}):
+        changes.extend(f"removed feature edge: {name} -> {edge}"
+                       for edge in removed_feature_edges(old, new, name))
+    return changes
 
 
 def permits_breaking(old, new):
-    before = tuple(map(int, old["version"].split(".")))
-    after = tuple(map(int, new["version"].split(".")))
+    before = parse_version(old["version"])[:3]
+    after = parse_version(new["version"])[:3]
     return after[0] > before[0] or (before[0] == after[0] == 0 and after[1] > before[1])
 
 
@@ -200,7 +249,13 @@ def compare(version, names, feature_sets):
             render(ROOT / "Cargo.toml", current[name], destination, target, build, feature_set, current=True)
             print(f"\nPublic API changes: {name} since {version} ({feature_set})", flush=True)
             public = f"{name}.public.json"
-            api_surface.report(old_docs / public, destination / public, destination / f"{name}.surface.json")
+            violations = api_surface.report(
+                old_docs / public, destination / public, destination / f"{name}.surface.json",
+                package=name, feature_set=feature_set, baseline_package=old,
+                current_package=current[name])
+            if violations:
+                print("\n".join(violations), flush=True)
+                failed.append(f"{name} ({feature_set} dependency policy)")
             diff = subprocess.check_output([*CARGO, "public-api", "--color", "never", "--omit", "blanket-impls",
                                             "diff", old_docs / public, destination / public])
             (destination / f"{name}.txt").write_bytes(diff)
@@ -230,13 +285,19 @@ def compare(version, names, feature_sets):
         raise SystemExit(f"Compatibility checks failed: {', '.join(failed)}")
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline")
     parser.add_argument("--package", action="append", help="check one published crate; repeat to select more")
     parser.add_argument("--feature-set", choices=FEATURE_SETS, action="append", help="select a focused surface; default: all three")
     args = parser.parse_args()
-    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", args.baseline):
-        parser.error("expected a published X.Y.Z version")
+    try:
+        parse_version(args.baseline)
+    except ValueError as error:
+        parser.error(str(error))
     os.chdir(ROOT)
     compare(args.baseline, args.package, list(dict.fromkeys(args.feature_set or FEATURE_SETS)))
+
+
+if __name__ == "__main__":
+    main()

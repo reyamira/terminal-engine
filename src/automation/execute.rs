@@ -6,11 +6,10 @@
 //!
 //! let mut command = Command::new("git");
 //! command.args(["status", "--short"]).current_dir("/work/project");
-//! let output = execute(command, ExecuteOptions {
-//!     timeout: Duration::from_secs(5),
-//!     max_output_bytes: 64 * 1024,
-//!     ..ExecuteOptions::default()
-//! })?;
+//! let mut options = ExecuteOptions::default();
+//! options.timeout = Duration::from_secs(5);
+//! options.max_output_bytes = 64 * 1024;
+//! let output = execute(command, options)?;
 //! assert!(output.success());
 //! print!("{}", String::from_utf8_lossy(&output.output));
 //! # Ok::<(), terminal_engine::automation::Error>(())
@@ -31,6 +30,7 @@ use std::{
 
 /// Bounds for a one-shot command. Configure arguments, environment and cwd on `Command`.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct ExecuteOptions {
     /// Total execution and output-drain deadline, starting before spawn.
     /// Owned PTY cleanup can extend past this deadline.

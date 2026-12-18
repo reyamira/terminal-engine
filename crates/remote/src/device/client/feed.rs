@@ -4,6 +4,7 @@ use futures_util::{Stream, stream};
 
 /// Each event replaces or invalidates the entire visible set for exactly one host.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DirectoryUpdate {
     /// The host and broker authorized this view, not access to a terminal.
     Current(DirectoryEntry),

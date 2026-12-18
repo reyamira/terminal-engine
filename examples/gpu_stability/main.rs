@@ -159,13 +159,14 @@ impl Deadline {
 }
 
 fn session(cell: (u32, u32)) -> Result<Session> {
-    Ok(Session::replay(SessionOptions {
-        columns: 40,
-        rows: 8,
-        cell_width: cell.0,
-        cell_height: cell.1,
-        shell_integration: false,
-        ..Default::default()
+    Ok(Session::replay({
+        let mut options: SessionOptions = Default::default();
+        options.columns = 40;
+        options.rows = 8;
+        options.cell_width = cell.0;
+        options.cell_height = cell.1;
+        options.shell_integration = false;
+        options
     })?)
 }
 
@@ -239,10 +240,11 @@ fn run() -> Result<()> {
         } else {
             None
         };
-        let options = RenderOptions {
-            padding: 0,
-            show_cursor: false,
-            ..Default::default()
+        let options = {
+            let mut options: RenderOptions = Default::default();
+            options.padding = 0;
+            options.show_cursor = false;
+            options
         };
         for batch in 0..args.batches {
             deadline.remaining()?;

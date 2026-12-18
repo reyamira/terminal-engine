@@ -4,6 +4,59 @@ import json
 from collections import defaultdict
 
 
+# Rustdoc names the defining crate, not necessarily the dependency imported
+# by the consumer (e.g. serde_core and wgpu_types). Keep this independent of
+# Cargo's build graph: a private dependency is not a public commitment.
+# Entries are cumulative: minimal, then default, then all features.
+BOUNDARIES = {
+    "terminal-engine": (
+        "serde_core",
+        "libghostty_vt schemars serde_json",
+        "accesskit render_interop uuid wgpu wgpu_types",
+    ),
+    "terminal-engine-operations": (
+        "opcon schemars serde_core serde_json terminal_engine",
+        "rmcp tokio tokio_util",
+        "iroh_base terminal_engine_remote",
+    ),
+    "terminal-engine-remote": (
+        "iroh iroh_base iroh_relay libghostty_vt serde_core serde_json "
+        "terminal_engine tokio tokio_util uuid",
+        "",
+        "futures_core",
+    ),
+    "terminal-engine-vt": ("bitflags libghostty_vt_sys", "", "log"),
+    "terminal-engine-vt-sys": ("", "", ""),
+    "terminal-engine-glyphon": (
+        "cosmic_text fontdb swash ttf_parser wgpu wgpu_types zeno", "", "",
+    ),
+    "terminal-engine-render-interop": ("ash rustix wgpu wgpu_hal", "", ""),
+}
+
+
+def boundary_errors(package, feature_set, external_types):
+    levels = ("minimal", "default", "all")
+    allowed = " ".join(BOUNDARIES[package][:levels.index(feature_set) + 1]).split()
+    return [f"{package} ({feature_set}): unreviewed public dependency: {crate}"
+            for crate in sorted(set(external_types).difference(allowed))]
+
+
+def public_requirements(package, external_types):
+    """Show Cargo constraints alongside rustdoc paths, which omit versions."""
+    providers = {
+        "serde_core": "serde", "futures_core": "futures-util",
+        "wgpu_types": "wgpu", "wgpu_hal": "wgpu", "iroh_base": "iroh",
+        "libghostty_vt": "terminal-engine-vt", "libghostty_vt_sys": "terminal-engine-vt-sys",
+        "render_interop": "terminal-engine-render-interop",
+    }
+    names = {providers.get(crate, crate) for crate in external_types}
+    result = defaultdict(set)
+    for dep in package["dependencies"]:
+        if dep["kind"] is None and (dep["name"] in names or dep["name"].replace("-", "_") in names):
+            result[dep["name"]].add(dep["req"])
+    return {name: sorted(reqs) for name, reqs in result.items()}
+
+
 def referenced_ids(value):
     if isinstance(value, list):
         for child in value:
@@ -53,6 +106,16 @@ def surface(path):
     return {'enums': enums, 'external_types': {k: sorted(v) for k, v in exposures.items()}}
 
 
-def report(baseline, current, destination):
-    result = {'baseline': surface(baseline), 'candidate': surface(current)}
-    destination.write_text(json.dumps(result, sort_keys=True, indent=2) + '\n')
+def report(baseline, current, destination, *, package, feature_set, baseline_package, current_package):
+    result = {"baseline": surface(baseline), "candidate": surface(current)}
+    for side, metadata in (("baseline", baseline_package), ("candidate", current_package)):
+        result[side]["public_requirements"] = public_requirements(metadata, result[side]["external_types"])
+    before = result["baseline"]["public_requirements"]
+    after = result["candidate"]["public_requirements"]
+    result["changed_requirements"] = sorted(
+        name for name in before.keys() | after.keys() if before.get(name) != after.get(name)
+    )
+    errors = boundary_errors(package, feature_set, result["candidate"]["external_types"])
+    result["boundary_errors"] = errors
+    destination.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n")
+    return errors

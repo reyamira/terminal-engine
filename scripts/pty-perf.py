@@ -261,7 +261,7 @@ def compare(args):
         available = {
             metric: kind
             for metric, kind in chain(SCHEMA_METRICS[before[0]["schema_version"]].items(), OPTIONAL_METRICS.items())
-            if all(metric in record for record in chain(before, after))
+            if all(metric in record for record in after)
         }
         print(f"Case: {describe(key)}; runs={len(before)}/{len(after)}")
         case_regressions = check_budgets(

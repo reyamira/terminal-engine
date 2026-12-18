@@ -14,6 +14,8 @@ import subprocess
 import sys
 import sysconfig
 
+from packaging.version import Version
+
 
 def native_target(library):
     """Reject cross-target or unloadable libraries before assigning host package tags."""
@@ -185,7 +187,8 @@ def main():
     # Derive the variant from the generated API, including when --library is used.
     # Local versions distinguish incompatible native feature sets in wheel names.
     variant = features[-1]
-    wheel_version = f"{version}+{variant}"
+    # Package metadata uses PEP 440; native identity keeps the exact engine SemVer.
+    wheel_version = str(Version(f"{version}+{variant}"))
     build_info = {
         "engine_version": version,
         "version": wheel_version,

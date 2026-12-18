@@ -84,10 +84,11 @@ impl Replica {
                 }
                 self.session = Some(
                     snapshot
-                        .restore(SessionOptions {
-                            reply_policy: ReplyPolicy::Disabled,
-                            event_retention: Some(256),
-                            ..Default::default()
+                        .restore({
+                            let mut options: SessionOptions = Default::default();
+                            options.reply_policy = ReplyPolicy::Disabled;
+                            options.event_retention = Some(256);
+                            options
                         })
                         .map_err(|e| Error::Invalid(e.to_string()))?,
                 );

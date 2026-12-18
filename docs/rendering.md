@@ -285,7 +285,7 @@ redraw the entire target. Pass an empty shader slice to disable them.
 
 ## Shader compatibility
 
-The engine uses `terminal-engine-glyphon` 0.9.0, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
+The engine uses `terminal-engine-glyphon` 1.0.0-rc.1, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
 The vertex shader constructs its output directly to avoid invalid SPIR-V layout
 decorations on Vulkan 1.3. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
 

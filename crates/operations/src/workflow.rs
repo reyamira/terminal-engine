@@ -53,6 +53,8 @@ impl Request {
             | WorkflowAction::Subscribe { .. }
             | WorkflowAction::Branch { .. }
             | WorkflowAction::Capture => false,
+            // Future actions must not bypass the host's input permission.
+            _ => true,
         })
     }
 

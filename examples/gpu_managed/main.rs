@@ -76,24 +76,26 @@ fn wait(device: &wgpu::Device, submission: wgpu::SubmissionIndex) -> Result<()> 
 
 fn run(args: &Args, device: &wgpu::Device, queue: &wgpu::Queue, active: usize) -> Result<()> {
     let resources = GpuResources::new(device, queue);
-    let options = RenderOptions {
-        cell_width: 9,
-        cell_height: 18,
-        font_size: 14.0,
-        padding: 0,
-        show_cursor: false,
-        ..Default::default()
+    let options = {
+        let mut options: RenderOptions = Default::default();
+        options.cell_width = 9;
+        options.cell_height = 18;
+        options.font_size = 14.0;
+        options.padding = 0;
+        options.show_cursor = false;
+        options
     };
     let mut managed = ManagedRenderer::new(&resources, u64::MAX);
     let mut sessions = (0..VIEWS)
         .map(|_| {
-            Session::replay(SessionOptions {
-                columns: 40,
-                rows: 10,
-                cell_width: options.cell_width,
-                cell_height: options.cell_height,
-                shell_integration: false,
-                ..Default::default()
+            Session::replay({
+                let mut configured: SessionOptions = Default::default();
+                configured.columns = 40;
+                configured.rows = 10;
+                configured.cell_width = options.cell_width;
+                configured.cell_height = options.cell_height;
+                configured.shell_integration = false;
+                configured
             })
         })
         .collect::<terminal_engine::Result<Vec<_>>>()?;

@@ -78,13 +78,14 @@ fn main() -> Result<()> {
     let mut gpu = unsafe { GpuRenderer::from_egl("monospace", 14.0, owner.handles())? };
     println!("producer_graphics={}", gpu.graphics_info()?);
     let metrics = gpu.metrics();
-    let mut session = Session::replay(SessionOptions {
-        columns,
-        rows,
-        cell_width: metrics.width,
-        cell_height: metrics.height,
-        shell_integration: false,
-        ..SessionOptions::default()
+    let mut session = Session::replay({
+        let mut options: SessionOptions = SessionOptions::default();
+        options.columns = columns;
+        options.rows = rows;
+        options.cell_width = metrics.width;
+        options.cell_height = metrics.height;
+        options.shell_integration = false;
+        options
     })?;
     session.feed(b"\x1b[?25l\x1b[44;97mGPU export/import composition\x1b[0m\r\n\x1b[41m RED \x1b[42m GREEN \x1b[44m BLUE \x1b[0m\r\nUnicode: \xce\xbb \xe4\xb8\xad\r\n")?;
     let mut pool = GpuDmabufPool::new(&gpu, &node, 1, u64::MAX)?;

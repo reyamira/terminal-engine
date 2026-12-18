@@ -22,6 +22,7 @@ pub enum EmojiPresentation {
 
 /// Portable font selection, shaping, and raster controls.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Typography {
     /// OpenType tags and values, such as `(*b"calt", 0)` or `(*b"ss01", 1)`.
     pub features: Vec<([u8; 4], u32)>,
@@ -69,6 +70,7 @@ impl Default for Typography {
 
 /// Font, cell geometry, appearance, and allocation limits shared by renderers.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct RenderOptions {
     pub font_family: String,
     /// Font size in output pixels, not points.

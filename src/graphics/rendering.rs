@@ -66,6 +66,7 @@ pub struct FallbackDiagnostic {
 
 /// Backend-specific settings, without silently ignoring unsupported CPU options.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct RenderOptions {
     /// CPU and portable GPU fonts, geometry, padding, appearance, and limits.
     /// These settings also apply after an automatic CPU fallback.

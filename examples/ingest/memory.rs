@@ -96,10 +96,9 @@ pub(super) fn sample(case: &str) -> Result<()> {
         if case == "recording" {
             // Keep only the initial checkpoint. A wall-clock checkpoint during
             // setup would change the retained data between samples.
-            session.start_recording(terminal_engine::recording::Options {
-                checkpoint_interval: std::time::Duration::from_secs(3600),
-                ..Default::default()
-            })?;
+            let mut recording = terminal_engine::recording::Options::default();
+            recording.checkpoint_interval = std::time::Duration::from_secs(3600);
+            session.start_recording(recording)?;
         }
         let start = views.len();
         for _ in 0..views_per_session {

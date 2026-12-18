@@ -6,6 +6,7 @@ use super::{
 /// A single observation in stream order. Slices are borrowed only during `apply`.
 /// The caller handles framing, cancellation, queries and terminal replies.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Event<'a> {
     /// A decoded OSC 7501 report. Empty `id` denotes the root, empty `app` inherits.
     Program {

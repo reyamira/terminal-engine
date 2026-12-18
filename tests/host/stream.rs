@@ -16,10 +16,12 @@ fn stream_observes_accepted_effects_in_order_with_separate_consent() -> terminal
             let log = seen.clone();
             let at = Instant::now();
             session.start_stream(
-                Options {
-                    input,
-                    replies,
-                    delivery: true,
+                {
+                    let mut options: Options = Options::default();
+                    options.input = input;
+                    options.replies = replies;
+                    options.delivery = true;
+                    options
                 },
                 move |event: Event<'_>| {
                     let mut events = log.borrow_mut();
@@ -81,10 +83,12 @@ fn sink_failure_does_not_resend_or_discard_accepted_input() -> terminal_engine::
     let host = Host::default();
     let mut session = Session::attach(SessionOptions::default(), host.clone())?;
     session.start_stream(
-        Options {
-            input: true,
-            replies: false,
-            delivery: false,
+        {
+            let mut options: Options = Options::default();
+            options.input = true;
+            options.replies = false;
+            options.delivery = false;
+            options
         },
         |_: Event<'_>| Err(io::ErrorKind::BrokenPipe.into()),
     )?;
@@ -133,9 +137,10 @@ fn owned_delivery_counts_actual_writes_without_input_capture() -> terminal_engin
     let total = Rc::new(std::cell::Cell::new(0));
     let seen = total.clone();
     session.start_stream(
-        Options {
-            delivery: true,
-            ..Options::default()
+        {
+            let mut options: Options = Options::default();
+            options.delivery = true;
+            options
         },
         move |event: Event<'_>| {
             match event.data {

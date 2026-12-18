@@ -98,6 +98,7 @@ pub struct JournalSideEvent {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum JournalSideEventKind {
     InputOrigin {
         origin: InputOrigin,

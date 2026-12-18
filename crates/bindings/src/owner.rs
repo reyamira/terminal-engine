@@ -156,6 +156,7 @@ fn wait_error(error: automation::Error) -> BindingError {
             oldest_sequence,
         },
         automation::Error::Session(error) | automation::Error::Driver(error) => engine(error),
+        error => internal(format!("unsupported automation error: {error}")),
     }
 }
 
@@ -175,16 +176,12 @@ pub(super) fn start(
             command.env_clear();
         }
         command.envs(options.environment);
+        let mut session_options = SessionOptions::default();
+        session_options.columns = options.columns;
+        session_options.rows = options.rows;
+        session_options.shell_integration = false;
         let id = scheduler
-            .spawn_command(
-                SessionOptions {
-                    columns: options.columns,
-                    rows: options.rows,
-                    shell_integration: false,
-                    ..SessionOptions::default()
-                },
-                command,
-            )
+            .spawn_command(session_options, command)
             .map_err(engine)?;
         if let Some(listener) = listener {
             scheduler

@@ -181,13 +181,14 @@ fn child(args: &Args, name: &str) -> Result<()> {
     let mut backend = backend::Backend::new(args, name)?;
     let cell = backend.cell();
     let dimensions = (COLUMNS * cell.0, ROWS * cell.1);
-    let mut session = Session::replay(SessionOptions {
-        columns: COLUMNS,
-        rows: ROWS,
-        cell_width: cell.0,
-        cell_height: cell.1,
-        shell_integration: false,
-        ..Default::default()
+    let mut session = Session::replay({
+        let mut options: SessionOptions = Default::default();
+        options.columns = COLUMNS;
+        options.rows = ROWS;
+        options.cell_width = cell.0;
+        options.cell_height = cell.1;
+        options.shell_integration = false;
+        options
     })?;
     session.set_theme(&Theme {
         foreground: Some(0xd5deef),

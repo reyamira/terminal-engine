@@ -8,9 +8,10 @@ fn peer() -> EndpointId {
 fn launch() -> Launch {
     Launch {
         command: Command::new("/bin/cat"),
-        options: SessionOptions {
-            shell_integration: false,
-            ..SessionOptions::default()
+        options: {
+            let mut options: SessionOptions = SessionOptions::default();
+            options.shell_integration = false;
+            options
         },
         history: None,
     }

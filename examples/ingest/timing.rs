@@ -192,10 +192,9 @@ pub(super) fn run() -> Result<()> {
 #[cfg(feature = "recording")]
 fn recording(bytes: &[u8]) -> Result<()> {
     let mut session = Session::replay(options())?;
-    session.start_recording(terminal_engine::recording::Options {
-        checkpoint_interval: std::time::Duration::from_secs(3600),
-        ..Default::default()
-    })?;
+    let mut recording = terminal_engine::recording::Options::default();
+    recording.checkpoint_interval = std::time::Duration::from_secs(3600);
+    session.start_recording(recording)?;
     measure("session + recording ingest", BLOCKS, bytes.len(), |_| {
         session.feed(black_box(bytes))?;
         Ok(bytes.len())

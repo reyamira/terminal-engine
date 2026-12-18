@@ -89,15 +89,16 @@ impl Backend {
                     }
                 }
                 let resources = GpuResources::new(&device, &queue);
-                let renderer = resources.renderer(RenderOptions {
-                    font_family: args.font.clone(),
-                    font_size: args.points * 96.0 / 72.0,
-                    cell_width: cell.0,
-                    cell_height: cell.1,
-                    baseline: args.baseline,
-                    padding: 0,
-                    show_cursor: false,
-                    ..Default::default()
+                let renderer = resources.renderer({
+                    let mut options: RenderOptions = Default::default();
+                    options.font_family = args.font.clone();
+                    options.font_size = args.points * 96.0 / 72.0;
+                    options.cell_width = cell.0;
+                    options.cell_height = cell.1;
+                    options.baseline = args.baseline;
+                    options.padding = 0;
+                    options.show_cursor = false;
+                    options
                 })?;
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("Kitty benchmark presentation target"),

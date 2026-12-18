@@ -58,15 +58,16 @@ impl Backend {
                     .request_device(&GpuResources::recommended_device_descriptor())
                     .await?;
                 let resources = GpuResources::new(&device, &queue);
-                let renderer = resources.renderer(RenderOptions {
-                    font_family: args.family.clone(),
-                    font_size: args.points * 96.0 / 72.0,
-                    cell_width: cell.0,
-                    cell_height: cell.1,
-                    baseline: args.baseline,
-                    padding: 0,
-                    show_cursor: false,
-                    ..Default::default()
+                let renderer = resources.renderer({
+                    let mut options: RenderOptions = Default::default();
+                    options.font_family = args.family.clone();
+                    options.font_size = args.points * 96.0 / 72.0;
+                    options.cell_width = cell.0;
+                    options.cell_height = cell.1;
+                    options.baseline = args.baseline;
+                    options.padding = 0;
+                    options.show_cursor = false;
+                    options
                 })?;
                 let readback = Readback::new(&device, COLUMNS * cell.0, ROWS * cell.1)?;
                 Ok(Self::Wgpu {

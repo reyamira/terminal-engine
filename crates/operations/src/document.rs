@@ -111,11 +111,13 @@ pub(crate) fn start(
                 ));
             }
             session
-                .start_document(document::Options {
-                    max_commands: request.max_commands,
-                    max_bytes: request.max_bytes,
-                    max_output_bytes: request.max_output_bytes,
-                    capture_screens: false,
+                .start_document({
+                    let mut options: document::Options = document::Options::default();
+                    options.max_commands = request.max_commands;
+                    options.max_bytes = request.max_bytes;
+                    options.max_output_bytes = request.max_output_bytes;
+                    options.capture_screens = false;
+                    options
                 })
                 .map_err(|error| Failure::new("document_failed", error))?;
             Ok(json!({"session_id":id,"capturing":true}))

@@ -72,7 +72,10 @@ Explicit `--budget FIELD:LIMIT` checks every candidate run.
 Lower-is-better fields have ceilings; throughput fields have floors.
 One failing run fails the budget, even when the median passes.
 Noise cannot widen an absolute budget.
-A missing budget field is invalid input, not a skipped check.
+A budget field must be present in every candidate run.
+It need not be present in the baseline.
+Relative gates use only fields present in every run of both captures, with matching units and directions.
+For `perf.py`, other metric-set differences remain invalid.
 Equality passes.
 Budget failures exit 1.
 `perf.py` relative signals still need `--fail-on-regression` to exit 1.

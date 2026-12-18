@@ -47,6 +47,25 @@ Operation pins identify an exact projection, not a range of compatible versions.
 An additive operation can change the fingerprint. Compare the new manifest with the trusted old one before regenerating or changing pins.
 Never retry an unverified operation without its pin.
 
+## Public dependency boundaries
+
+Choose the smallest feature set at the application boundary. Additional features from another dependency can expand it.
+Use the engine's re-exports when possible. Do not assume that two installed versions of a library provide interchangeable Rust types.
+
+| Integration | Where the dependency belongs |
+| --- | --- |
+| Structured terminal reports | With default features disabled, the core exposes Serde traits but not Ghostty, WGPU or Iroh. |
+| Sessions and native rendering | Native VT types belong to session features. Use the exact sibling crates selected by the engine. Raw native layouts are not a persistence format. |
+| GPU and accessibility | `render-gpu` exposes `terminal_engine::wgpu_renderer::wgpu`. `accessibility` exposes AccessKit trees. Neither belongs in default builds. Keep platform-specific Vulkan types in the interop integration. |
+| Remote access | Use the remote crate's `EndpointAddr`, `EndpointId`, `RelayUrl` and `SecretKey`. Iroh, Tokio and cancellation types belong to the remote and service interfaces, not the core. |
+| Operations | Use `terminal_engine_operations::Surface` for Opcon. MCP handlers and asynchronous adapters carry additional runtime dependencies. Use the process protocol when Rust dependency versions must vary independently. |
+
+The API gate checks the defining crates of public types against the reviewed minimal, default and all-feature boundaries in `scripts/api_surface.py`.
+Review `changed_requirements` in each `.surface.json` report even when the Rust type paths did not change.
+This compares direct Cargo requirements, not every resolved transitive version. Check the resolved graph before changing a public dependency.
+When a new dependency crosses a boundary, first consider an existing engine type or a narrower feature.
+Only extend the reviewed boundary when consumers need the foreign type. Do not add a wrapper solely to disguise a version change.
+
 ## Client support tiers
 
 | Tier | Interfaces | Upgrade rule |
@@ -150,6 +169,34 @@ Device constructors still require `device`.
 Select `device` to build `terminal-engine-supervisor`.
 `device::lock` returns a `StateLock` guard. Hold it for the entire operation.
 Dropping it releases the lock immediately, including during a fork.
+
+### Migrating from `0.9.0` to the next release
+
+These are Rust source changes. They do not introduce a new protocol or persistence format.
+They require a new minor version before 1.0, or a new major version.
+
+Construct evolving options with `Default` and assign the fields you need.
+Outside the defining crate, even a literal ending in `..Default::default()` no longer compiles for these types.
+
+```rust
+let mut options = terminal_engine::SessionOptions::default();
+options.columns = 120;
+options.rows = 36;
+```
+
+Use this pattern for session, scheduler, owner, execution, rendering and typography settings.
+It also applies to document, recording, persistence and stream options.
+When destructuring non-exhaustive structs, include `..`.
+
+Include a fallback arm when matching extensible events, protocol actions and error categories.
+This includes intelligence and recording events, automation conditions, workflow actions, interaction effects and remote recovery notifications.
+Return an unsupported result for unknown actions. Never treat an unknown event as approval, command completion or proof of delivery.
+Preserve unknown errors for diagnostics. Closed choices such as directions and polling outcomes still support exhaustive matches.
+Rust extensibility does not let old decoders read new wire variants. Negotiate capabilities before sending them.
+
+For release candidates, pin the exact `-rc.N` version across Rust and Node packages.
+Python uses `rcN` in the wheel version and retains the original `-rc.N` identity for native checks.
+Do not combine different release candidates or substitute a final build for a candidate.
 
 ### Changes after `0.8.0`
 

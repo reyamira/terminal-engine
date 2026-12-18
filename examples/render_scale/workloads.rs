@@ -14,13 +14,14 @@ struct Pane<R> {
 }
 
 fn replay(columns: u32, rows: u32) -> Result<Session> {
-    let mut session = Session::replay(SessionOptions {
-        columns,
-        rows,
-        cell_width: 10,
-        cell_height: 22,
-        shell_integration: false,
-        ..Default::default()
+    let mut session = Session::replay({
+        let mut options: SessionOptions = Default::default();
+        options.columns = columns;
+        options.rows = rows;
+        options.cell_width = 10;
+        options.cell_height = 22;
+        options.shell_integration = false;
+        options
     })?;
     session.set_theme(&Theme {
         foreground: Some(0xd5deef),

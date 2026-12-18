@@ -12,13 +12,14 @@ fn main() -> terminal_engine::Result<()> {
     let metrics = gpu.metrics();
     let columns = 48;
     let rows = 6;
-    let mut session = Session::replay(SessionOptions {
-        columns,
-        rows,
-        cell_width: metrics.width,
-        cell_height: metrics.height,
-        shell_integration: false,
-        ..SessionOptions::default()
+    let mut session = Session::replay({
+        let mut options: SessionOptions = SessionOptions::default();
+        options.columns = columns;
+        options.rows = rows;
+        options.cell_width = metrics.width;
+        options.cell_height = metrics.height;
+        options.shell_integration = false;
+        options
     })?;
     session.feed(b"\x1b[?25l\x1b[44;97mPublic terminal engine GPU consumer\x1b[0m\r\nHeadless EGL: render -> texture -> readback")?;
     let mut scheduler = Scheduler::default();

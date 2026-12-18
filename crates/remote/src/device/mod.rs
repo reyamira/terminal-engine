@@ -99,6 +99,7 @@ pub struct Contact {
 /// requests. All administrative operations require the owner key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum Control {
     Status,
     Sessions,

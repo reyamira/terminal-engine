@@ -70,6 +70,7 @@ pub struct SemanticTimelineEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case", tag = "type", content = "data")]
+#[non_exhaustive]
 pub enum SemanticEvent {
     /// Existing native OSC observations, including task and execution-context reports.
     Signal(SignalTransitionKind),

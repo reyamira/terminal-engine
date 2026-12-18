@@ -187,10 +187,12 @@ fn independent_observers_never_inherit_primary_input_consent() {
     let mut source = Session::attach(Default::default(), transport.clone()).unwrap();
     source
         .start_stream(
-            Options {
-                input: true,
-                replies: true,
-                delivery: true,
+            {
+                let mut options: Options = Options::default();
+                options.input = true;
+                options.replies = true;
+                options.delivery = true;
+                options
             },
             |_: Event<'_>| Ok(()),
         )

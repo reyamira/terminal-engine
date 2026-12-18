@@ -30,6 +30,18 @@ try {
     '--prefix', temporary, ...tarballs.map(name => join(here, 'dist', name))]);
   const packagePath = join(temporary, 'node_modules/@terminal-engine/node');
   const env = { ...environment, TERMINAL_ENGINE_NODE_PACKAGE: packagePath };
+  run(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const metadata = require(${JSON.stringify(join(packagePath, 'package.json'))});
+    const expectedVersion = ${JSON.stringify(version)};
+    assert.equal(metadata.version, expectedVersion);
+    for (const dependency of Object.values(metadata.optionalDependencies)) {
+      assert.equal(dependency, expectedVersion);
+    }
+    const nativePackage = '@terminal-engine/node-' + ${JSON.stringify(target)};
+    assert.equal(require(nativePackage + '/package.json').version, expectedVersion);
+    assert.equal(JSON.parse(require(nativePackage).nativeBuildInfo()).engine_version, expectedVersion);
+  `]);
   run(join(temporary, 'node_modules/.bin/terminal-engine-node'), ['local']);
   run(process.execPath, [join(packagePath, 'example.cjs'), 'run', '/bin/sh', '-c', 'printf packaged-command']);
   const exited = spawnSync(process.execPath,

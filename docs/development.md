@@ -137,6 +137,9 @@ python3 scripts/check-api.py 0.9.0 --package terminal-engine --feature-set minim
 python3 scripts/check-api-test.py
 ```
 
+Published release candidates can also be baselines, for example `0.10.0-rc.1`.
+Use canonical `X.Y.Z` or `X.Y.Z-rc.N` versions, with a positive RC number.
+
 Do not use a focused result as evidence for the full release gate.
 The default report directory is `target/graphics/api-diff/0.9.0/`.
 `CARGO_TARGET_DIR` changes its parent. Default and minimal reports have separate subdirectories.
@@ -150,10 +153,13 @@ It provides no runtime, native ABI, GPU, wire-format or generated-binding proof.
 The maintained semver checker applies the candidate's version-aware release policy.
 Same-version and patch checks remain strict. A `1.x` minor release cannot remove existing APIs.
 A `0.x` minor bump or a major bump permits breaking changes.
+These rules compare numeric versions. RC increments and promotion to the same stable version remain strict.
 For those releases, a separate compatible-release diagnostic still runs and saves `.compatible.txt`.
 Its nonzero status can mean a lint or a tool error; it is not a machine-readable break classification.
 The version-aware check remains the authoritative gate and fails on tool errors.
-Removed Cargo features and default feature edges fail unless the version permits breaking changes.
+Removed Cargo features and their expanded feature relationships fail unless the version permits breaking changes.
+This includes default and optional features, local aliases, and dependency feature edges.
+Equivalent direct and transitive edges do not fail.
 Review new defaults, dependency requirements and MSRV changes in the manifest reports.
 For `1.x`, preserve existing constructors, struct literals, exhaustive matches,
 trait implementations, auto traits, feature availability and public dependency types.
@@ -173,6 +179,7 @@ Cancellation stops future work; it cannot retract submitted input.
 A timeout does not prove cancellation, delivery or process completion.
 Dependency type changes can break callers even when local function names stay unchanged.
 The foreign-type inventory includes explicit impl headers and generic bounds, but macro expansion can still hide coupling.
+Public dependency policy violations fail even when the version permits breaking changes.
 
 ## Related guidance
 

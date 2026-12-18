@@ -66,6 +66,7 @@ impl Default for State {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Event {
     Remembered { addr: EndpointAddr },
     Forgotten { id: EndpointId },

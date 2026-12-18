@@ -71,6 +71,7 @@ pub struct Reference {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Options {
     pub max_commands: usize,
     /// Total retained output and native snapshot payload bytes.

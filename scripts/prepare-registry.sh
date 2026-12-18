@@ -57,12 +57,16 @@ fi
 cargo metadata --offline --locked --no-deps --format-version 1 > "$output/workspace.json"
 mapfile -t packages < <(python3 - "$output/workspace.json" <<'PY'
 import json, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, 'scripts')
+from release_versions import parse_version
 metadata = json.load(open(sys.argv[1]))
 members = [p for p in metadata['packages'] if p['id'] in metadata['workspace_members']]
 versions = {p['version'] for p in members}
 if len(versions) != 1:
     raise SystemExit('Workspace packages must share one release version')
 version = versions.pop()
+parse_version(version)
 names = {p['name'] for p in members}
 for package in members:
     for dep in package['dependencies']:

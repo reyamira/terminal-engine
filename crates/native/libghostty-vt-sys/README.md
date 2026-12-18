@@ -1,7 +1,7 @@
 # libghostty-vt-sys local derivative
 
 This package preserves Uzaaft's raw Ghostty VT bindings under MIT OR Apache-2.0.
-Package `terminal-engine-vt-sys` 0.9.0 uses a separate registry identity from upstream.
+Package `terminal-engine-vt-sys` 1.0.0-rc.1 uses a separate registry identity from upstream.
 See `UPSTREAM` and `LICENSE` for attribution.
 Use the matching `terminal-engine-vt` package for the safe public API.
 

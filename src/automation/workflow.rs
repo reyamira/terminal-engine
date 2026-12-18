@@ -82,6 +82,7 @@ pub struct BranchDependency {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum WorkflowAction {
     Wait {
         condition: Condition,
@@ -188,6 +189,7 @@ pub struct WorkflowOutput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum WorkflowErrorCode {
     InvalidSpec,
     MissingSession,
@@ -218,6 +220,7 @@ pub struct WorkflowError {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum WorkflowErrorDetails {
     MissingSession {
         session: SessionId,

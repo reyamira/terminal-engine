@@ -42,6 +42,7 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Condition {
     /// A literal substring of the current viewport's plain text.
     VisibleText(String),
@@ -155,6 +156,7 @@ pub enum Poll {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     MissingSession(SessionId),
     Cancelled,

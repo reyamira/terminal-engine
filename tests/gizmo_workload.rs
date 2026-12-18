@@ -98,12 +98,13 @@ fn panes(backend: Backend) -> Result<(Scheduler, [SessionId; 2])> {
             .env("LC_ALL", "C");
         transport::with_backend(backend, || {
             scheduler.spawn_command(
-                SessionOptions {
-                    columns: 32,
-                    rows: 4,
-                    shell_integration: false,
-                    event_retention: Some(32),
-                    ..SessionOptions::default()
+                {
+                    let mut options: SessionOptions = SessionOptions::default();
+                    options.columns = 32;
+                    options.rows = 4;
+                    options.shell_integration = false;
+                    options.event_retention = Some(32);
+                    options
                 },
                 command,
             )

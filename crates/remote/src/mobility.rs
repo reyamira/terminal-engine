@@ -126,6 +126,7 @@ impl SessionRecord {
 
 /// Platform notifications. They trigger one bounded recovery attempt, not polling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RecoveryEvent {
     NetworkChanged,
     Wake,
