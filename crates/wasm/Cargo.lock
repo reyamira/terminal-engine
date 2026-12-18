@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt-sys"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "sha2",
 ]

@@ -41,14 +41,14 @@ For example, a tool that only processes shell events needs no native toolchain:
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=1.0.0-rc.2", default-features = false }
+terminal-engine = { version = "=1.0.0-rc.3", default-features = false }
 ```
 
 For local sessions, enable `pty`:
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=1.0.0-rc.2", default-features = false, features = ["pty"] }
+terminal-engine = { version = "=1.0.0-rc.3", default-features = false, features = ["pty"] }
 ```
 
 Registry builds resolve the matching native packages automatically. Do not add them as separate dependencies.
@@ -139,7 +139,7 @@ Enable `pty` and `automation` for one-shot commands:
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=1.0.0-rc.2", default-features = false, features = ["pty", "automation"] }
+terminal-engine = { version = "=1.0.0-rc.3", default-features = false, features = ["pty", "automation"] }
 ```
 
 ```rust,no_run

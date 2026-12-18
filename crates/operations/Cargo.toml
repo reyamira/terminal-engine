@@ -1,6 +1,6 @@
 [package]
 name = "terminal-engine-operations"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -41,7 +41,7 @@ required-features = ["cli", "remote"]
 
 
 [dependencies]
-terminal-engine = { path = "../..", version = "=1.0.0-rc.2", default-features = false, features = ["automation", "schema", "pty", "document"] }
+terminal-engine = { path = "../..", version = "=1.0.0-rc.3", default-features = false, features = ["automation", "schema", "pty", "document"] }
 opcon = { version = "=0.5.1", default-features = false }
 rmcp = { version = "3.14", optional = true, default-features = false, features = ["server", "transport-io"] }
 clap = { version = "4.5", optional = true }
@@ -52,7 +52,7 @@ tokio = { version = "1", optional = true, default-features = false, features = [
 tokio-util = { version = "0.7", optional = true, default-features = false }
 shlex = { version = "2", optional = true }
 nix = { version = "0.32", optional = true, features = ["user", "signal", "process"] }
-terminal-engine-remote = { path = "../remote", version = "=1.0.0-rc.2", optional = true }
+terminal-engine-remote = { path = "../remote", version = "=1.0.0-rc.3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
