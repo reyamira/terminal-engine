@@ -9,7 +9,8 @@ The wheel includes its generated UniFFI module and native library.
 
 ## Install an independent package
 
-Build and verify a wheel from the matching source checkout:
+Build and verify a wheel from the matching source checkout.
+Use an empty output directory so the install command selects only the new wheel.
 
 ```sh
 python3 -m venv target/python-tools
@@ -29,7 +30,7 @@ Install the resulting wheel in an application environment:
 ```sh
 python3 -m venv /tmp/terminal-engine-app
 /tmp/terminal-engine-app/bin/python -m pip install --no-index --no-deps \
-  target/python-local/wheels/terminal_engine_bindings-0.9.0+local-*.whl
+  target/python-local/wheels/terminal_engine_bindings-*+local-py3-none-*.whl
 cd /tmp
 /tmp/terminal-engine-app/bin/terminal-engine-example features
 /tmp/terminal-engine-app/bin/terminal-engine-example local
@@ -337,7 +338,7 @@ Added record fields have binding constructor defaults:
 `AgentMetadata.status_revision` defaults to zero when a caller constructs a record.
 New fields follow the existing fields, preserving old Kotlin positional arguments.
 These defaults preserve source-level construction, not the old native ABI.
-See the [migration notes](compatibility.md#changes-after-published-030) for Rust changes.
+See the [upgrade notes](compatibility.md#upgrade-notes) for Rust changes.
 
 ## Related guidance
 

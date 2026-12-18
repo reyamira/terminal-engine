@@ -1,8 +1,9 @@
 //! Pooled Vulkan export with explicit sync_file transport in both directions.
 //!
-//! No method waits for GPU completion. Call `reclaim` after a completion FD becomes
-//! readable, or before publishing new work. Dropped, unfinished leases quarantine
-//! their slot. Pool destruction waits for retained local devices, only at shutdown.
+//! Call `reclaim` after a completion FD becomes readable, or before publishing
+//! new work. Unfinished leases quarantine their slot. Pool shutdown and dropping
+//! unreclaimed consumer resources can each wait up to five seconds per device
+//! poll. A failed wait retains the native resources to avoid premature destruction.
 use crate::{Error, ErrorKind, Result, sync_file::SyncFile, vulkan};
 use ash::vk;
 use std::{
@@ -769,6 +770,8 @@ impl Drop for ExportLease {
 
 /// An external consumer import, independent of the producer's process and pool.
 /// Keep the texture intact and submit its final use before calling `release`.
+/// Dropping without a successful release can wait for device idle for up to
+/// five seconds. On poll failure the imported resources remain allocated.
 pub struct ConsumerFrame {
     queue: wgpu::Queue,
     resources: Option<ConsumerResources>,
@@ -912,6 +915,8 @@ impl Drop for ConsumerFrame {
 
 /// Retains imported Vulkan objects until the release submission completes.
 /// Poll the consumer device to run callbacks; `reclaim` never waits.
+/// Keep this frame until `reclaim` returns `true`. Otherwise drop can wait for
+/// device idle, even if the release fence has already signalled.
 pub struct ReleasedFrame {
     fence: SyncFile,
     resources: Option<ConsumerResources>,

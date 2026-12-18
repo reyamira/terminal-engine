@@ -136,9 +136,11 @@ Only a successful consumer fence permits storage reuse. The next producer copy a
 
 Imported textures and native semaphores remain retained until WGPU observes local submission completion. Storage readiness alone does not destroy semaphore objects.
 
-Normal WGPU completion callbacks retire these objects. Native resource destruction waits for local device idle only during pool shutdown.
+Normal WGPU completion callbacks signal retirement. Retain each `ReleasedFrame` and call `reclaim()` after servicing the consumer device. Drop the frame once `reclaim()` returns `true`.
 
-Every owned FD closes on drop. Vulkan takes ownership of imported semaphore FDs only after a successful import.
+Dropping an acquired `ConsumerFrame` without releasing it, or dropping a `ReleasedFrame` before reclaiming its resources, can wait for device idle. This includes error paths. Pool shutdown can also wait. Each device wait has a five-second timeout, not a shared shutdown deadline. On poll failure the implementation retains the affected native resources rather than destroying objects still in use.
+
+Vulkan takes ownership of imported semaphore FDs only after a successful import.
 
 Dropping an unfinished lease quarantines its slot. Publication, import, and fence errors cannot silently permit early reuse.
 

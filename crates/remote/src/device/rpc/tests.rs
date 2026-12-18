@@ -415,6 +415,7 @@ async fn malformed_local_mutation_replies_preserve_uncertainty_but_rejections_do
     .expect("malformed local mutation deadline");
 }
 
+#[cfg(feature = "driver")]
 #[tokio::test]
 async fn device_driver_keeps_output_when_collaboration_is_unsupported() {
     use crate::{

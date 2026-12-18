@@ -3,6 +3,14 @@
 ## Scope and status
 
 This audit compares the engine's native EGL bridge with its portable WGPU renderer. It also identifies upstream Ghostty features that neither engine API exposes.
+Ghostty's VT core interprets terminal bytes and maintains the grid. It does not choose the pixels in a portable frame.
+The native path uses Ghostty's renderer through EGL. Portable WGPU and CPU use a shared layout and font stack.
+Compare the same grid, cell metrics, font fallback, theme, scale and cursor state before attributing a difference to a renderer.
+
+Check the visible text first. For example, `gpu_parity` supplies `ni\u{301} 日本` during input composition.
+The native bridge skips zero-width codepoints, so it shows `ni 日本` instead of `ní 日本` for this fixture.
+This affects the preview, not the bytes committed to the PTY. A visible composition overlay alone does not prove glyph fidelity.
+Treat lost marks, changed cell positions and clipped images as defects. Compare antialiasing separately under a fixed font profile.
 
 The pinned Ghostty revision is `58deb5fb92503433c9da25047f9e7932b0ef1a2c`. The engine build verifies its source archive checksum. [N1]
 

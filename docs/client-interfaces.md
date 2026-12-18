@@ -10,7 +10,7 @@ With the [native inputs](distribution.md#source-bundles-and-offline-consumers) a
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.130 --locked
+cargo install wasm-bindgen-cli --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
 crates/wasm/build.sh
 node crates/wasm/checks/replay.mjs
 python3 -m http.server 8179 --bind 127.0.0.1 --directory crates/wasm
@@ -32,6 +32,7 @@ Run `npm --prefix crates/node run build` with the native inputs configured.
 This builds a napi-rs addon, the JavaScript package and a host-specific binary package under `crates/node/dist`.
 Run `npm --prefix crates/node run test:package` to test an installed package pair.
 The addon provides direct access to local PTYs. Only use it from trusted code.
+See the [Node.js guide](node.md) for offline installation, runnable examples and lifecycle rules.
 
 After building the addon, compare the same PTY scenarios across the four native clients:
 

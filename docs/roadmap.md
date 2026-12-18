@@ -1,6 +1,7 @@
 # Terminal Engine — Roadmap to 1.0
 
-**Snapshot after [0.5.0](https://crates.io/crates/terminal-engine/0.5.0).** The next planned release is 0.6.0, focused on programmable terminals and automation.
+**Historical snapshot after [0.5.0](https://crates.io/crates/terminal-engine/0.5.0).** The table and diagram below preserve the plan at that time.
+For current capabilities, see [how the engine fits together](../README.md#how-the-engine-fits-together) and the [support tiers](compatibility.md#client-support-tiers).
 
 The goal is a reusable terminal platform for humans, applications and autonomous agents. Local and remote execution should be first-class capabilities of the same engine.
 

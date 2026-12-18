@@ -247,6 +247,7 @@ impl TargetControl {
         Ok(())
     }
 
+    #[cfg(feature = "driver")]
     pub(crate) fn collaboration_unsupported(&mut self) {
         if self.lease() == LeaseState::Held {
             self.lease = LeaseState::Uncertain;
