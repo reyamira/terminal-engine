@@ -124,6 +124,8 @@ pub struct JournalRecovery {
 impl JournalRecovery {
     /// Decode only trusted native recordings. Bounds do not sandbox native snapshots.
     /// Malformed complete frames fail; only an incomplete final frame is discarded.
+    /// Version 1 has no checksum. Valid-JSON byte changes can remain undetected.
+    /// Save the recovered recording with `Recording::to_json` to migrate its frames.
     pub fn read(reader: impl io::Read, limits: JournalReadLimits) -> crate::Result<Self> {
         reader::recover(reader, limits)
     }

@@ -46,8 +46,9 @@ pub(crate) fn binding(conn: &Connection) -> Result<Binding> {
     Ok(proof)
 }
 
+// Keep envelopes unambiguous; additive negotiation fields belong inside `negotiate`.
 #[derive(Serialize, serde::Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub(crate) enum Opening {
     Negotiate {
         negotiate: crate::protocol::Negotiation,
@@ -436,6 +437,9 @@ mod tests;
 
 #[cfg(test)]
 mod negotiation_tests;
+
+#[cfg(test)]
+mod compat_tests;
 
 #[cfg(test)]
 mod semantic_tests;

@@ -9,7 +9,9 @@
 //! worker for all journal operations. Retain a cloned `Store` to inspect evidence
 //! after host shutdown or reopen the same file after restart.
 use crate::{Cursor, EndpointId, Error, Result, SessionId, Uuid};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, backends::FileBackend};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle, backends::FileBackend,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -29,6 +31,10 @@ const RECOVERY_ORDER: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("delivery-recovery-order-v1");
 const MAX_RECORDS: usize = 65_536;
 
+#[cfg(test)]
+#[path = "storage_fault.rs"]
+mod fault;
+
 /// Retention limits apply to metadata only. Expiry removes duplicate evidence too.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -47,6 +53,7 @@ impl Default for Options {
 /// Last observed recovery point. References do not retain checkpoint contents.
 /// A checkpoint can expire from the host's artifact cache independently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Recovery {
     pub cursor: Cursor,
     pub share_generation: Uuid,
@@ -54,6 +61,7 @@ pub struct Recovery {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckpointRef {
     pub cursor: Cursor,
     pub id: crate::artifact::Id,
@@ -61,7 +69,7 @@ pub struct CheckpointRef {
 
 /// Delivery is an OS byte boundary, never an acknowledgement from the program.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum State {
     /// Reserved durably; admission may or may not have happened before a crash.
     Pending,
@@ -98,6 +106,7 @@ impl State {
 /// Historical evidence, scoped to a cryptographic peer, process, and session.
 /// `share_generation` distinguishes revocation/re-sharing of the same live PTY.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub peer: EndpointId,
     pub id: Uuid,
@@ -110,9 +119,46 @@ pub struct Evidence {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Record {
     pub evidence: Evidence,
     pub fingerprint: [u8; 32],
+}
+
+impl Record {
+    fn decode(stored_key: &[u8], bytes: &[u8]) -> Result<Self> {
+        let record: Self = serde_json::from_slice(bytes).map_err(storage)?;
+        let evidence = &record.evidence;
+        if stored_key != key(evidence.peer, evidence.id) {
+            return Err(storage("evidence identity mismatch"));
+        }
+        if let State::Accepted { receipt, delivery } = &evidence.state
+            && (receipt.session_id != evidence.session
+                || receipt.end.checked_sub(receipt.start) != Some(delivery.accepted_bytes)
+                || delivery.delivered_bytes > delivery.accepted_bytes
+                || (delivery.state == InputDeliveryState::Delivered
+                    && delivery.delivered_bytes != delivery.accepted_bytes))
+        {
+            return Err(storage("delivery receipt mismatch"));
+        }
+        if let Some(recovery) = &evidence.recovery {
+            validate_recovery(recovery, evidence.session, evidence.share_generation)?;
+        }
+        Ok(record)
+    }
+}
+
+fn validate_recovery(recovery: &Recovery, session: SessionId, generation: Uuid) -> Result<()> {
+    if recovery.cursor.session != session
+        || recovery.share_generation != generation
+        || recovery.checkpoint.as_ref().is_some_and(|checkpoint| {
+            checkpoint.cursor.session != session
+                || checkpoint.cursor.sequence > recovery.cursor.sequence
+        })
+    {
+        return Err(storage("recovery identity or cursor mismatch"));
+    }
+    Ok(())
 }
 
 /// Cloneable owner-side handle. Blocking methods must not run on a parser thread.
@@ -121,6 +167,8 @@ pub struct Store {
     db: Arc<Database>,
     options: Options,
     work: Arc<(std::sync::Mutex<Work>, std::sync::Condvar)>,
+    #[cfg(test)]
+    failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default)]
@@ -174,11 +222,38 @@ impl Store {
                 "delivery store must be a private regular file without hard links".into(),
             ));
         }
+        let backend = FileBackend::new(file);
+        #[cfg(test)]
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(test)]
+        let backend = fault::Backend::new(backend, failed.clone());
         let db = Database::builder()
             .set_cache_size(2 * 1024 * 1024)
-            .create_with_backend(FileBackend::new(file))
+            .create_with_backend(backend)
             .map_err(storage)?;
         let txn = db.begin_write().map_err(storage)?;
+        let mut tables = 0;
+        for table in txn.list_tables().map_err(storage)? {
+            tables |= match table.name() {
+                name if name == RECORDS.name() => 1,
+                name if name == ORDER.name() => 2,
+                name if name == META.name() => 4,
+                name if name == RECOVERY.name() => 8,
+                name if name == RECOVERY_ORDER.name() => 16,
+                _ => return Err(storage("unsupported delivery journal schema")),
+            };
+        }
+        // Recovery references were added to the original evidence/index pair.
+        if (tables != 0 && tables & 3 != 3)
+            || !matches!(tables & 24, 0 | 24)
+            || txn
+                .list_multimap_tables()
+                .map_err(storage)?
+                .next()
+                .is_some()
+        {
+            return Err(storage("incomplete or unsupported delivery journal schema"));
+        }
         {
             // Old stores remain readable, but new fingerprints use an owner-local
             // secret. Never write that secret alongside low-entropy key evidence.
@@ -198,6 +273,8 @@ impl Store {
             db: Arc::new(db),
             options,
             work: Arc::new(Default::default()),
+            #[cfg(test)]
+            failed,
         };
         store.prune()?;
         Ok(store)
@@ -255,8 +332,8 @@ impl Store {
         let mut records = Vec::new();
         let now = now_millis();
         for row in table.iter().map_err(storage)? {
-            let (_, value) = row.map_err(storage)?;
-            let mut record: Record = serde_json::from_slice(value.value()).map_err(storage)?;
+            let (key, value) = row.map_err(storage)?;
+            let mut record = Record::decode(key.value(), value.value())?;
             if record.evidence.peer == peer && !self.expired(&record.evidence, now) {
                 self.recover(&txn, &mut record.evidence)?;
                 records.push(record.evidence);
@@ -272,7 +349,7 @@ impl Store {
         let mut record: Option<Record> = table
             .get(key(peer, id).as_slice())
             .map_err(storage)?
-            .map(|value| serde_json::from_slice(value.value()).map_err(storage))
+            .map(|value| Record::decode(&key(peer, id), value.value()))
             .transpose()?;
         if let Some(record) = &mut record {
             self.recover(&txn, &mut record.evidence)?;
@@ -288,8 +365,8 @@ impl Store {
         {
             let (updated, recovery): (u64, Recovery) =
                 serde_json::from_slice(value.value()).map_err(storage)?;
-            if recovery.cursor.session == evidence.session
-                && now_millis().saturating_sub(updated) < self.max_age_millis()
+            validate_recovery(&recovery, evidence.session, evidence.share_generation)?;
+            if now_millis().saturating_sub(updated) < self.max_age_millis()
                 && evidence
                     .recovery
                     .as_ref()
@@ -313,11 +390,7 @@ impl Store {
                 .map(|value| serde_json::from_slice(value.value()).map_err(storage))
                 .transpose()?;
             if let Some((updated, old)) = old {
-                if old.cursor.session != recovery.cursor.session {
-                    return Err(Error::Uncertain(
-                        "delivery recovery identity mismatch".into(),
-                    ));
-                }
+                validate_recovery(&old, recovery.cursor.session, recovery.share_generation)?;
                 if old.cursor.sequence > recovery.cursor.sequence {
                     return Ok(());
                 }
@@ -357,6 +430,9 @@ impl Store {
                     key.value().try_into().map_err(storage)?,
                 )
             };
+            if index[8..] != key {
+                return Err(storage("recovery index identity mismatch"));
+            }
             let updated = u64::from_be_bytes(index[..8].try_into().unwrap());
             if count <= self.options.max_records.get()
                 && now.saturating_sub(updated) < self.max_age_millis()
@@ -382,7 +458,12 @@ impl Store {
             let existing: Option<Record> = table
                 .get(key(record.evidence.peer, record.evidence.id).as_slice())
                 .map_err(storage)?
-                .map(|value| serde_json::from_slice(value.value()).map_err(storage))
+                .map(|value| {
+                    Record::decode(
+                        &key(record.evidence.peer, record.evidence.id),
+                        value.value(),
+                    )
+                })
                 .transpose()?;
             if let Some(existing) =
                 existing.filter(|record| !self.expired(&record.evidence, now_millis()))
@@ -420,7 +501,7 @@ impl Store {
             let existing: Option<Record> = table
                 .get(key.as_slice())
                 .map_err(storage)?
-                .map(|value| serde_json::from_slice(value.value()).map_err(storage))
+                .map(|value| Record::decode(&key, value.value()))
                 .transpose()?;
             // Eviction or another generation must never resurrect old evidence.
             if let Some(existing) = existing
@@ -454,7 +535,7 @@ impl Store {
             let existing: Option<Record> = table
                 .get(key.as_slice())
                 .map_err(storage)?
-                .map(|value| serde_json::from_slice(value.value()).map_err(storage))
+                .map(|value| Record::decode(&key, value.value()))
                 .transpose()?;
             if existing.is_some_and(|existing| {
                 existing.evidence == record.evidence
@@ -509,6 +590,9 @@ impl Store {
             let (index, value) = row.map_err(storage)?;
             let index: [u8; 56] = index.value().try_into().map_err(storage)?;
             let value: [u8; 49] = value.value().try_into().map_err(storage)?;
+            if index[8..] != value[..48] || value[48] > 1 {
+                return Err(storage("evidence index identity mismatch"));
+            }
             let created = u64::from_be_bytes(index[..8].try_into().unwrap());
             let key: [u8; 48] = value[..48].try_into().unwrap();
             let expired = now.saturating_sub(created)

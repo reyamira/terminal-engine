@@ -68,8 +68,17 @@ pub fn wait(scheduler: &mut Scheduler, deadline: Instant) -> Result<()> {
 // Completion means every expected byte reached the VT, not just a worker wake.
 pub fn complete(
     scheduler: &mut Scheduler,
+    pending: HashMap<SessionId, Pending>,
+    start: Instant,
+) -> Result<Round> {
+    complete_paced(scheduler, pending, start, Duration::ZERO)
+}
+
+pub fn complete_paced(
+    scheduler: &mut Scheduler,
     mut pending: HashMap<SessionId, Pending>,
     start: Instant,
+    pause: Duration,
 ) -> Result<Round> {
     let bytes = pending.values().map(|entry| entry.remaining).sum();
     let mut result = Round {
@@ -81,6 +90,10 @@ pub fn complete(
     let deadline = start + TIMEOUT;
     while !pending.is_empty() {
         wait(scheduler, deadline)?;
+        if !pause.is_zero() {
+            // Deliberate consumer pacing, not readiness discovery.
+            std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
+        }
         for update in scheduler.service() {
             if let Some(error) = update.error {
                 return Err(error);
@@ -342,6 +355,9 @@ pub fn child() -> Result<()> {
             b't' => output.write_all(&printable)?,
             b'e' => output.write_all(&escape)?,
             b'p' => output.write_all(b"x")?,
+            b'f' => loop {
+                output.write_all(&nul)?;
+            },
             b'x' => return Ok(()),
             b'\n' => continue,
             _ => return Err("unexpected benchmark request".into()),

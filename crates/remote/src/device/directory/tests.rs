@@ -66,3 +66,47 @@ async fn forgotten_contact_cannot_be_restored_by_late_disk_work() {
     ));
     assert!(cache.load(host.public()).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn unknown_directory_cache_format_is_not_replaced_with_an_empty_catalog() {
+    use redb::{Database, TableDefinition, backends::FileBackend};
+    use std::{fs::File, os::unix::fs::OpenOptionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("directory.redb");
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let db = Database::builder()
+        .create_with_backend(FileBackend::new(file))
+        .unwrap();
+    let txn = db.begin_write().unwrap();
+    const FUTURE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("terminal-directory-v2");
+    txn.open_table(FUTURE)
+        .unwrap()
+        .insert(b"host".as_slice(), b"catalog".as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+    drop(db);
+    assert!(cache::Cache::open(root.path()).await.is_err());
+    let db = Database::builder()
+        .create_with_backend(FileBackend::new(
+            File::options().read(true).write(true).open(&path).unwrap(),
+        ))
+        .unwrap();
+    use redb::{ReadableDatabase, ReadableTable};
+    let txn = db.begin_read().unwrap();
+    assert_eq!(
+        txn.open_table(FUTURE)
+            .unwrap()
+            .get(b"host".as_slice())
+            .unwrap()
+            .unwrap()
+            .value(),
+        b"catalog"
+    );
+}

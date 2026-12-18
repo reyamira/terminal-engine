@@ -378,3 +378,147 @@ fn killed_process_preserves_commits_and_discards_an_interrupted_transaction() {
     );
     assert_eq!(store.list(peer(1)).unwrap().len(), 2);
 }
+
+#[test]
+fn disk_write_failure_does_not_authorize_replay_or_claim_durable_delivery() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("delivery.redb");
+    let store = Store::open(&path, Options::default()).unwrap();
+    let pending = record(peer(1));
+    store.reserve(&pending).unwrap();
+    store
+        .failed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut accepted = pending.clone();
+    delivered(&mut accepted);
+    assert!(matches!(store.update(&accepted), Err(Error::Uncertain(_))));
+    let next = record(peer(1));
+    assert!(matches!(store.reserve(&next), Err(Error::Uncertain(_))));
+    drop(store);
+    let reopened = Store::open(&path, Options::default()).unwrap();
+    assert_eq!(
+        reopened.get(peer(1), pending.evidence.id).unwrap().unwrap(),
+        pending.evidence
+    );
+    assert!(reopened.reserve(&pending).unwrap().is_some());
+    assert!(reopened.get(peer(1), next.evidence.id).unwrap().is_none());
+}
+
+#[test]
+fn unsupported_or_incomplete_schemas_preserve_evidence_and_refuse_admission() {
+    const FUTURE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("delivery-evidence-v2");
+    for future in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("delivery.redb");
+        let store = Store::open(&path, Options::default()).unwrap();
+        let pending = record(peer(1));
+        store.reserve(&pending).unwrap();
+        let txn = store.db.begin_write().unwrap();
+        if future {
+            txn.open_table(FUTURE).unwrap();
+        } else {
+            txn.delete_table(ORDER).unwrap();
+        }
+        txn.commit().unwrap();
+        drop(store);
+        assert!(matches!(
+            Store::open(&path, Options::default()),
+            Err(Error::Uncertain(_))
+        ));
+        let db = Database::builder()
+            .create_with_backend(FileBackend::new(
+                File::options().read(true).write(true).open(&path).unwrap(),
+            ))
+            .unwrap();
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(RECORDS).unwrap();
+        let bytes = table
+            .get(key(peer(1), pending.evidence.id).as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Record::decode(&key(peer(1), pending.evidence.id), bytes.value())
+                .unwrap()
+                .evidence,
+            pending.evidence
+        );
+    }
+}
+
+#[test]
+fn legacy_evidence_without_recovery_tables_keeps_duplicate_protection() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("delivery.redb");
+    let store = Store::open(&path, Options::default()).unwrap();
+    let pending = record(peer(1));
+    store.reserve(&pending).unwrap();
+    let txn = store.db.begin_write().unwrap();
+    txn.delete_table(RECOVERY).unwrap();
+    txn.delete_table(RECOVERY_ORDER).unwrap();
+    txn.commit().unwrap();
+    drop(store);
+    let reopened = Store::open(&path, Options::default()).unwrap();
+    assert_eq!(
+        reopened.reserve(&pending).unwrap().unwrap().evidence,
+        pending.evidence
+    );
+}
+
+#[test]
+fn malformed_evidence_never_crosses_peer_or_delivery_boundaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("delivery.redb"), Options::default()).unwrap();
+    let mut accepted = record(peer(1));
+    delivered(&mut accepted);
+    store.reserve(&accepted).unwrap();
+    let original = serde_json::to_value(&accepted).unwrap();
+    for corruption in ["peer", "receipt", "delivered", "future_field"] {
+        let mut value = original.clone();
+        match corruption {
+            "peer" => value["evidence"]["peer"] = serde_json::to_value(peer(2)).unwrap(),
+            "receipt" => value["evidence"]["state"]["accepted"]["receipt"]["start"] = 8.into(),
+            "delivered" => {
+                value["evidence"]["state"]["accepted"]["delivery"]["delivered_bytes"] = 2.into()
+            }
+            _ => value["evidence"]["future_generation"] = true.into(),
+        }
+        let txn = store.db.begin_write().unwrap();
+        let bytes = serde_json::to_vec(&value).unwrap();
+        txn.open_table(RECORDS)
+            .unwrap()
+            .insert(
+                key(peer(1), accepted.evidence.id).as_slice(),
+                bytes.as_slice(),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(matches!(
+            store.get(peer(1), accepted.evidence.id),
+            Err(Error::Uncertain(_))
+        ));
+        assert!(matches!(store.list(peer(1)), Err(Error::Uncertain(_))));
+        assert!(matches!(store.reserve(&accepted), Err(Error::Uncertain(_))));
+    }
+}
+
+#[test]
+fn mismatched_eviction_index_cannot_delete_another_peers_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("delivery.redb");
+    let store = Store::open(&path, Options::default()).unwrap();
+    let pending = record(peer(1));
+    store.reserve(&pending).unwrap();
+    let mut wrong = order_value(&pending);
+    wrong[..32].copy_from_slice(peer(2).as_bytes());
+    let txn = store.db.begin_write().unwrap();
+    txn.open_table(ORDER)
+        .unwrap()
+        .insert(order_key(&pending.evidence).as_slice(), wrong.as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+    drop(store);
+    assert!(matches!(
+        Store::open(&path, Options::default()),
+        Err(Error::Uncertain(_))
+    ));
+}

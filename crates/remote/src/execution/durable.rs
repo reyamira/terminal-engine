@@ -1,6 +1,6 @@
 //! Private redb journal. Reservations commit before workers can execute a command.
 use super::*;
-use redb::{Database, ReadableTable, TableDefinition, backends::FileBackend};
+use redb::{Database, ReadableTable, TableDefinition, TableHandle, backends::FileBackend};
 use std::{
     fs::File,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -12,6 +12,7 @@ const TASKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("execution-tas
 const ARTIFACTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("execution-artifacts-v1");
 
 #[cfg(test)]
+#[path = "../storage_fault.rs"]
 mod fault;
 
 pub(super) struct Journal(
@@ -20,6 +21,7 @@ pub(super) struct Journal(
 );
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Record {
     pub owner: EndpointId,
     pub command: Command,
@@ -74,6 +76,26 @@ impl Journal {
             .create_with_backend(backend)
             .map_err(storage)?;
         let txn = db.begin_write().map_err(storage)?;
+        let mut tables = 0;
+        for table in txn.list_tables().map_err(storage)? {
+            tables |= match table.name() {
+                name if name == PEERS.name() => 1,
+                name if name == TASKS.name() => 2,
+                name if name == ARTIFACTS.name() => 4,
+                _ => return Err(storage("unsupported execution journal schema")),
+            };
+        }
+        if !matches!(tables, 0 | 7)
+            || txn
+                .list_multimap_tables()
+                .map_err(storage)?
+                .next()
+                .is_some()
+        {
+            return Err(storage(
+                "incomplete or unsupported execution journal schema",
+            ));
+        }
         {
             txn.open_table(PEERS).map_err(storage)?;
             txn.open_table(TASKS).map_err(storage)?;
@@ -133,6 +155,11 @@ impl Journal {
                         *peer == record.owner && *sequence >= record.command.sequence
                     })
                     || record.task.status.finished() != record.result.is_some()
+                    || record.task.status.finished() != record.task.finished_unix_ms.is_some()
+                    || record
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result.status != record.task.status)
                 {
                     return Err(storage("task identity or reservation mismatch"));
                 }
@@ -333,3 +360,6 @@ fn remove(
 fn storage(error: impl std::fmt::Display) -> Error {
     Error::Uncertain(format!("execution journal: {error}"))
 }
+
+#[cfg(test)]
+mod tests;

@@ -214,7 +214,7 @@ impl Client {
                 crate::NegotiatedProtocol::legacy()
             };
             // Establish the ordered command stream before any independent stream.
-            if let (Some(_), Some(predecessor)) = (attachment, previous)
+            if let Some(predecessor) = previous
                 && protocol.capabilities.supports("connection_replacement")
             {
                 network::send(&mut wire, &network::Opening::Replace { predecessor }).await?;

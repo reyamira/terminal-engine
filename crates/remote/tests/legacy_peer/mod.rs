@@ -4,7 +4,7 @@ use iroh::{
     Endpoint,
     endpoint::{Connection, RecvStream, SendStream},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use terminal_engine_remote::{Network, Request, Response, TERMINAL_ALPN};
 
 pub async fn bind(network: Network) -> Endpoint {
@@ -29,10 +29,23 @@ pub async fn send(send: &mut SendStream, value: &impl Serialize) {
     send.write_all(&bytes).await.unwrap();
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Opening {
+    Replace {
+        #[serde(rename = "predecessor")]
+        _predecessor: [u8; 32],
+    },
+    Command(Request),
+}
+
 pub async fn accept(endpoint: &Endpoint) -> (Connection, SendStream, RecvStream) {
     let connection = endpoint.accept().await.unwrap().await.unwrap();
     let (mut send_stream, mut recv) = connection.accept_bi().await.unwrap();
-    assert!(matches!(receive::<Request>(&mut recv).await, Request::List));
+    assert!(matches!(
+        receive::<Opening>(&mut recv).await,
+        Opening::Command(Request::List) | Opening::Replace { .. }
+    ));
     send(&mut send_stream, &Response::Sessions(Vec::new())).await;
     (connection, send_stream, recv)
 }

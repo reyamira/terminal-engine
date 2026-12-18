@@ -44,6 +44,8 @@ impl Metrics {
         self.number(&format!("{prefix}_vm_kib"), resources.vm as f64);
         self.number(&format!("{prefix}_fds"), resources.fds as f64);
         self.number(&format!("{prefix}_threads"), resources.threads as f64);
+        self.number(&format!("{prefix}_pty_fds"), resources.pty_fds as f64);
+        self.number(&format!("{prefix}_children"), resources.children as f64);
         self.number(
             &format!("{prefix}_anonymous_rss_kib"),
             resources.anonymous_rss as f64,
@@ -111,12 +113,15 @@ impl Usage {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Resources {
     rss: u64,
     vm: u64,
     fds: u64,
     threads: u64,
     anonymous_rss: u64,
+    pty_fds: u64,
+    children: u64,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     malloc: libc::mallinfo2,
 }
@@ -138,9 +143,23 @@ impl Resources {
                 .ok_or_else(|| format!("missing or invalid process resource {name}").into())
         };
         let mut fds = 0;
+        let mut pty_fds = 0;
         for entry in std::fs::read_dir("/proc/self/fd")? {
-            entry?;
+            let entry = entry?;
+            if std::fs::read_link(entry.path()).is_ok_and(|target| target.starts_with("/dev/pts")) {
+                pty_fds += 1;
+            }
             fds += 1;
+        }
+        let mut children = 0;
+        for task in std::fs::read_dir("/proc/self/task")? {
+            let task = task?;
+            match std::fs::read_to_string(task.path().join("children")) {
+                Ok(ids) => children += ids.split_whitespace().count() as u64,
+                // A worker can finish between listing its task and reading it.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(Self {
             rss: value("VmRSS:")?,
@@ -149,6 +168,8 @@ impl Resources {
             fds: fds - 1,
             threads: value("Threads:")?,
             anonymous_rss: value("RssAnon:")?,
+            pty_fds,
+            children,
             #[cfg(target_env = "gnu")]
             malloc,
         })

@@ -1,0 +1,23 @@
+{
+  "producer": "crates.io terminal-engine 0.8.0, not a workspace path dependency",
+  "crate_url": "https://static.crates.io/crates/terminal-engine/terminal-engine-0.8.0.crate",
+  "crate_sha256": "ee15955018db091b83dc3d2938f322b7bc75b5fa4f876a6d7dd6d429ba780942",
+  "release_git_commit": "2733b4092b4fed1fe189b74399dc399f406754ff",
+  "features": ["recording", "persistence", "png"],
+  "default_features": false,
+  "target": "x86_64-unknown-linux-gnu",
+  "native": {"version": "1.1.0", "build": "", "pointer_width": 64, "little_endian": true, "png": true},
+  "regenerate": "cargo run --release --locked --manifest-path scripts/fixtures/persistence-0.8.0/Cargo.toml -- tests/fixtures/persistence/0.8.0",
+  "notes": [
+    "All four data files are unmodified output from the released producer.rs APIs.",
+    "UUIDs and monotonic event timestamps vary on regeneration; terminal contents and asserted contracts do not.",
+    "Checkpoint migration rebases supported envelopes; it does not convert incompatible native builds.",
+    "Journal version 1 has no checksum: invalid complete frames fail, incomplete final frames recover a prefix, and valid-JSON bit changes are not detectable."
+  ],
+  "sha256": {
+    "checkpoint-full.bin": "d5fbfdd650e3ba95d82a26438705496c6087a1ba555342977780336fbc5e5da2",
+    "checkpoint-delta.bin": "641ada7191dd3f36a696ccc8cffba386b263a0a7f1f1a22497aa68fa3325d36c",
+    "recording.json": "c05b9537699c25f5d0a8e41cc2b9e72af3c09b93ced9d2c1fbfaecc1bdde71f8",
+    "journal.bin": "51904d30ce9a4ae07854e45ce58dbef2756f3272421169c28e680878fdd5a500"
+  }
+}

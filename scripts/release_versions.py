@@ -83,7 +83,7 @@ def prepare(version):
 
     # Cargo owns the lockfile format. Resolve only against cached dependencies.
     for directory in (ROOT, ROOT / "scripts/iroh-lab", ROOT / "scripts/patchbay",
-                      ROOT / "crates/wasm", ROOT / "crates/bindings/examples/interop", node):
+                      ROOT / "crates/wasm", ROOT / "crates/bindings/examples/interop", node, ROOT / "fuzz"):
         subprocess.run(["cargo", "metadata", "--offline", "--all-features", "--format-version=1"],
                        cwd=directory, stdout=subprocess.DEVNULL, check=True)
     print(f"Prepared {version}. Review and commit the candidate before the final check.")

@@ -1,8 +1,10 @@
-//! Real PTY transport comparison: `pty_scale <backend> <count> [shards]`.
+//! Real PTY transport comparison: `pty_scale [--endurance] <backend> <count> [shards]`.
 //! One flat numeric JSON record; CPU and resources exclude child processes.
 //! Backend IDs: default=-1, dedicated=0, sharded=6.
-//! Keep 64 KiB bursts, 12 probe rounds, four NUL throughput rounds,
-//! and a 100 ms idle window comparable to the old benchmark.
+//! Endurance runs lifecycle workloads and released-owner measurements in one process.
+//! Use scripts/pty-endurance.py for on-demand resource budgets and orphan checks.
+#[path = "pty_scale/endurance.rs"]
+mod endurance;
 #[path = "pty_scale/metrics.rs"]
 mod metrics;
 #[path = "pty_scale/workload.rs"]
@@ -229,8 +231,12 @@ fn benchmark(
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let Some(name) = args.next() else {
-        return Err("usage: pty_scale <backend> <count>".into());
+    let name = args.next().ok_or("missing backend")?;
+    let endurance = name == "--endurance";
+    let name = if endurance {
+        args.next().ok_or("missing endurance backend")?
+    } else {
+        name
     };
     if name == "--child" {
         return workload::child();
@@ -262,6 +268,13 @@ fn main() -> Result<()> {
         return Err("PTY_SCALE_CYCLES must be positive".into());
     }
     let trim = metrics::trim_requested()?;
+    if endurance {
+        let run = || endurance::run(backend, backend_id, count, cycles, trim);
+        return match limit {
+            Some(n) => transport::with_shard_limit(n, run),
+            None => run(),
+        };
+    }
     for cycle in 0..cycles {
         let run = || benchmark(backend, backend_id, count, trim);
         let mut result = match limit {

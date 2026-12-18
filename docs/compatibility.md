@@ -38,7 +38,7 @@ A dependency can enable `shared-io` even if another dependency disables default 
 | Native remote transport | New peers negotiate a common protocol version and capabilities. This checkout supports protocol 2. |
 | Legacy remote transport | `terminal-engine/remote/2` peers retain a limited feature set without optional negotiation. |
 | Older endpoints | Compatibility does not extend to 0.1.3 endpoints. Upgrade both ends before attachment. |
-| Device local broker | Service and applications must agree on `terminal-engine/control/2`. |
+| Device local broker | Prefer `terminal-engine/control/2/errors/2`. Negotiate older error formats with older applications. |
 | Operations contracts | Pin a trusted projected contract identity for the selected CLI, socket, or MCP surface. |
 
 Wire versions are independent of crate release numbers.
@@ -52,6 +52,11 @@ Schema visibility, contract compatibility, and address discovery do not grant pe
 A reconnect can restore attachment but never restores a writer grant automatically.
 For uncertain input, retain the UUID and query its receipt.
 
+When attachment acknowledgement is lost, reconnect uses the saved connection binding to retire the predecessor.
+This cleanup does not depend on having received an attachment identifier.
+After a read-only controlled attachment, obtain a new writer lease before sending input.
+An authenticated rejection can arrive without the optional final negotiation response.
+
 ## Checkpoints, recordings, and retained evidence
 
 Restore only trusted checkpoints from compatible native builds.
@@ -59,6 +64,12 @@ Checksums detect corruption; they do not authenticate the writer.
 Native snapshots preserve terminal state, not a running process, writer authority, or verified process identity.
 New readers accept version 1 parser continuations. This does not establish compatibility for unrelated native state.
 Use asciicast for portable recording exchange, subject to its documented loss of native state and unfinished sequences.
+
+`tests/fixtures/persistence/0.8.0/provenance.json` describes the frozen checkpoint, recording and journal samples.
+Regenerate fixtures only from their pinned release producer, never from the candidate under test.
+An unsupported or incomplete durable store must not silently reset replay protection.
+If validation fails, preserve the original store and restore a known-good backup before retrying mutations.
+Recording JSON and journal v1 cannot detect every edit that still forms valid data.
 
 Frame, event, signal, semantic-timeline, and directory cursors have separate meanings.
 Do not substitute one cursor for another.

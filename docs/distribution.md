@@ -110,7 +110,7 @@ The standalone workspaces have independent lockfiles.
 ```sh
 (
   set -e
-  for dir in . crates/node crates/wasm crates/bindings/examples/interop scripts/iroh-lab scripts/patchbay; do
+  for dir in . crates/node crates/wasm crates/bindings/examples/interop scripts/iroh-lab scripts/patchbay fuzz; do
     cargo deny --manifest-path "$dir/Cargo.toml" --workspace --all-features --locked check advisories sources
   done
 )

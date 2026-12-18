@@ -21,7 +21,7 @@ impl Backend {
 
     fn writable(&self) -> Result<(), BackendError> {
         if self.failed.load(Ordering::SeqCst) {
-            Err(std::io::Error::other("injected execution journal write failure").into())
+            Err(std::io::Error::other("injected journal write failure").into())
         } else {
             Ok(())
         }

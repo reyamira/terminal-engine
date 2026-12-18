@@ -1,6 +1,8 @@
 use super::{Catalog, invalid};
 use crate::{EndpointId, Error, Result};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, backends::FileBackend};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle, backends::FileBackend,
+};
 use std::{
     fs::File,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -20,6 +22,7 @@ impl Cache {
     pub async fn open(path: &Path) -> Result<Self> {
         let path = path.join("directory.redb");
         tokio::task::spawn_blocking(move || {
+            let directory = File::open(path.parent().unwrap())?;
             let file = File::options()
                 .read(true)
                 .write(true)
@@ -29,7 +32,7 @@ impl Cache {
                 .custom_flags(
                     (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
                 )
-                .open(path)?;
+                .open(&path)?;
             let metadata = file.metadata()?;
             if !metadata.is_file() || metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
                 return Err(Error::Invalid(
@@ -41,8 +44,22 @@ impl Cache {
                 .create_with_backend(FileBackend::new(file))
                 .map_err(invalid)?;
             let txn = db.begin_write().map_err(invalid)?;
+            for table in txn.list_tables().map_err(invalid)? {
+                if table.name() != RECORDS.name() {
+                    return Err(invalid("unsupported directory cache schema"));
+                }
+            }
+            if txn
+                .list_multimap_tables()
+                .map_err(invalid)?
+                .next()
+                .is_some()
+            {
+                return Err(invalid("unsupported directory cache schema"));
+            }
             txn.open_table(RECORDS).map_err(invalid)?;
             txn.commit().map_err(invalid)?;
+            directory.sync_all()?;
             Ok(Self(Arc::new(Mutex::new(db))))
         })
         .await

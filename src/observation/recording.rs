@@ -190,6 +190,9 @@ impl Recording {
 
     /// Read a native recording from a trusted source. Playback decodes native snapshots.
     /// Use standard asciicast import for untrusted interchange files.
+    /// Versions 1 and 2 retain their source version when saved again.
+    /// JSON has no checksum; validation cannot detect every valid-JSON byte change.
+    /// This does not convert snapshots between incompatible native builds.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
         let recording: Self = serde_json::from_slice(bytes)?;
         recording.validate()?;
@@ -229,6 +232,9 @@ pub(crate) fn sync_parent_directory(path: &std::path::Path) -> std::io::Result<(
         .unwrap_or_else(|| std::path::Path::new("."));
     std::fs::File::open(parent)?.sync_all()
 }
+
+#[cfg(test)]
+mod compatibility;
 
 #[cfg(test)]
 mod tests;

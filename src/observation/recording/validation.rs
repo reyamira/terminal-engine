@@ -116,6 +116,14 @@ impl Recording {
                     "recording checkpoint applied-byte watermark differs",
                 ));
             }
+            // A legacy prefix can lack continuation metadata. Once a checkpoint
+            // supplies a watermark, verify every later checkpoint against it.
+            if applied_bytes.is_none() {
+                applied_bytes = checkpoint
+                    .continuation
+                    .as_ref()
+                    .map(|state| state.applied_bytes());
+            }
             if checkpoint.exit_code != exit_code {
                 return Err(crate::Error::data(
                     "recording checkpoint exit status does not match events",

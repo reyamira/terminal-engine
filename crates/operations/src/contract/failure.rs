@@ -9,20 +9,20 @@ use terminal_engine::{
     },
 };
 
+// Keep Rust guidance on the impl: Schemars includes type and field docs in
+// the signed-off operation fingerprints used by existing pinned clients.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Failure {
+    pub code: String,
+    pub message: String,
+}
+
 /// Shared failure payload for typed operations and their projected surfaces.
 ///
 /// Match `code`, not `message`, and handle unknown codes. Codes remain specific
 /// to the operation; workflow timeouts use `timeout`, while waits use `timed_out`.
 /// A failure does not prove that earlier input was not delivered. Keep admission
 /// receipts and query delivery before deciding whether input can be repeated.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct Failure {
-    /// Machine-readable category. New categories can appear in later releases.
-    pub code: String,
-    /// Human-readable diagnostics, not a stable machine-readable contract.
-    pub message: String,
-}
-
 impl Failure {
     pub(crate) fn new(code: &str, message: impl ToString) -> Self {
         Self {

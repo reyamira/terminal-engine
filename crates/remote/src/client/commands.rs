@@ -221,7 +221,9 @@ impl Client {
         match response {
             Response::Attached(session) => {
                 evidence.attached = true;
-                if attachment != Some(*session) {
+                if attachment != Some(*session)
+                    || matches!(request, Request::AttachControlled { write: false, .. })
+                {
                     evidence.writer = WriterEvidence::Unclaimed;
                 }
             }

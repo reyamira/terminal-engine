@@ -240,4 +240,7 @@ fn check_limit(actual: usize, limit: usize, label: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+mod compatibility;
+
+#[cfg(test)]
 mod tests;

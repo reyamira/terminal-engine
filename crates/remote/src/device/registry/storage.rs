@@ -69,8 +69,13 @@ pub(super) fn load(dir: &Path) -> Result<State> {
     if bytes.len() as u64 > MAX_STATE {
         return Err(invalid("device registry exceeds its size limit"));
     }
+    // Decode the typed state first so duplicate fields are rejected too.
     let mut state: State = serde_json::from_slice(&bytes)
         .map_err(|err| Error::Invalid(format!("invalid device registry: {err}")))?;
+    validate_format(
+        &serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Invalid(format!("invalid device registry: {err}")))?,
+    )?;
     state.upgrade();
     state.validate()?;
     if key(dir, "device.key")?.public() != state.device
@@ -79,6 +84,63 @@ pub(super) fn load(dir: &Path) -> Result<State> {
         return Err(invalid("device registry does not match its key files"));
     }
     Ok(state)
+}
+
+fn validate_format(value: &serde_json::Value) -> Result<()> {
+    // Wire grants permit omitted scopes. Stored grants must retain the explicit
+    // null or scoped value written by this registry; omission must not widen them.
+    let identity = |value: &serde_json::Value| -> Result<()> {
+        let grant = value
+            .get("grant")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| invalid("stored identity is missing its grant"))?;
+        if !grant.contains_key("session") || !grant.contains_key("expires") {
+            return Err(invalid("stored grant is missing its authorization scope"));
+        }
+        Ok(())
+    };
+    let version = value.get("version").and_then(serde_json::Value::as_u64);
+    if version == Some(u64::from(VERSION)) {
+        for field in [
+            "revoked",
+            "require_explicit_approval",
+            "generation",
+            "invalidated",
+            "tailnet",
+        ] {
+            if value.get(field).is_none() {
+                return Err(invalid("current registry is missing enrollment state"));
+            }
+        }
+    } else if version != Some(1) {
+        return Err(invalid("unsupported registry version"));
+    }
+    if let Some(snapshot) = value.get("snapshot") {
+        for role in ["devices", "apps", "publishers", "pending"] {
+            if let Some(entries) = snapshot.get(role).and_then(serde_json::Value::as_object) {
+                for entry in entries.values() {
+                    identity(entry)?;
+                }
+            }
+        }
+        if let Some(guests) = snapshot
+            .get("guests")
+            .and_then(serde_json::Value::as_object)
+        {
+            for guest in guests.values() {
+                identity(&guest["identity"])?;
+            }
+        }
+    }
+    if let Some(invitations) = value
+        .get("invitations")
+        .and_then(serde_json::Value::as_object)
+    {
+        for invitation in invitations.values() {
+            identity(&invitation["identity"])?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn save(dir: &Path, state: &State) -> Result<()> {
@@ -183,19 +245,30 @@ fn rename(source: &Path, destination: &Path, replace: bool) -> Result<()> {
 }
 
 fn publish(temporary: TempDir, destination: &Path, replace: bool) -> Result<()> {
+    publish_with_sync(temporary, destination, replace, File::sync_all)
+}
+
+fn publish_with_sync(
+    temporary: TempDir,
+    destination: &Path,
+    replace: bool,
+    sync: impl Fn(&File) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = File::open(parent(destination)?)?;
     rename(temporary.path(), destination, replace)?;
-    parent
-        .sync_all()
-        .map_err(|err| Error::Uncertain(format!("device directory commit: {err}")))?;
+    if let Err(err) = sync(&parent) {
+        // The exchange may survive a crash. Keep both complete directories until
+        // the caller resolves the uncertain result; dropping TempDir deletes one.
+        let _ = temporary.keep();
+        return Err(Error::Uncertain(format!("device directory commit: {err}")));
+    }
     // After EXCHANGE the temporary path contains the old directory. Its private
     // contents are removed only after the replacement name is durable.
     if replace {
         temporary
             .close()
             .map_err(|err| Error::Uncertain(format!("old device directory cleanup: {err}")))?;
-        parent
-            .sync_all()
+        sync(&parent)
             .map_err(|err| Error::Uncertain(format!("device directory cleanup commit: {err}")))?;
     } else {
         let _ = temporary.keep();
@@ -336,3 +409,6 @@ pub(super) fn recover(dir: &Path, backup: &Path) -> Result<EndpointId> {
     publish(temporary, dir, existing)?;
     Ok(device.public())
 }
+
+#[cfg(test)]
+mod tests;

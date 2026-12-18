@@ -54,6 +54,8 @@ cp -R crates/node/{Cargo.toml,Cargo.lock,build.rs,package.json,package-lock.json
 cp crates/node/LICENSE-* "$bundle/crates/node/"
 cp crates/bindings/examples/interop/{Cargo.toml,Cargo.lock,*.rs,*.c,*.h,*.sh} "$bundle/crates/bindings/examples/interop/"
 cp -R crates/bindings/conformance "$bundle/crates/bindings/"
+mkdir -p "$bundle/fuzz"
+cp -R fuzz/{Cargo.toml,Cargo.lock,src,fuzz_targets,corpus,*.sh,*.mjs,*.dict} "$bundle/fuzz/"
 if [[ $native == true ]]; then
   : "${GHOSTTY_SOURCE_ARCHIVE:?Set GHOSTTY_SOURCE_ARCHIVE to the pinned source archive}"
   : "${GHOSTTY_ZIG_SYSTEM_DIR:?Set GHOSTTY_ZIG_SYSTEM_DIR to the Zig package store}"

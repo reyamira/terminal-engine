@@ -44,6 +44,23 @@ Use `import` only for archived output. Do not compare imported data with fresh c
 The comparison uses medians, absolute floors and observed variation. By default, regressions are advisory.
 Use `--fail-on-regression` for matched environments. Exit status 2 indicates invalid or incomparable inputs.
 
+## On-demand fault and endurance checks
+
+On Linux, build `pty_scale` with `shared-io` and run:
+
+```sh
+python3 scripts/pty-endurance.py --binary target/graphics/release/examples/pty_scale --sessions 4 16 --cycles 3
+```
+
+The runner tests slow readers, cancellation under pressure and cancellation before first service.
+It checks child reaping and compares resource counts with warmed workers.
+A bounded run does not prove long-term memory stability.
+
+With nightly Rust and the native build inputs available, run `bash fuzz/smoke.sh 64`.
+This exercises terminal input, remote messages, recording and document data, persistence and replay.
+For the actual WASM runtime, build with `bash fuzz/build-wasm.sh` and run `node fuzz/wasm-smoke.mjs`.
+Keep extended campaigns separate from normal push checks.
+
 ## Reproduce
 
 Use Linux, an idle host, and the same compiler, features, CPU settings, and build profile for comparisons.
