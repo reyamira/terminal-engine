@@ -196,3 +196,51 @@ fn disabling_history_does_not_drop_document_boundaries_or_output() {
     assert_eq!(root.boundary, Boundary::Completed);
     assert!(root.output.text().unwrap().contains("root"));
 }
+
+#[cfg(feature = "document")]
+#[test]
+fn prompt_after_nested_context_exit_does_not_duplicate_document_commands() {
+    use crate::document::{Boundary, Options, Output, Unavailable};
+    for command_capacity in [0, COMMAND_HISTORY_LIMIT] {
+        let mut session = Session::replay(SessionOptions {
+            event_retention: Some(0),
+            intelligence_retention: IntelligenceRetention {
+                command_capacity,
+                prompt_capacity: 0,
+                signal_capacity: 0,
+                timeline_capacity: 0,
+            },
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        session.start_document(Options::default()).unwrap();
+        session
+            .feed(
+                concat!(
+                    "\x1b]3008;start=outer;type=shell\x07",
+                    "\x1b]133;C\x07outer\r\n",
+                    "\x1b]3008;start=inner;type=shell\x07",
+                    "\x1b]133;C\x07inner\r\n",
+                    "\x1b]3008;end=outer\x07",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        assert!(session.active_command().is_none());
+        assert_eq!(session.document().unwrap().commands().len(), 2);
+        session.feed(b"\x1b]133;A\x07\x1b]133;A\x07").unwrap();
+        assert_eq!(
+            session.command_history().commands().len(),
+            if command_capacity == 0 { 0 } else { 2 }
+        );
+        let document = session.stop_document().unwrap();
+        let entries: Vec<_> = document.commands().collect();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].command_id, entries[1].command_id);
+        assert!(entries.iter().all(|entry| {
+            entry.boundary == Boundary::ContextExit
+                && entry.output == Output::Unavailable(Unavailable::MissingCompletion)
+                && entry.exit_code.is_none()
+        }));
+    }
+}

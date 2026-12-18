@@ -777,6 +777,18 @@ fn execution_policy_rejects_wire_size_and_accounting_overflow() {
 }
 
 #[test]
+fn execution_policy_checks_worker_handle_layout_without_an_arbitrary_cap() {
+    let mut policy = Policy::default();
+    let max_workers = isize::MAX as usize / std::mem::size_of::<JoinHandle<()>>();
+    policy.limits.workers = max_workers;
+    assert!(policy.validate().is_ok());
+    for workers in [max_workers + 1, usize::MAX / 2] {
+        policy.limits.workers = workers;
+        assert!(matches!(policy.validate(), Err(Error::Invalid(_))));
+    }
+}
+
+#[test]
 fn old_environment_replies_do_not_claim_effective_limits() {
     let environment: super::super::Environment = serde_json::from_str(
         r#"{"os":"unix","architecture":"x86_64","engine_version":"old","operations":[]}"#,

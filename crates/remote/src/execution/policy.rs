@@ -24,6 +24,7 @@ impl Policy {
                 .checked_add(l.queue)
                 .and_then(|n| n.checked_add(l.history))
                 .is_none()
+            || std::alloc::Layout::array::<tokio::task::JoinHandle<()>>(l.workers).is_err()
             || self.operations.len() > 128
         {
             return Err(invalid("invalid execution resource ceilings"));

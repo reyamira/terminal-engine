@@ -17,12 +17,14 @@ impl Host {
     /// No sessions are shared until `EmbeddedHost::share` explicitly selects them.
     pub fn embedded(scheduler: &Scheduler) -> (Self, EmbeddedHost) {
         Self::embedded_with_config(scheduler, OwnerConfig::default())
+            .expect("default owner mailbox capacity is addressable")
     }
 
+    /// Create a bounded remote mailbox, rejecting capacities that cannot be allocated.
     pub fn embedded_with_config(
         scheduler: &Scheduler,
         config: OwnerConfig,
-    ) -> (Self, EmbeddedHost) {
+    ) -> Result<(Self, EmbeddedHost)> {
         Self::embedded_inner(OwnerWake::Scheduler(scheduler.wake_handle()), config)
     }
 
@@ -30,12 +32,14 @@ impl Host {
     /// The callback must schedule owner-thread work, never access sessions on a producer thread.
     pub fn embedded_with_waker(wake: Arc<dyn Fn() + Send + Sync>) -> (Self, EmbeddedHost) {
         Self::embedded_with_waker_config(wake, OwnerConfig::default())
+            .expect("default owner mailbox capacity is addressable")
     }
 
+    /// Connect a direct owner, rejecting mailbox capacities that cannot be allocated.
     pub fn embedded_with_waker_config(
         wake: Arc<dyn Fn() + Send + Sync>,
         config: OwnerConfig,
-    ) -> (Self, EmbeddedHost) {
+    ) -> Result<(Self, EmbeddedHost)> {
         Self::embedded_inner(OwnerWake::External(wake), config)
     }
 
@@ -81,7 +85,7 @@ impl Host {
         config: OwnerConfig,
         store: crate::delivery::Store,
     ) -> Result<(Self, EmbeddedHost)> {
-        let (mut host, mut embedded) = Self::embedded_inner(wake.clone(), config);
+        let (mut host, mut embedded) = Self::embedded_inner(wake.clone(), config)?;
         embedded
             .state
             .as_mut()
@@ -91,7 +95,8 @@ impl Host {
         Ok((host, embedded))
     }
 
-    fn embedded_inner(wake: OwnerWake, config: OwnerConfig) -> (Self, EmbeddedHost) {
+    fn embedded_inner(wake: OwnerWake, config: OwnerConfig) -> Result<(Self, EmbeddedHost)> {
+        config.validate_mailbox_capacity::<Call>()?;
         let (sender, receiver) = mpsc::sync_channel(config.mailbox_capacity.get());
         let controls = Arc::new(Mutex::new(Vec::new()));
         let (membership, _) = watch::channel(());
@@ -102,7 +107,7 @@ impl Host {
             membership.clone(),
             Some(HashMap::new()),
         );
-        (
+        Ok((
             Self {
                 owner: Mailbox::Embedded {
                     config,
@@ -123,7 +128,7 @@ impl Host {
                 config,
                 journal_clock: Rc::new(std::cell::Cell::new(0)),
             },
-        )
+        ))
     }
 }
 

@@ -197,6 +197,7 @@ impl Effects {
         }
         if matches!(phase, ShellPhase::OutputStart | ShellPhase::CommandEnd)
             && let Some(record) = self.intelligence.latest_command().copied()
+            && record.revision == self.intelligence.revision()
             && let Err(error) = self.output_marks.observe(term, record, phase)
         {
             self.push(
@@ -207,6 +208,7 @@ impl Effects {
         #[cfg(feature = "document")]
         if phase == ShellPhase::OutputStart
             && let Some(record) = self.intelligence.active_command()
+            && record.revision == self.intelligence.revision()
             && let Some(document) = &self.document
             && document.screens_private()
             && let Some(limit) = document.output_limit(record.id.0)
@@ -216,6 +218,7 @@ impl Effects {
         #[cfg(feature = "document")]
         if matches!(phase, ShellPhase::CommandEnd | ShellPhase::PromptStart)
             && let Some(record) = self.intelligence.latest_command().copied()
+            && record.revision == self.intelligence.revision()
             && record.boundary.is_some()
             && let Some(document) = &mut self.document
         {

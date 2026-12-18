@@ -2,11 +2,13 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     io::{self, Write},
+    num::NonZeroUsize,
     rc::Rc,
     sync::Arc,
 };
 use terminal_engine::{
     HostTransport, PtySize, Scheduler, Session, SessionId, SessionOptions, SessionService,
+    automation::owner::OwnerConfig,
     stream::{Data, Event, Options, Sink},
 };
 use terminal_engine_remote::{EmbeddedHost, Host, HostedSessions};
@@ -124,18 +126,34 @@ fn preserve_application_capture(
 }
 
 #[test]
+fn embedded_rejects_unrepresentable_mailbox_capacity() {
+    let scheduler = Scheduler::default();
+    let mut config = OwnerConfig::default();
+    config.mailbox_capacity = NonZeroUsize::MAX;
+    assert!(matches!(
+        Host::embedded_with_config(&scheduler, config),
+        Err(terminal_engine_remote::Error::Io(error))
+            if error.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(matches!(
+        Host::embedded_with_waker_config(Arc::new(|| {}), config),
+        Err(terminal_engine_remote::Error::Io(error))
+            if error.kind() == io::ErrorKind::InvalidInput
+    ));
+}
+
+#[test]
 fn embedded_limits_reject_overload_and_resume_one_call_per_turn() {
     use std::{
         pin::pin,
         task::{Context, Poll, Waker},
     };
-    use terminal_engine::automation::owner::OwnerConfig;
     let mut scheduler = Scheduler::default();
     let id = scheduler.insert(source().0).unwrap();
     let mut config = OwnerConfig::default();
     config.mailbox_capacity = 2.try_into().unwrap();
     config.requests_per_turn = 1.try_into().unwrap();
-    let (host, mut embedded) = Host::embedded_with_config(&scheduler, config);
+    let (host, mut embedded) = Host::embedded_with_config(&scheduler, config).unwrap();
     embedded.share(&mut scheduler, id).unwrap();
     let mut cx = Context::from_waker(Waker::noop());
     let mut first = pin!(host.writer(id));

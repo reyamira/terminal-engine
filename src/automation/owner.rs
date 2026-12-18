@@ -80,6 +80,23 @@ impl Default for OwnerConfig {
     }
 }
 
+impl OwnerConfig {
+    /// Check that a mailbox for `R` fits an addressable allocation.
+    /// This does not guarantee that memory is available for the allocation.
+    pub fn validate_mailbox_capacity<R>(&self) -> io::Result<()> {
+        // A bounded channel allocates its slots eagerly. Reject impossible
+        // layouts before a foreign caller's capacity can panic in the allocator.
+        std::alloc::Layout::array::<(usize, R)>(self.mailbox_capacity.get())
+            .map(|_| ())
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "owner mailbox capacity exceeds addressable storage",
+                )
+            })
+    }
+}
+
 /// Concurrent lifetime counters. A snapshot can race with admission and dispatch.
 #[derive(Clone, Copy, Debug)]
 pub struct MailboxStatistics {
@@ -142,14 +159,9 @@ impl<R: Send + 'static> Owner<R> {
         H: Handler<Request = R>,
         E: Send + 'static,
     {
-        // A bounded channel allocates its slots eagerly. Reject impossible
-        // layouts before a foreign caller's capacity can panic in the allocator.
-        std::alloc::Layout::array::<(usize, R)>(config.mailbox_capacity.get()).map_err(|_| {
-            StartError::Thread(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "owner mailbox capacity exceeds addressable storage",
-            ))
-        })?;
+        config
+            .validate_mailbox_capacity::<R>()
+            .map_err(StartError::Thread)?;
         let (sender, receiver) = mpsc::sync_channel(config.mailbox_capacity.get());
         let state = Arc::new(State::default());
         let worker_state = state.clone();
