@@ -22,6 +22,7 @@ impl Session {
     }
 
     pub(crate) fn automation_exit_processed(&self) -> bool {
-        self.exit_code.is_some()
+        // EOF can arrive after the reap refresh but before final reports are applied.
+        self.exit_finalized
     }
 }

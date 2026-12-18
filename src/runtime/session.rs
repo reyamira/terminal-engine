@@ -109,6 +109,7 @@ pub struct Session {
     viewport_offset: u32,
     alternate_screen: bool,
     exit_code: Option<i32>,
+    exit_finalized: bool,
     pending: bool,
     force_frame: bool,
     #[cfg(feature = "pty")]
@@ -232,7 +233,7 @@ impl Session {
         // Reaping the child does not end the byte stream. Closing the parser's
         // command and context stacks early can split the last OSC 133/3008 pair.
         // EOF can also arrive on its own, without making another frame pending.
-        let finish_reports = exit.filter(|_| self.signal_matches(|state| state.process.is_none()));
+        let finish_reports = exit.filter(|_| !self.exit_finalized);
         let streaming = self.effects.borrow().stream.active() && self.mode() != SessionMode::Replay;
         let drained = (streaming || finish_reports.is_some()) && self.output_drained();
         if streaming && drained {
@@ -242,6 +243,7 @@ impl Session {
             self.effects
                 .borrow_mut()
                 .apply_intelligence(IntelligenceEvent::Exited(code));
+            self.exit_finalized = true;
         } else if !self.pending && !exit_changed {
             self.effects.borrow_mut().stream.check()?;
             return Ok(false);

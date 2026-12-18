@@ -251,6 +251,10 @@ fn replay_is_not_exit_and_host_exit_keeps_final_text() {
     let observation = matched(&wait, &scheduler);
     assert_eq!(observation.session.exit_code, Some(7));
     assert!(observation.output_drained);
+    assert_eq!(
+        observation.intelligence.process.as_ref().unwrap().exit_code,
+        7
+    );
     assert!(observation.visible_text.contains("final output"));
 }
 
@@ -411,7 +415,44 @@ fn real_pty_exit_wait_drains_bounded_output_before_observation() {
     assert!(output_turns > 1);
     assert_eq!(observation.session.exit_code, Some(7));
     assert!(observation.output_drained);
+    assert_eq!(
+        observation.intelligence.process.as_ref().unwrap().exit_code,
+        7
+    );
     assert!(observation.visible_text.contains("final-marker"));
+}
+
+#[cfg(all(feature = "pty", unix))]
+#[test]
+fn real_pty_exit_wait_finalizes_empty_and_signaled_children() {
+    for (script, expected) in [
+        ("exit 0", crate::ProcessTermination::Exited { code: 0 }),
+        (
+            "kill -TERM $$",
+            crate::ProcessTermination::Signaled {
+                signal: 15,
+                core_dumped: false,
+            },
+        ),
+    ] {
+        let mut scheduler = Scheduler::default();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let id = scheduler
+            .spawn_command(SessionOptions::default(), command)
+            .unwrap();
+        let observation = Wait::new(&scheduler, id, Condition::Exited, Duration::from_secs(3))
+            .unwrap()
+            .run(&mut scheduler, |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(scheduler.session(id).unwrap().termination(), Some(expected));
+        assert!(observation.output_drained);
+        assert_eq!(observation.session.exit_code, Some(expected.exit_code()));
+        assert_eq!(
+            observation.intelligence.process.as_ref().unwrap().exit_code,
+            expected.exit_code()
+        );
+    }
 }
 
 #[cfg(all(feature = "pty", unix))]

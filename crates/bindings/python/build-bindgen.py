@@ -49,6 +49,8 @@ def main():
         if binary.is_file():
             print(binary)
             return
+        # Cargo discovers and fetches locked sources even in a fresh Cargo home.
+        # The patched generator build below then uses only that cached resolution.
         metadata = json.loads(
             subprocess.check_output(
                 [
@@ -59,7 +61,6 @@ def main():
                     "--features",
                     "terminal-engine-bindings/bindgen",
                     "--locked",
-                    "--offline",
                     "--format-version=1",
                 ],
                 cwd=root,

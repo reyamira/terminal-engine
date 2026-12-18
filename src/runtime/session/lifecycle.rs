@@ -167,6 +167,7 @@ impl Session {
             viewport_offset: 0,
             alternate_screen: false,
             exit_code: None,
+            exit_finalized: false,
             pending: true,
             force_frame: true,
         };

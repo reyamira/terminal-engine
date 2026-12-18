@@ -19,8 +19,8 @@ wheel with the required suffix. The bundled _build.json records its actual API.
 Build from the checkout with crates/bindings/package-python.sh --out-dir target/python-local.
 Add --remote, --device, or --directory and use a separate output directory for each
 variant. The script needs build, setuptools>=77, and wheel>=0.45 in the selected
-PYTHON environment. It downloads nothing and publishes nothing. It installs the
-wheel into a temporary verification environment.
+PYTHON environment. It downloads locked Cargo sources as needed and publishes
+nothing. It installs the wheel into a temporary verification environment.
 Run python crates/bindings/python/verify-wheel.py WHEEL to check an installed wheel
 in a temporary environment outside the source tree. Add --remote-proof EXECUTABLE
 to run the real direct-host remote_python fixture with the installed remote API.
