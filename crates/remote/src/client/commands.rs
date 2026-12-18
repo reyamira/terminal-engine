@@ -8,7 +8,7 @@ use super::{
     Client, CommandEvidence, DeliveryEvidence, DeliveryState, REQUEST_TIMEOUT, WriterEvidence,
     deadline, disconnected,
 };
-use crate::{Error, Request, Response, Result, SessionId, network};
+use crate::{Error, Request, Response, Result, SessionId, network, validation::invalid_response};
 
 // An exchange can be cancelled after any byte was sent. Closing its connection
 // prevents the next command from consuming the cancelled command's response.
@@ -124,7 +124,7 @@ impl Client {
                 }
                 let response = expected
                     .validate(session, response)
-                    .map_err(|error| invalid_response(request, error))?;
+                    .map_err(|error| invalid_response(request.is_safe_read(), error))?;
                 exchange.complete();
                 self.record_response(previous, request, &response);
                 if request.attachment().is_some() {
@@ -204,7 +204,7 @@ impl Client {
                 }
                 let response = expected
                     .validate(session, response)
-                    .map_err(|error| invalid_response(request, error))?;
+                    .map_err(|error| invalid_response(request.is_safe_read(), error))?;
                 if let Some(guard) = &mut exchange {
                     guard.complete();
                 }
@@ -293,13 +293,5 @@ pub(super) fn response_result(response: Response) -> Result<Response> {
         Response::EngineFailure(failure) => Err(failure.into_error()),
         Response::RemoteFailure(failure) => Err(failure.into_error()),
         other => Ok(other),
-    }
-}
-
-fn invalid_response(request: &Request, error: Error) -> Error {
-    if request.is_safe_read() {
-        error
-    } else {
-        Error::Uncertain(error.to_string())
     }
 }

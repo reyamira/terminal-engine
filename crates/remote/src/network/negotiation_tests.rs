@@ -212,7 +212,7 @@ async fn negotiated_preflight_preserves_command_stream_and_redacts_routes() {
                 finish: true,
             })
             .await,
-        Err(Error::Invalid(_))
+        Err(Error::Engine(error)) if error.kind() == terminal_engine::ErrorKind::Unsupported
     ));
     assert!(matches!(
         client.call(Request::List).await.unwrap(),

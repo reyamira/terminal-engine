@@ -166,6 +166,69 @@ fn captured_pointer_keeps_signed_cells_and_outside_initial_press_is_dropped() {
 }
 
 #[test]
+fn captured_release_with_unusable_coordinates_cancels_all_capture() {
+    for (cell, grid, cursor) in [
+        ((0, 20), (80, 24), (25.0, 50.0)),
+        ((10, 0), (80, 24), (25.0, 50.0)),
+        ((10, 20), (0, 24), (25.0, 50.0)),
+        ((10, 20), (80, 0), (25.0, 50.0)),
+        ((10, 20), (80, 24), (f64::NAN, 50.0)),
+    ] {
+        let mut adapter = WinitAdapter::default();
+        adapter.set_cursor((25.0, 50.0));
+        assert!(matches!(
+            adapter
+                .normalize(&button(ElementState::Pressed), geometry())
+                .next(),
+            Some(InteractionEvent::Pointer(_))
+        ));
+        let mut other_button = button(ElementState::Pressed);
+        if let WindowEvent::MouseInput { button, .. } = &mut other_button {
+            *button = WinitButton::Right;
+        }
+        assert!(matches!(
+            adapter.normalize(&other_button, geometry()).next(),
+            Some(InteractionEvent::Pointer(_))
+        ));
+        adapter.set_cursor(cursor);
+        let cancelled = adapter
+            .normalize(
+                &button(ElementState::Released),
+                WinitGeometry {
+                    cell,
+                    grid,
+                    ..geometry()
+                },
+            )
+            .collect::<Vec<_>>();
+        assert!(matches!(&cancelled[..], [InteractionEvent::Cancel]));
+
+        // Restoring geometry must not revive either captured button.
+        adapter.set_cursor((25.0, 50.0));
+        if let WindowEvent::MouseInput { state, .. } = &mut other_button {
+            *state = ElementState::Released;
+        }
+        assert!(
+            adapter
+                .normalize(&other_button, geometry())
+                .next()
+                .is_none()
+        );
+        assert!(
+            adapter
+                .normalize(&button(ElementState::Released), geometry())
+                .next()
+                .is_none()
+        );
+        let motion = WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(19.0, 35.0),
+        };
+        assert!(adapter.normalize(&motion, geometry()).next().is_none());
+    }
+}
+
+#[test]
 fn fractional_wheel_converts_physical_pixels_and_bounds_both_axes() {
     let mut adapter = WinitAdapter::default();
     adapter.set_cursor((25.0, 50.0));

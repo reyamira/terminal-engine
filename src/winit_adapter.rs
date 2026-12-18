@@ -119,6 +119,7 @@ impl WinitAdapter {
     ///
     /// `Focus(false)` clears adapter state and lets the controller release held
     /// input. Reset both owners before changing the input target or authority.
+    /// An untranslatable captured button release cancels both owners' input state.
     /// State updates happen immediately, even if the iterator is dropped.
     /// The owned event batch needs no container allocation.
     pub fn normalize(
@@ -196,6 +197,12 @@ impl WinitAdapter {
                     PointerAction::Release(button)
                 };
                 let input = self.pointer(geometry, action);
+                if input.is_none() && !pressed {
+                    // Without release coordinates, cancel the controller's drag,
+                    // autoscroll and held input instead of stranding capture.
+                    self.reset();
+                    return [Some(InteractionEvent::Cancel), None];
+                }
                 if input.is_some() {
                     if pressed {
                         self.buttons |= bit;

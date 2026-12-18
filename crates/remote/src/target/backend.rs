@@ -160,6 +160,7 @@ impl Target {
         match &self.0 {
             Backend::Local(local) => {
                 let expected = Expected::new(session, &request)?;
+                let safe = request.is_safe_read();
                 let connection = local
                     .connection
                     .lock()
@@ -169,7 +170,7 @@ impl Target {
                     .host
                     .call(connection, local.peer, local.access, request)
                     .await?;
-                expected.validate(session, response)
+                expected.validate_call(session, response, safe)
             }
             Backend::Remote { client, .. } => client.call(request).await,
             #[cfg(feature = "device")]

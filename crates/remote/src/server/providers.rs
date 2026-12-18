@@ -4,6 +4,9 @@ use super::*;
 use crate::device::{self, provider::Open};
 use tokio::{sync::Mutex as AsyncMutex, time::timeout};
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) struct Provider {
     conn: Connection,
     grant: device::Grant,
@@ -339,6 +342,7 @@ impl Link {
         if matches!(request, Request::Attach { .. } | Request::List) {
             return Err(Error::Denied);
         }
+        device::preflight_input(&self.provider.conn, &request)?;
         let attached_reply = matches!(
             request,
             Request::AttachControlled { .. } | Request::DetachIdle

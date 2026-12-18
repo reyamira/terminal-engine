@@ -30,6 +30,19 @@ pub(super) fn engine_errors(conn: &Connection) -> bool {
 pub(super) fn remote_errors(conn: &Connection) -> bool {
     conn.alpn() == REMOTE_LOCAL || conn.alpn() == INPUT_LOCAL
 }
+
+pub(crate) fn preflight_input(conn: &Connection, request: &Request) -> Result<()> {
+    if matches!(
+        request,
+        Request::Paste { .. } | Request::Mouse { .. } | Request::Focus { .. }
+    ) && conn.alpn() != INPUT_LOCAL
+    {
+        return Err(invalid(
+            "local peer does not support typed input; upgrade the peer",
+        ));
+    }
+    Ok(())
+}
 const DEADLINE: Duration = Duration::from_secs(15);
 const PART: usize = 256 * 1024;
 const MAX_REPLY: usize = crate::MAX_FRAME + PART;
@@ -279,17 +292,8 @@ impl DeviceClient {
     ) -> Result<T> {
         let conn = self.connect_local().await?;
         let _exchange = LocalExchange(conn.clone());
-        if matches!(
-            &command,
-            Control::Remote {
-                request: Request::Paste { .. } | Request::Mouse { .. } | Request::Focus { .. },
-                ..
-            }
-        ) && conn.alpn() != INPUT_LOCAL
-        {
-            return Err(invalid(
-                "local device does not support typed input; upgrade the device",
-            ));
+        if let Control::Remote { request, .. } = &command {
+            preflight_input(&conn, request)?;
         }
         let rpc = irpc::Client::<LocalProtocol>::boxed(conn);
         let watch = match &command {
@@ -363,14 +367,21 @@ impl DeviceClient {
                     Part::Data(data) | Part::End(data) => data,
                 };
                 if bytes.len() + data.len() > MAX_REPLY {
-                    return Err(invalid("device response exceeds limit"));
+                    return Err(crate::validation::invalid_response(
+                        safe,
+                        invalid("device response exceeds limit"),
+                    ));
                 }
                 if last && bytes.is_empty() {
-                    return serde_json::from_slice(&data).map_err(invalid);
+                    return serde_json::from_slice(&data).map_err(|error| {
+                        crate::validation::invalid_response(safe, invalid(error))
+                    });
                 }
                 bytes.extend_from_slice(&data);
                 if last {
-                    return serde_json::from_slice(&bytes).map_err(invalid);
+                    return serde_json::from_slice(&bytes).map_err(|error| {
+                        crate::validation::invalid_response(safe, invalid(error))
+                    });
                 }
             }
         };

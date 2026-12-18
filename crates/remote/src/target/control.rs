@@ -247,6 +247,12 @@ impl TargetControl {
         Ok(())
     }
 
+    pub(crate) fn collaboration_unsupported(&mut self) {
+        if self.lease() == LeaseState::Held {
+            self.lease = LeaseState::Uncertain;
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed
     }
@@ -374,10 +380,15 @@ impl TargetControl {
 
     async fn submit(&mut self, id: Uuid, request: Request) -> Result<InputStatus> {
         self.begin_write()?;
-        self.uncertain_input = Some(id);
+        let previous = self.uncertain_input.replace(id);
         let result = self.status(request).await;
-        if matches!(result, Ok(InputStatus::Accepted { .. })) {
-            self.uncertain_input = None;
+        match &result {
+            Ok(InputStatus::Accepted { .. }) => {
+                self.uncertain_input = previous.filter(|previous| *previous != id);
+            }
+            Err(Error::Uncertain(_) | Error::Disconnected(_) | Error::Io(_))
+            | Ok(InputStatus::Unknown) => {}
+            Err(_) => self.uncertain_input = previous,
         }
         self.finish_write(result)
     }
@@ -467,10 +478,15 @@ impl TargetControl {
         {
             self.lease = LeaseState::Uncertain;
             // A successful broker read does not prove that its old writer survived recovery.
-            let response = self
-                .target
-                .call(self.session, Request::Collaboration)
-                .await?;
+            let response = match self.target.call(self.session, Request::Collaboration).await {
+                Ok(response) => response,
+                Err(Error::Engine(error))
+                    if error.kind() == terminal_engine::ErrorKind::Unsupported =>
+                {
+                    return result;
+                }
+                Err(error) => return Err(error),
+            };
             let snapshot = self.collaboration_response(response)?;
             if snapshot.writer != Some(snapshot.you) {
                 return result;

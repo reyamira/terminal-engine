@@ -18,6 +18,7 @@ pub(super) struct Worker {
 enum ReaderEvent {
     Update(Update),
     Collaboration(collaboration::Snapshot),
+    CollaborationUnsupported,
     Failed(DriverError),
 }
 
@@ -77,6 +78,11 @@ impl Subscriptions {
                         Ok(snapshot) => {
                             cursor = Some(snapshot.cursor);
                             (ReaderEvent::Collaboration(snapshot), false)
+                        }
+                        Err(Error::Engine(error))
+                            if error.kind() == terminal_engine::ErrorKind::Unsupported =>
+                        {
+                            (ReaderEvent::CollaborationUnsupported, true)
                         }
                         Err(error) => (ReaderEvent::Failed(error.into()), true),
                     };
@@ -214,6 +220,12 @@ impl Worker {
                             subscriptions = None;
                         }
                     }
+                }
+                Next::Reader(_, ReaderEvent::CollaborationUnsupported) => {
+                    let target = control.as_mut().unwrap();
+                    // Optional room support must not stop read-only terminal updates.
+                    target.collaboration_unsupported();
+                    self.reflect(target, None, false);
                 }
                 Next::Reader(_, ReaderEvent::Failed(error)) => {
                     subscriptions = None;

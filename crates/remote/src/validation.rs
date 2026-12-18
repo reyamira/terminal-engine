@@ -4,6 +4,14 @@ pub(crate) fn unexpected() -> Error {
     Error::Invalid("unexpected terminal response".into())
 }
 
+pub(crate) fn invalid_response(safe: bool, error: Error) -> Error {
+    if safe {
+        error
+    } else {
+        Error::Uncertain(error.to_string())
+    }
+}
+
 pub(crate) enum Expected {
     Sessions,
     Attached(SessionId),
@@ -24,6 +32,28 @@ pub(crate) enum Expected {
 }
 
 impl Expected {
+    pub(crate) fn validate_call(
+        self,
+        session: Option<SessionId>,
+        response: Response,
+        safe: bool,
+    ) -> Result<Response> {
+        let failure = matches!(
+            response,
+            Response::Failure(_)
+                | Response::Uncertain(_)
+                | Response::EngineFailure(_)
+                | Response::RemoteFailure(_)
+        );
+        self.validate(session, response).map_err(|error| {
+            if failure {
+                error
+            } else {
+                invalid_response(safe, error)
+            }
+        })
+    }
+
     pub(crate) fn new(session: Option<SessionId>, request: &Request) -> Result<Self> {
         let expected = match request {
             Request::List => Self::Sessions,

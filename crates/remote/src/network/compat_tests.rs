@@ -234,7 +234,10 @@ async fn current_client_uses_released_framing_and_denies_features_without_sendin
             } else {
                 Request::Semantic
             };
-            assert!(matches!(client.call(denied).await, Err(Error::Invalid(_))));
+            assert!(matches!(
+                client.call(denied).await,
+                Err(Error::Engine(error)) if error.kind() == terminal_engine::ErrorKind::Unsupported
+            ));
             assert!(matches!(
                 client.call(Request::List).await.unwrap(),
                 Response::Sessions(_)

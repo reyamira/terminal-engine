@@ -128,6 +128,7 @@ impl InteractionController {
                 self.lose_focus(&mut target)?;
             }
             target.claim_interaction(self.token_namespace)?;
+            self.writer_active = true;
         }
         let previous = self.ownership;
         self.ownership = if owned {

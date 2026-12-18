@@ -33,6 +33,230 @@ fn owned_view(session: &mut Session, view: &mut View) -> InteractionController {
 }
 
 #[test]
+fn owned_combined_target_rejects_writerless_focus_before_mutation() {
+    let (mut session, output) = attached();
+    session.feed(b"\x1b[?1004h").unwrap();
+    let mut view = session.view().unwrap();
+    let mut controller = InteractionController::for_view(&view);
+    controller
+        .set_input_ownership(
+            InteractionTarget::session_view(&mut session, &mut view).unwrap(),
+            InputOwnership::Owned,
+        )
+        .unwrap();
+    assert!(
+        controller
+            .handle(
+                InteractionTarget::View(&mut view),
+                InteractionEvent::Focus(true),
+                Instant::now(),
+            )
+            .is_err()
+    );
+    assert_eq!(controller.input_ownership(), InputOwnership::Owned);
+    assert!(!controller.is_focused());
+    assert!(output.borrow().is_empty());
+    combined(
+        &mut controller,
+        &mut session,
+        &mut view,
+        InteractionEvent::Focus(true),
+    );
+    assert!(
+        controller
+            .set_input_ownership(InteractionTarget::View(&mut view), InputOwnership::ReadOnly,)
+            .is_err()
+    );
+    assert_eq!(controller.input_ownership(), InputOwnership::Owned);
+    assert!(controller.is_focused());
+    controller
+        .set_input_ownership(
+            InteractionTarget::session_view(&mut session, &mut view).unwrap(),
+            InputOwnership::ReadOnly,
+        )
+        .unwrap();
+    controller
+        .handle(
+            InteractionTarget::View(&mut view),
+            InteractionEvent::Focus(true),
+            Instant::now(),
+        )
+        .unwrap();
+    assert!(controller.is_focused());
+    assert_eq!(output.borrow().as_slice(), b"\x1b[I\x1b[O");
+}
+
+#[test]
+fn writerless_dispatch_preserves_combined_input_until_source_cancellation() {
+    let (mut session, output) = attached();
+    session
+        .feed(b"\x1b[>3u\x1b[?1002h\x1b[?1006h\x1b[?1004h")
+        .unwrap();
+    let mut view = session.view().unwrap();
+    let mut controller = owned_view(&mut session, &mut view);
+    for event in [
+        InteractionEvent::Keyboard(key(KeyAction::Press)),
+        InteractionEvent::Pointer(pointer(PointerAction::Press(MouseButton::Left), 0, 0)),
+        InteractionEvent::Preedit("pending".into()),
+    ] {
+        combined(&mut controller, &mut session, &mut view, event);
+    }
+    let InteractionEffect::ReadClipboard(token) = combined(
+        &mut controller,
+        &mut session,
+        &mut view,
+        InteractionEvent::RequestPaste,
+    ) else {
+        panic!()
+    };
+    output.borrow_mut().clear();
+    for event in [
+        InteractionEvent::Focus(true),
+        InteractionEvent::Focus(false),
+        InteractionEvent::Cancel,
+        InteractionEvent::ClearSelection,
+        InteractionEvent::Keyboard(key(KeyAction::Release)),
+        InteractionEvent::Preedit("replacement".into()),
+        InteractionEvent::ProvidePaste {
+            token,
+            bytes: b"rejected".to_vec(),
+        },
+        InteractionEvent::DecidePaste {
+            token,
+            accept: true,
+        },
+    ] {
+        assert!(
+            controller
+                .handle(InteractionTarget::View(&mut view), event, Instant::now())
+                .is_err()
+        );
+    }
+    assert_eq!(controller.input_ownership(), InputOwnership::Owned);
+    assert!(controller.is_focused());
+    assert_eq!(session.frame().unwrap().preedit, "pending");
+    assert!(output.borrow().is_empty());
+    assert!(matches!(
+        combined(
+            &mut controller,
+            &mut session,
+            &mut view,
+            InteractionEvent::ProvidePaste {
+                token,
+                bytes: b"retained".to_vec(),
+            },
+        ),
+        InteractionEffect::ReviewPaste { byte_len: 8, .. }
+    ));
+    combined(
+        &mut controller,
+        &mut session,
+        &mut view,
+        InteractionEvent::Focus(false),
+    );
+    assert_eq!(
+        output.borrow().as_slice(),
+        b"\x1b[97;1:3u\x1b[<0;1;1m\x1b[O"
+    );
+    assert_eq!(session.frame().unwrap().preedit, "");
+    assert!(!controller.is_focused());
+}
+
+#[test]
+fn temporary_combined_authority_requires_writer_until_focus_cancellation() {
+    use crate::attachment::AttachmentRegistry;
+
+    for leased in [false, true] {
+        let (mut session, output) = attached();
+        session.feed(b"\x1b[?1004h").unwrap();
+        let mut view = session.view().unwrap();
+        let mut controller = InteractionController::for_view(&view);
+        let mut registry = AttachmentRegistry::<(), ()>::new(NonZeroUsize::new(1).unwrap());
+        registry.insert(session.id(), ());
+        let attachment = registry.attach(session.id()).unwrap();
+        let lease = registry.claim_writer(&attachment).unwrap();
+        let target = InteractionTarget::session_view(&mut session, &mut view).unwrap();
+        if leased {
+            controller.handle_with_lease(
+                target,
+                InteractionEvent::Focus(true),
+                Instant::now(),
+                &registry,
+                &lease,
+            )
+        } else {
+            controller.handle_authorized(
+                target,
+                InteractionEvent::Focus(true),
+                Instant::now(),
+                |_| true,
+            )
+        }
+        .unwrap();
+        assert_eq!(controller.input_ownership(), InputOwnership::ReadOnly);
+        assert!(
+            controller
+                .handle(
+                    InteractionTarget::View(&mut view),
+                    InteractionEvent::Focus(false),
+                    Instant::now(),
+                )
+                .is_err()
+        );
+        assert!(
+            controller
+                .handle_authorized(
+                    InteractionTarget::View(&mut view),
+                    InteractionEvent::Cancel,
+                    Instant::now(),
+                    |_| panic!("writerless dispatch must not evaluate authority"),
+                )
+                .is_err()
+        );
+        assert!(
+            controller
+                .handle_with_lease(
+                    InteractionTarget::View(&mut view),
+                    InteractionEvent::Cancel,
+                    Instant::now(),
+                    &registry,
+                    &lease,
+                )
+                .is_err()
+        );
+        assert!(controller.is_focused());
+        assert_eq!(output.borrow().as_slice(), b"\x1b[I");
+        if leased {
+            registry.revoke_writer(session.id()).unwrap();
+        }
+        let target = InteractionTarget::session_view(&mut session, &mut view).unwrap();
+        if leased {
+            controller.handle_with_lease(
+                target,
+                InteractionEvent::Cancel,
+                Instant::now(),
+                &registry,
+                &lease,
+            )
+        } else {
+            controller
+                .handle_authorized(target, InteractionEvent::Cancel, Instant::now(), |_| false)
+        }
+        .unwrap();
+        assert!(!controller.is_focused());
+        assert_eq!(output.borrow().as_slice(), b"\x1b[I\x1b[O");
+        controller
+            .handle(
+                InteractionTarget::View(&mut view),
+                InteractionEvent::Focus(true),
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(controller.is_focused());
+    }
+}
+
+#[test]
 fn combined_target_keeps_observer_actions_local_and_writes_to_source() {
     let (mut session, output) = attached();
     session.feed(b"alpha beta\x1b[?1000h\x1b[?1006h").unwrap();
@@ -273,6 +497,17 @@ fn remote_interaction_keeps_replica_read_only_and_carries_reviewed_paste_mode() 
         &mut state,
         InteractionEvent::Preedit("compose".into()),
     );
+    assert_eq!(state.preedit(), "compose");
+    assert!(
+        controller
+            .handle(
+                InteractionTarget::View(&mut view),
+                InteractionEvent::Focus(false),
+                Instant::now(),
+            )
+            .is_err()
+    );
+    assert!(controller.is_focused());
     assert_eq!(state.preedit(), "compose");
 
     let press = PointerEvent {
@@ -520,6 +755,15 @@ fn invalid_combined_target_defers_releases_until_the_correct_source_returns() {
     );
     assert!(output.borrow().is_empty());
     assert!(other_output.borrow().is_empty());
+    assert!(
+        controller
+            .handle(
+                InteractionTarget::View(&mut view),
+                InteractionEvent::Cancel,
+                Instant::now(),
+            )
+            .is_err()
+    );
     combined(
         &mut controller,
         &mut session,

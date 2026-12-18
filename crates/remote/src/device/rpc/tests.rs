@@ -352,3 +352,206 @@ async fn new_daemon_keeps_legacy_error_tags_for_old_clients() {
     .await
     .expect("legacy client compatibility deadline");
 }
+
+#[tokio::test]
+async fn malformed_local_mutation_replies_preserve_uncertainty_but_rejections_do_not() {
+    timeout(Duration::from_secs(3), async {
+        let server = loopback(SecretKey::generate()).await.unwrap();
+        let client = DeviceClient::new(server.addr(), SecretKey::generate())
+            .await
+            .unwrap();
+        let session: SessionId =
+            serde_json::from_value(serde_json::json!(crate::Uuid::new_v4())).unwrap();
+        for (part, kind) in [
+            (Part::End(b"not json".to_vec()), "uncertain"),
+            (
+                Part::End(serde_json::to_vec(&crate::Response::Ok).unwrap()),
+                "uncertain",
+            ),
+            (
+                Part::Invalid("rejected before acceptance".into()),
+                "invalid",
+            ),
+            (
+                Part::End(
+                    serde_json::to_vec(&crate::Response::Failure("rejected".into())).unwrap(),
+                ),
+                "remote",
+            ),
+        ] {
+            let call = client.remote(
+                server.id(),
+                Some(session),
+                Request::Input {
+                    id: crate::Uuid::new_v4(),
+                    bytes: b"once".to_vec(),
+                },
+            );
+            let answer = async {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let Some(LocalMessage::Terminal(message)) =
+                    read_request::<LocalProtocol>(&conn).await.unwrap()
+                else {
+                    panic!("expected terminal request");
+                };
+                message.tx.send(part).await.unwrap();
+                conn.closed().await;
+            };
+            let (result, ()) = tokio::join!(call, answer);
+            assert!(
+                matches!(
+                    (kind, result),
+                    ("uncertain", Err(Error::Uncertain(_)))
+                        | ("invalid", Err(Error::Invalid(_)))
+                        | ("remote", Err(Error::Remote(_)))
+                ),
+                "lost {kind} evidence"
+            );
+        }
+        client.close().await;
+        server.close().await;
+    })
+    .await
+    .expect("malformed local mutation deadline");
+}
+
+#[tokio::test]
+async fn device_driver_keeps_output_when_collaboration_is_unsupported() {
+    use crate::{
+        Change, Cursor, Delta, Response, Update,
+        driver::{ConnectionState, Driver, DriverConfig, DriverTarget},
+    };
+    use std::sync::Arc;
+    use terminal_engine::persistence::{Checkpoint, Metadata, Options};
+
+    timeout(Duration::from_secs(3), async {
+        let server = loopback(SecretKey::generate()).await.unwrap();
+        let mut source = terminal_engine::Session::replay(Default::default()).unwrap();
+        let session = source.id();
+        let metadata = Metadata::capture(&source, 0);
+        let full = Update {
+            cursor: Cursor {
+                session,
+                sequence: 0,
+            },
+            change: Change::Full(
+                Checkpoint::capture(&mut source, metadata, None, &Options::default())
+                    .unwrap()
+                    .into_bytes(),
+            ),
+            exited: false,
+            drained: false,
+            exit_code: None,
+        };
+        let watches = Arc::new(tokio::sync::Notify::new());
+        let collaboration = Arc::new(tokio::sync::Notify::new());
+        let output = Arc::new(tokio::sync::Notify::new());
+        let accepting = server.clone();
+        let started = watches.clone();
+        let allow_collaboration = collaboration.clone();
+        let allow_output = output.clone();
+        let serving = tokio::spawn(async move {
+            let mut calls = tokio::task::JoinSet::new();
+            while let Some(incoming) = accepting.accept().await {
+                let conn = incoming.await.unwrap();
+                let full = full.clone();
+                let started = started.clone();
+                let allow_collaboration = allow_collaboration.clone();
+                let allow_output = allow_output.clone();
+                calls.spawn(async move {
+                    let Some(LocalMessage::Terminal(message)) =
+                        read_request::<LocalProtocol>(&conn).await.unwrap()
+                    else {
+                        panic!("expected terminal request");
+                    };
+                    let response = match message.inner.request {
+                        Request::List => Response::Sessions(vec![session]),
+                        Request::Attach { .. } => Response::Attached(session),
+                        Request::Sync { .. } => Response::Update(full),
+                        Request::CollaborationWatch { .. } => {
+                            allow_collaboration.notified().await;
+                            message
+                                .tx
+                                .send(Part::failure(
+                                    crate::NegotiatedProtocol::legacy()
+                                        .require("collaboration")
+                                        .unwrap_err(),
+                                    conn.alpn(),
+                                ))
+                                .await
+                                .unwrap();
+                            conn.closed().await;
+                            return;
+                        }
+                        Request::Watch { since } if since.sequence == 0 => {
+                            started.notify_one();
+                            allow_output.notified().await;
+                            Response::Update(Update {
+                                cursor: Cursor {
+                                    session,
+                                    sequence: 1,
+                                },
+                                change: Change::Delta(vec![Delta::Output(b"later".to_vec())]),
+                                exited: false,
+                                drained: false,
+                                exit_code: None,
+                            })
+                        }
+                        Request::Watch { .. } => {
+                            conn.closed().await;
+                            return;
+                        }
+                        Request::Release => Response::Ok,
+                        request => panic!("unexpected request: {request:?}"),
+                    };
+                    message
+                        .tx
+                        .send(Part::End(serde_json::to_vec(&response).unwrap()))
+                        .await
+                        .unwrap();
+                    conn.closed().await;
+                });
+            }
+        });
+        let (wake, mut notifications) = tokio::sync::mpsc::unbounded_channel();
+        let mut driver = Driver::spawn_on(
+            DriverConfig::new(DriverTarget::Device {
+                address: server.addr(),
+                key: SecretKey::generate(),
+                host: server.id(),
+            }),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+            &tokio::runtime::Handle::current(),
+        );
+        loop {
+            notifications.recv().await.unwrap();
+            driver.service().unwrap();
+            if driver.status().connection == ConnectionState::Connected {
+                break;
+            }
+        }
+        watches.notified().await;
+        // Drain the initial sync wake before allowing the optional watch reply.
+        while notifications.try_recv().is_ok() {}
+        driver.service().unwrap();
+        collaboration.notify_one();
+        notifications.recv().await.unwrap();
+        driver.service().unwrap();
+        assert_eq!(driver.status().connection, ConnectionState::Connected);
+        assert_eq!(driver.status().error, None);
+        output.notify_one();
+        notifications.recv().await.unwrap();
+        driver.service().unwrap();
+        assert_eq!(driver.replica().cursor().unwrap().sequence, 1);
+        assert_eq!(driver.status().connection, ConnectionState::Connected);
+        // Shutdown cancels the next watch, possibly during its QUIC handshake.
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+        driver.shutdown().await;
+        server.close().await;
+    })
+    .await
+    .expect("legacy collaboration driver deadline");
+}

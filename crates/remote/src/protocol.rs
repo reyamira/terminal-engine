@@ -112,9 +112,13 @@ impl NegotiatedProtocol {
         if self.capabilities.supports(operation) {
             Ok(())
         } else {
-            Err(crate::Error::Invalid(format!(
-                "peer does not support {operation}; upgrade the peer or use a supported operation"
-            )))
+            Err(terminal_engine::Error::new(
+                terminal_engine::ErrorKind::Unsupported,
+                format!(
+                    "peer does not support {operation}; upgrade the peer or use a supported operation"
+                ),
+            )
+            .into())
         }
     }
 }

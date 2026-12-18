@@ -211,3 +211,59 @@ async fn reacquire_rejects_old_queued_input_and_reconnect_stays_read_only() {
     );
     driver.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejected_bracketed_pastes_do_not_exhaust_pending_evidence() {
+    let host = Arc::new(
+        crate::Host::from_commands(
+            &[vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '\\033[?2004h\\033]2;paste-ready\\007'; exec cat".into(),
+            ]],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let mut config = DriverConfig::new(DriverTarget::Local {
+        host,
+        access: crate::Access::ALL,
+        key: SecretKey::generate(),
+    });
+    config.claim_writer = true;
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let notification = wake.clone();
+    let mut driver = Driver::spawn_on(
+        config,
+        Arc::new(move || notification.notify_one()),
+        &tokio::runtime::Handle::current(),
+    );
+    service_until(&mut driver, &wake, |driver| {
+        driver.is_writer() && driver.replica().session().unwrap().info().title == "paste-ready"
+    })
+    .await;
+    for _ in 0..=COMMAND_CAPACITY {
+        let id = driver
+            .input(DriverInput::Paste {
+                bytes: vec![b'x'; crate::MAX_INPUT],
+                bracketed: true,
+            })
+            .unwrap();
+        service_until(&mut driver, &wake, |driver| driver.status().error.is_some()).await;
+        assert!(!driver.status().pending.iter().any(|input| input.id == id));
+        driver.claim().unwrap();
+        service_until(&mut driver, &wake, Driver::is_writer).await;
+    }
+    let id = driver
+        .input(DriverInput::Bytes(b"accepted".to_vec()))
+        .unwrap();
+    service_until(&mut driver, &wake, |driver| {
+        driver.status().last_receipt.is_some_and(|(input, status)| {
+            input == id && matches!(status, InputStatus::Accepted { .. })
+        })
+    })
+    .await;
+    assert!(driver.status().pending.is_empty());
+    driver.shutdown().await;
+}

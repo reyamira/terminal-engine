@@ -253,15 +253,15 @@ async fn legacy_host_refuses_typed_input_without_literal_fallback_or_stream_dama
             client
                 .paste(Uuid::new_v4(), b"approved".to_vec(), false)
                 .await,
-            Err(Error::Invalid(_))
+            Err(Error::Engine(error)) if error.kind() == terminal_engine::ErrorKind::Unsupported
         ));
         assert!(matches!(
             client.mouse(Uuid::new_v4(), mouse()).await,
-            Err(Error::Invalid(_))
+            Err(Error::Engine(error)) if error.kind() == terminal_engine::ErrorKind::Unsupported
         ));
         assert!(matches!(
             client.focus(Uuid::new_v4(), true).await,
-            Err(Error::Invalid(_))
+            Err(Error::Engine(error)) if error.kind() == terminal_engine::ErrorKind::Unsupported
         ));
         assert!(matches!(
             client.call(Request::List).await.unwrap(),

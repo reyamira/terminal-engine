@@ -34,6 +34,7 @@ impl DeviceClient {
         request: Request,
     ) -> Result<Response> {
         let expected = validation::Expected::new(session, &request)?;
+        let safe = request.is_safe_read();
         let response = self
             .request(Control::Remote {
                 host,
@@ -41,7 +42,7 @@ impl DeviceClient {
                 request,
             })
             .await?;
-        expected.validate(session, response)
+        expected.validate_call(session, response, safe)
     }
 
     /// Apply retained changes, or a full checkpoint when the host's journal has a gap.

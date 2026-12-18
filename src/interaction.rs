@@ -54,6 +54,8 @@ pub struct InteractionController {
     token_namespace: SessionId,
     token_counter: u64,
     ownership: InputOwnership,
+    // Temporary authority still leaves state that needs its writer for cancellation.
+    writer_active: bool,
     // Compared only for stream continuity; never reused to authorize an event.
     lease_identity: Option<crate::attachment::WriterLease>,
     remote_identity: Option<(SessionId, u64)>,
@@ -86,6 +88,7 @@ impl InteractionController {
             token_counter: 0,
             ownership: InputOwnership::ReadOnly,
             focused: false,
+            writer_active: false,
             lease_identity: None,
             remote_identity: None,
             deferred_cancel: None,
@@ -134,6 +137,7 @@ impl InteractionController {
         }
         if ownership == InputOwnership::Owned {
             target.claim_interaction(self.token_namespace)?;
+            self.writer_active = true;
         }
         self.ownership = ownership;
         Ok(())
@@ -167,25 +171,34 @@ impl InteractionController {
             // Defer releases until the original target is available; never touch an unrelated writer.
             self.deferred_cancel = Some(self.deferred_cancel.unwrap_or((
                 self.focused,
-                self.ownership == InputOwnership::Owned || self.remote_identity.is_some(),
+                self.ownership == InputOwnership::Owned
+                    || self.writer_active
+                    || self.remote_identity.is_some(),
             )));
             self.ownership = InputOwnership::ReadOnly;
             self.lease_identity = None;
             self.remote_identity = None;
             self.focused = false;
+            self.writer_active = false;
             self.autoscroll_due = None;
             self.paste = None;
             self.scroll_remainder = (0.0, 0.0);
             self.scroll_route = None;
-        } else if let Some((focused, needs_writer)) = self.deferred_cancel {
+        } else {
+            let needs_writer = self.ownership == InputOwnership::Owned
+                || self.writer_active
+                || self
+                    .deferred_cancel
+                    .is_some_and(|(_, needs_writer)| needs_writer);
             if needs_writer && !target.has_writer() {
                 return Err(Error::invalid(
-                    "revoked interaction requires its source writer for cancellation",
+                    "interaction requires its source writer for dispatch or cancellation",
                 ));
             }
-            self.deferred_cancel = None;
-            self.focused = focused;
-            self.lose_focus(target)?;
+            if let Some((focused, _)) = self.deferred_cancel.take() {
+                self.focused = focused;
+                self.lose_focus(target)?;
+            }
         }
         result
     }
@@ -218,6 +231,7 @@ impl InteractionController {
         }
         if owned {
             target.claim_interaction(self.token_namespace)?;
+            self.writer_active = true;
         }
         let previous = self.ownership;
         self.ownership = if owned {
@@ -261,6 +275,7 @@ impl InteractionController {
         self.handle_authorized(target, event, now, |_| true)
     }
 
+    /// Supply the source writer while input is owned or writer-backed state remains active.
     pub fn handle(
         &mut self,
         mut target: InteractionTarget<'_>,
@@ -555,6 +570,7 @@ impl InteractionController {
     fn lose_focus(&mut self, target: &mut InteractionTarget<'_>) -> Result<()> {
         let report = self.focused && target.is_interaction_owner(self.token_namespace);
         self.focused = false;
+        self.writer_active = false;
         let cancelled = self.cancel(target);
         let focus = if report { target.focus(false) } else { Ok(()) };
         cancelled.and(focus)

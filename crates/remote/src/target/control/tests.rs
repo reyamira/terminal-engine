@@ -15,6 +15,36 @@ async fn local() -> Result<TargetControl> {
 }
 
 #[tokio::test]
+async fn rejected_submissions_preserve_only_earlier_uncertain_evidence() -> Result<()> {
+    let mut control = local().await?;
+    control.claim().await?;
+    let previous = Uuid::new_v4();
+    control.input(previous, b"accepted".to_vec()).await?;
+    // Model a lost acknowledgement before a later, unrelated submission.
+    control.uncertain_input = Some(previous);
+    control.input(Uuid::new_v4(), b"later".to_vec()).await?;
+    assert_eq!(control.uncertainty_id(), Some(previous));
+    assert!(matches!(
+        control
+            .input(Uuid::new_v4(), vec![b'x'; crate::MAX_INPUT + 1])
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(control.uncertainty_id(), Some(previous));
+    control.receipt(previous).await?;
+    assert_eq!(control.uncertainty_id(), None);
+    control.claim().await?;
+    assert!(matches!(
+        control
+            .input(Uuid::new_v4(), vec![b'x'; crate::MAX_INPUT + 1])
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(control.uncertainty_id(), None);
+    control.close().await
+}
+
+#[tokio::test]
 async fn cancelled_subscription_preserves_control_and_caller_owned_replica() -> Result<()> {
     let mut control = local().await?;
     let mut replica = Replica::new();
