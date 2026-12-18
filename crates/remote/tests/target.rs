@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 use terminal_engine_remote::{
-    Access, Host, InputStatus, Network, Result, SecretKey, Server,
+    Access, Host, InputStatus, Network, Result, SecretKey, Server, SyncOutcome,
     target::{LeaseState, Target},
 };
 
@@ -48,7 +48,9 @@ async fn exercise(first: Target, second: Target) -> Result<()> {
     observer.claim().await?;
     assert!(writer.send("old lease").await.is_err());
     observer.resize(81, 23).await?;
-    assert_eq!(writer.observe().await?.session.rows, 23);
+    let refresh = writer.observe().await?;
+    assert_eq!(refresh.outcome, SyncOutcome::Delta);
+    assert_eq!(refresh.observation.session.rows, 23);
     observer.close().await?;
     assert!(observer.observe().await.is_err());
     writer.close().await
@@ -108,7 +110,7 @@ async fn dropping_a_local_writer_releases_only_its_attachment() -> Result<()> {
     second.resize(112, 30).await?;
     let mut viewer = Target::local(host, Access::READ_ONLY).attach(id).await?;
     assert!(viewer.claim().await.is_err());
-    assert_eq!(viewer.observe().await?.session.columns, 112);
+    assert_eq!(viewer.observe().await?.observation.session.columns, 112);
     second.close().await
 }
 

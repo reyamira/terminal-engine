@@ -178,7 +178,7 @@ registry-history = ["terminal-engine-remote/history-store"]
 registry-delivery = ["terminal-engine-remote/delivery-store"]
 registry-all = ["terminal-engine/render-gpu", "terminal-engine/vulkan-interop", "registry-directory", "registry-blobs", "registry-history", "registry-delivery"]
 ''')
-(consumer / 'src' / 'main.rs').write_text('''use terminal_engine::{Session, SessionOptions};
+(consumer / 'src' / 'main.rs').write_text('''use terminal_engine::{ReadFormat, ReadScope, Session, SessionOptions};
 use terminal_engine_operations::{Permissions, TerminalOperations};
 fn main() -> terminal_engine::Result<()> {
     // Compile app-facing calls without contacting a device or consuming private data.
@@ -214,7 +214,7 @@ fn main() -> terminal_engine::Result<()> {
     let hit = history.search("registry-ready").next().unwrap();
     assert_eq!(history.resolve(hit.reference), Some("registry-ready"));
     drop(history);
-    assert!(session.read("viewport", "plain")?.contains("registry-ready"));
+    assert!(session.read(ReadScope::Viewport, ReadFormat::Plain)?.contains("registry-ready"));
     Ok(())
 }
 
@@ -230,7 +230,7 @@ async fn device_api(
     let _: Vec<terminal_engine_remote::SessionId> = client.sessions(host).await?;
     let source = terminal_engine_remote::target::Target::device(client.clone(), host);
     let mut target = source.attach(session).await?;
-    let _observation = target.observation()?;
+    let _refresh = target.observe().await?;
     target.close().await?;
     client.sync(host, session, replica).await?;
     client.watch(host, session, replica).await?;

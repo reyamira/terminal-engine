@@ -178,6 +178,7 @@ Dropping it releases the lock immediately, including during a fork.
 - Import `NativeGpuRenderer` for native EGL. The portable renderer remains `wgpu_renderer::GpuRenderer`.
 - Check the remote synchronization outcome. On `SyncOutcome::Full`, recreate views from the replacement local session.
   The host identity can stay the same even though the local session changed.
+  `TargetClient::observe()` now returns `TargetObservation`. Read `outcome` before using `observation`.
 - Peers negotiate `remote_errors` separately from `engine_errors`. The local broker uses
   `terminal-engine/control/2/errors/3` for typed denial, busy, invalid input and persistence failures.
   Older peers can still return text. Never infer retry safety from that text or from an unknown error.

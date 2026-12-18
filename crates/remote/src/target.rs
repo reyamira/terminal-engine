@@ -50,6 +50,14 @@ pub struct TargetDiagnostics {
     pub uncertain_input: Option<Uuid>,
 }
 
+/// A fresh observation and the effect of the refresh on local views.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct TargetObservation {
+    pub outcome: SyncOutcome,
+    pub observation: terminal_engine::automation::Observation,
+}
+
 pub struct TargetClient {
     target: Target,
     uncertain_input: Option<Uuid>,
@@ -106,10 +114,14 @@ impl TargetClient {
         }
     }
 
-    /// Refresh first. The replica's local identity is not the host session ID.
-    pub async fn observe(&mut self) -> Result<terminal_engine::automation::Observation> {
-        self.sync().await?;
-        self.observation()
+    /// Refresh first. Rebind local views on [`SyncOutcome::Full`], even if the
+    /// host session ID has not changed. Use [`Self::observation`] to skip I/O.
+    pub async fn observe(&mut self) -> Result<TargetObservation> {
+        let outcome = self.sync().await?;
+        Ok(TargetObservation {
+            outcome,
+            observation: self.observation()?,
+        })
     }
 
     pub fn session_id(&self) -> SessionId {
@@ -497,3 +509,20 @@ impl TargetClient {
 
 #[cfg(all(test, feature = "device"))]
 mod device_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn observe_reports_full_refresh_before_returning_local_state() -> Result<()> {
+    let host = crate::Host::from_commands(&[vec!["/bin/cat".into()]], Default::default())?;
+    let target = Target::local(std::sync::Arc::new(host), crate::Access::ALL);
+    let id = target.sessions().await?[0];
+    let mut client = target.attach(id).await?;
+    // Lose the local baseline while retaining the verified host attachment.
+    client.replica = Replica::new();
+    let first = client.observe().await?;
+    assert_eq!(first.outcome, SyncOutcome::Full);
+    let next = client.observe().await?;
+    assert_eq!(next.outcome, SyncOutcome::Unchanged);
+    assert_eq!(first.observation.session.id, next.observation.session.id);
+    client.close().await
+}

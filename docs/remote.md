@@ -58,16 +58,22 @@ For one fixed session, choose a `terminal_engine_remote::target::Target`:
 ```rust,ignore
 let mut terminal = target.attach(session_id).await?;
 let initial = terminal.observation()?;
+let mut view = terminal.replica().session()?.view()?;
 terminal.claim().await?;
 let (id, status) = terminal.send("pwd\n").await?;
 terminal.resize(120, 40).await?;
-let current = terminal.observe().await?;
+let refresh = terminal.observe().await?;
+if refresh.outcome == terminal_engine_remote::SyncOutcome::Full {
+    view = terminal.replica().session()?.view()?;
+}
+let current = refresh.observation;
 terminal.close().await?;
 ```
 
 Use `target.sessions().await?` for discovery before attaching. Attachment
 loads a replica, not writer authority. `observation()` reads the local copy;
-`observe()` refreshes it first. Use `watch()` for the next change. For recovery
+`observe()` refreshes it first and returns `TargetObservation` with `outcome` and `observation`.
+Use `watch()` for the next change. For recovery
 across client crashes, save your own UUID before calling `input(id, bytes)`.
 `send` generates an ID and keeps the last unconfirmed ID in `diagnostics()`.
 Never infer command execution from an input acknowledgement.
@@ -81,12 +87,13 @@ Cancellable calls return `None` on cancellation, or `Some(outcome)` on success.
 `Synchronizer` includes the outcome in `SynchronizationState::Synchronized(outcome)`.
 Foreign clients receive `RemoteObservation.outcome` with the same three cases.
 
-For the published version:
+Use these pins once this candidate is published. Until then, use matching path dependencies
+for `../terminal-engine` and `../terminal-engine/crates/remote`. RC.1 lacks these outcomes.
 
 ```toml
 [dependencies]
-terminal-engine = "=1.0.0-rc.1"
-terminal-engine-remote = "=1.0.0-rc.1"
+terminal-engine = "=1.0.0-rc.2"
+terminal-engine-remote = "=1.0.0-rc.2"
 ```
 
 Direct PTY connections need no optional remote features.

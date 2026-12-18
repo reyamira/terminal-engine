@@ -5,7 +5,7 @@ default-members = ["."]
 
 [package]
 name = "terminal-engine"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -50,7 +50,7 @@ tiny-skia = { version = "0.12", optional = true }
 qwertty-term-sprite = { version = "0.4", optional = true }
 unicode-segmentation = { version = "1.12", optional = true }
 # This derivative preserves the shader fix in downstream registry builds.
-glyphon = { package = "terminal-engine-glyphon", path = "crates/vendor/glyphon", version = "=1.0.0-rc.1", optional = true }
+glyphon = { package = "terminal-engine-glyphon", path = "crates/vendor/glyphon", version = "=1.0.0-rc.2", optional = true }
 wgpu = { version = "31.0.1", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
 similar = { version = "3.3", optional = true }
@@ -60,7 +60,7 @@ flate2 = { version = "1", optional = true }
 linkify = { version = "0.12", optional = true }
 regex = { version = "1", optional = true }
 sha2 = { version = "0.11.3", optional = true }
-libghostty-vt = { package = "terminal-engine-vt", path = "crates/native/libghostty-vt", version = "=1.0.0-rc.1", optional = true, default-features = false, features = ["kitty-graphics", "osc-context"] }
+libghostty-vt = { package = "terminal-engine-vt", path = "crates/native/libghostty-vt", version = "=1.0.0-rc.2", optional = true, default-features = false, features = ["kitty-graphics", "osc-context"] }
 redb = { version = "5.0.1", optional = true }
 nix = { version = "0.32", optional = true, features = ["term", "process", "signal", "event", "fs", "poll", "user"] }
 rustix = { version = "1.1.6", optional = true, features = ["process", "termios"] }
@@ -82,7 +82,7 @@ rustix = { version = "1.1.6", features = ["time"] }
 khronos-egl = { version = "6", features = ["dynamic"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-render-interop = { package = "terminal-engine-render-interop", path = "crates/native/render-interop", version = "=1.0.0-rc.1", optional = true }
+render-interop = { package = "terminal-engine-render-interop", path = "crates/native/render-interop", version = "=1.0.0-rc.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = { version = "0.15", optional = true }
