@@ -152,14 +152,77 @@ Use `wait_exit(timeout_ms).result()` for process exit and drained output.
 Keep the final observation before calling `shutdown()`.
 For a distributable wheel, follow the [distribution guide](distribution.md#python-wheels).
 
+## Local host policies
+
+`SpawnOptions` accepts independent `terminal`, `retention`, and `owner` records.
+Each omitted record keeps the current defaults.
+`pending_operation_limit` sets one shared bound for waits and interactions.
+The default is one; zero is invalid.
+Mailbox capacity and requests per turn must also be positive.
+An owner time budget of zero still permits one request per turn.
+
+For example:
+
+```python
+options = te.SpawnOptions(
+    program="/bin/cat", arguments=[], columns=80, rows=24,
+    working_directory=None, environment={}, inherit_environment=True,
+    terminal=te.TerminalSettings(
+        semantic_capture=te.SemanticCapture.DISABLED,
+        reply_policy=te.ReplyPolicy.HOST_MANAGED,
+        title_report_enabled=False,
+        clipboard_write_max_bytes=1024 * 1024,
+        image_storage_limit=16 * 1024 * 1024,
+    ),
+    retention=te.RetentionSettings(command_capacity=64, timeline_capacity=8192),
+    owner=te.OwnerSettings(mailbox_capacity=128, requests_per_turn=32),
+    pending_operation_limit=4,
+)
+session = te.Session.spawn_with_options(options, None)
+try:
+    effective = session.effective_configuration()
+    print(effective.pending_operation_limit)
+finally:
+    session.shutdown()
+```
+
+`effective_configuration()` reports applied terminal settings, current retention capacities, owner scheduling, and pending-operation admission.
+It does not report terminal content.
+Timeline capacity changes also appear in this report.
+
+`TerminalSettings` defaults to metadata capture, native replies, enabled title reports, and denied clipboard access.
+The default clipboard write transaction limit is 64 MiB.
+A larger limit does not grant clipboard access.
+Full semantic capture requires both `semantic_capture=te.SemanticCapture.FULL` and `full_capture_consent=True`.
+Full capture can retain sensitive command and error payloads.
+
+`image_storage_limit` limits decoded image bytes per screen; zero disables images.
+Its default, `None`, preserves the native default budget.
+The effective report contains the applied native image budget.
+Image file, temporary-file, and shared-memory access remain denied unless the host enables their separate `image_*_access` fields.
+A larger image budget does not enable these grants.
+
+With `te.ReplyPolicy.HOST_MANAGED`, the host handles terminal requests from output and submits replies with `submit_host_reply(bytes)`.
+Native replies remain disabled.
+Other reply policies reject this method.
+Child requests never grant host permissions.
+
+Retention defaults are 256 commands, 256 prompts, 256 signals, and no timeline.
+Zero disables retained entries; active command evidence can temporarily exceed its capacity.
+Larger capacities do not enable full capture or restore discarded history.
+Owner defaults are 256 mailbox requests, 64 requests per turn, and a two-millisecond request budget.
+The time budget is checked between requests, not during a request.
+
 ## Waits, input, and errors
 
 `Session` embeds a local session through UniFFI.
 Its methods are blocking foreign calls, not Python coroutines.
 `wait`, `wait_text`, `wait_exit`, and `interact` return a `WaitOperation`.
 Call `result()` once to obtain an `Observation`.
-Only one wait or interaction can be pending per session.
-A second operation raises `te.BindingError.Busy`.
+By default, only one wait or interaction can be pending per session.
+At the configured `pending_operation_limit`, another operation raises `te.BindingError.Busy` before admitting its input.
+Pending operations have independent deadlines, cancellation, results, and input receipts.
+The host must coordinate concurrent input producers.
 
 Local failures raise `te.BindingError` variants.
 For example, `result()` raises `te.BindingError.TimedOut`, `Cancelled`, or `Closed`.

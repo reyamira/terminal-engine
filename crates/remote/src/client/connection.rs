@@ -14,12 +14,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::commands::{Exchange, response_result, transport_error};
 use super::{
-    Client, CommandEvidence, Inner, Lifecycle, Live, REQUEST_TIMEOUT, State, WriterEvidence,
-    deadline, disconnected,
+    Client, ClientConfig, CommandEvidence, Inner, Lifecycle, Live, State, WriterEvidence, deadline,
+    disconnected,
 };
 use crate::{Error, Network, Request, Response, Result, network};
 
-const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(100),
@@ -31,20 +30,45 @@ impl Client {
         Self::connect_candidates(network, vec![addr]).await
     }
 
+    pub async fn connect_with_config(
+        network: Network,
+        addr: EndpointAddr,
+        config: ClientConfig,
+    ) -> Result<Self> {
+        Self::connect_candidates_with_config(network, vec![addr], config).await
+    }
+
     /// Try at most eight explicit routes for one authenticated peer.
     /// Relay candidates must describe registrations the peer actually maintains.
     /// Failed dials never send application commands or transfer writer authority.
     pub async fn connect_candidates(network: Network, routes: Vec<EndpointAddr>) -> Result<Self> {
+        Self::connect_candidates_with_config(network, routes, ClientConfig::default()).await
+    }
+
+    pub async fn connect_candidates_with_config(
+        network: Network,
+        routes: Vec<EndpointAddr>,
+        config: ClientConfig,
+    ) -> Result<Self> {
+        config.validate()?;
         validate_routes(&routes)?;
-        let endpoint = deadline(network.bind(), REQUEST_TIMEOUT).await?;
-        Self::connect_inner(endpoint, routes, true).await
+        let endpoint = deadline(network.bind(), config.request_timeout).await?;
+        Self::connect_inner(endpoint, routes, true, config).await
     }
 
     /// Use a configured endpoint without taking ownership of its lifetime.
     /// The owner must close it after all shared clients and servers stop.
     /// Registered private lookup may resolve an address containing only an ID.
     pub async fn connect_on(endpoint: Endpoint, addr: EndpointAddr) -> Result<Self> {
-        Self::connect_inner(endpoint, vec![addr], false).await
+        Self::connect_on_with_config(endpoint, addr, ClientConfig::default()).await
+    }
+
+    pub async fn connect_on_with_config(
+        endpoint: Endpoint,
+        addr: EndpointAddr,
+        config: ClientConfig,
+    ) -> Result<Self> {
+        Self::connect_inner(endpoint, vec![addr], false, config).await
     }
 
     /// Try explicit alternatives on a shared device endpoint without owning it.
@@ -53,20 +77,32 @@ impl Client {
         endpoint: Endpoint,
         routes: Vec<EndpointAddr>,
     ) -> Result<Self> {
-        Self::connect_inner(endpoint, routes, false).await
+        Self::connect_on_candidates_with_config(endpoint, routes, ClientConfig::default()).await
+    }
+
+    #[cfg(feature = "device")]
+    pub async fn connect_on_candidates_with_config(
+        endpoint: Endpoint,
+        routes: Vec<EndpointAddr>,
+        config: ClientConfig,
+    ) -> Result<Self> {
+        Self::connect_inner(endpoint, routes, false, config).await
     }
 
     async fn connect_inner(
         endpoint: Endpoint,
         routes: Vec<EndpointAddr>,
         owns_endpoint: bool,
+        config: ClientConfig,
     ) -> Result<Self> {
+        config.validate()?;
         validate_routes(&routes)?;
         let addr = routes[0].clone();
         let (lifecycle, _) = watch::channel(Lifecycle::Disconnected);
         let client = Self {
             inner: Arc::new(Inner {
                 endpoint,
+                config,
                 owns_endpoint,
                 addr,
                 state: Mutex::new(State {
@@ -86,7 +122,7 @@ impl Client {
     }
 
     /// Replace the transport with bounded retry backoff and restore attachment.
-    /// Dial attempts share a ten-second budget after acquiring the command lock.
+    /// Dial attempts share the configured replacement budget after command admission.
     /// Writer authority and input are never restored or replayed.
     pub async fn reconnect(&self) -> Result<()> {
         self.reconnect_inner(true).await
@@ -143,7 +179,7 @@ impl Client {
                 for addr in &state.routes {
                     match deadline(
                         self.establish(addr.clone(), state.attachment.as_ref(), state.binding),
-                        DIAL_TIMEOUT,
+                        self.inner.config.dial_timeout,
                     )
                     .await
                     {
@@ -167,7 +203,7 @@ impl Client {
             }
             Err(error)
         };
-        self.until_closed(deadline(reconnect, REQUEST_TIMEOUT))
+        self.until_closed(deadline(reconnect, self.inner.config.reconnect_timeout))
             .await
     }
 
@@ -179,12 +215,20 @@ impl Client {
     ) -> Result<Live> {
         #[cfg(feature = "device")]
         let connection = if self.inner.owns_endpoint {
-            network::dial(&self.inner.endpoint, addr).await?
+            network::dial_with_timeout(&self.inner.endpoint, addr, self.inner.config.dial_timeout)
+                .await?
         } else {
-            network::dial_device(&self.inner.endpoint, addr).await?
+            network::dial_device_with_timeout(
+                &self.inner.endpoint,
+                addr,
+                self.inner.config.dial_timeout,
+            )
+            .await?
         };
         #[cfg(not(feature = "device"))]
-        let connection = network::dial(&self.inner.endpoint, addr).await?;
+        let connection =
+            network::dial_with_timeout(&self.inner.endpoint, addr, self.inner.config.dial_timeout)
+                .await?;
         // Keep the guard alive through error classification. Its local close
         // replaces the peer's authenticated QUIC close reason in Noq.
         let mut exchange = Exchange::new(&connection);

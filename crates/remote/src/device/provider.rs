@@ -86,9 +86,15 @@ impl Runtime {
 pub struct Publication {
     conn: Connection,
     stopped: CancellationToken,
+    config: crate::ServerConfig,
 }
 
 impl Publication {
+    /// Effective local publisher stream and reply policy.
+    pub fn config(&self) -> &crate::ServerConfig {
+        &self.config
+    }
+
     /// Wait until registration ended and the host processed its disconnects.
     pub async fn stopped(&self) {
         self.stopped.cancelled().await;
@@ -145,6 +151,19 @@ impl DeviceClient {
     /// host, keep pumping the application owner during registration and shutdown.
     /// Only trust the configured device: it authenticates peers and enforces grants.
     pub async fn publish(&self, host: Arc<Host>, sessions: Vec<SessionId>) -> Result<Publication> {
+        self.publish_with_config(host, sessions, crate::ServerConfig::default())
+            .await
+    }
+
+    /// Publish with owner-selected local stream capacity and deadlines.
+    /// This does not change the device daemon's separate admission policy.
+    pub async fn publish_with_config(
+        &self,
+        host: Arc<Host>,
+        sessions: Vec<SessionId>,
+        config: crate::ServerConfig,
+    ) -> Result<Publication> {
+        config.validate()?;
         if sessions.is_empty() || sessions.len() > MAX_SESSIONS {
             return Err(Error::Invalid("select 1 to 256 sessions".into()));
         }
@@ -157,11 +176,12 @@ impl DeviceClient {
         let publication = Publication {
             conn: conn.clone(),
             stopped: CancellationToken::new(),
+            config,
         };
         let guard = publication.stopped.clone().drop_guard();
         tokio::spawn(async move {
             let _guard = guard;
-            serve(conn, host, sessions, membership).await;
+            serve(conn, host, sessions, membership, config).await;
         });
         Ok(publication)
     }
@@ -172,6 +192,7 @@ async fn serve(
     host: Arc<Host>,
     sessions: Vec<SessionId>,
     mut membership: watch::Receiver<()>,
+    config: crate::ServerConfig,
 ) {
     let stop = CancellationToken::new();
     let mut streams = FuturesUnordered::new();
@@ -181,7 +202,7 @@ async fn serve(
             _ = conn.closed() => break,
             _ = membership.changed() => break,
             Some(_) = streams.next(), if !streams.is_empty() => {},
-            stream = network::accept_stream(&conn), if streams.len() < server::MAX_PROVIDER_STREAMS => {
+            stream = network::accept_stream(&conn), if streams.len() < config.provider_streams() => {
                 let Ok(wire) = stream else { break };
                 streams.push(handle(
                     wire,
@@ -191,6 +212,7 @@ async fn serve(
                     conn.remote_id(),
                     super::rpc::engine_errors(&conn),
                     super::rpc::remote_errors(&conn),
+                    config,
                 ));
             }
         }
@@ -208,10 +230,14 @@ async fn handle(
     device: EndpointId,
     engine_errors: bool,
     remote_errors: bool,
+    config: crate::ServerConfig,
 ) -> Result<()> {
-    let opening = timeout(DEADLINE, network::receive::<Open>(&mut wire))
-        .await
-        .map_err(|_| Error::Busy)??;
+    let opening = timeout(
+        config.handshake_timeout,
+        network::receive::<Open>(&mut wire),
+    )
+    .await
+    .map_err(|_| Error::Busy)??;
     let expires = match &opening {
         Open::AttachControlled { expires, .. } => *expires,
         _ => None,
@@ -224,7 +250,14 @@ async fn handle(
                 _ = network::receive::<()>(&mut wire) => return Ok(()),
                 result = host.call(attachment, device, Access::READ_ONLY, Request::CollaborationWatch { since }) => result,
             };
-            server::reply(&mut wire, result, engine_errors, remote_errors).await
+            server::reply(
+                &mut wire,
+                result,
+                engine_errors,
+                remote_errors,
+                config.reply_timeout,
+            )
+            .await
         }
         Open::SemanticWatch { attachment, since } => {
             let result = tokio::select! {
@@ -238,7 +271,14 @@ async fn handle(
                     Request::SemanticWatch { since },
                 ) => result,
             };
-            server::reply(&mut wire, result, engine_errors, remote_errors).await
+            server::reply(
+                &mut wire,
+                result,
+                engine_errors,
+                remote_errors,
+                config.reply_timeout,
+            )
+            .await
         }
         Open::Watch {
             attachment,
@@ -256,7 +296,14 @@ async fn handle(
                 _ = network::receive::<()>(&mut wire) => return Ok(()),
                 result = host.call(attachment, device, Access::READ_ONLY, request) => result,
             };
-            server::reply(&mut wire, result, engine_errors, remote_errors).await
+            server::reply(
+                &mut wire,
+                result,
+                engine_errors,
+                remote_errors,
+                config.reply_timeout,
+            )
+            .await
         }
         Open::Attach {
             session,
@@ -304,6 +351,7 @@ async fn handle(
                         host.call(id, peer, access, request).await,
                         engine_errors,
                         remote_errors,
+                        config.reply_timeout,
                     )
                     .await?;
                 }

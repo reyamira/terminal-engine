@@ -35,7 +35,7 @@ use std::{
 use terminal_engine::{
     InputReceipt, Scheduler, SchedulerWake, SessionOptions,
     attachment::{Attachment, AttachmentRegistry, WriterLease},
-    automation::owner::{Handler, Owner, StartError},
+    automation::owner::{Handler, Owner, OwnerConfig, StartError},
     persistence, stream,
 };
 use tokio::sync::{oneshot, watch};
@@ -52,6 +52,38 @@ pub struct Launch {
     pub history: Option<terminal_engine::document::Options>,
 }
 
+/// Local service settings. Recording and history are independent opt-ins.
+#[non_exhaustive]
+pub struct HostConfig {
+    pub owner: OwnerConfig,
+    pub recording: bool,
+    pub recording_limits: terminal_engine::recording::RetentionLimits,
+    /// Per-command budget, in addition to each launch's document limits.
+    pub history_output_bytes: usize,
+    #[cfg(feature = "history-store")]
+    pub archive: Option<terminal_engine::document::Archive>,
+    #[cfg(feature = "delivery-store")]
+    pub delivery_store: Option<crate::delivery::Store>,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            owner: OwnerConfig::default(),
+            recording: false,
+            recording_limits: terminal_engine::recording::RetentionLimits::new(
+                16384,
+                8 * 1024 * 1024,
+            ),
+            history_output_bytes: 1024 * 1024,
+            #[cfg(feature = "history-store")]
+            archive: None,
+            #[cfg(feature = "delivery-store")]
+            delivery_store: None,
+        }
+    }
+}
+
 /// Owns processes independently of their remote attachments.
 pub struct Host {
     owner: Mailbox,
@@ -64,6 +96,7 @@ pub struct Host {
 enum Mailbox {
     Standalone(Owner<Call>),
     Embedded {
+        config: OwnerConfig,
         sender: mpsc::SyncSender<Call>,
         wake: OwnerWake,
         cancellation: CancellationToken,
@@ -140,40 +173,36 @@ struct HostOwner<S = Scheduler> {
 }
 
 impl Host {
+    /// Local mailbox admission and dispatch budgets, never peer-selected.
+    pub fn owner_config(&self) -> OwnerConfig {
+        match &self.owner {
+            Mailbox::Standalone(owner) => owner.config(),
+            Mailbox::Embedded { config, .. } => *config,
+        }
+    }
+
     pub fn new(launches: Vec<Launch>) -> Result<Self> {
-        Self::new_inner(
-            launches,
-            false,
-            0,
-            terminal_engine::Session::start_document,
-            #[cfg(feature = "delivery-store")]
-            None,
-        )
+        Self::with_config(launches, HostConfig::default())
     }
 
     /// Opt in to bounded semantic evidence before launched processes produce output.
     /// Reports can contain sensitive child metadata. This never grants peer history access.
-    pub fn with_semantic_history(launches: Vec<Launch>, capacity: usize) -> Result<Self> {
-        Self::new_inner(
-            launches,
-            false,
-            capacity,
-            terminal_engine::Session::start_document,
-            #[cfg(feature = "delivery-store")]
-            None,
-        )
+    pub fn with_semantic_history(mut launches: Vec<Launch>, capacity: usize) -> Result<Self> {
+        for launch in &mut launches {
+            launch.options.intelligence_retention.timeline_capacity = capacity;
+        }
+        Self::new(launches)
     }
 
     /// Opt in to bounded output recordings for all launched sessions.
     /// Output can contain echoed secrets. This never captures raw input.
     pub fn with_recording(launches: Vec<Launch>) -> Result<Self> {
-        Self::new_inner(
+        Self::with_config(
             launches,
-            true,
-            0,
-            terminal_engine::Session::start_document,
-            #[cfg(feature = "delivery-store")]
-            None,
+            HostConfig {
+                recording: true,
+                ..Default::default()
+            },
         )
     }
 
@@ -186,13 +215,13 @@ impl Host {
         recording: bool,
         archive: terminal_engine::document::Archive,
     ) -> Result<Self> {
-        Self::new_inner(
+        Self::with_config(
             launches,
-            recording,
-            0,
-            move |session, options| session.start_archived_document(options, &archive),
-            #[cfg(feature = "delivery-store")]
-            None,
+            HostConfig {
+                recording,
+                archive: Some(archive),
+                ..Default::default()
+            },
         )
     }
 
@@ -204,12 +233,13 @@ impl Host {
         recording: bool,
         store: crate::delivery::Store,
     ) -> Result<Self> {
-        Self::new_inner(
+        Self::with_config(
             launches,
-            recording,
-            0,
-            terminal_engine::Session::start_document,
-            Some(store),
+            HostConfig {
+                recording,
+                delivery_store: Some(store),
+                ..Default::default()
+            },
         )
     }
 
@@ -221,12 +251,14 @@ impl Host {
         archive: terminal_engine::document::Archive,
         store: crate::delivery::Store,
     ) -> Result<Self> {
-        Self::new_inner(
+        Self::with_config(
             launches,
-            recording,
-            0,
-            move |session, options| session.start_archived_document(options, &archive),
-            Some(store),
+            HostConfig {
+                recording,
+                archive: Some(archive),
+                delivery_store: Some(store),
+                ..Default::default()
+            },
         )
     }
 
@@ -236,25 +268,21 @@ impl Host {
         self.delivery_store.as_ref()
     }
 
-    fn new_inner(
-        launches: Vec<Launch>,
-        recording: bool,
-        semantic_capacity: usize,
-        start_history: impl Fn(
-            &mut terminal_engine::Session,
-            terminal_engine::document::Options,
-        ) -> terminal_engine::Result<()>
-        + Send
-        + 'static,
-        #[cfg(feature = "delivery-store")] delivery_store: Option<crate::delivery::Store>,
-    ) -> Result<Self> {
+    /// Start a scheduler with explicit local admission and capture budgets.
+    pub fn with_config(launches: Vec<Launch>, config: HostConfig) -> Result<Self> {
+        // A page must fit at least one entry after worst-case JSON string escaping.
+        if config.history_output_bytes > (MAX_HISTORY_BYTES - 256) / 6 {
+            return Err(invalid("command output cannot fit in a history page"));
+        }
+        #[cfg(feature = "delivery-store")]
+        let delivery_store = config.delivery_store;
         let controls = Arc::new(Mutex::new(Vec::new()));
         let (membership, _) = watch::channel(());
         let owner_membership = membership.clone();
         let owner_controls = controls.clone();
         #[cfg(feature = "delivery-store")]
         let owner_store = delivery_store.clone();
-        let owner = Owner::spawn("terminal-remote-host", move || {
+        let owner = Owner::spawn_with_config("terminal-remote-host", config.owner, move || {
             let mut host =
                 HostOwner::new(Scheduler::default(), owner_controls, owner_membership, None);
             #[cfg(feature = "delivery-store")]
@@ -270,18 +298,22 @@ impl Host {
                 let sink = journal.clone();
                 host.scheduler
                     .with_session(id, |session| -> terminal_engine::Result<()> {
-                        session.set_semantic_timeline_capacity(semantic_capacity);
                         if let Some(mut options) = launch.history {
-                            options.max_output_bytes = options.max_output_bytes.min(1024 * 1024);
-                            start_history(session, options)?;
+                            options.max_output_bytes =
+                                options.max_output_bytes.min(config.history_output_bytes);
+                            #[cfg(feature = "history-store")]
+                            if let Some(archive) = &config.archive {
+                                session.start_archived_document(options, archive)?;
+                            } else {
+                                session.start_document(options)?;
+                            }
+                            #[cfg(not(feature = "history-store"))]
+                            session.start_document(options)?;
                         }
-                        if recording {
+                        if config.recording {
                             session.start_recording_with_limits(
                                 terminal_engine::recording::Options::default(),
-                                terminal_engine::recording::RetentionLimits::new(
-                                    16384,
-                                    8 * 1024 * 1024,
-                                ),
+                                config.recording_limits,
                             )?;
                         }
                         session.start_stream(

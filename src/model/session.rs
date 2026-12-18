@@ -154,16 +154,68 @@ pub enum ReplyPolicy {
     Disabled,
 }
 
+/// Default decoded byte budget for one OSC 5522 clipboard write transaction.
+pub const DEFAULT_CLIPBOARD_WRITE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Application clipboard grants, independent of explicit user copy and paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct ClipboardPolicy {
+    pub read: bool,
+    pub write: bool,
+    /// Bounds decoded OSC 5522 writes, not OSC 52 or provider read results.
+    pub write_max_bytes: usize,
+}
+
+impl Default for ClipboardPolicy {
+    fn default() -> Self {
+        Self {
+            read: false,
+            write: false,
+            write_max_bytes: DEFAULT_CLIPBOARD_WRITE_MAX_BYTES,
+        }
+    }
+}
+
+/// Independent host grants and parser resource policy.
+/// Full semantic capture requires the host's explicit capture consent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalPolicy {
+    pub semantic_capture: SemanticCapture,
+    pub reply_policy: ReplyPolicy,
+    /// Allow CSI 21 t title replies. Titles can contain child-controlled input.
+    pub title_report_enabled: bool,
+    pub clipboard: ClipboardPolicy,
+    pub images: ImagePolicy,
+}
+
+impl Default for TerminalPolicy {
+    fn default() -> Self {
+        Self {
+            semantic_capture: SemanticCapture::default(),
+            reply_policy: ReplyPolicy::default(),
+            title_report_enabled: true,
+            clipboard: ClipboardPolicy::default(),
+            images: ImagePolicy::default(),
+        }
+    }
+}
+
 /// Application grants for Kitty images. Host resources are denied by default.
 ///
 /// Apply this builder with [`SessionOptions::with_image_policy`]. The session
 /// stores only the existing image options, not a second policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct ImagePolicy {
-    storage_limit: Option<u64>,
-    file_access: bool,
-    temp_file_access: bool,
-    shared_memory_access: bool,
+    pub storage_limit: Option<u64>,
+    pub file_access: bool,
+    pub temp_file_access: bool,
+    pub shared_memory_access: bool,
 }
 
 impl ImagePolicy {
@@ -239,6 +291,15 @@ pub struct SessionOptions {
     pub semantic_capture: SemanticCapture,
     #[serde(default)]
     pub reply_policy: ReplyPolicy,
+    /// Allow child title queries. This preserves the engine's existing default.
+    #[serde(default = "enabled")]
+    pub title_report_enabled: bool,
+    /// Maximum decoded bytes in one OSC 5522 clipboard write transaction.
+    /// Zero permits no data; usize::MAX removes the byte bound, not permission checks.
+    #[serde(default = "default_clipboard_write_max_bytes")]
+    pub clipboard_write_max_bytes: usize,
+    #[serde(default)]
+    pub intelligence_retention: crate::IntelligenceRetention,
     pub columns: u32,
     pub rows: u32,
     pub cell_width: u32,
@@ -271,6 +332,38 @@ pub struct SessionOptions {
 }
 
 impl SessionOptions {
+    /// Apply parser policy without changing geometry or retention.
+    #[must_use]
+    pub fn with_terminal_policy(mut self, policy: TerminalPolicy) -> Self {
+        self.semantic_capture = policy.semantic_capture;
+        self.reply_policy = policy.reply_policy;
+        self.title_report_enabled = policy.title_report_enabled;
+        self.clipboard_read = policy.clipboard.read;
+        self.clipboard_write = policy.clipboard.write;
+        self.clipboard_write_max_bytes = policy.clipboard.write_max_bytes;
+        self.with_image_policy(policy.images)
+    }
+
+    /// Configured policy. A session report includes native limits and grants.
+    pub fn terminal_policy(&self) -> TerminalPolicy {
+        TerminalPolicy {
+            semantic_capture: self.semantic_capture,
+            reply_policy: self.reply_policy,
+            title_report_enabled: self.title_report_enabled,
+            clipboard: ClipboardPolicy {
+                read: self.clipboard_read,
+                write: self.clipboard_write,
+                write_max_bytes: self.clipboard_write_max_bytes,
+            },
+            images: ImagePolicy {
+                storage_limit: Some(self.image_storage_limit),
+                file_access: self.image_file_access,
+                temp_file_access: self.image_temp_file_access,
+                shared_memory_access: self.image_shared_memory_access,
+            },
+        }
+    }
+
     /// Start with finite retention limits and otherwise unchanged defaults.
     ///
     /// Scrollback uses an 8 MiB byte budget and approximately 10,000 lines.
@@ -380,6 +473,9 @@ impl Default for SessionOptions {
             identity: TerminalIdentity::default(),
             semantic_capture: SemanticCapture::default(),
             reply_policy: ReplyPolicy::default(),
+            title_report_enabled: true,
+            clipboard_write_max_bytes: DEFAULT_CLIPBOARD_WRITE_MAX_BYTES,
+            intelligence_retention: crate::IntelligenceRetention::default(),
             columns: 80,
             rows: 24,
             cell_width: 10,
@@ -399,6 +495,10 @@ impl Default for SessionOptions {
 
 fn enabled() -> bool {
     true
+}
+
+fn default_clipboard_write_max_bytes() -> usize {
+    DEFAULT_CLIPBOARD_WRITE_MAX_BYTES
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -448,6 +548,44 @@ pub struct EventBatch {
 #[cfg(test)]
 mod tests {
     use super::validate_size;
+
+    #[test]
+    fn terminal_policy_round_trip_keeps_grants_separate_from_limits() {
+        use super::*;
+        let policy: TerminalPolicy = serde_json::from_value(serde_json::json!({
+            "semantic_capture": "disabled",
+            "reply_policy": "host_managed",
+            "title_report_enabled": false,
+            "clipboard": {"write_max_bytes": 0},
+            "images": {"storage_limit": 8192}
+        }))
+        .unwrap();
+        let options = SessionOptions::default().with_terminal_policy(policy);
+        let reported = options.terminal_policy();
+        assert_eq!(reported, policy);
+        assert!(!reported.clipboard.read);
+        assert!(!reported.clipboard.write);
+        assert!(!reported.images.file_access);
+        assert!(!reported.images.temp_file_access);
+        assert!(!reported.images.shared_memory_access);
+        assert_eq!(
+            serde_json::from_value::<TerminalPolicy>(serde_json::to_value(reported).unwrap())
+                .unwrap(),
+            reported
+        );
+        assert!(
+            serde_json::from_value::<TerminalPolicy>(serde_json::json!({
+                "clipboard": {"wrtie": true}
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<TerminalPolicy>(serde_json::json!({
+                "images": {"file_acess": true}
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn size_validation_preserves_native_and_transport_bounds() {

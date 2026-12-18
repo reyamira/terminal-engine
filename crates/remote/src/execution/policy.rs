@@ -1,25 +1,34 @@
 use super::*;
 use std::path::{Component, Path};
 
-pub(super) const MAX_PRINCIPALS: usize = 256;
-pub(super) const MAX_WAIT: Duration = Duration::from_secs(30);
-
 impl Policy {
     pub(super) fn validate(&mut self) -> Result<()> {
         let l = &self.limits;
-        if !(1..=32).contains(&l.workers)
-            || !(1..=1024).contains(&l.queue)
-            || !(1..=1024).contains(&l.history)
-            || !(1..=64).contains(&l.connections)
-            || !(1..=32).contains(&l.streams_per_connection)
-            || !(1..=1024 * 1024).contains(&l.output_bytes)
+        let payload_bytes = l
+            .output_bytes
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(l.artifact_bytes));
+        if l.workers == 0
+            || l.queue == 0
+            || l.history == 0
+            || !(1..=MAX_HISTORY_PAGE).contains(&l.history_page)
+            || l.connections == 0
+            || l.streams_per_connection == 0
+            || l.principals == 0
+            || !(1..=MAX_OUTPUT_BYTES).contains(&l.output_bytes)
             || l.artifact_bytes as u64 > MAX_ARTIFACT_SIZE
-            || l.history_bytes < 2 * l.output_bytes + l.artifact_bytes
-            || l.history_bytes > 256 * 1024 * 1024
+            || payload_bytes.is_none_or(|bytes| {
+                l.history_bytes < bytes || l.history_bytes.checked_add(bytes).is_none()
+            })
+            || l.workers
+                .checked_add(l.queue)
+                .and_then(|n| n.checked_add(l.history))
+                .is_none()
             || self.operations.len() > 128
         {
             return Err(invalid("invalid execution resource ceilings"));
         }
+        self.transport.validate()?;
         let parameter_bytes: usize = self
             .operations
             .values()
@@ -43,7 +52,10 @@ impl Policy {
                 || !op.program.is_absolute()
                 || !op.directory.is_absolute()
                 || op.timeout.is_zero()
-                || op.timeout > Duration::from_secs(3600)
+                || op.timeout.as_millis() > u64::MAX as u128
+                || tokio::time::Instant::now()
+                    .checked_add(op.timeout)
+                    .is_none()
                 || op.arguments.len() > 64
                 || op.parameters.len() > 32
                 || op.environment.len() > 64
@@ -88,6 +100,26 @@ impl Policy {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+impl TransportConfig {
+    pub(super) fn validate(&self) -> Result<()> {
+        let now = tokio::time::Instant::now();
+        let wait_exchange = self.wait_timeout.checked_add(self.exchange_timeout);
+        if [
+            self.handshake_timeout,
+            self.exchange_timeout,
+            self.wait_timeout,
+        ]
+        .iter()
+        .any(|timeout| timeout.is_zero() || now.checked_add(*timeout).is_none())
+            || self.wait_timeout.as_millis() > u64::MAX as u128
+            || wait_exchange.is_none_or(|timeout| now.checked_add(timeout).is_none())
+        {
+            return Err(invalid("invalid execution transport deadlines"));
         }
         Ok(())
     }

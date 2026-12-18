@@ -7,9 +7,6 @@ use iroh::{
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-const HANDSHAKE: Duration = Duration::from_secs(10);
-const EXCHANGE: Duration = Duration::from_secs(5);
-
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -90,16 +87,26 @@ impl Fault {
 #[derive(Clone)]
 pub struct Client {
     connection: Connection,
+    config: TransportConfig,
 }
 
 impl Client {
     /// The endpoint must come from explicit `Network::bind_execution` opt-in.
     /// Address identities are verified by Iroh's authenticated handshake.
     pub async fn connect(endpoint: &Endpoint, address: EndpointAddr) -> Result<Self> {
+        Self::connect_with_config(endpoint, address, TransportConfig::default()).await
+    }
+
+    pub async fn connect_with_config(
+        endpoint: &Endpoint,
+        address: EndpointAddr,
+        config: TransportConfig,
+    ) -> Result<Self> {
+        config.validate()?;
         if address.is_empty() {
             return Err(invalid("execution requires an explicit peer address"));
         }
-        let connection = tokio::time::timeout(HANDSHAKE, async {
+        let connection = tokio::time::timeout(config.handshake_timeout, async {
             let connecting = endpoint
                 .connect_with_opts(address, ALPN, ConnectOptions::new())
                 .await
@@ -108,7 +115,11 @@ impl Client {
         })
         .await
         .map_err(|_| disconnected("execution handshake deadline"))??;
-        Ok(Self { connection })
+        Ok(Self { connection, config })
+    }
+
+    pub fn transport_config(&self) -> &TransportConfig {
+        &self.config
     }
 
     pub fn peer(&self) -> EndpointId {
@@ -135,7 +146,10 @@ impl Client {
 
     pub async fn submit(&self, command: Command) -> Result<Task> {
         let id = command.id;
-        match self.call(Request::Submit(command), EXCHANGE).await {
+        match self
+            .call(Request::Submit(command), self.config.exchange_timeout)
+            .await
+        {
             Ok(Reply::Task(task)) => Ok(task),
             Ok(_) => Err(invalid("unexpected execution reply")),
             Err(Error::Disconnected(message)) => Err(Error::Uncertain(format!(
@@ -145,26 +159,35 @@ impl Client {
         }
     }
     pub async fn status(&self, id: Uuid) -> Result<Task> {
-        match self.call(Request::Status { id }, EXCHANGE).await? {
+        match self
+            .call(Request::Status { id }, self.config.exchange_timeout)
+            .await?
+        {
             Reply::Task(task) => Ok(task),
             _ => Err(invalid("unexpected execution reply")),
         }
     }
     pub async fn result(&self, id: Uuid) -> Result<Option<TaskResult>> {
-        match self.call(Request::Result { id }, EXCHANGE).await? {
+        match self
+            .call(Request::Result { id }, self.config.exchange_timeout)
+            .await?
+        {
             Reply::Result(result) => Ok(result),
             _ => Err(invalid("unexpected execution reply")),
         }
     }
     pub async fn cancel(&self, id: Uuid) -> Result<Task> {
-        match self.call(Request::Cancel { id }, EXCHANGE).await? {
+        match self
+            .call(Request::Cancel { id }, self.config.exchange_timeout)
+            .await?
+        {
             Reply::Task(task) => Ok(task),
             _ => Err(invalid("unexpected execution reply")),
         }
     }
     pub async fn wait(&self, id: Uuid, timeout: Duration) -> Result<Task> {
-        if timeout > policy::MAX_WAIT {
-            return Err(invalid("execution wait exceeds 30 seconds"));
+        if timeout > self.config.wait_timeout {
+            return Err(invalid("execution wait exceeds the client deadline"));
         }
         match self
             .call(
@@ -172,7 +195,9 @@ impl Client {
                     id,
                     timeout_ms: timeout.as_millis() as u64,
                 },
-                timeout + EXCHANGE,
+                timeout
+                    .checked_add(self.config.exchange_timeout)
+                    .ok_or_else(|| invalid("execution wait deadline cannot be represented"))?,
             )
             .await?
         {
@@ -187,7 +212,7 @@ impl Client {
                     before_sequence,
                     limit,
                 },
-                EXCHANGE,
+                self.config.exchange_timeout,
             )
             .await?
         {
@@ -208,7 +233,7 @@ impl Client {
                     name: name.into(),
                     offset,
                 },
-                EXCHANGE,
+                self.config.exchange_timeout,
             )
             .await?
         {
@@ -229,7 +254,7 @@ impl Client {
                     id,
                     name: name.clone(),
                 },
-                EXCHANGE,
+                self.config.exchange_timeout,
             )
             .await?
         {
@@ -244,13 +269,19 @@ impl Client {
         }
     }
     pub async fn environment(&self) -> Result<Environment> {
-        match self.call(Request::Environment, EXCHANGE).await? {
+        match self
+            .call(Request::Environment, self.config.exchange_timeout)
+            .await?
+        {
             Reply::Environment(environment) => Ok(environment),
             _ => Err(invalid("unexpected execution reply")),
         }
     }
     pub async fn last_sequence(&self) -> Result<u64> {
-        match self.call(Request::LastSequence, EXCHANGE).await? {
+        match self
+            .call(Request::LastSequence, self.config.exchange_timeout)
+            .await?
+        {
             Reply::LastSequence(sequence) => Ok(sequence),
             _ => Err(invalid("unexpected execution reply")),
         }
@@ -302,7 +333,7 @@ impl Service {
                         let connected = tokio::select! {
                             _ = stop.cancelled() => return,
                             _ = service.shared.stop.cancelled() => return,
-                            connected = tokio::time::timeout(HANDSHAKE, incoming) => connected,
+                            connected = tokio::time::timeout(service.shared.policy.transport.handshake_timeout, incoming) => connected,
                         };
                         let Ok(Ok(connection)) = connected else { return; };
                         let connection = Connected(connection);
@@ -359,7 +390,8 @@ impl Service {
                     #[cfg(test)]
                     let waits = waits.clone();
                     requests.spawn(async move {
-                        let request = tokio::time::timeout(EXCHANGE, network::receive::<Request>(&mut wire)).await;
+                        let exchange = service.shared.policy.transport.exchange_timeout;
+                        let request = tokio::time::timeout(exchange, network::receive::<Request>(&mut wire)).await;
                         let Ok(Ok(request)) = request else { return; };
                         #[cfg(test)]
                         if let Request::Wait { id, .. } = &request {
@@ -379,7 +411,7 @@ impl Service {
                             Ok(reply) => reply,
                             Err(error) => Reply::Error(Fault::from_error(error)),
                         };
-                        let _ = tokio::time::timeout(EXCHANGE, network::send(&mut wire, &reply)).await;
+                        let _ = tokio::time::timeout(exchange, network::send(&mut wire, &reply)).await;
                     });
                 }
             }

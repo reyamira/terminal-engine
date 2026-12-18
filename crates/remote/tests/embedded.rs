@@ -124,6 +124,36 @@ fn preserve_application_capture(
 }
 
 #[test]
+fn embedded_limits_reject_overload_and_resume_one_call_per_turn() {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    use terminal_engine::automation::owner::OwnerConfig;
+    let mut scheduler = Scheduler::default();
+    let id = scheduler.insert(source().0).unwrap();
+    let mut config = OwnerConfig::default();
+    config.mailbox_capacity = 2.try_into().unwrap();
+    config.requests_per_turn = 1.try_into().unwrap();
+    let (host, mut embedded) = Host::embedded_with_config(&scheduler, config);
+    embedded.share(&mut scheduler, id).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut first = pin!(host.writer(id));
+    let mut second = pin!(host.writer(id));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        pin!(host.writer(id)).poll(&mut cx),
+        Poll::Ready(Err(terminal_engine_remote::Error::Busy))
+    ));
+    embedded.pump(&mut scheduler).unwrap();
+    assert!(matches!(first.poll(&mut cx), Poll::Ready(Ok(None))));
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    embedded.pump(&mut scheduler).unwrap();
+    assert!(matches!(second.poll(&mut cx), Poll::Ready(Ok(None))));
+}
+
+#[test]
 fn scheduler_keeps_application_capture_and_private_sessions() {
     let (source, bytes, flushes) = source();
     let mut scheduler = Scheduler::default();

@@ -125,10 +125,13 @@ pub enum Compression {
     Zlib,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     pub max_envelope_bytes: usize,
     pub max_metadata_bytes: usize,
+    /// Trusted producer and reader policy for opaque continuation metadata.
+    /// Metadata and envelope limits also apply to its serialized representation.
+    pub continuation: crate::CheckpointContinuationLimits,
     pub max_snapshot_bytes: usize,
     pub max_chain_depth: u32,
     pub max_recovery_candidates: usize,
@@ -141,6 +144,7 @@ impl Default for Limits {
         Self {
             max_envelope_bytes: 64 * 1024 * 1024,
             max_metadata_bytes: 64 * 1024,
+            continuation: crate::CheckpointContinuationLimits::default(),
             max_snapshot_bytes: 256 * 1024 * 1024,
             max_chain_depth: 16,
             max_recovery_candidates: 128,

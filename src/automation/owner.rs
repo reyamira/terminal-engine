@@ -59,7 +59,9 @@ impl<E: std::error::Error + 'static> std::error::Error for StartError<E> {
 }
 
 /// Admission and dispatch limits for one scheduler owner.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct OwnerConfig {
     pub mailbox_capacity: NonZeroUsize,
@@ -113,7 +115,7 @@ impl Drop for WorkerState {
 pub struct Owner<R: Send + 'static> {
     sender: mpsc::SyncSender<R>,
     state: Arc<State>,
-    capacity: usize,
+    config: OwnerConfig,
     wake: SchedulerWake,
     thread: ThreadId,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -140,6 +142,14 @@ impl<R: Send + 'static> Owner<R> {
         H: Handler<Request = R>,
         E: Send + 'static,
     {
+        // A bounded channel allocates its slots eagerly. Reject impossible
+        // layouts before a foreign caller's capacity can panic in the allocator.
+        std::alloc::Layout::array::<(usize, R)>(config.mailbox_capacity.get()).map_err(|_| {
+            StartError::Thread(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "owner mailbox capacity exceeds addressable storage",
+            ))
+        })?;
         let (sender, receiver) = mpsc::sync_channel(config.mailbox_capacity.get());
         let state = Arc::new(State::default());
         let worker_state = state.clone();
@@ -166,7 +176,7 @@ impl<R: Send + 'static> Owner<R> {
             Ok(Ok(wake)) => Ok(Self {
                 sender,
                 state,
-                capacity: config.mailbox_capacity.get(),
+                config,
                 wake,
                 thread,
                 worker: Mutex::new(Some(worker)),
@@ -223,12 +233,17 @@ impl<R: Send + 'static> Owner<R> {
         }
     }
 
+    /// Admission and dispatch budgets used by this worker.
+    pub fn config(&self) -> OwnerConfig {
+        self.config
+    }
+
     pub fn statistics(&self) -> MailboxStatistics {
         let admitted = self.state.admitted.load(Ordering::Relaxed);
         let dispatched = self.state.dispatched.load(Ordering::Relaxed);
         let running = !self.state.stopping.load(Ordering::Acquire);
         MailboxStatistics {
-            capacity: self.capacity,
+            capacity: self.config.mailbox_capacity.get(),
             admitted,
             dispatched,
             rejected_full: self.state.rejected_full.load(Ordering::Relaxed),

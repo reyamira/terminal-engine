@@ -20,28 +20,58 @@ fn output_bytes() -> usize {
     workflow::DEFAULT_MAX_OUTPUT_BYTES
 }
 
+/// Trusted host workflow ceilings. Requests cannot replace this policy.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub limits: workflow::WorkflowLimits,
+    pub max_timeout_ms: u64,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            limits: workflow::WorkflowLimits::default(),
+            max_timeout_ms: 86_400_000,
+        }
+    }
+}
+
+impl Policy {
+    pub fn validate(&self) -> Result<(), Failure> {
+        self.limits.validate().map_err(Failure::from)?;
+        if self.max_timeout_ms == 0 {
+            return Err(Failure::new(
+                "invalid_workflow",
+                "Workflow host timeout limit must be positive.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A workflow uses explicit session UUIDs, including on CLI and MCP surfaces.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    #[schemars(length(min = 1, max = workflow::MAX_STEPS))]
+    #[schemars(length(min = 1))]
     pub steps: Vec<WorkflowStep>,
-    /// One total deadline, from 1 millisecond through 24 hours.
+    /// One total deadline, in positive milliseconds.
     #[serde(default = "crate::contract::timeout")]
-    #[schemars(range(min = 1, max = 86400000))]
+    #[schemars(range(min = 1))]
     pub timeout_ms: u64,
     #[serde(default = "concurrency")]
-    #[schemars(range(min = 1, max = workflow::MAX_STEPS))]
+    #[schemars(range(min = 1))]
     pub max_concurrency: usize,
     #[serde(default = "poll_steps")]
-    #[schemars(range(min = 1, max = workflow::MAX_STEPS))]
+    #[schemars(range(min = 1))]
     pub max_steps_per_poll: usize,
     #[serde(default = "poll_bytes")]
-    #[schemars(range(min = 1, max = workflow::MAX_INPUT_BYTES))]
+    #[schemars(range(min = 1))]
     pub max_input_bytes_per_poll: usize,
     /// Aggregate UTF-8 bytes retained across workflow observations.
     #[serde(default = "output_bytes")]
-    #[schemars(range(min = 0, max = workflow::MAX_OUTPUT_BYTES))]
+    #[schemars(range(min = 0))]
     pub max_output_bytes: usize,
 }
 
@@ -58,11 +88,12 @@ impl Request {
         })
     }
 
-    pub(crate) fn into_spec(self) -> Result<WorkflowSpec, Failure> {
-        if !(1..=86_400_000).contains(&self.timeout_ms) {
+    pub(crate) fn into_spec_with_policy(self, policy: &Policy) -> Result<WorkflowSpec, Failure> {
+        policy.validate()?;
+        if !(1..=policy.max_timeout_ms).contains(&self.timeout_ms) {
             return Err(Failure::new(
                 "invalid_workflow",
-                "Workflow timeout_ms must be from 1 through 86400000.",
+                "Workflow timeout_ms must be positive and within the host limit.",
             ));
         }
         let mut spec = WorkflowSpec::default();
@@ -80,6 +111,49 @@ impl Request {
 mod tests {
     use crate::contract::{Failure, TerminalContract};
     use serde_json::json;
+
+    #[test]
+    fn host_policy_controls_workflow_limits_and_timeout_without_request_escalation() {
+        let request = || {
+            serde_json::from_value::<super::Request>(json!({
+                "steps": [{
+                    "id": "capture",
+                    "session": "00000000-0000-0000-0000-000000000000",
+                    "action": {"type": "capture"}
+                }],
+                "timeout_ms": 86400001,
+                "max_concurrency": 1025,
+                "max_output_bytes": 16777217
+            }))
+            .unwrap()
+        };
+        let mut policy = super::Policy::default();
+        assert!(request().into_spec_with_policy(&policy).is_err());
+        policy.max_timeout_ms = 86_400_001;
+        assert!(
+            request()
+                .into_spec_with_policy(&policy)
+                .unwrap()
+                .validate_with_limits(&policy.limits)
+                .is_err()
+        );
+        policy.limits.max_concurrency = 1025;
+        policy.limits.max_output_bytes = 16 * 1024 * 1024 + 1;
+        let spec = request().into_spec_with_policy(&policy).unwrap();
+        spec.validate_with_limits(&policy.limits).unwrap();
+        assert_eq!(spec.timeout, std::time::Duration::from_millis(86_400_001));
+        assert_eq!(spec.max_concurrency, 1025);
+        assert_eq!(spec.max_output_bytes, 16 * 1024 * 1024 + 1);
+        policy.max_timeout_ms = 0;
+        assert!(request().into_spec_with_policy(&policy).is_err());
+        assert!(
+            serde_json::from_value::<super::Request>(json!({
+                "steps": [],
+                "limits": {"max_steps": 2048}
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn registry_rejects_malformed_workflow_evidence() {

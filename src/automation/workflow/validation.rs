@@ -4,41 +4,53 @@ use std::collections::{HashMap, HashSet, VecDeque};
 impl WorkflowSpec {
     /// Validate without touching a scheduler or submitting input.
     pub fn validate(&self) -> Result<(), WorkflowError> {
-        if self.steps.is_empty() || self.steps.len() > MAX_STEPS {
-            return Err(invalid(None, "workflow requires 1..=1024 steps"));
+        self.validate_with_limits(&WorkflowLimits::default())
+    }
+
+    /// Validate against trusted host ceilings without submitting input.
+    pub fn validate_with_limits(&self, limits: &WorkflowLimits) -> Result<(), WorkflowError> {
+        limits.validate()?;
+        if self.steps.is_empty() || self.steps.len() > limits.max_steps {
+            return Err(invalid(
+                None,
+                "workflow step count exceeds host limits or is zero",
+            ));
         }
-        if !(1..=MAX_STEPS).contains(&self.max_concurrency)
-            || !(1..=MAX_STEPS).contains(&self.max_steps_per_poll)
-            || !(1..=MAX_INPUT_BYTES).contains(&self.max_input_bytes_per_poll)
+        if !(1..=limits.max_concurrency).contains(&self.max_concurrency)
+            || !(1..=limits.max_steps_per_poll).contains(&self.max_steps_per_poll)
+            || !(1..=limits.max_input_bytes_per_poll).contains(&self.max_input_bytes_per_poll)
         {
             return Err(invalid(
                 None,
-                "workflow limits must be nonzero and within hard bounds",
+                "workflow budgets must be nonzero and within host limits",
             ));
         }
-        if self.max_output_bytes > MAX_OUTPUT_BYTES {
-            return Err(invalid(None, "retained output limit exceeds 16 MiB"));
+        if self.max_output_bytes > limits.max_output_bytes {
+            return Err(invalid(None, "retained output limit exceeds host limit"));
         }
         let mut ids = HashMap::with_capacity(self.steps.len());
         let mut input_bytes = 0usize;
-        let mut condition_bytes = SizeLimit(4 * MAX_INPUT_BYTES);
+        let mut condition_bytes = SizeLimit(limits.max_condition_bytes);
         for (index, step) in self.steps.iter().enumerate() {
             if step.id.is_empty()
-                || step.id.len() > 128
+                || step.id.len() > limits.max_step_id_bytes
                 || ids.insert(step.id.as_str(), index).is_some()
             {
                 return Err(invalid(
                     Some(&step.id),
-                    "step IDs must be unique and contain 1..=128 bytes",
+                    "step IDs must be unique, nonempty, and within the host byte limit",
                 ));
             }
-            if step.dependencies.len() > MAX_STEPS {
+            if step.dependencies.len() > limits.max_dependencies_per_step {
                 return Err(invalid(Some(&step.id), "too many dependencies"));
             }
             match &step.action {
                 WorkflowAction::Input { bytes, .. } | WorkflowAction::InputFrom { bytes, .. } => {
-                    input_bytes = input_bytes.saturating_add(bytes.len());
-                    if input_bytes > MAX_INPUT_BYTES || bytes.len() > self.max_input_bytes_per_poll
+                    input_bytes = input_bytes.checked_add(bytes.len()).ok_or_else(|| {
+                        invalid(Some(&step.id), "total input byte count overflows")
+                    })?;
+                    if input_bytes > limits.max_input_bytes
+                        || bytes.len() > self.max_input_bytes_per_poll
                     {
                         return Err(invalid(
                             Some(&step.id),
@@ -46,19 +58,22 @@ impl WorkflowSpec {
                         ));
                     }
                 }
-                WorkflowAction::Subscribe { matches, .. } if !(1..=MAX_STEPS).contains(matches) => {
+                WorkflowAction::Subscribe { matches, .. }
+                    if !(1..=limits.max_subscription_matches).contains(matches) =>
+                {
                     return Err(invalid(
                         Some(&step.id),
-                        "subscription matches must be 1..=1024",
+                        "subscription matches must be nonzero and within the host limit",
                     ));
                 }
                 _ => {}
             }
             if let Some(condition) = condition(&step.action) {
-                validate_condition(condition)
+                validate_condition(condition, limits)
                     .map_err(|message| invalid(Some(&step.id), message))?;
-                serde_json::to_writer(&mut condition_bytes, condition)
-                    .map_err(|_| invalid(Some(&step.id), "condition data exceeds 4 MiB"))?;
+                serde_json::to_writer(&mut condition_bytes, condition).map_err(|_| {
+                    invalid(Some(&step.id), "condition data exceeds host byte limit")
+                })?;
             }
         }
         let mut incoming = vec![0usize; self.steps.len()];
@@ -138,32 +153,42 @@ fn condition(action: &WorkflowAction) -> Option<&Condition> {
     }
 }
 
-fn validate_condition(root: &Condition) -> Result<(), &'static str> {
+fn validate_condition(root: &Condition, limits: &WorkflowLimits) -> Result<(), &'static str> {
     let mut stack = vec![(root, 1usize)];
-    let mut nodes = 0;
+    let mut remaining = limits.max_condition_nodes;
     while let Some((condition, depth)) = stack.pop() {
-        nodes += 1;
-        if nodes > MAX_STEPS || depth > 32 {
-            return Err("condition exceeds 1024 nodes or depth 32");
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or("condition exceeds host node limit")?;
+        if depth > limits.max_condition_depth {
+            return Err("condition exceeds host depth limit");
         }
         match condition {
             Condition::All(children) | Condition::Any(children) => {
-                if children.len() + stack.len() + nodes > MAX_STEPS {
-                    return Err("condition exceeds 1024 nodes");
+                if children.len() > remaining.saturating_sub(stack.len()) {
+                    return Err("condition exceeds host node limit");
+                }
+                if !children.is_empty() && depth == limits.max_condition_depth {
+                    return Err("condition exceeds host depth limit");
                 }
                 stack.extend(children.iter().map(|child| (child, depth + 1)));
             }
             Condition::Not(child)
             | Condition::Fresh {
                 condition: child, ..
-            } => stack.push((child, depth + 1)),
+            } => {
+                if depth == limits.max_condition_depth {
+                    return Err("condition exceeds host depth limit");
+                }
+                stack.push((child, depth + 1));
+            }
             _ => {}
         }
     }
     Ok(())
 }
 
-fn invalid(step: Option<&str>, message: &str) -> WorkflowError {
+pub(super) fn invalid(step: Option<&str>, message: &str) -> WorkflowError {
     WorkflowError {
         code: WorkflowErrorCode::InvalidSpec,
         message: message.into(),

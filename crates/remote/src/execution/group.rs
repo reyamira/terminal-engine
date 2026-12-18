@@ -57,18 +57,48 @@ pub struct HostReport {
     pub commands: Vec<CommandReport>,
 }
 
+/// Owner-selected admission for one multi-host group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CoordinatorLimits {
+    pub parallel_hosts: usize,
+    pub hosts: usize,
+    pub commands: usize,
+}
+
+impl Default for CoordinatorLimits {
+    fn default() -> Self {
+        Self {
+            parallel_hosts: 32,
+            hosts: 64,
+            commands: 256,
+        }
+    }
+}
+
 /// Bounded coordination over existing connections; no discovery or reconnection.
 /// A host error stops its plan. Other hosts continue. No submission is retried.
 pub struct Coordinator {
-    parallel_hosts: usize,
+    limits: CoordinatorLimits,
 }
 
 impl Coordinator {
     pub fn new(parallel_hosts: usize) -> Result<Self> {
-        if !(1..=32).contains(&parallel_hosts) {
-            return Err(invalid("execution concurrency must be between 1 and 32"));
+        Self::with_limits(CoordinatorLimits {
+            parallel_hosts,
+            ..CoordinatorLimits::default()
+        })
+    }
+
+    pub fn with_limits(limits: CoordinatorLimits) -> Result<Self> {
+        if limits.parallel_hosts == 0 || limits.hosts == 0 || limits.commands == 0 {
+            return Err(invalid("execution group limits must be positive"));
         }
-        Ok(Self { parallel_hosts })
+        Ok(Self { limits })
+    }
+
+    pub fn limits(&self) -> &CoordinatorLimits {
+        &self.limits
     }
 
     /// One deadline covers the whole group, including cancellation requests.
@@ -79,12 +109,12 @@ impl Coordinator {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Vec<HostReport>> {
-        validate(&plans)?;
+        validate(&plans, &self.limits)?;
         let mut reports: Vec<_> = (0..plans.len()).map(|_| None).collect();
         let mut pending = plans.into_iter().enumerate();
         let mut active = JoinSet::new();
         loop {
-            while active.len() < self.parallel_hosts {
+            while active.len() < self.limits.parallel_hosts {
                 let Some((index, plan)) = pending.next() else {
                     break;
                 };
@@ -101,8 +131,11 @@ impl Coordinator {
     }
 }
 
-fn validate(plans: &[HostPlan]) -> Result<()> {
-    if plans.len() > 64 || plans.iter().map(|plan| plan.commands.len()).sum::<usize>() > 256 {
+fn validate(plans: &[HostPlan], limits: &CoordinatorLimits) -> Result<()> {
+    let command_count = plans
+        .iter()
+        .try_fold(0usize, |count, plan| count.checked_add(plan.commands.len()));
+    if plans.len() > limits.hosts || command_count.is_none_or(|count| count > limits.commands) {
         return Err(invalid("execution group exceeds host or command limits"));
     }
     let mut peers = BTreeSet::new();
@@ -190,7 +223,10 @@ async fn run_command(
         match bounded(
             deadline,
             cancel,
-            client.wait(command.id, remaining.min(policy::MAX_WAIT)),
+            client.wait(
+                command.id,
+                remaining.min(client.transport_config().wait_timeout),
+            ),
         )
         .await
         {

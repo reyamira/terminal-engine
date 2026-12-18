@@ -4,9 +4,12 @@ use tokio::time::timeout;
 
 impl ConnectionState<'_> {
     pub(super) async fn run(&self, conn: &Connection) -> Result<()> {
-        let wire = timeout(HANDSHAKE, network::accept_stream(conn))
-            .await
-            .map_err(|_| Error::Busy)??;
+        let wire = timeout(
+            self.service.config.handshake_timeout,
+            network::accept_stream(conn),
+        )
+        .await
+        .map_err(|_| Error::Busy)??;
         let commands = self.commands(wire);
         tokio::pin!(commands);
         let mut background = FuturesUnordered::new();
@@ -14,7 +17,7 @@ impl ConnectionState<'_> {
             tokio::select! {
                 result=&mut commands=>return result,
                 Some(_)=background.next(), if !background.is_empty()=>{},
-                stream=network::accept_stream(conn), if background.len()<AUX_STREAMS=>{
+                stream=network::accept_stream(conn), if background.len()<self.service.config.auxiliary_streams=>{
                     background.push(self.auxiliary(stream?));
                 }
             }
@@ -23,9 +26,12 @@ impl ConnectionState<'_> {
 
     async fn commands(&self, mut wire: network::Wire) -> Result<()> {
         let mut first = Some(
-            timeout(HANDSHAKE, self.opening(&mut wire))
-                .await
-                .map_err(|_| Error::Busy)??,
+            timeout(
+                self.service.config.handshake_timeout,
+                self.opening(&mut wire),
+            )
+            .await
+            .map_err(|_| Error::Busy)??,
         );
         loop {
             let request = match first.take() {
@@ -44,6 +50,7 @@ impl ConnectionState<'_> {
                 result,
                 self.engine_errors(),
                 self.remote_errors(),
+                self.service.config.reply_timeout,
             )
             .await?;
         }
@@ -53,7 +60,7 @@ impl ConnectionState<'_> {
         #[cfg(feature = "blobs")]
         let request = {
             let opening = timeout(
-                HANDSHAKE,
+                self.service.config.handshake_timeout,
                 network::receive::<crate::blobs::Opening>(&mut wire),
             )
             .await
@@ -68,9 +75,12 @@ impl ConnectionState<'_> {
             }
         };
         #[cfg(not(feature = "blobs"))]
-        let request = timeout(HANDSHAKE, network::receive::<Request>(&mut wire))
-            .await
-            .map_err(|_| Error::Busy)??;
+        let request = timeout(
+            self.service.config.handshake_timeout,
+            network::receive::<Request>(&mut wire),
+        )
+        .await
+        .map_err(|_| Error::Busy)??;
         let result = match self.grant.authorize(&request) {
             Err(error) => Err(error),
             Ok(()) => match request {
@@ -90,6 +100,7 @@ impl ConnectionState<'_> {
             result,
             self.engine_errors(),
             self.remote_errors(),
+            self.service.config.reply_timeout,
         )
         .await
     }
@@ -129,6 +140,7 @@ impl ConnectionState<'_> {
                     Err(error),
                     self.engine_errors(),
                     self.remote_errors(),
+                    self.service.config.reply_timeout,
                 )
                 .await;
             }
@@ -138,6 +150,7 @@ impl ConnectionState<'_> {
             Ok(Response::Ok),
             self.engine_errors(),
             self.remote_errors(),
+            self.service.config.reply_timeout,
         )
         .await?;
         crate::blobs::send(
@@ -156,7 +169,7 @@ impl ConnectionState<'_> {
                 }
             },
             || self.grant.valid(),
-            HANDSHAKE,
+            self.service.config.handshake_timeout,
         )
         .await
     }
@@ -177,6 +190,7 @@ pub(crate) async fn reply(
     result: Result<Response>,
     engine_errors: bool,
     remote_errors: bool,
+    reply_timeout: Duration,
 ) -> Result<()> {
     let value = match result {
         Ok(Response::EngineFailure(failure)) if !engine_errors => {
@@ -195,7 +209,7 @@ pub(crate) async fn reply(
         Err(other) if remote_errors => Response::RemoteFailure(other.into()),
         Err(other) => Response::Failure(other.to_string()),
     };
-    timeout(REPLY, network::send(wire, &value))
+    timeout(reply_timeout, network::send(wire, &value))
         .await
         .map_err(|_| Error::Busy)?
 }

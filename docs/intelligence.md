@@ -127,7 +127,7 @@ Nested shell markers update the nested shell's command. They do not complete the
 
 `latest_command()` and `last_completed_command()` follow observation order. Command navigation follows ID order. A parent can complete after a later-created child.
 
-History retains at most 256 commands and 256 primary prompts. IDs are not reused after reset. Related records can be evicted, so an ID is not a promise of permanent retention.
+History defaults to 256 commands and 256 primary prompts. `IntelligenceRetention` sets independent command, prompt, signal and timeline capacities. IDs are not reused after reset. Related records can be evicted, so an ID does not guarantee permanent retention.
 
 `parent_context(id)` and `context_ancestors(id)` borrow explicit scope relationships. Unknown IDs return `None`. `parent_program(id)` finds the nearest retained slash-path ancestor in the same execution scope. Missing ancestors remain missing. These methods do not allocate or infer OS relationships.
 
@@ -135,7 +135,13 @@ Use `Session::command_output(id)` for retained native output anchors. Output is 
 
 ## Structured history
 
-Call `session.set_semantic_timeline_capacity(256)` before processing output to retain a local semantic timeline. Zero disables capture and releases retained entries. The hard limit is `SEMANTIC_TIMELINE_LIMIT`.
+Set `SessionOptions::intelligence_retention` before launch, or call `Session::set_intelligence_retention` to change the budgets. `Session::intelligence_retention` reports the effective policy. Standalone state provides `Intelligence::with_retention_policy`, `set_retention_policy` and `retention_policy`.
+
+All capacities accept host-selected values without an upper clamp. Storage grows only as observations arrive. Zero disables that history and releases its retained entries. Active commands remain until closure, even above the command budget. Explicit shell-scope depth bounds this extra lifecycle evidence. Reset preserves budgets and session-local ID order.
+
+`latest_command()` still exposes the current command observation when command history is disabled. This preserves lifecycle evidence for document capture and timelines without retaining completed command history.
+
+The timeline defaults to disabled. Call `session.set_semantic_timeline_capacity(256)` before processing output to enable it separately. Retention budgets do not change capture consent, grants or protocol payload limits.
 
 Read `session.semantic_timeline(0)`, then retain `next_revision` for the next read. Entries contain sources, explicit context IDs, command relationships and structured observations. They do not contain command lines or output bytes. Reports can still contain sensitive metadata.
 

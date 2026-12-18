@@ -112,6 +112,77 @@ An existing scheduler can use `TerminalOperations` without a second owner.
 Service sessions and pass the same update batch to pending operations.
 Drop finished operations to release their slots; the default pending limit is 128.
 
+## Trusted host policies
+
+Configure each policy family separately when you start a local host.
+The same flags apply to CLI, MCP, and persistent hosts.
+They do not configure a remote connection.
+Requests cannot change host policies or grant themselves authority.
+
+| Host flag | Policy |
+|---|---|
+| `--launch-policy JSON` | Terminal capture, replies, title reports, clipboard limits, image grants, and intelligence retention |
+| `--owner-policy JSON` | Owner mailbox capacity, requests per turn, and request time budget |
+| `--pending-limit COUNT` | Concurrent pending operations; default 128 |
+| `--document-policy JSON` | Command capture ceilings and separate screen permission |
+| `--workflow-policy JSON` | Workflow validation ceilings and maximum request timeout |
+| `serve --service-policy JSON` | Persistent client admission, queues, and transport deadlines |
+
+Omitted fields keep their current defaults.
+For Rust hosts, use the independent types in `launch`, `document`, `workflow`, and `policy`.
+`OperationPolicies` combines these families without granting control permissions.
+Use `TerminalOperations::with_policies` with an existing scheduler.
+Use `Client::with_policies` with `OwnerConfig` for a standalone owner.
+
+For example:
+
+```sh
+target/graphics/release/terminal-engine-operations \
+  --allow spawn --allow send \
+  --pending-limit 16 \
+  --owner-policy '{"mailbox_capacity":64,"requests_per_turn":8,"request_time":{"secs":0,"nanos":2000000}}' \
+  --launch-policy '{"terminal":{"semantic_capture":"disabled","reply_policy":"host_managed","title_report_enabled":false},"intelligence_retention":{"command_capacity":32,"prompt_capacity":32,"signal_capacity":32,"timeline_capacity":128}}' \
+  batch
+```
+
+Call `effective_config` with `{}` to read host policies.
+To include applied session policies, use `{"session":"latest"}` on CLI or `{"id":"latest"}` on MCP.
+The session report reads actual terminal settings, applied intelligence retention, and document capture settings.
+An embedded scheduler has no operations-owned owner policy, so its `owner` field is `null`.
+A persistent report also includes `persistent_service`.
+The persistent host's ready message includes its service configuration.
+Reports do not grant permission or establish that child text is trusted.
+
+Launch capture defaults to `metadata`; reply ownership defaults to `native`.
+Full semantic capture requires `"full_capture_consent":true` in the launch policy.
+Changing a retention limit does not provide capture consent.
+Intelligence retention defaults to 256 commands, prompts, and signals, with timeline retention disabled.
+Zero disables the selected retained history.
+Active commands can retain lifecycle evidence above the command capacity until they close.
+
+With `host_managed` replies, call `submit_reply` with `{"bytes":[27,91,48,110]}`.
+The host must grant `send`; other reply policies reject this operation.
+On persistent sockets, the caller must also hold the input lease.
+Submission does not prove child consumption.
+A failed transport write can deliver a prefix; never retry reply bytes automatically.
+
+Workflow policies keep the existing validation limits and 24-hour timeout ceiling by default.
+Trusted hosts can raise them without changing client schemas.
+Graph validation, input admission, deadlines, and pending admission still apply.
+
+Document policies default to 1,024 commands, 8 MiB total output, and 64 KiB per command.
+Larger capture budgets do not increase page or transport frame limits.
+An oversized history entry can return `response_too_large`.
+Use `document_page` with `"output":false` to get command references without their output.
+Then use `document_output` with a reference, byte `offset`, and `max_bytes` to read bounded output chunks.
+Use each returned `next_offset`; do not split UTF-8 characters.
+An evicted reference returns `missing_command`, not empty output.
+Screens remain disabled by default.
+Screen capture requires host `"allow_screens":true`, request `"capture_screens":true`, and separate `"screen_capture_consent":true`.
+Command capture still requires `capture_consent`.
+History, pages, and exports do not disclose screen contents.
+Stop or clear capture explicitly when it is no longer needed.
+
 For 64-bit revisions, use a lossless JSON codec.
 Generated TypeScript clients provide `terminalCall` or `terminalMcpCall` with contract pins.
 Generate them with `typescript --surface cli`, `socket`, or `mcp`.
@@ -202,9 +273,12 @@ The socket limits requests and responses to 1 MiB.
 If a delta does not fit, `sync` returns full state.
 If full state also exceeds the limit, it returns `response_too_large` without a cursor.
 Oversized responses do not undo completed operations. Never retry uncertain input.
-The host admits 64 clients and queues 16 requests per client, within a shared 8 MiB budget.
-Idle clients have no deadline. A started request has 60 seconds to complete its line.
-The host allows five seconds to write a response.
+By default, the host admits 64 clients and queues 16 requests per client, within a shared 8 MiB budget.
+Idle clients have no deadline. A started request has 60 seconds to complete its line by default.
+The default response write deadline is five seconds.
+Set these values through `serve --service-policy JSON` or `PersistentServiceConfig`.
+For example, use `--service-policy '{"max_clients":128,"max_queued_bytes":16777216,"max_queued_requests_per_client":32,"request_timeout_ms":120000,"reply_timeout_ms":10000}'`.
+Client counts, queue budgets, and transport deadlines must remain positive.
 Overload or timeout closes the connection, not the session.
 
 Document operations require the separate `--allow document` grant.

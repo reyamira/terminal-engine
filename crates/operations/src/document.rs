@@ -3,7 +3,8 @@
 //! Grant `document` permission before using these operations. `document_start`
 //! also requires `capture_consent: true` and explicit retention limits. Output
 //! can include echoed secrets. Capture starts with future command boundaries;
-//! it does not backfill old output. Native screens are never captured here.
+//! it does not backfill old output. Native screens also require host permission
+//! and separate `screen_capture_consent: true`. Screens include retained scrollback.
 //! `document_stop` pauses future capture while retaining history. `document_clear`
 //! removes retained history, without promising memory erasure. History and search
 //! return only bounded pages and never appear in ordinary observations or sync.
@@ -18,11 +19,14 @@
 //! {"tool":"document_clear","arguments":{}}
 //! ```
 //!
-//! Capture allows at most 1,024 commands, 8 MiB retained output, and 64 KiB per
-//! command. Oversized command output is explicitly unavailable. Pages contain at
-//! most 128 entries and 512 KiB of command JSON. Search returns references and
-//! UTF-8 byte ranges, not another copy of captured output. A stopped document
-//! remains readable until cleared. Start again only after clearing.
+//! By default, capture allows at most 1,024 commands, 8 MiB retained data, and
+//! 64 KiB output per command. Hosts can configure these ceilings through [`Policy`].
+//! Oversized command output is explicitly unavailable. Pages contain at most 128
+//! entries and 512 KiB of command JSON, regardless of capture policy. Search
+//! returns references and UTF-8 byte ranges, not another copy of captured output.
+//! `document_output` reads bounded UTF-8 chunks when output exceeds a page limit.
+//! Operations never disclose captured screens. A stopped document remains
+//! readable until cleared. Start again only after clearing.
 
 use crate::contract::{Failure, latest};
 use schemars::JsonSchema;
@@ -32,6 +36,48 @@ use terminal_engine::{Scheduler, SessionId, document};
 mod api;
 pub use api::*;
 
+/// Trusted-host capture ceilings, independent of caller consent and permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    #[schemars(range(min = 1))]
+    pub max_commands: usize,
+    /// Total retained output and native snapshot payload bytes.
+    #[schemars(range(min = 1))]
+    pub max_bytes: usize,
+    #[schemars(range(min = 1))]
+    pub max_output_bytes: usize,
+    /// Permit explicit screen capture requests. Snapshots include retained scrollback.
+    pub allow_screens: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            max_commands: 1024,
+            max_bytes: 8 * 1024 * 1024,
+            max_output_bytes: 64 * 1024,
+            allow_screens: false,
+        }
+    }
+}
+
+impl Policy {
+    pub fn validate(&self) -> Result<(), Failure> {
+        if self.max_commands == 0
+            || self.max_bytes == 0
+            || self.max_output_bytes == 0
+            || self.max_output_bytes > self.max_bytes
+        {
+            return Err(Failure::new(
+                "invalid_policy",
+                "Capture ceilings must be nonzero; output cannot exceed retained bytes.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
@@ -39,11 +85,17 @@ pub struct Start {
     pub session_id: String,
     /// Explicit consent to capture future command output, including echoed secrets.
     pub capture_consent: bool,
-    #[schemars(range(min = 1, max = 1024))]
+    /// Request native screen snapshots, including retained scrollback.
+    #[serde(default)]
+    pub capture_screens: bool,
+    /// Separate explicit consent to retain native screen snapshots.
+    #[serde(default)]
+    pub screen_capture_consent: bool,
+    #[schemars(range(min = 1))]
     pub max_commands: usize,
-    #[schemars(range(min = 1, max = 8388608))]
+    #[schemars(range(min = 1))]
     pub max_bytes: usize,
-    #[schemars(range(min = 1, max = 65536))]
+    #[schemars(range(min = 1))]
     pub max_output_bytes: usize,
 }
 
@@ -84,22 +136,38 @@ pub(crate) fn start(
     scheduler: &mut Scheduler,
     id: SessionId,
     request: Start,
+    policy: &Policy,
 ) -> Result<Value, Failure> {
+    policy.validate()?;
     if !request.capture_consent {
         return Err(Failure::new(
             "consent_required",
             "Explicit command-output capture consent is required.",
         ));
     }
-    // Typed dispatch also enforces limits; it does not require projected preparation.
-    if !(1..=1024).contains(&request.max_commands)
-        || !(1..=8 * 1024 * 1024).contains(&request.max_bytes)
-        || !(1..=64 * 1024).contains(&request.max_output_bytes)
+    if request.capture_screens {
+        if !policy.allow_screens {
+            return Err(Failure::new(
+                "permission_denied",
+                "The host does not permit document screen capture.",
+            ));
+        }
+        if !request.screen_capture_consent {
+            return Err(Failure::new(
+                "consent_required",
+                "Separate explicit screen capture consent is required.",
+            ));
+        }
+    }
+    // Typed dispatch also enforces host ceilings without projected preparation.
+    if !(1..=policy.max_commands).contains(&request.max_commands)
+        || !(1..=policy.max_bytes).contains(&request.max_bytes)
+        || !(1..=policy.max_output_bytes).contains(&request.max_output_bytes)
         || request.max_output_bytes > request.max_bytes
     {
         return Err(Failure::new(
             "invalid_input",
-            "Capture limits must be nonzero and bounded; output cannot exceed retained bytes.",
+            "Capture limits must be nonzero and within host ceilings; output cannot exceed retained bytes.",
         ));
     }
     scheduler
@@ -116,7 +184,7 @@ pub(crate) fn start(
                     options.max_commands = request.max_commands;
                     options.max_bytes = request.max_bytes;
                     options.max_output_bytes = request.max_output_bytes;
-                    options.capture_screens = false;
+                    options.capture_screens = request.capture_screens;
                     options
                 })
                 .map_err(|error| Failure::new("document_failed", error))?;

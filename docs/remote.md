@@ -22,8 +22,13 @@ Pair only authorized machines. A writer can run commands as the host user.
 With `pty`, use `remote::Ssh` for OpenSSH or `remote::Container` for Docker
 and Podman. Use `spawn` for an interactive session or pass the adapter's
 `command()?` result to structured execution. Install the selected client
-separately. OpenSSH ignores SSH configuration files and requires a trusted
-host key and noninteractive login. Remote commands require POSIX shell quoting.
+separately. OpenSSH requires an existing trusted host key. Remote commands
+require POSIX shell quoting. By default the client ignores SSH configuration,
+disables prompts and forwarding, and makes one attempt with a ten-second timeout.
+Set `Ssh::policy` to change these choices. Only supply a trusted absolute
+`config_file`: OpenSSH configuration can execute local commands. Agent forwarding
+grants a remote host access to the agent while connected. Interactive login
+can put secrets in the PTY input stream; avoid recording that input.
 Container clients inherit their configured runtime and connection settings.
 Resize delivery is asynchronous. Wait for the remote program to report its
 new size before relying on the change.
@@ -194,6 +199,53 @@ The owner must retain it and close it after shared clients and servers stop.
 This changes transport timing only. It does not reconnect, reclaim a writer,
 retry application commands or replay input. Keep checking receipts after uncertain writes.
 
+### Set connection budgets
+
+Use `Server::bind_with_config` with `ServerConfig` to select trusted listener budgets.
+Shared endpoints support `Server::on_shared_endpoint_with_config`.
+Device endpoints support `Server::on_endpoint_with_config`.
+`Server::config()` reports the effective values.
+
+Defaults remain 32 connections, four auxiliary streams per connection, and 16 publishing applications.
+Connections include incomplete handshakes.
+Auxiliary streams do not consume the separate ordered command stream.
+The default handshake deadline is 10 seconds.
+The default reply-send deadline is 30 seconds.
+Idle commands and watches do not expire because of these deadlines.
+All budgets must be positive; deadlines must fit the platform clock.
+Admission arithmetic must not overflow.
+Larger budgets do not change grants, consent, writer ownership, or frame limits.
+
+For standalone `serve`, add a `server` object to the host configuration:
+
+```json
+{
+  "server": {
+    "connections": 64,
+    "auxiliary_streams": 8,
+    "providers": 16,
+    "handshake_timeout": {"secs": 15, "nanos": 0},
+    "reply_timeout": {"secs": 45, "nanos": 0}
+  },
+  "report_config": true
+}
+```
+
+Omitted fields retain their defaults.
+`report_config` prints effective server and host budgets to standard error.
+Standard output remains the endpoint address.
+Standalone host settings also accept `owner`, `history_output_bytes`, and `recording_limits`.
+Capture permissions remain separate from retention budgets.
+
+Use `Client::connect_with_config` and `ClientConfig` to select client deadlines.
+Candidate routes and shared endpoints have corresponding `*_with_config` constructors.
+`Client::config()` reports the effective values shared by its clones.
+`request_timeout` bounds command queue admission and non-subscription exchanges.
+Subscription setup has a deadline, but waiting for a change does not.
+`reconnect_timeout` bounds all replacement attempts after queue admission.
+`dial_timeout` bounds each handshake, negotiation, and attachment restoration attempt.
+The total replacement deadline can stop an attempt earlier.
+
 For optional transfers, configure `"files": {"root": "/srv/share", "max_bytes": 10485760}`
 and grant `"files": true` to selected peers. Use a dedicated private directory.
 `Client::upload` and `Client::download` accept single file names. They do not
@@ -212,8 +264,8 @@ queues the final update. If all slots are pending, new submissions return
 `Busy`. Never reuse an input ID, even after eviction. The receipt records
 PTY delivery, not child consumption.
 
-Replacement dials share one 10-second budget after acquiring the command lock.
-Each dial has a 3-second limit. Route count does not multiply the total budget.
+By default, replacement dials share one 10-second budget after acquiring the command lock.
+Each dial defaults to a 3-second limit. Route count does not multiply the total budget.
 Cancelling replacement closes its unfinished transport and leaves the client disconnected.
 A later safe read can reconnect. Cancelling a queued call does not cancel the active call.
 Closing a client interrupts replacement, queued calls, and active watches.

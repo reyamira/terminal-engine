@@ -67,6 +67,14 @@ fn socket_only(name: &str, _: &Value) -> Vec<Exposure> {
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 
+/// Effective terminal policies and the persistent service's resource limits.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EffectiveConfiguration {
+    #[serde(flatten)]
+    pub terminal: crate::policy::EffectiveConfig,
+    pub persistent_service: super::PersistentServiceConfig,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Attach {
@@ -87,6 +95,11 @@ pub trait Socket {
     /// Read this socket surface's manifest and fingerprint. Does not attach or claim.
     #[operation(exposures = socket_only)]
     async fn manifest(request: Empty) -> Result<JsonValue, Failure>;
+    /// Read effective host policy and optional attached-session policy without claiming input.
+    #[operation(exposures = socket_only)]
+    async fn effective_config(
+        request: contract::ConfigurationRequest,
+    ) -> Result<Payload<EffectiveConfiguration>, Failure>;
     /// List persistent sessions and this connection's input ownership.
     #[operation(exposures = socket_only)]
     async fn list(request: Empty) -> Result<JsonValue, Failure>;
@@ -124,6 +137,11 @@ pub trait Socket {
     /// Send exact text. Requires host permission and this connection's input lease.
     #[operation(exposures = socket_only)]
     async fn send(request: contract::Send) -> Result<Payload<contract::Sent>, Failure>;
+    /// Submit a host-managed reply. Requires send permission and this connection's input lease.
+    #[operation(exposures = socket_only)]
+    async fn submit_reply(
+        request: contract::SubmitReply,
+    ) -> Result<Payload<contract::ReplySubmitted>, Failure>;
     /// Query OS delivery of an input receipt; this does not prove child processing.
     #[operation(exposures = socket_only)]
     async fn delivery(
@@ -180,6 +198,11 @@ pub trait Socket {
     async fn document_page(
         request: document::PageRequest,
     ) -> Result<Payload<document::PageResult>, Failure>;
+    /// Read a bounded captured-output page. Requires document permission and explicit disclosure consent.
+    #[operation(exposures = socket_only)]
+    async fn document_output(
+        request: document::OutputRequest,
+    ) -> Result<Payload<document::OutputResult>, Failure>;
     /// Export bounded metadata or explicitly disclosed output. Never exports screens.
     #[operation(exposures = socket_only)]
     async fn document_export(

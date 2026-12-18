@@ -46,6 +46,29 @@ pub struct Observe {
     #[serde(default = "latest")]
     pub session_id: String,
 }
+/// Select a session to include its applied policies; omission reports host policy only.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigurationRequest {
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// Host-managed protocol reply bytes. Requires send authority and HostManaged policy.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitReply {
+    #[serde(default = "latest")]
+    pub session_id: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Successful submission is not proof of child consumption.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ReplySubmitted {
+    pub session_id: String,
+    pub submitted_bytes: usize,
+}
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -176,6 +199,11 @@ pub trait Terminal {
     /// Read redacted native session health without changing the session.
     #[operation(exposures = exposures)]
     fn diagnostics(request: Observe) -> Result<terminal_engine::SessionDiagnostics, Failure>;
+    /// Read effective host policies and, optionally, one session's applied policies.
+    #[operation(exposures = exposures)]
+    fn effective_config(
+        request: ConfigurationRequest,
+    ) -> Result<crate::policy::EffectiveConfig, Failure>;
     /// Capture a snapshot with native synchronization, parser-drain, and condition evidence. Never sends input or changes native state.
     #[operation(exposures = exposures)]
     fn capture(
@@ -184,6 +212,9 @@ pub trait Terminal {
     /// Send exact text to a process. The server must grant send permission.
     #[operation(exposures = exposures)]
     fn send(request: Send) -> Result<Sent, Failure>;
+    /// Submit host-managed terminal reply bytes. Requires send permission and HostManaged reply policy.
+    #[operation(exposures = exposures)]
+    fn submit_reply(request: SubmitReply) -> Result<ReplySubmitted, Failure>;
     /// Query OS delivery for an input receipt. Delivery does not prove child processing.
     #[operation(exposures = exposures)]
     fn delivery(request: Delivery) -> Result<InputDelivery, Failure>;
@@ -204,7 +235,7 @@ pub trait Terminal {
     /// Remove the session and terminate its owned process through engine cleanup.
     #[operation(exposures = exposures)]
     fn terminate(request: Terminate) -> Result<Terminated, Failure>;
-    /// Begin bounded future command-output capture. Requires document permission and explicit consent. Never captures screens.
+    /// Begin bounded future command-output capture. Screens also require host permission and separate explicit consent.
     #[operation(exposures = exposures)]
     fn document_start(
         request: crate::document::Start,
@@ -225,11 +256,16 @@ pub trait Terminal {
     fn document_search(
         request: crate::document::Search,
     ) -> Result<crate::document::SearchResult, Failure>;
-    /// Query a bounded document page. Cursors bind the query and exclude later appends.
+    /// Query a bounded document page. Use output:false for metadata references; cursors exclude later appends.
     #[operation(exposures = exposures)]
     fn document_page(
         request: crate::document::PageRequest,
     ) -> Result<crate::document::PageResult, Failure>;
+    /// Read one bounded UTF-8 output chunk from explicitly captured history. Never discloses screens.
+    #[operation(exposures = exposures)]
+    fn document_output(
+        request: crate::document::OutputRequest,
+    ) -> Result<crate::document::OutputResult, Failure>;
     /// Export bounded document JSON. Output requires explicit disclosure; screens are never exported.
     #[operation(exposures = exposures)]
     fn document_export(

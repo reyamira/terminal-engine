@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BinaryHeap, HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -136,8 +136,17 @@ impl Drop for Server {
 }
 
 impl Service {
+    /// Effective owner-selected resource limits after server validation.
+    pub fn limits(&self) -> &Limits {
+        &self.shared.policy.limits
+    }
+
+    pub fn transport_config(&self) -> &TransportConfig {
+        &self.shared.policy.transport
+    }
+
     /// Local administration only. Remote requests cannot create grants.
-    /// At most 256 identities can be registered during one supervisor or journal lifetime.
+    /// Lifetime identity admission uses `Limits::principals`, including revoked peers.
     pub fn set_grant(&self, peer: EndpointId, grant: Grant) -> Result<()> {
         if !grant.valid()
             || grant
@@ -148,7 +157,8 @@ impl Service {
             return Err(invalid("invalid execution grant"));
         }
         let mut state = self.shared.state.lock().unwrap();
-        if !state.principals.contains_key(&peer) && state.principals.len() >= policy::MAX_PRINCIPALS
+        if !state.principals.contains_key(&peer)
+            && state.principals.len() >= self.shared.policy.limits.principals
         {
             return Err(Error::Busy);
         }
@@ -240,7 +250,9 @@ impl Service {
         }
         let grant_end = principal.end.clone();
         let grant_expiry = grant.expires_unix_ms;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| invalid("execution deadline cannot be represented"))?;
         let task = Task {
             id: command.id,
             sequence: command.sequence,
@@ -341,8 +353,8 @@ impl Service {
 
     /// Wait for completion or the caller's bounded long-poll deadline.
     pub async fn wait(&self, peer: EndpointId, id: Uuid, timeout: Duration) -> Result<Task> {
-        if timeout > policy::MAX_WAIT {
-            return Err(invalid("execution wait exceeds 30 seconds"));
+        if timeout > self.shared.policy.transport.wait_timeout {
+            return Err(invalid("execution wait exceeds the host deadline"));
         }
         self.authorized(peer)?;
         let (mut changes, grant_end) = {
@@ -352,7 +364,9 @@ impl Service {
                 state.principal(peer)?.end.clone(),
             )
         };
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| invalid("execution wait deadline cannot be represented"))?;
         loop {
             if changes.borrow_and_update().status.finished() {
                 break;
@@ -374,25 +388,34 @@ impl Service {
         before_sequence: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Task>> {
-        if !(1..=128).contains(&limit) {
+        if !(1..=self.shared.policy.limits.history_page).contains(&limit) {
             return Err(invalid("invalid history page size"));
         }
         self.authorized(peer)?;
         let state = self.shared.state.lock().unwrap();
         let grant = state.principal(peer)?.grant.as_ref().unwrap();
-        let mut tasks: Vec<_> = state
-            .tasks
-            .values()
-            .filter_map(|entry| {
-                let task = entry.task.borrow();
-                (entry.owner == peer
-                    && grant.operations.contains(&task.operation)
-                    && before_sequence.is_none_or(|before| task.sequence < before))
-                .then(|| task.clone())
-            })
+        let mut selected = BinaryHeap::new();
+        for (id, entry) in &state.tasks {
+            let task = entry.task.borrow();
+            if entry.owner != peer
+                || !grant.operations.contains(&task.operation)
+                || before_sequence.is_some_and(|before| task.sequence >= before)
+            {
+                continue;
+            }
+            let candidate = std::cmp::Reverse((task.sequence, *id));
+            if selected.len() < limit {
+                selected.push(candidate);
+            } else if selected.peek().is_some_and(|oldest| candidate < *oldest) {
+                selected.pop();
+                selected.push(candidate);
+            }
+        }
+        let tasks = selected
+            .into_sorted_vec()
+            .into_iter()
+            .map(|std::cmp::Reverse((_, id))| state.tasks[&id].task.borrow().clone())
             .collect();
-        tasks.sort_by_key(|task| std::cmp::Reverse(task.sequence));
-        tasks.truncate(limit);
         Ok(tasks)
     }
 
@@ -407,6 +430,8 @@ impl Service {
             os: std::env::consts::OS.into(),
             architecture: std::env::consts::ARCH.into(),
             engine_version: env!("CARGO_PKG_VERSION").into(),
+            limits: Some(self.shared.policy.limits.clone()),
+            transport: Some(self.shared.policy.transport.clone()),
             operations: grant
                 .operations
                 .iter()

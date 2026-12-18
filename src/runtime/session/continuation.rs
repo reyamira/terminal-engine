@@ -8,10 +8,25 @@ use std::fmt;
 const VERSION: u32 = 2;
 const MAX_BYTES: usize = 16 * 1024;
 
+/// Trusted host policy for opaque replay metadata, separate from parser-state safety.
+/// A zero limit disables nonempty replay metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointContinuationLimits {
+    pub max_replay_state_bytes: usize,
+}
+
+impl Default for CheckpointContinuationLimits {
+    fn default() -> Self {
+        Self {
+            max_replay_state_bytes: MAX_BYTES,
+        }
+    }
+}
+
 /// Parser continuation and host-owned replay metadata, never live session authority.
 /// The opaque replay state is returned to the host; restoration never interprets it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(try_from = "WireContinuation")]
+#[derive(Clone, Debug, Serialize)]
 pub struct CheckpointContinuation {
     version: u32,
     applied_bytes: u64,
@@ -22,6 +37,8 @@ pub struct CheckpointContinuation {
     replay_state: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shell: Option<ShellContinuation>,
+    #[serde(skip)]
+    limits: CheckpointContinuationLimits,
 }
 
 /// Only command presence survives; no identity, text, timing, or authority does.
@@ -31,35 +48,9 @@ struct ShellContinuation {
     active: Option<crate::ShellProtocol>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WireContinuation {
-    version: u32,
-    applied_bytes: u64,
-    #[serde(deserialize_with = "bounded_bytes")]
-    pending_extension: Vec<u8>,
-    #[serde(default)]
-    pending_command_reported: Option<bool>,
-    #[serde(default, deserialize_with = "bounded_bytes")]
-    replay_state: Vec<u8>,
-    #[serde(default)]
-    shell: Option<ShellContinuation>,
-}
-
-impl TryFrom<WireContinuation> for CheckpointContinuation {
-    type Error = crate::Error;
-
-    fn try_from(wire: WireContinuation) -> Result<Self> {
-        let continuation = Self {
-            version: wire.version,
-            applied_bytes: wire.applied_bytes,
-            pending_extension: wire.pending_extension,
-            pending_command_reported: wire.pending_command_reported,
-            replay_state: wire.replay_state,
-            shell: wire.shell,
-        };
-        continuation.validate()?;
-        Ok(continuation)
+impl<'de> Deserialize<'de> for CheckpointContinuation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Self::deserialize_with_limits(deserializer, CheckpointContinuationLimits::default())
     }
 }
 
@@ -78,13 +69,50 @@ impl CheckpointContinuation {
         self.shell.is_some()
     }
 
-    /// Store at most 16 KiB of host-defined metadata. Do not include secrets or capabilities.
+    /// Store host-defined metadata under the effective limit. Do not include secrets or capabilities.
     pub fn with_replay_state(mut self, replay_state: Vec<u8>) -> Result<Self> {
-        if replay_state.len() > MAX_BYTES {
-            return Err(crate::Error::data("checkpoint replay state exceeds 16 KiB"));
+        if replay_state.len() > self.limits.max_replay_state_bytes {
+            return Err(crate::Error::data(
+                "checkpoint replay state exceeds configured limit",
+            ));
         }
         self.replay_state = replay_state;
         Ok(self)
+    }
+
+    /// Select trusted producer limits and store host-defined metadata.
+    pub fn with_replay_state_with_limits(
+        mut self,
+        replay_state: Vec<u8>,
+        limits: CheckpointContinuationLimits,
+    ) -> Result<Self> {
+        self.limits = limits;
+        self.with_replay_state(replay_state)
+    }
+
+    /// Effective producer or reader policy; it is never taken from serialized metadata.
+    pub fn limits(&self) -> CheckpointContinuationLimits {
+        self.limits
+    }
+
+    /// Decode with trusted reader limits, checking each byte before retaining it.
+    /// The parser continuation always retains its independent 16 KiB safety bound.
+    pub fn deserialize_with_limits<'de, D: Deserializer<'de>>(
+        deserializer: D,
+        limits: CheckpointContinuationLimits,
+    ) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_struct(
+            "CheckpointContinuation",
+            &[
+                "version",
+                "applied_bytes",
+                "pending_extension",
+                "pending_command_reported",
+                "replay_state",
+                "shell",
+            ],
+            ContinuationVisitor(limits),
+        )
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -93,9 +121,14 @@ impl CheckpointContinuation {
                 "unsupported checkpoint continuation version",
             ));
         }
-        if self.pending_extension.len() > MAX_BYTES || self.replay_state.len() > MAX_BYTES {
+        if self.pending_extension.len() > MAX_BYTES {
             return Err(crate::Error::data(
-                "checkpoint continuation exceeds 16 KiB field limit",
+                "checkpoint parser continuation exceeds 16 KiB",
+            ));
+        }
+        if self.replay_state.len() > self.limits.max_replay_state_bytes {
+            return Err(crate::Error::data(
+                "checkpoint replay state exceeds configured limit",
             ));
         }
         if self.pending_command_reported.is_some() && !self.pending_extension.is_empty() {
@@ -145,6 +178,7 @@ impl Session {
             pending_extension,
             pending_command_reported,
             replay_state: Vec::new(),
+            limits: CheckpointContinuationLimits::default(),
             shell: Some(ShellContinuation {
                 active: effects
                     .intelligence
@@ -193,39 +227,207 @@ fn is_extension(bytes: &[u8]) -> bool {
         })
 }
 
-fn bounded_bytes<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Vec<u8>, D::Error> {
-    struct Bytes;
-    impl<'de> de::Visitor<'de> for Bytes {
-        type Value = Vec<u8>;
+struct BoundedBytes(usize);
 
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("at most 16 KiB of bytes")
-        }
+impl<'de> de::DeserializeSeed<'de> for BoundedBytes {
+    type Value = Vec<u8>;
 
-        fn visit_seq<A: de::SeqAccess<'de>>(
-            self,
-            mut sequence: A,
-        ) -> std::result::Result<Vec<u8>, A::Error> {
-            let mut bytes = Vec::new();
-            while let Some(byte) = sequence.next_element::<u8>()? {
-                if bytes.len() == MAX_BYTES {
-                    return Err(de::Error::custom(
-                        "checkpoint continuation exceeds 16 KiB field limit",
-                    ));
-                }
-                bytes.push(byte);
-            }
-            Ok(bytes)
-        }
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Vec<u8>, D::Error> {
+        deserializer.deserialize_seq(self)
     }
-    deserializer.deserialize_seq(Bytes)
+}
+
+impl<'de> de::Visitor<'de> for BoundedBytes {
+    type Value = Vec<u8>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "at most {} bytes", self.0)
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(
+        self,
+        mut sequence: A,
+    ) -> std::result::Result<Vec<u8>, A::Error> {
+        let mut bytes = Vec::new();
+        while let Some(byte) = sequence.next_element::<u8>()? {
+            if bytes.len() == self.0 {
+                return Err(de::Error::custom(
+                    "checkpoint continuation exceeds configured field limit",
+                ));
+            }
+            bytes.push(byte);
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum Field {
+    Version,
+    AppliedBytes,
+    PendingExtension,
+    PendingCommandReported,
+    ReplayState,
+    Shell,
+}
+
+struct ContinuationVisitor(CheckpointContinuationLimits);
+
+impl<'de> de::Visitor<'de> for ContinuationVisitor {
+    type Value = CheckpointContinuation;
+
+    fn visit_seq<A: de::SeqAccess<'de>>(
+        self,
+        mut sequence: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let continuation = CheckpointContinuation {
+            version: sequence
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(0, &self))?,
+            applied_bytes: sequence
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(1, &self))?,
+            pending_extension: sequence
+                .next_element_seed(BoundedBytes(MAX_BYTES))?
+                .ok_or_else(|| de::Error::invalid_length(2, &self))?,
+            pending_command_reported: sequence.next_element()?.unwrap_or(None),
+            replay_state: sequence
+                .next_element_seed(BoundedBytes(self.0.max_replay_state_bytes))?
+                .unwrap_or_default(),
+            shell: sequence.next_element()?.unwrap_or(None),
+            limits: self.0,
+        };
+        if sequence.next_element::<de::IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_length(7, &self));
+        }
+        continuation.validate().map_err(de::Error::custom)?;
+        Ok(continuation)
+    }
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("checkpoint continuation metadata")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut version = None;
+        let mut applied_bytes = None;
+        let mut pending_extension = None;
+        let mut pending_command_reported = None;
+        let mut replay_state = None;
+        let mut shell = None;
+        while let Some(field) = map.next_key()? {
+            match field {
+                Field::Version => read_field(&mut map, &mut version, "version")?,
+                Field::AppliedBytes => read_field(&mut map, &mut applied_bytes, "applied_bytes")?,
+                Field::PendingExtension => {
+                    if pending_extension.is_some() {
+                        return Err(de::Error::duplicate_field("pending_extension"));
+                    }
+                    pending_extension = Some(map.next_value_seed(BoundedBytes(MAX_BYTES))?);
+                }
+                Field::PendingCommandReported => {
+                    read_field(
+                        &mut map,
+                        &mut pending_command_reported,
+                        "pending_command_reported",
+                    )?;
+                }
+                Field::ReplayState => {
+                    if replay_state.is_some() {
+                        return Err(de::Error::duplicate_field("replay_state"));
+                    }
+                    replay_state =
+                        Some(map.next_value_seed(BoundedBytes(self.0.max_replay_state_bytes))?);
+                }
+                Field::Shell => read_field(&mut map, &mut shell, "shell")?,
+            }
+        }
+        let continuation = CheckpointContinuation {
+            version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+            applied_bytes: applied_bytes
+                .ok_or_else(|| de::Error::missing_field("applied_bytes"))?,
+            pending_extension: pending_extension
+                .ok_or_else(|| de::Error::missing_field("pending_extension"))?,
+            pending_command_reported: pending_command_reported.unwrap_or(None),
+            replay_state: replay_state.unwrap_or_default(),
+            shell: shell.unwrap_or(None),
+            limits: self.0,
+        };
+        continuation.validate().map_err(de::Error::custom)?;
+        Ok(continuation)
+    }
+}
+
+fn read_field<'de, A: de::MapAccess<'de>, T: Deserialize<'de>>(
+    map: &mut A,
+    field: &mut Option<T>,
+    name: &'static str,
+) -> std::result::Result<(), A::Error> {
+    if field.is_some() {
+        return Err(de::Error::duplicate_field(name));
+    }
+    *field = Some(map.next_value()?);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_with_limits(
+        value: &serde_json::Value,
+        limits: CheckpointContinuationLimits,
+    ) -> std::result::Result<CheckpointContinuation, serde_json::Error> {
+        CheckpointContinuation::deserialize_with_limits(value, limits)
+    }
+
+    #[test]
+    fn trusted_metadata_limits_do_not_relax_parser_or_format_safety() {
+        let limits = CheckpointContinuationLimits {
+            max_replay_state_bytes: MAX_BYTES + 1,
+        };
+        let session = Session::replay(SessionOptions::default()).unwrap();
+        let continuation = session
+            .checkpoint_continuation()
+            .unwrap()
+            .with_replay_state_with_limits(vec![7; MAX_BYTES + 1], limits)
+            .unwrap();
+        assert_eq!(continuation.limits(), limits);
+        let mut value = serde_json::to_value(&continuation).unwrap();
+        assert!(serde_json::from_value::<CheckpointContinuation>(value.clone()).is_err());
+        let decoded = decode_with_limits(&value, limits).unwrap();
+        assert_eq!(decoded.replay_state(), continuation.replay_state());
+        assert_eq!(decoded.limits(), limits);
+
+        let zero = CheckpointContinuationLimits {
+            max_replay_state_bytes: 0,
+        };
+        assert!(decode_with_limits(&value, zero).is_err());
+        value["replay_state"] = serde_json::json!([]);
+        assert!(decode_with_limits(&value, zero).is_ok());
+        value["limits"] = serde_json::json!({"max_replay_state_bytes": usize::MAX});
+        assert!(decode_with_limits(&value, limits).is_err());
+        value.as_object_mut().unwrap().remove("limits");
+        let mut pending = b"26;".to_vec();
+        pending.resize(MAX_BYTES + 1, b'x');
+        value["pending_extension"] = serde_json::json!(pending);
+        assert!(decode_with_limits(&value, limits).is_err());
+        value["pending_extension"] = serde_json::json!(b"7577;secret".as_slice());
+        assert!(decode_with_limits(&value, limits).is_err());
+
+        let duplicate = r#"{"version":2,"applied_bytes":0,"pending_extension":[],"replay_state":[],"replay_state":[]}"#;
+        let mut deserializer = serde_json::Deserializer::from_str(duplicate);
+        assert!(
+            CheckpointContinuation::deserialize_with_limits(&mut deserializer, limits).is_err()
+        );
+    }
 
     #[test]
     fn rejects_authority_unknown_versions_and_oversized_fields() {

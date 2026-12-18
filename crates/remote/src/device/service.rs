@@ -10,7 +10,7 @@ use crate::{
     Server, read_key,
 };
 use iroh::Endpoint;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::Write,
@@ -26,6 +26,47 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Independent owner, application, and enrollment admission pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdmissionLimits {
+    pub local_requests: usize,
+    pub owner_requests: usize,
+    pub pair_requests: usize,
+    pub registry: super::registry::Limits,
+}
+
+impl Default for AdmissionLimits {
+    fn default() -> Self {
+        Self {
+            local_requests: 64,
+            owner_requests: 8,
+            pair_requests: 8,
+            registry: Default::default(),
+        }
+    }
+}
+
+impl AdmissionLimits {
+    pub fn validate(&self) -> Result<()> {
+        self.registry.validate()?;
+        let maximum = Semaphore::MAX_PERMITS;
+        if [self.local_requests, self.owner_requests, self.pair_requests]
+            .into_iter()
+            .any(|value| value == 0 || value > maximum)
+            || self
+                .local_requests
+                .checked_add(self.owner_requests)
+                .is_none()
+        {
+            return Err(Error::Invalid(
+                "device admission exceeds channel capacity".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// No public discovery, tailnet access, file sharing, or processes by default.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -36,6 +77,8 @@ pub struct Config {
     pub files: Option<FileRoot>,
     pub relays: Vec<RelayUrl>,
     pub discovery: Discovery,
+    pub admission: AdmissionLimits,
+    pub server: crate::ServerConfig,
     #[cfg(feature = "tailnet")]
     pub tailnet: Option<super::tailnet::Tailnet>,
     /// Opt in to both publishing and receiving scoped directory records.
@@ -92,6 +135,8 @@ pub fn lock(dir: &Path) -> Result<StateLock> {
 pub struct Device {
     id: EndpointId,
     local: EndpointAddr,
+    admission: AdmissionLimits,
+    server_config: crate::ServerConfig,
     stop: CancellationToken,
     task: Option<JoinHandle<()>>,
 }
@@ -112,8 +157,10 @@ impl Device {
     }
 
     async fn start_inner(dir: &Path, config: Config, host: Option<Host>) -> Result<Self> {
+        config.admission.validate()?;
+        config.server.validate()?;
         let guard = lock(dir)?;
-        let registry = Arc::new(Registry::open(dir)?);
+        let registry = Arc::new(Registry::open_with_limits(dir, config.admission.registry)?);
         let secret = read_key(&dir.join("device.key"))?;
         let owner = read_key(&dir.join("owner.key"))?.public();
         if owner == secret.public() {
@@ -153,11 +200,19 @@ impl Device {
             .find(|s| s.ip().is_loopback())
             .ok_or_else(|| Error::Disconnected("no loopback address".into()))?;
         let local = EndpointAddr::from(loopback.id()).with_ip_addr(socket);
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(config.admission.pair_requests);
         let grants = registry.terminal_grants();
-        let server = Server::on_endpoint(endpoint.clone(), host, grants, files, tx);
+        let server = Server::on_endpoint_with_config(
+            endpoint.clone(),
+            host,
+            grants,
+            files,
+            tx,
+            config.server,
+        )?;
         let stop = CancellationToken::new();
         let runtime = Runtime {
+            admission: config.admission,
             server,
             #[cfg(feature = "directory")]
             directory_watches: Arc::new(Semaphore::new(32)),
@@ -189,6 +244,8 @@ impl Device {
         Ok(Self {
             id,
             local,
+            admission: config.admission,
+            server_config: config.server,
             stop,
             task: Some(task),
         })
@@ -199,6 +256,13 @@ impl Device {
     /// Public local endpoint to distribute to approved apps. Contains no keys or grants.
     pub fn local_addr(&self) -> &EndpointAddr {
         &self.local
+    }
+    pub fn admission_limits(&self) -> AdmissionLimits {
+        self.admission
+    }
+
+    pub fn server_config(&self) -> &crate::ServerConfig {
+        &self.server_config
     }
     pub async fn stopped(&self) {
         self.stop.cancelled().await;
@@ -217,9 +281,6 @@ impl Drop for Device {
     }
 }
 
-const LOCAL_REQUESTS: usize = 64;
-const OWNER_REQUESTS: usize = 8;
-
 async fn run(
     service: Runtime,
     local: Endpoint,
@@ -229,11 +290,11 @@ async fn run(
     let _cancel_on_exit = service.stop.clone().drop_guard();
     let mut requests = JoinSet::new();
     let mut enrollments = JoinSet::new();
-    let admission = Arc::new(Semaphore::new(8));
+    let admission = Arc::new(Semaphore::new(service.admission.pair_requests));
     // Authenticated application watches can remain pending indefinitely. Keep
     // their permits separate from both handshakes and owner administration.
-    let applications = Arc::new(Semaphore::new(LOCAL_REQUESTS));
-    let administration = Arc::new(Semaphore::new(OWNER_REQUESTS));
+    let applications = Arc::new(Semaphore::new(service.admission.local_requests));
+    let administration = Arc::new(Semaphore::new(service.admission.owner_requests));
     let mut handshakes = JoinSet::<Option<iroh::endpoint::Connection>>::new();
     let expiry = service.clone();
     requests.spawn(async move { expiry.expire_apps().await });
@@ -260,7 +321,7 @@ async fn run(
             }
             incoming=local.accept()=>{
                 let Some(incoming)=incoming else{break};
-                if handshakes.len()>=LOCAL_REQUESTS + OWNER_REQUESTS {incoming.refuse();continue;}
+                if handshakes.len()>=service.admission.local_requests + service.admission.owner_requests {incoming.refuse();continue;}
                 handshakes.spawn(async move {
                     timeout(Duration::from_secs(5), incoming).await.ok()?.ok()
                 });
@@ -285,4 +346,39 @@ async fn run(
     let service = Arc::into_inner(service).expect("all request owners joined");
     service.broker.shutdown().await;
     service.server.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_rejects_zero_and_platform_overflow() {
+        for limits in [
+            AdmissionLimits {
+                local_requests: 0,
+                ..Default::default()
+            },
+            AdmissionLimits {
+                owner_requests: 0,
+                ..Default::default()
+            },
+            AdmissionLimits {
+                pair_requests: usize::MAX,
+                ..Default::default()
+            },
+        ] {
+            assert!(limits.validate().is_err());
+        }
+        assert!(
+            AdmissionLimits {
+                local_requests: 1024,
+                owner_requests: 32,
+                pair_requests: 128,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
 }

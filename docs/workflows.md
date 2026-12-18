@@ -149,9 +149,17 @@ The callback must not block.
 
 `WorkflowSpec::validate` checks the complete graph without accessing sessions.
 `Workflow::new` also checks every session before any input can execute.
+Both use `WorkflowLimits::default()`.
 Both reject unknown dependencies, cycles, duplicate IDs, invalid observation sources, and invalid limits.
 
-| Bound | Default | Hard limit |
+Trusted hosts can supply `WorkflowLimits` to `WorkflowSpec::validate_with_limits` and `Workflow::new_with_limits`.
+These limits remain separate from the workflow request.
+Larger limits do not grant session access, authorize input, or enable private-data capture.
+Limits must admit positive step, concurrency, poll, subscription, condition-node, condition-depth, and ID budgets.
+Total input, output, condition-data, and dependency limits can be zero.
+The engine rejects excessive requests; it does not silently reduce their budgets.
+
+| Bound | Request default | Default host ceiling |
 |---|---:|---:|
 | Steps | Caller supplies steps | 1024 |
 | Concurrent running steps | 16 | 1024 |
@@ -159,11 +167,29 @@ Both reject unknown dependencies, cycles, duplicate IDs, invalid observation sou
 | Input bytes per poll | 64 KiB | 1 MiB |
 | Aggregate retained visible text (`max_output_bytes`) | 4 MiB | 16 MiB |
 | Total input bytes | Caller supplies input | 1 MiB |
+| Explicit dependencies per step | Caller supplies dependencies | 1024 |
 | Subscription deliveries per step | Caller supplies count | 1024 |
 | Condition nodes per step | Caller supplies condition | 1024 |
 | Condition depth | Caller supplies condition | 32 |
 | Total serialized condition data | Caller supplies conditions | 4 MiB |
 | Step ID length | Caller supplies IDs | 128 bytes |
+
+Every host ceiling in this table has a corresponding `WorkflowLimits` field.
+The existing `MAX_STEPS`, `MAX_INPUT_BYTES`, and `MAX_OUTPUT_BYTES` constants describe default host ceilings, not protocol constraints.
+
+```rust,ignore
+let mut limits = WorkflowLimits::default();
+limits.max_steps = 2048;
+limits.max_output_bytes = 32 * 1024 * 1024;
+spec.max_output_bytes = 24 * 1024 * 1024;
+let workflow = Workflow::new_with_limits(&scheduler, spec, limits)?;
+let effective = workflow.effective_config();
+```
+
+`effective_config()` reports the accepted ceilings, timeout, concurrency, poll budgets, and retained-output budget.
+Both configuration types support Serde and the `schema` feature.
+The operations host exposes these ceilings through `workflow::Policy`, with a separate `max_timeout_ms`.
+Its default timeout ceiling remains 24 hours.
 
 Each input action must fit one poll's byte budget.
 The workflow does not split an input action or repeat its guard check across chunks.

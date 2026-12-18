@@ -428,9 +428,15 @@ async fn released_response_reader_receives_typed_errors_as_legacy_results() {
                     } else {
                         Err(error)
                     };
-                    crate::server::reply(&mut wire, result, engine_errors, false)
-                        .await
-                        .unwrap();
+                    crate::server::reply(
+                        &mut wire,
+                        result,
+                        engine_errors,
+                        false,
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .unwrap();
                 }
             }
             connection.closed().await;

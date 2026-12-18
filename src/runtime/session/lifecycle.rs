@@ -123,6 +123,7 @@ impl Session {
             views: Default::default(),
             outbound,
             reply_policy: options.reply_policy,
+            title_report_enabled: options.title_report_enabled,
             terminal,
             #[cfg(feature = "pty")]
             pty,
@@ -171,6 +172,7 @@ impl Session {
             pending: true,
             force_frame: true,
         };
+        session.set_intelligence_retention(options.intelligence_retention);
         session.mouse_encoder.set_track_last_cell(true);
         session.refresh()?;
         Ok(session)

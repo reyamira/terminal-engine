@@ -101,6 +101,44 @@ Keep the cursor returned by `sync` or `watch` intact. A change between a
 visible-only screen and full history requires a new snapshot. The host selects
 it automatically. An application must discard the previous screen on replacement.
 
+## Owner admission policy
+
+The `serve` configuration accepts separate `admission` and `server` objects.
+Omitted fields keep the current defaults.
+
+```json
+{
+  "admission": {
+    "local_requests": 64,
+    "owner_requests": 8,
+    "pair_requests": 8,
+    "registry": {"invitations": 128, "guests": 32}
+  },
+  "server": {"connections": 32, "auxiliary_streams": 4, "providers": 16}
+}
+```
+
+Local requests include long-running application watches.
+Owner requests use a separate pool, so application watches cannot consume owner capacity.
+Pair requests bound enrollment work and its queue.
+Full pools reject new work instead of creating an unbounded queue.
+All counts must be positive and fit the platform's channel limits.
+
+Registry limits apply to new invitations and guest admission.
+Expired invitations and guests release capacity.
+Lower limits do not revoke existing grants.
+Failed guest admission does not consume its invitation.
+The private registry retains its separate 16 MiB storage bound.
+
+The owner-only `status` response reports effective `admission` and `server` values.
+Rust owners can use `Device::admission_limits` and `Device::server_config`.
+For offline registry users, use `Registry::open_with_limits` and `Registry::limits`.
+These settings never grant access, change consent, or restore a writer lease.
+
+`server.handshake_timeout` and `server.reply_timeout` accept durations as `{"secs":10,"nanos":0}`.
+Defaults are 10 seconds and 30 seconds, respectively.
+Reply timeouts bound completed-response delivery, not idle watches.
+
 An app identity proves possession of its key, not the name of the executable.
 Use a separate OS account or sandbox for the service if apps are untrusted.
 Never give apps access to `owner.key`, `device.key` or the registry. File
@@ -112,7 +150,7 @@ Credential readers reject symlinks, hard links and files with group or other per
 Run one device service. Give each publisher its own key and a separate
 owner-approved `Control::SetPublisher` grant (`grant publisher ID` in the panel).
 Client approval alone does not permit publication. Never copy the device key
-to an application. A device accepts up to 16 publishers.
+to an application. A device accepts 16 publishers by default.
 
 Give `DeviceClient::publish` an `Arc<Host>` and an explicit selection from
 `publishable_sessions`. Keep the returned `Publication` alive. Each publisher
@@ -120,6 +158,11 @@ uses one authenticated local connection for up to 256 sessions. The device
 routes terminal streams back over it, without opening an application listener.
 If the connection ends or shared membership changes, publish again explicitly.
 Keep pumping embedded owners until `Publication::shutdown` finishes.
+
+For local publisher capacity, use `DeviceClient::publish_with_config` with a `ServerConfig`.
+`Publication::config` reports that local policy.
+The device's separate `server` policy still controls its admission.
+The default local stream capacity is 192; it derives from connections and auxiliary streams.
 
 #### Typed application clients
 

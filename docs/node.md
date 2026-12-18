@@ -81,7 +81,8 @@ TypeScript uses the included declarations without a separate types package.
 Always await `shutdown()` in `finally`.
 Do not depend on garbage collection for child cleanup.
 Await dependent calls; concurrent calls can finish in another order.
-Only one wait can be active per session.
+The default permits one pending wait per session.
+Use `pendingOperationLimit` to set a larger finite capacity.
 An `AbortSignal` cancels a wait without closing the session.
 `waitExit` includes final output ingestion and PTY EOF.
 `waitText` alone does not prove process exit or final output drainage.
@@ -96,6 +97,77 @@ Raw output retention is opt-in through `outputLimit`.
 `takeEvents()` can return sensitive output and echoed input.
 An overflow raises `OUTPUT_OVERFLOW`; snapshots remain available.
 The default disables raw output retention.
+
+## Launch policies
+
+Optional policy groups preserve native defaults for omitted fields:
+
+```javascript
+const session = await Session.spawn({
+  program: '/bin/sh',
+  terminal: {
+    semanticCapture: 'metadata',
+    replyPolicy: 'host_managed',
+    titleReportEnabled: false,
+  },
+  retention: { commandCapacity: 512n, timelineCapacity: 8192n },
+  owner: { mailboxCapacity: 512n, requestsPerTurn: 128n, requestTimeBudgetMs: 2n },
+  pendingOperationLimit: 4n,
+});
+try {
+  const configuration = await session.effectiveConfiguration();
+  console.log(configuration);
+  // After validating a child request, submit the host's terminal reply:
+  await session.submitHostReply(Buffer.from('\x1b[0n'));
+} finally {
+  await session.shutdown();
+}
+```
+
+Policy counters use unsigned 64-bit `bigint` values.
+Platform address limits still apply to capacities.
+Mailbox capacity, requests per turn, and pending operation capacity must be positive.
+The owner checks its time budget between requests.
+An active request is indivisible.
+
+`effectiveConfiguration()` reports terminal, retention, owner, and pending operation settings.
+It includes effective values for omitted fields.
+Owner defaults are 256 queued requests, 64 requests per turn, and a 2-millisecond time budget.
+The default pending operation capacity is one.
+Increasing these limits does not grant access or enable capture.
+
+`terminal.semanticCapture` accepts `disabled`, `metadata`, or `full`.
+The default is `metadata`.
+Full capture also requires `terminal.fullCaptureConsent: true`.
+Full capture can retain sensitive terminal content.
+
+`terminal.replyPolicy` accepts `native`, `host_managed`, or `disabled`.
+The default is `native`.
+Only `host_managed` permits `submitHostReply()`.
+Host replies do not provide input receipts or prove child processing.
+Validate child requests before you submit a reply.
+
+`terminal.titleReportEnabled` controls title reports and defaults to `true`.
+`terminal.clipboardRead` and `terminal.clipboardWrite` default to `false`.
+`terminal.clipboardWriteMaxBytes` defaults to 64 MiB.
+The byte limit does not grant clipboard access.
+
+`terminal.imageStorageLimit` sets the decoded image byte budget per screen.
+Omit it to keep the native default.
+Set it to `0n` to disable image commands.
+`effectiveConfiguration()` reports the budget as `bigint`, or `null` when no limit is reported.
+
+`terminal.imageFileAccess`, `terminal.imageTempFileAccess`, and `terminal.imageSharedMemoryAccess` each default to `false`.
+These settings grant host resource access for image commands.
+Temporary-file access permits reads and deletion of validated temporary image files.
+Shared-memory access permits reads and unlinking of named shared-memory objects.
+An image budget does not enable these grants.
+
+`retention` controls `commandCapacity`, `promptCapacity`, `signalCapacity`, and `timelineCapacity`.
+Commands, prompts, and signals each default to 256 entries.
+Timeline retention defaults to zero.
+Zero disables retained entries, not live evidence.
+These settings do not change raw output retention through `outputLimit`.
 
 ## Versions and upgrades
 

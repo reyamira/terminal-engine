@@ -16,7 +16,8 @@ use crate::{
     network::{self, Wire},
 };
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+mod config;
+pub use config::ClientConfig;
 mod commands;
 mod connection;
 mod diagnostics;
@@ -100,6 +101,7 @@ pub struct Client {
 
 struct Inner {
     endpoint: Endpoint,
+    config: ClientConfig,
     owns_endpoint: bool,
     addr: EndpointAddr,
     state: Mutex<State>,
@@ -125,6 +127,11 @@ struct Live {
 }
 
 impl Client {
+    /// Effective validated deadlines shared by all clones.
+    pub fn config(&self) -> &ClientConfig {
+        &self.inner.config
+    }
+
     pub fn id(&self) -> EndpointId {
         self.inner.endpoint.id()
     }
@@ -174,7 +181,7 @@ impl Client {
 
     async fn lock(&self) -> Result<tokio::sync::MutexGuard<'_, State>> {
         self.until_closed(async {
-            tokio::time::timeout(REQUEST_TIMEOUT, self.inner.state.lock())
+            tokio::time::timeout(self.inner.config.request_timeout, self.inner.state.lock())
                 .await
                 .map_err(|_| Error::Disconnected("command queue deadline exceeded".into()))
         })

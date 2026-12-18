@@ -1,6 +1,8 @@
 mod authorization;
+mod config;
 mod connection;
 mod streams;
+pub use config::ServerConfig;
 
 #[cfg(feature = "device")]
 pub(crate) use authorization::wait_expiry;
@@ -13,8 +15,6 @@ pub(crate) use streams::reply;
 mod providers;
 #[cfg(feature = "device")]
 pub(crate) use providers::Provider;
-#[cfg(feature = "device")]
-pub(crate) const MAX_PROVIDER_STREAMS: usize = CLIENTS * (AUX_STREAMS + 2);
 
 use crate::{
     Access, EndpointAddr, EndpointId, Error, Files, Host, Network, Request, Response, Result,
@@ -30,14 +30,9 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-const CLIENTS: usize = 32;
-const AUX_STREAMS: usize = 4;
-// Limit incomplete handshakes and stalled sends, not an idle user's thinking time.
-const HANDSHAKE: Duration = Duration::from_secs(10);
-const REPLY: Duration = Duration::from_secs(30);
-
 struct Service {
     host: Arc<Host>,
+    config: ServerConfig,
     #[cfg(feature = "device")]
     providers: Mutex<HashMap<EndpointId, Arc<Provider>>>,
     #[cfg(feature = "directory")]
@@ -90,10 +85,22 @@ impl Server {
         peers: HashMap<EndpointId, Access>,
         files: Option<Files>,
     ) -> Result<Self> {
+        Self::bind_with_config(network, host, peers, files, ServerConfig::default()).await
+    }
+
+    pub async fn bind_with_config(
+        network: Network,
+        host: Host,
+        peers: HashMap<EndpointId, Access>,
+        files: Option<Files>,
+        config: ServerConfig,
+    ) -> Result<Self> {
+        config.validate()?;
         let endpoint = network.bind().await?;
         Ok(Self::start(
             endpoint,
             Service {
+                config,
                 host: Arc::new(host),
                 #[cfg(feature = "device")]
                 providers: Mutex::default(),
@@ -123,9 +130,24 @@ impl Server {
         files: Option<Files>,
         pair: tokio::sync::mpsc::Sender<Connection>,
     ) -> Self {
-        Self::start(
+        Self::on_endpoint_with_config(endpoint, host, peers, files, pair, ServerConfig::default())
+            .expect("default server policy is valid")
+    }
+
+    #[cfg(feature = "device")]
+    pub fn on_endpoint_with_config(
+        endpoint: iroh::Endpoint,
+        host: Host,
+        peers: HashMap<EndpointId, crate::device::Grant>,
+        files: Option<Files>,
+        pair: tokio::sync::mpsc::Sender<Connection>,
+        config: ServerConfig,
+    ) -> Result<Self> {
+        config.validate()?;
+        Ok(Self::start(
             endpoint,
             Service {
+                config,
                 host: Arc::new(host),
                 providers: Mutex::default(),
                 #[cfg(feature = "directory")]
@@ -140,7 +162,7 @@ impl Server {
                 .into_iter()
                 .map(|(id, grant)| (id, grant.into()))
                 .collect(),
-        )
+        ))
     }
 
     /// Serve a shared host without owning the host or supplied endpoint lifetime.
@@ -151,12 +173,24 @@ impl Server {
         peers: HashMap<EndpointId, Access>,
         files: Option<Files>,
     ) -> Result<Self> {
+        Self::on_shared_endpoint_with_config(endpoint, host, peers, files, ServerConfig::default())
+    }
+
+    pub fn on_shared_endpoint_with_config(
+        endpoint: iroh::Endpoint,
+        host: Arc<Host>,
+        peers: HashMap<EndpointId, Access>,
+        files: Option<Files>,
+        config: ServerConfig,
+    ) -> Result<Self> {
+        config.validate()?;
         if endpoint.is_closed() {
             return Err(Error::Disconnected("endpoint is closed".into()));
         }
         Ok(Self::start_with_ownership(
             endpoint,
             Service {
+                config,
                 host,
                 #[cfg(feature = "device")]
                 providers: Mutex::default(),
@@ -204,6 +238,11 @@ impl Server {
             stop,
             task: Some(task),
         }
+    }
+
+    /// Effective validated listener policy, including unchanged defaults.
+    pub fn config(&self) -> &ServerConfig {
+        &self.service.config
     }
 
     pub fn addr(&self) -> EndpointAddr {

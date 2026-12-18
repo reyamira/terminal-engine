@@ -8,6 +8,7 @@ mod lifecycle;
 mod protocol;
 #[cfg(feature = "session")]
 mod reports;
+mod retention;
 #[cfg(feature = "session")]
 mod signals;
 mod timeline;

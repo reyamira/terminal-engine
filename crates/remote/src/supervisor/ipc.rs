@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 const ALPN: &[u8] = b"terminal-engine/supervisor/1";
 const DEADLINE: Duration = Duration::from_secs(45);
-const CONNECTIONS: usize = 16;
 const MAX_STATUS: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -172,8 +171,9 @@ pub(super) async fn serve(
     instance: Uuid,
     calls: mpsc::Sender<Call>,
     stop: CancellationToken,
+    connections: usize,
 ) {
-    let admission = Arc::new(Semaphore::new(CONNECTIONS));
+    let admission = Arc::new(Semaphore::new(connections));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {

@@ -80,6 +80,43 @@ async fn share(h: &Path, d: &Path) -> Vec<SessionId> {
 }
 
 #[tokio::test]
+async fn owner_admission_reports_effective_policy_without_app_access() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("device");
+    let admission = terminal_engine_remote::device::AdmissionLimits {
+        local_requests: 2,
+        owner_requests: 1,
+        pair_requests: 1,
+        registry: registry::Limits {
+            invitations: 2,
+            guests: 1,
+        },
+    };
+    let node = start(
+        &directory,
+        Config {
+            admission,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(node.admission_limits(), admission);
+    let state = control(&directory, Control::Status).await.unwrap();
+    assert_eq!(state["admission"], serde_json::to_value(admission).unwrap());
+    assert_eq!(
+        state["server"],
+        serde_json::to_value(node.server_config()).unwrap()
+    );
+    let application = app(&directory, &node, "app", false).await;
+    assert!(matches!(
+        application.call(Control::Status).await,
+        Err(Error::Denied)
+    ));
+    application.close().await;
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn separate_local_apps_share_a_device_but_not_authority() {
     tokio::time::timeout(Duration::from_secs(18), async {
         let base = tempfile::tempdir().unwrap();

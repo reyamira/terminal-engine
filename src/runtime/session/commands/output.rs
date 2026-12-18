@@ -1,9 +1,6 @@
 //! Shell metadata retains native anchors rather than copies of terminal output.
 use crate::session::{Session, format_selection};
-use crate::{
-    COMMAND_HISTORY_LIMIT, CommandId, CommandRecord, PROMPT_HISTORY_LIMIT, PromptId, PromptRecord,
-    Result, ShellPhase,
-};
+use crate::{CommandHistory, CommandId, CommandRecord, PromptId, PromptRecord, Result, ShellPhase};
 use libghostty_vt::{
     Terminal,
     fmt::Format,
@@ -85,6 +82,25 @@ impl FreshOutput {
 }
 
 impl OutputMarks {
+    /// Release anchors together with their structured history. Both ID streams
+    /// are ordered, so synchronization is linear rather than one search per mark.
+    pub(crate) fn retain_history(&mut self, history: &CommandHistory) {
+        let mut commands = history.commands().peekable();
+        self.commands.retain(|mark| {
+            while commands.peek().is_some_and(|record| record.id < mark.id) {
+                commands.next();
+            }
+            commands.peek().is_some_and(|record| record.id == mark.id)
+        });
+        let mut prompts = history.prompts().peekable();
+        self.prompts.retain(|mark| {
+            while prompts.peek().is_some_and(|record| record.id < mark.id) {
+                prompts.next();
+            }
+            prompts.peek().is_some_and(|record| record.id == mark.id)
+        });
+    }
+
     /// Native OSC boundaries exclude reports from output evidence, including
     /// split ESC introducers and the second byte of ST.
     pub(crate) fn observe_stream(
@@ -184,9 +200,6 @@ impl OutputMarks {
             x: term.cursor_x()?,
             y: term.cursor_y()?.into(),
         }))?;
-        if self.prompts.len() == PROMPT_HISTORY_LIMIT {
-            self.prompts.pop_front();
-        }
         self.prompts.push_back(PromptMark {
             id: record.id,
             start,
@@ -209,19 +222,15 @@ impl OutputMarks {
         };
         match phase {
             ShellPhase::OutputStart if record.is_active() => {
-                if self
+                let Err(index) = self
                     .commands
-                    .back()
-                    .is_some_and(|mark| mark.id == record.id)
-                {
+                    .binary_search_by_key(&record.id, |mark| mark.id)
+                else {
                     return Ok(());
-                }
+                };
                 let start = term.track_grid_ref(Point::Active(cursor))?;
                 let start_exclusive = term.is_cursor_pending_wrap()?;
-                if self.commands.len() == COMMAND_HISTORY_LIMIT {
-                    self.commands.pop_front();
-                }
-                self.commands.push_back(OutputMark {
+                let mark = OutputMark {
                     id: record.id,
                     start,
                     start_exclusive,
@@ -229,7 +238,8 @@ impl OutputMarks {
                     empty: false,
                     activity: false,
                     closed: false,
-                });
+                };
+                self.commands.insert(index, mark);
             }
             ShellPhase::CommandEnd => {
                 let Some(mark) = self.commands.iter_mut().find(|mark| mark.id == record.id) else {

@@ -76,6 +76,7 @@ async fn publisher_typed_input_preflight_preserves_legacy_attachment() {
                     daemon.id(),
                     Access::ALL,
                     Request::Attach { session },
+                    ServerConfig::default(),
                 )
                 .await
                 .unwrap();

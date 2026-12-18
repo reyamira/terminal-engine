@@ -1,8 +1,9 @@
 use crate::{
     Operation, OperationPoll, PendingOperation, Permissions, TerminalOperations,
     contract::{Failure, TerminalRequest},
+    policy::{OperationPolicies, OwnerPolicy},
 };
-use std::{num::NonZeroUsize, sync::mpsc::TrySendError, time::Instant};
+use std::{sync::mpsc::TrySendError, time::Instant};
 use terminal_engine::{
     Scheduler, SchedulerWake, SessionUpdate,
     automation::owner::{Handler, Owner},
@@ -35,18 +36,17 @@ impl Drop for CancelOnDrop {
 }
 
 impl Connection {
-    pub(crate) fn new(permissions: Permissions) -> Result<Self, Failure> {
-        Self::with_pending_limit(permissions, crate::host::DEFAULT_PENDING_LIMIT)
-    }
-
-    pub(crate) fn with_pending_limit(
+    pub(crate) fn with_policies(
         permissions: Permissions,
-        limit: NonZeroUsize,
+        policies: OperationPolicies,
+        owner_policy: OwnerPolicy,
     ) -> Result<Self, Failure> {
-        let owner = Owner::spawn("terminal-operations", move || {
+        let mut operations = TerminalOperations::with_policies(permissions, policies)?;
+        operations.set_owner_policy(owner_policy);
+        let owner = Owner::spawn_with_config("terminal-operations", owner_policy, move || {
             Ok::<_, Failure>(Engine {
                 scheduler: Scheduler::default(),
-                operations: TerminalOperations::with_pending_limit(permissions, limit),
+                operations,
                 pending: Vec::new(),
             })
         })

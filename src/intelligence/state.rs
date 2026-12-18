@@ -23,6 +23,32 @@ pub struct Intelligence {
 }
 
 impl Intelligence {
+    /// Create independent history with host-selected retention budgets.
+    pub fn with_retention_policy(policy: super::IntelligenceRetention) -> Self {
+        let mut intelligence = Self::default();
+        intelligence.set_retention_policy(policy);
+        intelligence
+    }
+
+    /// Apply retention budgets immediately without changing capture consent.
+    /// Shrinking evicts old entries. Live command evidence survives until closure.
+    pub fn set_retention_policy(&mut self, policy: super::IntelligenceRetention) {
+        self.commands
+            .set_capacities(policy.command_capacity, policy.prompt_capacity);
+        self.signals.set_capacity(policy.signal_capacity);
+        self.set_semantic_timeline_capacity(policy.timeline_capacity);
+    }
+
+    /// Effective capacities. Active commands can exceed the command budget.
+    pub fn retention_policy(&self) -> super::IntelligenceRetention {
+        super::IntelligenceRetention {
+            command_capacity: self.commands.command_capacity(),
+            prompt_capacity: self.commands.prompt_capacity(),
+            signal_capacity: self.signals.capacity(),
+            timeline_capacity: self.timeline.capacity(),
+        }
+    }
+
     /// Borrow session-lifetime protocol evidence without allocating a snapshot.
     pub fn capabilities(&self) -> &super::SignalCapabilities {
         &self.state.capabilities
@@ -70,16 +96,14 @@ impl Intelligence {
         }
         self.state.application = Some(application);
         self.state.revision = self.state.revision.saturating_add(1);
-        self.signals.push_observation(super::SignalTransition {
+        let observation = super::SignalTransition {
             revision: self.state.revision,
             source: IntelligenceSource::TerminalModes,
             kind: super::SignalTransitionKind::InteractiveApplication(application),
-        });
-        self.timeline.observe(
-            self.signals.latest().expect("observed modes"),
-            &self.state,
-            &self.commands,
-        );
+        };
+        self.timeline
+            .observe(&observation, &self.state, &self.commands);
+        self.signals.push_observation(observation);
     }
 
     /// Supply host lifecycle evidence when capture starts, not a child process claim.
@@ -151,6 +175,11 @@ impl Intelligence {
 
     pub fn latest_command(&self) -> Option<&CommandRecord> {
         self.commands.latest_command()
+    }
+
+    #[cfg(feature = "document")]
+    pub(crate) fn evicted_context_exits(&self) -> &[CommandRecord] {
+        self.commands.evicted_context_exits()
     }
 
     pub fn active_command(&self) -> Option<&CommandRecord> {
@@ -260,12 +289,19 @@ impl Intelligence {
         let observed = self.observe_capability(event, changed);
         if changed || observed {
             self.state.revision = self.state.revision.saturating_add(1);
-            self.signals.push(event, &self.state, context_exit_reported);
-            self.timeline.observe(
-                self.signals.latest().expect("observed signal"),
-                &self.state,
-                &self.commands,
-            );
+            if self.signals.capacity() != 0 || self.timeline.capacity() != 0 {
+                let observation = super::history::SignalHistory::observation(
+                    event,
+                    &self.state,
+                    context_exit_reported,
+                );
+                self.timeline
+                    .observe(&observation, &self.state, &self.commands);
+                self.signals.push_observation(observation);
+            } else {
+                // Disabled timelines still advance their cursor and report gaps.
+                self.timeline.omit();
+            }
         }
         changed || observed
     }

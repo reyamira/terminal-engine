@@ -6,7 +6,9 @@ use std::{
 
 use super::{ShellPhase, ShellPromptKind, ShellProtocol, ShellSignal};
 
+/// Default retained command capacity, excluding excess live scope evidence.
 pub const COMMAND_HISTORY_LIMIT: usize = 256;
+/// Default retained primary-prompt capacity.
 pub const PROMPT_HISTORY_LIMIT: usize = 256;
 
 /// Session-local identity. IDs remain ordered and are never reused after a reset.
@@ -79,7 +81,7 @@ pub struct PromptRecord {
 
 /// Read-only retained metadata, oldest first. Eviction does not change IDs.
 /// Records contain no command text, output, cwd, titles, or error descriptions.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct CommandHistory {
     commands: VecDeque<CommandRecord>,
     prompts: VecDeque<PromptRecord>,
@@ -87,6 +89,12 @@ pub struct CommandHistory {
     next_prompt: u64,
     root: ShellScope,
     scopes: Vec<ShellScope>,
+    command_capacity: usize,
+    prompt_capacity: usize,
+    // Current observation supports timeline and document consumers without history.
+    latest_observation: Option<CommandRecord>,
+    #[cfg(feature = "document")]
+    evicted_context_exits: Vec<CommandRecord>,
 }
 
 #[derive(Default, Debug)]
@@ -96,7 +104,66 @@ struct ShellScope {
     pending_prompt: Option<PromptId>,
 }
 
+impl Default for CommandHistory {
+    fn default() -> Self {
+        Self {
+            commands: VecDeque::new(),
+            prompts: VecDeque::new(),
+            next_command: 0,
+            next_prompt: 0,
+            root: ShellScope::default(),
+            scopes: Vec::new(),
+            command_capacity: COMMAND_HISTORY_LIMIT,
+            prompt_capacity: PROMPT_HISTORY_LIMIT,
+            latest_observation: None,
+            #[cfg(feature = "document")]
+            evicted_context_exits: Vec::new(),
+        }
+    }
+}
+
 impl CommandHistory {
+    #[cfg(feature = "document")]
+    pub(super) fn evicted_context_exits(&self) -> &[CommandRecord] {
+        &self.evicted_context_exits
+    }
+
+    pub fn command_capacity(&self) -> usize {
+        self.command_capacity
+    }
+
+    pub fn prompt_capacity(&self) -> usize {
+        self.prompt_capacity
+    }
+
+    pub(super) fn set_capacities(&mut self, commands: usize, prompts: usize) {
+        self.command_capacity = commands;
+        self.prompt_capacity = prompts;
+        self.trim_commands();
+        while self.prompts.len() > prompts {
+            self.prompts.pop_front();
+        }
+        if prompts == 0 {
+            self.prompts = VecDeque::new();
+        }
+    }
+
+    fn trim_commands(&mut self) {
+        while self.commands.len() > self.command_capacity {
+            let Some(index) = self
+                .commands
+                .iter()
+                .position(|command| !command.is_active())
+            else {
+                break;
+            };
+            self.commands.remove(index);
+        }
+        if self.commands.is_empty() && self.command_capacity == 0 {
+            self.commands = VecDeque::new();
+        }
+    }
+
     pub fn commands(&self) -> impl DoubleEndedIterator<Item = &CommandRecord> + ExactSizeIterator {
         self.commands.iter()
     }
@@ -135,7 +202,7 @@ impl CommandHistory {
     }
 
     pub fn latest_command(&self) -> Option<&CommandRecord> {
-        self.commands.iter().max_by_key(|command| command.revision)
+        self.latest_observation.as_ref()
     }
 
     pub fn active_command(&self) -> Option<&CommandRecord> {
@@ -189,6 +256,8 @@ impl CommandHistory {
         revision: u64,
         at: Instant,
     ) -> bool {
+        #[cfg(feature = "document")]
+        self.evicted_context_exits.clear();
         let mut changed = false;
         let mut common = 0;
         for context in contexts
@@ -247,16 +316,18 @@ impl CommandHistory {
                     .checked_add(1)
                     .expect("prompt IDs exhausted");
                 let id = PromptId(self.next_prompt);
-                if self.prompts.len() == PROMPT_HISTORY_LIMIT {
-                    self.prompts.pop_front();
+                if self.prompt_capacity != 0 {
+                    if self.prompts.len() == self.prompt_capacity {
+                        self.prompts.pop_front();
+                    }
+                    self.prompts.push_back(PromptRecord {
+                        id,
+                        protocol: signal.protocol,
+                        revision,
+                        at,
+                        kind: signal.prompt_kind,
+                    });
                 }
-                self.prompts.push_back(PromptRecord {
-                    id,
-                    protocol: signal.protocol,
-                    revision,
-                    at,
-                    kind: signal.prompt_kind,
-                });
                 self.scope_mut().pending_prompt = Some(id);
                 true
             }
@@ -265,6 +336,7 @@ impl CommandHistory {
                     && let Some(command) = self.commands.iter_mut().find(|command| command.id == id)
                 {
                     command.revision = revision;
+                    self.latest_observation = Some(*command);
                 } else {
                     self.push_command(Some(at), revision, signal.protocol);
                 }
@@ -301,6 +373,9 @@ impl CommandHistory {
         self.prompts.clear();
         self.root = ShellScope::default();
         self.scopes.clear();
+        self.latest_observation = None;
+        #[cfg(feature = "document")]
+        self.evicted_context_exits.clear();
         changed
     }
 
@@ -315,16 +390,6 @@ impl CommandHistory {
             .checked_add(1)
             .expect("command IDs exhausted");
         let id = CommandId(self.next_command);
-        if self.commands.len() == COMMAND_HISTORY_LIMIT {
-            // At most 33 reported shell scopes can be active. Keep their evidence
-            // while evicting the oldest closed command, rather than losing a parent.
-            let oldest_closed = self
-                .commands
-                .iter()
-                .position(|command| !command.is_active())
-                .expect("bounded shell depth leaves closed history");
-            self.commands.remove(oldest_closed);
-        }
         let parent_id = self
             .scopes
             .iter()
@@ -349,7 +414,9 @@ impl CommandHistory {
             boundary: None,
             exit_code: None,
         });
+        self.latest_observation = self.commands.back().copied();
         self.scope_mut().active = Some(id);
+        self.trim_commands();
     }
 
     fn close(
@@ -381,6 +448,14 @@ impl CommandHistory {
         command.boundary_at = Some(at);
         command.boundary = Some(boundary);
         command.exit_code = exit_code;
+        self.latest_observation = Some(*command);
+        self.trim_commands();
+        // Document capture consumes this boundary independently of history retention.
+        #[cfg(feature = "document")]
+        if boundary == CommandBoundary::ContextExit && self.command(id).is_none() {
+            self.evicted_context_exits
+                .push(self.latest_observation.expect("closed command"));
+        }
         true
     }
 }

@@ -385,7 +385,13 @@ async fn authenticated_network_runs_named_tasks_and_preserves_background_ownersh
     };
     let client = Client::connect(&device, address.clone()).await.unwrap();
     assert_eq!(client.peer(), host.id());
-    assert_eq!(client.environment().await.unwrap().operations.len(), 3);
+    let environment = client.environment().await.unwrap();
+    assert_eq!(environment.operations.len(), 3);
+    assert_eq!(environment.limits.as_ref(), Some(service.limits()));
+    assert_eq!(
+        environment.transport.as_ref(),
+        Some(service.transport_config())
+    );
     let mut rejected = Command::new("echo", 1);
     rejected
         .parameters
@@ -672,6 +678,160 @@ async fn grant_expiration_cancels_a_running_process_and_denies_reads() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn owner_selected_execution_limits_capture_larger_jobs_without_grant_bypass() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut policy = Policy::default();
+    policy.limits.workers = 33;
+    policy.limits.queue = 1025;
+    policy.limits.history = 1025;
+    policy.limits.history_page = 129;
+    policy.limits.history_bytes = 257 * 1024 * 1024;
+    policy.limits.output_bytes = 1024 * 1024 + 1;
+    policy.limits.artifact_bytes = 8 * 1024 * 1024 + 1;
+    policy.limits.connections = 65;
+    policy.limits.streams_per_connection = 33;
+    policy.limits.principals = 1;
+    policy.transport.wait_timeout = Duration::from_secs(31);
+    let mut export = operation(
+        "head -c 1048577 /dev/zero; head -c 8388609 /dev/zero > \"$TERMINAL_ENGINE_ARTIFACT_DIR/large\"",
+        directory.path(),
+    );
+    export.timeout = Duration::from_secs(3601);
+    export.artifacts.insert("large".into(), "large".into());
+    policy.operations.insert("export".into(), export);
+    let expected_limits = policy.limits.clone();
+    let expected_transport = policy.transport.clone();
+    let server = Server::start(policy).await.unwrap();
+    let service = server.service();
+    assert_eq!(service.limits(), &expected_limits);
+    assert_eq!(service.transport_config(), &expected_transport);
+    let owner = peer();
+    service.set_grant(owner, grant(&["export"])).unwrap();
+    let environment = service.environment(owner).unwrap();
+    assert_eq!(environment.limits.as_ref(), Some(&expected_limits));
+    assert_eq!(environment.transport.as_ref(), Some(&expected_transport));
+    assert_eq!(environment.operations[0].timeout_ms, 3_601_000);
+    let command = Command::new("export", 1);
+    service.submit(owner, command.clone()).unwrap();
+    assert_eq!(
+        service
+            .wait(owner, command.id, Duration::from_secs(31))
+            .await
+            .unwrap()
+            .status,
+        Status::Succeeded
+    );
+    let result = service.result(owner, command.id).unwrap().unwrap();
+    assert_eq!(result.stdout.bytes, vec![0; expected_limits.output_bytes]);
+    assert!(!result.stdout.truncated);
+    assert_eq!(service.history(owner, None, 129).unwrap()[0].id, command.id);
+    let manifest = service
+        .artifact_manifest(owner, command.id, "large")
+        .unwrap();
+    manifest.validate().unwrap();
+    assert_eq!(
+        manifest.artifact.size,
+        expected_limits.artifact_bytes as u64
+    );
+    let tail = service
+        .artifact(owner, command.id, "large", 8 * 1024 * 1024)
+        .unwrap();
+    manifest.verify_range(&tail).unwrap();
+    assert_eq!(tail.bytes, [0]);
+    // Capacity changes neither disclose data nor discard revoked replay slots.
+    let stranger = peer();
+    assert!(matches!(
+        service.result(stranger, command.id),
+        Err(Error::Denied)
+    ));
+    service.revoke(owner);
+    assert!(matches!(
+        service.set_grant(stranger, grant(&["export"])),
+        Err(Error::Busy)
+    ));
+    service.set_grant(owner, grant(&["export"])).unwrap();
+    assert_eq!(service.last_sequence(owner).unwrap(), 1);
+    server.shutdown().await;
+}
+
+#[test]
+fn execution_policy_rejects_wire_size_and_accounting_overflow() {
+    let mut policy = Policy::default();
+    policy.limits.output_bytes = super::super::MAX_OUTPUT_BYTES + 1;
+    assert!(matches!(policy.validate(), Err(Error::Invalid(_))));
+    let mut policy = Policy::default();
+    policy.limits.workers = usize::MAX;
+    assert!(matches!(policy.validate(), Err(Error::Invalid(_))));
+    let mut policy = Policy::default();
+    policy.limits.history_bytes = usize::MAX;
+    assert!(matches!(policy.validate(), Err(Error::Invalid(_))));
+    let mut policy = Policy::default();
+    policy.transport.wait_timeout = Duration::MAX;
+    assert!(matches!(policy.validate(), Err(Error::Invalid(_))));
+    let mut policy = Policy::default();
+    let mut operation = Operation::new("/bin/printf", "/tmp");
+    operation.timeout = Duration::MAX;
+    policy.operations.insert("overflow".into(), operation);
+    assert!(matches!(policy.validate(), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn old_environment_replies_do_not_claim_effective_limits() {
+    let environment: super::super::Environment = serde_json::from_str(
+        r#"{"os":"unix","architecture":"x86_64","engine_version":"old","operations":[]}"#,
+    )
+    .unwrap();
+    assert!(environment.limits.is_none());
+    assert!(environment.transport.is_none());
+}
+
 #[cfg(feature = "delivery-store")]
 #[path = "durable_tests.rs"]
 mod durable;
+
+#[tokio::test]
+async fn history_pages_keep_newest_owned_tasks_and_apply_the_cursor_before_selection() {
+    let mut policy = Policy::default();
+    policy.limits.history_page = 3;
+    policy
+        .operations
+        .insert("echo".into(), Operation::new("/bin/printf", "/tmp"));
+    let server = Server::start(policy).await.unwrap();
+    let service = server.service();
+    let owner = peer();
+    let other = peer();
+    service.set_grant(owner, grant(&["echo"])).unwrap();
+    service.set_grant(other, grant(&["echo"])).unwrap();
+    for sequence in 1..=10 {
+        service
+            .submit(owner, Command::new("echo", sequence))
+            .unwrap();
+        service
+            .submit(other, Command::new("echo", sequence + 100))
+            .unwrap();
+    }
+    let sequences = |tasks: Vec<Task>| {
+        tasks
+            .into_iter()
+            .map(|task| task.sequence)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sequences(service.history(owner, None, 3).unwrap()),
+        [10, 9, 8]
+    );
+    assert_eq!(
+        sequences(service.history(owner, Some(8), 3).unwrap()),
+        [7, 6, 5]
+    );
+    assert_eq!(
+        sequences(service.history(other, None, 3).unwrap()),
+        [110, 109, 108]
+    );
+    assert!(matches!(
+        service.history(owner, None, 4),
+        Err(Error::Invalid(_))
+    ));
+    server.shutdown().await;
+}

@@ -9,9 +9,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
-
 pub(super) struct RequestFrame {
     frame: Vec<u8>,
     _bytes: OwnedSemaphorePermit,
@@ -93,13 +90,13 @@ pub(super) async fn connection(
 ) {
     let cancellation = shutdown.child_token();
     let (reader, mut writer) = stream.into_split();
-    let (sender, mut receiver) = mpsc::channel(16);
+    let (sender, mut receiver) = mpsc::channel(host.config.max_queued_requests_per_client);
     let reader = tokio::spawn(read_requests(
         BufReader::new(reader),
         sender,
         budget,
         cancellation.clone(),
-        REQUEST_TIMEOUT,
+        host.config.request_timeout(),
     ));
     let mut attached = None;
     loop {
@@ -118,7 +115,7 @@ pub(super) async fn connection(
             &frame,
             &cancellation,
             &shutdown,
-            REPLY_TIMEOUT,
+            host.config.reply_timeout(),
             host.disconnect(&mut attached),
         )
         .await

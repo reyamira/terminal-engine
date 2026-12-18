@@ -3,10 +3,13 @@
 //! Steps execute once. Conditions use the existing native and explicit-report
 //! predicates. No scheduler borrow survives a poll, and no worker threads start.
 
+mod limits;
 mod runtime;
 #[cfg(test)]
 mod tests;
 mod validation;
+
+pub use limits::{WorkflowEffectiveConfig, WorkflowLimits};
 
 use super::{Cancel, Condition, RevisionGuard};
 use crate::{InputReceipt, Scheduler, SessionId, SessionUpdate};
@@ -16,8 +19,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Default host ceiling. Trusted hosts can override it with [`WorkflowLimits`].
 pub const MAX_STEPS: usize = 1024;
+/// Default host ceiling. Trusted hosts can override it with [`WorkflowLimits`].
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+/// Default host ceiling. Trusted hosts can override it with [`WorkflowLimits`].
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
@@ -323,12 +329,10 @@ pub struct Workflow {
     started: Instant,
     deadline: Instant,
     cancel: Cancel,
-    max_concurrency: usize,
-    max_steps_per_poll: usize,
-    max_input_bytes_per_poll: usize,
     output_budget: runtime::OutputBudget,
     cursor: usize,
     completed: bool,
+    effective_config: WorkflowEffectiveConfig,
 }
 
 impl Workflow {
@@ -376,6 +380,10 @@ impl Workflow {
 
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+    /// Report the validated host ceilings and accepted execution budgets.
+    pub fn effective_config(&self) -> &WorkflowEffectiveConfig {
+        &self.effective_config
     }
     pub fn cancellation_handle(&self) -> Cancel {
         self.cancel.clone()

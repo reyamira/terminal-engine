@@ -8,6 +8,7 @@ use super::{
     ProgramState, ProgressSignal, ShellSignal, TerminalIntelligence,
 };
 
+/// Default retained signal-transition capacity.
 pub const SIGNAL_HISTORY_LIMIT: usize = 256;
 
 /// Evidence from accepted reports, not a claim that absent protocols are unsupported.
@@ -95,12 +96,34 @@ pub struct SignalMatch {
     pub next_revision: u64,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct SignalHistory(VecDeque<SignalTransition>);
+#[derive(Debug)]
+pub(super) struct SignalHistory {
+    entries: VecDeque<SignalTransition>,
+    capacity: usize,
+}
+
+impl Default for SignalHistory {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity: SIGNAL_HISTORY_LIMIT,
+        }
+    }
+}
 
 impl SignalHistory {
-    pub fn latest(&self) -> Option<&SignalTransition> {
-        self.0.back()
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        while self.entries.len() > capacity {
+            self.entries.pop_front();
+        }
+        if capacity == 0 {
+            self.entries = VecDeque::new();
+        }
     }
 
     pub fn matches(
@@ -110,12 +133,12 @@ impl SignalHistory {
         mut predicate: impl FnMut(&SignalTransition) -> bool,
     ) -> SignalMatch {
         let oldest = self
-            .0
+            .entries
             .front()
             .map_or(revision.saturating_add(1), |item| item.revision);
         SignalMatch {
             matched: self
-                .0
+                .entries
                 .iter()
                 .filter(|item| item.revision > after)
                 .any(&mut predicate),
@@ -127,12 +150,12 @@ impl SignalHistory {
 
     pub fn after(&self, after: u64, revision: u64) -> SignalTransitionBatch {
         let oldest = self
-            .0
+            .entries
             .front()
             .map_or(revision.saturating_add(1), |item| item.revision);
         SignalTransitionBatch {
             transitions: self
-                .0
+                .entries
                 .iter()
                 .filter(|item| item.revision > after)
                 .cloned()
@@ -143,12 +166,11 @@ impl SignalHistory {
         }
     }
 
-    pub fn push(
-        &mut self,
+    pub fn observation(
         event: Event<'_>,
         state: &TerminalIntelligence,
         context_exit_reported: bool,
-    ) {
+    ) -> SignalTransition {
         use SignalTransitionKind as Kind;
         let kind = match event {
             Event::Program {
@@ -193,17 +215,20 @@ impl SignalHistory {
             Event::Bell => Kind::Bell,
             Event::Notification { .. } => Kind::Notification,
         };
-        self.push_observation(SignalTransition {
+        SignalTransition {
             revision: state.revision,
             source: event.source(),
             kind,
-        });
+        }
     }
 
     pub(super) fn push_observation(&mut self, observation: SignalTransition) {
-        if self.0.len() == SIGNAL_HISTORY_LIMIT {
-            self.0.pop_front();
+        if self.capacity == 0 {
+            return;
         }
-        self.0.push_back(observation);
+        if self.entries.len() == self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(observation);
     }
 }

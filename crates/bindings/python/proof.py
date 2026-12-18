@@ -258,6 +258,15 @@ def configured_launch_and_paste():
                     working_directory=directory,
                     environment={"BINDING_LITERAL": "$literal value"},
                     inherit_environment=False,
+                    terminal=te.TerminalSettings(
+                        semantic_capture=te.SemanticCapture.METADATA,
+                        reply_policy=te.ReplyPolicy.NATIVE,
+                        title_report_enabled=False, clipboard_write_max_bytes=17,
+                        image_storage_limit=1024,
+                    ),
+                    retention=te.RetentionSettings(command_capacity=64, timeline_capacity=5000),
+                    owner=te.OwnerSettings(mailbox_capacity=32, requests_per_turn=8),
+                    pending_operation_limit=2,
                 ),
                 None,
             )
@@ -265,6 +274,34 @@ def configured_launch_and_paste():
                 ready = session.wait_text("ready", 3000).result()
                 assert directory in ready.text
                 assert "$literal value" in ready.text and "inherited=False" in ready.text
+                effective = session.effective_configuration()
+                assert not effective.terminal.title_report_enabled
+                assert not effective.terminal.clipboard_write
+                assert effective.terminal.clipboard_write_max_bytes == 17
+                assert effective.terminal.image_storage_limit == 1024
+                assert not effective.terminal.image_file_access
+                assert not effective.terminal.image_temp_file_access
+                assert not effective.terminal.image_shared_memory_access
+                assert effective.retention.command_capacity == 64
+                assert effective.retention.timeline_capacity == 5000
+                assert effective.owner.mailbox_capacity == 32
+                assert effective.owner.requests_per_turn == 8
+                assert effective.pending_operation_limit == 2
+                pending = session.wait_text("never-emitted-marker", 3000)
+                second = session.wait_text("another-missing-marker", 3000)
+                try:
+                    session.interact(
+                        b"must-not-arrive", te.Condition.from_json('{"visible_text":"input:"}'),
+                        3000, None,
+                    )
+                except te.BindingError.Busy:
+                    pass
+                else:
+                    raise AssertionError("operation limit admitted extra input")
+                second.cancel()
+                cancelled(second)
+                pending.cancel()
+                cancelled(pending)
                 stale = te.RevisionGuard(frame=None, output=None, signal=ready.signal_revision ^ (1 << 63))
                 try:
                     session.paste(b"must-not-arrive", stale)

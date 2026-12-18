@@ -2,6 +2,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::{collections::HashMap, sync::Arc};
 use terminal_engine_bindings as binding;
+use crate::policies::{OwnerSettings, RetentionSettings, TerminalSettings};
 
 #[napi(object)]
 pub struct SpawnOptions {
@@ -14,6 +15,10 @@ pub struct SpawnOptions {
     pub inherit_environment: bool,
     /// Zero disables raw event retention. Other values bound retained output bytes.
     pub output_limit: u32,
+    pub terminal: Option<TerminalSettings>,
+    pub retention: Option<RetentionSettings>,
+    pub owner: Option<OwnerSettings>,
+    pub pending_operation_limit: Option<BigInt>,
 }
 
 #[napi(object)]
@@ -23,14 +28,14 @@ pub struct RevisionGuard {
     pub signal: Option<BigInt>,
 }
 
-fn counter(value: Option<BigInt>) -> Result<Option<u64>> {
+pub(crate) fn counter(value: Option<BigInt>, name: &str) -> Result<Option<u64>> {
     value
         .map(|value| {
             let (negative, number, lossless) = value.get_u64();
             if negative || !lossless {
-                return Err(crate::errors::invalid(
-                    "revision must be an unsigned 64-bit BigInt",
-                ));
+                return Err(crate::errors::invalid(format!(
+                    "{name} must be an unsigned 64-bit BigInt"
+                )));
             }
             Ok(number)
         })
@@ -40,9 +45,9 @@ fn counter(value: Option<BigInt>) -> Result<Option<u64>> {
 impl RevisionGuard {
     pub fn native(self) -> Result<binding::RevisionGuard> {
         Ok(binding::RevisionGuard {
-            frame: counter(self.frame)?,
-            output: counter(self.output)?,
-            signal: counter(self.signal)?,
+            frame: counter(self.frame, "frame")?,
+            output: counter(self.output, "output")?,
+            signal: counter(self.signal, "signal")?,
         })
     }
 }

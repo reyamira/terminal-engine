@@ -553,3 +553,70 @@ fn cli_and_mcp_workflow_authority_checks_each_input_action() {
         }
     }
 }
+
+#[test]
+fn cli_host_policies_apply_to_spawn_and_reports() {
+    let mut process = Process::new(&[
+        "--allow",
+        "spawn",
+        "--allow",
+        "send",
+        "--pending-limit",
+        "2",
+        "--owner-policy",
+        r#"{"mailbox_capacity":3,"requests_per_turn":1}"#,
+        "--launch-policy",
+        r#"{"terminal":{"semantic_capture":"disabled","reply_policy":"host_managed","title_report_enabled":false},"intelligence_retention":{"command_capacity":3}}"#,
+        "batch",
+    ]);
+    let report = process.call("effective_config", json!({}));
+    assert_eq!(report["operations"]["pending_limit"], 2);
+    assert_eq!(report["owner"]["mailbox_capacity"], 3);
+    assert!(report["session"].is_null());
+    process.call(
+        "spawn",
+        json!({"executable":"/bin/sh","args":["-c","read hold"]}),
+    );
+    let report = process.call("effective_config", json!({"session":"latest"}));
+    assert_eq!(
+        report["session"]["terminal"]["reply_policy"],
+        "host_managed"
+    );
+    assert_eq!(
+        report["session"]["terminal"]["semantic_capture"],
+        "disabled"
+    );
+    assert_eq!(report["session"]["terminal"]["title_report_enabled"], false);
+    assert_eq!(
+        report["session"]["intelligence_retention"]["command_capacity"],
+        3
+    );
+    let reply = process.call("submit_reply", json!({"bytes":[10]}));
+    assert_eq!(reply["submitted_bytes"], 1);
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_effective_policy_report_preserves_reply_authority() {
+    let mut process = Process::new(&[
+        "--launch-policy",
+        r#"{"terminal":{"reply_policy":"host_managed"}}"#,
+        "--pending-limit",
+        "3",
+        "mcp",
+    ]);
+    process.initialize();
+    let report = process.tool(2, "effective_config", json!({}));
+    assert_eq!(report["operations"]["pending_limit"], 3);
+    assert_eq!(
+        report["operations"]["launch"]["terminal"]["reply_policy"],
+        "host_managed"
+    );
+    let reply = process.rpc(
+        3,
+        "tools/call",
+        json!({"name":"submit_reply","arguments":{"bytes":[10]}}),
+    );
+    assert_eq!(reply["isError"], true);
+    assert_eq!(reply["structuredContent"]["code"], "permission_denied");
+}

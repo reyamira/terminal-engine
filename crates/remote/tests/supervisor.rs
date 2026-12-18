@@ -106,10 +106,19 @@ async fn app_disconnect_and_device_restart_preserve_sessions_but_not_writer_leas
             expires: None,
         };
         let apps = std::collections::HashMap::from([(local_key.public(), local_grant)]);
+        let limits = supervisor::Limits {
+            control_connections: 4,
+            pending_requests: 2,
+            local_apps: 1,
+            ..Default::default()
+        };
         let mut service =
-            Supervisor::start_with_local_apps(&supervisor_dir, host, Lifetime::UntilStopped, apps)
+            Supervisor::prepare_with_limits(&supervisor_dir, Lifetime::UntilStopped, apps, limits)
+                .unwrap()
+                .start(host)
                 .await
                 .unwrap();
+        assert_eq!(service.limits(), limits);
         let local = Client::connect(
             Network::direct(local_key),
             service.discovery().local.clone().unwrap(),
@@ -118,6 +127,7 @@ async fn app_disconnect_and_device_restart_preserve_sessions_but_not_writer_leas
         .unwrap();
         let controller = SupervisorClient::open(&supervisor_dir).await.unwrap();
         let initial = controller.status().await.unwrap();
+        assert_eq!(initial.limits, limits);
         let session = initial.sessions[0];
         assert!(initial.published.is_empty());
 
@@ -349,6 +359,83 @@ async fn startup_reservation_locks_before_launch_and_rejects_embedded_mailboxes(
     assert_eq!(wakes.load(Ordering::Relaxed), 0);
     assert!(!directory.join("supervisor.json").exists());
     Supervisor::prepare(&directory, Lifetime::UntilStopped, Default::default()).unwrap();
+}
+
+#[test]
+fn owner_limits_validate_before_reserving_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("supervisor");
+    supervisor::initialize(&directory, SecretKey::generate().public()).unwrap();
+    let invalid = supervisor::Limits {
+        pending_requests: 0,
+        ..Default::default()
+    };
+    assert!(matches!(
+        Supervisor::prepare_with_limits(
+            &directory,
+            Lifetime::UntilStopped,
+            Default::default(),
+            invalid,
+        ),
+        Err(Error::Invalid(_))
+    ));
+    let limits = supervisor::Limits {
+        control_connections: 128,
+        pending_requests: 128,
+        local_apps: 256,
+        ..Default::default()
+    };
+    let reservation = Supervisor::prepare_with_limits(
+        &directory,
+        Lifetime::UntilStopped,
+        Default::default(),
+        limits,
+    )
+    .unwrap();
+    drop(reservation);
+    let apps = std::collections::HashMap::from([
+        (
+            SecretKey::generate().public(),
+            Grant {
+                access: Access::READ_ONLY,
+                session: None,
+                expires: None,
+            },
+        ),
+        (
+            SecretKey::generate().public(),
+            Grant {
+                access: Access::READ_ONLY,
+                session: None,
+                expires: None,
+            },
+        ),
+    ]);
+    assert!(matches!(
+        Supervisor::prepare_with_limits(
+            &directory,
+            Lifetime::UntilStopped,
+            apps,
+            supervisor::Limits {
+                local_apps: 1,
+                ..limits
+            },
+        ),
+        Err(Error::Invalid(_))
+    ));
+    let overflow = supervisor::Limits {
+        control_connections: usize::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        Supervisor::prepare_with_limits(
+            &directory,
+            Lifetime::UntilStopped,
+            Default::default(),
+            overflow,
+        ),
+        Err(Error::Invalid(_))
+    ));
 }
 
 fn marker_config(marker: &std::path::Path) -> serde_json::Value {

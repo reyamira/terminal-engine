@@ -117,14 +117,50 @@ pub(super) fn parse_envelope<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Par
             "envelope checksum differs",
         ));
     }
-    let header = serde_json::from_slice(&bytes[PREFIX_LEN..payload_start])
+    let wire: EnvelopeMetadataWire<'_> = serde_json::from_slice(&bytes[PREFIX_LEN..payload_start])
         .map_err(|e| Error::new(ErrorKind::InvalidEnvelope, e.to_string()))?;
+    let continuation = wire
+        .continuation
+        .map(|raw| {
+            let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+            let continuation = crate::CheckpointContinuation::deserialize_with_limits(
+                &mut deserializer,
+                limits.continuation,
+            )?;
+            deserializer.end()?;
+            Ok::<_, serde_json::Error>(continuation)
+        })
+        .transpose()
+        .map_err(|e| Error::new(ErrorKind::InvalidEnvelope, e.to_string()))?;
+    let header = EnvelopeMetadata {
+        native: wire.native,
+        session: wire.session,
+        compression: wire.compression,
+        encoding: wire.encoding,
+        depth: wire.depth,
+        snapshot_digest: wire.snapshot_digest,
+        continuation,
+    };
     Ok(ParsedEnvelope {
         header,
         payload: &bytes[payload_start..digest_start],
         snapshot_len,
         digest,
     })
+}
+
+/// Borrow continuation JSON so its byte arrays obey the reader's limits during decoding.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvelopeMetadataWire<'a> {
+    native: super::SnapshotNativeCompatibility,
+    session: super::Metadata,
+    compression: Compression,
+    encoding: CheckpointEncoding,
+    depth: u32,
+    snapshot_digest: CheckpointDigest,
+    #[serde(default, borrow)]
+    continuation: Option<&'a serde_json::value::RawValue>,
 }
 
 pub(super) fn descriptor(

@@ -5,8 +5,8 @@
 //! connection failures appear in terminal output and the client exit status;
 //! successful spawning does not establish a connection.
 //!
-//! SSH uses noninteractive authentication and strict existing host-key trust.
-//! It does not read SSH configuration files or accept arbitrary client options.
+//! SSH requires existing host-key trust. By default it ignores client
+//! configuration and disables authentication prompts and forwarding.
 //! Container clients use their existing environment and runtime configuration.
 //! No adapter installs software, stores credentials, or changes trust settings.
 //!
@@ -22,7 +22,7 @@ mod ssh;
 mod tests;
 
 pub use container::{Container, ContainerRuntime};
-pub use ssh::Ssh;
+pub use ssh::{Ssh, SshPolicy};
 
 fn validate_text(value: &str, name: &str) -> Result<()> {
     if value.is_empty() || value.chars().any(char::is_control) {

@@ -40,7 +40,7 @@ use crate::{Access, EndpointAddr, EndpointId, Request, SessionId, Uuid};
 pub(crate) use rpc::preflight_input;
 pub use rpc::{DeviceClient, control};
 use serde::{Deserialize, Serialize};
-pub use service::{Config, Device, FileRoot, StateLock, lock};
+pub use service::{AdmissionLimits, Config, Device, FileRoot, StateLock, lock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PAIR_ALPN: &[u8] = b"terminal-engine/pair/1";

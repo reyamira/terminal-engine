@@ -1,11 +1,13 @@
 //! Node-API local sessions reuse the binding owner; engine state never enters Node threads.
 mod errors;
 mod output;
+mod policies;
 mod records;
 
 use errors::{binding, blocking};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use policies::*;
 use records::*;
 use std::sync::{
     Arc, LazyLock,
@@ -79,6 +81,13 @@ impl LocalSession {
                     working_directory: options.working_directory,
                     environment: options.environment.unwrap_or_default(),
                     inherit_environment: options.inherit_environment,
+                    terminal: options.terminal.map(TerminalSettings::native).transpose()?,
+                    retention: options.retention.map(RetentionSettings::native).transpose()?,
+                    owner: options.owner.map(OwnerSettings::native).transpose()?,
+                    pending_operation_limit: records::counter(
+                        options.pending_operation_limit,
+                        "pendingOperationLimit",
+                    )?,
                 },
                 listener,
             )
@@ -175,6 +184,28 @@ impl LocalSession {
                 .map_err(binding)
         })
         .await
+    }
+
+    #[napi]
+    pub async fn effective_configuration(&self) -> Result<EffectiveConfiguration> {
+        let session = self.session();
+        blocking(move || {
+            session
+                .effective_configuration()
+                .map(Into::into)
+                .map_err(binding)
+        })
+        .await
+    }
+
+    #[napi]
+    pub fn submit_host_reply(&self, env: Env, bytes: Buffer) -> Result<AsyncBlock<()>> {
+        let session = self.session();
+        let bytes = bytes.to_vec();
+        AsyncBlockBuilder::new(async move {
+            blocking(move || session.submit_host_reply(bytes).map_err(binding)).await
+        })
+        .build(&env)
     }
 
     #[napi]

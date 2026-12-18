@@ -12,7 +12,7 @@ use terminal_engine_remote::{
 };
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
-const USAGE: &str = "terminal-engine-supervisor init DIR DEVICE_ID\n  serve DIR CONFIG.json | inspect DIR | republish DIR DEVICE_CONTROL.json SESSION_ID...\n  withdraw DIR | stop DIR\nCONFIG: {\"commands\":[[\"/bin/sh\"]],\"lifetime\":{\"policy\":\"until_stopped\"}}\nOptional CONFIG: history, recording (false by default), delivery_store (requires delivery-store), local_apps.\nlocal_apps: {\"APP_PUBLIC_ID\":{\"access\":{\"write\":true,\"history\":false,\"files\":false}}}\nNo automatic publication. Approve the printed publisher ID on the device first.\nUse inspect to select sessions, then republish with the current private device control file.\nFor local-only apps, configure local_apps and use the pinned local address returned by inspect.\nClient exits never stop sessions. stop, handled signals and lifetime expiry release owned PTYs.\nAbrupt supervisor death can leave children running. On Linux, run serve as the main\nprocess of a systemd service: KillMode=control-group, SendSIGKILL=yes, TimeoutStopSec=5s.\nDescendants must not be allowed to leave the service cgroup.\nOn macOS, launchd process-group cleanup does not cover PTYs in new sessions;\nthis program provides no equivalent crash-cleanup guarantee.";
+const USAGE: &str = "terminal-engine-supervisor init DIR DEVICE_ID\n  serve DIR CONFIG.json | inspect DIR | republish DIR DEVICE_CONTROL.json SESSION_ID...\n  withdraw DIR | stop DIR\nCONFIG: {\"commands\":[[\"/bin/sh\"]],\"lifetime\":{\"policy\":\"until_stopped\"}}\nOptional CONFIG: history, recording (false by default), delivery_store (requires delivery-store), local_apps, limits.\nlocal_apps: {\"APP_PUBLIC_ID\":{\"access\":{\"write\":true,\"history\":false,\"files\":false}}}\nlimits: {\"control_connections\":16,\"pending_requests\":8,\"local_apps\":64,\"local_server\":{\"connections\":32,\"auxiliary_streams\":4}}\nNo automatic publication. Approve the printed publisher ID on the device first.\nUse inspect to select sessions, then republish with the current private device control file.\nFor local-only apps, configure local_apps and use the pinned local address returned by inspect.\nClient exits never stop sessions. stop, handled signals and lifetime expiry release owned PTYs.\nAbrupt supervisor death can leave children running. On Linux, run serve as the main\nprocess of a systemd service: KillMode=control-group, SendSIGKILL=yes, TimeoutStopSec=5s.\nDescendants must not be allowed to leave the service cgroup.\nOn macOS, launchd process-group cleanup does not cover PTYs in new sessions;\nthis program provides no equivalent crash-cleanup guarantee.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +28,8 @@ struct Config {
     /// Map application public IDs to terminal-only device-format grants.
     #[serde(default)]
     local_apps: std::collections::HashMap<EndpointId, terminal_engine_remote::device::Grant>,
+    #[serde(default)]
+    limits: supervisor::Limits,
 }
 
 #[tokio::main]
@@ -84,7 +86,12 @@ async fn serve(directory: &Path, config: &Path) -> Result<()> {
     if config.commands.is_empty() || config.commands.len() > 256 {
         return Err("select 1 to 256 commands".into());
     }
-    let prepared = Supervisor::prepare(directory, config.lifetime, config.local_apps)?;
+    let prepared = Supervisor::prepare_with_limits(
+        directory,
+        config.lifetime,
+        config.local_apps,
+        config.limits,
+    )?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let capture = Capture {
         history: config.history,

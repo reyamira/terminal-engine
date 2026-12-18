@@ -1,6 +1,6 @@
 use super::{
-    BindingError, Event, EventListener, InputReceipt, Observation, Receipts, Reply, Result,
-    SpawnOptions, WaitOperation, engine, internal,
+    BindingError, Event, EventListener, InputReceipt, Observation, OwnerSettings, Receipts, Reply,
+    Result, RetentionSettings, SpawnOptions, TerminalSettings, WaitOperation, engine, internal,
 };
 use std::{
     process::Command,
@@ -19,6 +19,8 @@ use terminal_engine::{
 
 pub(super) enum Request {
     Send(Vec<u8>, Option<RevisionGuard>, Reply<Arc<InputReceipt>>),
+    HostReply(Vec<u8>, Reply<()>),
+    Configuration(Reply<(TerminalSettings, RetentionSettings, u64)>),
     Key(
         terminal_engine::KeyInput,
         Option<RevisionGuard>,
@@ -91,12 +93,13 @@ pub(super) fn convert_observation(value: automation::Observation) -> Observation
 fn start_wait(
     scheduler: &Scheduler,
     id: SessionId,
-    pending: &mut Option<Pending>,
+    pending: &mut Vec<Pending>,
+    limit: usize,
     condition: Condition,
     timeout_ms: u32,
     input: Option<(Vec<u8>, Option<RevisionGuard>)>,
 ) -> Result<Arc<WaitOperation>> {
-    if pending.is_some() {
+    if pending.len() >= limit {
         return Err(BindingError::Busy);
     }
     let timeout = Duration::from_millis(timeout_ms.into());
@@ -123,7 +126,7 @@ fn start_wait(
         receipts: receipts.clone(),
         owner: thread::current().id(),
     });
-    *pending = Some(Pending {
+    pending.push(Pending {
         operation,
         result,
         receipts,
@@ -168,7 +171,24 @@ pub(super) fn start(
     options: SpawnOptions,
     listener: Option<Box<dyn EventListener>>,
 ) -> Result<Owner<Request>> {
-    Owner::spawn("terminal-binding-owner", move || {
+    let owner_config = options
+        .owner
+        .as_ref()
+        .map(OwnerSettings::native)
+        .transpose()?
+        .unwrap_or_default();
+    let pending_limit =
+        super::policies::positive(options.pending_operation_limit.unwrap_or(1))?.get();
+    let terminal = options.terminal.unwrap_or_default();
+    let mut session_options = SessionOptions::default();
+    session_options.columns = options.columns;
+    session_options.rows = options.rows;
+    session_options.shell_integration = false;
+    terminal.apply(&mut session_options)?;
+    if let Some(retention) = &options.retention {
+        session_options.intelligence_retention = retention.native()?;
+    }
+    Owner::spawn_with_config("terminal-binding-owner", owner_config, move || {
         // Construct and destroy all !Send terminal state on this thread.
         let mut scheduler = Scheduler::default();
         let mut command = Command::new(options.program);
@@ -180,10 +200,6 @@ pub(super) fn start(
             command.env_clear();
         }
         command.envs(options.environment);
-        let mut session_options = SessionOptions::default();
-        session_options.columns = options.columns;
-        session_options.rows = options.rows;
-        session_options.shell_integration = false;
         let id = scheduler
             .spawn_command(session_options, command)
             .map_err(engine)?;
@@ -219,7 +235,9 @@ pub(super) fn start(
         Ok(BindingOwner {
             scheduler,
             id,
-            pending: None,
+            pending: Vec::new(),
+            pending_limit,
+            full_capture_consent: terminal.full_capture_consent,
             local: super::local::State::default(),
         })
     })
@@ -232,7 +250,9 @@ pub(super) fn start(
 struct BindingOwner {
     scheduler: Scheduler,
     id: SessionId,
-    pending: Option<Pending>,
+    pending: Vec<Pending>,
+    pending_limit: usize,
+    full_capture_consent: bool,
     local: super::local::State,
 }
 
@@ -250,10 +270,36 @@ impl Handler for BindingOwner {
             id,
             pending,
             local,
+            pending_limit,
+            full_capture_consent,
         } = self;
         let id = *id;
         match request {
             Request::Local(request) => local.request(scheduler, id, request),
+            Request::Configuration(reply) => {
+                let result =
+                    scheduler
+                        .session(id)
+                        .ok_or(BindingError::Closed)
+                        .and_then(|session| {
+                            Ok((
+                                TerminalSettings::effective(
+                                    session.terminal_policy().map_err(engine)?,
+                                    *full_capture_consent,
+                                ),
+                                RetentionSettings::from(session.intelligence_retention()),
+                                *pending_limit as u64,
+                            ))
+                        });
+                let _ = reply.send(result);
+            }
+            Request::HostReply(bytes, reply) => {
+                let result = scheduler
+                    .with_session(id, |session| session.send_reply(&bytes))
+                    .ok_or(BindingError::Closed)
+                    .and_then(|(_, result)| result.map_err(engine));
+                let _ = reply.send(result);
+            }
             Request::Key(event, guard, reply) => {
                 let action = |session: &mut terminal_engine::Session| {
                     session
@@ -285,7 +331,9 @@ impl Handler for BindingOwner {
                         Ok(serde_json::json!({
                             "scope": "local_session",
                             "session": serde_json::to_value(session.diagnostics()).map_err(internal)?,
-                            "wait_active": pending.is_some(),
+                            "wait_active": !pending.is_empty(),
+                            "pending_operations": pending.len(),
+                            "pending_operation_limit": *pending_limit,
                         }))
                     });
                 let _ = reply.send(result);
@@ -365,7 +413,15 @@ impl Handler for BindingOwner {
                 let _ = reply.send(result);
             }
             Request::Wait(condition, timeout, reply) => {
-                let result = start_wait(scheduler, id, pending, condition, timeout, None);
+                let result = start_wait(
+                    scheduler,
+                    id,
+                    pending,
+                    *pending_limit,
+                    condition,
+                    timeout,
+                    None,
+                );
                 let _ = reply.send(result);
             }
             Request::Interact(bytes, condition, timeout, guard, reply) => {
@@ -373,6 +429,7 @@ impl Handler for BindingOwner {
                     scheduler,
                     id,
                     pending,
+                    *pending_limit,
                     condition,
                     timeout,
                     Some((bytes, guard)),
@@ -388,7 +445,7 @@ impl Handler for BindingOwner {
     fn poll(&mut self, updates: &[SessionUpdate]) -> Option<Instant> {
         self.local.cleanup(&mut self.scheduler, self.id);
         let mut deadline = None;
-        if let Some(active) = &mut self.pending {
+        self.pending.retain_mut(|active| {
             let polled = match &mut active.operation {
                 Operation::Wait(wait) => wait.poll_updates(&self.scheduler, updates),
                 Operation::Interact(sequence) => {
@@ -407,20 +464,23 @@ impl Handler for BindingOwner {
             let result = match polled {
                 Ok(Poll::Matched(value)) => Some(Ok(convert_observation(value))),
                 Ok(Poll::Pending { deadline: due }) => {
-                    deadline = Some(due);
+                    deadline = Some(deadline.map_or(due, |current: Instant| current.min(due)));
                     None
                 }
                 Err(error) => Some(Err(wait_error(error))),
             };
             if let Some(result) = result {
-                let _ = self.pending.take().unwrap().result.send(result);
+                let _ = active.result.send(result);
+                false
+            } else {
+                true
             }
-        }
+        });
         deadline
     }
 
     fn stopped(&mut self) {
-        if let Some(pending) = self.pending.take() {
+        for pending in self.pending.drain(..) {
             let _ = pending.result.send(Err(BindingError::Closed));
         }
     }

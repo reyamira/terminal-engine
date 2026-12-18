@@ -224,3 +224,145 @@ fn explicit_paste_rejects_reader_triggered_exit_without_discarding_input_as_a_re
         assert!(rx.next_chunk().unwrap().is_none());
     }
 }
+
+#[test]
+fn title_policy_survives_reset_and_restore_without_disabling_other_reports() {
+    #[derive(Clone, Default)]
+    struct Capture(Rc<RefCell<Vec<u8>>>);
+    impl io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl HostTransport for Capture {
+        fn resize(&mut self, _: PtySize) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for title_report_enabled in [false, true] {
+        let capture = Capture::default();
+        let options = SessionOptions {
+            title_report_enabled,
+            clipboard_write_max_bytes: 17,
+            ..SessionOptions::bounded()
+        };
+        let mut session = Session::attach(options.clone(), capture.clone()).unwrap();
+        for reset in [false, true] {
+            if reset {
+                session.feed(b"\x1bc").unwrap();
+            }
+            capture.0.borrow_mut().clear();
+            session.feed(b"\x1b]2;visible\x07\x1b[21t").unwrap();
+            assert_eq!(
+                capture
+                    .0
+                    .borrow()
+                    .windows(b"visible".len())
+                    .any(|w| w == b"visible"),
+                title_report_enabled
+            );
+            capture.0.borrow_mut().clear();
+            session.feed(b"\x1b[5n").unwrap();
+            assert_eq!(capture.0.borrow().as_slice(), b"\x1b[0n");
+            let report = session.terminal_policy().unwrap();
+            assert_eq!(report.title_report_enabled, title_report_enabled);
+            assert_eq!(report.clipboard.write_max_bytes, 17);
+            assert!(!report.clipboard.read && !report.clipboard.write);
+        }
+        // Report native limits, not the original session options.
+        session
+            .terminal
+            .set_clipboard_write_max_bytes(Some(9))
+            .unwrap();
+        session
+            .terminal
+            .set_kitty_image_storage_limit(Some(0))
+            .unwrap();
+        let report = session.terminal_policy().unwrap();
+        assert_eq!(report.clipboard.write_max_bytes, 9);
+        assert_eq!(report.images.storage_limit, Some(0));
+        assert!(!report.images.file_access);
+        let mut restored = Session::restore(&session.snapshot().unwrap(), options).unwrap();
+        let restored_report = restored.terminal_policy().unwrap();
+        assert_eq!(restored_report.title_report_enabled, title_report_enabled);
+        assert_eq!(restored_report.clipboard.write_max_bytes, 17);
+        let restored_bytes = Rc::new(RefCell::new(Vec::new()));
+        let output = restored_bytes.clone();
+        restored
+            .terminal
+            .on_pty_write(move |_, bytes| {
+                output.borrow_mut().extend_from_slice(bytes);
+            })
+            .unwrap();
+        restored.feed(b"\x1b]2;restored\x07\x1b[21t").unwrap();
+        assert_eq!(
+            restored_bytes
+                .borrow()
+                .windows(b"restored".len())
+                .any(|w| w == b"restored"),
+            title_report_enabled
+        );
+    }
+}
+
+#[test]
+fn clipboard_transaction_limit_discards_oversize_data_before_provider_access() {
+    struct Provider(Rc<RefCell<Vec<Vec<u8>>>>);
+    impl crate::ClipboardProvider for Provider {
+        fn read(
+            &mut self,
+            _: crate::ClipboardLocation,
+            _: &[&[u8]],
+            _: bool,
+        ) -> std::result::Result<crate::ClipboardReadData, crate::ClipboardReadError> {
+            Err(crate::ClipboardReadError::Unsupported)
+        }
+        fn write(
+            &mut self,
+            _: crate::ClipboardLocation,
+            contents: &[crate::ClipboardContent<'_>],
+        ) -> std::result::Result<(), crate::ClipboardWriteError> {
+            self.0
+                .borrow_mut()
+                .extend(contents.iter().map(|item| item.data.to_vec()));
+            Ok(())
+        }
+    }
+    let writes = Rc::new(RefCell::new(Vec::new()));
+    let mut session = Session::replay(SessionOptions {
+        clipboard_write: true,
+        clipboard_write_max_bytes: 3,
+        ..SessionOptions::bounded()
+    })
+    .unwrap();
+    session.set_clipboard_provider(Box::new(Provider(writes.clone())));
+    session
+        .feed(
+            concat!(
+                "\x1b]5522;type=write:id=large\x1b\\",
+                "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;c2VjcmV0\x1b\\",
+                "\x1b]5522;type=wdata\x1b\\",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    assert!(writes.borrow().is_empty());
+    session
+        .feed(
+            concat!(
+                "\x1b]5522;type=write:id=small\x1b\\",
+                "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;YWJj\x1b\\",
+                "\x1b]5522;type=wdata\x1b\\",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(writes.borrow().as_slice(), [b"abc".to_vec()]);
+    let report = session.terminal_policy().unwrap();
+    assert!(report.clipboard.write);
+    assert_eq!(report.clipboard.write_max_bytes, 3);
+}

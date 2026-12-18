@@ -63,7 +63,7 @@ impl Server {
         sessions.sort_unstable();
         let mut providers = self.service.providers.lock().unwrap();
         // Reserve capacity for non-publishing applications on the control endpoint.
-        if providers.len() >= 16
+        if providers.len() >= self.service.config.providers
             || providers.contains_key(&peer)
             || sessions.windows(2).any(|pair| pair[0] == pair[1])
             || providers.values().any(|other| {
@@ -229,7 +229,14 @@ impl ConnectionState<'_> {
             .find(|p| p.sessions.binary_search(&session).is_ok())
             .cloned();
         let next = if let Some(provider) = target {
-            let link = Link::attach(provider, self.peer, self.grant.access, request).await?;
+            let link = Link::attach(
+                provider,
+                self.peer,
+                self.grant.access,
+                request,
+                self.service.config,
+            )
+            .await?;
             if previous.is_some() && current.is_none() {
                 self.service.host.disconnect(self.id).await;
             }
@@ -264,6 +271,7 @@ pub(super) struct Link {
     attachment: Uuid,
     access: Access,
     ordered: AsyncMutex<Option<network::Wire>>,
+    config: ServerConfig,
 }
 
 impl Link {
@@ -272,6 +280,7 @@ impl Link {
         peer: EndpointId,
         access: Access,
         request: Request,
+        config: ServerConfig,
     ) -> Result<Self> {
         let session = match &request {
             Request::Attach { session } | Request::AttachControlled { session, .. } => *session,
@@ -301,7 +310,7 @@ impl Link {
                 access,
             },
         };
-        let (wire, attachment) = timeout(HANDSHAKE, async {
+        let (wire, attachment) = timeout(config.handshake_timeout, async {
             let mut wire = network::open(&provider.conn).await?;
             network::send(&mut wire, &opening).await?;
             let attachment = network::receive::<Option<Uuid>>(&mut wire)
@@ -313,6 +322,7 @@ impl Link {
         .map_err(|_| Error::Busy)??;
         Ok(Self {
             provider,
+            config,
             session,
             attachment,
             access,
@@ -327,7 +337,7 @@ impl Link {
         let Some(mut wire) = self.ordered.lock().await.take() else {
             return;
         };
-        let _ = timeout(HANDSHAKE, async {
+        let _ = timeout(self.config.handshake_timeout, async {
             network::send(&mut wire, &None::<Request>).await?;
             network::receive::<()>(&mut wire).await
         })
@@ -350,7 +360,7 @@ impl Link {
         let request = request.project_live(!self.provider.grant.access.history);
         let response = match request {
             Request::CollaborationWatch { since } => {
-                let mut wire = timeout(HANDSHAKE, async {
+                let mut wire = timeout(self.config.handshake_timeout, async {
                     let mut wire = network::open(&self.provider.conn).await?;
                     network::send(
                         &mut wire,
@@ -367,7 +377,7 @@ impl Link {
                 network::receive(&mut wire).await?
             }
             Request::SemanticWatch { since } => {
-                let mut wire = timeout(HANDSHAKE, async {
+                let mut wire = timeout(self.config.handshake_timeout, async {
                     let mut wire = network::open(&self.provider.conn).await?;
                     network::send(
                         &mut wire,
@@ -385,7 +395,7 @@ impl Link {
             }
             Request::Watch { since } | Request::ViewWatch { since } => {
                 let visible = matches!(request, Request::ViewWatch { .. });
-                let mut wire = timeout(HANDSHAKE, async {
+                let mut wire = timeout(self.config.handshake_timeout, async {
                     let mut wire = network::open(&self.provider.conn).await?;
                     network::send(
                         &mut wire,
@@ -409,7 +419,7 @@ impl Link {
                 let mut wire = ordered
                     .take()
                     .ok_or_else(|| Error::Disconnected("provider stream closed".into()))?;
-                let response = timeout(REPLY, async {
+                let response = timeout(self.config.reply_timeout, async {
                     network::send(&mut wire, &Some(request)).await?;
                     network::receive(&mut wire).await
                 })

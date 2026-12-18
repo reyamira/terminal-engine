@@ -54,14 +54,20 @@ function bytes(value) {
   if (!(value instanceof Uint8Array)) throw new EngineError('INVALID_INPUT', 'input must be a Uint8Array');
   return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
 }
+function unsigned(value, name) {
+  if (value !== undefined && (typeof value !== 'bigint' || value < 0n || value > 0xffffffffffffffffn)) {
+    throw new EngineError('INVALID_INPUT', name + ' must be an unsigned 64-bit BigInt');
+  }
+  return value;
+}
+function policy(value, counters) {
+  if (value == null) return undefined;
+  for (const field of counters) unsigned(value[field], field);
+  return value;
+}
 function guard(value) {
   if (value == null) return undefined;
-  for (const field of ['frame', 'output', 'signal']) {
-    const number = value[field];
-    if (number !== undefined && (typeof number !== 'bigint' || number < 0n || number > 0xffffffffffffffffn)) {
-      throw new EngineError('INVALID_INPUT', field + ' must be an unsigned 64-bit BigInt');
-    }
-  }
+  for (const field of ['frame', 'output', 'signal']) unsigned(value[field], field);
   return value;
 }
 
@@ -79,6 +85,10 @@ class Session {
       workingDirectory: options.workingDirectory,
       environment: options.environment,
       inheritEnvironment: options.inheritEnvironment ?? true,
+      terminal: policy(options.terminal, ['clipboardWriteMaxBytes', 'imageStorageLimit']),
+      retention: policy(options.retention, ['commandCapacity', 'promptCapacity', 'signalCapacity', 'timelineCapacity']),
+      owner: policy(options.owner, ['mailboxCapacity', 'requestsPerTurn', 'requestTimeBudgetMs']),
+      pendingOperationLimit: unsigned(options.pendingOperationLimit, 'pendingOperationLimit'),
     }));
     return new Session(handle);
   }
@@ -96,6 +106,15 @@ class Session {
     return call(() => this.#native.paste(data, expected));
   }
   async inputDelivery(receipt) { return call(() => this.#native.inputDelivery(receipt)); }
+  async effectiveConfiguration() {
+    const configuration = await call(() => this.#native.effectiveConfiguration());
+    configuration.terminal.imageStorageLimit ??= null;
+    return configuration;
+  }
+  async submitHostReply(input) {
+    const data = bytes(input);
+    return call(() => this.#native.submitHostReply(data));
+  }
   async observe() { return call(() => this.#native.observe()); }
   async read(scope = 'viewport', format = 'plain') { return call(() => this.#native.read(scope, format)); }
   async resize(columns, rows) {

@@ -126,6 +126,10 @@ pub struct QuerySchema {
     pub order: Order,
 }
 
+fn include_output() -> bool {
+    true
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PageRequest {
@@ -140,6 +144,9 @@ pub struct PageRequest {
     #[serde(default = "page_size")]
     #[schemars(range(min = 1, max = 128))]
     pub limit: usize,
+    /// Include captured output. Disable this to obtain references to oversized output.
+    #[serde(default = "include_output")]
+    pub output: bool,
 }
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct PageResult {
@@ -168,6 +175,109 @@ pub struct ExportResult {
     pub document_json: String,
 }
 
+fn output_chunk_size() -> usize {
+    64 * 1024
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutputRequest {
+    #[serde(default = "latest")]
+    pub session_id: String,
+    #[schemars(with = "Reference")]
+    pub reference: document::Reference,
+    /// UTF-8 byte offset into the immutable captured output.
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum text bytes, before JSON escaping. Must fit the next UTF-8 character.
+    #[serde(default = "output_chunk_size")]
+    #[schemars(range(min = 1, max = 65536))]
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct OutputResult {
+    pub session_id: String,
+    #[schemars(with = "Reference")]
+    pub reference: document::Reference,
+    pub output: Output,
+    pub next_offset: Option<usize>,
+    /// Full output length, or null when output is unavailable.
+    pub total_bytes: Option<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", content = "value", rename_all = "snake_case")]
+enum OutputChunk<'a> {
+    Available(&'a str),
+    Unavailable(document::Unavailable),
+}
+
+pub(crate) fn output(
+    scheduler: &Scheduler,
+    id: SessionId,
+    request: OutputRequest,
+) -> Result<Value, Failure> {
+    if !(1..=65536).contains(&request.max_bytes) {
+        return Err(Failure::new(
+            "invalid_input",
+            "Output chunk max_bytes must be from 1 through 65536.",
+        ));
+    }
+    let session = scheduler.session(id).ok_or_else(missing)?;
+    let document = session.document().ok_or_else(disabled)?;
+    let command = document.command(request.reference).ok_or_else(|| {
+        Failure::new(
+            "missing_command",
+            "The command reference is missing, cleared, or evicted.",
+        )
+    })?;
+    let (output, next_offset, total_bytes) = match &command.output {
+        document::Output::Available(text) => {
+            if !text.is_char_boundary(request.offset) {
+                return Err(Failure::new(
+                    "invalid_input",
+                    "Output offset must be a UTF-8 boundary within the captured output.",
+                ));
+            }
+            let mut end = request
+                .offset
+                .saturating_add(request.max_bytes)
+                .min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == request.offset && end < text.len() {
+                return Err(Failure::new(
+                    "invalid_input",
+                    "Output chunk max_bytes must fit the next UTF-8 character.",
+                ));
+            }
+            (
+                OutputChunk::Available(&text[request.offset..end]),
+                (end < text.len()).then_some(end),
+                Some(text.len()),
+            )
+        }
+        document::Output::Unavailable(reason) => {
+            if request.offset != 0 {
+                return Err(Failure::new(
+                    "invalid_input",
+                    "Unavailable output requires an offset of zero.",
+                ));
+            }
+            (OutputChunk::Unavailable(*reason), None, None)
+        }
+    };
+    Ok(json!({
+        "session_id": id,
+        "reference": command.reference,
+        "output": output,
+        "next_offset": next_offset,
+        "total_bytes": total_bytes
+    }))
+}
+
 pub(crate) fn page(
     scheduler: &Scheduler,
     id: SessionId,
@@ -187,6 +297,7 @@ pub(crate) fn page(
     let page = document
         .page(&request.query, cursor.as_ref(), request.limit)
         .map_err(|error| Failure::new("invalid_cursor", error))?;
+    let redacted_output = document::Output::Unavailable(document::Unavailable::Privacy);
     let commands: Vec<_> = page
         .commands
         .into_iter()
@@ -196,7 +307,11 @@ pub(crate) fn page(
             protocol: &command.protocol,
             boundary: command.boundary,
             exit_code: command.exit_code,
-            output: &command.output,
+            output: if request.output {
+                &command.output
+            } else {
+                &redacted_output
+            },
         })
         .collect();
     if crate::serialization::json_size(&commands)

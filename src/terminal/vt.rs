@@ -97,7 +97,8 @@ pub fn configure(
         terminal.set_kitty_image_temp_file_dir(None)?;
     }
     terminal.set_kitty_image_from_shared_mem_allowed(options.image_shared_memory_access)?;
-    terminal.set_title_report_enabled(true)?;
+    terminal.set_title_report_enabled(options.title_report_enabled)?;
+    terminal.set_clipboard_write_max_bytes(Some(options.clipboard_write_max_bytes))?;
     Ok(())
 }
 

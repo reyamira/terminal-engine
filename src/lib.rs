@@ -115,7 +115,7 @@ pub use session::view::{
     ReviewSelection, ReviewSnapshot, View,
 };
 #[cfg(feature = "session")]
-pub use session::{CheckpointContinuation, Session};
+pub use session::{CheckpointContinuation, CheckpointContinuationLimits, Session};
 #[cfg(feature = "session")]
 pub use session::{ShutdownOptions, ShutdownOutcome, ShutdownSignalMode};
 #[cfg(feature = "session")]

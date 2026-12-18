@@ -30,6 +30,14 @@ struct Config {
     delivery_max_age_seconds: Option<u64>,
     #[serde(default)]
     recording: bool,
+    #[serde(default)]
+    server: terminal_engine_remote::ServerConfig,
+    #[serde(default)]
+    report_config: bool,
+    #[serde(default)]
+    owner: terminal_engine::automation::owner::OwnerConfig,
+    history_output_bytes: Option<usize>,
+    recording_limits: Option<terminal_engine::recording::RetentionLimits>,
     files: Option<Share>,
 }
 
@@ -55,6 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(usage.into());
     }
     let config: Config = serde_json::from_slice(&fs::read(path)?)?;
+    config.server.validate()?;
     if config.peers.is_empty() || config.commands.is_empty() {
         return Err("configure at least one peer and one command".into());
     }
@@ -119,53 +128,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             terminal_engine::document::Archive::open(path, Default::default())
         })
         .transpose()?;
-    #[cfg(all(feature = "history-store", feature = "delivery-store"))]
-    let host = match (&archive, &delivery_store) {
-        (Some(archive), Some(store)) => Host::with_archive_and_delivery(
-            capture.launches(&config.commands)?,
-            capture.recording,
-            archive.clone(),
-            store.clone(),
-        )?,
-        (Some(archive), None) => Host::with_archive(
-            capture.launches(&config.commands)?,
-            capture.recording,
-            archive.clone(),
-        )?,
-        (None, Some(store)) => Host::with_delivery(
-            capture.launches(&config.commands)?,
-            capture.recording,
-            store.clone(),
-        )?,
-        (None, None) => Host::from_commands(&config.commands, capture)?,
-    };
-    #[cfg(all(feature = "history-store", not(feature = "delivery-store")))]
-    let host = if let Some(store) = &archive {
-        Host::with_archive(
-            capture.launches(&config.commands)?,
-            capture.recording,
-            store.clone(),
-        )?
-    } else {
-        Host::from_commands(&config.commands, capture)?
-    };
-    #[cfg(all(not(feature = "history-store"), feature = "delivery-store"))]
-    let host = if let Some(store) = &delivery_store {
-        Host::with_delivery(
-            capture.launches(&config.commands)?,
-            capture.recording,
-            store.clone(),
-        )?
-    } else {
-        Host::from_commands(&config.commands, capture)?
-    };
-    #[cfg(not(any(feature = "history-store", feature = "delivery-store")))]
-    let host = Host::from_commands(&config.commands, capture)?;
+    let mut host_config = terminal_engine_remote::HostConfig::default();
+    host_config.owner = config.owner;
+    host_config.recording = capture.recording;
+    if let Some(bytes) = config.history_output_bytes {
+        host_config.history_output_bytes = bytes;
+    }
+    if let Some(limits) = config.recording_limits {
+        host_config.recording_limits = limits;
+    }
+    #[cfg(feature = "history-store")]
+    {
+        host_config.archive = archive.clone();
+    }
+    #[cfg(feature = "delivery-store")]
+    {
+        host_config.delivery_store = delivery_store.clone();
+    }
+    let effective_host = config.report_config.then(|| {
+        serde_json::json!({
+            "owner": host_config.owner,
+            "recording": host_config.recording,
+            "recording_limits": host_config.recording_limits,
+            "history_output_bytes": host_config.history_output_bytes,
+        })
+    });
+    let host = Host::with_config(capture.launches(&config.commands)?, host_config)?;
     let network = Network {
         secret,
         relays: config.relays.clone(),
     };
-    let server = Server::bind(network, host, config.peers, files).await?;
+    let server =
+        Server::bind_with_config(network, host, config.peers, files, config.server).await?;
+    if let Some(host) = effective_host {
+        eprintln!(
+            "{}",
+            serde_json::json!({ "server": server.config(), "host": host })
+        );
+    }
     let mut addr = server.addr();
     for relay in config.relays {
         addr = addr.with_relay_url(relay);

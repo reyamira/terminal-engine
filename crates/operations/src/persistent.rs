@@ -10,18 +10,22 @@
 //! JSON lines, including the newline and response envelope, are limited to 1 MiB.
 //! Oversized update batches fall back to full state. If full state cannot fit,
 //! `sync` fails with `response_too_large` and returns no cursor or partial state.
-//! The host admits 64 clients and 8 MiB of queued/in-flight request frames, with
-//! at most 16 queued requests per client. It closes overloaded connections.
-//! Idle connections have no deadline. Once a request starts, its line must finish
-//! within 60 seconds. Replies have a 5-second deadline, including cancellation
-//! receipts. Disconnect releases input ownership before waiting for reply delivery.
+//! The default policy admits 64 clients and 8 MiB of queued/in-flight request
+//! frames, with at most 16 queued requests per client. Overload closes a connection.
+//! Idle connections have no deadline. By default, started request lines have
+//! 60 seconds to finish and replies have 5 seconds, including cancellation receipts.
+//! Hosts can select validated limits with [`PersistentServiceConfig`].
+//! Disconnect releases input ownership before waiting for reply delivery.
 
 pub mod contract;
 
+mod config;
 mod dispatch;
 mod framing;
 mod state;
 mod transport;
+
+pub use config::PersistentServiceConfig;
 
 use crate::{
     Client,
@@ -42,9 +46,6 @@ use transport::connection;
 
 type Result<T, E = Failure> = std::result::Result<T, E>;
 
-const MAX_CLIENTS: usize = 64;
-const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
-
 fn failure(code: &str, message: impl ToString) -> Failure {
     Failure {
         code: code.into(),
@@ -57,16 +58,37 @@ pub async fn serve(
     path: &Path,
     cancellation: CancellationToken,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    serve_with_config(
+        client,
+        path,
+        cancellation,
+        PersistentServiceConfig::default(),
+    )
+    .await
+}
+
+/// Serve with trusted host limits, validated before socket creation.
+pub async fn serve_with_config(
+    client: Client,
+    path: &Path,
+    cancellation: CancellationToken,
+    config: PersistentServiceConfig,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    config.validate()?;
     SocketContract::try_registry().map_err(|error| Failure::from(error.clone()))?;
     let (listener, _socket) = SocketGuard::bind(path)?;
     let host = Arc::new(Host {
         client,
         state: Mutex::new(State::default()),
+        config,
     });
     let mut clients = JoinSet::new();
-    let budget = Arc::new(Semaphore::new(MAX_QUEUED_BYTES));
-    let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
-    println!("{}", json!({"ready":true,"socket":path}));
+    let budget = Arc::new(Semaphore::new(config.max_queued_bytes));
+    let slots = Arc::new(Semaphore::new(config.max_clients));
+    println!(
+        "{}",
+        json!({"ready":true,"socket":path,"configuration":config})
+    );
     let result = loop {
         tokio::select! {
             biased;

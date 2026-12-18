@@ -80,7 +80,10 @@ impl Effects {
             cwd_changed: None,
             reply_error: None,
             explicit_paste: false,
-            intelligence: Intelligence::default(),
+            intelligence: Intelligence::with_retention_policy(crate::IntelligenceRetention {
+                timeline_capacity: 0,
+                ..options.intelligence_retention
+            }),
             semantic_capture: options.semantic_capture,
             output_marks: Default::default(),
             #[cfg(feature = "document")]
@@ -164,10 +167,15 @@ impl Effects {
         #[cfg(feature = "document")]
         if document_context && let Some(document) = &mut self.document {
             let revision = self.intelligence.revision();
-            for record in self.intelligence.commands().filter(|record| {
-                record.revision == revision
-                    && record.boundary == Some(crate::CommandBoundary::ContextExit)
-            }) {
+            for record in self
+                .intelligence
+                .commands()
+                .chain(self.intelligence.evicted_context_exits())
+                .filter(|record| {
+                    record.revision == revision
+                        && record.boundary == Some(crate::CommandBoundary::ContextExit)
+                })
+            {
                 document.observe(
                     *record,
                     crate::document::Output::Unavailable(
@@ -176,6 +184,14 @@ impl Effects {
                     false,
                 );
             }
+        }
+        // Shell consumers still need this boundary's output for document capture.
+        if matches!(
+            event,
+            IntelligenceEvent::Context(_) | IntelligenceEvent::Reset | IntelligenceEvent::Exited(_)
+        ) {
+            self.output_marks
+                .retain_history(self.intelligence.command_history());
         }
         if let Some(sequence) = self.sequence.checked_add(1) {
             self.sequence = sequence;

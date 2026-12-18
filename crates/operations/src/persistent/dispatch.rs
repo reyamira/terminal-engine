@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Host {
     pub(super) client: Client,
     pub(super) state: Mutex<State>,
+    pub(super) config: super::PersistentServiceConfig,
 }
 struct ConnectionHandler<'a> {
     host: &'a Host,
@@ -86,7 +87,9 @@ impl ConnectionHandler<'_> {
             });
             return Ok(snapshot.into());
         }
-        if matches!(request, TerminalRequest::Delivery { .. }) {
+        if matches!(request, TerminalRequest::Delivery { .. })
+            || matches!(&request, TerminalRequest::EffectiveConfig { request } if request.session_id.is_none())
+        {
             return self
                 .host
                 .client
@@ -109,6 +112,7 @@ impl ConnectionHandler<'_> {
                 | TerminalRequest::Resize { .. }
                 | TerminalRequest::Terminate { .. }
                 | TerminalRequest::DocumentStart { .. }
+                | TerminalRequest::SubmitReply { .. }
                 | TerminalRequest::DocumentStop { .. }
                 | TerminalRequest::DocumentClear { .. }
         ) || matches!(&request, TerminalRequest::Workflow { request } if request.has_input());
@@ -119,6 +123,8 @@ impl ConnectionHandler<'_> {
             TerminalRequest::Wait { request } => Some(&mut request.session_id),
             TerminalRequest::Interact { request } => Some(&mut request.session_id),
             TerminalRequest::Resize { request } => Some(&mut request.session_id),
+            TerminalRequest::SubmitReply { request } => Some(&mut request.session_id),
+            TerminalRequest::EffectiveConfig { request } => request.session_id.as_mut(),
             TerminalRequest::Diagnostics { request } => Some(&mut request.session_id),
             TerminalRequest::Terminate { request } => Some(&mut request.session_id),
             TerminalRequest::DocumentStart { request } => Some(&mut request.session_id),
@@ -127,6 +133,7 @@ impl ConnectionHandler<'_> {
             TerminalRequest::DocumentHistory { request } => Some(&mut request.session_id),
             TerminalRequest::DocumentSearch { request } => Some(&mut request.session_id),
             TerminalRequest::DocumentPage { request } => Some(&mut request.session_id),
+            TerminalRequest::DocumentOutput { request } => Some(&mut request.session_id),
             TerminalRequest::DocumentExport { request } => Some(&mut request.session_id),
             TerminalRequest::Workflow { request } => {
                 if request.steps.iter().any(|step| step.session != id) {
@@ -212,6 +219,24 @@ impl SocketAsync for ConnectionHandler<'_> {
         serde_json::to_value(SocketContract::manifest(contract::surface()))
             .map(Into::into)
             .map_err(|error| failure("encode_error", error))
+    }
+
+    async fn effective_config(
+        &mut self,
+        request: terminal::ConfigurationRequest,
+    ) -> Result<contract::Payload<contract::EffectiveConfiguration>> {
+        let mut result: Value = self
+            .terminal(TerminalRequest::EffectiveConfig { request })
+            .await?
+            .into();
+        result
+            .as_object_mut()
+            .expect("effective terminal configuration object")
+            .insert(
+                "persistent_service".into(),
+                serde_json::to_value(self.host.config).expect("persistent service configuration"),
+            );
+        Ok(JsonValue::from(result).into())
     }
 
     async fn list(&mut self, _: contract::Empty) -> Result<JsonValue> {
@@ -350,11 +375,13 @@ impl SocketAsync for ConnectionHandler<'_> {
     forward_terminal!(workflow, crate::workflow::Request, Workflow => crate::workflow::WorkflowOutput);
     forward_terminal!(resize, terminal::Resize, Resize => terminal::Snapshot);
     forward_terminal!(terminate, terminal::Terminate, Terminate => terminal::Terminated);
+    forward_terminal!(submit_reply, terminal::SubmitReply, SubmitReply => terminal::ReplySubmitted);
     forward_terminal!(document_start, crate::document::Start, DocumentStart => crate::document::CaptureState);
     forward_terminal!(document_stop, terminal::Observe, DocumentStop => crate::document::CaptureState);
     forward_terminal!(document_clear, terminal::Observe, DocumentClear => crate::document::Cleared);
     forward_terminal!(document_history, crate::document::History, DocumentHistory => crate::document::HistoryResult);
     forward_terminal!(document_search, crate::document::Search, DocumentSearch => crate::document::SearchResult);
     forward_terminal!(document_page, crate::document::PageRequest, DocumentPage => crate::document::PageResult);
+    forward_terminal!(document_output, crate::document::OutputRequest, DocumentOutput => crate::document::OutputResult);
     forward_terminal!(document_export, crate::document::ExportRequest, DocumentExport => crate::document::ExportResult);
 }

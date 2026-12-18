@@ -9,6 +9,7 @@ use terminal_engine_operations::mcp::Server;
 use terminal_engine_operations::{
     Client, Permissions,
     contract::{Failure, TerminalContract},
+    policy::{OperationPolicies, OwnerPolicy},
     projection::{self, ProjectedCall},
 };
 #[cfg(all(feature = "persistent", unix))]
@@ -96,6 +97,17 @@ fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli
             .help("Grant one control operation; repeat to grant more"))
         .arg(Arg::new("contract-pin").long("contract-pin").global(true).value_name("JSON")
             .help("Require this identity or manifest before any operation changes state"))
+        .arg(Arg::new("launch-policy").long("launch-policy").global(true).value_name("JSON")
+            .help("Trusted host launch policy, including capture consent and retention"))
+        .arg(Arg::new("owner-policy").long("owner-policy").global(true).value_name("JSON")
+            .help("Standalone scheduler mailbox and dispatch policy"))
+        .arg(Arg::new("document-policy").long("document-policy").global(true).value_name("JSON")
+            .help("Trusted host document capture ceilings and screen permission"))
+        .arg(Arg::new("workflow-policy").long("workflow-policy").global(true).value_name("JSON")
+            .help("Trusted host workflow validation ceilings and deadline policy"))
+        .arg(Arg::new("pending-limit").long("pending-limit").global(true)
+            .value_parser(clap::value_parser!(std::num::NonZeroUsize))
+            .help("Maximum concurrent pending operations; default 128"))
         .subcommand_required(true)
         .subcommands(cli.commands())
         .subcommand(Command::new("batch").about("Run CLI-projected JSON-line calls in one session owner"))
@@ -118,7 +130,9 @@ fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli
     let command = command
         .after_help("serve keeps sessions after clients disconnect. Use serve --socket /absolute/private-dir/host.sock.\nUse connect --socket PATH batch or repl. Spawn attaches but does not claim input.\nClaim input before changing the session or document capture. EOF does not end hosted sessions.\nDocument commands require --allow document. Starting capture also requires explicit consent and retention limits.\nCapture continues until document_stop, document_clear, or termination. Use schema --surface socket for socket definitions.")
         .subcommand(Command::new("serve").about("Host persistent sessions on a private local Unix socket")
-            .arg(Arg::new("socket").long("socket").required(true).value_name("ABSOLUTE_PATH")))
+            .arg(Arg::new("socket").long("socket").required(true).value_name("ABSOLUTE_PATH"))
+            .arg(Arg::new("service-policy").long("service-policy").value_name("JSON")
+                .help("Persistent client admission, queue and transport deadline policy")))
         .subcommand(Command::new("connect").about("Connect to a persistent local host")
             .arg(Arg::new("socket").long("socket").required(true).value_name("ABSOLUTE_PATH"))
             .arg(Arg::new("attach").long("attach").value_name("UUID"))
@@ -156,6 +170,39 @@ fn permissions(matches: &clap::ArgMatches) -> Result<Permissions, Failure> {
         }
     }
     Ok(permissions)
+}
+
+fn policy<T: serde::de::DeserializeOwned + Default>(
+    matches: &clap::ArgMatches,
+    name: &str,
+) -> Result<T, Failure> {
+    matches
+        .get_one::<String>(name)
+        .map(|value| {
+            serde_json::from_str(value).map_err(|error| Failure {
+                code: "invalid_policy".into(),
+                message: format!("--{name}: {error}"),
+            })
+        })
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn local_client(matches: &clap::ArgMatches) -> Result<Client, Failure> {
+    let mut policies = OperationPolicies {
+        launch: policy(matches, "launch-policy")?,
+        document: policy(matches, "document-policy")?,
+        workflow: policy(matches, "workflow-policy")?,
+        ..OperationPolicies::default()
+    };
+    if let Some(limit) = matches.get_one::<std::num::NonZeroUsize>("pending-limit") {
+        policies.pending_limit = *limit;
+    }
+    Client::with_policies(
+        permissions(matches)?,
+        policies,
+        policy::<OwnerPolicy>(matches, "owner-policy")?,
+    )
 }
 
 fn invocation(
@@ -312,6 +359,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let pin = contract_pin(&matches)?;
+    if matches!(mode, "remote" | "connect")
+        && ([
+            "launch-policy",
+            "owner-policy",
+            "document-policy",
+            "workflow-policy",
+        ]
+        .iter()
+        .any(|name| matches.get_one::<String>(name).is_some())
+            || matches
+                .get_one::<std::num::NonZeroUsize>("pending-limit")
+                .is_some())
+    {
+        return Err("Host policy flags configure local owners, not remote connections.".into());
+    }
     if !matches!(mode, "remote" | "connect") {
         let selected = if mode == "mcp" {
             Surface::Mcp
@@ -328,7 +390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "mcp")]
     if mode == "mcp" {
-        let server = Server::new(Client::new(permissions(&matches)?)?)?;
+        let server = Server::new(local_client(&matches)?)?;
         let server = if options.get_flag("require-contract-pin") {
             server.require_contract_pin()
         } else {
@@ -350,10 +412,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let path = options
                 .get_one::<String>("socket")
                 .expect("required socket");
-            return persistent::serve(
-                Client::new(permissions(&matches)?)?,
+            return persistent::serve_with_config(
+                local_client(&matches)?,
                 path.as_ref(),
                 cancellation,
+                policy::<persistent::PersistentServiceConfig>(options, "service-policy")?,
             )
             .await;
         }
@@ -390,10 +453,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (mode, _) = options.subcommand().expect("required connection mode");
             (Target::Remote(remote), mode)
         } else {
-            (Target::Local(Client::new(permissions(&matches)?)?), mode)
+            (Target::Local(local_client(&matches)?), mode)
         };
         #[cfg(not(all(feature = "persistent", unix)))]
-        let (mut target, mode) = (Target::Local(Client::new(permissions(&matches)?)?), mode);
+        let (mut target, mode) = (Target::Local(local_client(&matches)?), mode);
         #[cfg(all(feature = "persistent", unix))]
         let cli = if target.is_remote() {
             &socket_cli

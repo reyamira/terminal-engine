@@ -69,7 +69,7 @@ impl Default for Limits {
             max_cells: 1024 * 1024,
             max_events: 100_000,
             max_commands: 10_000,
-            max_timeline_entries: crate::SEMANTIC_TIMELINE_LIMIT,
+            max_timeline_entries: 4096,
             max_images: 128,
             max_image_bytes: 16 * 1024 * 1024,
             max_image_placements: 4096,

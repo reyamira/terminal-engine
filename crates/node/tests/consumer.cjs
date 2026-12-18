@@ -99,6 +99,44 @@ async function main() {
   } finally {
     await overflow.shutdown();
   }
+  await assert.rejects(Session.spawn({
+    program: '/bin/sh', terminal: { semanticCapture: 'full' },
+  }), code('INVALID_INPUT'));
+  await assert.rejects(Session.spawn({
+    program: '/bin/sh', owner: { mailboxCapacity: 1n << 64n },
+  }), code('INVALID_INPUT'));
+  const policySession = await Session.spawn({
+    program: '/bin/sh',
+    arguments: ['-c', 'stty -echo -icanon min 1 time 0; printf reply-ready; dd bs=1 count=5 2>/dev/null'],
+    terminal: { replyPolicy: 'host_managed', titleReportEnabled: false, imageStorageLimit: 4096n },
+    retention: { commandCapacity: 3n, timelineCapacity: 17n },
+    owner: { mailboxCapacity: 8n, requestsPerTurn: 3n, requestTimeBudgetMs: 1n },
+    pendingOperationLimit: 2n,
+  });
+  try {
+    const configuration = await policySession.effectiveConfiguration();
+    assert.equal(configuration.terminal.replyPolicy, 'host_managed');
+    assert.equal(configuration.terminal.titleReportEnabled, false);
+    assert.equal(configuration.terminal.imageStorageLimit, 4096n);
+    assert.equal(configuration.terminal.imageFileAccess, false);
+    assert.equal(configuration.terminal.imageTempFileAccess, false);
+    assert.equal(configuration.terminal.imageSharedMemoryAccess, false);
+    assert.equal(configuration.retention.commandCapacity, 3n);
+    assert.equal(configuration.retention.timelineCapacity, 17n);
+    assert.equal(configuration.owner.mailboxCapacity, 8n);
+    assert.equal(configuration.owner.requestsPerTurn, 3n);
+    assert.equal(configuration.owner.requestTimeBudgetMs, 1n);
+    assert.equal(configuration.pendingOperationLimit, 2n);
+    await policySession.waitText('reply-ready', 2000);
+    const reply = Buffer.from('hello');
+    const submitted = policySession.submitHostReply(reply);
+    reply.fill(0);
+    await submitted;
+    const final = await policySession.waitExit(2000);
+    assert.match(final.text, /reply-readyhello/);
+  } finally {
+    await policySession.shutdown();
+  }
   console.log('Node PTY consumer passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

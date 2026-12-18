@@ -51,6 +51,7 @@ impl Peer {
                 streams_per_connection: streams.unwrap_or(Limits::default().streams_per_connection),
                 ..Limits::default()
             },
+            ..Policy::default()
         };
         let server = Server::start(policy).await.unwrap();
         let host = Network::direct(crate::SecretKey::generate())
@@ -196,7 +197,11 @@ async fn execution_abandoned_wait_releases_only_stream_without_cancelling_task()
     let id = peer.client.submit(id).await.unwrap().id;
     let waiter = {
         let client = peer.client.clone();
-        tokio::spawn(async move { client.wait(id, policy::MAX_WAIT).await })
+        tokio::spawn(async move {
+            client
+                .wait(id, client.transport_config().wait_timeout)
+                .await
+        })
     };
     assert_eq!(peer.waits.recv().await.unwrap(), id);
     waiter.abort();

@@ -19,7 +19,7 @@ fn retention_is_opt_in_bounded_and_reports_disabled_intervals() {
     let cursor = batch.next_revision;
     state.set_semantic_timeline_capacity(0);
     state.set_semantic_timeline_capacity(usize::MAX);
-    assert_eq!(state.semantic_timeline_capacity(), SEMANTIC_TIMELINE_LIMIT);
+    assert_eq!(state.semantic_timeline_capacity(), usize::MAX);
     let resumed = state.semantic_timeline(cursor);
     assert!(resumed.entries.is_empty() && resumed.gap);
     state.apply(Event::Cwd(b"/after"));

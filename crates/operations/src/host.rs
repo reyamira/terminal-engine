@@ -8,6 +8,10 @@ pub use pending::{OperationPoll, PendingOperation};
 use crate::{
     Permissions,
     contract::{self, Failure, Snapshot, TerminalContract, TerminalRequest},
+    policy::{
+        DocumentConfiguration, EffectiveConfig, OperationPolicies, OwnerPolicy,
+        SessionConfiguration,
+    },
 };
 use opcon::Surface;
 use serde_json::Value;
@@ -45,7 +49,8 @@ pub struct TerminalOperations {
     permissions: Permissions,
     latest: Option<SessionId>,
     pending: Arc<AtomicUsize>,
-    pending_limit: usize,
+    policies: OperationPolicies,
+    owner_policy: Option<OwnerPolicy>,
 }
 
 impl TerminalOperations {
@@ -54,18 +59,76 @@ impl TerminalOperations {
     }
 
     pub fn with_pending_limit(permissions: Permissions, limit: NonZeroUsize) -> Self {
+        let mut policies = OperationPolicies::default();
+        policies.pending_limit = limit;
+        Self::configured(permissions, policies)
+    }
+
+    /// Set trusted-host policy families before admitting any operation.
+    pub fn with_policies(
+        permissions: Permissions,
+        policies: OperationPolicies,
+    ) -> Result<Self, Failure> {
+        policies.validate()?;
+        Ok(Self::configured(permissions, policies))
+    }
+
+    fn configured(permissions: Permissions, policies: OperationPolicies) -> Self {
         Self {
             permissions,
             latest: None,
             pending: Arc::new(AtomicUsize::new(0)),
-            pending_limit: limit.get(),
+            policies,
+            owner_policy: None,
         }
+    }
+
+    #[cfg(feature = "standalone")]
+    pub(crate) fn set_owner_policy(&mut self, policy: OwnerPolicy) {
+        self.owner_policy = Some(policy);
+    }
+
+    pub fn policies(&self) -> &OperationPolicies {
+        &self.policies
+    }
+
+    pub fn effective_config(
+        &self,
+        scheduler: &Scheduler,
+        session_id: Option<&str>,
+    ) -> Result<EffectiveConfig, Failure> {
+        let session = session_id
+            .map(|value| {
+                let id = self.id(scheduler, value)?;
+                let session = scheduler.session(id).ok_or_else(missing)?;
+                Ok::<_, Failure>(SessionConfiguration {
+                    session_id: id.to_string(),
+                    terminal: session.terminal_policy().map_err(Failure::from)?,
+                    intelligence_retention: session.intelligence_retention(),
+                    document: session.document().map(|document| {
+                        let options = document.options();
+                        DocumentConfiguration {
+                            capturing: document.is_capturing(),
+                            max_commands: options.max_commands,
+                            max_bytes: options.max_bytes,
+                            max_output_bytes: options.max_output_bytes,
+                            capture_screens: options.capture_screens,
+                        }
+                    }),
+                })
+            })
+            .transpose()?;
+        Ok(EffectiveConfig {
+            operations: self.policies.clone(),
+            owner: self.owner_policy,
+            session,
+        })
     }
 
     fn reserve_pending(&self) -> Result<PendingPermit, Failure> {
         self.pending
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                if count < self.pending_limit {
+                if count < self.policies.pending_limit.get() {
                     Some(count + 1)
                 } else {
                     None
@@ -117,6 +180,9 @@ impl TerminalOperations {
     ) -> Result<Operation, Failure> {
         self.permissions.authorize_request(&request)?;
         let result = match request {
+            TerminalRequest::EffectiveConfig { request } => {
+                encode(self.effective_config(scheduler, request.session_id.as_deref())?)?
+            }
             TerminalRequest::Spawn { request } => {
                 let mut command = std::process::Command::new(request.program);
                 command.args(request.args);
@@ -126,7 +192,7 @@ impl TerminalOperations {
                     options.columns = request.columns;
                     options.rows = request.rows;
                     options.shell_integration = false;
-                    options
+                    self.policies.launch.apply(options)?
                 };
                 let id = scheduler
                     .spawn_command(options, command)
@@ -187,6 +253,18 @@ impl TerminalOperations {
                 };
                 encode(sent(scheduler, id, receipt, failure))?
             }
+            TerminalRequest::SubmitReply { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                scheduler
+                    .with_session(id, |session| session.send_reply(&request.bytes))
+                    .ok_or_else(missing)?
+                    .1
+                    .map_err(Failure::from)?;
+                encode(contract::ReplySubmitted {
+                    session_id: id.to_string(),
+                    submitted_bytes: request.bytes.len(),
+                })?
+            }
             TerminalRequest::Delivery { request } => {
                 let session = scheduler
                     .session(request.receipt.session_id)
@@ -240,10 +318,14 @@ impl TerminalOperations {
                 }));
             }
             TerminalRequest::Workflow { request } => {
-                let spec = request.into_spec()?;
+                let spec = request.into_spec_with_policy(&self.policies.workflow)?;
                 let permit = self.reserve_pending()?;
-                let workflow =
-                    automation::workflow::Workflow::new(scheduler, spec).map_err(Failure::from)?;
+                let workflow = automation::workflow::Workflow::new_with_limits(
+                    scheduler,
+                    spec,
+                    self.policies.workflow.limits,
+                )
+                .map_err(Failure::from)?;
                 return Ok(Operation::Pending(PendingOperation {
                     task: Task::Workflow(workflow),
                     _permit: permit,
@@ -278,7 +360,7 @@ impl TerminalOperations {
             }
             TerminalRequest::DocumentStart { request } => {
                 let id = self.id(scheduler, &request.session_id)?;
-                crate::document::start(scheduler, id, request)?
+                crate::document::start(scheduler, id, request, &self.policies.document)?
             }
             TerminalRequest::DocumentStop { request } => {
                 let id = self.id(scheduler, &request.session_id)?;
@@ -299,6 +381,10 @@ impl TerminalOperations {
             TerminalRequest::DocumentPage { request } => {
                 let id = self.id(scheduler, &request.session_id)?;
                 crate::document::page(scheduler, id, request)?
+            }
+            TerminalRequest::DocumentOutput { request } => {
+                let id = self.id(scheduler, &request.session_id)?;
+                crate::document::output(scheduler, id, request)?
             }
             TerminalRequest::DocumentExport { request } => {
                 let id = self.id(scheduler, &request.session_id)?;

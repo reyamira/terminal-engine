@@ -20,6 +20,32 @@ mod tests;
 const VERSION: u32 = 2;
 const MAX_TICKET: usize = 64 * 1024;
 
+/// Trusted-owner admission policy. Existing grants survive a lower limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub invitations: usize,
+    pub guests: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            invitations: 128,
+            guests: 32,
+        }
+    }
+}
+
+impl Limits {
+    pub fn validate(&self) -> Result<()> {
+        if self.invitations == 0 || self.guests == 0 {
+            return Err(Error::Invalid("registry limits must be positive".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
@@ -273,18 +299,30 @@ pub struct Registry {
     dir: PathBuf,
     state: Mutex<State>,
     unusable: AtomicBool,
+    limits: Limits,
 }
 
 impl Registry {
     /// Open an initialized private registry. This never creates or repairs keys.
     /// Current invitation authorization fields are required; version 1 stores remain readable.
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_limits(dir, Limits::default())
+    }
+
+    /// Apply owner-selected capacity without changing stored authorization.
+    pub fn open_with_limits(dir: &Path, limits: Limits) -> Result<Self> {
+        limits.validate()?;
         let state = storage::load(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             state: Mutex::new(state),
             unusable: AtomicBool::new(false),
+            limits,
         })
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -425,7 +463,7 @@ impl Registry {
             state
                 .invitations
                 .retain(|_, invite| invite.expires > now() && invite.identity.grant.valid());
-            if state.invitations.len() >= 128 {
+            if state.invitations.len() >= self.limits.invitations {
                 return Err(Error::Busy);
             }
             state.invitations.insert(
@@ -513,7 +551,7 @@ impl Registry {
                     .snapshot
                     .guests
                     .retain(|_, guest| guest.identity.grant.valid());
-                if state.snapshot.guests.len() >= 32 {
+                if state.snapshot.guests.len() >= self.limits.guests {
                     return Err(Error::Busy);
                 }
                 let mut identity = invitation.identity;

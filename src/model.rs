@@ -19,8 +19,9 @@ pub use input::{
 };
 pub use search::{CellPosition, SearchMatch, SearchResult};
 pub use session::{
-    DEFAULT_IMAGE_STORAGE_LIMIT, EventBatch, GraphicsCapabilities, ImagePolicy, ReadFormat,
-    ReadScope, ReplyPolicy, SemanticCapture, SessionEvent, SessionId, SessionInfo, SessionOptions,
-    TerminalIdentity, validate_size,
+    ClipboardPolicy, DEFAULT_CLIPBOARD_WRITE_MAX_BYTES, DEFAULT_IMAGE_STORAGE_LIMIT, EventBatch,
+    GraphicsCapabilities, ImagePolicy, ReadFormat, ReadScope, ReplyPolicy, SemanticCapture,
+    SessionEvent, SessionId, SessionInfo, SessionOptions, TerminalIdentity, TerminalPolicy,
+    validate_size,
 };
 pub use theme::{CursorDefaultStyle, CursorDefaults, Theme, ThemeReport};

@@ -159,3 +159,48 @@ fn recovered_sequences_are_unique_per_principal_not_across_principals() {
         }
     }
 }
+
+#[test]
+fn recovery_accepts_owner_capacity_above_legacy_bound_and_applies_smaller_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&directory.path().join("execution.redb")).unwrap();
+    let (peer, mut command, mut task) = reservation();
+    let txn = journal.0.begin_write().unwrap();
+    {
+        let mut peers = txn.open_table(PEERS).unwrap();
+        peers
+            .insert(
+                peer.as_bytes().as_slice(),
+                serde_json::to_vec(&(peer, 2081u64)).unwrap().as_slice(),
+            )
+            .unwrap();
+        let mut tasks = txn.open_table(TASKS).unwrap();
+        for sequence in 1..=2081u64 {
+            command.id = Uuid::from_u128(sequence as u128);
+            command.sequence = sequence;
+            task.id = command.id;
+            task.sequence = sequence;
+            tasks
+                .insert(
+                    command.id.as_bytes().as_slice(),
+                    encode(peer, &command, &task, None).unwrap().as_slice(),
+                )
+                .unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    let mut limits = Limits::default();
+    limits.queue = 2081;
+    limits.history = 2;
+    let recovery = journal.recover(&limits).unwrap();
+    assert_eq!(recovery.peers, [(peer, 2081)]);
+    let sequences: Vec<_> = recovery
+        .tasks
+        .iter()
+        .map(|(record, _)| {
+            assert_eq!(record.task.status, Status::Interrupted);
+            record.command.sequence
+        })
+        .collect();
+    assert_eq!(sequences, [2080, 2081]);
+}

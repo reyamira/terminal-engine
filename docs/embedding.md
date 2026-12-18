@@ -91,6 +91,41 @@ Call `View::review()` for revision-scoped review state. Use that revision for
 or a stale revision instead of reusing old coordinates. `review_set_needle`
 starts a search; `review_follow_live` returns to the live viewport.
 
+### Choose terminal permissions
+
+Start with the current policy to change one setting without replacing the other grants.
+For example, disable title queries without disabling device-status replies:
+
+```rust
+use terminal_engine::{Session, SessionOptions};
+
+let options = SessionOptions::bounded();
+let mut policy = options.terminal_policy();
+policy.title_report_enabled = false;
+policy.clipboard.write_max_bytes = 1024 * 1024;
+let session = Session::replay(options.with_terminal_policy(policy))?;
+let applied = session.terminal_policy()?;
+assert!(!applied.title_report_enabled);
+assert!(!applied.clipboard.write);
+# Ok::<(), terminal_engine::Error>(())
+```
+
+Title replies remain enabled by default for compatibility. A child can set a
+title and later query it to inject text into input. Disable title reports
+when the application does not need them. `ReplyPolicy::Disabled` suppresses
+all automatic replies. Replay sessions never send replies.
+
+The clipboard transaction budget defaults to 64 MiB. Increasing it does not grant
+clipboard access. Select read and write permissions separately and install a
+provider for host clipboard operations. `SemanticCapture::Full` can retain
+sensitive command text. Select it only with permission to collect that data.
+
+Use `Session::terminal_policy()` for the applied settings, not a launch-time
+copy. It reads native clipboard and image settings and reports the applied
+title switch. Check `graphics_capabilities()` for available transports and
+`intelligence_retention()` for history capacities. None of these reports
+contains captured terminal text.
+
 ### Configure a session
 
 Start with finite retention limits for streams that need a bounded resource profile:

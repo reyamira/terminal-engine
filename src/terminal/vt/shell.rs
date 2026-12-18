@@ -232,6 +232,8 @@ impl Effects {
             document.observe(record, output, false);
             self.output_marks.clear_document_output();
         }
+        self.output_marks
+            .retain_history(self.intelligence.command_history());
         let kind = match phase {
             ShellPhase::PromptStart => "prompt_start",
             ShellPhase::InputStart => "input_start",

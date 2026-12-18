@@ -174,6 +174,20 @@ Select `device` to build `terminal-engine-supervisor`.
 `device::lock` returns a `StateLock` guard. Hold it for the entire operation.
 Dropping it releases the lock immediately, including during a fork.
 
+### Changes after `1.0.0-rc.2`
+
+- Initialize session options and service settings from their defaults before
+  overriding individual fields. Use `remote::Ssh::new` for OpenSSH targets.
+  Complete struct literals can require changes for the new policy fields.
+- Replace `SEMANTIC_TIMELINE_LIMIT` with an explicit host budget. Timeline
+  requests no longer clamp to 4,096 entries. The portable import budget is
+  independent of live retention.
+- Regenerate language bindings with the matching native library. Upgrade
+  local service clients and their owners together. Clients should use
+  effective policy reports rather than assuming a particular server budget.
+- Increasing retention, transaction sizes or workflow capacity does not enable
+  clipboard access, screen disclosure, full semantic capture or remote control.
+
 ### Changes after `1.0.0-rc.1`
 
 - For plain active screen text, use `session.screen_text()` or `view.screen_text()`.

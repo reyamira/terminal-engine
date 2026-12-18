@@ -15,17 +15,38 @@ impl Checkpoint {
         base: Option<&RecoveredSnapshot>,
         options: &Options,
     ) -> Result<Self> {
+        Self::capture_with_replay_state(session, Vec::new(), metadata, base, options)
+    }
+
+    /// Capture matching native/parser state and opaque host metadata under producer limits.
+    /// Metadata never grants permission or authorizes process resumption.
+    pub fn capture_with_replay_state(
+        session: &mut Session,
+        replay_state: Vec<u8>,
+        metadata: Metadata,
+        base: Option<&RecoveredSnapshot>,
+        options: &Options,
+    ) -> Result<Self> {
         if metadata.source_session_id != session.id() {
             return Err(Error::new(
                 ErrorKind::InvalidEnvelope,
                 "metadata belongs to another session",
             ));
         }
+        check_limit(
+            replay_state.len(),
+            options.limits.continuation.max_replay_state_bytes,
+            "checkpoint replay state",
+        )?;
         let snapshot = session
             .snapshot()
             .map_err(|e| Error::new(ErrorKind::NativeSnapshot, e.to_string()))?;
         let continuation = session
             .checkpoint_continuation()
+            .and_then(|continuation| {
+                continuation
+                    .with_replay_state_with_limits(replay_state, options.limits.continuation)
+            })
             .map_err(|e| Error::new(ErrorKind::InvalidEnvelope, e.to_string()))?;
         Self::encode_with_continuation(&snapshot, Some(continuation), metadata, base, options)
     }
@@ -49,6 +70,11 @@ impl Checkpoint {
         options: &Options,
     ) -> Result<Self> {
         if let Some(continuation) = &continuation {
+            check_limit(
+                continuation.replay_state().len(),
+                options.limits.continuation.max_replay_state_bytes,
+                "checkpoint replay state",
+            )?;
             continuation
                 .validate()
                 .map_err(|e| Error::new(ErrorKind::InvalidEnvelope, e.to_string()))?;

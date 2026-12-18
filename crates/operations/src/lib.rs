@@ -90,12 +90,14 @@ pub mod document;
 #[cfg(feature = "standalone")]
 mod engine;
 pub mod host;
+pub mod launch;
 #[cfg(all(feature = "persistent", unix))]
 pub mod local_socket;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(all(feature = "persistent", unix))]
 pub mod persistent;
+pub mod policy;
 pub mod projection;
 #[cfg(feature = "remote")]
 pub mod remote;
@@ -169,7 +171,7 @@ impl Permissions {
     fn authorize(&self, operation: &str) -> Result<(), Failure> {
         if matches!(
             operation,
-            "observe" | "wait" | "capture" | "delivery" | "diagnostics"
+            "observe" | "wait" | "capture" | "delivery" | "diagnostics" | "effective_config"
         ) || (matches!(
             operation,
             "document_start"
@@ -178,8 +180,10 @@ impl Permissions {
                 | "document_history"
                 | "document_search"
                 | "document_page"
+                | "document_output"
                 | "document_export"
         ) && self.control.contains("document"))
+            || (operation == "submit_reply" && self.control.contains("send"))
             || self.control.contains(operation)
         {
             Ok(())
@@ -233,10 +237,11 @@ pub struct Client {
 #[cfg(feature = "standalone")]
 impl Client {
     pub fn new(permissions: Permissions) -> Result<Self, Failure> {
-        TerminalContract::try_registry().map_err(|error| Failure::from(error.clone()))?;
-        Ok(Self {
-            connection: Arc::new(engine::Connection::new(permissions)?),
-        })
+        Self::with_policies(
+            permissions,
+            policy::OperationPolicies::default(),
+            policy::OwnerPolicy::default(),
+        )
     }
 
     /// Configure the maximum concurrent waits and interactions for this owner.
@@ -244,9 +249,24 @@ impl Client {
         permissions: Permissions,
         limit: std::num::NonZeroUsize,
     ) -> Result<Self, Failure> {
+        let mut policies = policy::OperationPolicies::default();
+        policies.pending_limit = limit;
+        Self::with_policies(permissions, policies, policy::OwnerPolicy::default())
+    }
+
+    /// Configure independent operation and scheduling policy families.
+    pub fn with_policies(
+        permissions: Permissions,
+        policies: policy::OperationPolicies,
+        owner: policy::OwnerPolicy,
+    ) -> Result<Self, Failure> {
         TerminalContract::try_registry().map_err(|error| Failure::from(error.clone()))?;
         Ok(Self {
-            connection: Arc::new(engine::Connection::with_pending_limit(permissions, limit)?),
+            connection: Arc::new(engine::Connection::with_policies(
+                permissions,
+                policies,
+                owner,
+            )?),
         })
     }
 

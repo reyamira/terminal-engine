@@ -11,8 +11,10 @@ mod inspection;
 mod key;
 mod local;
 mod owner;
+mod policies;
 pub use key::*;
 pub use local::*;
+pub use policies::*;
 mod records;
 mod semantics;
 pub use semantics::*;
@@ -87,7 +89,7 @@ pub enum BindingError {
     InvalidCondition { detail: String },
     #[error("session is closed")]
     Closed,
-    #[error("a wait is already active")]
+    #[error("the pending operation limit is reached")]
     Busy,
     #[error("the session request queue is full")]
     Overloaded,
@@ -283,6 +285,15 @@ pub struct SpawnOptions {
     pub working_directory: Option<String>,
     pub environment: std::collections::HashMap<String, String>,
     pub inherit_environment: bool,
+    #[uniffi(default = None)]
+    pub terminal: Option<TerminalSettings>,
+    #[uniffi(default = None)]
+    pub retention: Option<RetentionSettings>,
+    #[uniffi(default = None)]
+    pub owner: Option<OwnerSettings>,
+    /// Shared bound for pending waits and interactions. Defaults to one.
+    #[uniffi(default = None)]
+    pub pending_operation_limit: Option<u64>,
 }
 
 #[derive(uniffi::Object)]
@@ -310,6 +321,10 @@ impl Session {
                 working_directory: None,
                 environment: Default::default(),
                 inherit_environment: true,
+                terminal: None,
+                retention: None,
+                owner: None,
+                pending_operation_limit: None,
             },
             listener,
         )
@@ -331,6 +346,24 @@ impl Session {
     /// A guard is checked on the owner immediately before input admission.
     pub fn send(&self, bytes: Vec<u8>, guard: Option<RevisionGuard>) -> Result<Arc<InputReceipt>> {
         self.request(|reply| owner::Request::Send(bytes, guard, reply))
+    }
+
+    /// Submit a host-generated terminal reply. Only HostManaged sessions accept it.
+    /// This does not grant clipboard access or authorize child-reported requests.
+    pub fn submit_host_reply(&self, bytes: Vec<u8>) -> Result<()> {
+        self.request(|reply| owner::Request::HostReply(bytes, reply))
+    }
+
+    /// Report applied terminal policies, retention, scheduling and operation admission.
+    pub fn effective_configuration(&self) -> Result<EffectiveConfiguration> {
+        let (terminal, retention, pending_operation_limit) =
+            self.request(owner::Request::Configuration)?;
+        Ok(EffectiveConfiguration {
+            terminal,
+            retention,
+            owner: self.owner.config().into(),
+            pending_operation_limit,
+        })
     }
 
     /// Inspect OS delivery, not child processing or response causality.
@@ -470,5 +503,142 @@ mod tests {
             stopped.result(),
             Err(BindingError::AlreadyCompleted)
         ));
+    }
+
+    fn configured_options() -> SpawnOptions {
+        SpawnOptions {
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            columns: 80,
+            rows: 24,
+            working_directory: None,
+            environment: Default::default(),
+            inherit_environment: true,
+            terminal: None,
+            retention: None,
+            owner: None,
+            pending_operation_limit: Some(2),
+        }
+    }
+
+    #[test]
+    fn bounded_pending_operations_cancel_independently_and_reject_input_atomically() {
+        let session = Session::spawn_with_options(configured_options(), None).unwrap();
+        let first = session.wait_text("first-missing".into(), 10_000).unwrap();
+        let second = session.wait_text("second-missing".into(), 10_000).unwrap();
+        let condition = Condition::from_json(r#"{"visible_text":"once"}"#.into()).unwrap();
+        assert!(matches!(
+            session.interact(
+                b"must-not-arrive\r".to_vec(),
+                condition.clone(),
+                10_000,
+                None
+            ),
+            Err(BindingError::Busy)
+        ));
+        first.cancel();
+        assert!(matches!(first.result(), Err(BindingError::Cancelled)));
+        let interaction = session
+            .interact(b"once\r".to_vec(), condition, 10_000, None)
+            .unwrap();
+        assert!(interaction.result().unwrap().text.contains("once"));
+        let receipts = interaction.input_receipts();
+        assert_eq!(receipts.first().unwrap().start(), 0);
+        assert_eq!(receipts.last().unwrap().end(), 5);
+        assert_eq!(
+            session
+                .effective_configuration()
+                .unwrap()
+                .pending_operation_limit,
+            2
+        );
+        session.shutdown().unwrap();
+        assert!(matches!(second.result(), Err(BindingError::Closed)));
+    }
+
+    #[test]
+    fn effective_policies_follow_live_retention_without_granting_capture_or_replies() {
+        let mut options = configured_options();
+        options.terminal = Some(TerminalSettings {
+            semantic_capture: SemanticCapture::Disabled,
+            title_report_enabled: false,
+            clipboard_write_max_bytes: 17,
+            ..TerminalSettings::default()
+        });
+        options.retention = Some(RetentionSettings {
+            command_capacity: 0,
+            prompt_capacity: 1,
+            signal_capacity: 2,
+            timeline_capacity: 3,
+        });
+        options.owner = Some(OwnerSettings {
+            mailbox_capacity: 8,
+            requests_per_turn: 3,
+            request_time_budget_ms: 0,
+        });
+        let session = Session::spawn_with_options(options, None).unwrap();
+        let effective = session.effective_configuration().unwrap();
+        assert_eq!(
+            effective.terminal.semantic_capture,
+            SemanticCapture::Disabled
+        );
+        assert!(!effective.terminal.title_report_enabled);
+        assert!(!effective.terminal.clipboard_write);
+        assert_eq!(effective.terminal.clipboard_write_max_bytes, 17);
+        assert_eq!(effective.retention.command_capacity, 0);
+        assert_eq!(effective.retention.prompt_capacity, 1);
+        assert_eq!(effective.retention.signal_capacity, 2);
+        assert_eq!(effective.retention.timeline_capacity, 3);
+        assert_eq!(effective.owner.mailbox_capacity, 8);
+        assert_eq!(effective.owner.requests_per_turn, 3);
+        assert_eq!(effective.owner.request_time_budget_ms, 0);
+        assert!(session.submit_host_reply(b"denied\r".to_vec()).is_err());
+        assert_eq!(session.set_semantic_timeline_capacity(5000).unwrap(), 5000);
+        assert_eq!(
+            session
+                .effective_configuration()
+                .unwrap()
+                .retention
+                .timeline_capacity,
+            5000
+        );
+        session.shutdown().unwrap();
+
+        let mut options = configured_options();
+        options.terminal = Some(TerminalSettings {
+            reply_policy: ReplyPolicy::HostManaged,
+            ..TerminalSettings::default()
+        });
+        let session = Session::spawn_with_options(options, None).unwrap();
+        session.submit_host_reply(b"host-reply\r".to_vec()).unwrap();
+        assert!(
+            session
+                .wait_text("host-reply".into(), 1000)
+                .unwrap()
+                .result()
+                .unwrap()
+                .text
+                .contains("host-reply")
+        );
+        session.shutdown().unwrap();
+    }
+
+    #[test]
+    fn invalid_policy_values_fail_before_starting_a_child() {
+        let mut options = configured_options();
+        options.pending_operation_limit = Some(0);
+        assert!(Session::spawn_with_options(options, None).is_err());
+        let mut options = configured_options();
+        options.owner = Some(OwnerSettings {
+            mailbox_capacity: 0,
+            ..OwnerSettings::default()
+        });
+        assert!(Session::spawn_with_options(options, None).is_err());
+        let mut options = configured_options();
+        options.terminal = Some(TerminalSettings {
+            semantic_capture: SemanticCapture::Full,
+            ..TerminalSettings::default()
+        });
+        assert!(Session::spawn_with_options(options, None).is_err());
     }
 }

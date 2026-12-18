@@ -5,8 +5,8 @@ use std::sync::Arc;
 use iroh::endpoint::Connection;
 
 use super::{
-    Client, CommandEvidence, DeliveryEvidence, DeliveryState, REQUEST_TIMEOUT, WriterEvidence,
-    deadline, disconnected,
+    Client, CommandEvidence, DeliveryEvidence, DeliveryState, WriterEvidence, deadline,
+    disconnected,
 };
 use crate::{Error, Request, Response, Result, SessionId, network, validation::invalid_response};
 
@@ -106,7 +106,7 @@ impl Client {
                     network::send(&mut live.wire, request).await?;
                     network::receive::<Response>(&mut live.wire).await
                 },
-                REQUEST_TIMEOUT,
+                self.inner.config.request_timeout,
             ))
             .await;
         match result {
@@ -179,13 +179,17 @@ impl Client {
                     network::send(&mut wire, request).await?;
                     Ok(wire)
                 },
-                REQUEST_TIMEOUT,
+                self.inner.config.request_timeout,
             )
             .await?;
             if request.is_subscription() {
                 network::receive::<Response>(&mut wire).await
             } else {
-                deadline(network::receive::<Response>(&mut wire), REQUEST_TIMEOUT).await
+                deadline(
+                    network::receive::<Response>(&mut wire),
+                    self.inner.config.request_timeout,
+                )
+                .await
             }
         };
         match self.until_closed(work).await {

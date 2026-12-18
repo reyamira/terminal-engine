@@ -63,6 +63,41 @@ use tokio_util::sync::CancellationToken;
 pub use ipc::SupervisorClient;
 pub use storage::{Identity, initialize, read_device_address};
 
+/// Trusted-owner admission settings, independent of grants and PTY lifetime.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub control_connections: usize,
+    pub pending_requests: usize,
+    pub local_apps: usize,
+    pub local_server: crate::ServerConfig,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            control_connections: 16,
+            pending_requests: 8,
+            local_apps: 64,
+            local_server: Default::default(),
+        }
+    }
+}
+
+impl Limits {
+    pub fn validate(&self) -> Result<()> {
+        self.local_server.validate()?;
+        if [self.control_connections, self.pending_requests]
+            .into_iter()
+            .any(|value| value == 0 || value > tokio::sync::Semaphore::MAX_PERMITS)
+            || self.local_apps == 0
+        {
+            return Err(invalid("supervisor admission exceeds channel capacity"));
+        }
+        Ok(())
+    }
+}
+
 /// Explicit lifetime of the owning service, independent of client connections.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
@@ -98,6 +133,8 @@ pub struct Status {
     /// Empty when disconnected. No automatic retry or republication occurs.
     pub published: Vec<SessionId>,
     pub lifetime: Lifetime,
+    #[serde(default)]
+    pub limits: Limits,
 }
 
 /// Owns a host and its authenticated control service. Dropping it requests stop.
@@ -106,6 +143,7 @@ pub struct Supervisor {
     discovery: Discovery,
     stop: CancellationToken,
     task: Option<JoinHandle<Result<()>>>,
+    limits: Limits,
 }
 
 /// A validated startup reservation that holds the private directory lock.
@@ -121,6 +159,7 @@ pub struct PreparedSupervisor {
     lifetime: Lifetime,
     deadline: Option<Instant>,
     apps: HashMap<EndpointId, crate::device::Grant>,
+    limits: Limits,
 }
 
 impl Supervisor {
@@ -131,6 +170,17 @@ impl Supervisor {
         lifetime: Lifetime,
         apps: HashMap<EndpointId, crate::device::Grant>,
     ) -> Result<PreparedSupervisor> {
+        Self::prepare_with_limits(directory, lifetime, apps, Limits::default())
+    }
+
+    /// Reserve the service with validated owner-selected admission settings.
+    pub fn prepare_with_limits(
+        directory: &Path,
+        lifetime: Lifetime,
+        apps: HashMap<EndpointId, crate::device::Grant>,
+        limits: Limits,
+    ) -> Result<PreparedSupervisor> {
+        limits.validate()?;
         let guard = crate::device::lock(directory)?;
         let identity = storage::identity(directory)?;
         let deadline = match lifetime {
@@ -142,7 +192,7 @@ impl Supervisor {
                     .ok_or_else(|| invalid("lifetime exceeds clock range"))?,
             ),
         };
-        local::validate(&apps, &identity)?;
+        local::validate(&apps, &identity, limits.local_apps)?;
         Ok(PreparedSupervisor {
             directory: directory.to_path_buf(),
             guard,
@@ -153,6 +203,7 @@ impl Supervisor {
             lifetime,
             deadline,
             apps,
+            limits,
         })
     }
 
@@ -189,6 +240,10 @@ impl Supervisor {
 
     pub fn discovery(&self) -> &Discovery {
         &self.discovery
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Completes after PTYs and publication have been released, including deadline stop.
@@ -230,6 +285,7 @@ impl PreparedSupervisor {
             lifetime,
             deadline,
             apps,
+            limits,
         } = self;
         let sessions = host.sessions(identity.publisher).await?;
         if sessions.is_empty() || sessions.len() > 256 {
@@ -242,7 +298,7 @@ impl PreparedSupervisor {
             .find(|a| a.ip().is_loopback())
             .ok_or_else(|| invalid("supervisor has no loopback socket"))?;
         let host = Arc::new(host);
-        let local = local::Local::start(host.clone(), local_key, apps, &identity).await?;
+        let local = local::Local::start(host.clone(), local_key, apps, &identity, limits).await?;
         let discovery = Discovery {
             address: EndpointAddr::from(endpoint.id()).with_ip_addr(address),
             instance: Uuid::new_v4(),
@@ -258,7 +314,7 @@ impl PreparedSupervisor {
             return Err(error);
         }
         let stop = CancellationToken::new();
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(limits.pending_requests);
         let service_stop = stop.clone();
         let actor_stop = stop.clone();
         let state = discovery.clone();
@@ -270,6 +326,7 @@ impl PreparedSupervisor {
                 state.instance,
                 tx,
                 service_stop,
+                limits.control_connections,
             ));
             let result = run(
                 host,
@@ -277,6 +334,7 @@ impl PreparedSupervisor {
                 state,
                 lifetime,
                 deadline,
+                limits,
                 rx,
                 &actor_stop,
             );
@@ -301,6 +359,7 @@ impl PreparedSupervisor {
             discovery,
             stop,
             task: Some(task),
+            limits,
         })
     }
 }
@@ -354,6 +413,7 @@ async fn run(
     discovery: Discovery,
     lifetime: Lifetime,
     deadline: Option<Instant>,
+    limits: Limits,
     mut calls: mpsc::Receiver<Call>,
     stop: &CancellationToken,
 ) -> Result<()> {
@@ -373,7 +433,7 @@ async fn run(
                 let stopping = matches!(&call.command, Command::Stop);
                 let result = execute(call.command, &host, &publisher, &discovery, &mut active, stop, deadline).await;
                 let result = match result {
-                    Ok(()) => status(&host, &discovery, lifetime, active.as_ref()).await,
+                    Ok(()) => status(&host, &discovery, lifetime, limits, active.as_ref()).await,
                     Err(error) => Err(error),
                 };
                 let _ = call.reply.send(result);
@@ -394,6 +454,7 @@ async fn status(
     host: &Host,
     discovery: &Discovery,
     lifetime: Lifetime,
+    limits: Limits,
     active: Option<&Active>,
 ) -> Result<Status> {
     Ok(Status {
@@ -406,6 +467,7 @@ async fn status(
             .map(|active| active.sessions.clone())
             .unwrap_or_default(),
         lifetime,
+        limits,
     })
 }
 

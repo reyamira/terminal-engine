@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) struct Runtime {
     pub server: Server,
+    pub admission: super::AdmissionLimits,
     #[cfg(feature = "directory")]
     pub directory: Option<super::directory::Directory>,
     #[cfg(feature = "directory")]
@@ -327,6 +328,7 @@ impl Runtime {
                     "publications": self.server.publications(),
                     "devices": state.devices, "hosts": state.hosts, "pending": state.pending,
                     "guests": state.guests,
+                    "admission": self.admission, "server": self.server.config(),
                     "active": self.server.active(), "diagnostics": discovery::diagnostics(&self.endpoint),
                     "outbound": self.broker.status().await,
                 }));

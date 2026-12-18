@@ -63,6 +63,37 @@ Replace `APP_PUBLIC_ID` with the approved application's public ID.
 Use `inspect DIR` to obtain the current local endpoint and session IDs.
 Claim a writer lease after attachment. Do not treat the endpoint address as permission.
 
+## Owner admission policy
+
+The configuration accepts an optional `limits` object:
+
+```json
+{
+  "commands": [["/bin/sh"]],
+  "lifetime": {"policy": "until_stopped"},
+  "limits": {
+    "control_connections": 16,
+    "pending_requests": 8,
+    "local_apps": 64,
+    "local_server": {"connections": 32, "auxiliary_streams": 4}
+  }
+}
+```
+
+These values are the defaults.
+Control connections include incomplete handshakes.
+Pending requests bound the authenticated controller queue.
+Local apps bound the number of configured application grants.
+`local_server` controls the independent local terminal listener.
+Full pools reject new work.
+Counts must be positive and fit the platform's channel limits.
+
+Rust owners can use `Supervisor::prepare_with_limits` before launching commands.
+`Supervisor::limits` and authenticated `inspect` responses report the effective limits.
+Invalid settings fail before command launch in the CLI.
+Settings do not approve apps, grant publication rights, or change session lifetime.
+They do not impose child CPU, memory, or process quotas.
+
 ## Shutdown and crash limits
 
 Use `stop DIR` for orderly shutdown.

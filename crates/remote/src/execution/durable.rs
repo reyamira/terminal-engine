@@ -122,7 +122,7 @@ impl Journal {
         let txn = self.0.begin_write().map_err(storage)?;
         let peers = {
             let table = txn.open_table(PEERS).map_err(storage)?;
-            if table.len().map_err(storage)? > policy::MAX_PRINCIPALS as u64 {
+            if table.len().map_err(storage)? > limits.principals as u64 {
                 return Err(storage("principal bound exceeded"));
             }
             let mut peers = Vec::new();
@@ -139,14 +139,17 @@ impl Journal {
         };
         let mut records = {
             let table = txn.open_table(TASKS).map_err(storage)?;
-            // Maximum history, queue, and running counts accepted by Policy.
-            if table.len().map_err(storage)? > 1024 + 1024 + 32 {
+            // Bound decode admission separately from the retained history selection.
+            if table.len().map_err(storage)? > limits.recovery_tasks() as u64 {
                 return Err(storage("task bound exceeded"));
             }
             let mut records = Vec::new();
             let mut sequences = std::collections::HashSet::new();
             for row in table.iter().map_err(storage)? {
                 let (key, value) = row.map_err(storage)?;
+                if value.value().len() > crate::MAX_FRAME + REQUEST_FRAME + 4096 {
+                    return Err(storage("task record exceeds the wire-derived byte bound"));
+                }
                 let mut record: Record = serde_json::from_slice(value.value()).map_err(storage)?;
                 if key.value() != record.command.id.as_bytes()
                     || record.task.id != record.command.id

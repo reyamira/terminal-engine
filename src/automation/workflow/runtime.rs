@@ -47,7 +47,16 @@ impl Workflow {
     /// Validate the whole graph and all sessions before any input can execute.
     /// Start one absolute deadline now, including time before the first poll.
     pub fn new(scheduler: &Scheduler, spec: WorkflowSpec) -> Result<Self, WorkflowError> {
-        spec.validate()?;
+        Self::new_with_limits(scheduler, spec, WorkflowLimits::default())
+    }
+
+    /// Use trusted host resource ceilings; the specification cannot raise them.
+    pub fn new_with_limits(
+        scheduler: &Scheduler,
+        spec: WorkflowSpec,
+        limits: WorkflowLimits,
+    ) -> Result<Self, WorkflowError> {
+        spec.validate_with_limits(&limits)?;
         for step in &spec.steps {
             if scheduler.session(step.session).is_none() {
                 return Err(from_error(
@@ -107,6 +116,14 @@ impl Workflow {
             })
             .collect();
         Ok(Self {
+            effective_config: WorkflowEffectiveConfig {
+                limits,
+                timeout: spec.timeout,
+                max_concurrency: spec.max_concurrency,
+                max_steps_per_poll: spec.max_steps_per_poll,
+                max_input_bytes_per_poll: spec.max_input_bytes_per_poll,
+                max_output_bytes: spec.max_output_bytes,
+            },
             steps,
             started,
             deadline,
@@ -114,9 +131,6 @@ impl Workflow {
                 cancelled: Arc::new(AtomicBool::new(false)),
                 wake: scheduler.wake_handle(),
             },
-            max_concurrency: spec.max_concurrency,
-            max_steps_per_poll: spec.max_steps_per_poll,
-            max_input_bytes_per_poll: spec.max_input_bytes_per_poll,
             output_budget: OutputBudget {
                 limit: spec.max_output_bytes,
                 retained: 0,
@@ -160,7 +174,7 @@ impl Workflow {
             if let Some(output) = self.check_control() {
                 return Ok(WorkflowPoll::Completed(output));
             }
-            if attempts == self.max_steps_per_poll {
+            if attempts == self.effective_config.max_steps_per_poll {
                 yielded = true;
                 break;
             }
@@ -195,7 +209,9 @@ impl Workflow {
                         attempts += 1;
                         continue;
                     }
-                    Readiness::Ready if running == self.max_concurrency => continue,
+                    Readiness::Ready if running == self.effective_config.max_concurrency => {
+                        continue;
+                    }
                     Readiness::Ready => {
                         let input_guard =
                             self.steps[index].input_source.map(|source| {
@@ -226,7 +242,7 @@ impl Workflow {
                 }
             }
             if let Some(Active::Input { bytes: input, .. }) = &step.active {
-                if input.len() > self.max_input_bytes_per_poll - bytes {
+                if input.len() > self.effective_config.max_input_bytes_per_poll - bytes {
                     yielded = true;
                     continue;
                 }
@@ -266,7 +282,7 @@ impl Workflow {
         for (index, step) in self.steps.iter().enumerate() {
             if step.result.status == WorkflowStepStatus::Pending {
                 if matches!(self.readiness(index), Readiness::Skip { .. })
-                    || (running < self.max_concurrency
+                    || (running < self.effective_config.max_concurrency
                         && matches!(self.readiness(index), Readiness::Ready))
                 {
                     yielded = true;
@@ -512,8 +528,8 @@ impl Step {
     fn retain(&mut self, value: WorkflowValue, budget: &mut OutputBudget) -> bool {
         let observation_bytes = visible_bytes(&value);
         let previous_bytes = self.result.result.as_ref().map_or(0, visible_bytes);
-        let retained = budget.retained - previous_bytes + observation_bytes;
-        if retained > budget.limit {
+        let retained_without_previous = budget.retained - previous_bytes;
+        if observation_bytes > budget.limit - retained_without_previous {
             self.result.diagnostic = Some(WorkflowError {
                 code: WorkflowErrorCode::OutputLimit,
                 message: "observation exceeds the aggregate retained output limit".into(),
@@ -527,7 +543,7 @@ impl Step {
             self.finish(WorkflowStepStatus::Failed);
             return false;
         }
-        budget.retained = retained;
+        budget.retained = retained_without_previous + observation_bytes;
         self.result.result = Some(value);
         true
     }

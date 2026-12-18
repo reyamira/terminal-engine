@@ -64,7 +64,14 @@ across a split OSC 26, 3008 or 633 terminator, also capture `checkpoint_continua
 at the same boundary and use `restore_with_continuation`. Recording checkpoints
 and `persistence::Checkpoint::capture` do this automatically. `applied_bytes()`
 counts parsed output, not queued output or acknowledged replies. Host replay
-metadata is opaque and limited to 16 KiB. Do not store credentials or permissions.
+metadata is opaque and defaults to a 16 KiB limit. Do not store credentials or permissions.
+
+Trusted producers can select `CheckpointContinuationLimits::max_replay_state_bytes`
+with `with_replay_state_with_limits`. Direct readers can use
+`CheckpointContinuation::deserialize_with_limits`; ordinary Serde decoding keeps the default.
+`continuation.limits()` reports the effective producer or reader policy.
+The policy is not serialized and cannot be changed by checkpoint data.
+Parser continuation retains its separate 16 KiB safety bound.
 
 Enable `recording` to capture a session from its current state.
 `start_recording` keeps the timeline and seek checkpoints in memory without a limit.
@@ -102,6 +109,13 @@ Use `to_asciicast` and `from_asciicast` for portable exchange. Default exports s
 ## Recovery and retention
 
 With `persistence`, capture `persistence::Metadata` with the host's Unix timestamp in milliseconds. Pass it to `persistence::Checkpoint::capture`. Store the returned bytes before using that decoded checkpoint as the next incremental base.
+
+Use `Checkpoint::capture_with_replay_state` to include opaque host metadata.
+Set `persistence::Options::limits.continuation` for capture and encoding.
+Set the matching `persistence::Limits::continuation` when decoding or recovering.
+Raise `max_metadata_bytes` and `max_envelope_bytes` separately when the serialized JSON needs more space.
+All limits still apply; a zero replay-state limit rejects nonempty host metadata.
+Larger metadata limits do not enable capture or restore process authority.
 
 Pass one session's checkpoints to `persistence::recover` in chronological order. Inspect the diagnostics before restoring the latest intact snapshot. `persistence::Retention::plan` accounts for dependencies between checkpoints when applying age, count and size limits.
 

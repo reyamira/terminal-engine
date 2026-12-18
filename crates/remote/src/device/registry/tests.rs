@@ -26,6 +26,78 @@ fn setup() -> (tempfile::TempDir, PathBuf, Registry, EndpointAddr) {
 }
 
 #[test]
+fn owner_capacity_rejects_without_consuming_guest_consent() {
+    let (_root, dir, registry, address) = setup();
+    drop(registry);
+    let limits = Limits {
+        invitations: 1,
+        guests: 1,
+    };
+    let registry = Registry::open_with_limits(&dir, limits).unwrap();
+    assert_eq!(registry.limits(), limits);
+    let mut guest = identity("guest");
+    guest.grant.session =
+        Some(serde_json::from_str("\"00000000-0000-0000-0000-000000000001\"").unwrap());
+    guest.grant.expires = Some(u64::MAX);
+    let first = registry.share(address.clone(), guest.clone(), 60).unwrap();
+    assert!(matches!(
+        registry.share(address.clone(), guest.clone(), 60),
+        Err(Error::Busy)
+    ));
+    let peer = SecretKey::generate().public();
+    registry.redeem_guest(peer, &first).unwrap();
+    let second = registry.share(address, guest, 60).unwrap();
+    let next = SecretKey::generate().public();
+    assert!(matches!(
+        registry.redeem_guest(next, &second),
+        Err(Error::Busy)
+    ));
+    assert!(registry.snapshot().guests.contains_key(&peer));
+    registry.revoke_guest(peer).unwrap();
+    // Failed admission must retain the one-shot ticket for a later attempt.
+    assert!(registry.redeem_guest(next, &second).unwrap());
+    let reopened = Registry::open_with_limits(&dir, limits).unwrap();
+    assert!(reopened.snapshot().guests.contains_key(&next));
+    assert!(matches!(
+        reopened.redeem_guest(peer, &second),
+        Err(Error::Denied)
+    ));
+}
+
+#[test]
+fn owner_registry_limits_accept_larger_capacity_and_reject_zero() {
+    let (_root, dir, _registry, _) = setup();
+    let limits = Limits {
+        invitations: 1024,
+        guests: 256,
+    };
+    assert_eq!(
+        Registry::open_with_limits(&dir, limits).unwrap().limits(),
+        limits
+    );
+    assert!(
+        Registry::open_with_limits(
+            &dir,
+            Limits {
+                invitations: 0,
+                ..limits
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        Registry::open_with_limits(
+            &dir,
+            Limits {
+                guests: 0,
+                ..limits
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn private_initialization_never_overwrites_keys() {
     let (_root, dir, _registry, address) = setup();
     assert_ne!(

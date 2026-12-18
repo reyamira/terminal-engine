@@ -34,6 +34,7 @@ pub(crate) fn is_terminal_alpn(alpn: &[u8]) -> bool {
 
 const REQUEST_FRAME: usize = 128 * 1024;
 const BIND_DEADLINE: Duration = Duration::from_secs(3);
+#[cfg(test)]
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 const FAILOVER_HEARTBEAT: Duration = Duration::from_secs(2);
 const FAST_FAILOVER_HEARTBEAT: Duration = Duration::from_millis(500);
@@ -234,23 +235,41 @@ impl EndpointHooks for RelayPolicy {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn dial(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Connection> {
-    dial_on(endpoint, addr, false).await
+    dial_with_timeout(endpoint, addr, HANDSHAKE_DEADLINE).await
+}
+
+pub(crate) async fn dial_with_timeout(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    handshake_timeout: Duration,
+) -> Result<Connection> {
+    dial_on(endpoint, addr, false, handshake_timeout).await
 }
 
 #[cfg(feature = "device")]
-pub(crate) async fn dial_device(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Connection> {
-    dial_on(endpoint, addr, true).await
+pub(crate) async fn dial_device_with_timeout(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    handshake_timeout: Duration,
+) -> Result<Connection> {
+    dial_on(endpoint, addr, true, handshake_timeout).await
 }
 
-async fn dial_on(endpoint: &Endpoint, addr: EndpointAddr, device: bool) -> Result<Connection> {
+async fn dial_on(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    device: bool,
+    handshake_timeout: Duration,
+) -> Result<Connection> {
     if addr.is_empty() && !device {
         return Err(Error::Invalid(
             "an explicit direct address or relay is required".into(),
         ));
     }
     let options = ConnectOptions::new().with_additional_alpns(vec![ALPN.to_vec()]);
-    tokio::time::timeout(HANDSHAKE_DEADLINE, async {
+    tokio::time::timeout(handshake_timeout, async {
         let connecting = endpoint
             .connect_with_opts(addr, NEGOTIATION_ALPN, options)
             .await
@@ -261,9 +280,17 @@ async fn dial_on(endpoint: &Endpoint, addr: EndpointAddr, device: bool) -> Resul
     .map_err(|_| Error::Disconnected("connection handshake timed out".into()))?
 }
 
+#[cfg(test)]
 pub(crate) async fn accept(incoming: Incoming) -> Result<Connection> {
+    accept_with_timeout(incoming, HANDSHAKE_DEADLINE).await
+}
+
+pub(crate) async fn accept_with_timeout(
+    incoming: Incoming,
+    handshake_timeout: Duration,
+) -> Result<Connection> {
     // Await the full authenticated handshake; never accept 0-RTT requests.
-    let connection = tokio::time::timeout(HANDSHAKE_DEADLINE, incoming)
+    let connection = tokio::time::timeout(handshake_timeout, incoming)
         .await
         .map_err(|_| Error::Disconnected("connection handshake timed out".into()))?
         .map_err(disconnected)?;
@@ -276,8 +303,11 @@ pub(crate) async fn accept(incoming: Incoming) -> Result<Connection> {
 
 /// Complete an authenticated handshake before dispatching the device ALPN.
 #[cfg(feature = "device")]
-pub(crate) async fn accept_device(incoming: Incoming) -> Result<Connection> {
-    let connection = tokio::time::timeout(HANDSHAKE_DEADLINE, incoming)
+pub(crate) async fn accept_device_with_timeout(
+    incoming: Incoming,
+    handshake_timeout: Duration,
+) -> Result<Connection> {
+    let connection = tokio::time::timeout(handshake_timeout, incoming)
         .await
         .map_err(|_| Error::Disconnected("connection handshake timed out".into()))?
         .map_err(disconnected)?;

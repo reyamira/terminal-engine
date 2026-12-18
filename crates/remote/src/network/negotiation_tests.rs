@@ -482,7 +482,7 @@ async fn remote_failures_preserve_delivery_evidence_and_command_streams() {
                     receive::<Request>(&mut wire).await.unwrap(),
                     Request::Input { .. }
                 ));
-                crate::server::reply(&mut wire, Err(error), true, true)
+                crate::server::reply(&mut wire, Err(error), true, true, Duration::from_secs(30))
                     .await
                     .unwrap();
             }
@@ -491,9 +491,15 @@ async fn remote_failures_preserve_delivery_evidence_and_command_streams() {
                 receive::<Request>(&mut watch).await.unwrap(),
                 Request::Watch { .. }
             ));
-            crate::server::reply(&mut watch, Err(Error::Denied), true, true)
-                .await
-                .unwrap();
+            crate::server::reply(
+                &mut watch,
+                Err(Error::Denied),
+                true,
+                true,
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
             assert!(matches!(
                 receive::<Request>(&mut wire).await.unwrap(),
                 Request::List
@@ -507,6 +513,7 @@ async fn remote_failures_preserve_delivery_evidence_and_command_streams() {
                 .into()),
                 true,
                 true,
+                Duration::from_secs(30),
             )
             .await
             .unwrap();

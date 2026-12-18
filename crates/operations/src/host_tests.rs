@@ -68,6 +68,7 @@ fn document_grants_do_not_authorize_unknown_operations() {
         "document_history",
         "document_search",
         "document_page",
+        "document_output",
         "document_export",
     ] {
         permissions.authorize(operation).unwrap();
@@ -653,4 +654,111 @@ fn workflow_permissions_validation_and_cancel_preserve_input_evidence() {
         1
     );
     assert!(scheduler.session(id).is_some());
+}
+
+#[test]
+fn effective_configuration_reports_applied_session_policy_without_granting_input() {
+    let input = Arc::new(Mutex::new(Vec::new()));
+    let mut options = SessionOptions::default();
+    options.reply_policy = terminal_engine::ReplyPolicy::HostManaged;
+    options.title_report_enabled = false;
+    options.intelligence_retention.command_capacity = 7;
+    let mut scheduler = Scheduler::default();
+    let id = scheduler
+        .insert(Session::attach(options, Input(input.clone())).unwrap())
+        .unwrap();
+    scheduler
+        .with_session(id, |session| {
+            let mut options = terminal_engine::document::Options::default();
+            options.max_commands = 2;
+            options.max_bytes = 128;
+            options.max_output_bytes = 16;
+            session.start_document(options)
+        })
+        .unwrap()
+        .1
+        .unwrap();
+    let mut terminal = TerminalOperations::new(Permissions::read_only());
+    terminal.set_latest(&scheduler, id).unwrap();
+    let Operation::Complete(report) = terminal
+        .call(
+            &mut scheduler,
+            Surface::Cli,
+            "effective_config",
+            json!({"session":"latest"}),
+        )
+        .unwrap()
+    else {
+        panic!("configuration is immediate")
+    };
+    assert!(report["owner"].is_null());
+    assert_eq!(report["session"]["session_id"], id.to_string());
+    assert_eq!(
+        report["session"]["terminal"]["reply_policy"],
+        "host_managed"
+    );
+    assert_eq!(report["session"]["terminal"]["title_report_enabled"], false);
+    assert_eq!(
+        report["session"]["intelligence_retention"]["command_capacity"],
+        7
+    );
+    assert_eq!(report["session"]["document"]["capturing"], true);
+    assert_eq!(report["session"]["document"]["max_commands"], 2);
+    assert_eq!(report["session"]["document"]["max_bytes"], 128);
+    assert_eq!(report["session"]["document"]["max_output_bytes"], 16);
+    let Err(error) = terminal.call(
+        &mut scheduler,
+        Surface::Mcp,
+        "submit_reply",
+        json!({"bytes":[27,91,48,110]}),
+    ) else {
+        panic!("read-only must not submit replies")
+    };
+    assert_eq!(error.code, "permission_denied");
+    assert!(input.lock().unwrap().is_empty());
+}
+
+#[test]
+fn host_reply_submission_needs_send_grant_and_host_managed_policy() {
+    for reply_policy in [
+        terminal_engine::ReplyPolicy::Native,
+        terminal_engine::ReplyPolicy::Disabled,
+        terminal_engine::ReplyPolicy::HostManaged,
+    ] {
+        let input = Arc::new(Mutex::new(Vec::new()));
+        let mut options = SessionOptions::default();
+        options.reply_policy = reply_policy;
+        let mut scheduler = Scheduler::default();
+        let id = scheduler
+            .insert(Session::attach(options, Input(input.clone())).unwrap())
+            .unwrap();
+        let mut terminal = TerminalOperations::new(Permissions::read_only().allow("send").unwrap());
+        terminal.set_latest(&scheduler, id).unwrap();
+        let result = terminal.call(
+            &mut scheduler,
+            Surface::Mcp,
+            "submit_reply",
+            json!({"id":id,"bytes":[27,91,48,110]}),
+        );
+        if reply_policy == terminal_engine::ReplyPolicy::HostManaged {
+            let Operation::Complete(value) = result.unwrap() else {
+                panic!("reply submission is immediate")
+            };
+            assert_eq!(value["submitted_bytes"], 4);
+            assert_eq!(&*input.lock().unwrap(), b"\x1b[0n");
+        } else {
+            assert!(result.is_err());
+            assert!(input.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn trusted_launch_policy_is_validated_before_any_spawn() {
+    let mut policies = policy::OperationPolicies::default();
+    policies.launch.terminal.semantic_capture = terminal_engine::SemanticCapture::Full;
+    let Err(error) = TerminalOperations::with_policies(Permissions::all(), policies) else {
+        panic!("full capture without consent must fail at host setup")
+    };
+    assert_eq!(error.code, "consent_required");
 }

@@ -245,3 +245,34 @@ async fn execution_group_rejects_invalid_plans_before_any_submission() {
     assert_eq!(peer.client.last_sequence().await.unwrap(), 0);
     peer.shutdown().await;
 }
+
+#[tokio::test]
+async fn owner_group_limits_admit_larger_plans_and_reject_before_submission() {
+    let peer = Peer::start(&[("echo", operation("printf unused"))]).await;
+    let mut limits = CoordinatorLimits::default();
+    limits.parallel_hosts = 33;
+    limits.hosts = 65;
+    limits.commands = 257;
+    let coordinator = Coordinator::with_limits(limits.clone()).unwrap();
+    assert_eq!(coordinator.limits(), &limits);
+    let commands: Vec<_> = (1..=257)
+        .map(|sequence| Command::new("echo", sequence))
+        .collect();
+    let plan = HostPlan::new(peer.client.clone(), commands);
+    validate(std::slice::from_ref(&plan), coordinator.limits()).unwrap();
+    let mut denied = limits;
+    denied.commands = 256;
+    let coordinator = Coordinator::with_limits(denied).unwrap();
+    assert!(matches!(
+        coordinator
+            .run(
+                vec![plan],
+                Instant::now() + Duration::from_secs(1),
+                CancellationToken::new(),
+            )
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(peer.client.last_sequence().await.unwrap(), 0);
+    peer.shutdown().await;
+}

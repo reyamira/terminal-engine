@@ -63,6 +63,33 @@ fn rejects_ssh_option_and_config_injection() {
 }
 
 #[test]
+fn trusted_client_policy_does_not_relax_host_authentication() {
+    let mut target = Ssh::new("localhost");
+    target.policy.config_file = Some("relative.conf".into());
+    assert!(target.command().is_err());
+    target.policy.config_file = Some("/trusted/client config".into());
+    target.policy.interactive_auth = true;
+    target.policy.forward_agent = true;
+    target.policy.allow_configured_forwards = true;
+    target.policy.connect_timeout_secs = 25;
+    target.policy.connection_attempts = 3;
+    let command = target.command().unwrap();
+    for expected in [
+        "/trusted/client config",
+        "BatchMode=no",
+        "ForwardAgent=yes",
+        "ClearAllForwardings=no",
+        "StrictHostKeyChecking=yes",
+        "ConnectTimeout=25",
+        "ConnectionAttempts=3",
+    ] {
+        assert!(command.get_args().any(|arg| arg == expected), "{expected}");
+    }
+    target.policy.connection_attempts = 0;
+    assert!(target.command().is_err());
+}
+
+#[test]
 #[ignore = "requires an isolated loopback sshd fixture and TEST_SSH_* paths"]
 fn loopback_sshd_input_resize_exit_and_trust() {
     let mut target = Ssh::new("127.0.0.1");

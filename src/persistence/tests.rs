@@ -393,6 +393,77 @@ fn extension_continuation_and_opaque_host_state_roundtrip_without_live_claims() 
 }
 
 #[test]
+fn replay_metadata_limits_apply_independently_at_capture_encode_and_decode() {
+    let mut source = Session::replay(SessionOptions::default()).unwrap();
+    let max_replay_state_bytes = 16 * 1024 + 1;
+    let mut options = Options::default();
+    options.limits.continuation.max_replay_state_bytes = max_replay_state_bytes;
+    options.limits.max_metadata_bytes = 128 * 1024;
+    let metadata = Metadata::capture(&source, 0);
+    let checkpoint = Checkpoint::capture_with_replay_state(
+        &mut source,
+        vec![7; max_replay_state_bytes],
+        metadata,
+        None,
+        &options,
+    )
+    .unwrap();
+    assert!(RecoveredSnapshot::decode(checkpoint.as_bytes(), None, &Limits::default()).is_err());
+    let recovered =
+        RecoveredSnapshot::decode(checkpoint.as_bytes(), None, &options.limits).unwrap();
+    let continuation = recovered.continuation().unwrap();
+    assert_eq!(continuation.replay_state(), vec![7; max_replay_state_bytes]);
+    assert_eq!(continuation.limits(), options.limits.continuation);
+    assert!(recovered.restore(SessionOptions::default()).is_ok());
+    assert!(
+        recover([checkpoint.as_bytes()], &options.limits)
+            .snapshot
+            .is_some()
+    );
+    assert!(
+        recover([checkpoint.as_bytes()], &Limits::default())
+            .snapshot
+            .is_none()
+    );
+    let default_options = Options::default();
+    assert_eq!(
+        Checkpoint::encode_with_continuation(
+            recovered.native_snapshot(),
+            Some(continuation.clone()),
+            Metadata::capture(&source, 0),
+            None,
+            &default_options,
+        )
+        .unwrap_err()
+        .kind,
+        ErrorKind::LimitExceeded,
+    );
+    let metadata = Metadata::capture(&source, 0);
+    assert_eq!(
+        Checkpoint::capture_with_replay_state(
+            &mut source,
+            vec![0; max_replay_state_bytes + 1],
+            metadata,
+            None,
+            &options,
+        )
+        .unwrap_err()
+        .kind,
+        ErrorKind::LimitExceeded,
+    );
+    let limits = Limits {
+        max_metadata_bytes: 1,
+        ..options.limits.clone()
+    };
+    assert_eq!(
+        RecoveredSnapshot::decode(checkpoint.as_bytes(), None, &limits)
+            .unwrap_err()
+            .kind,
+        ErrorKind::LimitExceeded,
+    );
+}
+
+#[test]
 fn legacy_envelopes_without_continuation_remain_readable() {
     let checkpoint = Checkpoint::encode(
         b"legacy native bytes",

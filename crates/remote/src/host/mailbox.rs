@@ -8,6 +8,7 @@ impl Mailbox {
                 sender,
                 wake,
                 cancellation,
+                ..
             } => {
                 if cancellation.is_cancelled() {
                     return Err(mpsc::TrySendError::Disconnected(call));

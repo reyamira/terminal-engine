@@ -238,6 +238,11 @@ impl Document {
         })
     }
 
+    /// Capture settings applied at creation. Check `is_capturing` for current activity.
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
     pub fn commands(&self) -> impl DoubleEndedIterator<Item = &Command> + ExactSizeIterator {
         self.commands.iter()
     }

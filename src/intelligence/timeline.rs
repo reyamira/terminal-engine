@@ -8,9 +8,6 @@ use super::{
     ShellPromptKind, SignalTransition, SignalTransitionKind, TerminalIntelligence, TextSignal,
 };
 
-/// Hard ceiling for session-local semantic retention.
-pub const SEMANTIC_TIMELINE_LIMIT: usize = 4096;
-
 /// Explicit application-negotiated VT modes, not an application classification.
 /// These flags cannot establish identity, readiness, or a need for user input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +109,7 @@ impl SemanticTimeline {
 
     pub fn set_capacity(&mut self, capacity: usize) {
         let was_enabled = self.capacity != 0;
-        self.capacity = capacity.min(SEMANTIC_TIMELINE_LIMIT);
+        self.capacity = capacity;
         while self.entries.len() > self.capacity {
             self.lost_through = self.entries.pop_front().expect("retained entry").revision;
         }
@@ -149,6 +146,12 @@ impl SemanticTimeline {
             gap: after < self.lost_through,
             enabled: self.capacity != 0,
         }
+    }
+
+    /// Advance a disabled capture without constructing a report.
+    pub fn omit(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        self.lost_through = self.revision;
     }
 
     fn next(&mut self) -> bool {

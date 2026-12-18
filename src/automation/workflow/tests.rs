@@ -1,6 +1,7 @@
 use super::*;
 
 mod budgets;
+mod limits;
 use crate::{HostTransport, PtySize, Session, SessionOptions};
 use std::{
     io::{self, Write},

@@ -56,6 +56,60 @@ These extensible types do not permit external struct literals.
 Execution statuses and outcomes can gain variants.
 Use a fallback when matching them and `..` when matching outcome fields.
 
+### Owner-selected resource policy
+
+`Policy::limits` sets supervisor-wide resource admission.
+The defaults remain two workers, 32 queued tasks, 64 retained results, and 32 MiB of retained payload.
+Each pipe retains 256 KiB by default; artifacts share a 4 MiB task budget.
+Connection and stream defaults remain 16 connections and eight streams per connection.
+`Limits::principals` defaults to 256 lifetime identities.
+Revocation does not release a principal's replay-protection slot.
+
+Owners can raise worker, queue, history, principal, connection, and stream counts above the former fixed ceilings.
+Owners can raise `Limits::history_page` above its default 128 entries, up to the frame-derived `MAX_HISTORY_PAGE`.
+History bytes can exceed the former 256 MiB ceiling.
+Limits must remain positive, except that zero artifact bytes permits only empty artifacts.
+History must hold one full task payload; validation rejects accounting overflow.
+`Operation::timeout` can exceed one hour when its deadline and millisecond representation remain valid.
+These settings do not change operation allowlists, grants, or artifact permissions.
+
+The execution protocol still bounds untrusted requests to 256 KiB.
+Operation names, parameter shapes, and description limits keep requests and environment replies bounded.
+`MAX_OUTPUT_BYTES` derives the per-pipe ceiling from the 32 MiB reply frame and worst-case JSON expansion.
+`MAX_ARTIFACT_SIZE` derives the artifact ceiling from its worst-case range-manifest size.
+The task artifact budget can exceed the former 8 MiB ceiling, but cannot exceed this manifest bound.
+Larger artifacts remain memory-backed; set host memory and disk quotas.
+Older execution clients reject artifacts above 8 MiB.
+Upgrade those clients before publishing larger artifacts.
+
+`Policy::transport` selects separate execution handshake, exchange, and long-poll deadlines.
+Defaults remain ten, five, and 30 seconds.
+`Client::connect_with_config` selects the client's independent `TransportConfig`.
+Use compatible client and host long-poll ceilings.
+The coordinator uses its client's long-poll ceiling.
+Deadlines must be finite, positive, and representable.
+
+`Service::limits()` and `Service::transport_config()` report the validated owner settings.
+The grant-gated environment response includes these settings in `limits` and `transport`.
+These fields are `None` for older hosts that do not report them.
+Clients must not interpret missing settings as host defaults.
+
+```rust,no_run
+use terminal_engine_remote::execution::{Policy, Server};
+
+# async fn example() -> terminal_engine_remote::Result<()> {
+let mut policy = Policy::default();
+policy.limits.queue = 2048;
+policy.limits.history = 4096;
+policy.limits.history_bytes = 512 * 1024 * 1024;
+policy.transport.wait_timeout = std::time::Duration::from_secs(60);
+let server = Server::start(policy).await?;
+assert_eq!(server.service().limits().queue, 2048);
+server.shutdown().await;
+# Ok(())
+# }
+```
+
 ## Submission and supervision
 
 `Command` contains an operation name, allowlisted parameters, a UUID, and a sequence number.
@@ -86,11 +140,13 @@ Only one listener can serve a supervisor at a time.
 
 ## Bounded multi-host coordination
 
-`Coordinator::new(parallel_hosts)` accepts between one and 32 concurrent hosts.
+`Coordinator::new(parallel_hosts)` accepts a positive owner-selected concurrency count.
+`Coordinator::with_limits(CoordinatorLimits)` also selects host and command admission.
+`Coordinator::limits()` reports the effective settings.
 `run` takes existing authenticated `Client` connections, one `HostPlan` per peer, one absolute Tokio deadline, and a cancellation token.
 Each plan contains explicit commands with caller-assigned UUIDs and strictly increasing sequences.
 Build each plan with `HostPlan::new(client, commands)`.
-Groups permit at most 64 hosts and 256 commands.
+Groups default to at most 64 hosts and 256 commands; owners can raise these limits.
 Validation rejects duplicate peers, duplicate task UUIDs within a host, and unordered sequences before submission.
 Coordinate other producers and concurrent groups separately; the coordinator does not reserve remote sequences.
 
@@ -160,7 +216,12 @@ Inspect the original UUID and resolve uncertain side effects outside the supervi
 Recovered results and artifacts obey the current history count and byte ceilings.
 Eviction removes their journal rows together, including when restart uses smaller limits.
 Replay sequence high-water marks survive result eviction, grant replacement, and restart.
-The journal retains at most 256 peer identities; revocation does not free their sequence slots.
+The journal uses `Limits::principals` for peer identities; revocation does not free sequence slots.
+Recovery bounds task admission by `Limits::recovery_tasks()` before applying current retention.
+That bound covers the configured history, queue, and workers, with the former 2,080-task bound as a compatibility minimum.
+When reopening a larger journal, retain sufficient admission limits for its existing rows.
+Reducing history count or bytes still evicts older results during recovery.
+Each decoded task row also has a wire-derived byte bound.
 Deleting or replacing the journal discards replay protection.
 Do not restore an older journal or reuse it with a different host identity.
 
@@ -178,7 +239,7 @@ Use an external service manager or sandbox for crash-time process cleanup.
 Fetch `Client::artifact_manifest(task_id, name)` and keep the returned `ArtifactManifest`.
 It binds the task UUID and artifact descriptor to BLAKE3 hashes for each 64 KiB range.
 `download_artifact` accepts that manifest, an exclusive read/write regular file, one absolute deadline, and a cancellation token.
-It rejects append-only handles and artifacts above the host's 8 MiB ceiling.
+It rejects append-only handles and manifests above `MAX_ARTIFACT_SIZE`.
 Empty artifacts are supported.
 
 Reconnect explicitly and call the method again with the same manifest and partial file to resume.
@@ -200,7 +261,7 @@ Execution downloads reuse the existing BLAKE3 identity and destination-handle ch
 They do not expose the session Blobs protocol or enable a service.
 Iroh Blobs could supply verified content-addressed range transport for larger task artifacts.
 It cannot replace task ownership, operation grants, retention limits, or revocation checks.
-With an 8 MiB execution ceiling, the current bounded range protocol needs no additional store or transport dependency.
+The bounded range protocol needs no additional store or transport dependency.
 
 ## Host ownership and security limits
 

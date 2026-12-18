@@ -60,6 +60,20 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn unrepresentable_mailbox_is_rejected_before_initialization() {
+    let config = OwnerConfig {
+        mailbox_capacity: NonZeroUsize::MAX,
+        ..Default::default()
+    };
+    let result = Owner::spawn_with_config("invalid", config, || -> Result<TestHandler, ()> {
+        panic!("invalid configuration reached the initializer")
+    });
+    assert!(
+        matches!(result, Err(StartError::Thread(error)) if error.kind() == io::ErrorKind::InvalidInput)
+    );
+}
+
 fn fixture() -> Fixture {
     let (entered, entering) = mpsc::channel();
     let (release, gate) = mpsc::channel();

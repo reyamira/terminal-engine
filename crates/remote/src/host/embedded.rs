@@ -1,5 +1,4 @@
 use super::*;
-use terminal_engine::automation::owner::OwnerConfig;
 
 /// Owner-thread adapter for sharing selected sessions without taking their ownership.
 /// This never services a scheduler or `SessionService`, or takes ownership of PTYs.
@@ -17,13 +16,27 @@ impl Host {
     /// Create a bounded remote mailbox using the application's existing scheduler wake.
     /// No sessions are shared until `EmbeddedHost::share` explicitly selects them.
     pub fn embedded(scheduler: &Scheduler) -> (Self, EmbeddedHost) {
-        Self::embedded_inner(OwnerWake::Scheduler(scheduler.wake_handle()))
+        Self::embedded_with_config(scheduler, OwnerConfig::default())
+    }
+
+    pub fn embedded_with_config(
+        scheduler: &Scheduler,
+        config: OwnerConfig,
+    ) -> (Self, EmbeddedHost) {
+        Self::embedded_inner(OwnerWake::Scheduler(scheduler.wake_handle()), config)
     }
 
     /// Connect a direct session owner, such as an application using `SessionService`.
     /// The callback must schedule owner-thread work, never access sessions on a producer thread.
     pub fn embedded_with_waker(wake: Arc<dyn Fn() + Send + Sync>) -> (Self, EmbeddedHost) {
-        Self::embedded_inner(OwnerWake::External(wake))
+        Self::embedded_with_waker_config(wake, OwnerConfig::default())
+    }
+
+    pub fn embedded_with_waker_config(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        config: OwnerConfig,
+    ) -> (Self, EmbeddedHost) {
+        Self::embedded_inner(OwnerWake::External(wake), config)
     }
 
     /// Share existing sessions with durable receipt evidence, never input capture.
@@ -32,7 +45,16 @@ impl Host {
         scheduler: &Scheduler,
         store: crate::delivery::Store,
     ) -> Result<(Self, EmbeddedHost)> {
-        Self::embedded_delivery_inner(OwnerWake::Scheduler(scheduler.wake_handle()), store)
+        Self::embedded_with_config_and_delivery(scheduler, OwnerConfig::default(), store)
+    }
+
+    #[cfg(feature = "delivery-store")]
+    pub fn embedded_with_config_and_delivery(
+        scheduler: &Scheduler,
+        config: OwnerConfig,
+        store: crate::delivery::Store,
+    ) -> Result<(Self, EmbeddedHost)> {
+        Self::embedded_delivery_inner(OwnerWake::Scheduler(scheduler.wake_handle()), config, store)
     }
 
     /// Connect a direct owner with durable receipt evidence.
@@ -41,15 +63,25 @@ impl Host {
         wake: Arc<dyn Fn() + Send + Sync>,
         store: crate::delivery::Store,
     ) -> Result<(Self, EmbeddedHost)> {
-        Self::embedded_delivery_inner(OwnerWake::External(wake), store)
+        Self::embedded_with_waker_config_and_delivery(wake, OwnerConfig::default(), store)
+    }
+
+    #[cfg(feature = "delivery-store")]
+    pub fn embedded_with_waker_config_and_delivery(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        config: OwnerConfig,
+        store: crate::delivery::Store,
+    ) -> Result<(Self, EmbeddedHost)> {
+        Self::embedded_delivery_inner(OwnerWake::External(wake), config, store)
     }
 
     #[cfg(feature = "delivery-store")]
     fn embedded_delivery_inner(
         wake: OwnerWake,
+        config: OwnerConfig,
         store: crate::delivery::Store,
     ) -> Result<(Self, EmbeddedHost)> {
-        let (mut host, mut embedded) = Self::embedded_inner(wake.clone());
+        let (mut host, mut embedded) = Self::embedded_inner(wake.clone(), config);
         embedded
             .state
             .as_mut()
@@ -59,8 +91,7 @@ impl Host {
         Ok((host, embedded))
     }
 
-    fn embedded_inner(wake: OwnerWake) -> (Self, EmbeddedHost) {
-        let config = OwnerConfig::default();
+    fn embedded_inner(wake: OwnerWake, config: OwnerConfig) -> (Self, EmbeddedHost) {
         let (sender, receiver) = mpsc::sync_channel(config.mailbox_capacity.get());
         let controls = Arc::new(Mutex::new(Vec::new()));
         let (membership, _) = watch::channel(());
@@ -74,6 +105,7 @@ impl Host {
         (
             Self {
                 owner: Mailbox::Embedded {
+                    config,
                     sender,
                     wake: wake.clone(),
                     cancellation: cancellation.clone(),
@@ -96,6 +128,11 @@ impl Host {
 }
 
 impl EmbeddedHost {
+    /// Admission and service settings supplied by the local owner.
+    pub fn config(&self) -> OwnerConfig {
+        self.config
+    }
+
     fn check_sessions(&self, sessions: &impl HostedSessions) -> Result<()> {
         if self.cancellation.is_cancelled() {
             return Err(Error::Disconnected("embedded host stopped".into()));

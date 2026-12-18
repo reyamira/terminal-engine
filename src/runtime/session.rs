@@ -2,7 +2,7 @@
 mod capture;
 pub(crate) mod commands;
 mod continuation;
-pub use continuation::CheckpointContinuation;
+pub use continuation::{CheckpointContinuation, CheckpointContinuationLimits};
 #[cfg(feature = "automation")]
 mod automation;
 mod input;
@@ -92,6 +92,7 @@ pub struct Session {
     views: view::ViewFeed,
     outbound: Rc<Outbound>,
     reply_policy: crate::ReplyPolicy,
+    title_report_enabled: bool,
     terminal: Terminal<'static, 'static>,
     native_render: RenderState<'static>,
     renderer: vt::Renderer,
@@ -150,6 +151,29 @@ impl Session {
     /// Scheduler limits and replay restrictions are reflected in this report.
     pub fn graphics_capabilities(&self) -> Result<crate::GraphicsCapabilities> {
         vt::graphics_capabilities(&self.terminal)
+    }
+
+    /// Applied host policy with native clipboard and image limits and grants.
+    /// Write-only title policy is retained after successful native configuration.
+    pub fn terminal_policy(&self) -> Result<crate::TerminalPolicy> {
+        let graphics = self.graphics_capabilities()?;
+        let effects = self.effects.borrow();
+        Ok(crate::TerminalPolicy {
+            semantic_capture: effects.semantic_capture,
+            reply_policy: self.reply_policy,
+            title_report_enabled: self.title_report_enabled,
+            clipboard: crate::ClipboardPolicy {
+                read: effects.clipboard_read,
+                write: effects.clipboard_write,
+                write_max_bytes: self.terminal.clipboard_write_max_bytes()?,
+            },
+            images: crate::ImagePolicy {
+                storage_limit: Some(graphics.image_storage_limit),
+                file_access: graphics.file_access,
+                temp_file_access: graphics.temp_file_access,
+                shared_memory_access: graphics.shared_memory_access,
+            },
+        })
     }
 
     #[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
@@ -397,8 +421,25 @@ impl Session {
         snapshot.replay = self.mode() == SessionMode::Replay;
         snapshot
     }
+
+    /// Change retained evidence capacity without granting capture or remote access.
+    pub fn set_intelligence_retention(&mut self, policy: crate::IntelligenceRetention) {
+        self.set_semantic_timeline_capacity(policy.timeline_capacity);
+        let mut effects = self.effects.borrow_mut();
+        let vt::Effects {
+            output_marks,
+            intelligence,
+            ..
+        } = &mut *effects;
+        intelligence.set_retention_policy(policy);
+        output_marks.retain_history(intelligence.command_history());
+    }
+
+    pub fn intelligence_retention(&self) -> crate::IntelligenceRetention {
+        self.effects.borrow().intelligence.retention_policy()
+    }
     /// Opt in to local structured history. Zero disables capture and releases retention.
-    /// Capacity is capped at `SEMANTIC_TIMELINE_LIMIT`; no output bytes are stored.
+    /// Capacity is host-selected; no output bytes are stored.
     /// Capture does not grant remote access or restore observations from checkpoints.
     pub fn set_semantic_timeline_capacity(&mut self, capacity: usize) {
         let was_enabled = self.semantic_timeline_capacity() != 0;

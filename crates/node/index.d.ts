@@ -10,6 +10,53 @@ export class EngineError extends Error {
   readonly code: ErrorCode;
   constructor(code: ErrorCode, message: string, options?: ErrorOptions);
 }
+export type SemanticCapture = 'disabled' | 'metadata' | 'full';
+export type ReplyPolicy = 'native' | 'host_managed' | 'disabled';
+export interface TerminalSettings {
+  semanticCapture?: SemanticCapture;
+  replyPolicy?: ReplyPolicy;
+  titleReportEnabled?: boolean;
+  clipboardRead?: boolean;
+  clipboardWrite?: boolean;
+  /** Resource limit only; does not grant clipboard access. */
+  clipboardWriteMaxBytes?: bigint;
+  /** Required when semanticCapture is 'full'. */
+  fullCaptureConsent?: boolean;
+  /** Decoded image bytes per screen. Omit for native defaults; 0n disables images.
+   * Setting a budget does not grant host resource access. */
+  imageStorageLimit?: bigint;
+  /** Permit image reads from host files. Default false. */
+  imageFileAccess?: boolean;
+  /** Permit image reads and deletion of validated temporary files. Default false. */
+  imageTempFileAccess?: boolean;
+  /** Permit image reads and unlinking of shared-memory objects. Default false. */
+  imageSharedMemoryAccess?: boolean;
+}
+/** Zero disables retained entries, not live evidence. */
+export interface RetentionSettings {
+  commandCapacity?: bigint;
+  promptCapacity?: bigint;
+  signalCapacity?: bigint;
+  timelineCapacity?: bigint;
+}
+export interface OwnerSettings {
+  /** Must be positive. */
+  mailboxCapacity?: bigint;
+  /** Must be positive. */
+  requestsPerTurn?: bigint;
+  /** Checked between requests; an active request is indivisible. */
+  requestTimeBudgetMs?: bigint;
+}
+export interface EffectiveTerminalSettings extends Omit<Required<TerminalSettings>, 'imageStorageLimit'> {
+  /** Effective native image budget, or null when no limit is reported. */
+  imageStorageLimit: bigint | null;
+}
+export interface EffectiveConfiguration {
+  terminal: EffectiveTerminalSettings;
+  retention: Required<RetentionSettings>;
+  owner: Required<OwnerSettings>;
+  pendingOperationLimit: bigint;
+}
 export interface SpawnOptions {
   /** Literal executable; no shell expansion. Use an explicit shell to execute shell commands. */
   program: string;
@@ -23,6 +70,11 @@ export interface SpawnOptions {
    * takeEvents() reports OUTPUT_OVERFLOW after overflow; snapshots remain available.
    * Raw output can include secrets and echoed input. */
   outputLimit?: number;
+  terminal?: TerminalSettings;
+  retention?: RetentionSettings;
+  owner?: OwnerSettings;
+  /** Positive pending wait/interaction capacity. Default 1n. */
+  pendingOperationLimit?: bigint;
 }
 export interface RevisionGuard { frame?: bigint; output?: bigint; signal?: bigint }
 export interface Observation {
@@ -54,7 +106,7 @@ export interface WaitOptions { signal?: AbortSignal }
 /** One owner thread per terminal. All engine requests and joins run outside the JS event loop.
  * Await shutdown() in finally to deterministically stop the child and release its PTY.
  * Concurrent calls can complete in any order; await calls whose order matters.
- * One native wait can be active per session. */
+ * Pending waits share pendingOperationLimit; the default permits one wait. */
 export class Session {
   private constructor();
   static spawn(options: SpawnOptions): Promise<Session>;
@@ -63,6 +115,10 @@ export class Session {
   key(text: string, enter?: boolean, guard?: RevisionGuard): Promise<InputReceipt>;
   paste(bytes: Uint8Array, guard?: RevisionGuard): Promise<void>;
   inputDelivery(receipt: InputReceipt): Promise<InputDelivery>;
+  /** Effective native launch policies, including omitted defaults. */
+  effectiveConfiguration(): Promise<EffectiveConfiguration>;
+  /** Send terminal reply bytes only under replyPolicy 'host_managed'. */
+  submitHostReply(bytes: Uint8Array): Promise<void>;
   observe(): Promise<Observation>;
   read(scope?: string, format?: string): Promise<string>;
   resize(columns: number, rows: number): Promise<void>;

@@ -8,9 +8,13 @@ pub(super) struct Local {
     pub address: EndpointAddr,
 }
 
-pub(super) fn validate(apps: &HashMap<EndpointId, Grant>, identity: &Identity) -> Result<()> {
-    if apps.len() > 64 {
-        return Err(invalid("select at most 64 local app grants"));
+pub(super) fn validate(
+    apps: &HashMap<EndpointId, Grant>,
+    identity: &Identity,
+    limit: usize,
+) -> Result<()> {
+    if apps.len() > limit {
+        return Err(invalid("local app grant capacity exhausted"));
     }
     for (id, grant) in apps {
         if [
@@ -38,8 +42,9 @@ impl Local {
         key: crate::SecretKey,
         apps: HashMap<EndpointId, Grant>,
         identity: &Identity,
+        limits: super::Limits,
     ) -> Result<Option<Self>> {
-        validate(&apps, identity)?;
+        validate(&apps, identity, limits.local_apps)?;
         if apps.is_empty() {
             return Ok(None);
         }
@@ -64,7 +69,13 @@ impl Local {
             .find(|socket| socket.ip().is_loopback())
             .ok_or_else(|| invalid("local app endpoint has no loopback socket"))?;
         let address = EndpointAddr::from(endpoint.id()).with_ip_addr(socket);
-        let server = Server::on_shared_endpoint(endpoint.clone(), host, HashMap::new(), None)?;
+        let server = Server::on_shared_endpoint_with_config(
+            endpoint.clone(),
+            host,
+            HashMap::new(),
+            None,
+            limits.local_server,
+        )?;
         for (id, grant) in apps {
             server.set_grant(id, Some(grant));
         }

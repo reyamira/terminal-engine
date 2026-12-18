@@ -1,5 +1,5 @@
 use super::*;
-use tokio::{task::JoinSet, time::timeout};
+use tokio::task::JoinSet;
 
 pub(super) async fn serve(
     endpoint: iroh::Endpoint,
@@ -16,19 +16,19 @@ pub(super) async fn serve(
             Some(_)=clients.join_next(), if !clients.is_empty()=>{},
             incoming=endpoint.accept()=>{
                 let Some(incoming)=incoming else {break};
-                if clients.len()>=CLIENTS {incoming.refuse();continue;}
+                if clients.len()>=service.config.connections {incoming.refuse();continue;}
                 let (service,peers,stop)=(service.clone(),peers.clone(),stop.clone());
                 clients.spawn(async move {
                     let accept = async {
                         #[cfg(feature = "device")]
                         if service.pair.is_some() {
-                            return network::accept_device(incoming).await;
+                            return network::accept_device_with_timeout(incoming, service.config.handshake_timeout).await;
                         }
-                        network::accept(incoming).await
+                        network::accept_with_timeout(incoming, service.config.handshake_timeout).await
                     };
                     let conn=tokio::select!{
                         _=stop.cancelled()=>return,
-                        ready=timeout(HANDSHAKE,accept)=>match ready {Ok(Ok(c))=>c,_=>return},
+                        ready=accept=>match ready {Ok(c)=>c,_=>return},
                     };
                     #[cfg(feature = "device")]
                     if conn.alpn() == crate::device::PAIR_ALPN {
