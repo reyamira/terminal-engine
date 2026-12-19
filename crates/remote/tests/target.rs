@@ -16,8 +16,11 @@ async fn exercise(first: Target, second: Target) -> Result<()> {
     writer.claim().await?;
     writer.resume().await?;
     assert_eq!(writer.lease(), LeaseState::Held);
-    assert!(observer.claim().await.is_err());
-    assert_eq!(observer.lease(), LeaseState::Uncertain);
+    assert!(matches!(
+        observer.claim().await,
+        Err(terminal_engine_remote::Error::WriterOwned)
+    ));
+    assert_eq!(observer.lease(), LeaseState::Unclaimed);
     assert!(observer.resize(93, 26).await.is_err());
     observer.sync().await?;
     writer.resize(91, 25).await?;

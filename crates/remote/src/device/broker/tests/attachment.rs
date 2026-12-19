@@ -28,7 +28,7 @@ async fn cached_attach_preserves_live_writers_but_never_restores_disconnected_le
         .unwrap();
         assert!(matches!(
             f.call(f.other, session, Request::Claim).await,
-            Err(Error::Busy)
+            Err(Error::WriterOwned)
         ));
 
         let client = f.broker.state.lock().unwrap().slots[&(f.host.addr.id, Some(session), f.app)]

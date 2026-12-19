@@ -608,7 +608,7 @@ async fn ordered_call(
             && snapshot.writer.is_some()
             && ownership.writer.is_none()
         {
-            return Err(Error::Busy);
+            return Err(Error::WriterOwned);
         }
     }
     match &request {

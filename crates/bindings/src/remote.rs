@@ -72,7 +72,9 @@ pub(crate) fn remote(error: terminal_engine_remote::Error) -> RemoteError {
     match error {
         terminal_engine_remote::Error::Invalid(detail) => RemoteError::Invalid { detail },
         terminal_engine_remote::Error::Denied => RemoteError::Denied,
-        terminal_engine_remote::Error::Busy => RemoteError::Busy,
+        terminal_engine_remote::Error::Busy | terminal_engine_remote::Error::WriterOwned => {
+            RemoteError::Busy
+        }
         terminal_engine_remote::Error::Persistence(error) => {
             use terminal_engine::persistence::ErrorKind;
             let category = match error.kind {

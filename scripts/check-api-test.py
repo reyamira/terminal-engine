@@ -145,6 +145,7 @@ class FeatureContracts(unittest.TestCase):
             ("0.9.0", "0.9.1-rc.1", False),
             ("0.9.0", "0.10.0-rc.1", True),
             ("0.9.0-rc.1", "0.10.0", True),
+            ("1.0.0-rc.4", "1.0.0", False),
             ("1.0.0-rc.1", "1.1.0-rc.1", False),
             ("1.9.0", "2.0.0-rc.1", True),
         ]

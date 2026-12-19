@@ -155,6 +155,45 @@ async fn service_until(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn competing_claim_stays_read_only_until_the_writer_releases() {
+    let host = Arc::new(
+        crate::Host::from_commands(&[vec!["/bin/cat".into()]], Default::default()).unwrap(),
+    );
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let connect = |key| {
+        let mut config = DriverConfig::new(DriverTarget::Local {
+            host: host.clone(),
+            access: crate::Access::ALL,
+            key: SecretKey::from_bytes(&[key; 32]),
+        });
+        config.claim_writer = true;
+        let notification = wake.clone();
+        Driver::spawn_on(
+            config,
+            Arc::new(move || notification.notify_one()),
+            &tokio::runtime::Handle::current(),
+        )
+    };
+    let mut writer = connect(1);
+    service_until(&mut writer, &wake, Driver::is_writer).await;
+    let mut observer = connect(2);
+    service_until(&mut observer, &wake, |d| d.status().error.is_some()).await;
+    assert_eq!(observer.status().error, Some(DriverError::Busy));
+    assert_eq!(observer.input_authority(), None);
+    writer.release().unwrap();
+    service_until(&mut writer, &wake, |d| {
+        d.status().lease == LeaseState::Unclaimed
+    })
+    .await;
+    observer.claim().unwrap();
+    service_until(&mut observer, &wake, Driver::is_writer).await;
+    assert_eq!(observer.status().error, None);
+    observer.shutdown().await;
+    writer.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn reacquire_rejects_old_queued_input_and_reconnect_stays_read_only() {
     let host = Arc::new(
         crate::Host::from_commands(&[vec!["/bin/cat".into()]], Default::default()).unwrap(),

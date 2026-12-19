@@ -363,7 +363,7 @@ async fn pool_pressure_preserves_a_handoff_before_recipient_claim_or_presence() 
         assert_eq!(snapshot.writer, Some(recipient));
         assert!(matches!(
             f.call(f.app, session, Request::Claim).await,
-            Err(Error::Busy)
+            Err(Error::WriterOwned)
         ));
         f.call(f.other, session, Request::Release).await.unwrap();
         f.call(f.app, session, Request::Claim).await.unwrap();

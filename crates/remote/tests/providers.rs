@@ -161,7 +161,10 @@ async fn independent_apps_publish_to_one_device_and_lose_only_their_own_routes()
         scoped.call(Request::Attach { session: one }).await.unwrap();
         scoped.call(Request::Claim).await.unwrap();
         writer.call(Request::Attach { session: one }).await.unwrap();
-        assert!(writer.call(Request::Claim).await.is_err());
+        assert!(matches!(
+            writer.call(Request::Claim).await,
+            Err(Error::WriterOwned)
+        ));
         let mut replica = Replica::new();
         replica.sync(&writer).await.unwrap();
         let (watched, resized) = tokio::join!(
@@ -214,7 +217,10 @@ async fn independent_apps_publish_to_one_device_and_lose_only_their_own_routes()
         // Switching providers must release the previous lease before the reply.
         writer.call(Request::Attach { session: two }).await.unwrap();
         scoped.call(Request::Claim).await.unwrap();
-        assert!(writer.call(Request::Claim).await.is_err());
+        assert!(matches!(
+            writer.call(Request::Claim).await,
+            Err(Error::Denied)
+        ));
         assert!(writer.call(Request::Checkpoint).await.is_err());
         let mut other = Replica::new();
         other.sync(&writer).await.unwrap();
@@ -328,7 +334,10 @@ async fn published_control_limits_survive_reattach_and_idle_detach() {
                 .unwrap()
                 .can_control
         );
-        assert!(reader.call(Request::Claim).await.is_err());
+        assert!(matches!(
+            reader.call(Request::Claim).await,
+            Err(Error::Denied)
+        ));
         writer.call(Request::Claim).await.unwrap();
         assert!(
             writer
@@ -346,7 +355,10 @@ async fn published_control_limits_survive_reattach_and_idle_detach() {
             })
             .await
             .unwrap();
-        assert!(reader.call(Request::Claim).await.is_err());
+        assert!(matches!(
+            reader.call(Request::Claim).await,
+            Err(Error::Denied)
+        ));
         assert!(matches!(
             writer.call(Request::DetachIdle).await.unwrap(),
             Response::Attached(id) if id == session

@@ -15,6 +15,7 @@ impl From<Error> for RemoteFailure {
         let (category, message) = match error {
             Error::Denied => ("denied", "access denied".into()),
             Error::Busy => ("busy", "remote service is busy".into()),
+            Error::WriterOwned => ("writer_owned", Error::WriterOwned.to_string()),
             Error::Invalid(message) => ("invalid", message),
             Error::Uncertain(message) => ("uncertain", message),
             Error::Persistence(error) => {
@@ -53,6 +54,7 @@ impl RemoteFailure {
         let kind = match self.category.as_str() {
             "denied" => return Error::Denied,
             "busy" => return Error::Busy,
+            "writer_owned" => return Error::WriterOwned,
             "invalid" => return Error::Invalid(self.message),
             "uncertain" => return Error::Uncertain(self.message),
             "persistence.invalid_envelope" => PersistenceKind::InvalidEnvelope,

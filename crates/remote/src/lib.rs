@@ -72,6 +72,8 @@ pub enum Error {
     Remote(String),
     #[error("remote service is busy")]
     Busy,
+    #[error("another attachment holds the writer lease")]
+    WriterOwned,
     /// A local or host engine failure, not a connection failure to retry.
     #[error(transparent)]
     Engine(#[from] terminal_engine::Error),

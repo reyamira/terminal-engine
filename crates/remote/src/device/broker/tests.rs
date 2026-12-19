@@ -187,7 +187,7 @@ async fn shared_writer_and_input_receipts_remain_app_owned() {
         }
         assert!(matches!(
             f.call(f.other, session, Request::Claim).await,
-            Err(Error::Busy)
+            Err(Error::WriterOwned)
         ));
         // Each typed input uses the same app-private UUID namespace as literal input.
         for request in [

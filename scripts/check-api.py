@@ -262,10 +262,12 @@ def compare(version, names, feature_sets):
             sys.stdout.buffer.write(diff)
             sys.stdout.flush()
             semver = f"{name}.semver.json"
-            # Let the maintained checker apply version-aware release policy.
-            # Never reinterpret a generic failure code as a compatibility lint.
+            # Cargo can infer a major change from an RC suffix alone. Use the
+            # same numeric breaking boundary as the manifest checks.
+            release_type = "major" if breaking_release else "minor"
             status = semver_check(old_docs / semver, destination / semver,
-                                  destination / f"{name}.semver.txt")
+                                  destination / f"{name}.semver.txt",
+                                  "--release-type", release_type)
             compatible_status = None
             if breaking_release:
                 # A permitted breaking release normally skips compatibility
@@ -274,7 +276,7 @@ def compare(version, names, feature_sets):
                     old_docs / semver, destination / semver,
                     destination / f"{name}.compatible.txt", "--release-type", "minor")
             (destination / f"{name}.status.json").write_text(json.dumps({
-                "release_policy": "versioned", "semver_exit_code": status,
+                "release_policy": release_type, "semver_exit_code": status,
                 "compatible_diagnostic_exit_code": compatible_status,
                 "breaking_release": breaking_release,
                 "manifest_breaks": manifest_report["breaking_changes"],

@@ -101,6 +101,10 @@ impl Part {
             || alpn == INPUT_LOCAL;
         match error {
             Error::Denied => Self::Denied,
+            Error::WriterOwned if alpn == REMOTE_LOCAL || alpn == INPUT_LOCAL => {
+                Self::Remote(Error::WriterOwned.into())
+            }
+            Error::WriterOwned => Self::Busy,
             Error::Busy => Self::Busy,
             Error::Uncertain(message) => Self::Uncertain(message),
             Error::Invalid(message) if typed => Self::Invalid(message),

@@ -309,8 +309,9 @@ impl TargetControl {
         let result = self.command(Request::Claim).await;
         self.target.reconnected();
         if initial
-            && self.target.kind() == TargetKind::Device
-            && matches!(result, Err(Error::Busy | Error::Denied))
+            && (matches!(result, Err(Error::WriterOwned))
+                || (self.target.kind() == TargetKind::Device
+                    && matches!(result, Err(Error::Busy | Error::Denied))))
         {
             self.lease = LeaseState::Unclaimed;
         }

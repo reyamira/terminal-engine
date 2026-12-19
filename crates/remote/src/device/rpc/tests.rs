@@ -137,6 +137,8 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
             (Error::Io(std::io::Error::other("network failed")), "io"),
             (Error::Invalid("incompatible protocol".into()), "invalid"),
             (Error::Denied, "denied"),
+            (Error::Busy, "busy"),
+            (Error::WriterOwned, "writer_owned"),
             (Error::Uncertain("input was sent".into()), "uncertain"),
             (Error::Remote(spoofed.clone()), "remote"),
             (
@@ -177,6 +179,8 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
                 | ("io", Err(Error::Io(_)))
                 | ("invalid", Err(Error::Invalid(_)))
                 | ("denied", Err(Error::Denied))
+                | ("busy", Err(Error::Busy))
+                | ("writer_owned", Err(Error::WriterOwned))
                 | ("uncertain", Err(Error::Uncertain(_))) => {}
                 ("remote", Err(Error::Remote(message))) => assert_eq!(message, spoofed),
                 ("engine", Err(Error::Engine(error))) => {
@@ -247,6 +251,10 @@ async fn legacy_local_failures_stay_remote_and_never_replay() {
             ));
         }
         for alpn in [LOCAL, TYPED_LOCAL, ENGINE_LOCAL] {
+            assert!(matches!(
+                Part::failure(Error::WriterOwned, alpn),
+                Part::Busy
+            ));
             assert!(matches!(
                 Part::failure(
                     terminal_engine::persistence::Error {

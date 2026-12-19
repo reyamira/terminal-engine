@@ -116,7 +116,7 @@ pub enum DriverError {
     Denied,
     #[error("remote operation outcome is uncertain; do not resend input")]
     Uncertain,
-    #[error("remote service is busy")]
+    #[error("remote service busy or writer lease already held")]
     Busy,
     #[error("remote connection failed; reconnect explicitly")]
     Disconnected,
@@ -149,7 +149,7 @@ impl From<Error> for DriverError {
         match error {
             Error::Denied => Self::Denied,
             Error::Uncertain(_) => Self::Uncertain,
-            Error::Busy => Self::Busy,
+            Error::Busy | Error::WriterOwned => Self::Busy,
             Error::Disconnected(_) | Error::Io(_) => Self::Disconnected,
             Error::Engine(_) | Error::Persistence(_) => Self::Engine,
             _ => Self::Request,

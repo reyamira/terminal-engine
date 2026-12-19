@@ -165,7 +165,7 @@ async fn separate_local_apps_share_a_device_but_not_authority() {
             id,
             session,
         );
-        assert!(matches!(target.claim().await, Err(Error::Busy)));
+        assert!(matches!(target.claim().await, Err(Error::WriterOwned)));
         // A rejected client must not try to release the other app's writer.
         target.close().await.unwrap();
         let event = terminal_engine_remote::KeyInput {

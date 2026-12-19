@@ -176,6 +176,7 @@ fn remote_errors_keep_actionable_categories_and_uncertainty() {
     use terminal_engine_remote::Error;
     assert!(matches!(remote(Error::Denied), RemoteError::Denied));
     assert!(matches!(remote(Error::Busy), RemoteError::Busy));
+    assert!(matches!(remote(Error::WriterOwned), RemoteError::Busy));
     assert!(matches!(
         remote(Error::Invalid("access denied".into())),
         RemoteError::Invalid { detail } if detail == "access denied"

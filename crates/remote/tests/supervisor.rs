@@ -196,7 +196,10 @@ async fn app_disconnect_and_device_restart_preserve_sessions_but_not_writer_leas
         writer.call(Request::Attach { session }).await.unwrap();
         writer.call(Request::Claim).await.unwrap();
         local.call(Request::Attach { session }).await.unwrap();
-        assert!(local.call(Request::Claim).await.is_err());
+        assert!(matches!(
+            local.call(Request::Claim).await,
+            Err(Error::WriterOwned)
+        ));
         writer.call(Request::Release).await.unwrap();
         local.call(Request::Claim).await.unwrap();
         assert!(matches!(

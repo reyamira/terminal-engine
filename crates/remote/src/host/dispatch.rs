@@ -215,7 +215,15 @@ impl<S: HostedSessions> HostOwner<S> {
                 if !self.collaboration[&session].can_control(connection) {
                     return Err(Error::Denied);
                 }
-                let lease = self.attachments.claim_writer(&handle).map_err(remote)?;
+                let lease =
+                    self.attachments
+                        .claim_writer(&handle)
+                        .map_err(|error| match error {
+                            terminal_engine::attachment::AttachmentError::WriterOwned => {
+                                Error::WriterOwned
+                            }
+                            other => remote(other),
+                        })?;
                 self.connections.get_mut(&connection).unwrap().writer = Some(lease);
                 self.collaboration
                     .get_mut(&session)

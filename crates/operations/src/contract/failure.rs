@@ -119,7 +119,7 @@ impl From<terminal_engine_remote::Error> for Failure {
             Error::Invalid(_) => "invalid_arguments",
             Error::Disconnected(_) => "disconnected",
             Error::Uncertain(_) => "uncertain",
-            Error::Busy => "busy",
+            Error::Busy | Error::WriterOwned => "busy",
             Error::Io(_) => "io_error",
             Error::Remote(_) => "remote_error",
             Error::Engine(error) => return Self::from(error),
@@ -177,10 +177,12 @@ mod tests {
 
     #[cfg(feature = "remote")]
     #[test]
-    fn uncertain_remote_input_is_not_a_retryable_disconnect() {
+    fn remote_input_failures_keep_actionable_categories() {
         let failure = Failure::from(terminal_engine_remote::Error::Uncertain(
             "input receipt".into(),
         ));
         assert_eq!(failure.code, "uncertain");
+        let failure = Failure::from(terminal_engine_remote::Error::WriterOwned);
+        assert_eq!(failure.code, "busy");
     }
 }
