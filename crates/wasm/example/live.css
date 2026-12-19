@@ -1,0 +1,19 @@
+:root { color-scheme: dark; font: 15px system-ui, sans-serif; background: #10151b; color: #e4edf6; }
+main { max-width: 1280px; margin: 3vh auto; padding: 0 2vw; }
+header, form { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 16px; }
+header { justify-content: space-between; }
+h1 { font-size: 22px; margin: 0; }
+label { display: flex; align-items: center; gap: 8px; }
+input, button, textarea { font: inherit; border: 1px solid #455465; padding: 7px 10px; border-radius: 5px; background: #17202b; }
+button:enabled { cursor: pointer; background: #26384a; }
+button:enabled:hover { background: #324c67; }
+#connect:enabled, #confirmPaste:enabled { background: #99dfd0; color: #0e2823; }
+#status { color: #99dfd0; }
+section { border: 1px solid #455465; overflow: auto; background: #080b10; }
+#terminal:empty::before { content: 'No session attached'; display: grid; place-items: center; min-height: 36vh; color: #96a5b6; }
+#input { display: block; box-sizing: border-box; width: 100%; resize: none; margin: 8px 0 16px; font: 15px monospace; }
+p, #receipt { color: #afbecd; font-size: 14px; }
+#notice { color: #ffc38a; }
+dialog { max-width: min(85vw, 720px); background: #17202b; color: inherit; border: 1px solid #455465; border-radius: 8px; }
+dialog::backdrop { background: #000a; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; max-height: 45vh; padding: 12px; background: #080b10; }

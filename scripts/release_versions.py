@@ -19,7 +19,7 @@ def parse_version(value):
 
 # Independently locked consumers of workspace crates, not frozen release fixtures.
 CONSUMERS = (
-    "scripts/iroh-lab", "scripts/patchbay", "crates/wasm",
+    "scripts/iroh-lab", "scripts/patchbay", "crates/wasm", "crates/wasm/host",
     "crates/bindings/examples/interop", "crates/node", "fuzz", "examples/gpu-terminal",
 )
 

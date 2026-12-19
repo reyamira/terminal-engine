@@ -19,6 +19,8 @@ pub struct Cell {
     pub text: String,
     pub foreground: [u8; 3],
     pub background: [u8; 3],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_background: bool,
     pub flags: u16,
     pub width: u8,
 }
@@ -28,6 +30,7 @@ pub struct Frame {
     pub columns: u16,
     pub rows: u16,
     pub cells: Vec<Vec<Cell>>,
+    pub default_background: [u8; 3],
     pub cursor: Option<[u16; 2]>,
     pub position_ms: f64,
     pub exit_code: Option<i32>,
@@ -177,6 +180,7 @@ impl Terminal {
                     ))?;
                     let mut fg = colors.foreground;
                     let mut bg = colors.background;
+                    let mut explicit_background = false;
                     for (key, color) in [
                         (ffi::RenderStateRowCellsData::FG_COLOR, &mut fg),
                         (ffi::RenderStateRowCellsData::BG_COLOR, &mut bg),
@@ -185,6 +189,7 @@ impl Terminal {
                             ffi::ghostty_render_state_row_cells_get(self.cells, key, out(color));
                         if code != ffi::Result::NO_VALUE {
                             check(code)?;
+                            explicit_background |= key == ffi::RenderStateRowCellsData::BG_COLOR;
                         }
                     }
                     let mut buffer = ffi::Buffer {
@@ -218,6 +223,7 @@ impl Terminal {
                         text,
                         foreground: rgb(fg),
                         background: rgb(bg),
+                        explicit_background,
                         flags: style.flags,
                         width: match wide {
                             ffi::CellWide::WIDE => 2,
@@ -233,6 +239,7 @@ impl Terminal {
                 columns: self.size.columns,
                 rows: self.size.rows,
                 cells: rows,
+                default_background: rgb(colors.background),
                 cursor: (cursor.visible && cursor.viewport_has_value)
                     .then_some([cursor.viewport_x, cursor.viewport_y]),
                 position_ms,

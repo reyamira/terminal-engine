@@ -1,0 +1,81 @@
+#terminal {
+  --terminal-cell-width: 1ch;
+  --terminal-cell-height: 20px;
+  position: relative;
+  overflow: auto;
+  max-width: 100%;
+  min-height: var(--terminal-cell-height);
+  background: #10151b;
+  color: #e4edf6;
+  font: 16px / 20px monospace;
+  font-kerning: none;
+  font-variant-ligatures: none;
+  text-align: left;
+  direction: ltr;
+  user-select: text;
+  -webkit-user-select: text;
+  overscroll-behavior: contain;
+}
+
+.terminal-grid {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.terminal-background {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.terminal-text {
+  position: relative;
+  z-index: 3;
+  width: 100%;
+}
+
+.terminal-row {
+  height: var(--terminal-cell-height);
+  white-space: pre;
+  line-height: var(--terminal-cell-height);
+}
+
+.terminal-run {
+  display: inline-block;
+  height: var(--terminal-cell-height);
+  vertical-align: top;
+  white-space: pre;
+  direction: ltr;
+  unicode-bidi: isolate-override;
+  overflow: hidden;
+}
+
+.terminal-run::selection {
+  background: #5784b8;
+  color: #fff;
+}
+
+.terminal-cursor {
+  position: absolute;
+  z-index: 5;
+  box-sizing: border-box;
+  width: var(--terminal-cell-width);
+  height: var(--terminal-cell-height);
+  border: 1px solid #e4edf6;
+  pointer-events: none;
+}
+
+.terminal-measure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  width: 1ch;
+  height: 20px;
+  pointer-events: none;
+  user-select: none;
+}

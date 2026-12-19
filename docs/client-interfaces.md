@@ -1,5 +1,40 @@
 # Client interfaces
 
+## Interactive browser terminal (preview)
+
+Install the WASM tools listed under [browser replay](#browser-replay).
+Start the native host from the repository root. Use a disposable command first:
+
+```sh
+crates/wasm/build.sh --host
+umask 077
+token=$(mktemp)
+openssl rand -hex 32 > "$token"
+printf 'Access token file: %s\n' "$token"
+"${CARGO_TARGET_DIR:-target/graphics}/release/terminal-engine-browser-host" --token-file "$token" -- /bin/cat
+```
+
+Open the printed loopback URL. Copy the token from the private file into **Access token**.
+Choose **Connect** to observe. Choose **Claim writer** to type or resize the PTY.
+Each observer can scroll independently. Select text directly in the grid.
+Review pasted text before sending it. The host rechecks bracketed paste mode.
+
+The browser never chooses the process. Treat the token as permission to control that process, not just view it.
+Keep the token outside the served files. Do not expose the loopback listener through a public proxy.
+Changing or deleting the token file revokes access. Stop the host and remove the temporary file after use.
+
+Reattach in the same page to query outstanding input IDs. The client never saves the token or resends input.
+A `written` receipt confirms transport delivery, not command execution.
+An unknown receipt is not proof of failure. Check application state before repeating a command.
+A new connection always needs a fresh writer claim. The host keeps recent receipts in memory, not across process restarts.
+
+The host sends complete viewport snapshots with inline image data. The browser acknowledges each rendered frame.
+Slow views skip intermediate updates instead of building a frame queue.
+Neither browser mode grants access to host files or shared memory through the graphics protocol.
+
+For browser checks, build the host and run `node crates/wasm/checks/browser.mjs --host PATH_TO_HOST`.
+The checks require `agent-browser`, Chromium, Firefox 150 or later, and Python 3.
+
 ## Live browser output (preview)
 
 After initializing the WASM module, create `new LiveTerminal(columns, rows)`.
@@ -11,8 +46,8 @@ Call `free()` on disposal. This parser neither connects to a host nor authorizes
 
 ## Browser replay
 
-The standalone `crates/wasm` workspace renders portable recording JSON and asciicast v2.
-It does not start a PTY, restore native checkpoints, or connect to a host.
+The offline player renders portable recording JSON and asciicast v2.
+It does not start a PTY, restore native checkpoints, or connect to the interactive host.
 The Canvas example supports seeking and resize events, not images or scrollback.
 
 With the [native inputs](distribution.md#source-bundles-and-offline-consumers) available, run:

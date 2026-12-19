@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terminal Engine · Live session</title>
+<link rel="stylesheet" href="./live.css">
+<link rel="stylesheet" href="./view.css">
+<main>
+  <header><h1>Terminal Engine</h1><output id="status">Loading WebAssembly…</output></header>
+  <form id="attach" autocomplete="off">
+    <label>Access token <input id="token" type="password" autocomplete="off" required pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false"></label>
+    <button id="connect" disabled>Connect</button>
+    <button id="disconnect" type="button" disabled>Disconnect</button>
+    <button id="claim" type="button" disabled>Claim writer</button>
+  </form>
+  <section aria-label="Terminal viewport">
+    <div id="terminal" tabindex="0" aria-label="Terminal output"></div>
+  </section>
+  <textarea id="input" rows="1" aria-label="Terminal input" placeholder="Claim the writer to type" disabled spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>
+  <form id="geometry">
+    <label>Columns <input id="columns" type="number" min="1" max="240" value="80" required></label>
+    <label>Rows <input id="rows" type="number" min="1" max="120" value="24" required></label>
+    <button id="resize" disabled>Resize PTY</button>
+    <output id="receipt" aria-live="off"></output>
+  </form>
+  <p id="notice" role="alert"></p>
+  <p>Connections start read-only. After a disconnect, reconnect to check outstanding input. This page never resends it.</p>
+</main>
+<dialog id="paste" aria-labelledby="review">
+  <h2 id="review">Review paste</h2>
+  <p>Newlines and control characters can run commands.</p>
+  <pre id="pasteText" dir="ltr"></pre>
+  <button id="cancelPaste" autofocus>Cancel</button>
+  <button id="confirmPaste">Send to terminal</button>
+</dialog>
+<script type="module" src="./live.js"></script>
+</html>

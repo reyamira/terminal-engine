@@ -26,6 +26,9 @@ export function runLiveChecks(LiveTerminal) {
     assert(frame().columns === 12, 'failed resize changed width');
     vt.resize(18, 5);
     assert(frame().columns === 18 && text(frame()).includes('界'), 'resize lost output');
+    vt.feed(new TextEncoder().encode('\r\u001b[48;2;10;20;30mA\u001b[49mB'));
+    const row = frame().cells.find(row => row[0].text === 'A');
+    assert(row[0].explicit_background && !row[1].explicit_background, 'default background obscures graphics');
   } finally {
     vt.free();
   }

@@ -45,10 +45,11 @@ done <<< "$packages"
 cp Cargo.lock "$bundle/Cargo.lock"
 # A local tool build can leave binaries and absolute host paths under scripts/.
 tar --exclude=target --exclude=__pycache__ --exclude='*.pyc' -cf - scripts docs | tar -xf - -C "$bundle"
-# Replay has its own wasm32 lockfile. Exclude generated browser and build output.
-mkdir -p "$bundle/crates/wasm/example"
+# The browser library and the native PTY host have independent lockfiles.
+mkdir -p "$bundle/crates/wasm/"{example,host}
 cp -R crates/wasm/{Cargo.toml,Cargo.lock,package.json,build.sh,src,checks} "$bundle/crates/wasm/"
-cp crates/wasm/example/{index.html,replay.js} "$bundle/crates/wasm/example/"
+cp crates/wasm/example/*.{html,js,css} "$bundle/crates/wasm/example/"
+cp -R crates/wasm/host/{Cargo.toml,Cargo.lock,src} "$bundle/crates/wasm/host/"
 # Cargo omits nested workspaces from their parent's package list.
 mkdir -p "$bundle/examples/gpu-terminal"
 cp -R examples/gpu-terminal/{Cargo.toml,Cargo.lock,src} "$bundle/examples/gpu-terminal/"
