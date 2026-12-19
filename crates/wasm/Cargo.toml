@@ -14,6 +14,7 @@ resolver = "3"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+js-sys = { version = "0.3", default-features = false }
 libghostty-vt-sys = { package = "terminal-engine-vt-sys", path = "../native/libghostty-vt-sys" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

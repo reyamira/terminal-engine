@@ -1,5 +1,6 @@
 //! Browser replay and render subset, backed by the pinned Ghostty VT library.
 //! Accepts portable interchange recording JSON or asciicast v2, never native snapshots.
+mod live;
 mod recording;
 mod terminal;
 

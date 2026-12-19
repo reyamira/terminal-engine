@@ -1,5 +1,14 @@
 # Client interfaces
 
+## Live browser output (preview)
+
+After initializing the WASM module, create `new LiveTerminal(columns, rows)`.
+Pass ordered output to `feed(Uint8Array)` in chunks of at most 64 KiB.
+Chunks can split escape sequences and UTF-8. Call `resize(columns, rows)` on confirmed host resize.
+Use `JSON.parse(terminal.frame())` once per paint, not once per packet.
+The frame uses replay cell geometry; playback time and exit status are not live session signals.
+Call `free()` on disposal. This parser neither connects to a host nor authorizes input.
+
 ## Browser replay
 
 The standalone `crates/wasm` workspace renders portable recording JSON and asciicast v2.

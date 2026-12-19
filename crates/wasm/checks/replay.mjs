@@ -11,6 +11,27 @@ const event = (ms, kind) => ({ at: { secs: Math.floor(ms / 1000), nanos: (ms % 1
 const size = { columns: 12, rows: 4, cell_width: 10, cell_height: 20 };
 const text = frame => frame.cells.map(row => row.filter(cell => cell.width).map(cell => cell.text || ' ').join('').trimEnd()).join('\n');
 
+export function runLiveChecks(LiveTerminal) {
+  rejects(() => new LiveTerminal(65548, 4), 'wrapped dimensions accepted');
+  const vt = new LiveTerminal(12, 4);
+  const frame = () => JSON.parse(vt.frame());
+  try {
+    vt.feed(Uint8Array.of(0x1b, 0x5b, 0x33));
+    vt.feed(Uint8Array.of(0x31, 0x6d, 0xe7));
+    vt.feed(Uint8Array.of(0x95, 0x8c));
+    assert(text(frame()).startsWith('界'), 'split Unicode lost');
+    assert(frame().cells[0][0].width === 2, 'wide cell lost');
+    rejects(() => vt.feed(new Uint8Array(65537)), 'oversized chunk accepted');
+    rejects(() => vt.resize(512, 256), 'oversized grid accepted');
+    assert(frame().columns === 12, 'failed resize changed width');
+    vt.resize(18, 5);
+    assert(frame().columns === 18 && text(frame()).includes('界'), 'resize lost output');
+  } finally {
+    vt.free();
+  }
+  rejects(frame, 'disposed live terminal remained usable');
+}
+
 export function runChecks(Replay) {
   let assertions = 0;
   const check = (condition, message) => { assert(condition, message); assertions++; };
@@ -99,7 +120,8 @@ export function runChecks(Replay) {
 
 if (typeof process !== 'undefined' && process.versions?.node) {
   const { readFileSync } = await import('node:fs');
-  const { initSync, Replay } = await import('../example/pkg/terminal_engine_wasm.js');
+  const { initSync, Replay, LiveTerminal } = await import('../example/pkg/terminal_engine_wasm.js');
   initSync({ module: readFileSync(new URL('../example/pkg/terminal_engine_wasm_bg.wasm', import.meta.url)) });
   console.log(JSON.stringify(runChecks(Replay)));
+  runLiveChecks(LiveTerminal);
 }
