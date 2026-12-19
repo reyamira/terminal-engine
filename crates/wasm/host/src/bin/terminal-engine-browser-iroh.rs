@@ -1,4 +1,6 @@
 //! Explicit, identity-pinned transport for the unchanged loopback browser gateway.
+#[path = "../shutdown.rs"]
+mod shutdown;
 #[path = "iroh/tunnel.rs"]
 mod tunnel;
 
@@ -57,7 +59,7 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string(&address)?);
         let result = tokio::select! {
             result = tunnel::serve(&endpoint, config.peer, config.gateway) => result,
-            result = shutdown() => result,
+            result = shutdown::signal() => result,
         };
         endpoint.close().await;
         result
@@ -78,20 +80,11 @@ async fn main() -> Result<()> {
         println!("http://127.0.0.1:{}/live.html", config.listen.port());
         let result = tokio::select! {
             result = tunnel::companion(&endpoint, config.host, listener) => result,
-            result = shutdown() => result,
+            result = shutdown::signal() => result,
         };
         endpoint.close().await;
         result
     } else {
         bail!("expected keygen, serve, or connect");
     }
-}
-
-async fn shutdown() -> Result<()> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result?,
-        _ = terminate.recv() => {},
-    }
-    Ok(())
 }

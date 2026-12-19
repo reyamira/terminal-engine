@@ -42,8 +42,10 @@ def prepare(version):
     manifests = workspace()
     names = {data["package"]["name"] for data in manifests.values()}
     node = ROOT / "crates/node"
+    browser = ROOT / "crates/wasm"
     edits = {}
-    for path in (*manifests, node / "Cargo.toml"):
+    for path in (*manifests, node / "Cargo.toml", browser / "Cargo.toml",
+                 browser / "host/Cargo.toml"):
         data = tomlkit.parse(path.read_text())
         data["package"]["version"] = version
         for table in [data, *data.get("target", {}).values()]:
@@ -67,6 +69,11 @@ def prepare(version):
     lock["version"] = lock["packages"][""]["version"] = version
     lock["packages"][""]["optionalDependencies"] = dict(sorted(sdk["optionalDependencies"].items()))
     edits[npm_lock] = json.dumps(lock, indent=2) + "\n"
+
+    browser_npm = browser / "package.json"
+    browser_sdk = json.loads(browser_npm.read_text())
+    browser_sdk["version"] = version
+    edits[browser_npm] = json.dumps(browser_sdk, indent=2) + "\n"
 
     # Change only the current engine version, not historical or upstream versions.
     documentation = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md")),

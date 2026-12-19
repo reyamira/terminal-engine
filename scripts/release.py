@@ -25,6 +25,7 @@ import urllib.request
 
 sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
 from release_versions import parse_version, prepare, workspace
+from browser_package import validate as validate_browser
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "target/release-driver"
@@ -88,7 +89,7 @@ def locked():
         yield
 
 
-def packages(version=None):
+def packages(version=None, *, browser=True):
     manifests = workspace()
     versions = {data["package"]["version"] for data in manifests.values()}
     if len(versions) != 1 or (version is not None and versions != {version}):
@@ -105,6 +106,8 @@ def packages(version=None):
                         if ((path.parent / dep["path"]).resolve() not in members
                                 or dep.get("version") != "=" + current):
                             raise ReleaseError(f"{path}: {name} must pin a workspace sibling to ={current}")
+    if browser:
+        validate_browser(current)
     return current, manifests
 
 
@@ -386,7 +389,7 @@ def publish(version, baseline, resume):
 
 
 def verify(version):
-    _, manifests = packages(version)
+    _, manifests = packages(version, browser=False)
     commit = git("rev-parse", "HEAD").decode().strip()
     receipt_path = STATE / "verified.json"
     receipt = load(receipt_path) if receipt_path.exists() else {}
@@ -419,6 +422,8 @@ def main():
     publication.add_argument("baseline", type=version_argument)
     publication.add_argument("--resume", action="store_true", help="retry missing uploads after manually confirming their absence")
     commands.add_parser("verify", help="read crates.io archives and validate checksums and embedded HEAD").add_argument("version", type=version_argument)
+    artifacts = commands.add_parser("artifacts", help="build local browser host, Iroh and npm archives; never upload")
+    artifacts.add_argument("--output", type=Path, default=ROOT / "target/packages")
     args = parser.parse_args()
     try:
         with locked():
@@ -427,6 +432,10 @@ def main():
                 packages(args.version)
             elif args.command == "check":
                 check(args.baseline)
+            elif args.command == "artifacts":
+                version, _ = packages()
+                run(sys.executable, "scripts/package-browser.py", "artifacts",
+                    "--release-version", version, "--output", args.output.resolve())
             elif args.command == "publish":
                 publish(args.version, args.baseline, args.resume)
             else:

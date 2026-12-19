@@ -1,7 +1,11 @@
+mod shutdown;
+
 use anyhow::{Context, Result, bail};
 use std::{
+    future::IntoFuture,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
+    time::Duration,
 };
 use terminal_engine_browser_host::{Gateway, Limits, session::Session};
 
@@ -114,12 +118,27 @@ async fn main() -> Result<()> {
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
     let gateway = Gateway::with_limits(session, token_file, listener.local_addr()?, limits)?;
     println!("http://{}/live.html", listener.local_addr()?);
-    let shutdown_gateway = gateway.clone();
-    axum::serve(listener, gateway.router())
+    let (shutdown_started, shutdown_received) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, gateway.router())
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            shutdown_gateway.shutdown();
+            let _ = shutdown_received.await;
         })
-        .await?;
+        .into_future();
+    tokio::pin!(server);
+    let (server_result, signal_result) = tokio::select! {
+        result = &mut server => (Some(result), Ok(())),
+        result = shutdown::signal() => (None, result),
+    };
+    gateway.shutdown();
+    if let Some(result) = server_result {
+        return result.context("serve browser gateway");
+    }
+    let _ = shutdown_started.send(());
+    // Open HTTP requests must not keep the process alive indefinitely.
+    match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
+        Ok(result) => result?,
+        Err(_) => eprintln!("shutdown deadline reached; closing remaining connections"),
+    }
+    signal_result?;
     Ok(())
 }

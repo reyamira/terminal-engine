@@ -4,6 +4,29 @@ Use this guide for source bundles, Python wheels, registry archives, and release
 For application setup, return to the [capability index](../README.md).
 Read the [compatibility policy](compatibility.md) before upgrading.
 
+## Browser SDK and standalone host
+
+For an [embedded terminal](client-interfaces.md#embed-the-browser-client), use the npm tarball.
+For a standalone session on GNU/Linux, extract the host archive and run the binaries under `bin/`.
+Check `PLATFORM.txt` for the target architecture, required shared libraries and glibc version.
+The archive includes the browser assets inside the host. The Iroh companion is optional.
+
+From a GNU/Linux checkout with native and WASM build tools, create preview artifacts:
+
+```sh
+python3 scripts/package-browser.py artifacts --output target/browser
+cd target/browser
+sha256sum -c terminal-engine-browser-host-*-SHA256SUMS
+```
+
+Use a fresh output directory for each build. Verify the checksums before installing or extracting either package.
+Use `TERMINAL_ENGINE_GLIBC=2.28` with `cargo-zigbuild` to target that baseline instead of the build machine.
+The packaging command checks the binaries' glibc requirements and collects license notices.
+
+For a release, prepare the workspace version first. Add `--release-version VERSION` to the artifact command.
+This checks the browser package versions before building. Packaging does not publish to npm or GitHub Releases.
+Before publishing, confirm that the npm account controls the `@terminal-engine` scope.
+
 ## Source bundles and offline consumers
 
 Run these commands from the repository root. Source packaging requires Cargo, Bash, Python 3.11+, GNU tar and gzip.

@@ -1,6 +1,14 @@
 use super::*;
 use std::time::Duration;
 
+fn pending_writes(writes: impl IntoIterator<Item = PendingWrite>) -> PendingWrites {
+    let mut pending = PendingWrites::default();
+    for write in writes {
+        pending.push_back(write);
+    }
+    pending
+}
+
 #[tokio::test]
 async fn scrollback_is_private_and_stale_paste_is_rejected() -> Result<()> {
     let session = Session::spawn(
@@ -79,7 +87,7 @@ fn revoked_input_never_retries_or_replays_and_other_writes_keep_order() -> Resul
         let lease = Arc::new(AtomicBool::new(true));
         let (old_reply, mut old_result) = oneshot::channel();
         let (new_reply, mut new_result) = oneshot::channel();
-        let mut writes = VecDeque::from([
+        let mut writes = pending_writes([
             PendingWrite {
                 bytes: b"old".to_vec(),
                 offset: 0,
@@ -120,7 +128,7 @@ fn revoked_input_never_retries_or_replays_and_other_writes_keep_order() -> Resul
 #[test]
 fn revoked_queued_input_is_rejected_without_a_write() -> Result<()> {
     let (reply, mut result) = oneshot::channel();
-    let mut writes = VecDeque::from([PendingWrite {
+    let mut writes = pending_writes([PendingWrite {
         bytes: b"never".to_vec(),
         offset: 0,
         authorized: Some(Arc::new(AtomicBool::new(false))),
@@ -162,5 +170,165 @@ async fn encoded_input_limit_rejects_expansion_without_blocking_later_input() ->
         InputOutcome::Written
     );
     session.shutdown();
+    Ok(())
+}
+
+fn idle_driver(limits: crate::Limits) -> Result<(Session, Driver)> {
+    let wake = NativePtyWake::new()?;
+    let (commands, receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
+    let (updates, _) = watch::channel(0);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let removed_views = Arc::new(Mutex::new(HashSet::new()));
+    let driver = Driver::new(
+        vec!["/bin/cat".into()],
+        32,
+        3,
+        limits,
+        ActorContext {
+            receiver,
+            removed_views: removed_views.clone(),
+            wake: wake.clone(),
+            stopped: stopped.clone(),
+            updates: updates.clone(),
+        },
+    )?;
+    let session = Session {
+        shared: Arc::new(Shared {
+            commands,
+            removed_views,
+            wake,
+            stopped,
+            owner: Mutex::new(None),
+            updates,
+            limits,
+        }),
+    };
+    Ok((session, driver))
+}
+
+#[test]
+fn terminal_replies_have_separate_capacity_and_backpressure_every_read() -> Result<()> {
+    struct Queries {
+        remaining: usize,
+        reads: usize,
+    }
+    impl Read for Queries {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.remaining == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.remaining -= 1;
+            buffer[..4].copy_from_slice(b"\x1b[5n");
+            Ok(4)
+        }
+    }
+    struct Blocked;
+    impl Write for Blocked {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let limits = crate::Limits {
+        max_pending_inputs: 1,
+        ..Default::default()
+    };
+    let (session, mut driver) = idle_driver(limits)?;
+    let mut buffer = [0; 32];
+    let mut queries = Queries {
+        remaining: 1,
+        reads: 0,
+    };
+    driver.read_output(&mut queries, &mut buffer)?;
+    let (reply, mut result) = oneshot::channel();
+    driver.command(Command::Input(
+        BrowserInput::Text { text: "x".into() },
+        Arc::new(AtomicBool::new(true)),
+        reply,
+    ))?;
+    assert_eq!(driver.writes.inputs, 1);
+
+    // Saturating browser input must not consume any of the terminal reply slots.
+    queries.remaining = REPLY_CAPACITY;
+    queries.reads = 0;
+    driver.read_output(&mut queries, &mut buffer)?;
+    assert_eq!(queries.reads, REPLY_CAPACITY - 1);
+    assert_eq!(queries.remaining, 1);
+    assert_eq!(driver.writes.replies, REPLY_CAPACITY);
+    assert!(!driver.can_read_output());
+    pty::write_pending(&mut driver.writes, &mut Blocked)?;
+    driver.read_output(&mut queries, &mut buffer)?;
+    assert_eq!(queries.reads, REPLY_CAPACITY - 1);
+
+    // A resize can also emit a reply and must wait, without losing the command.
+    let (resize_reply, mut resized) = oneshot::channel();
+    session.send(Command::Resize(33, 3, resize_reply))?;
+    assert!(!driver.dispatch_commands()?);
+    assert!(matches!(
+        resized.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    let mut written = Vec::new();
+    pty::write_pending(&mut driver.writes, &mut written)?;
+    assert_eq!(result.try_recv()??, InputOutcome::Written);
+    let mut expected = b"\x1b[0nx".to_vec();
+    expected.extend(b"\x1b[0n".repeat(REPLY_CAPACITY - 1));
+    assert_eq!(written, expected);
+    assert!(driver.can_read_output());
+    assert!(driver.dispatch_commands()?);
+    resized.try_recv()??;
+
+    driver.read_output(&mut queries, &mut buffer)?;
+    assert_eq!(queries.remaining, 0);
+    pty::write_pending(&mut driver.writes, &mut written)?;
+    expected.extend_from_slice(b"\x1b[0n");
+    assert_eq!(written, expected);
+    assert!(!driver.closed);
+    Ok(())
+}
+
+#[test]
+fn disconnect_cleanup_survives_a_saturated_command_channel() -> Result<()> {
+    let limits = crate::Limits {
+        max_peers: 1,
+        ..Default::default()
+    };
+    let (session, mut driver) = idle_driver(limits)?;
+    let (reply, mut attached) = oneshot::channel();
+    driver.command(Command::CreateView(1, reply))?;
+    attached.try_recv()??;
+    for _ in 0..COMMAND_CAPACITY {
+        let (reply, _) = oneshot::channel();
+        session.send(Command::ScrollView(u64::MAX, 0, reply))?;
+    }
+    let (reply, _) = oneshot::channel();
+    assert!(session.send(Command::CreateView(2, reply)).is_err());
+    session.remove_view(1);
+    session.remove_view(1);
+    driver.dispatch_commands()?;
+
+    // The observer resource must be reusable, not merely absent from a cleanup queue.
+    let (reply, mut attached) = oneshot::channel();
+    driver.command(Command::CreateView(2, reply))?;
+    attached.try_recv()??;
+    assert!(!driver.views.contains_key(&1));
+    assert!(driver.views.contains_key(&2));
+    Ok(())
+}
+
+#[test]
+fn disconnected_attachment_is_not_created_after_cleanup() -> Result<()> {
+    let (session, mut driver) = idle_driver(crate::Limits::default())?;
+    let (reply, attached) = oneshot::channel();
+    session.send(Command::CreateView(1, reply))?;
+    drop(attached);
+    session.remove_view(1);
+    driver.dispatch_commands()?;
+    assert!(!driver.views.contains_key(&1));
     Ok(())
 }

@@ -1,0 +1,73 @@
+name: Browser release artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Require release-prepared SDK, browser crates and engine versions'
+        type: boolean
+        default: false
+      glibc:
+        description: 'GNU/Linux glibc baseline (2.MINOR)'
+        type: string
+        default: '2.28'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-artifacts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: target/browser-artifacts
+      CARGO_INCREMENTAL: '0'
+      TERMINAL_ENGINE_GLIBC: ${{ inputs.glibc }}
+      RELEASE_PREPARED: ${{ inputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/browser-artifacts
+            target/wasm-bindgen-0.2.130
+          key: browser-artifacts-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
+          restore-keys: |
+            browser-artifacts-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
+      - name: Install pinned packaging tools
+        run: |
+          cargo install cargo-zigbuild --version 0.25.0 --locked
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
+      - name: Validate browser package metadata
+        run: python3 scripts/package-browser.py check
+      - name: Build local archives without publishing
+        run: |
+          if [[ "$RELEASE_PREPARED" == true ]]; then
+            python3 scripts/release.py artifacts
+          else
+            python3 scripts/package-browser.py artifacts
+          fi
+      - name: Preserve host, Iroh, SDK and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-gnu-linux-${{ runner.arch }}
+          if-no-files-found: error
+          path: |
+            target/packages/terminal-engine-browser-*.tgz
+            target/packages/terminal-engine-browser-host-*.tar.gz
+            target/packages/terminal-engine-browser-host-*-SHA256SUMS

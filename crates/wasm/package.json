@@ -1,8 +1,14 @@
 {
   "name": "@terminal-engine/browser",
   "version": "1.2.0-preview.0",
+  "description": "Browser terminal SDK with bounded replay, live PTY sessions, and Ghostty rendering",
   "license": "MIT OR Apache-2.0",
-  "private": true,
+  "publishConfig": { "access": "public" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/reyamira/terminal-engine.git",
+    "directory": "crates/wasm"
+  },
   "type": "module",
   "exports": {
     ".": { "types": "./example/client.d.ts", "default": "./example/client.js" },
@@ -13,11 +19,11 @@
     "example/client.js", "example/client.d.ts", "example/connection.js", "example/delta.js",
     "example/input.js", "example/graphics.js", "example/view.js", "example/view.css",
     "example/pkg/terminal_engine_wasm.js", "example/pkg/terminal_engine_wasm_bg.wasm",
-    "example/pkg/*.d.ts", "example/pkg/LICENSE-*", "example/pkg/licenses"
+    "example/pkg/*.d.ts", "example/pkg/LICENSE-*", "example/pkg/licenses", "example/pkg/SHA256SUMS"
   ],
   "scripts": {
     "build": "./build.sh",
-    "prepack": "npm run build && cp ../../LICENSE-MIT ../../LICENSE-APACHE example/pkg/ && cp -R ../native/libghostty-vt-sys/licenses example/pkg/",
+    "prepack": "npm run build && python3 ../../scripts/package-browser.py notices",
     "check": "node checks/replay.mjs && node checks/input.mjs && node checks/delta.mjs"
   }
 }

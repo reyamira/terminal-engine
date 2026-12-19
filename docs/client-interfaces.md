@@ -72,8 +72,9 @@ Empty relay lists require a reachable direct route. For self-hosted relays, conf
 
 ### Embed the browser client
 
-From `crates/wasm`, run `npm pack --pack-destination /tmp` to build a local package.
-Install the resulting `.tgz` in the consuming application. No npm registry publication is required.
+Install the SDK tarball from the release with `npm install ./terminal-engine-browser-VERSION.tgz`.
+Replace `VERSION` with the version in the filename. The application does not need Rust, Zig or the engine checkout.
+To build the same package locally, run `npm pack --pack-destination /tmp` from `crates/wasm`.
 Use an ES module bundler that copies `new URL(..., import.meta.url)` assets. Serve WASM as `application/wasm`.
 
 ```js
@@ -97,12 +98,15 @@ connectButton.onclick = () => {
 Serve the application and `/attach` from the same trusted origin. The bundled host is a loopback example, not a public file server.
 Each mount owns its viewport, input and paste dialog unless the application supplies those controls.
 Use `disconnect()` for a temporary interruption and `dispose()` when removing the pane.
+The host releases disconnected views even when the ordinary command queue is full.
+On SIGINT or SIGTERM, the host shuts down the session before it finishes draining HTTP connections.
 The client retains unresolved input IDs until disposal. It never persists them across page reloads.
 
 ### Choose browser limits
 
 Use `terminal-engine-browser-host --help` for defaults, ranges and byte units.
 For example, `--max-columns 320 --max-rows 140 --graphics-inline-bytes 0` allows larger text grids without image transfer.
+`--max-pending-inputs` limits browser input. Terminal replies have separate capacity and keep their place in the write order.
 The host enforces the policy. Read `terminal.limits` after attachment or supply `onLimits` to configure application controls.
 Budget for JSON and base64 overhead separately from decoded image bytes. The host disconnects a peer rather than truncating a frame.
 Replay retains its independent 32,768-cell import limit.

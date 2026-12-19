@@ -1,16 +1,12 @@
 //! Host input policy for the engine's shared native PTY process.
-use super::{InputOutcome, PendingWrite};
+use super::{InputOutcome, PendingWrites};
 use std::{
-    collections::VecDeque,
     io::{self, Write},
     sync::atomic::Ordering,
 };
 
-pub(super) fn write_pending(
-    writes: &mut VecDeque<PendingWrite>,
-    master: &mut impl Write,
-) -> io::Result<()> {
-    while let Some(write) = writes.front_mut() {
+pub(super) fn write_pending(writes: &mut PendingWrites, master: &mut impl Write) -> io::Result<()> {
+    while let Some(write) = writes.queue.front_mut() {
         if write
             .authorized
             .as_ref()
@@ -55,8 +51,8 @@ pub(super) fn write_pending(
     Ok(())
 }
 
-pub(super) fn close_input(writes: &mut VecDeque<PendingWrite>) {
-    for mut write in writes.drain(..) {
+pub(super) fn close_input(writes: &mut PendingWrites) {
+    while let Some(mut write) = writes.pop_front() {
         if let Some(reply) = write.reply.take() {
             let _ = reply.send(Ok(if write.offset == 0 {
                 InputOutcome::Rejected
