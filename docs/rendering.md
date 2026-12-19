@@ -331,6 +331,20 @@ Use the same physical GPU and a trusted peer. The
 [interop guide](https://github.com/reyamira/terminal-engine/blob/main/crates/native/render-interop/README.md) covers ownership, queue
 serialization and the `vulkan_process`, `vulkan_export` and `vulkan_ghostty` examples.
 
+## Native preedit
+
+Native EGL draws plain session preedit without sending bytes to the PTY.
+It uses Ghostty's grapheme widths, font fallback, and ordinary text shaping.
+Combining marks stay with their base; ZWJ sequences and variation selectors retain their cluster widths.
+At the right edge, the native suffix policy shifts complete visible clusters left.
+It never splits a wide cluster to fit a one-column viewport.
+Standalone zero-width clusters do not occupy display cells.
+Session preedit rejects control characters; the low-level native renderer omits C0/C1 controls.
+After rendering, use `Session::gpu_ime_rect` for the final visible cell in physical, top-left pixels.
+When no cluster fits, the anchor stays at the terminal cursor.
+Cancellation and detach clear composition; explicit renderer recovery restores accepted composition.
+Native EGL does not expose rich attributes, an internal caret, selection, or OS candidate UI.
+
 ## Portable display behavior
 
 Use `headless::Target` or `wgpu_renderer::GpuRenderer` for retained updates.

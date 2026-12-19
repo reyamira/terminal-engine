@@ -64,21 +64,16 @@ export fn gizmo_gpu_appearance(self: *producer.Context, options: *const Appearan
     return 0;
 }
 export fn gizmo_gpu_preedit(self: *producer.Context, text: [*]const u8, len: usize) u32 {
-    const view = std.unicode.Utf8View.init(text[0..len]) catch |err| return egl.failure(err);
-    producer.requireMutable(self) catch |err| return egl.failure(err);
-    var codepoints: std.ArrayList(renderer.State.Preedit.Codepoint) = .empty;
-    defer codepoints.deinit(alloc);
-    var it = view.iterator();
-    while (it.nextCodepoint()) |cp| {
-        const width = @import("../unicode/main.zig").table.get(cp).width;
-        if (width <= 0) continue;
-        codepoints.append(alloc, .{ .codepoint = cp, .wide = width >= 2 }) catch |err| return egl.failure(err);
-    }
-    const replacement: ?renderer.State.Preedit = if (codepoints.items.len == 0) null else .{
-        .codepoints = codepoints.toOwnedSlice(alloc) catch |err| return egl.failure(err),
+    const replacement = @import("preedit.zig").init(alloc, text[0..len]) catch |err| return egl.failure(err);
+    producer.requireMutable(self) catch |err| {
+        replacement.deinit(alloc);
+        return egl.failure(err);
     };
     if (self.preedit) |p| p.deinit(alloc);
-    self.preedit = replacement;
+    self.preedit = if (replacement.codepoints.len == 0) empty: {
+        replacement.deinit(alloc);
+        break :empty null;
+    } else replacement;
     self.local_dirty = true;
     return 0;
 }
@@ -88,7 +83,7 @@ export fn gizmo_gpu_ime_rect(self: *const producer.Context, snapshot: render_c.R
     const state = &(snapshot orelse return egl.failure(error.NullSnapshot)).state;
     const cursor = state.cursor.viewport orelse return 0;
     if (state.cols == 0 or state.rows == 0 or cursor.x >= state.cols or cursor.y >= state.rows) return 0;
-    const x = if (self.preedit) |p| @min(state.cols - 1, p.range(cursor.x, state.cols - 1).end) else cursor.x;
+    const x = if (self.preedit) |p| if (p.range(cursor.x, state.cols - 1)) |r| r.end else cursor.x else cursor.x;
     out.* = .{ .x = std.math.mul(u32, x, self.grid.metrics.cell_width) catch return egl.failure(error.InvalidSize), .y = std.math.mul(u32, cursor.y, self.grid.metrics.cell_height) catch return egl.failure(error.InvalidSize), .width = self.grid.metrics.cell_width, .height = self.grid.metrics.cell_height };
     visible.* = true;
     return 0;

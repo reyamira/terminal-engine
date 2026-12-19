@@ -201,6 +201,15 @@ impl Backend {
         }
     }
 
+    pub fn native_ime_rect(&mut self, session: &mut Session) -> Result<Option<[u32; 4]>> {
+        match self {
+            Self::Egl { renderer, .. } => Ok(session
+                .gpu_ime_rect(renderer)?
+                .map(|rect| [rect.x, rect.y, rect.width, rect.height])),
+            _ => Ok(None),
+        }
+    }
+
     pub fn detach(&mut self) -> Result<()> {
         if let Self::Egl { renderer, .. } = self {
             renderer.detach()?;

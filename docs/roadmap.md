@@ -131,3 +131,60 @@ Security, reliability and performance work continues throughout earlier releases
 Keep the planned order as the default. The themes guide development, not release dates or mandatory feature quotas. Move related work together when it reduces duplication or avoids an incompatible API change.
 
 Patch releases can address defects between milestones. If the engine needs another development cycle after 0.9, 0.10 is valid. Readiness for 1.0 depends on the guarantees above, not the number of preceding releases.
+
+## Beyond 1.0: acceptance criteria
+
+These targets extend the historical plan. They do not expand the [1.0 support commitments](compatibility.md#client-support-tiers).
+Record the candidate, target, workload and observed results for each claim. A successful build alone is not acceptance.
+
+### Rendering fidelity
+
+- Compare [native EGL, WGPU and CPU](rendering-parity.md) at matched grid, scale, theme, fonts and cursor state.
+  Require the same visible graphemes and cell positions, including combining marks, wide text, fallback fonts and clipped composition.
+- Check focus, cursor timing, selections, search, links, decorations, contrast, transparency and animated Kitty placements.
+  Require retained updates to match full redraws after resize, hide/show and renderer recovery.
+- Check input-method candidate placement in a real window. Composition must not change PTY input before commit.
+  Review raster differences by region. A global pixel score cannot excuse missing text.
+- Apply the [performance budgets](performance.md#regression-budgets-for-the-1x-contract) to matched hardware.
+  Report native and portable differences separately from Ghostty application configuration or shader compatibility.
+
+### Interactive WebAssembly
+
+- Keep [offline replay](client-interfaces.md#browser-replay) independent of network and process access.
+  Check import limits, malformed recordings, Unicode, resize, seek, restart and disposal in each supported browser.
+- Connect an independent browser client to a host-owned PTY. Require authenticated, authorized attachment before disclosing output.
+  Exercise scrollback, selection, keyboard, composition, reviewed paste, mouse input, resize and terminal graphics.
+- Interrupt a write and reconnect read-only. Resolve its receipt without replay and require a new writer claim.
+  Reject unauthorized origins and revoked access. Never transfer host file or shared-memory permissions to the browser.
+- Repeat attach, resize and dispose under load. Verify bounded queues, a memory plateau after warmup and no live callbacks after disposal.
+
+### Multipath QUIC
+
+- Use the [existing Iroh path selection](remote.md) with direct and relay paths. Record the selected path, not just the configured candidates.
+  Force direct loss, relay service and direct restoration during numbered input and output. Repeat with and without network notifications.
+- Require ordered bytes, contiguous receipts and no duplicate effects. Migration preserves the connection and its writer.
+  Connection replacement must restore attachment without restoring write authority.
+- Compare normal and fast failover on the same workload. Measure interruption, recovery, tail latency and idle traffic in bytes.
+  Report a missing return to direct routing explicitly. Require physical network changes before claiming roaming support.
+  Multiple available paths do not imply bandwidth aggregation.
+
+### Self-hosted networking
+
+- Deploy [private infrastructure](device.md#optional-private-infrastructure) from documented inputs without a commercial service.
+  Check trusted TLS, certificate rotation, allowed and denied devices, revocation and restricted discovery.
+- From separate physical networks, verify direct-only, sustained relay-only and failover between two independent relays.
+  Confirm the same live PTY survives relay restart. Check receipts and shell effects, not only connectivity.
+- Exercise health reporting, invalid configuration reload, rollback and shutdown. Preserve the last valid configuration on rejected reload.
+  Verify diagnostics omit terminal content and private keys. Label local simulation separately from WAN evidence.
+
+### Stable C ABI
+
+- Start with an independent local PTY application using only installed headers and a shared library.
+  Verify binary input including NUL, UTF-8, resize, observation, timeout, cancellation, exit and final output drainage.
+- Specify supported targets, ABI version discovery, symbols, calling convention, sizes, alignment and error codes.
+  Define ownership, allocator, threading, callback lifetime and concurrent shutdown rules. Check repeated creation and disposal for leaks.
+- Archive a compiled client per supported target. Replace only the library with each compatible candidate.
+  Require that unchanged binary to pass the same scenarios without rebuilding, regenerating bindings or relinking.
+  Reject incompatible ABI versions before creating a session. Check older headers against new releases as a separate source test.
+- Run the same contract through each advertised language wrapper. The [current C adapter](client-interfaces.md#experimental-c-consumer)
+  is a reference, not the stable ABI. Language generator support alone does not establish binary compatibility.

@@ -336,7 +336,7 @@ pub(crate) fn release_command(
     ownership_command(device, texture, false, false)
 }
 
-fn ownership_command(
+pub(crate) fn ownership_command(
     device: &wgpu::Device,
     texture: &wgpu::Texture,
     acquire: bool,

@@ -1,5 +1,6 @@
 //! Matched native Ghostty EGL, WGPU, and CPU visual fixtures on real hardware.
 mod backend;
+mod composition;
 mod fixtures;
 mod report;
 
@@ -100,6 +101,7 @@ struct Run {
     font_points: f32,
     fontconfig_match: String,
     evidence: Vec<Evidence>,
+    composition: Option<composition::Proof>,
     issues: Vec<String>,
 }
 
@@ -186,6 +188,19 @@ fn child(args: &Args, name: &str) -> Result<()> {
     let dimensions = (COLUMNS * cell.0, ROWS * cell.1);
     let directory = args.output.join(name);
     std::fs::create_dir_all(&directory)?;
+    let composition = if name == "egl" {
+        Some(composition::prove(&mut backend, &args, &directory)?)
+    } else {
+        None
+    };
+    let issues = if composition.as_ref().is_none_or(composition::Proof::valid) {
+        Vec::new()
+    } else {
+        vec![
+            "composition lost glyphs, changed cell anchors, or differs from shaped terminal text"
+                .into(),
+        ]
+    };
     let mut run = Run {
         backend: name.into(),
         identity: backend.identity().into(),
@@ -199,7 +214,8 @@ fn child(args: &Args, name: &str) -> Result<()> {
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
             .unwrap_or_default(),
         evidence: Vec::new(),
-        issues: Vec::new(),
+        issues,
+        composition,
     };
     for case in fixtures::CASES {
         backend.detach()?;

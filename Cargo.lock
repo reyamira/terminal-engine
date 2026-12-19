@@ -6062,6 +6062,7 @@ version = "1.0.0-rc.3"
 dependencies = [
  "ash",
  "libc",
+ "pollster",
  "rustix 1.1.6",
  "wgpu",
 ]

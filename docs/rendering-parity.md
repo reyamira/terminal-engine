@@ -8,9 +8,22 @@ The native path uses Ghostty's renderer through EGL. Portable WGPU and CPU use a
 Compare the same grid, cell metrics, font fallback, theme, scale and cursor state before attributing a difference to a renderer.
 
 Check the visible text first. For example, `gpu_parity` supplies `ni\u{301} 日本` during input composition.
-The native bridge skips zero-width codepoints, so it shows `ni 日本` instead of `ní 日本` for this fixture.
-This affects the preview, not the bytes committed to the PTY. A visible composition overlay alone does not prove glyph fidelity.
+The native bridge now retains complete graphemes and uses Ghostty's terminal shaping path for this preview.
+`gpu_parity` checks the accent itself, unchanged following cells, canonical text, and ordinary shaped terminal text.
 Treat lost marks, changed cell positions and clipped images as defects. Compare antialiasing separately under a fixed font profile.
+Native preedit also checks multiple marks, ZWJ emoji, modifiers, variation selectors, flags, Arabic joining, and clipped suffixes.
+The native proof compares each overlay with ordinary underlined terminal text through EGL.
+Native candidate rectangles must match the final visible physical cell.
+This is a glyph-content check, not a universal cross-renderer pixel-equality threshold.
+
+The 2026-12-18 correction passed `gpu_parity` on the RX 9070 XT with Mesa `26.3.2-arch3.2`.
+The native accent changed nine pixels in its own cell; following cells stayed identical.
+The decomposed preview matched the precomposed preview exactly.
+All 12 native shaping-reference cases matched ordinary terminal pixels and final-cell candidate anchors.
+All 16 existing cases passed across EGL, WGPU, and CPU, including cancellation, recovery, and retained updates.
+Evidence is in `target/readiness/parity/composition-fix/metrics.json` and its sibling PNG/RGBA files.
+These checks cover the configured fonts and this Linux device, not OS candidate placement or other drivers.
+The earlier visible-effect counts below did not establish accent fidelity.
 
 The pinned Ghostty revision is `58deb5fb92503433c9da25047f9e7932b0ef1a2c`. The engine build verifies its source archive checksum. [N1]
 
@@ -110,7 +123,7 @@ These are separate contracts. Opaque fixtures cannot prove transparent compositi
 | Password-input lock cursor | Implemented mechanism; font coverage unverified | Portable consumes `password_input` and shapes the Nerd Font lock glyph. Check required font coverage and cursor priority. [P19, U2] |
 | SGR text blink | Unverified | The frame preserves a cell blink flag, but the portable scene has no blink phase. Do not infer native support from the flag. [P2, P3] |
 | Synchronized output, mode 2026 | Implemented hold/reset mechanism; initial output differs | Portable retains prior pixels or initializes a background-only first target. Native can return no frame. Live mode resets after one second; detached frames cannot change. [P18, P1, N2] |
-| Plain composition/preedit | Implemented paint and anchor mechanism | Portable creates underlined width-aware overlay cells, clips the visible suffix, and exposes the last captured padded `ImeRect`. No PTY writes occur. [P16] |
+| Plain composition/preedit | Implemented paint and anchor mechanism | Both paths preserve graphemes, use cluster widths, and expose the final visible cell. Native EGL uses Ghostty's ordinary font fallback and shaping. Both retain the native visible-suffix policy at the right edge. No PTY writes occur. [N2, P16] |
 | Rich composition caret/selection | CPU and WGPU; not native EGL | `set_composition` takes single-line text, ordered attribute ranges, optional selection and caret. Use UTF-8 byte offsets at grapheme boundaries. The host converts platform offsets and owns candidate UI. [N2, P16] |
 | Composition commit/cancel | Implemented, shared | Keyboard commit, `commit_text`, send, paste, Escape, and focus loss use session input rules. Rendering must not duplicate these writes. [P14] |
 | Physical keys and keyboard protocols | Implemented, shared | Native encoder receives actions, modifiers, consumed modifiers, unshifted codepoint, UTF-8, and composing state. [P14] |

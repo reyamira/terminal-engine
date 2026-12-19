@@ -31,6 +31,10 @@ cargo run --release --locked --no-default-features --features render-gpu,vulkan-
 
 # A compositor can use the transport without Ghostty, Zig, or glyphon.
 cargo build --release --locked --no-default-features --features vulkan-interop --lib
+
+# Focused native lifetime proof, without Ghostty or a display server.
+cargo test --release --locked -p terminal-engine-render-interop \
+  native::tests::vulkan_nonblocking_retirement -- --ignored --exact
 ```
 
 The probes require the configured Ghostty source archive and Zig dependencies. The library-only build does not require them.
@@ -80,7 +84,7 @@ This unsafe method requires a matching physical device and a matching consumer d
 
 `ImportedLease::release()` normalizes the tracked image layout, releases ownership, and exports an owned consumer `SyncFile`.
 
-Do not destroy the imported texture, or use texture clones after release. Keep both devices alive through their leases.
+Do not destroy the imported texture, or submit texture clones after release or abandonment. Keep both devices and application-owned queues alive through completion.
 
 ### External consumers and FD transport
 
@@ -134,11 +138,25 @@ When a completion FD becomes readable, call `reclaim()`. `try_publish()` also pe
 
 Only a successful consumer fence permits storage reuse. The next producer copy also imports and waits on that release fence.
 
-Imported textures and native semaphores remain retained until WGPU observes local submission completion. Storage readiness alone does not destroy semaphore objects.
+Before reimporting a release fence, the producer checks local submission completion. If its previous wait semaphore remains in use, it creates a new semaphore and retires the old one through the queue.
 
-Normal WGPU completion callbacks signal retirement. Retain each `ReleasedFrame` and call `reclaim()` after servicing the consumer device. Drop the frame once `reclaim()` returns `true`.
+WGPU tracks imported textures in the acquire submission, including its raw ownership barrier. Dropping an abandoned frame therefore does not destroy an image still in use.
 
-Dropping an acquired `ConsumerFrame` without releasing it, or dropping a `ReleasedFrame` before reclaiming its resources, can wait for device idle. This includes error paths. Pool shutdown can also wait. Each device wait has a five-second timeout, not a shared shutdown deadline. On poll failure the implementation retains the affected native resources rather than destroying objects still in use.
+Queue completion callbacks own native semaphore and export-allocation guards. They do not own WGPU devices, queues, textures, pools, or leases. No callback/device reference cycle keeps a device alive.
+
+Dropping `ConsumerFrame`, `ReleasedFrame`, `ImportedLease`, or the final pool owner does not poll or wait for the GPU. Abandoning an import still quarantines its producer slot.
+
+Normal queue submissions or device polling run completion callbacks. Continued submissions retire completed native resources; no global retirement list, worker, or resource cap is added.
+
+`ReleasedFrame::reclaim()` reports whether native semaphore retirement completed. Keeping this frame is optional; dropping it early leaves tracked image cleanup with WGPU.
+
+For explicit shutdown, first drop frames and pools. Keep each application-owned queue alive, then call `native::shutdown(&device, timeout)` once per device. Each call has one supplied timeout, not a timeout per frame.
+
+A timeout or poll error does not authorize native destruction. Pending callbacks remain with WGPU until completion or queue teardown. A failed submission removes staged semaphore waits and signals before returning `RecoveryRequired`.
+
+WGPU 31 invokes late completion callbacks during final queue teardown, before its raw device is destroyed. Its own last-queue destructor can wait without a timeout. This library cannot bound that upstream destructor; keep queue ownership explicit and service completion before dropping it.
+
+If submission unwinds, completion tracking can be uncertain. The implementation retains affected raw handles until native device teardown rather than risking early destruction. This exceptional path can retain resources; it does not retain a WGPU device through a callback.
 
 Vulkan takes ownership of imported semaphore FDs only after a successful import.
 
@@ -163,6 +181,8 @@ Each consumer import uses temporary semaphore payloads and explicit queue-family
 The probe holds three revisions before consumer release, checks exhaustion, and compares every output byte with production renderer snapshots.
 
 Diagnostic GPU readbacks wait once per batch and device. These waits are separate from the nonblocking export and release API.
+
+The focused retirement test drops released frames before polling, repeats slot reuse, abandons acquired imports, checks a rejected release on a logically destroyed device, preserves resources after a polling error, and checks callbacks registered after GPU completion.
 
 The Ghostty example uses bounded diagnostic fence waits.
 

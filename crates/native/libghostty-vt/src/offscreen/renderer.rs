@@ -331,7 +331,10 @@ impl GpuRenderer {
         &self.preedit
     }
     /// Set plain UTF-8 native preedit. Empty text clears it, including after commit.
-    /// Native preedit ignores zero-width codepoints and has no internal caret or selection.
+    /// Graphemes use Ghostty's terminal widths and font shaping. Standalone
+    /// zero-width clusters and C0/C1 controls have no display cells.
+    /// The visible suffix shifts left at the right edge without splitting a
+    /// grapheme. Native preedit has no internal caret, selection, or rich styles.
     pub fn set_preedit(&mut self, text: &str) -> Result<()> {
         if self.preedit == text {
             self.raw()?;

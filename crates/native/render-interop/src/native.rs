@@ -1,9 +1,9 @@
 //! Pooled Vulkan export with explicit sync_file transport in both directions.
 //!
 //! Call `reclaim` after a completion FD becomes readable, or before publishing
-//! new work. Unfinished leases quarantine their slot. Pool shutdown and dropping
-//! unreclaimed consumer resources can each wait up to five seconds per device
-//! poll. A failed wait retains the native resources to avoid premature destruction.
+//! new work. Unfinished leases quarantine their slot. Drops defer native cleanup
+//! to WGPU queue completion without waiting. Keep application-owned queues alive
+//! until servicing completion or calling [`shutdown`].
 use crate::{Error, ErrorKind, Result, sync_file::SyncFile, vulkan};
 use ash::vk;
 use std::{
@@ -50,7 +50,6 @@ pub struct PoolStats {
 }
 
 struct Allocation {
-    _device: wgpu::Device, // Keep vkDevice alive through this allocation's destructor.
     raw: ash::Device,
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -59,6 +58,8 @@ struct Allocation {
     wait: vk::Semaphore,
     info: FrameInfo,
     initialized: bool,
+    uncertain: bool,
+    completed: Arc<AtomicBool>,
 }
 
 impl Allocation {
@@ -139,7 +140,6 @@ impl Allocation {
         let raw = hal.raw_device().clone();
         let image = unsafe { raw.create_image(&image_info, None) }?;
         let mut allocation = Self {
-            _device: device.clone(),
             raw,
             image,
             memory: vk::DeviceMemory::null(),
@@ -147,6 +147,8 @@ impl Allocation {
             signal: vk::Semaphore::null(),
             wait: vk::Semaphore::null(),
             initialized: false,
+            uncertain: false,
+            completed: Arc::new(AtomicBool::new(true)),
             info: FrameInfo {
                 width,
                 height,
@@ -215,7 +217,7 @@ fn semaphore(raw: &ash::Device, exportable: bool) -> Result<vk::Semaphore> {
     Ok(unsafe { raw.create_semaphore(&info, None) }?)
 }
 
-// The containing pool waits once before any native handles are destroyed.
+// Queue callbacks retain submitted allocations until local GPU completion.
 impl Drop for Allocation {
     fn drop(&mut self) {
         unsafe {
@@ -229,18 +231,13 @@ impl Drop for Allocation {
     }
 }
 
-struct ConsumerResources {
-    device: wgpu::Device,
+struct NativeSemaphores {
     raw: ash::Device,
-    texture: wgpu::Texture,
     wait: vk::Semaphore,
     signal: vk::Semaphore,
-    completed: Arc<AtomicBool>,
 }
-impl Drop for ConsumerResources {
+impl Drop for NativeSemaphores {
     fn drop(&mut self) {
-        // Before submission, after WGPU observes batch completion, or at idle shutdown.
-        self.texture.destroy();
         unsafe {
             self.raw.destroy_semaphore(self.wait, None);
             self.raw.destroy_semaphore(self.signal, None);
@@ -248,14 +245,83 @@ impl Drop for ConsumerResources {
     }
 }
 
+struct ConsumerResources {
+    device: wgpu::Device,
+    texture: wgpu::Texture,
+    wait: vk::Semaphore,
+    signal: vk::Semaphore,
+    native: Option<NativeSemaphores>,
+    uncertain: bool,
+    completed: Arc<AtomicBool>,
+}
+
+// A callback must never retain a WGPU device, queue, or texture: these can lead
+// back to the queue that owns it. ash::Device is only a non-owning dispatch table.
+// WGPU 31 keeps its Device alive while firing these callbacks, including on
+// Queue::drop. Failed polling does not synthesize successful completion.
+fn retire_consumer(queue: &wgpu::Queue, resources: &mut ConsumerResources) {
+    if let Some(native) = resources.native.take() {
+        if resources.uncertain {
+            // An unwinding submit has no trustworthy completion index. Leave
+            // raw handles allocated rather than retaining a WGPU owner or using
+            // a callback for earlier work as proof. Recovery needs device teardown.
+            std::mem::forget(native);
+        } else {
+            let completed = resources.completed.clone();
+            queue.on_submitted_work_done(move || {
+                drop(native);
+                completed.store(true, Ordering::Release);
+            });
+        }
+    }
+}
+
+/// Waits for this device's submitted work and retirement callbacks once.
+///
+/// Drop frames and pools first, but retain the application-owned queue. This is
+/// the only interop operation that waits. Timeout/poll failure does not authorize
+/// native destruction; service the queue again or abandon the device.
+///
+/// WGPU's own final queue destructor can wait without a timeout. This function
+/// does not replace or bound that upstream destructor.
+pub fn shutdown(device: &wgpu::Device, timeout: std::time::Duration) -> Result<()> {
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(timeout),
+        })
+        .map(|_| ())
+        .map_err(|error| {
+            let kind = if matches!(error, wgpu::PollError::Timeout) {
+                ErrorKind::Timeout
+            } else {
+                ErrorKind::RecoveryRequired
+            };
+            Error::new(kind, format!("interop shutdown: {error}"))
+        })
+}
+
+// Finish encoding before staging. Always remove leftovers, including on unwind:
+// WGPU can reject a submit before the HAL consumes its semaphore lists.
+struct StagedSemaphores<'a> {
+    queue: &'a wgpu::Queue,
+    wait: vk::Semaphore,
+    signal: vk::Semaphore,
+}
+impl Drop for StagedSemaphores<'_> {
+    fn drop(&mut self) {
+        if let Some(hal) = unsafe { self.queue.as_hal::<Vulkan>() } {
+            hal.remove_wait_semaphore(self.wait);
+            hal.remove_signal_semaphore(self.signal);
+        }
+    }
+}
+
 enum State {
     Available(Option<SyncFile>),
     Leased,
-    Pending {
-        fence: SyncFile,
-        consumer: Option<ConsumerResources>,
-    },
-    Quarantined(Option<ConsumerResources>),
+    Pending { fence: SyncFile },
+    Quarantined,
 }
 struct Slot {
     allocation: Option<Allocation>,
@@ -269,43 +335,30 @@ struct Inner {
     width: u32,
     height: u32,
     slots: Vec<Slot>,
-    retired: Vec<ConsumerResources>,
     published: u64,
     completed: u64,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
-        // Only shutdown waits. Never let an absent peer impose an unbounded wait.
-        // Preserve handles on device timeout rather than freeing in-use objects.
-        let timeout = Some(std::time::Duration::from_secs(5));
-        let producer_done = self
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout,
-            })
-            .is_ok();
-        for slot in self.slots.drain(..) {
-            let consumer = match &slot.state {
-                State::Pending { consumer, .. } | State::Quarantined(consumer) => consumer.as_ref(),
-                _ => None,
-            };
-            let consumer_done = consumer.is_none_or(|consumer| {
-                consumer
-                    .device
-                    .poll(wgpu::PollType::Wait {
-                        submission_index: None,
-                        timeout,
-                    })
-                    .is_ok()
-            });
-            if !producer_done || !consumer_done {
-                std::mem::forget(slot);
+        let mut slots = std::mem::take(&mut self.slots);
+        for slot in &mut slots {
+            // Tracked producer transitions retain source images independently.
+            slot.source = None;
+            if slot.allocation.as_ref().is_some_and(|a| a.uncertain) {
+                // An unwinding submit has no trustworthy completion index.
+                std::mem::forget(slot.allocation.take());
             }
         }
-        for consumer in self.retired.drain(..) {
-            retire_bounded(Some(consumer));
+        if slots.iter().all(|slot| {
+            slot.allocation
+                .as_ref()
+                .is_none_or(|allocation| allocation.completed.load(Ordering::Acquire))
+        }) {
+            return;
         }
+        // No WGPU handle remains in slots. The queue owns the callback and keeps
+        // its raw device alive until after callback invocation.
+        self.queue.on_submitted_work_done(move || drop(slots));
     }
 }
 
@@ -369,7 +422,6 @@ impl ExportPool {
                 width,
                 height,
                 slots: allocations,
-                retired: Vec::new(),
                 published: 0,
                 completed: 0,
             })),
@@ -412,7 +464,7 @@ impl ExportPool {
                 State::Available(_) => stats.available += 1,
                 State::Leased => stats.leased += 1,
                 State::Pending { .. } => stats.pending += 1,
-                State::Quarantined(_) => stats.quarantined += 1,
+                State::Quarantined => stats.quarantined += 1,
             }
         }
         Ok(stats)
@@ -453,8 +505,7 @@ impl ExportPool {
                 return Ok(None);
             };
             let slot = &mut inner.slots[index];
-            let State::Available(release) =
-                std::mem::replace(&mut slot.state, State::Quarantined(None))
+            let State::Available(release) = std::mem::replace(&mut slot.state, State::Quarantined)
             else {
                 unreachable!()
             };
@@ -591,9 +642,28 @@ impl ExportPool {
             .as_ref()
             .ok_or("missing DMA-BUF")?
             .try_clone()?;
+        let commands = [transition.finish(), encoder.finish()];
         if let Some(release) = release {
+            // Storage readiness can precede local submission retirement. Vulkan
+            // forbids importing into a semaphore still associated with that
+            // submission, even when the next queue use would be ordered.
+            if !allocation.completed.load(Ordering::Acquire) {
+                let wait = semaphore(&allocation.raw, false)?;
+                let previous = std::mem::replace(&mut allocation.wait, wait);
+                let native = NativeSemaphores {
+                    raw: allocation.raw.clone(),
+                    wait: previous,
+                    signal: vk::Semaphore::null(),
+                };
+                queue.on_submitted_work_done(move || drop(native));
+            }
             unsafe { release.import(&api, allocation.wait) }?;
         }
+        let staged = StagedSemaphores {
+            queue: &queue,
+            wait: allocation.wait,
+            signal: allocation.signal,
+        };
         {
             let queue_hal = unsafe { queue.as_hal::<Vulkan>() }
                 .ok_or_else(|| Error::unsupported("missing Vulkan queue"))?;
@@ -606,8 +676,21 @@ impl ExportPool {
             }
             queue_hal.add_signal_semaphore(allocation.signal, None);
         }
-        queue.submit([transition.finish(), encoder.finish()]);
+        allocation.completed = Arc::new(AtomicBool::new(false));
+        allocation.uncertain = true;
+        let submitted = queue.submit(commands);
+        drop(staged);
+        // On native WGPU 31, None means the submission did not start.
+        allocation.uncertain = false;
+        if submitted.is_none() {
+            return Err(Error::new(
+                ErrorKind::RecoveryRequired,
+                "producer submission did not start; discard this pool",
+            ));
+        }
         allocation.initialized = true;
+        let completed = allocation.completed.clone();
+        queue.on_submitted_work_done(move || completed.store(true, Ordering::Release));
         let ready = unsafe { SyncFile::export(&api, allocation.signal) }?;
         allocation.info.revision = revision;
         let info = allocation.info;
@@ -634,11 +717,8 @@ impl ExportPool {
 }
 
 fn reclaim(inner: &mut Inner) -> Result<usize> {
-    // A sync_file signal permits storage reuse, but the semaphore object itself
-    // stays retained until WGPU observes the entire native submission complete.
-    inner
-        .retired
-        .retain(|consumer| !consumer.completed.load(Ordering::Acquire));
+    // Fence readiness permits storage reuse, independently of local semaphore
+    // retirement. Queue callbacks own those raw objects without retaining a pool.
     let mut count = 0;
     for slot in &mut inner.slots {
         let signalled = match &slot.state {
@@ -648,25 +728,12 @@ fn reclaim(inner: &mut Inner) -> Result<usize> {
         match signalled {
             Ok(false) => continue,
             Err(error) => {
-                if let State::Pending { consumer, .. } =
-                    std::mem::replace(&mut slot.state, State::Quarantined(None))
-                {
-                    slot.state = State::Quarantined(consumer);
-                }
+                slot.state = State::Quarantined;
                 return Err(error);
             }
             Ok(true) => {}
         }
-        if let State::Pending { fence, consumer } =
-            std::mem::replace(&mut slot.state, State::Quarantined(None))
-        {
-            if let Some(consumer) = consumer {
-                if consumer.completed.load(Ordering::Acquire) {
-                    drop(consumer);
-                } else {
-                    inner.retired.push(consumer);
-                }
-            }
+        if let State::Pending { fence } = std::mem::replace(&mut slot.state, State::Quarantined) {
             slot.source = None;
             slot.state = State::Available(Some(fence));
             inner.completed += 1;
@@ -747,12 +814,12 @@ impl ExportLease {
     /// consumer may access storage after the fence signals. The acquire fence must
     /// have gated all consumer work. This includes duplicated/transferred descriptors.
     pub unsafe fn release_after(mut self, fence: SyncFile) -> Result<()> {
-        self.finish(fence, None)
+        self.finish(fence)
     }
-    fn finish(&mut self, fence: SyncFile, consumer: Option<ConsumerResources>) -> Result<()> {
+    fn finish(&mut self, fence: SyncFile) -> Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let slot = &mut inner.slots[self.index];
-        slot.state = State::Pending { fence, consumer };
+        slot.state = State::Pending { fence };
         self.released = true;
         Ok(())
     }
@@ -762,7 +829,7 @@ impl Drop for ExportLease {
         if !self.released {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if matches!(inner.slots[self.index].state, State::Leased) {
-                inner.slots[self.index].state = State::Quarantined(None);
+                inner.slots[self.index].state = State::Quarantined;
             }
         }
     }
@@ -770,8 +837,8 @@ impl Drop for ExportLease {
 
 /// An external consumer import, independent of the producer's process and pool.
 /// Keep the texture intact and submit its final use before calling `release`.
-/// Dropping without a successful release can wait for device idle for up to
-/// five seconds. On poll failure the imported resources remain allocated.
+/// Dropping schedules native cleanup after the final submitted consumer work.
+/// Keep the application-owned queue alive until completion or explicit shutdown.
 pub struct ConsumerFrame {
     queue: wgpu::Queue,
     resources: Option<ConsumerResources>,
@@ -783,13 +850,16 @@ impl ConsumerFrame {
     /// # Safety
     /// The descriptor must come from a trusted producer on the same physical
     /// device. The producer must retain storage until release or abandonment.
-    /// Serialize host queue submissions during acquire/release. Do not destroy
-    /// the device, texture, or use texture clones after release.
+    /// Serialize host queue submissions during acquire/release. Retain the
+    /// application-owned queue until completion or explicit shutdown.
+    /// Do not destroy the device or texture. Never submit texture clones after
+    /// release or abandonment.
     pub unsafe fn acquire(
         descriptor: FrameDescriptor,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<Self> {
+        // Do not hold HAL guards while a submission can drive user callbacks.
         let hal = unsafe { device.as_hal::<Vulkan>() }
             .ok_or_else(|| Error::unsupported("missing Vulkan consumer"))?;
         if !hal
@@ -826,34 +896,60 @@ impl ConsumerFrame {
         };
         let resources = ConsumerResources {
             device: device.clone(),
-            raw,
             texture,
             wait,
             signal,
+            native: Some(NativeSemaphores { raw, wait, signal }),
+            uncertain: false,
             completed: Arc::new(AtomicBool::new(false)),
         };
         let api = ash::khr::external_semaphore_fd::Device::new(
             hal.shared_instance().raw_instance(),
-            &resources.raw,
+            hal.raw_device(),
         );
         unsafe { descriptor.acquire.import(&api, resources.wait) }?;
         drop(hal);
-        {
-            let queue_hal = unsafe { queue.as_hal::<Vulkan>() }
-                .ok_or_else(|| Error::unsupported("missing Vulkan consumer queue"))?;
-            queue_hal.add_wait_semaphore(
-                resources.wait,
-                None,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-            );
-        }
-        // From this point retain resources even if encoding or submission fails.
-        let imported = Self {
+        // Match import_fd's initial GENERAL state. Tracking the texture in the
+        // same submission keeps it alive through the separate raw barrier, even
+        // when the frame is abandoned before normal sampling/copy work.
+        let mut transition = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("retain acquired DMA-BUF"),
+        });
+        transition.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: &resources.texture,
+                selector: None,
+                state: wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_SRC,
+            }),
+        );
+        let ownership = vulkan::ownership_command(device, &resources.texture, true, false)?;
+        let commands = [transition.finish(), ownership];
+        let mut imported = Self {
             queue: queue.clone(),
             resources: Some(resources),
             info,
         };
-        unsafe { vulkan::ownership_external(device, queue, imported.texture(), true) }?;
+        let staged = StagedSemaphores {
+            queue,
+            wait: imported.resources.as_ref().unwrap().wait,
+            signal: vk::Semaphore::null(),
+        };
+        {
+            let queue_hal = unsafe { queue.as_hal::<Vulkan>() }
+                .ok_or_else(|| Error::unsupported("missing Vulkan consumer queue"))?;
+            queue_hal.add_wait_semaphore(staged.wait, None, vk::PipelineStageFlags::ALL_COMMANDS);
+        }
+        imported.resources.as_mut().unwrap().uncertain = true;
+        let submitted = queue.submit(commands);
+        drop(staged);
+        imported.resources.as_mut().unwrap().uncertain = false;
+        if submitted.is_none() {
+            return Err(Error::new(
+                ErrorKind::RecoveryRequired,
+                "consumer acquire did not start; abandon this device",
+            ));
+        }
         // The descriptor's duplicate DMA-BUF FD closes here; Vulkan owns its own import.
         Ok(imported)
     }
@@ -866,12 +962,12 @@ impl ConsumerFrame {
     /// Submits ownership release and exports a consumer sync_file. Storage stays
     /// unavailable until that fence signals and the pool reclaims it.
     pub fn release(mut self) -> Result<ReleasedFrame> {
-        let resources = self.resources.as_ref().ok_or("import already released")?;
+        let resources = self.resources.as_mut().ok_or("import already released")?;
         let hal = unsafe { resources.device.as_hal::<Vulkan>() }
             .ok_or_else(|| Error::unsupported("missing Vulkan consumer"))?;
         let api = ash::khr::external_semaphore_fd::Device::new(
             hal.shared_instance().raw_instance(),
-            &resources.raw,
+            hal.raw_device(),
         );
         drop(hal);
         // Normalize WGPU's tracked layout before the raw ownership release.
@@ -890,16 +986,31 @@ impl ConsumerFrame {
             }),
         );
         let ownership = vulkan::release_command(&resources.device, &resources.texture)?;
+        let commands = [transition.finish(), ownership];
+        let staged = StagedSemaphores {
+            queue: &self.queue,
+            wait: vk::Semaphore::null(),
+            signal: resources.signal,
+        };
         {
             let queue_hal = unsafe { self.queue.as_hal::<Vulkan>() }
                 .ok_or_else(|| Error::unsupported("missing Vulkan consumer queue"))?;
             queue_hal.add_signal_semaphore(resources.signal, None);
         }
-        self.queue.submit([transition.finish(), ownership]);
-        let completed = resources.completed.clone();
-        self.queue
-            .on_submitted_work_done(move || completed.store(true, Ordering::Release));
+        resources.uncertain = true;
+        let submitted = self.queue.submit(commands);
+        drop(staged);
+        resources.uncertain = false;
+        if submitted.is_none() {
+            return Err(Error::new(
+                ErrorKind::RecoveryRequired,
+                "consumer release did not start; abandon this device",
+            ));
+        }
         let fence = unsafe { SyncFile::export(&api, resources.signal) }?;
+        // Export must finish before the callback can destroy its semaphore,
+        // including when another thread services this device concurrently.
+        retire_consumer(&self.queue, resources);
         let resources = self.resources.take().ok_or("missing consumer resources")?;
         Ok(ReleasedFrame {
             fence,
@@ -909,14 +1020,16 @@ impl ConsumerFrame {
 }
 impl Drop for ConsumerFrame {
     fn drop(&mut self) {
-        retire_bounded(self.resources.take());
+        if let Some(mut resources) = self.resources.take() {
+            retire_consumer(&self.queue, &mut resources);
+        }
     }
 }
 
 /// Retains imported Vulkan objects until the release submission completes.
 /// Poll the consumer device to run callbacks; `reclaim` never waits.
-/// Keep this frame until `reclaim` returns `true`. Otherwise drop can wait for
-/// device idle, even if the release fence has already signalled.
+/// Dropping before completion is nonblocking: WGPU retains tracked textures and
+/// the queue callback retains only native semaphore handles.
 pub struct ReleasedFrame {
     fence: SyncFile,
     resources: Option<ConsumerResources>,
@@ -936,26 +1049,12 @@ impl ReleasedFrame {
         self.resources.is_none()
     }
 }
+
 impl Drop for ReleasedFrame {
     fn drop(&mut self) {
-        retire_bounded(self.resources.take());
-    }
-}
-
-fn retire_bounded(resources: Option<ConsumerResources>) {
-    if let Some(resources) = resources {
-        // A peer cannot impose an infinite CPU wait. On a stalled/lost device,
-        // retain native handles rather than destroying objects still in use.
-        if resources
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(5)),
-            })
-            .is_err()
-        {
-            std::mem::forget(resources);
-        }
+        // Release our import before closing the fence, as on explicit reclaim.
+        // Submitted work and the queue callback own their remaining lifetimes.
+        drop(self.resources.take());
     }
 }
 
@@ -972,23 +1071,22 @@ impl ImportedLease {
         self.imported.as_ref().expect("active import").texture()
     }
     pub fn release(mut self) -> Result<SyncFile> {
-        let mut released = self.imported.take().ok_or("missing import")?.release()?;
+        let released = self.imported.take().ok_or("missing import")?.release()?;
         let returned = released.fence.try_clone()?;
         self.lease
             .as_mut()
             .ok_or("missing storage lease")?
-            .finish(released.fence.try_clone()?, released.resources.take())?;
+            .finish(released.fence.try_clone()?)?;
         Ok(returned)
     }
 }
 impl Drop for ImportedLease {
     fn drop(&mut self) {
-        if let (Some(lease), Some(mut imported)) = (&mut self.lease, self.imported.take()) {
-            let mut inner = lease
-                .inner
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            inner.slots[lease.index].state = State::Quarantined(imported.resources.take());
-        }
+        // Dropping the consumer schedules local retirement. The storage lease
+        // separately quarantines the slot; an absent release cannot enable reuse.
+        self.imported.take();
     }
 }
+
+#[cfg(test)]
+mod tests;

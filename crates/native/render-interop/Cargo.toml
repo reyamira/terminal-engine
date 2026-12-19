@@ -16,3 +16,6 @@ wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulka
 ash = "0.38"
 libc = "0.2"
 rustix = { version = "1.1.6", features = ["net", "fs", "event", "process"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+pollster = "1"

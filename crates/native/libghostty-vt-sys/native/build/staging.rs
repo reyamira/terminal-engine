@@ -27,6 +27,7 @@ pub(super) fn install_bridge(stage: &Path) {
         "device.zig",
         "context.zig",
         "render.zig",
+        "preedit.zig",
         "presentation.zig",
         "dmabuf.zig",
     ] {

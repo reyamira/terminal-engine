@@ -91,6 +91,22 @@ Cargo unifies features across dependents.
 Select features at the application boundary and verify the combinations your application uses.
 A dependency can enable `shared-io` even if another dependency disables default features.
 
+### Evolving settings without breaking Rust callers
+
+Start with defaults or constructors, then set the fields you need. `#[non_exhaustive]` permits future fields on
+`SessionOptions`, `SchedulerConfig`, `RenderOptions`, `HostConfig` and `DriverConfig`.
+It does not extend to nested types automatically.
+
+Existing literals for `TerminalPolicy`, `ClipboardPolicy`, `ImagePolicy`, `ResourcePolicy`,
+`SessionResourceLimits`, `GpuFontOptions` and `GpuAppearance` remain valid.
+Adding a field, even with a default, or adding `#[non_exhaustive]` would invalidate some callers.
+Keep these layouts source-compatible. Put new independent controls on an extensible owner or a separate opt-in method.
+Do not add a duplicate setting for an existing control.
+
+For an existing session, change only the required resource limits. Starting from fresh defaults can remove unrelated limits.
+For image access, use `ImagePolicy::default()` and enable only the required permissions.
+Rust construction rules do not relax serialized policy validation or negotiate remote capabilities.
+
 ## Remote and local protocols
 
 | Boundary | Compatibility rule |
