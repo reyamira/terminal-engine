@@ -5940,7 +5940,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "accesskit",
  "asciicast-rs",
@@ -5980,7 +5980,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-bindings"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -5993,7 +5993,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-glyphon"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "cosmic-text",
  "etagere",
@@ -6004,7 +6004,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-operations"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "clap",
  "nix",
@@ -6023,7 +6023,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-remote"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "bao-tree 0.17.0",
  "base64 0.23.1",
@@ -6058,7 +6058,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-render-interop"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "ash",
  "libc",
@@ -6069,7 +6069,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "bitflags 2.13.2",
  "int-enum",
@@ -6082,7 +6082,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt-sys"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "bindgen",
  "heck",

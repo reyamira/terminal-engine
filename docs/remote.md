@@ -97,8 +97,8 @@ The following registry pins cover the RC.2 observation API. For newer features s
 
 ```toml
 [dependencies]
-terminal-engine = "=1.0.0-rc.3"
-terminal-engine-remote = "=1.0.0-rc.3"
+terminal-engine = "=1.0.0-rc.4"
+terminal-engine-remote = "=1.0.0-rc.4"
 ```
 
 Direct PTY connections need no optional remote features.

@@ -160,7 +160,10 @@ fn waiting_session() -> Session {
 #[test]
 fn typed_admission_rejects_entire_paste_and_preserves_reviewed_state() {
     let mut session = waiting_session();
-    session.feed(b"\x1b[?2004h").unwrap();
+    session
+        .terminal
+        .set_mode(libghostty_vt::mode::Mode::BRACKETED_PASTE, true)
+        .unwrap();
     session.set_preedit("composition").unwrap();
     let mut bytes = b"a\nb".to_vec();
     assert_eq!(
