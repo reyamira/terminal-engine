@@ -25,7 +25,7 @@ The packaging command checks the binaries' glibc requirements and collects licen
 
 For a release, prepare the workspace version first. Add `--release-version VERSION` to the artifact command.
 This checks the browser package versions before building. Packaging does not publish to npm or GitHub Releases.
-Before publishing, confirm that the npm account controls the `@terminal-engine` scope.
+Before publishing `@reyamira/terminal-engine`, confirm that the npm account has publish access to the `@reyamira` scope.
 
 ## Source bundles and offline consumers
 

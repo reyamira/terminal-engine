@@ -68,6 +68,6 @@ jobs:
           name: browser-gnu-linux-${{ runner.arch }}
           if-no-files-found: error
           path: |
-            target/packages/terminal-engine-browser-*.tgz
+            target/packages/reyamira-terminal-engine-*.tgz
             target/packages/terminal-engine-browser-host-*.tar.gz
             target/packages/terminal-engine-browser-host-*-SHA256SUMS

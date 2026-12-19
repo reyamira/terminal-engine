@@ -23,7 +23,7 @@ REQUIRED = {
 
 def validate(version=None):
     package = json.loads((BROWSER / "package.json").read_text())
-    if (package["name"] != "@terminal-engine/browser" or package.get("private", False)
+    if (package["name"] != "@reyamira/terminal-engine" or package.get("private", False)
             or package.get("publishConfig", {}).get("access") != "public"
             or package.get("license") != "MIT OR Apache-2.0" or package.get("type") != "module"):
         raise ValueError("Browser SDK must be a public, dual-licensed npm ES module")

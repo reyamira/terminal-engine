@@ -72,14 +72,16 @@ Empty relay lists require a reachable direct route. For self-hosted relays, conf
 
 ### Embed the browser client
 
-Install the SDK tarball from the release with `npm install ./terminal-engine-browser-VERSION.tgz`.
-Replace `VERSION` with the version in the filename. The application does not need Rust, Zig or the engine checkout.
+Install the browser SDK with `npm install @reyamira/terminal-engine`.
+For offline installation, use `npm install ./reyamira-terminal-engine-VERSION.tgz` with the downloaded version.
+The original GitHub 1.2.0 tarball uses the earlier package name. Use the npm package for the imports below.
+The application does not need Rust, Zig or the engine checkout.
 To build the same package locally, run `npm pack --pack-destination /tmp` from `crates/wasm`.
 Use an ES module bundler that copies `new URL(..., import.meta.url)` assets. Serve WASM as `application/wasm`.
 
 ```js
-import { mountTerminal } from '@terminal-engine/browser';
-import '@terminal-engine/browser/view.css';
+import { mountTerminal } from '@reyamira/terminal-engine';
+import '@reyamira/terminal-engine/view.css';
 
 const terminal = await mountTerminal(document.querySelector('#pane'), {
   onState(state) {

@@ -1,5 +1,5 @@
 {
-  "name": "@terminal-engine/browser",
+  "name": "@reyamira/terminal-engine",
   "version": "1.2.0",
   "description": "Browser terminal SDK with bounded replay, live PTY sessions, and Ghostty rendering",
   "license": "MIT OR Apache-2.0",
