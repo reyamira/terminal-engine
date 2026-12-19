@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::FutureExt;
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr, endpoint::Connection};
 use serde::Serialize;
 use tokio::sync::{Mutex, watch};
@@ -200,10 +201,14 @@ impl Client {
 #[cfg(all(test, feature = "device"))]
 mod device_tests;
 
-async fn deadline<T>(work: impl Future<Output = Result<T>>, duration: Duration) -> Result<T> {
-    tokio::time::timeout(duration, work)
-        .await
-        .map_err(|_| Error::Disconnected("remote request deadline exceeded".into()))?
+fn deadline<T>(
+    work: impl Future<Output = Result<T>>,
+    duration: Duration,
+) -> impl Future<Output = Result<T>> {
+    // Keep one copy of the child future instead of an async argument plus its timeout.
+    tokio::time::timeout(duration, work).map(|result| {
+        result.map_err(|_| Error::Disconnected("remote request deadline exceeded".into()))?
+    })
 }
 
 fn disconnected() -> Error {

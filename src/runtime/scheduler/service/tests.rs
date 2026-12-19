@@ -265,6 +265,21 @@ fn byte_limited_backlog_makes_round_robin_progress_until_drained() {
 #[cfg(feature = "pty")]
 #[test]
 fn contended_bulk_yields_to_interactive_output_between_buffers() {
+    fn wait_for_eof(session: &mut Session) {
+        // Service must consume every byte; only the independent PTY EOF may lag.
+        assert_eq!(session.pending_output_bytes(), 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        session.set_waker(Arc::new(move || {
+            let _ = sender.send(());
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.output_drained() {
+            receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("PTY EOF notification");
+        }
+    }
+
     let mut first = finished_session(&"x".repeat(32_000));
     let mut second = finished_session(&"y".repeat(32_000));
     let mut probe = finished_session("probe");
@@ -273,15 +288,19 @@ fn contended_bulk_yields_to_interactive_output_between_buffers() {
     let updates = service.service([&mut first, &mut second, &mut probe]);
     assert!(updates[0].bytes_consumed > 0);
     assert_eq!(updates[1].bytes_consumed, 0);
+    wait_for_eof(&mut probe);
     assert!(probe.output_drained());
     let mut probe = finished_session("another probe");
     let updates = service.service([&mut first, &mut second, &mut probe]);
     assert_eq!(updates[0].bytes_consumed, 0);
     assert!(updates[1].bytes_consumed > 0);
+    wait_for_eof(&mut probe);
     assert!(probe.output_drained());
     while first.pending_output_bytes() != 0 || second.pending_output_bytes() != 0 {
         service.service([&mut first, &mut second]);
     }
+    wait_for_eof(&mut first);
+    wait_for_eof(&mut second);
     assert!(first.output_drained() && second.output_drained());
 }
 
