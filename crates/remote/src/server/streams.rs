@@ -12,13 +12,14 @@ impl ConnectionState<'_> {
         .map_err(|_| Error::Busy)??;
         let commands = self.commands(wire);
         tokio::pin!(commands);
+        let delivery = crate::images::Delivery::new(conn);
         let mut background = FuturesUnordered::new();
         loop {
             tokio::select! {
                 result=&mut commands=>return result,
                 Some(_)=background.next(), if !background.is_empty()=>{},
                 stream=network::accept_stream(conn), if background.len()<self.service.config.auxiliary_streams+2=>{
-                    background.push(self.auxiliary(stream?));
+                    background.push(self.auxiliary(stream?, &delivery));
                 }
             }
         }
@@ -56,7 +57,11 @@ impl ConnectionState<'_> {
         }
     }
 
-    async fn auxiliary(&self, mut wire: network::Wire) -> Result<()> {
+    async fn auxiliary(
+        &self,
+        mut wire: network::Wire,
+        delivery: &crate::images::Delivery<'_>,
+    ) -> Result<()> {
         let opening = timeout(
             self.service.config.handshake_timeout,
             network::receive::<crate::images::Opening>(&mut wire),
@@ -65,7 +70,7 @@ impl ConnectionState<'_> {
         .map_err(|_| Error::Busy)??;
         let request = match opening {
             crate::images::Opening::Images { session_images } => {
-                return self.images(wire, session_images).await;
+                return self.images(wire, session_images, delivery).await;
             }
             #[cfg(feature = "blobs")]
             crate::images::Opening::Blobs { artifact_blobs } => {
@@ -107,7 +112,12 @@ impl ConnectionState<'_> {
         .await
     }
 
-    async fn images(&self, mut wire: network::Wire, plan: crate::images::Plan) -> Result<()> {
+    async fn images(
+        &self,
+        mut wire: network::Wire,
+        plan: crate::images::Plan,
+        delivery: &crate::images::Delivery<'_>,
+    ) -> Result<()> {
         let _attachment = self.attachment.read().await;
         let _permit = match self.image_requests.try_acquire() {
             Ok(permit) => permit,
@@ -171,7 +181,7 @@ impl ConnectionState<'_> {
         .await?;
         timeout(
             self.service.config.reply_timeout,
-            crate::images::send(&mut wire, &batch, &plan.known),
+            crate::images::send(&mut wire, batch, plan.known, delivery),
         )
         .await
         .map_err(|_| Error::Busy)?

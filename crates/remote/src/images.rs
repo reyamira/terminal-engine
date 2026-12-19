@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
+mod delivery;
+pub(crate) use delivery::Delivery;
 mod patches;
 mod wire;
 pub(crate) use wire::{receive_batch, send};
@@ -68,16 +70,101 @@ pub(crate) struct Record {
     pub transfers: Vec<Transfer>,
 }
 
+/// Content whose hash was checked before it entered the local resource graph.
+/// Keep the bytes private so clones cannot invalidate that check.
+#[derive(Clone, Debug)]
+pub(crate) struct Resource {
+    id: Id,
+    bytes: Arc<[u8]>,
+}
+
+impl Resource {
+    pub fn new(bytes: Arc<[u8]>) -> Self {
+        Self {
+            id: *blake3::hash(&bytes).as_bytes(),
+            bytes,
+        }
+    }
+
+    pub fn verify(id: Id, bytes: Arc<[u8]>) -> Result<Self> {
+        let resource = Self::new(bytes);
+        if resource.id != id {
+            return Err(invalid("image content hash mismatch"));
+        }
+        Ok(resource)
+    }
+
+    pub fn intern(bytes: Vec<u8>, lookup: impl FnOnce(&Id) -> Option<Self>) -> Self {
+        let id = *blake3::hash(&bytes).as_bytes();
+        lookup(&id)
+            .filter(|resource| resource.id == id)
+            .unwrap_or_else(|| Self {
+                id,
+                bytes: Arc::from(bytes),
+            })
+    }
+
+    pub fn id(&self) -> Id {
+        self.id
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl AsRef<[u8]> for Resource {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for Resource {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Batch {
     pub records: Vec<Record>,
-    pub blobs: BTreeMap<Id, Arc<[u8]>>,
-    pub bases: BTreeMap<Id, Arc<[u8]>>,
+    pub blobs: BTreeMap<Id, Resource>,
+    pub bases: BTreeMap<Id, Resource>,
+    pub base_order: Vec<Id>,
+}
+
+impl Batch {
+    pub fn candidates<'a>(
+        &'a self,
+        known: &'a BTreeSet<Id>,
+    ) -> impl Iterator<Item = (&'a Id, &'a [u8])> {
+        // Explicit cache/journal recency wins. Record order also gives manually
+        // assembled batches a meaningful order before the unordered fallback.
+        self.base_order
+            .iter()
+            .chain(
+                self.records
+                    .iter()
+                    .rev()
+                    .flat_map(|record| record.transfers.iter().rev().map(|transfer| &transfer.id)),
+            )
+            .chain(self.bases.keys().rev())
+            .chain(self.blobs.keys().rev())
+            .filter(|id| known.contains(*id))
+            .filter_map(|id| {
+                self.bases
+                    .get(id)
+                    .or_else(|| self.blobs.get(id))
+                    .map(|resource| (id, resource.as_slice()))
+            })
+    }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Cache {
-    blobs: BTreeMap<Id, Arc<[u8]>>,
+    blobs: BTreeMap<Id, Resource>,
     oldest: VecDeque<Id>,
     bytes: usize,
 }
@@ -93,24 +180,31 @@ impl Cache {
     }
 
     pub fn complete(&self, batch: &mut Batch, known: &BTreeSet<Id>) -> Result<()> {
-        for id in references(&batch.records)? {
+        for id in validate_batch(batch)? {
             if let std::collections::btree_map::Entry::Vacant(entry) = batch.blobs.entry(id) {
                 let blob = self
                     .blobs
                     .get(&id)
                     .ok_or_else(|| invalid("missing image content"))?;
-                entry.insert(Arc::clone(blob));
+                entry.insert(blob.clone());
             }
         }
         batch.bases = known
             .iter()
-            .filter_map(|id| self.blobs.get(id).map(|blob| (*id, Arc::clone(blob))))
+            .filter_map(|id| self.blobs.get(id).map(|blob| (*id, blob.clone())))
+            .collect();
+        batch.base_order = self
+            .oldest
+            .iter()
+            .rev()
+            .filter(|id| known.contains(*id))
+            .copied()
             .collect();
         Ok(())
     }
 
     pub fn insert_batch(&mut self, batch: &Batch) -> Result<Vec<Record>> {
-        let required = validate_batch(batch)?;
+        let mut required = validate_batch(batch)?;
         let mut bytes = 0;
         for id in &required {
             let blob = batch
@@ -152,10 +246,23 @@ impl Cache {
         for (id, blob) in &batch.blobs {
             if !self.blobs.contains_key(id) {
                 self.bytes += blob.len();
-                self.blobs.insert(*id, Arc::clone(blob));
-                self.oldest.push_back(*id);
+                self.blobs.insert(*id, blob.clone());
             }
         }
+        // A repeated reference is recent even when the peer sends no bytes.
+        self.oldest.retain(|id| !required.contains(id));
+        let mut recent = Vec::with_capacity(required.len());
+        for transfer in batch
+            .records
+            .iter()
+            .rev()
+            .flat_map(|record| record.transfers.iter().rev())
+        {
+            if required.remove(&transfer.id) {
+                recent.push(transfer.id);
+            }
+        }
+        self.oldest.extend(recent.into_iter().rev());
         Ok(batch.records.clone())
     }
 }
@@ -188,7 +295,7 @@ fn validate_batch(batch: &Batch) -> Result<BTreeSet<Id>> {
         base_bytes = base_bytes
             .checked_add(blob.len())
             .ok_or_else(|| invalid("image bases exceed the size limit"))?;
-        if base_bytes > MAX_BYTES || blake3::hash(blob).as_bytes() != id {
+        if base_bytes > MAX_BYTES || blob.id != *id {
             return Err(invalid("invalid image patch base"));
         }
     }
@@ -201,7 +308,7 @@ fn validate_batch(batch: &Batch) -> Result<BTreeSet<Id>> {
         if bytes > MAX_BYTES {
             return Err(invalid("image batch exceeds the decoded size limit"));
         }
-        if blake3::hash(blob).as_bytes() != id {
+        if blob.id != *id {
             return Err(invalid("image content hash mismatch"));
         }
     }

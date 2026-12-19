@@ -94,12 +94,13 @@ fn encode(value: impl Serialize) -> Result<Vec<u8>> {
 impl Runtime {
     pub(super) async fn images(
         &self,
-        peer: EndpointId,
+        conn: &Connection,
         host: EndpointId,
         session: SessionId,
         plan: crate::images::Plan,
         wire: &mut crate::network::Wire,
     ) -> Result<()> {
+        let peer = conn.remote_id();
         let routes = self.routes.read().await;
         let (grant, end) = if peer == self.owner {
             (
@@ -134,7 +135,7 @@ impl Runtime {
                     return Err(Error::Denied);
                 }
                 crate::server::reply(wire, Ok(crate::Response::Ok), true, true, std::time::Duration::from_secs(15)).await?;
-                crate::images::send(wire, &batch, &known).await
+                crate::images::send(wire, batch, known, &crate::images::Delivery::new(conn)).await
             } => result,
         }
     }

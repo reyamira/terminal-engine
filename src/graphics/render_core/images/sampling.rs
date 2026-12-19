@@ -61,6 +61,29 @@ impl<'a> Sampler<'a> {
         Axis::new(position, source, extent, destination, self.height)
     }
 
+    pub(super) fn texel_row(&self, x: i64, y: usize, target: &mut [u8]) {
+        let count = target.len() / 4;
+        if x >= 0 && (x as usize).saturating_add(count) <= self.width {
+            let offset = (y * self.width + x as usize) * self.channels;
+            let source = &self.pixels[offset..offset + count * self.channels];
+            if self.channels == 3 {
+                for (source, target) in source.chunks_exact(3).zip(target.chunks_exact_mut(4)) {
+                    target[..3].copy_from_slice(source);
+                    target[3] = 255;
+                }
+                return;
+            }
+            if source.chunks_exact(4).all(|pixel| pixel[3] == 255) {
+                target.copy_from_slice(source);
+                return;
+            }
+        }
+        for (position, target) in target.chunks_exact_mut(4).enumerate() {
+            let sx = (x + position as i64).clamp(0, self.width as i64 - 1);
+            self.texel_over(sx as usize, y, target);
+        }
+    }
+
     pub(super) fn texel_over(&self, x: usize, y: usize, target: &mut [u8]) {
         let offset = (y * self.width + x) * self.channels;
         let alpha = if self.channels == 4 {
@@ -89,6 +112,7 @@ impl<'a> Sampler<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn over(&self, x: Axis, y: Axis, target: &mut [u8]) {
         let offsets = [
             (y.first * self.width + x.first) * self.channels,
@@ -132,6 +156,116 @@ impl<'a> Sampler<'a> {
         target[3] = (255.0 * alpha + f32::from(target[3]) * (1.0 - alpha))
             .round()
             .clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Horizontal filtering is independent of the destination row. Retain the two
+/// sampled rows while upscaling, without decoding a full source image.
+pub(super) struct Rows {
+    columns: Vec<Column>,
+    top: Option<usize>,
+    bottom: Option<usize>,
+}
+
+struct Column {
+    axis: Axis,
+    top: [f32; 4],
+    bottom: [f32; 4],
+}
+
+impl Rows {
+    pub(super) fn new(
+        sampler: &Sampler<'_>,
+        start: i64,
+        count: usize,
+        source: u32,
+        extent: u32,
+        destination: u32,
+    ) -> Self {
+        Self {
+            columns: (0..count)
+                .map(|x| Column {
+                    axis: sampler.x(start + x as i64, source, extent, destination),
+                    top: [0.0; 4],
+                    bottom: [0.0; 4],
+                })
+                .collect(),
+            top: None,
+            bottom: None,
+        }
+    }
+
+    pub(super) fn over(&mut self, sampler: &Sampler<'_>, y: Axis, target: &mut [u8]) {
+        if self.top != Some(y.first) && self.bottom == Some(y.first) {
+            for column in &mut self.columns {
+                std::mem::swap(&mut column.top, &mut column.bottom);
+            }
+            std::mem::swap(&mut self.top, &mut self.bottom);
+        }
+        let load_top = self.top != Some(y.first);
+        let load_bottom = y.first != y.second && self.bottom != Some(y.second);
+        for (column, target) in self.columns.iter_mut().zip(target.chunks_exact_mut(4)) {
+            let horizontal = |row: usize| {
+                let first = (row * sampler.width + column.axis.first) * sampler.channels;
+                let second = (row * sampler.width + column.axis.second) * sampler.channels;
+                std::array::from_fn(|channel| {
+                    if channel == 3 && sampler.channels == 3 {
+                        return 255.0;
+                    }
+                    let decode = |offset| {
+                        let value = sampler.pixels[offset + channel];
+                        if channel == 3 {
+                            f32::from(value)
+                        } else {
+                            fast_srgb8::srgb8_to_f32(value)
+                        }
+                    };
+                    let a = decode(first);
+                    a + (decode(second) - a) * column.axis.weight
+                })
+            };
+            if load_top {
+                column.top = horizontal(y.first);
+            }
+            if load_bottom {
+                column.bottom = horizontal(y.second);
+            }
+            let bottom = if y.first == y.second {
+                column.top
+            } else {
+                column.bottom
+            };
+            let sample: [f32; 4] = std::array::from_fn(|channel| {
+                column.top[channel] + (bottom[channel] - column.top[channel]) * y.weight
+            });
+            let alpha = sample[3] / 255.0;
+            if alpha == 0.0 {
+                continue;
+            }
+            if sampler.code_target && target[3] != 255 {
+                blend_linear_code([sample[0], sample[1], sample[2]], alpha, target);
+                continue;
+            }
+            if alpha == 1.0 {
+                for channel in 0..3 {
+                    target[channel] = fast_srgb8::f32_to_srgb8(sample[channel]);
+                }
+                target[3] = 255;
+                continue;
+            }
+            for channel in 0..3 {
+                let destination = fast_srgb8::srgb8_to_f32(target[channel]);
+                target[channel] =
+                    fast_srgb8::f32_to_srgb8(sample[channel] * alpha + destination * (1.0 - alpha));
+            }
+            target[3] = (255.0 * alpha + f32::from(target[3]) * (1.0 - alpha))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        self.top = Some(y.first);
+        if y.first != y.second {
+            self.bottom = Some(y.second);
+        }
     }
 }
 

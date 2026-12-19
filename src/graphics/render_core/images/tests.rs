@@ -474,3 +474,86 @@ fn linear_filter_interpolates_straight_alpha_before_premultiplying() {
     sampler.over(x, y, &mut opaque);
     assert_eq!(opaque, [138, 26, 143, 255]);
 }
+
+#[test]
+fn pixel_matched_rows_equal_texel_sampling() {
+    for channels in [3, 4] {
+        for opaque in [false, true] {
+            let mut pixels: Vec<u8> = (0..257 * 3 * channels)
+                .map(|n| ((n * 73 + n / 7 * 29) % 256) as u8)
+                .collect();
+            if opaque && channels == 4 {
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
+            }
+            for code_target in [false, true] {
+                let sampler =
+                    sampling::Sampler::new(&pixels, 257, 3, channels).with_code_target(code_target);
+                for (start, count) in [(-3, 263), (0, 257), (7, 239), (254, 9)] {
+                    for alpha in [0, 127, 255] {
+                        let mut actual = [17, 43, 61, alpha].repeat(count);
+                        let mut expected = actual.clone();
+                        sampler.texel_row(start, 2, &mut actual);
+                        for (x, target) in expected.chunks_exact_mut(4).enumerate() {
+                            sampler.texel_over(
+                                (start + x as i64).clamp(0, 256) as usize,
+                                2,
+                                target,
+                            );
+                        }
+                        assert_eq!(
+                            actual, expected,
+                            "{channels} {opaque} {code_target} {start}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_scaled_rows_equal_bilinear_sampling() {
+    for (channels, opaque) in [(3, false), (4, false), (4, true)] {
+        let mut pixels: Vec<u8> = (0..13 * 7 * channels)
+            .map(|n| ((n * 73 + n / 7 * 29) % 256) as u8)
+            .collect();
+        if opaque {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
+        for code_target in [false, true] {
+            let sampler =
+                sampling::Sampler::new(&pixels, 13, 7, channels).with_code_target(code_target);
+            // Upscale, downscale, one-axis scaling, and cropped/clamped neighbors.
+            for (width, height, sx, sy, sw, sh) in [
+                (31, 19, 0, 0, 13, 7),
+                (5, 3, 0, 0, 13, 7),
+                (13, 19, 0, 0, 13, 7),
+                (31, 7, 0, 0, 13, 7),
+                (23, 17, 3, 2, 5, 3),
+                (23, 17, 11, 5, 5, 3),
+            ] {
+                for alpha in [0, 127, 255] {
+                    let mut rows = sampling::Rows::new(&sampler, -2, width, sx, sw, width as u32);
+                    for y in -2..height + 2 {
+                        let axis_y = sampler.y(y, sy, sh, height as u32);
+                        let mut actual = [17, 43, 61, alpha].repeat(width);
+                        let mut expected = actual.clone();
+                        rows.over(&sampler, axis_y, &mut actual);
+                        for (x, target) in expected.chunks_exact_mut(4).enumerate() {
+                            let axis_x = sampler.x(x as i64 - 2, sx, sw, width as u32);
+                            sampler.over(axis_x, axis_y, target);
+                        }
+                        assert_eq!(
+                            actual, expected,
+                            "{channels} {code_target} {width}x{height} crop={sx},{sy} row={y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

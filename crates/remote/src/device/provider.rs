@@ -199,6 +199,7 @@ async fn serve(
     config: crate::ServerConfig,
 ) {
     let stop = CancellationToken::new();
+    let delivery = crate::images::Delivery::new(&conn);
     let mut streams = FuturesUnordered::new();
     loop {
         tokio::select! {
@@ -213,10 +214,8 @@ async fn serve(
                     &host,
                     &sessions,
                     &stop,
-                    conn.remote_id(),
-                    super::rpc::engine_errors(&conn),
-                    super::rpc::remote_errors(&conn),
-                    super::rpc::provider_images(&conn),
+                    &conn,
+                    &delivery,
                     config,
                 ));
             }
@@ -232,12 +231,14 @@ async fn handle(
     host: &Host,
     sessions: &[SessionId],
     stop: &CancellationToken,
-    device: EndpointId,
-    engine_errors: bool,
-    remote_errors: bool,
-    session_images: bool,
+    conn: &Connection,
+    delivery: &crate::images::Delivery<'_>,
     config: crate::ServerConfig,
 ) -> Result<()> {
+    let device = conn.remote_id();
+    let engine_errors = super::rpc::engine_errors(conn);
+    let remote_errors = super::rpc::remote_errors(conn);
+    let session_images = super::rpc::provider_images(conn);
     let opening = timeout(
         config.handshake_timeout,
         network::receive::<Open>(&mut wire),
@@ -281,7 +282,7 @@ async fn handle(
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => Ok(()),
-                result = timeout(config.reply_timeout, crate::images::send(&mut wire, &batch, &known)) => {
+                result = timeout(config.reply_timeout, crate::images::send(&mut wire, batch, known, delivery)) => {
                     result.map_err(|_| Error::Busy)?
                 }
             }

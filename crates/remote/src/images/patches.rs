@@ -37,11 +37,11 @@ fn image(raw: &[u8]) -> Option<Image<'_>> {
 
 pub(super) fn candidate<'a>(
     raw: &[u8],
-    bases: impl Iterator<Item = (&'a Id, &'a [u8])>,
+    newest_first: impl Iterator<Item = (&'a Id, &'a [u8])>,
 ) -> Option<(Id, &'a [u8])> {
     let target = image(raw)?;
     let mut fallback = None;
-    for (id, bytes) in bases {
+    for (id, bytes) in newest_first {
         let Some(base) = image(bytes) else { continue };
         if base.shape() != target.shape() {
             continue;

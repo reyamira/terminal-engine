@@ -1,8 +1,10 @@
-use std::{borrow::Cow, collections::BTreeSet, io::Write, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc, time::Instant};
 
-use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+use flate2::{Decompress, FlushDecompress, Status};
 
-use super::{Batch, Id, MAX_BYTES, MAX_RECORDS, MAX_TRANSFERS, Record, Transfer, invalid};
+use super::{
+    Batch, Delivery, Id, MAX_BYTES, MAX_RECORDS, MAX_TRANSFERS, Record, Resource, Transfer, invalid,
+};
 use crate::{
     Result,
     network::{self, Wire},
@@ -31,38 +33,42 @@ struct Encoded<'a> {
     bytes: Cow<'a, [u8]>,
 }
 
-pub(crate) async fn send(wire: &mut Wire, batch: &Batch, known: &BTreeSet<Id>) -> Result<()> {
-    let owned = batch.clone();
-    let known = known.clone();
-    let blobs = tokio::task::spawn_blocking(move || -> Result<_> {
-        prepare(&owned, &known)?
+pub(crate) async fn send(
+    wire: &mut Wire,
+    batch: Batch,
+    known: BTreeSet<Id>,
+    delivery: &Delivery<'_>,
+) -> Result<()> {
+    let bandwidth = delivery.bandwidth(&known);
+    let (manifest, blobs) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let prepared = prepare_for(&batch, &known, bandwidth)?;
+        let manifest = encode_manifest(&batch.records, &prepared);
+        let blobs = prepared
             .into_iter()
             .map(|blob| {
+                let id = blob.description.id;
                 let bytes = match blob.bytes {
                     Cow::Owned(bytes) => bytes::Bytes::from(bytes),
-                    Cow::Borrowed(_) => {
-                        bytes::Bytes::from_owner(owned.blobs[&blob.description.id].clone())
-                    }
+                    Cow::Borrowed(_) => bytes::Bytes::from_owner(batch.blobs[&id].clone()),
                 };
-                Ok((blob.description, bytes))
+                (id, bytes)
             })
-            .collect::<Result<Vec<_>>>()
+            .collect::<Vec<_>>();
+        Ok((manifest, blobs))
     })
     .await
     .map_err(|error| invalid(&format!("image encoder stopped: {error}")))??;
-    let descriptions: Vec<_> = blobs
-        .iter()
-        .map(|(description, bytes)| Encoded {
-            description: description.clone(),
-            bytes: Cow::Borrowed(bytes),
-        })
-        .collect();
-    let manifest = encode_manifest(&batch.records, &descriptions);
     network::send_bytes(wire, &manifest).await?;
-    for (_, bytes) in blobs {
+    let started = Instant::now();
+    let mut sent = 0;
+    for (_, bytes) in &blobs {
+        sent += bytes.len();
         for chunk in bytes.chunks(CHUNK) {
             network::send_bytes(wire, chunk).await?;
         }
+    }
+    if let Some((last, _)) = blobs.last() {
+        delivery.record(*last, sent, started);
     }
     Ok(())
 }
@@ -73,7 +79,11 @@ pub(crate) async fn receive_batch(wire: &mut Wire, cache: &super::Cache) -> Resu
         records: manifest.records,
         ..Batch::default()
     };
-    let cache = Arc::new(cache.clone());
+    let bases = manifest
+        .blobs
+        .iter()
+        .any(|blob| blob.patch != 0)
+        .then(|| Arc::new(cache.clone()));
     for blob in manifest.blobs {
         let mut encoded = Vec::with_capacity(blob.encoded);
         while encoded.len() < blob.encoded {
@@ -85,16 +95,21 @@ pub(crate) async fn receive_batch(wire: &mut Wire, cache: &super::Cache) -> Resu
             encoded.extend_from_slice(&chunk);
         }
         let id = blob.id;
-        let cache = Arc::clone(&cache);
-        let bytes = tokio::task::spawn_blocking(move || decode_blob(&blob, encoded, Some(&cache)))
-            .await
-            .map_err(|error| invalid(&format!("image decoder stopped: {error}")))??;
-        batch.blobs.insert(id, Arc::from(bytes));
+        let bases = bases.clone();
+        let bytes =
+            tokio::task::spawn_blocking(move || decode_blob(&blob, encoded, bases.as_deref()))
+                .await
+                .map_err(|error| invalid(&format!("image decoder stopped: {error}")))??;
+        batch.blobs.insert(id, bytes);
     }
     Ok(batch)
 }
 
-fn prepare<'a>(batch: &'a Batch, known: &BTreeSet<Id>) -> Result<Vec<Encoded<'a>>> {
+fn prepare_for<'a>(
+    batch: &'a Batch,
+    known: &BTreeSet<Id>,
+    bandwidth: Option<u64>,
+) -> Result<Vec<Encoded<'a>>> {
     let required = super::validate_batch(batch)?;
     if known.len() > MAX_TRANSFERS {
         return Err(invalid("too many known image hashes"));
@@ -108,19 +123,14 @@ fn prepare<'a>(batch: &'a Batch, known: &BTreeSet<Id>) -> Result<Vec<Encoded<'a>
             .blobs
             .get(&id)
             .ok_or_else(|| invalid("missing image content"))?;
-        let bases = batch
-            .bases
-            .iter()
-            .chain(batch.blobs.iter())
-            .filter(|(base, _)| known.contains(*base))
-            .map(|(id, bytes)| (id, bytes.as_ref()));
+        let bases = batch.candidates(known);
         if let Some((base_id, base)) = super::patches::candidate(raw, bases)
             && let Some((patch, bytes)) = super::patches::encode(raw, base_id, base)
         {
             // Small edits already save at least 75% of the raw bytes. Avoid
             // compressing the whole frame just to compete with that patch.
             let small_edit = bytes.len() <= raw.len() / 4;
-            let candidate = encode_blob(id, &bytes)?;
+            let candidate = encode_blob(id, &bytes, bandwidth)?;
             let mut description = candidate.description;
             description.raw = raw.len();
             description.patch = patch;
@@ -129,7 +139,7 @@ fn prepare<'a>(batch: &'a Batch, known: &BTreeSet<Id>) -> Result<Vec<Encoded<'a>
                 Cow::Borrowed(_) => bytes,
             };
             if !small_edit {
-                let whole = encode_blob(id, raw)?;
+                let whole = encode_blob(id, raw, bandwidth)?;
                 if whole.bytes.len() <= payload.len() {
                     blobs.push(whole);
                     continue;
@@ -140,21 +150,14 @@ fn prepare<'a>(batch: &'a Batch, known: &BTreeSet<Id>) -> Result<Vec<Encoded<'a>
                 bytes: Cow::Owned(payload),
             });
         } else {
-            blobs.push(encode_blob(id, raw)?);
+            blobs.push(encode_blob(id, raw, bandwidth)?);
         }
     }
     Ok(blobs)
 }
 
-fn encode_blob(id: Id, raw: &[u8]) -> Result<Encoded<'_>> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(raw)?;
-    let compressed = encoder.finish()?;
-    let bytes = if compressed.len() < raw.len() {
-        Cow::Owned(compressed)
-    } else {
-        Cow::Borrowed(raw)
-    };
+fn encode_blob(id: Id, raw: &[u8], bandwidth: Option<u64>) -> Result<Encoded<'_>> {
+    let bytes = super::delivery::compress(raw, bandwidth)?.map_or(Cow::Borrowed(raw), Cow::Owned);
     Ok(Encoded {
         description: Blob {
             id,
@@ -167,7 +170,7 @@ fn encode_blob(id: Id, raw: &[u8]) -> Result<Encoded<'_>> {
     })
 }
 
-fn decode_blob(blob: &Blob, encoded: Vec<u8>, cache: Option<&super::Cache>) -> Result<Vec<u8>> {
+fn decode_blob(blob: &Blob, encoded: Vec<u8>, cache: Option<&super::Cache>) -> Result<Resource> {
     validate_blob(blob)?;
     if encoded.len() != blob.encoded {
         return Err(invalid("incorrect encoded image length"));
@@ -234,10 +237,7 @@ fn decode_blob(blob: &Blob, encoded: Vec<u8>, cache: Option<&super::Cache>) -> R
             .ok_or_else(|| invalid("missing image patch base"))?;
         bytes = super::patches::apply(blob.patch, blob.raw, &bytes, base)?;
     }
-    if blake3::hash(&bytes).as_bytes() != &blob.id {
-        return Err(invalid("image content hash mismatch"));
-    }
-    Ok(bytes)
+    Resource::verify(blob.id, Arc::from(bytes))
 }
 
 fn validate_blob(blob: &Blob) -> Result<()> {
@@ -371,19 +371,21 @@ mod tests {
                 sequence: 7,
                 transfers: vec![Transfer { offset: 3, id }, Transfer { offset: 27, id }],
             }],
-            blobs: [(id, raw)].into(),
+            blobs: [(id, Resource::new(raw))].into(),
             ..Batch::default()
         };
-        let encoded = prepare(&batch, &BTreeSet::new()).unwrap();
+        let encoded = prepare_for(&batch, &BTreeSet::new(), None).unwrap();
         assert_eq!(encoded.len(), 1);
         let manifest = decode_manifest(&encode_manifest(&batch.records, &encoded)).unwrap();
         assert_eq!(manifest.records, batch.records);
         assert_eq!(manifest.blobs.len(), 1);
         assert_eq!(
-            decode_blob(&manifest.blobs[0], encoded[0].bytes.to_vec(), None).unwrap(),
+            decode_blob(&manifest.blobs[0], encoded[0].bytes.to_vec(), None)
+                .unwrap()
+                .as_slice(),
             b"opaque image bytes"
         );
-        let known = prepare(&batch, &BTreeSet::from([id])).unwrap();
+        let known = prepare_for(&batch, &BTreeSet::from([id]), None).unwrap();
         assert!(
             decode_manifest(&encode_manifest(&batch.records, &known))
                 .unwrap()
@@ -396,7 +398,7 @@ mod tests {
     fn content_corruption_and_incorrect_lengths_are_rejected() {
         let raw = b"opaque image bytes";
         let id = *blake3::hash(raw).as_bytes();
-        let encoded = encode_blob(id, raw).unwrap();
+        let encoded = encode_blob(id, raw, None).unwrap();
         let mut corrupted = encoded.bytes.to_vec();
         corrupted[0] ^= 1;
         assert!(decode_blob(&encoded.description, corrupted, None).is_err());
@@ -410,10 +412,12 @@ mod tests {
     fn decompression_rejects_expansion_truncation_and_trailing_bytes() {
         let raw = vec![42; CHUNK * 3 + 17];
         let id = *blake3::hash(&raw).as_bytes();
-        let mut encoded = encode_blob(id, &raw).unwrap();
+        let mut encoded = encode_blob(id, &raw, Some(1)).unwrap();
         assert!(encoded.description.compressed);
         assert_eq!(
-            decode_blob(&encoded.description, encoded.bytes.to_vec(), None).unwrap(),
+            decode_blob(&encoded.description, encoded.bytes.to_vec(), None)
+                .unwrap()
+                .as_slice(),
             raw
         );
         encoded.description.raw -= 1;

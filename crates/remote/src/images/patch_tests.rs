@@ -24,13 +24,14 @@ fn resource(width: u32, height: u32) -> terminal_engine::AcquiredImage {
 
 fn batch(sequence: u64, image: &terminal_engine::AcquiredImage) -> Batch {
     let raw: Arc<[u8]> = Arc::from(postcard::to_stdvec(image).unwrap());
-    let id = *blake3::hash(&raw).as_bytes();
+    let resource = crate::images::Resource::new(raw);
+    let id = resource.id();
     Batch {
         records: vec![Record {
             sequence,
             transfers: vec![Transfer { offset: 9, id }],
         }],
-        blobs: [(id, raw)].into(),
+        blobs: [(id, resource)].into(),
         ..Batch::default()
     }
 }
@@ -52,7 +53,7 @@ fn incremental_resources_reconstruct_and_forward_from_known_bases() {
         }
         let mut next = batch(2, &changed);
         next.bases = first.blobs.clone();
-        let encoded = prepare(&next, &known).unwrap();
+        let encoded = prepare_for(&next, &known, None).unwrap();
         assert_eq!(encoded[0].description.patch, if rows { 4 } else { 2 });
         assert!(encoded[0].bytes.len() < 2048);
         let manifest = decode_manifest(&encode_manifest(&next.records, &encoded)).unwrap();
@@ -68,12 +69,12 @@ fn incremental_resources_reconstruct_and_forward_from_known_bases() {
         assert_eq!(bytes.as_slice(), next.blobs[&id].as_ref());
         let mut forwarded = Batch {
             records: manifest.records,
-            blobs: [(id, Arc::from(bytes))].into(),
+            blobs: [(id, bytes)].into(),
             ..Batch::default()
         };
         intermediary.complete(&mut forwarded, &known).unwrap();
         intermediary.insert_batch(&forwarded).unwrap();
-        let outgoing = prepare(&forwarded, &known).unwrap();
+        let outgoing = prepare_for(&forwarded, &known, None).unwrap();
         assert_ne!(outgoing[0].description.patch, 0);
         let mut receiver = Cache::default();
         receiver.insert_batch(&first).unwrap();
@@ -83,7 +84,8 @@ fn incremental_resources_reconstruct_and_forward_from_known_bases() {
                 outgoing[0].bytes.to_vec(),
                 Some(&receiver)
             )
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
             next.blobs[&id].as_ref()
         );
     }
@@ -96,10 +98,12 @@ fn large_full_frame_and_multi_chunk_patch_roundtrip() {
         pixel[3] = 255;
     }
     let first = batch(1, &image);
-    let full = prepare(&first, &BTreeSet::new()).unwrap();
+    let full = prepare_for(&first, &BTreeSet::new(), None).unwrap();
     assert!(full[0].description.compressed);
     assert_eq!(
-        decode_blob(&full[0].description, full[0].bytes.to_vec(), None).unwrap(),
+        decode_blob(&full[0].description, full[0].bytes.to_vec(), None)
+            .unwrap()
+            .as_slice(),
         first.blobs.values().next().unwrap().as_ref()
     );
     let mut cache = Cache::default();
@@ -107,10 +111,12 @@ fn large_full_frame_and_multi_chunk_patch_roundtrip() {
     image.pixels[100..100 + CHUNK * 2].fill(42);
     let mut update = batch(2, &image);
     update.bases = first.blobs.clone();
-    let delta = prepare(&update, &cache.ids()).unwrap();
+    let delta = prepare_for(&update, &cache.ids(), None).unwrap();
     assert!(delta[0].description.compressed && delta[0].description.patch != 0);
     assert_eq!(
-        decode_blob(&delta[0].description, delta[0].bytes.to_vec(), Some(&cache)).unwrap(),
+        decode_blob(&delta[0].description, delta[0].bytes.to_vec(), Some(&cache))
+            .unwrap()
+            .as_slice(),
         update.blobs.values().next().unwrap().as_ref()
     );
 }
@@ -124,12 +130,12 @@ fn patches_require_known_compatible_bases_and_verify_reconstructed_hashes() {
     let mut next = batch(2, &original);
     next.bases = first.blobs.clone();
     assert_eq!(
-        prepare(&next, &BTreeSet::new()).unwrap()[0]
+        prepare_for(&next, &BTreeSet::new(), None).unwrap()[0]
             .description
             .patch,
         0
     );
-    let encoded = prepare(&next, &BTreeSet::from([base_id])).unwrap();
+    let encoded = prepare_for(&next, &BTreeSet::from([base_id]), None).unwrap();
     let patch = &encoded[0];
     assert!(decode_blob(&patch.description, patch.bytes.to_vec(), None).is_err());
     let mut cache = Cache::default();
@@ -141,7 +147,7 @@ fn patches_require_known_compatible_bases_and_verify_reconstructed_hashes() {
     let mut different_shape = batch(3, &resource(128, 32));
     different_shape.bases = first.blobs.clone();
     assert_eq!(
-        prepare(&different_shape, &BTreeSet::from([base_id])).unwrap()[0]
+        prepare_for(&different_shape, &BTreeSet::from([base_id]), None).unwrap()[0]
             .description
             .patch,
         0
@@ -183,10 +189,12 @@ fn forwarded_deduplicated_resources_remain_available_for_next_hop() {
         ..Batch::default()
     };
     cache.complete(&mut forwarded, &BTreeSet::new()).unwrap();
-    let outgoing = prepare(&forwarded, &BTreeSet::new()).unwrap();
+    let outgoing = prepare_for(&forwarded, &BTreeSet::new(), None).unwrap();
     assert_eq!(outgoing.len(), 1);
     assert_eq!(
-        decode_blob(&outgoing[0].description, outgoing[0].bytes.to_vec(), None).unwrap(),
+        decode_blob(&outgoing[0].description, outgoing[0].bytes.to_vec(), None)
+            .unwrap()
+            .as_slice(),
         first.blobs.values().next().unwrap().as_ref()
     );
 }
@@ -202,7 +210,7 @@ fn compressed_patches_reject_truncation_and_trailing_content() {
     }
     let mut next = batch(2, &changed);
     next.bases = first.blobs.clone();
-    let encoded = prepare(&next, &BTreeSet::from([id])).unwrap();
+    let encoded = prepare_for(&next, &BTreeSet::from([id]), None).unwrap();
     let patch = &encoded[0];
     assert!(patch.description.compressed);
     let mut cache = Cache::default();
@@ -232,7 +240,7 @@ fn prefix_updates_can_replace_variable_length_image_metadata() {
     changed.image_id = 1_000_000;
     let mut next = batch(2, &changed);
     next.bases = first.blobs.clone();
-    let encoded = prepare(&next, &BTreeSet::from([id])).unwrap();
+    let encoded = prepare_for(&next, &BTreeSet::from([id]), None).unwrap();
     assert_eq!(encoded[0].description.patch, 2);
     let mut cache = Cache::default();
     cache.insert_batch(&first).unwrap();
@@ -242,7 +250,109 @@ fn prefix_updates_can_replace_variable_length_image_metadata() {
             encoded[0].bytes.to_vec(),
             Some(&cache)
         )
-        .unwrap(),
+        .unwrap()
+        .as_slice(),
         next.blobs.values().next().unwrap().as_ref()
+    );
+}
+
+#[test]
+fn growing_caches_patch_against_the_latest_frame_and_forward_cached_repeats() {
+    let mut image = resource(64, 64);
+    let first = batch(1, &image);
+    let first_id = first.records[0].transfers[0].id;
+    let mut cache = Cache::default();
+    cache.insert_batch(&first).unwrap();
+    let mut latest = first_id;
+    for sequence in 2..=40u64 {
+        image.pixels[sequence as usize * 7] ^= 255;
+        let mut update = batch(sequence, &image);
+        let known = cache.ids();
+        cache.complete(&mut update, &known).unwrap();
+        let encoded = prepare_for(&update, &known, None).unwrap();
+        assert_eq!(encoded[0].description.patch, 2);
+        let decoded = if encoded[0].description.compressed {
+            let mut decoder = flate2::read::ZlibDecoder::new(encoded[0].bytes.as_ref());
+            let mut patch = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut patch).unwrap();
+            patch
+        } else {
+            encoded[0].bytes.to_vec()
+        };
+        assert_eq!(crate::images::patches::base_id(&decoded).unwrap(), latest);
+        assert!(encoded[0].bytes.len() < 128);
+        assert_eq!(
+            decode_blob(
+                &encoded[0].description,
+                encoded[0].bytes.to_vec(),
+                Some(&cache)
+            )
+            .unwrap()
+            .as_slice(),
+            update.blobs.values().next().unwrap().as_slice(),
+        );
+        latest = update.records[0].transfers[0].id;
+        cache.insert_batch(&update).unwrap();
+    }
+
+    // A repeated old frame becomes the newest base, even without incoming bytes.
+    let repeated = Batch {
+        records: vec![Record {
+            sequence: 41,
+            transfers: vec![Transfer {
+                offset: 9,
+                id: first_id,
+            }],
+        }],
+        ..Batch::default()
+    };
+    cache.insert_batch(&repeated).unwrap();
+    let mut forwarded = repeated.clone();
+    cache.complete(&mut forwarded, &BTreeSet::new()).unwrap();
+    let outgoing = prepare_for(&forwarded, &BTreeSet::new(), None).unwrap();
+    assert_eq!(
+        decode_blob(&outgoing[0].description, outgoing[0].bytes.to_vec(), None)
+            .unwrap()
+            .as_slice(),
+        first.blobs[&first_id].as_slice(),
+    );
+    let mut changed = resource(64, 64);
+    changed.pixels[512] ^= 255;
+    let mut next = batch(42, &changed);
+    let known = cache.ids();
+    cache.complete(&mut next, &known).unwrap();
+    let (id, base) = crate::images::patches::candidate(
+        next.blobs.values().next().unwrap().as_slice(),
+        next.candidates(&known),
+    )
+    .unwrap();
+    assert_eq!(id, first_id);
+    assert_eq!(base, first.blobs[&first_id].as_slice());
+}
+
+#[test]
+fn manually_assembled_batches_use_record_order_before_hash_order() {
+    let mut image = resource(8, 8);
+    let first = batch(1, &image);
+    let first_id = first.records[0].transfers[0].id;
+    image.pixels[13] ^= 255;
+    let second = batch(2, &image);
+    let second_id = second.records[0].transfers[0].id;
+    image.pixels[71] ^= 255;
+    let mut update = batch(3, &image);
+    update
+        .records
+        .splice(0..0, first.records.iter().chain(&second.records).cloned());
+    update.blobs.extend(first.blobs);
+    update.blobs.extend(second.blobs);
+    let known = BTreeSet::from([first_id, second_id]);
+    assert_eq!(
+        crate::images::patches::candidate(
+            update.blobs[&update.records[2].transfers[0].id].as_slice(),
+            update.candidates(&known),
+        )
+        .unwrap()
+        .0,
+        second_id,
     );
 }

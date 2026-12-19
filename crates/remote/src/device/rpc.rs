@@ -519,7 +519,13 @@ pub(super) async fn local(
                 .await
                 .map_err(lost)??;
             let result = service
-                .images(peer, request.host, request.session, request.plan, &mut wire)
+                .images(
+                    &conn,
+                    request.host,
+                    request.session,
+                    request.plan,
+                    &mut wire,
+                )
                 .await;
             if let Err(error) = result {
                 crate::server::reply(&mut wire, Err(error), true, true, DEADLINE).await?;

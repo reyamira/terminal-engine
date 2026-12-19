@@ -119,21 +119,29 @@ pub(super) fn composite(
         .with_code_target(p.layer != Layer::AboveText.name());
     let unscaled = p.source_width == p.width && p.source_height == p.height;
     let data = target.data_mut();
+    let mut rows = (!unscaled).then(|| {
+        sampling::Rows::new(
+            &sampler,
+            i64::from(rect.x0) - left,
+            (rect.x1 - rect.x0) as usize,
+            p.source_x,
+            p.source_width,
+            p.width,
+        )
+    });
     for y in i64::from(rect.y0)..i64::from(rect.y1) {
+        let start = y as usize * stride + rect.x0 as usize * 4;
+        let row = &mut data[start..start + (rect.x1 - rect.x0) as usize * 4];
         if unscaled {
             let sy = (i64::from(p.source_y) + y - top).clamp(0, i64::from(image.height) - 1);
-            for x in i64::from(rect.x0)..i64::from(rect.x1) {
-                let sx = (i64::from(p.source_x) + x - left).clamp(0, i64::from(image.width) - 1);
-                let offset = y as usize * stride + x as usize * 4;
-                sampler.texel_over(sx as usize, sy as usize, &mut data[offset..offset + 4]);
-            }
+            sampler.texel_row(
+                i64::from(p.source_x) + i64::from(rect.x0) - left,
+                sy as usize,
+                row,
+            );
         } else {
             let sy = sampler.y(y - top, p.source_y, p.source_height, p.height);
-            for x in i64::from(rect.x0)..i64::from(rect.x1) {
-                let sx = sampler.x(x - left, p.source_x, p.source_width, p.width);
-                let offset = y as usize * stride + x as usize * 4;
-                sampler.over(sx, sy, &mut data[offset..offset + 4]);
-            }
+            rows.as_mut().unwrap().over(&sampler, sy, row);
         }
     }
     Ok(())

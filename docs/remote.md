@@ -106,8 +106,14 @@ Each connection must support image transfers, including local connections throug
 Older connections receive the original terminal output without the separate pixels.
 For those connections, configure the producer to send inline images.
 
-When a viewer has a previous image, the host can send a patch instead of another full image.
-For small changes, the host skips compression of the full image to reduce CPU time.
+The host prefers a recent compatible image that the viewer has already received.
+For small changes, it sends a patch without compressing the full image.
+Each receiver checks the content hash before caching an image. Reusing the same immutable pixels does not require another hash.
+
+For large transfers, the sender compares compression time with estimated transmission savings.
+It uses the selected QUIC path's bandwidth estimate or recent delivery confirmed by the viewer.
+If neither is available, it compresses the payload and sends the smaller representation.
+Both compressed and uncompressed images use the same negotiated protocol.
 If an update exceeds the image transfer budget, the host uses a checkpoint instead of incomplete deltas.
 
 The following registry pins cover the RC.2 observation API. For newer features such as

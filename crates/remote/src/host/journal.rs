@@ -1,7 +1,10 @@
 use crate::{Cursor, Delta, SessionId};
 use crate::{Error, Result, images};
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+};
 use terminal_engine::stream;
 
 const MAX_EVENTS: usize = images::MAX_RECORDS;
@@ -236,16 +239,19 @@ impl Journal {
                 self.prune_images();
                 return;
             }
-            let id = *blake3::hash(&encoded).as_bytes();
+            let resource = images::Resource::intern(encoded, |id| {
+                blobs.get(id).cloned().or_else(|| {
+                    self.image_batches
+                        .iter()
+                        .rev()
+                        .find_map(|(_, batch)| batch.blobs.get(id).cloned())
+                })
+            });
+            let id = resource.id();
             transfers.push(images::Transfer {
                 offset: transfer.offset,
                 id,
             });
-            let resource = self
-                .image_batches
-                .iter()
-                .find_map(|(_, batch)| batch.blobs.get(&id).cloned())
-                .unwrap_or_else(|| Arc::from(encoded));
             blobs.entry(id).or_insert(resource);
         }
         self.image_bytes += bytes;
@@ -280,11 +286,7 @@ impl Journal {
                 "image range expired; request a full sync".into(),
             ));
         }
-        let mut batch = images::Batch {
-            records: Vec::new(),
-            blobs: BTreeMap::new(),
-            bases: BTreeMap::new(),
-        };
+        let mut batch = images::Batch::default();
         for (sequence, retained) in &self.image_batches {
             if *sequence > plan.since.sequence && *sequence <= plan.next.sequence {
                 batch.records.extend(retained.records.iter().cloned());
@@ -298,13 +300,21 @@ impl Journal {
         }
         let mut bytes = 0usize;
         for (_, retained) in self.image_batches.iter().rev() {
-            for (id, resource) in &retained.blobs {
+            for transfer in retained
+                .records
+                .iter()
+                .rev()
+                .flat_map(|record| record.transfers.iter().rev())
+            {
+                let id = &transfer.id;
+                let resource = &retained.blobs[id];
                 if plan.known.contains(id)
                     && !batch.bases.contains_key(id)
                     && bytes + resource.len() <= images::MAX_BYTES
                 {
                     bytes += resource.len();
-                    batch.bases.insert(*id, Arc::clone(resource));
+                    batch.bases.insert(*id, resource.clone());
+                    batch.base_order.push(*id);
                 }
             }
         }
@@ -585,5 +595,47 @@ mod tests {
             .unwrap();
         assert_eq!(batch.records.len(), 1);
         images::Cache::default().insert_batch(&batch).unwrap();
+    }
+
+    #[test]
+    fn image_bases_follow_capture_recency_and_reuse_repeated_resources() {
+        let session = serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap();
+        let mut journal = Journal::default();
+        let original = acquired(8, 8, 1);
+        output_images(&mut journal, &original);
+        let first = journal.image_batches.back().unwrap().1.clone();
+        let first_id = first.records[0].transfers[0].id;
+        let mut known = std::collections::BTreeSet::from([first_id]);
+        let mut latest = first_id;
+        let mut changed = original.clone();
+        for pixel in 1..32 {
+            changed[0].image.pixels[pixel] ^= 255;
+            let since = journal.sequence;
+            output_images(&mut journal, &changed);
+            let mut plan = image_plan(session, since, journal.sequence);
+            plan.known = known.clone();
+            let batch = journal.images(&plan).unwrap();
+            assert_eq!(batch.candidates(&known).next().unwrap().0, &latest);
+            latest = batch.records[0].transfers[0].id;
+            known.insert(latest);
+        }
+
+        let since = journal.sequence;
+        output_images(&mut journal, &original);
+        let repeated = journal
+            .images(&image_plan(session, since, journal.sequence))
+            .unwrap();
+        assert!(std::ptr::eq(
+            repeated.blobs[&first_id].as_slice(),
+            first.blobs[&first_id].as_slice(),
+        ));
+        changed = original;
+        changed[0].image.pixels[128] ^= 255;
+        let since = journal.sequence;
+        output_images(&mut journal, &changed);
+        let mut plan = image_plan(session, since, journal.sequence);
+        plan.known = known.clone();
+        let batch = journal.images(&plan).unwrap();
+        assert_eq!(batch.candidates(&known).next().unwrap().0, &first_id);
     }
 }
