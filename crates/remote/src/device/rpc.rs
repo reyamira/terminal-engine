@@ -386,6 +386,7 @@ impl DeviceClient {
         }
         let rpc = irpc::Client::<LocalProtocol>::boxed(conn);
         let watch = match &command {
+            Control::WatchDeviceReport { .. } => true,
             Control::Remote { request, .. } => request.is_subscription(),
             #[cfg(feature = "directory")]
             Control::WatchDirectory { .. } => true,
@@ -394,6 +395,8 @@ impl DeviceClient {
         let safe = match &command {
             Control::Remote { request, .. } => request.is_safe_read(),
             Control::Status
+            | Control::DeviceReport
+            | Control::WatchDeviceReport { .. }
             | Control::Sessions
             | Control::Sharing { .. }
             | Control::Hosts
@@ -621,6 +624,7 @@ pub(super) async fn local(
         Ok(command) if command.uses_data_capacity() => tokio::select! {
             biased;
             _=service.stop.cancelled()=>return,
+            _=conn.closed()=>return,
             _=tx.closed()=>return,
             result=service.execute(peer,command,provider_images(&conn))=>result,
         },

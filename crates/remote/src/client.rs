@@ -22,6 +22,7 @@ pub use config::ClientConfig;
 mod commands;
 mod connection;
 mod diagnostics;
+pub use diagnostics::{PathSnapshot, PathStats, TransportEvent};
 mod images;
 
 /// The transport lifecycle. Reconnection never restores writer authority.
@@ -108,6 +109,8 @@ struct Inner {
     addr: EndpointAddr,
     state: Mutex<State>,
     lifecycle: watch::Sender<Lifecycle>,
+    transport: watch::Sender<Option<Connection>>,
+    transport_events: tokio::sync::broadcast::Sender<TransportEvent>,
     generation: AtomicU64,
     closed: CancellationToken,
     evidence: Arc<std::sync::Mutex<CommandEvidence>>,

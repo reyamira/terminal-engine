@@ -1,7 +1,7 @@
 //! Local QUIC and a genuine raw echo PTY, in one client/host process.
-//! `--quick` reduces only the workload. `--route-change` adds an isolated Linux
-//! relay/UDP-blackhole experiment (requires `unshare`, `ip`, and `nft`).
-//! `--sustained` adds paced concurrent input, output, and receipt traffic to it.
+//! `--quick` reduces the workload. `--route-change` uses a private Linux namespace.
+//! `--sustained` runs numbered input, a read-only observer, and staged transfers.
+//! Use `--help` for fault, idle, and repeated-restoration measurements.
 use std::{
     process::Command,
     time::{Duration, Instant},
@@ -27,17 +27,86 @@ struct Workload {
     bulk_chunks: usize,
     chunk_bytes: usize,
     recovery_window: Duration,
+    idle_window: Duration,
+}
+
+#[derive(Clone, Copy)]
+struct RouteOptions {
+    rounds: usize,
+    fault: &'static str,
+    fast: Option<bool>,
+    notified: Option<bool>,
 }
 
 fn main() -> Result<()> {
     let mut quick = false;
     let mut route_change = false;
     let mut sustained = false;
-    for arg in std::env::args().skip(1) {
+    let mut options = RouteOptions {
+        rounds: 1,
+        fault: "all-udp",
+        fast: None,
+        notified: None,
+    };
+    let mut recovery_window = None;
+    let mut idle_window = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--quick" => quick = true,
             "--route-change" => route_change = true,
             "--sustained" => sustained = true,
+            "--fast-only" => options.fast = Some(true),
+            "--normal-only" => options.fast = Some(false),
+            "--notified-only" => options.notified = Some(true),
+            "--silent-only" => options.notified = Some(false),
+            "--rounds" => {
+                options.rounds = args.next().ok_or("missing --rounds value")?.parse()?;
+                if !(1..=100).contains(&options.rounds) {
+                    return Err("--rounds must be between 1 and 100".into());
+                }
+            }
+            "--restore-secs" => {
+                let seconds: u64 = args.next().ok_or("missing --restore-secs value")?.parse()?;
+                if !(1..=120).contains(&seconds) {
+                    return Err("--restore-secs must be between 1 and 120".into());
+                }
+                recovery_window = Some(Duration::from_secs(seconds));
+            }
+            "--idle-ms" => {
+                let millis: u64 = args.next().ok_or("missing --idle-ms value")?.parse()?;
+                if !(1..=60000).contains(&millis) {
+                    return Err("--idle-ms must be between 1 and 60000".into());
+                }
+                idle_window = Some(Duration::from_millis(millis));
+            }
+            "--fault" => {
+                options.fault = match args.next().as_deref() {
+                    Some("all-udp") => "all-udp",
+                    Some("client-send") => "client-send",
+                    Some("server-send") => "server-send",
+                    _ => return Err("--fault requires all-udp, client-send, or server-send".into()),
+                };
+            }
+            "--help" | "-h" => {
+                println!("Usage: remote_perf [--quick] [--route-change [--sustained]]");
+                println!("Route options: --fault all-udp|client-send|server-send --rounds N");
+                println!("  --restore-secs N --idle-ms N --fast-only|--normal-only");
+                println!("  --notified-only|--silent-only");
+                println!("Defaults compare normal/fast and silent/notified, one transition each.");
+                println!(
+                    "Repeated transitions require observed direct restoration between faults."
+                );
+                println!(
+                    "Quick mode observes recovery for 2s; use --restore-secs 70 for native restoration."
+                );
+                println!("Linux route mode needs unprivileged user/network namespaces, ip, nft,");
+                println!("CAP_NET_ADMIN inside the private namespace, /bin/sh, stty, and devpts.");
+                println!(
+                    "Wire counters measure private namespace output IP bytes, not physical Ethernet."
+                );
+                return Ok(());
+            }
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
     }
@@ -50,20 +119,12 @@ fn main() -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         return Err("--route-change requires Linux".into());
     }
-    let workload = if quick {
-        Workload {
-            samples: 33,
-            bulk_chunks: 4,
-            chunk_bytes: 4096,
-            recovery_window: Duration::from_secs(2),
-        }
-    } else {
-        Workload {
-            samples: 101,
-            bulk_chunks: 16,
-            chunk_bytes: 65536,
-            recovery_window: Duration::from_secs(8),
-        }
+    let workload = Workload {
+        samples: if quick { 33 } else { 101 },
+        bulk_chunks: if quick { 4 } else { 16 },
+        chunk_bytes: if quick { 4096 } else { 65536 },
+        recovery_window: recovery_window.unwrap_or(Duration::from_secs(if quick { 2 } else { 8 })),
+        idle_window: idle_window.unwrap_or(Duration::from_millis(if quick { 250 } else { 7000 })),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -72,11 +133,13 @@ fn main() -> Result<()> {
     runtime.block_on(async {
         #[cfg(target_os = "linux")]
         if route_change {
-            return tokio::time::timeout(
-                Duration::from_secs(55),
-                routes::measure(workload, sustained),
-            )
-            .await?;
+            let cases = (if options.fast.is_some() { 1 } else { 2 })
+                * (if options.notified.is_some() { 1 } else { 2 });
+            let deadline =
+                (workload.recovery_window + workload.idle_window * 2 + Duration::from_secs(20))
+                    * (options.rounds * cases) as u32;
+            return tokio::time::timeout(deadline, routes::measure(workload, sustained, options))
+                .await?;
         }
         tokio::time::timeout(Duration::from_secs(20), measure(workload)).await?
     })

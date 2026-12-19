@@ -626,7 +626,10 @@ async fn owner_can_revoke_an_app_while_its_watches_fill_local_capacity() {
         let root = tempfile::tempdir().unwrap();
         let h = root.path().join("host");
         let d = root.path().join("guest");
-        let host = start(&h, host_config()).await;
+        let mut config = host_config();
+        // Isolate local request saturation from the host's independent stream limit.
+        config.server.auxiliary_streams = 64;
+        let host = start(&h, config).await;
         let guest = start(&d, Config::default()).await;
         let session = share(&h, &d).await[0];
         let viewer = app(&d, &guest, "watcher", false).await;
@@ -933,4 +936,114 @@ async fn local_semantic_grants_subscriptions_and_revocation_cross_the_broker() {
     })
     .await
     .expect("local semantic authorization and revocation deadline");
+}
+
+#[tokio::test]
+async fn coordinated_device_reports_track_consent_presence_and_revocation() {
+    use terminal_engine_remote::{
+        EndpointAddr,
+        device::{Contact, EnrollmentState},
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let root = tempfile::tempdir().unwrap();
+        let h = root.path().join("host");
+        let d = root.path().join("client");
+        let host = start(&h, Config::default()).await;
+        let device = start(&d, Config::default()).await;
+        let owner = DeviceClient::new(
+            host.local_addr().clone(),
+            terminal_engine_remote::read_key(&h.join("owner.key")).unwrap(),
+        )
+        .await
+        .unwrap();
+        let application = app(&d, &device, "observer", false).await;
+        assert!(matches!(
+            application.device_report().await,
+            Err(Error::Denied)
+        ));
+        let initial = owner.device_report().await.unwrap();
+        assert!(matches!(
+            application.watch_device_report(&initial).await,
+            Err(Error::Denied)
+        ));
+        let ticket = control(
+            &h,
+            Control::Invite {
+                name: "peer".into(),
+                grant: approval("", false).grant,
+                ttl: 60,
+                automatic: false,
+            },
+        )
+        .await
+        .unwrap();
+        control(
+            &d,
+            Control::Redeem {
+                ticket: ticket.as_str().unwrap().into(),
+                name: "host".into(),
+            },
+        )
+        .await
+        .unwrap();
+        // A change before subscription must not require caller polling.
+        let pending = owner.watch_device_report(&initial).await.unwrap();
+        assert!(matches!(
+            pending.enrollment[&device.id()],
+            EnrollmentState::Pending(_)
+        ));
+        assert!(pending.presence.is_empty());
+        let (approved, changed) = tokio::join!(
+            owner.watch_device_report(&pending),
+            control(&h, Control::Approve { id: device.id() }),
+        );
+        changed.unwrap();
+        let approved = approved.unwrap();
+        assert!(matches!(
+            approved.enrollment[&device.id()],
+            EnrollmentState::Approved(_)
+        ));
+        assert!(application.sessions(host.id()).await.unwrap().is_empty());
+        let present = owner.watch_device_report(&approved).await.unwrap();
+        assert_eq!(present.presence.len(), 1);
+        assert_eq!(present.presence[0].peer, device.id());
+        let (revoked, changed) = tokio::join!(
+            owner.watch_device_report(&present),
+            control(&h, Control::RevokeDevice { id: device.id() }),
+        );
+        changed.unwrap();
+        let revoked = revoked.unwrap();
+        assert!(matches!(
+            revoked.enrollment[&device.id()],
+            EnrollmentState::Revoked
+        ));
+        assert!(revoked.presence.is_empty());
+        assert!(application.sessions(host.id()).await.is_err());
+        let address = EndpointAddr::from(device.id());
+        control(
+            &h,
+            Control::Remember {
+                id: device.id(),
+                contact: Contact {
+                    name: "private route".into(),
+                    addr: address.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let remembered = owner.watch_device_report(&revoked).await.unwrap();
+        assert_eq!(remembered.discovered, vec![address]);
+        assert!(remembered.presence.is_empty());
+        assert!(matches!(
+            remembered.enrollment[&device.id()],
+            EnrollmentState::Revoked
+        ));
+        application.close().await;
+        owner.close().await;
+        device.shutdown().await.unwrap();
+        host.shutdown().await.unwrap();
+    })
+    .await
+    .expect("coordinated device reporting deadline");
 }

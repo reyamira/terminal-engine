@@ -75,6 +75,31 @@ a fresh invitation. `forget ID` only removes an outbound contact.
 Revocation also cancels application calls waiting for broker capacity.
 `diagnostics` shows local counters.
 
+## Coordinate owner views
+
+Use `DeviceClient::device_report()` with the owner key for one complete `DeviceReport`.
+The report separates pending consent, approved grants, guests, expiry and revocation.
+Its `presence` contains current authenticated inbound terminal connections, not saved contacts.
+Its `discovered` contains private address candidates, not authorization or proof of reachability.
+
+Pass the previous report to `watch_device_report(&report)` to wait without polling.
+The cursor detects changes between calls. Notifications cause a complete current read.
+Reports wait until durable enrollment changes and their live grant effects finish.
+Device revocation also waits for revoked peer cleanup before the owner operation completes.
+Grant expiry uses a deadline. Dropping the watch cancels its connection and releases its request slot.
+Watches use application capacity, so they cannot occupy the owner's administrative pool.
+Applications cannot read or watch owner reports.
+
+Embedded callers can use `Discovery::watch()` for complete private address snapshots.
+It includes the initial view and handles notification lag without caller resubscription.
+`Server::subscribe_active()` notifies embedded hosts of connection and attachment changes.
+Subscribe before reading `Server::active()`. A notification requires a fresh read.
+
+These views use existing authenticated RPC and local event channels.
+Iroh Gossip offers topic broadcasts and swarm membership, not this service's per-peer consent decisions.
+It would add a protocol listener, bootstrap peers and separate authorization rules without replacing those decisions.
+The service therefore keeps direct authorized reads and bounded watches. No Gossip service or new mandatory service is required.
+
 ## Authorize applications
 
 Run `terminal-engine-device app-key app.key` as the application user.

@@ -124,8 +124,9 @@ impl LiveRelay {
             // Prepare sockets, runtime and thread before touching healthy service.
             install(&mut prepared, &self.policy, &self.http, &self.https)?;
             let replacement = Generation::prepare(prepared).await?;
-            // Upstream detaches upgraded handshakes. Its shutdown can miss them.
-            // Stop and join the entire old runtime before publishing the new policy.
+            // Iroh 1.7 Clients::disconnect is asynchronous and registry-only. It
+            // cannot fence admitted, unregistered connections. Upgrades also
+            // detach from the supervisor. Join the entire old runtime first.
             self.server.take().unwrap().shutdown().await?;
             *self.policy.0.write().unwrap() = candidate;
             self.server = Some(replacement.start().await?);

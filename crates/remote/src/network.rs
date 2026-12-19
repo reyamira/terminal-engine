@@ -14,6 +14,28 @@ use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 use crate::{Error, MAX_FRAME, Result};
 
+mod policy;
+pub use policy::{FailoverPolicy, NetworkPolicy};
+
+#[cfg(test)]
+mod recovery_tests;
+
+/// An embedding platform notification, not a periodic connectivity check.
+/// Both events refresh Iroh's network state and preserve healthy connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkEvent {
+    Changed,
+    Wake,
+}
+
+/// Result of waiting for direct restoration on the existing connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectRestoration {
+    Direct,
+    /// The deadline elapsed. The existing connection remains untouched.
+    TimedOut,
+}
+
 /// Checkpoint continuations include versioned shell state in protocol 2.
 /// Reject incompatible readers during negotiation, before opening a writer lease.
 pub const ALPN: &[u8] = b"terminal-engine/remote/2";
@@ -84,16 +106,30 @@ impl Network {
     }
 
     pub async fn bind(self) -> Result<Endpoint> {
-        Self::finish_bind(self.builder(&TERMINAL_PROTOCOLS, false)).await
+        self.bind_with_policy(NetworkPolicy::default()).await
+    }
+
+    /// Bind terminal traffic with an explicit private transport policy.
+    pub async fn bind_with_policy(self, policy: NetworkPolicy) -> Result<Endpoint> {
+        Self::finish_bind(self.builder(&TERMINAL_PROTOCOLS, false, policy)?).await
     }
 
     /// Bind one dedicated application protocol with the same private network policy.
     /// No terminal protocols, public relays, or address lookup are enabled implicitly.
     pub async fn bind_protocol(self, alpn: &'static [u8]) -> Result<Endpoint> {
+        self.bind_protocol_with_policy(alpn, NetworkPolicy::default())
+            .await
+    }
+
+    pub async fn bind_protocol_with_policy(
+        self,
+        alpn: &'static [u8],
+        policy: NetworkPolicy,
+    ) -> Result<Endpoint> {
         if alpn.is_empty() || alpn.len() > 255 {
             return Err(Error::Invalid("ALPN must contain 1 to 255 bytes".into()));
         }
-        Self::finish_bind(self.builder(&[alpn], false)).await
+        Self::finish_bind(self.builder(&[alpn], false, policy)?).await
     }
 
     /// Bind terminal traffic with faster direct-to-relay failover.
@@ -103,29 +139,38 @@ impl Network {
     /// Direct-only endpoints retain their default transport settings.
     /// Retain and close this endpoint when shared clients and servers stop.
     pub async fn bind_with_fast_failover(self) -> Result<Endpoint> {
-        let relay_enabled = !self.relays.is_empty();
-        let mut builder = self.builder(&TERMINAL_PROTOCOLS, false);
-        if relay_enabled {
-            builder = builder.transport_config(failover_transport(FAST_FAILOVER_HEARTBEAT));
-        }
-        Self::finish_bind(builder).await
+        self.bind_with_policy(NetworkPolicy {
+            failover: FailoverPolicy::Fast,
+        })
+        .await
     }
 
     /// Bind a dedicated, explicitly enabled task-execution endpoint.
     /// Terminal and device protocols are not advertised on this endpoint.
     pub async fn bind_execution(self) -> Result<Endpoint> {
-        Self::finish_bind(self.builder(&[crate::execution::ALPN], false)).await
+        self.bind_execution_with_policy(NetworkPolicy::default())
+            .await
+    }
+
+    pub async fn bind_execution_with_policy(self, policy: NetworkPolicy) -> Result<Endpoint> {
+        Self::finish_bind(self.builder(&[crate::execution::ALPN], false, policy)?).await
     }
 
     /// Bind a dedicated endpoint for explicit workspace metadata exchanges.
     pub async fn bind_workspace(self) -> Result<Endpoint> {
+        self.bind_workspace_with_policy(NetworkPolicy::default())
+            .await
+    }
+
+    pub async fn bind_workspace_with_policy(self, policy: NetworkPolicy) -> Result<Endpoint> {
         Self::finish_bind(self.builder(
             &[
                 crate::workspace::exchange::ALPN,
                 crate::workspace::sync::ALPN,
             ],
             false,
-        ))
+            policy,
+        )?)
         .await
     }
 
@@ -135,13 +180,33 @@ impl Network {
         self,
         config: &crate::device::discovery::Discovery,
     ) -> Result<Endpoint> {
+        self.bind_device_with_policy(config, NetworkPolicy::default())
+            .await
+    }
+
+    #[cfg(feature = "device")]
+    pub async fn bind_device_with_policy(
+        self,
+        config: &crate::device::discovery::Discovery,
+        policy: NetworkPolicy,
+    ) -> Result<Endpoint> {
         let id = self.secret.public();
-        let builder = self.builder(&[NEGOTIATION_ALPN, ALPN, crate::device::PAIR_ALPN], true);
+        let builder = self.builder(
+            &[NEGOTIATION_ALPN, ALPN, crate::device::PAIR_ALPN],
+            true,
+            policy,
+        )?;
         let builder = config.configure(builder, id).await?;
         Self::finish_bind(builder).await
     }
 
-    fn builder(self, alpns: &[&'static [u8]], allow_lookup: bool) -> iroh::endpoint::Builder {
+    fn builder(
+        self,
+        alpns: &[&'static [u8]],
+        allow_lookup: bool,
+        transport: NetworkPolicy,
+    ) -> Result<iroh::endpoint::Builder> {
+        transport.validate()?;
         let policy = RelayPolicy {
             relays: self.relays.iter().cloned().collect(),
             alpns: alpns.to_vec(),
@@ -151,21 +216,18 @@ impl Network {
         let relay_mode = if self.relays.is_empty() {
             RelayMode::Disabled
         } else {
-            // Leave time for QUIC to retransmit on a relay within the client's
-            // 10 s request deadline. Keep Iroh's three-heartbeat margin and its
-            // separate relay idle timeout. Direct-only peers need no extra pings.
-            builder = builder.transport_config(failover_transport(FAILOVER_HEARTBEAT));
+            // Preserve direct-only defaults and Iroh's separate relay idle timeout.
+            builder = builder.transport_config(transport.transport());
             RelayMode::custom(self.relays)
         };
         let mut reports = NetReportConfig::minimal();
-        // Probe only the configured relays. This also supports HTTP-only relays
-        // and networks where QUIC address discovery is blocked.
+        // Probe only configured relays, including HTTP-only relays.
         reports.https_probes = !policy.relays.is_empty();
         let dns = iroh::dns::DnsResolver::builder()
             .with_system_defaults()
             .disable_fallback()
             .build();
-        builder
+        Ok(builder
             .secret_key(self.secret)
             .alpns(alpns.iter().map(|alpn| alpn.to_vec()).collect())
             .relay_mode(relay_mode)
@@ -173,7 +235,7 @@ impl Network {
             .dns_resolver(dns)
             .portmapper_config(PortmapperConfig::Disabled)
             .net_report_config(reports)
-            .hooks(policy)
+            .hooks(policy))
     }
 
     async fn finish_bind(builder: iroh::endpoint::Builder) -> Result<Endpoint> {
@@ -205,13 +267,6 @@ impl Network {
     }
 }
 
-fn failover_transport(heartbeat: Duration) -> QuicTransportConfig {
-    QuicTransportConfig::builder()
-        .default_path_keep_alive_interval(heartbeat)
-        .default_path_max_idle_timeout(3 * heartbeat)
-        .build()
-}
-
 #[derive(Debug)]
 struct RelayPolicy {
     relays: BTreeSet<RelayUrl>,
@@ -237,6 +292,56 @@ impl EndpointHooks for RelayPolicy {
         } else {
             BeforeConnectOutcome::Reject
         }
+    }
+}
+
+pub(crate) async fn network_change(endpoint: &Endpoint) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = endpoint.closed() => Err(disconnected("endpoint is closed")),
+        _ = endpoint.network_change() => {
+            if endpoint.is_closed() {
+                Err(disconnected("endpoint is closed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(crate) async fn restore_direct(
+    endpoint: &Endpoint,
+    connection: &Connection,
+    timeout: Duration,
+) -> Result<DirectRestoration> {
+    if timeout.is_zero() {
+        return Err(Error::Invalid(
+            "direct restoration timeout must be positive".into(),
+        ));
+    }
+    if let Some(reason) = connection.close_reason() {
+        return Err(connecting_error(reason));
+    }
+    // Subscribe before notification: Iroh can restore a path during the refresh.
+    let mut paths = connection.paths_stream();
+    let restore = async {
+        network_change(endpoint).await?;
+        loop {
+            tokio::select! {
+                biased;
+                reason = connection.closed() => return Err(connecting_error(reason)),
+                snapshot = paths.next() => {
+                    let snapshot = snapshot.ok_or_else(|| disconnected("connection is closed"))?;
+                    if snapshot.iter().any(|path| path.is_ip() && path.is_selected()) {
+                        return Ok(DirectRestoration::Direct);
+                    }
+                }
+            }
+        }
+    };
+    match tokio::time::timeout(timeout, restore).await {
+        Ok(result) => result,
+        Err(_) => Ok(DirectRestoration::TimedOut),
     }
 }
 

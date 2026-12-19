@@ -110,6 +110,8 @@ impl Client {
                     ..State::default()
                 }),
                 lifecycle,
+                transport: watch::channel(None).0,
+                transport_events: tokio::sync::broadcast::channel(64).0,
                 generation: AtomicU64::new(0),
                 closed: CancellationToken::new(),
                 evidence: Arc::new(std::sync::Mutex::new(CommandEvidence::default())),
@@ -168,7 +170,8 @@ impl Client {
         if let Some(live) = state.live.take() {
             live.connection.close(0u32.into(), b"reconnecting");
         }
-        self.inner.lifecycle.send_replace(Lifecycle::Reconnecting);
+        self.inner.transport.send_replace(None);
+        self.inner.publish_lifecycle(Lifecycle::Reconnecting);
         let mut transition = Reconnecting {
             inner: &self.inner,
             complete: false,
@@ -190,8 +193,10 @@ impl Client {
                             let connection = live.connection.clone();
                             state.binding = Some(network::binding(&connection)?);
                             state.live = Some(live);
-                            self.inner.lifecycle.send_replace(Lifecycle::Connected);
+                            self.inner.transport.send_replace(Some(connection.clone()));
+                            self.inner.publish_lifecycle(Lifecycle::Connected);
                             transition.complete = true;
+                            self.monitor_paths(connection.clone());
                             self.monitor(connection);
                             return Ok(());
                         }
@@ -313,7 +318,8 @@ impl Client {
                     if evidence.writer == WriterEvidence::Claimed {
                         evidence.writer = WriterEvidence::Uncertain;
                     }
-                    inner.lifecycle.send_replace(Lifecycle::Disconnected);
+                    inner.transport.send_replace(None);
+                    inner.publish_lifecycle(Lifecycle::Disconnected);
                 }
             }
         });
@@ -327,15 +333,17 @@ impl Client {
         if let Some(live) = state.live.take() {
             live.connection.close(0u32.into(), b"disconnected");
         }
+        self.inner.transport.send_replace(None);
         if !self.inner.closed.is_cancelled() {
-            self.inner.lifecycle.send_replace(Lifecycle::Disconnected);
+            self.inner.publish_lifecycle(Lifecycle::Disconnected);
         }
     }
 
     /// Permanently close this client and interrupt all outstanding calls.
     pub async fn close(&self) {
         self.inner.closed.cancel();
-        self.inner.lifecycle.send_replace(Lifecycle::Closed);
+        self.inner.transport.send_replace(None);
+        self.inner.publish_lifecycle(Lifecycle::Closed);
         if self.inner.owns_endpoint {
             // Closing an owned endpoint also interrupts a command holding the mutex.
             self.inner.endpoint.close().await;
@@ -345,15 +353,58 @@ impl Client {
         if let Some(live) = state.live.take() {
             live.connection.close(0u32.into(), b"client closed");
         }
-        self.inner.lifecycle.send_replace(Lifecycle::Closed);
     }
 
     /// Notify Iroh when the embedding platform detects a network change.
+    /// This refreshes routes without replacing a healthy connection.
     pub async fn network_change(&self) -> Result<()> {
-        self.until_closed(async {
-            self.inner.endpoint.network_change().await;
-            Ok(())
-        })
+        self.until_closed(network::network_change(&self.inner.endpoint))
+            .await
+    }
+
+    /// Consume platform notifications until this client closes or senders drop.
+    /// Notifications may coalesce: both variants request the same current-state
+    /// repair. Events received during repair remain pending for the next pass.
+    /// Closed transports reattach read-only; healthy transports keep authority.
+    pub async fn follow_network_changes(
+        &self,
+        mut events: watch::Receiver<network::NetworkEvent>,
+    ) -> Result<()> {
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.inner.closed.cancelled() => return Ok(()),
+                changed = events.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    let _event = *events.borrow_and_update();
+                    tokio::select! {
+                        biased;
+                        _ = self.inner.closed.cancelled() => return Ok(()),
+                        result = self.resume() => result?,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ask Iroh to refresh routes, then await a selected direct path.
+    /// The deadline includes refresh time. Timeout and cancellation leave the
+    /// existing connection, attachment, and writer authority untouched.
+    /// This does not dial, retry commands, or delay Iroh's path selection.
+    pub async fn restore_direct(&self, timeout: Duration) -> Result<network::DirectRestoration> {
+        let connection = self
+            .inner
+            .transport
+            .borrow()
+            .clone()
+            .ok_or_else(disconnected)?;
+        self.until_closed(network::restore_direct(
+            &self.inner.endpoint,
+            &connection,
+            timeout,
+        ))
         .await
     }
 }
@@ -361,6 +412,8 @@ impl Client {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.closed.cancel();
+        self.transport.send_replace(None);
+        self.publish_lifecycle(Lifecycle::Closed);
         if let Some(live) = self.state.get_mut().live.take() {
             live.connection.close(0u32.into(), b"client dropped");
         }
@@ -374,7 +427,7 @@ struct Reconnecting<'a> {
 impl Drop for Reconnecting<'_> {
     fn drop(&mut self) {
         if !self.complete && !self.inner.closed.is_cancelled() {
-            self.inner.lifecycle.send_replace(Lifecycle::Disconnected);
+            self.inner.publish_lifecycle(Lifecycle::Disconnected);
         }
     }
 }

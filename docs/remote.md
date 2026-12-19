@@ -333,6 +333,29 @@ does not require a new claim. A replacement connection does.
 Iroh 1.7 tracks multiple paths and selects one for application data.
 Its default policy prefers direct paths and uses relay paths as backups.
 The engine does not stripe terminal traffic or duplicate writes across links.
+
+Use `Client::subscribe_continuous_route_health()` for a status display that must survive reconnects.
+Keep `subscribe_route_health()` for a single connection. A watch receiver can coalesce changes.
+For transitions, subscribe to `Client::subscribe_transport_events()` before initiating recovery.
+If the receiver reports lag, refresh the current state rather than inferring missed events.
+Use `Client::path_stats()` for numeric path counters without address or endpoint identifiers.
+Compare counters within one path lifetime. A new connection is not a continuation of its predecessor's counters.
+
+`Network::bind_with_policy` and the protocol, execution, workspace and device variants accept `NetworkPolicy`.
+`FailoverPolicy::Default` preserves normal timing. Select `Fast` only after measuring both interruption and idle traffic.
+Custom timing changes transport behavior, not writer permissions. `Client::restore_direct` reports whether a direct path was selected
+within the supplied budget. It does not force a replacement or guarantee that the path stays available.
+Use `follow_network_changes` for platform change and wake notifications rather than polling.
+
+### Recovery ownership
+
+Use `mobility::Synchronizer` to follow a target replica. Use `recovery::Controller` to track outstanding input
+and recover one attached native client. Give a single owner responsibility for reconnecting that client.
+Keep its input IDs until the application has resolved their outcomes. An unknown receipt is not permission to resend.
+Only request `claim_writer()` after explicit approval. A replacement must not regain a previous writer lease.
+Recovery cannot resurrect a dead process or restore an expired export. See [supervisor lifetime](supervisor.md)
+and [private relay operations](relay.md).
+
 If an endpoint owner confirms a failed home relay, it can use
 `Server::withdraw_failed_relay` to trigger a fresh selection. Keep the returned
 configuration for `restore_relay`. Serialize changes to a shared endpoint.
@@ -388,9 +411,18 @@ the route change:
 
 ```sh
 cargo run --release -p terminal-engine-remote --example remote_perf -- --quick --route-change --sustained
+cargo run --release -p terminal-engine-remote --example remote_perf -- --quick --route-change --sustained --notified-only --restore-secs 70 --idle-ms 7000
+cargo run --manifest-path scripts/patchbay/Cargo.toml -- --require controlled --quick --rounds 2
 ```
 
-This mode uses the same private, loopback-only network namespace and local relay.
+Use `--fault client-send` or `--fault server-send` with `remote_perf` to isolate one direction of UDP loss.
+Idle counters include all IP traffic in the private namespace, including probes and relay TCP.
+They do not measure per-session bandwidth or physical link overhead.
+Measure direct restoration separately from relay selection. A working relay can carry input long before the direct path returns.
+Patchbay's `controlled` cases move an active writer and observer between NATs during a verified file transfer.
+For deployment and rollback procedures, see [private relay operations](relay.md).
+
+The sustained `remote_perf` workload uses the same private, loopback-only network namespace and local relay.
 It sends numbered 4 KiB frames at an offered rate of 200 frames per second.
 The producer submits each input once and waits for acceptance before submitting
 the next input. A concurrent consumer checks ordered output and each delivered

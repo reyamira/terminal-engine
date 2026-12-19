@@ -907,3 +907,44 @@ fn interrupted_registry_write_preserves_consent_and_allows_offline_recovery() {
     assert!(restored.is_revoked(approved));
     assert!(restored.is_revoked(revoked));
 }
+
+#[test]
+fn enrollment_report_distinguishes_revocation_pending_consent_and_expiry() {
+    use crate::device::EnrollmentState;
+    let (_root, _dir, registry, address) = setup();
+    let peer = SecretKey::generate().public();
+    registry.device(peer, None).unwrap();
+    assert!(matches!(
+        registry.enrollment().unwrap()[&peer],
+        EnrollmentState::Revoked
+    ));
+    let ticket = registry
+        .invite(address, identity("new consent"), 60, false)
+        .unwrap();
+    assert!(!registry.redeem(peer, &ticket).unwrap());
+    assert!(matches!(
+        registry.enrollment().unwrap()[&peer],
+        EnrollmentState::Pending(_)
+    ));
+    assert!(registry.terminal_grant(peer).is_err());
+    registry.approve(peer).unwrap();
+    assert!(matches!(
+        registry.enrollment().unwrap()[&peer],
+        EnrollmentState::Approved(_)
+    ));
+    registry
+        .state
+        .lock()
+        .unwrap()
+        .snapshot
+        .devices
+        .get_mut(&peer)
+        .unwrap()
+        .grant
+        .expires = Some(0);
+    assert!(matches!(
+        registry.enrollment().unwrap()[&peer],
+        EnrollmentState::Expired(_)
+    ));
+    assert!(registry.terminal_grant(peer).is_err());
+}

@@ -12,22 +12,28 @@ async fn local_subscriptions_outlive_reply_deadlines_and_cancel_their_connection
             .unwrap();
         let session: SessionId = serde_json::from_value(serde_json::json!(crate::Uuid::new_v4())).unwrap();
         let cursor = crate::Cursor { session, sequence: 0 };
-        for request in [
+        for (command, subscription) in [
             Request::Watch { since: cursor },
             Request::ViewWatch { since: cursor },
             Request::SemanticWatch { since: None },
             Request::Semantic,
-        ] {
+        ]
+        .into_iter()
+        .map(|request| {
             let subscription = request.is_subscription();
-            let deadline = Duration::from_millis(20);
-            let mut call = Box::pin(client.request_with_deadline::<Value>(
+            (
                 Control::Remote { host: server.id(), session: Some(session), request },
-                deadline,
-            ));
+                subscription,
+            )
+        })
+        .chain([(Control::WatchDeviceReport { since: [0; 32] }, true)])
+        {
+            let deadline = Duration::from_millis(20);
+            let mut call = Box::pin(client.request_with_deadline::<Value>(command, deadline));
             let accept = async {
                 let conn = server.accept().await.unwrap().await.unwrap();
                 let message = read_request::<LocalProtocol>(&conn).await.unwrap().unwrap();
-                assert!(matches!(message, LocalMessage::Terminal(_)));
+                assert!(matches!(message, LocalMessage::Terminal(_) | LocalMessage::Manage(_)));
                 (conn, message)
             };
             let (conn, message) = tokio::select! {

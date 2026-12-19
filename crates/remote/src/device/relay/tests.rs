@@ -438,6 +438,21 @@ async fn live_relay_reload_rotates_tls_revokes_admission_and_preserves_invalid_c
         let mut second = connect(address, 2).await.unwrap();
         ping(&mut second).await;
         network_health(address).await;
+
+        // Removing the final ID must not fall back to open admission. A later
+        // addition can restore admission, but never revive an old connection.
+        config["approved"] = serde_json::json!([]);
+        save(&config);
+        assert!(relay.reload().await.unwrap().reconnect_required);
+        assert_eq!(relay.health().approved_endpoints, 0);
+        assert!(matches!(second.next().await, None | Some(Err(_))));
+        assert!(connect(address, 1).await.is_err());
+        assert!(connect(address, 2).await.is_err());
+        config["approved"] = serde_json::json!([endpoint(2)]);
+        save(&config);
+        assert!(!relay.reload().await.unwrap().reconnect_required);
+        let mut second = connect(address, 2).await.unwrap();
+        ping(&mut second).await;
         let upgrade = stalled_upgrade(address).await;
         relay.shutdown().await.unwrap();
         assert!(matches!(second.next().await, None | Some(Err(_))));

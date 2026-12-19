@@ -7,7 +7,9 @@ mod tunnel;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{net::SocketAddr, path::PathBuf};
-use terminal_engine_remote::{EndpointAddr, EndpointId, Network, RelayUrl, generate_key, read_key};
+use terminal_engine_remote::{
+    EndpointAddr, EndpointId, Network, NetworkPolicy, RelayUrl, generate_key, read_key,
+};
 use tokio::net::TcpListener;
 
 #[derive(Deserialize)]
@@ -18,6 +20,8 @@ struct HostConfig {
     gateway: SocketAddr,
     #[serde(default)]
     relays: Vec<RelayUrl>,
+    #[serde(default)]
+    policy: NetworkPolicy,
 }
 
 #[derive(Deserialize)]
@@ -28,6 +32,8 @@ struct CompanionConfig {
     listen: SocketAddr,
     #[serde(default)]
     relays: Vec<RelayUrl>,
+    #[serde(default)]
+    policy: NetworkPolicy,
 }
 
 #[tokio::main]
@@ -50,7 +56,7 @@ async fn main() -> Result<()> {
             secret: read_key(&config.key)?,
             relays: config.relays.clone(),
         }
-        .bind_protocol(tunnel::ALPN)
+        .bind_protocol_with_policy(tunnel::ALPN, config.policy)
         .await?;
         let mut address = endpoint.addr();
         for relay in config.relays {
@@ -75,7 +81,7 @@ async fn main() -> Result<()> {
             secret: read_key(&config.key)?,
             relays: config.relays,
         }
-        .bind_protocol(tunnel::ALPN)
+        .bind_protocol_with_policy(tunnel::ALPN, config.policy)
         .await?;
         println!("http://127.0.0.1:{}/live.html", config.listen.port());
         let result = tokio::select! {

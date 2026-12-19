@@ -21,7 +21,7 @@ use crate::{
     SessionId, Uuid, network,
 };
 use iroh::{Watcher, endpoint::Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -39,6 +39,7 @@ struct Service {
     published: watch::Sender<()>,
     files: Option<Files>,
     active: Mutex<HashMap<Uuid, Live>>,
+    active_changed: watch::Sender<()>,
     #[cfg(feature = "blobs")]
     blobs: tokio::sync::Semaphore,
     #[cfg(feature = "device")]
@@ -47,7 +48,7 @@ struct Service {
 
 /// One authenticated terminal connection. `session` is its current attachment;
 /// `scope` is the only session allowed by a limited grant.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Active {
     pub id: Uuid,
     pub peer: EndpointId,
@@ -108,6 +109,7 @@ impl Server {
                 published: watch::channel(()).0,
                 files,
                 active: Mutex::new(HashMap::new()),
+                active_changed: watch::channel(()).0,
                 #[cfg(feature = "blobs")]
                 blobs: tokio::sync::Semaphore::new(crate::blobs::TRANSFERS),
                 #[cfg(feature = "device")]
@@ -154,6 +156,7 @@ impl Server {
                 published: watch::channel(()).0,
                 files,
                 active: Mutex::new(HashMap::new()),
+                active_changed: watch::channel(()).0,
                 #[cfg(feature = "blobs")]
                 blobs: tokio::sync::Semaphore::new(crate::blobs::TRANSFERS),
                 pair: Some(pair),
@@ -198,6 +201,7 @@ impl Server {
                 published: watch::channel(()).0,
                 files,
                 active: Mutex::default(),
+                active_changed: watch::channel(()).0,
                 #[cfg(feature = "blobs")]
                 blobs: tokio::sync::Semaphore::new(crate::blobs::TRANSFERS),
                 #[cfg(feature = "device")]
@@ -247,6 +251,48 @@ impl Server {
 
     pub fn addr(&self) -> EndpointAddr {
         self.endpoint.addr()
+    }
+
+    /// Forward a platform network event without replacing active connections.
+    pub async fn network_change(&self) -> Result<()> {
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(Error::Disconnected("server is closed".into())),
+            result = network::network_change(&self.endpoint) => result,
+        }
+    }
+
+    /// Call from a platform wake event, not a polling timer.
+    pub async fn resume(&self) -> Result<()> {
+        self.network_change().await
+    }
+
+    /// Consume network and wake notifications until shutdown or sender closure.
+    /// Pending notifications coalesce because both request the same route refresh.
+    /// A notification received during refresh remains pending for another pass.
+    pub async fn follow_network_changes(
+        &self,
+        mut events: watch::Receiver<network::NetworkEvent>,
+    ) -> Result<()> {
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return Ok(()),
+                _ = self.endpoint.closed() => return Ok(()),
+                changed = events.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    let _event = *events.borrow_and_update();
+                    tokio::select! {
+                        biased;
+                        _ = self.stop.cancelled() => return Ok(()),
+                        _ = self.endpoint.closed() => return Ok(()),
+                        result = self.network_change() => result?,
+                    }
+                }
+            }
+        }
     }
 
     /// Explicitly withdraw a home relay with an observed connection failure.
@@ -346,6 +392,11 @@ impl Server {
         }
     }
 
+    /// Subscribe before reading `active()`. Notifications require a fresh read.
+    pub fn subscribe_active(&self) -> watch::Receiver<()> {
+        self.service.active_changed.subscribe()
+    }
+
     pub fn active(&self) -> Vec<Active> {
         self.service
             .active
@@ -363,6 +414,7 @@ impl Server {
             return false;
         };
         live.end.cancel();
+        self.service.active_changed.send_replace(());
         true
     }
 

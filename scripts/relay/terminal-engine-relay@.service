@@ -1,0 +1,31 @@
+[Unit]
+Description=Terminal Engine private relay %i
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=terminal-engine-relay
+Group=terminal-engine-relay
+UMask=0077
+StateDirectory=terminal-engine-relay/%i
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/terminal-engine/scripts/relay/manage.py --binary /usr/local/bin/terminal-engine-device serve /var/lib/terminal-engine-relay/%i
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

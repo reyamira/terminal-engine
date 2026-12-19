@@ -50,8 +50,9 @@ impl Fixture {
             .bind_protocol(ALPN)
             .await
             .unwrap();
+        let policy = serde_json::from_str(r#"{"failover":{"mode":"fast"}}"#).unwrap();
         let client = Network::direct(SecretKey::generate())
-            .bind_protocol(ALPN)
+            .bind_protocol_with_policy(ALPN, policy)
             .await
             .unwrap();
         // No relay, discovery service, public DNS, or mock transport participates.
@@ -179,6 +180,25 @@ async fn direct_iroh_attaches_real_gateway_and_preserves_rejections() {
             json!({"type":"writer", "active":true})
         );
         socket.close(None).await.unwrap();
+
+        // The same paired endpoint can reconnect, but its new browser connection
+        // must not inherit the old writer grant or frame-delta baseline.
+        let mut replacement = fixture.socket(Some(&origin), None).await.unwrap();
+        send(
+            &mut replacement,
+            json!({"type":"attach", "token":TOKEN, "deltas":true}),
+        )
+        .await;
+        assert_eq!(next(&mut replacement).await["type"], "attached");
+        assert_eq!(
+            next(&mut replacement).await,
+            json!({"type":"writer", "active":false})
+        );
+        let snapshot = next(&mut replacement).await;
+        assert_eq!(snapshot["type"], "frame");
+        assert_eq!(snapshot.get("baseFrame"), Some(&Value::Null));
+        assert!(snapshot["viewport"].is_array());
+        replacement.close(None).await.unwrap();
 
         // A valid Iroh identity without the pinned companion grant is rejected.
         let stranger = Network::direct(SecretKey::generate())

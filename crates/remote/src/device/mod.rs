@@ -30,6 +30,8 @@ pub use provider::Publication;
 pub mod registry;
 #[cfg(feature = "relay-server")]
 pub mod relay;
+mod report;
+pub use report::{DeviceReport, EnrollmentState};
 mod rpc;
 mod runtime;
 mod service;
@@ -221,13 +223,19 @@ pub enum Control {
     JoinTailnet {
         contact: Contact,
     },
+    /// Owner-only coordinated enrollment, revocation, presence and discovery view.
+    DeviceReport,
+    /// Wait for that complete view to change. Never grants access.
+    WatchDeviceReport {
+        since: [u8; 32],
+    },
 }
 
 impl Control {
     /// Operations that can wait for a remote host must not occupy owner-only capacity.
     fn uses_data_capacity(&self) -> bool {
         match self {
-            Self::Remote { .. } => true,
+            Self::Remote { .. } | Self::WatchDeviceReport { .. } => true,
             #[cfg(feature = "directory")]
             Self::Directory { .. } | Self::WatchDirectory { .. } | Self::CachedDirectory { .. } => {
                 true

@@ -69,6 +69,10 @@ terminal-engine-browser-iroh connect companion.json
 Open the printed URL. Supply the separate browser access token and claim the writer as usual.
 Pairing authorizes the tunnel, not the terminal. The serving machine fixes the destination.
 Empty relay lists require a reachable direct route. For self-hosted relays, configure the intended relay URLs on both sides before exchanging endpoint data.
+Both JSON files accept an optional `"policy":{"failover":{"mode":"fast"}}` field.
+With configured relays this reduces the direct-path timeout at the cost of more idle traffic.
+Direct-only connections keep the Iroh defaults. Use the same policy at both ends for consistent timing.
+The tunnel never replays browser input. After connection loss, reconnect and claim the writer again.
 
 ### Embed the browser client
 

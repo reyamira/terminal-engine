@@ -332,6 +332,53 @@ impl Registry {
             .snapshot
             .clone()
     }
+    /// One locked read keeps approval and revocation states mutually exclusive.
+    pub(super) fn enrollment(
+        &self,
+    ) -> Result<std::collections::BTreeMap<EndpointId, super::EnrollmentState>> {
+        use super::EnrollmentState;
+        let state = self.state.lock().map_err(|_| Error::Denied)?;
+        if self.unusable.load(Ordering::Acquire) {
+            return Err(Error::Denied);
+        }
+        let mut report = std::collections::BTreeMap::new();
+        for (id, identity) in &state.snapshot.devices {
+            report.insert(
+                *id,
+                if identity.grant.valid() {
+                    EnrollmentState::Approved(identity.clone())
+                } else {
+                    EnrollmentState::Expired(identity.clone())
+                },
+            );
+        }
+        for (id, identity) in &state.snapshot.pending {
+            report.insert(
+                *id,
+                if identity.grant.valid() {
+                    EnrollmentState::Pending(identity.clone())
+                } else {
+                    EnrollmentState::Expired(identity.clone())
+                },
+            );
+        }
+        for (id, guest) in &state.snapshot.guests {
+            report.insert(
+                *id,
+                if guest.identity.grant.valid() {
+                    EnrollmentState::Guest(guest.clone())
+                } else {
+                    EnrollmentState::Expired(guest.identity.clone())
+                },
+            );
+        }
+        for id in &state.revoked {
+            // A new pending invitation can follow an older revocation. Its
+            // owner-visible request takes priority; it still grants no access.
+            report.entry(*id).or_insert(EnrollmentState::Revoked);
+        }
+        Ok(report)
+    }
 
     #[cfg(feature = "directory")]
     pub(super) fn directory_grant(&self, peer: EndpointId) -> Result<super::Grant> {

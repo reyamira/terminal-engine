@@ -34,6 +34,7 @@ pub(super) struct Runtime {
     pub updates: Mutex<()>,
     pub routes: RwLock<Routes>,
     pub changed: Notify,
+    pub reports: tokio::sync::watch::Sender<()>,
 }
 
 struct Route<T> {
@@ -157,6 +158,9 @@ impl Runtime {
             .unwrap_or_else(|e| Err(Error::Uncertain(e.to_string())));
         if matches!(result, Err(Error::Uncertain(_))) {
             self.stop.cancel();
+        }
+        if result.is_ok() {
+            self.reports.send_replace(());
         }
         result
     }
@@ -292,6 +296,16 @@ impl Runtime {
         cmd: Control,
         session_images: bool,
     ) -> Result<Vec<u8>> {
+        if let Control::DeviceReport | Control::WatchDeviceReport { .. } = &cmd {
+            if peer != self.owner {
+                return Err(Error::Denied);
+            }
+            let since = match cmd {
+                Control::WatchDeviceReport { since } => Some(since),
+                _ => None,
+            };
+            return encode(self.device_report(since).await?);
+        }
         if matches!(cmd, Control::Hosts) || cmd.uses_data_capacity() {
             let routes = self.routes.read().await;
             let (grant, end) = if peer == self.owner {
@@ -506,6 +520,7 @@ impl Runtime {
             Control::RevokeDevice { id } => {
                 self.store(move |r| r.device(id, None)).await?;
                 self.apply(id);
+                self.server.release_peer(id).await;
             }
             Control::SetApp { id, identity } => self.set_app(id, Some(identity)).await?,
             Control::SetPublisher { id, identity } => {

@@ -197,10 +197,7 @@ async fn same_connection(
         client.lifecycle() == Lifecycle::Connected,
         "client disconnected"
     );
-    ensure!(
-        client.diagnostics().await["generation"].as_u64() == Some(generation),
-        "client reconnected"
-    );
+    ensure!(client.generation() == generation, "client reconnected");
     println!(
         "SAME_CONNECTION id={} generation={generation} session={:?}",
         before.id, before.session
@@ -270,9 +267,7 @@ async fn exercise(
     let active = server.active();
     ensure!(active.len() == 1, "expected one authenticated connection");
     let before = &active[0];
-    let generation = client.diagnostics().await["generation"]
-        .as_u64()
-        .context("client generation")?;
+    let generation = client.generation();
     let mut replica = Replica::new();
     replica.sync(client).await?;
     expect_output(&mut replica, client, "READY").await?;
@@ -527,18 +522,18 @@ async fn multiple_case(
                 }
                 let _withdrawn = server.withdraw_failed_relay(&home).await?;
                 home = registered_relay(&endpoint, &available).await?;
-                let generation = client.diagnostics().await["generation"].as_u64().context("generation")?;
+                let generation = client.generation();
                 client.disconnect().await;
                 client.reconnect_via(EndpointAddr::new(endpoint.id()).with_relay_url(home.clone())).await?;
                 ensure!(
-                    client.diagnostics().await["generation"].as_u64().is_some_and(|next| next > generation),
+                    client.generation() > generation,
                     "candidate failover did not establish a new generation"
                 );
                 // Saved attachment must survive, but writer authority must not.
                 replica.sync(&client).await?;
                 ensure!(
                     matches!(client.call(Request::Input { id: Uuid::new_v4(), bytes: b"write\n".to_vec() }).await,
-                        Err(terminal_engine_remote::Error::Remote(_))),
+                        Err(terminal_engine_remote::Error::Invalid(_))),
                     "relay reconnect restored writer authority"
                 );
                 ensure!(

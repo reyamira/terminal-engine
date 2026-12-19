@@ -82,6 +82,9 @@ impl Discovery {
             .remembered
             .lock()
             .expect("discovery state poisoned");
+        if remembered.get(&addr.id) == Some(&addr) {
+            return;
+        }
         self.state.memory.set_endpoint_info(addr.clone());
         remembered.insert(addr.id, addr.clone());
         let _ = self.state.events.send(Event::Remembered { addr });
@@ -94,8 +97,10 @@ impl Discovery {
             .remembered
             .lock()
             .expect("discovery state poisoned");
+        if remembered.remove(&id).is_none() {
+            return;
+        }
         self.state.memory.remove_endpoint_info(id);
-        remembered.remove(&id);
         let _ = self.state.events.send(Event::Forgotten { id });
     }
 
@@ -124,6 +129,26 @@ impl Discovery {
     /// Subscribe before calling discovered(). On lag, read discovered() again.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.state.events.subscribe()
+    }
+
+    /// Receive complete private address snapshots, including the initial view.
+    /// Lag automatically triggers a fresh read. No worker runs in the background.
+    /// Addresses do not prove presence or authorize terminal access.
+    pub fn watch(
+        &self,
+    ) -> impl futures_util::Stream<Item = Vec<EndpointAddr>> + Send + Unpin + use<'_> {
+        Box::pin(futures_util::stream::unfold(
+            (self.subscribe(), true),
+            move |(mut events, initial)| async move {
+                if !initial {
+                    match events.recv().await {
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+                Some((self.discovered(), (events, false)))
+            },
+        ))
     }
 
     pub(crate) async fn configure(&self, builder: Builder, id: EndpointId) -> Result<Builder> {
@@ -263,6 +288,19 @@ pub fn subscribe(endpoint: &Endpoint) -> watch::Receiver<Value> {
 mod tests {
     use super::*;
     use iroh::SecretKey;
+
+    #[tokio::test]
+    async fn snapshot_watch_recovers_lag_without_caller_resubscription() {
+        use futures_util::StreamExt;
+        let discovery = Discovery::default();
+        let mut snapshots = discovery.watch();
+        assert!(snapshots.next().await.unwrap().is_empty());
+        let id = SecretKey::generate().public();
+        for port in 1..=80 {
+            discovery.remember(EndpointAddr::from(id).with_ip_addr(([127, 0, 0, 1], port).into()));
+        }
+        assert_eq!(snapshots.next().await.unwrap(), discovery.discovered());
+    }
 
     #[test]
     fn remembered_routes_replace_and_retract_across_clones() {

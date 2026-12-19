@@ -130,17 +130,25 @@ async fn request_frame_boundaries_remain_protocol_specific() {
 
 #[tokio::test]
 async fn endpoint_refuses_unconfigured_relays_and_identity_only_lookup() {
-    for fast in [false, true] {
-        let network = Network::direct(SecretKey::generate());
-        let endpoint = if fast {
-            network.bind_with_fast_failover().await
-        } else {
-            network.bind().await
-        }
-        .unwrap();
+    for policy in [
+        NetworkPolicy::default(),
+        NetworkPolicy {
+            failover: FailoverPolicy::Fast,
+        },
+        NetworkPolicy {
+            failover: FailoverPolicy::Custom {
+                heartbeat: Duration::from_secs(1),
+                idle_timeout: Duration::from_secs(4),
+            },
+        },
+    ] {
+        let endpoint = Network::direct(SecretKey::generate())
+            .bind_with_policy(policy)
+            .await
+            .unwrap();
         let peer = SecretKey::generate().public();
         let relay = "http://127.0.0.1:9".parse().unwrap();
-        // The underlying endpoint must enforce relay policy in either mode.
+        // The endpoint must enforce relay policy under every transport policy.
         assert!(
             endpoint
                 .connect(EndpointAddr::from(peer).with_relay_url(relay), ALPN)
@@ -229,6 +237,112 @@ async fn local_self_hosted_relay_connects_and_discovers_a_direct_path() {
         "same connection"
     );
     drop(request);
+    outgoing.close(0u32.into(), b"done");
+    tokio::join!(server.close(), client.close());
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_restoration_keeps_the_authenticated_connection_and_streams() {
+    let server = Network::direct(SecretKey::generate()).bind().await.unwrap();
+    let client = Network::direct(SecretKey::generate()).bind().await.unwrap();
+    let (outgoing, incoming) = pair(
+        &server,
+        &client,
+        EndpointAddr::from(server.id()).with_ip_addr(loopback(&server)),
+    )
+    .await;
+    let original_binding = binding(&outgoing).unwrap();
+    let mut request = open(&outgoing).await.unwrap();
+    send(&mut request, &"before refresh").await.unwrap();
+    let mut response = accept_stream(&incoming).await.unwrap();
+    assert_eq!(
+        receive::<String>(&mut response).await.unwrap(),
+        "before refresh"
+    );
+
+    assert!(matches!(
+        restore_direct(&client, &outgoing, Duration::ZERO).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        restore_direct(&client, &outgoing, TEST_DEADLINE)
+            .await
+            .unwrap(),
+        DirectRestoration::Direct,
+    );
+    assert_eq!(binding(&outgoing).unwrap(), original_binding);
+    send(&mut request, &"after refresh").await.unwrap();
+    assert_eq!(
+        receive::<String>(&mut response).await.unwrap(),
+        "after refresh"
+    );
+    drop((request, response));
+    outgoing.close(0u32.into(), b"done");
+    assert!(
+        restore_direct(&client, &outgoing, TEST_DEADLINE)
+            .await
+            .is_err()
+    );
+    tokio::join!(server.close(), client.close());
+    assert!(network_change(&client).await.is_err());
+}
+
+#[tokio::test]
+async fn relay_only_restoration_timeout_keeps_the_working_stream() {
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(iroh_relay::server::RelayConfig::new((
+        Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let relay = iroh_relay::server::Server::spawn(config).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap())
+        .parse()
+        .unwrap();
+    let bind = || {
+        Network {
+            secret: SecretKey::generate(),
+            relays: vec![url.clone()],
+        }
+        .builder(&TERMINAL_PROTOCOLS, false, NetworkPolicy::default())
+        .unwrap()
+        .clear_ip_transports()
+        .bind()
+    };
+    let (server, client) = tokio::join!(bind(), bind());
+    let (server, client) = (server.unwrap(), client.unwrap());
+    tokio::time::timeout(TEST_DEADLINE, async {
+        tokio::join!(server.online(), client.online());
+    })
+    .await
+    .expect("local relay registration deadline");
+    let (outgoing, incoming) = pair(
+        &server,
+        &client,
+        EndpointAddr::from(server.id()).with_relay_url(url),
+    )
+    .await;
+    let original_binding = binding(&outgoing).unwrap();
+    let mut request = open(&outgoing).await.unwrap();
+    send(&mut request, &"before deadline").await.unwrap();
+    let mut response = accept_stream(&incoming).await.unwrap();
+    assert_eq!(
+        receive::<String>(&mut response).await.unwrap(),
+        "before deadline"
+    );
+    assert_eq!(
+        restore_direct(&client, &outgoing, Duration::from_millis(10))
+            .await
+            .unwrap(),
+        DirectRestoration::TimedOut,
+    );
+    assert_eq!(binding(&outgoing).unwrap(), original_binding);
+    send(&mut request, &"after deadline").await.unwrap();
+    assert_eq!(
+        receive::<String>(&mut response).await.unwrap(),
+        "after deadline"
+    );
+    drop((request, response));
     outgoing.close(0u32.into(), b"done");
     tokio::join!(server.close(), client.close());
     relay.shutdown().await.unwrap();

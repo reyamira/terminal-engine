@@ -57,6 +57,7 @@ pub(super) async fn serve(
                         #[cfg(feature = "device")]
                         link: None,
                     });
+                    service.active_changed.send_replace(());
                     let _active = ActiveGuard { service: &service, id };
                     let session = ConnectionState {
                         id, peer, grant: &grant, service: &service,
@@ -109,6 +110,7 @@ struct ActiveGuard<'a> {
 impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
         self.service.active.lock().unwrap().remove(&self.id);
+        self.service.active_changed.send_replace(());
     }
 }
 
@@ -157,11 +159,13 @@ impl ConnectionState<'_> {
                 if let Some(live) = self.service.active.lock().unwrap().get_mut(&self.id) {
                     live.info.session = Some(*session);
                 }
+                self.service.active_changed.send_replace(());
             }
             Response::Ok if detaching => {
                 if let Some(live) = self.service.active.lock().unwrap().get_mut(&self.id) {
                     live.info.session = None;
                 }
+                self.service.active_changed.send_replace(());
             }
             _ => {}
         }

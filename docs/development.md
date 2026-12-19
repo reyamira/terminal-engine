@@ -91,6 +91,13 @@ Append `shaped` to test migration with delay, loss and a rate cap. Use
 `multi-relay` to exercise the loss of successive self-hosted relays. Neither
 test crosses a real WAN. For two authorized machines, follow the [wan_pair
 example](../crates/remote/examples/wan_pair.rs). Use separate test identities.
+For an operator-controlled migration check, set `"roam":true` on the client only.
+Configure an authorized relay on both machines and keep it reachable throughout.
+Wait for the first direct sample. At the second prompt, interrupt only the direct path.
+Restore it at the fourth prompt. Allow enough time in the host and client `seconds` budgets.
+The client requires direct, relay, relay, direct and direct samples on one connection before testing explicit replacement.
+These samples record the selected path, not proof of the underlying physical network.
+Record the interface changes separately. Never disrupt a production network for this check.
 
 For a live read-only check, run `cargo run -p terminal-engine-remote --features tailnet --example reliability_tailnet -- --help`.
 `status` checks one LocalAPI socket without contacting peers. `listen` and

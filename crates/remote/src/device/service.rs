@@ -230,6 +230,7 @@ impl Device {
             updates: Mutex::new(()),
             routes,
             changed: Notify::new(),
+            reports: tokio::sync::watch::channel(()).0,
         };
         let path = dir.join("control.json");
         let mut out = tempfile::NamedTempFile::new_in(dir)?;

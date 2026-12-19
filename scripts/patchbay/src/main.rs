@@ -3,6 +3,9 @@
 //! Exit 77 means missing platform support when --require is supplied.
 
 #[cfg(target_os = "linux")]
+mod controlled;
+
+#[cfg(target_os = "linux")]
 mod relay;
 
 #[cfg(target_os = "linux")]
@@ -11,9 +14,52 @@ mod topology;
 fn main() -> std::process::ExitCode {
     let mut require = false;
     let mut case = "all";
-    for arg in std::env::args().skip(1) {
+    let mut quick = false;
+    let mut rounds = None;
+    let mut profile = "all";
+    let mut direction = "symmetric";
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--require" => require = true,
+            "--quick" => quick = true,
+            "--rounds" => {
+                rounds = match args.next().and_then(|value| value.parse::<usize>().ok()) {
+                    Some(value @ 1..=100) => Some(value),
+                    _ => {
+                        eprintln!("--rounds requires an integer between 1 and 100");
+                        return std::process::ExitCode::from(2);
+                    }
+                };
+            }
+            "--profile" => {
+                profile = match args.next().as_deref() {
+                    Some("all") => "all",
+                    Some("delay-jitter") => "delay-jitter",
+                    Some("random-loss") => "random-loss",
+                    Some("burst-loss") => "burst-loss",
+                    Some("reorder-duplicate") => "reorder-duplicate",
+                    Some("bottleneck") => "bottleneck",
+                    _ => {
+                        eprintln!(
+                            "--profile requires all, delay-jitter, random-loss, burst-loss, reorder-duplicate, or bottleneck"
+                        );
+                        return std::process::ExitCode::from(2);
+                    }
+                };
+            }
+            "--direction" => {
+                direction = match args.next().as_deref() {
+                    Some("symmetric") => "symmetric",
+                    Some("client-send") => "client-send",
+                    Some("host-send") => "host-send",
+                    _ => {
+                        eprintln!("--direction requires symmetric, client-send, or host-send");
+                        return std::process::ExitCode::from(2);
+                    }
+                };
+            }
+            "controlled" => case = "controlled",
             "outage" => case = "outage",
             "migration" => case = "migration",
             "relay" => case = "relay",
@@ -22,7 +68,7 @@ fn main() -> std::process::ExitCode {
             "all" => case = "all",
             "--help" | "-h" => {
                 println!(
-                    "Usage: terminal-engine-patchbay [--require] [all|outage|migration|shaped|relay|multi-relay]"
+                    "Usage: terminal-engine-patchbay [--require] [all|outage|migration|shaped|controlled|relay|multi-relay]"
                 );
                 println!("relay tests direct/relay recovery and multiple local relay failures.");
                 println!(
@@ -31,6 +77,18 @@ fn main() -> std::process::ExitCode {
                 println!(
                     "multi-relay tests candidate fallback and event-driven failed-home recovery."
                 );
+                println!(
+                    "controlled runs numbered input, an exact read-only observer, and transfers across repeated NAT transitions."
+                );
+                println!(
+                    "Controlled options: --quick --rounds N --profile NAME --direction symmetric|client-send|host-send"
+                );
+                println!(
+                    "Profiles: delay-jitter, random-loss, burst-loss, reorder-duplicate, bottleneck, all."
+                );
+                println!("Requires Linux user/mount/network namespaces and namespace");
+                println!("CAP_NET_ADMIN, CAP_NET_RAW, CAP_SYS_ADMIN; ip, nft, tc, sch_netem,");
+                println!("sch_tbf, /bin/sh, stty, and usable devpts.");
                 println!("These are isolated network simulations, not real WAN tests.");
                 println!("Missing Linux namespace, kernel, command, or PTY support prints SKIP.");
                 println!("--require makes a skip exit with status 77 instead of 0.");
@@ -42,7 +100,14 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
-    run(require, case)
+    run(
+        require,
+        case,
+        quick,
+        rounds.unwrap_or(if quick { 2 } else { 4 }),
+        profile,
+        direction,
+    )
 }
 
 fn skip(require: bool, reason: impl std::fmt::Display) -> std::process::ExitCode {
@@ -51,7 +116,14 @@ fn skip(require: bool, reason: impl std::fmt::Display) -> std::process::ExitCode
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run(require: bool, _case: &str) -> std::process::ExitCode {
+fn run(
+    require: bool,
+    _case: &str,
+    _quick: bool,
+    _rounds: usize,
+    _profile: &str,
+    _direction: &str,
+) -> std::process::ExitCode {
     skip(
         require,
         "Linux user, mount, and network namespaces are required",
@@ -59,7 +131,14 @@ fn run(require: bool, _case: &str) -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-fn run(require: bool, case: &str) -> std::process::ExitCode {
+fn run(
+    require: bool,
+    case: &str,
+    quick: bool,
+    rounds: usize,
+    profile: &str,
+    direction: &str,
+) -> std::process::ExitCode {
     // This must precede every thread, including the Tokio runtime.
     if let Err(error) = topology::bootstrap() {
         return skip(require, format_args!("{error:#}"));
@@ -89,6 +168,9 @@ fn run(require: bool, case: &str) -> std::process::ExitCode {
             Err(error) => return skip(require, format_args!("platform setup: {error:#}")),
         };
         let result = async {
+            if case == "controlled" || case == "all" {
+                controlled::run(&lab, quick, rounds, profile, direction).await?;
+            }
             topology::run(&lab, case).await?;
             drop(lab);
             if case == "all" {

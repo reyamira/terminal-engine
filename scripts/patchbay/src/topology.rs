@@ -74,10 +74,10 @@ pub fn bootstrap() -> Result<()> {
 pub struct Topology {
     // Retain the lab until every endpoint, PTY, and device task has stopped.
     _lab: Lab,
-    host: Device,
-    client: Device,
-    first: Router,
-    alternate: Router,
+    pub(super) host: Device,
+    pub(super) client: Device,
+    pub(super) first: Router,
+    pub(super) alternate: Router,
 }
 
 pub async fn prepare() -> Result<Topology> {
@@ -238,7 +238,7 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
                 let client = Client::connect(Network::direct(key.clone()), addr.clone()).await?;
                 let sibling = Client::connect(Network::direct(key), addr.clone()).await?;
                 let observer = Client::connect(Network::direct(observer_key), addr).await?;
-                let active = server_identity(&client).await?;
+                let active = client.generation();
                 if scenario == Scenario::Shaped {
                     shape(&device).await?;
                 }
@@ -252,7 +252,7 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
                     client.call(Request::Claim).await?;
                     observer.call(Request::Attach { session }).await?;
                     ensure!(
-                        matches!(observer.call(Request::Claim).await, Err(Error::Remote(_))),
+                        matches!(observer.call(Request::Claim).await, Err(Error::Denied)),
                         "read-only observer acquired writer authority"
                     );
                     let mut observed = Replica::new();
@@ -281,7 +281,7 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
                             shape(&device).await?;
                         }
                         ensure!(
-                            server_identity(&client).await? == active,
+                            client.generation() == active,
                             "address migration reconnected the client"
                         );
                     }
@@ -299,10 +299,7 @@ async fn case(topology: &Topology, scenario: Scenario) -> Result<()> {
                     )?;
                     expect_output(&mut observed, &observer, "REPORT=3").await?;
                     ensure!(
-                        !replica
-                            .session()?
-                            .screen_text()?
-                            .contains("BAD-INPUT"),
+                        !replica.session()?.screen_text()?.contains("BAD-INPUT"),
                         "PTY received unexpected input"
                     );
                     ensure!(
@@ -373,7 +370,7 @@ async fn outage(client: &Client, device: &Device, replica: &mut Replica, seed: U
                     bytes: b"write\n".to_vec(),
                 })
                 .await,
-            Err(Error::Remote(_))
+            Err(Error::Invalid(_))
         ),
         "reconnect restored writer authority"
     );
@@ -420,12 +417,6 @@ async fn migration(
         "migration disconnected"
     );
     Ok(())
-}
-
-async fn server_identity(client: &Client) -> Result<u64> {
-    client.diagnostics().await["generation"]
-        .as_u64()
-        .context("client connection generation")
 }
 
 async fn shape(device: &Device) -> Result<()> {

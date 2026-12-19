@@ -26,6 +26,7 @@ mod launch;
 pub mod mobility;
 mod network;
 mod protocol;
+pub mod recovery;
 mod remote_error;
 mod replica;
 mod request;
@@ -46,7 +47,10 @@ pub use identity::{generate_key, read_key};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 pub use keys::{KeyAction, KeyInput, PhysicalKey};
 pub use launch::Capture;
-pub use network::{ALPN as TERMINAL_ALPN, NEGOTIATION_ALPN, Network};
+pub use network::{
+    ALPN as TERMINAL_ALPN, DirectRestoration, FailoverPolicy, NEGOTIATION_ALPN, Network,
+    NetworkEvent, NetworkPolicy,
+};
 pub use protocol::*;
 pub use remote_error::RemoteFailure;
 pub use replica::{Replica, SyncOutcome};

@@ -1,6 +1,7 @@
 use std::{process::Command, time::Duration};
 use terminal_engine_remote::{
-    Access, Host, InputStatus, Launch, Network, SecretKey, Server, target::Target,
+    Access, Client, Host, InputStatus, Launch, Network, Request, RouteKind, SecretKey, Server,
+    mobility::RecoveryEvent, recovery::Controller, target::Target,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -35,6 +36,58 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None,
     )
     .await?;
+    let session = server.sessions().await?[0];
+    let client = Client::connect(Network::direct(key.clone()), server.addr()).await?;
+    let mut health = client.subscribe_continuous_route_health();
+    let control = Controller::attach(client.clone(), session, Default::default()).await?;
+    for cycle in 0..8 {
+        health
+            .wait_for(|route| route.selected == Some(RouteKind::Direct))
+            .await?;
+        assert!(client.path_stats().await?.iter().any(|path| path.selected));
+        control.claim_writer().await?;
+        let mut changes = server.subscribe_active();
+        let writer = loop {
+            if let Some(active) = server
+                .active()
+                .into_iter()
+                .find(|link| link.session == Some(session))
+            {
+                break active.id;
+            }
+            changes.changed().await?;
+        };
+        assert!(server.disconnect(writer));
+        health.wait_for(|route| !route.connected).await?;
+        control.recover(RecoveryEvent::Retry).await?;
+        assert!(matches!(
+            client
+                .call(Request::Resize {
+                    columns: 81,
+                    rows: 25
+                })
+                .await,
+            Err(terminal_engine_remote::Error::Invalid(_))
+        ));
+        while !server
+            .active()
+            .iter()
+            .any(|entry| entry.id != writer && entry.session == Some(session))
+        {
+            changes.changed().await?;
+        }
+        #[cfg(target_os = "linux")]
+        if cycle == 0 || cycle == 7 {
+            let descriptors = std::fs::read_dir("/proc/self/fd")?.count();
+            let tasks = std::fs::read_dir("/proc/self/task")?.count();
+            println!(
+                "replacement {}: {descriptors} descriptors, {tasks} threads",
+                cycle + 1
+            );
+        }
+    }
+    client.close().await;
+    drop(control);
     let source = Target::remote(Network::direct(key), server.addr()).await?;
     let ids = source.sessions().await?;
     let mut terminal = source.attach(ids[0]).await?;

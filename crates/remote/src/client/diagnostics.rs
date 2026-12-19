@@ -1,14 +1,18 @@
 //! Native path events and privacy-safe transport snapshots.
 
 use futures_util::StreamExt;
-use iroh::{
-    Endpoint, Watcher,
-    endpoint::{Connection, PathEventStream},
-};
+use iroh::{Watcher, endpoint::PathEventStream};
 use tokio::sync::watch;
 
-use super::{Client, ClientPath, RouteHealth, RouteKind};
+use super::{Client, ClientPath, RouteHealth};
 use crate::Result;
+
+mod events;
+mod stats;
+mod subscription;
+pub use events::TransportEvent;
+pub use stats::{PathSnapshot, PathStats};
+use stats::{path_snapshots, route_snapshot};
 
 impl Client {
     /// Local content-free typed evidence. Never waits behind an outstanding
@@ -28,7 +32,7 @@ impl Client {
             transport_snapshot_available: state.is_some(),
             protocol_version: live.map(|live| live.protocol.version),
             legacy_protocol: live.map(|live| live.protocol.legacy),
-            route: live.map(|live| route_snapshot(&self.inner.endpoint, &live.connection)),
+            route: live.map(|live| route_snapshot(&self.inner.endpoint, Some(&live.connection))),
             commands,
         }
     }
@@ -45,6 +49,12 @@ impl Client {
                 rtt: path.rtt(),
             })
             .collect())
+    }
+
+    /// Privacy-safe per-path QUIC measurements. No address or stable path ID is exposed.
+    /// Counters are sampled on demand; the method does not send any network request.
+    pub async fn path_stats(&self) -> Result<Vec<PathSnapshot>> {
+        Ok(path_snapshots(&self.connection().await?))
     }
 
     /// Native path events include migration, closure, and lag notifications.
@@ -64,7 +74,7 @@ impl Client {
                     "capabilities": (["physical_key", "artifacts", "visible_view", "connection_replacement", "files", "artifact_blobs", "semantic_snapshot", "semantic_subscription", "collaboration"]
                         .into_iter().filter(|name| live.protocol.capabilities.supports(name)).collect::<Vec<_>>()),
                 })),
-                state.live.as_ref().map(|live| route_snapshot(&self.inner.endpoint, &live.connection)),
+                state.live.as_ref().map(|live| route_snapshot(&self.inner.endpoint, Some(&live.connection))),
             )
         });
         let available = snapshot.is_some();
@@ -82,7 +92,7 @@ impl Client {
     pub async fn route_health(&self) -> Result<RouteHealth> {
         Ok(route_snapshot(
             &self.inner.endpoint,
-            &self.connection().await?,
+            Some(&self.connection().await?),
         ))
     }
 
@@ -91,14 +101,14 @@ impl Client {
     pub async fn subscribe_route_health(&self) -> Result<watch::Receiver<RouteHealth>> {
         let connection = self.connection().await?;
         let endpoint = self.inner.endpoint.clone();
-        let (sender, receiver) = watch::channel(route_snapshot(&endpoint, &connection));
+        let (sender, receiver) = watch::channel(route_snapshot(&endpoint, Some(&connection)));
         tokio::spawn(async move {
             let mut paths = connection.paths_stream();
             let mut relays = endpoint.home_relay_status();
             loop {
                 // Subscribe before resampling: a change can precede the first task poll.
                 sender.send_if_modified(|previous| {
-                    let current = route_snapshot(&endpoint, &connection);
+                    let current = route_snapshot(&endpoint, Some(&connection));
                     if *previous == current {
                         return false;
                     }
@@ -117,39 +127,10 @@ impl Client {
                     },
                 }
             }
-            sender.send_replace(route_snapshot(&endpoint, &connection));
+            sender.send_replace(route_snapshot(&endpoint, Some(&connection)));
         });
         Ok(receiver)
     }
-}
-
-fn route_snapshot(endpoint: &Endpoint, connection: &Connection) -> RouteHealth {
-    let relays = endpoint.home_relay_status().get();
-    let mut health = RouteHealth {
-        connected: connection.close_reason().is_none(),
-        home_relays: relays.len(),
-        connected_home_relays: relays.iter().filter(|relay| relay.is_connected()).count(),
-        failed_home_relays: relays
-            .iter()
-            .filter(|relay| relay.last_error().is_some())
-            .count(),
-        ..RouteHealth::default()
-    };
-    for path in connection.paths().iter() {
-        health.direct_paths += usize::from(path.is_ip());
-        health.relay_paths += usize::from(path.is_relay());
-        if health.connected && path.is_selected() {
-            health.selected = if path.is_ip() {
-                Some(RouteKind::Direct)
-            } else if path.is_relay() {
-                Some(RouteKind::Relay)
-            } else {
-                None
-            };
-            health.selected_rtt_micros = Some(path.rtt().as_micros().min(u64::MAX as u128) as u64);
-        }
-    }
-    health
 }
 
 fn command_snapshot(evidence: &super::CommandEvidence) -> crate::telemetry::CommandSnapshot {

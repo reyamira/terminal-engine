@@ -60,6 +60,21 @@ pub struct NetworkMetrics {
     pub selected_route_changes: u64,
 }
 
+/// Counts explicitly received events, not inferred history or application recovery.
+/// Missing events are counted separately; they never fabricate path transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TransportMetrics {
+    pub events: u64,
+    pub recovery_started: u64,
+    pub recovery_succeeded: u64,
+    pub recovery_stopped: u64,
+    pub paths_opened: u64,
+    pub paths_closed: u64,
+    pub path_selections: u64,
+    pub native_events_missed: u64,
+    pub subscription_events_missed: u64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RemoteTelemetrySnapshot {
     pub connection: Option<ConnectionSnapshot>,
@@ -77,6 +92,7 @@ pub struct RemoteTelemetry {
     network: NetworkMetrics,
     last_generation: Option<u64>,
     last_route: Option<Option<crate::RouteKind>>,
+    transport: TransportMetrics,
 }
 
 impl RemoteTelemetry {
@@ -87,6 +103,7 @@ impl RemoteTelemetry {
             network: NetworkMetrics::default(),
             last_generation: None,
             last_route: None,
+            transport: TransportMetrics::default(),
         })
     }
 
@@ -140,6 +157,40 @@ impl RemoteTelemetry {
             }
         }
         self.connection = Some(snapshot);
+    }
+
+    /// Record a privacy-safe subscription event without inferring missed transitions.
+    /// This does not replace the last on-demand connection snapshot.
+    pub fn observe_transport_event(&mut self, event: &crate::TransportEvent) {
+        use crate::TransportEvent;
+        self.transport.events = self.transport.events.saturating_add(1);
+        let counter = match event {
+            TransportEvent::RecoveryStarted { .. } => &mut self.transport.recovery_started,
+            TransportEvent::RecoverySucceeded { .. } => &mut self.transport.recovery_succeeded,
+            TransportEvent::RecoveryStopped { .. } => &mut self.transport.recovery_stopped,
+            TransportEvent::PathOpened { .. } => &mut self.transport.paths_opened,
+            TransportEvent::PathClosed { .. } => &mut self.transport.paths_closed,
+            TransportEvent::PathSelected { .. } => &mut self.transport.path_selections,
+            TransportEvent::PathEventsLagged { missed, .. } => {
+                self.transport.native_events_missed =
+                    self.transport.native_events_missed.saturating_add(*missed);
+                return;
+            }
+            TransportEvent::Lifecycle { .. } => return,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    /// Supply the missed count from broadcast::error::RecvError::Lagged.
+    pub fn observe_transport_lag(&mut self, missed: u64) {
+        self.transport.subscription_events_missed = self
+            .transport
+            .subscription_events_missed
+            .saturating_add(missed);
+    }
+
+    pub fn transport_metrics(&self) -> TransportMetrics {
+        self.transport
     }
 
     /// The caller supplies evidence from an authorized owner, never remote payloads.
@@ -197,5 +248,30 @@ mod tests {
         assert_eq!(report.network.selected_route_changes, 1);
         assert_eq!(report.network.unavailable_snapshots, 1);
         assert_eq!(report.metrics.latency.network_round_trip.samples, 2);
+    }
+
+    #[test]
+    fn event_loss_does_not_invent_migration_or_recovery() {
+        use crate::TransportEvent;
+        let mut telemetry = RemoteTelemetry::new(4).unwrap();
+        for event in [
+            TransportEvent::RecoveryStarted { generation: 2 },
+            TransportEvent::PathEventsLagged {
+                generation: 2,
+                missed: 6,
+            },
+            TransportEvent::RecoveryStopped { generation: 2 },
+        ] {
+            telemetry.observe_transport_event(&event);
+        }
+        telemetry.observe_transport_lag(3);
+        let metrics = telemetry.transport_metrics();
+        assert_eq!(metrics.recovery_started, 1);
+        assert_eq!(metrics.recovery_stopped, 1);
+        assert_eq!(metrics.recovery_succeeded, 0);
+        assert_eq!(metrics.path_selections, 0);
+        assert_eq!(metrics.native_events_missed, 6);
+        assert_eq!(metrics.subscription_events_missed, 3);
+        assert!(telemetry.snapshot().connection.is_none());
     }
 }

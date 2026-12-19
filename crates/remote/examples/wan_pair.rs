@@ -19,6 +19,9 @@
 //! HTTPS and literal IP addresses. The host waits for an actual registration.
 //! The client rejects target relay URLs absent from its configuration.
 //! Start the client with the same consent flag and `client client.json`.
+//! Optionally set `"roam":true` on the client with a controlled relay on both
+//! ends. The operator must arrange direct loss and restoration when prompted.
+//! A selected-path sample alone does not prove physical interface changes.
 //!
 //! The host permits only the pinned peer, serves one disposable counting PTY,
 //! exposes no file root or pairing ALPN, and serves for at most 300 seconds. The
@@ -48,7 +51,7 @@ use iroh::Watcher;
 use serde::Deserialize;
 use terminal_engine_remote::{
     Access, Client, EndpointAddr, EndpointId, Host, InputStatus, Launch, Network, RelayUrl,
-    Replica, Request, Response, Server, Uuid, device::Grant, generate_key, read_key,
+    Replica, Request, Response, RouteKind, Server, Uuid, device::Grant, generate_key, read_key,
 };
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
@@ -63,6 +66,8 @@ struct Config {
     seconds: u64,
     #[serde(default)]
     target: Option<EndpointAddr>,
+    #[serde(default)]
+    roam: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +100,9 @@ impl Config {
             {
                 return Err("relay must be an explicit external HTTPS unicast address without credentials, query, or fragment".into());
             }
+        }
+        if self.roam && (role != Role::Client || self.relays.is_empty()) {
+            return Err("roam requires a client and an explicit controlled relay".into());
         }
         match (role, &self.target) {
             (Role::Host, None) => {}
@@ -178,7 +186,7 @@ async fn main() -> Result<()> {
             let client =
                 tokio::time::timeout(Duration::from_secs(15), Client::connect(network, target))
                     .await??;
-            let result = tokio::time::timeout(duration, exercise(&client)).await;
+            let result = tokio::time::timeout(duration, exercise(&client, config.roam)).await;
             client.close().await;
             result??;
             Ok(())
@@ -294,7 +302,7 @@ async fn expect(replica: &mut Replica, client: &Client, expected: &str) -> Resul
     }
 }
 
-async fn exercise(client: &Client) -> Result<()> {
+async fn exercise(client: &Client, roam: bool) -> Result<()> {
     let Response::Sessions(sessions) = client.call(Request::List).await? else {
         return Err("expected session list".into());
     };
@@ -313,7 +321,19 @@ async fn exercise(client: &Client) -> Result<()> {
     replica.sync(client).await?;
     expect(&mut replica, client, "WAN-READY").await?;
     let seed = Uuid::new_v4();
+    let generation = client.generation();
+    let mut routes = client.subscribe_route_health().await?;
     for count in 1..=5 {
+        let expected = match count {
+            2 | 3 => RouteKind::Relay,
+            _ => RouteKind::Direct,
+        };
+        if roam {
+            println!("WAIT sample={count} selected={expected:?} (operator controls network)");
+            routes
+                .wait_for(|route| route.connected && route.selected == Some(expected))
+                .await?;
+        }
         let start = Instant::now();
         input(
             client,
@@ -322,21 +342,24 @@ async fn exercise(client: &Client) -> Result<()> {
         )
         .await?;
         expect(&mut replica, client, &format!("WAN-W={count}")).await?;
+        let elapsed = start.elapsed();
+        let route = client.route_health().await?;
+        if roam && route.selected != Some(expected) {
+            return Err("path changed during the sample".into());
+        }
         println!(
-            "PTY_ROUND_TRIP sample={count} elapsed_us={}",
-            start.elapsed().as_micros()
+            "PTY_ROUND_TRIP sample={count} elapsed_us={} selected={:?}",
+            elapsed.as_micros(),
+            route.selected
         );
     }
-    let before = client.diagnostics().await["generation"]
-        .as_u64()
-        .ok_or("missing generation")?;
+    if client.generation() != generation {
+        return Err("transport replacement during the five writes is not migration".into());
+    }
     client.disconnect().await;
     client.network_change().await?;
     client.reconnect().await?;
-    if !client.diagnostics().await["generation"]
-        .as_u64()
-        .is_some_and(|next| next > before)
-    {
+    if client.generation() <= generation {
         return Err("reconnect did not change generation".into());
     }
     // Sync must use the saved attachment; never issue a second Attach.
@@ -348,7 +371,7 @@ async fn exercise(client: &Client) -> Result<()> {
                 bytes: b"write\n".to_vec()
             })
             .await,
-        Err(terminal_engine_remote::Error::Remote(_))
+        Err(terminal_engine_remote::Error::Invalid(_))
     ) {
         return Err("reconnect restored writer authority".into());
     }
@@ -383,6 +406,7 @@ mod tests {
             relays: Vec::new(),
             seconds: 60,
             target: None,
+            roam: false,
         }
     }
 
@@ -422,5 +446,13 @@ mod tests {
         }
         cfg.relays = vec!["https://192.0.2.1".parse().unwrap()];
         assert!(cfg.validate(Role::Client).is_ok());
+        cfg.roam = true;
+        assert!(cfg.validate(Role::Client).is_ok());
+        cfg.target = None;
+        assert!(cfg.validate(Role::Host).is_err());
+        cfg.target =
+            Some(EndpointAddr::new(cfg.peer).with_ip_addr("192.0.2.1:4433".parse().unwrap()));
+        cfg.relays.clear();
+        assert!(cfg.validate(Role::Client).is_err());
     }
 }
