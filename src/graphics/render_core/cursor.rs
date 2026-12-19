@@ -186,6 +186,11 @@ impl Default for CursorPolicy {
 impl CursorPolicy {
     const PHASE: Duration = Duration::from_millis(600);
 
+    #[cfg(feature = "render-gpu")]
+    pub(crate) fn focused(&self) -> bool {
+        self.focused
+    }
+
     pub(crate) fn render_state(&self) -> CursorRenderState {
         self.state
     }

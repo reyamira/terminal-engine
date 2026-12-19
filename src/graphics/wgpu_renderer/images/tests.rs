@@ -198,6 +198,140 @@ fn native_textures_match_cpu_crops_layers_alpha_and_retention() -> Result<()> {
 
 #[test]
 #[ignore = "requires a physical Vulkan GPU"]
+#[cfg(feature = "render-cpu")]
+fn animated_clipped_placements_match_full_redraw_after_lifecycle_changes() -> Result<()> {
+    let (device, queue) = native_device()?;
+    let resources = GpuResources::new(&device, &queue);
+    let options = RenderOptions {
+        cell_width: 4,
+        cell_height: 4,
+        baseline: 3.0,
+        padding: 2,
+        show_cursor: false,
+        ..Default::default()
+    };
+    let cpu = crate::headless::Renderer::new(options.clone())?;
+    let mut cpu_target = cpu.target();
+    let mut retained = resources.renderer(options.clone())?;
+    let mut session = Session::replay(SessionOptions {
+        columns: 6,
+        rows: 4,
+        cell_width: 4,
+        cell_height: 4,
+        shell_integration: false,
+        ..Default::default()
+    })?;
+    session.set_theme(&Theme {
+        background: Some(0x203040),
+        ..Default::default()
+    })?;
+    session.feed(b"\x1b[?25l\x1b[H")?;
+    transmit(
+        &mut session,
+        "a=T,f=32,i=1,s=2,v=2,c=4,r=3,z=-1,C=1",
+        &[255, 0, 0, 255].repeat(4),
+    )?;
+    transmit(
+        &mut session,
+        "a=f,f=32,i=1,s=2,v=2,z=60000",
+        &[0, 0, 255, 200].repeat(4),
+    )?;
+    // Scroll the first placement above the viewport, then crop another at its right edge.
+    session.feed(
+        b"\x1b[4;1H\n\x1b[1;6H\x1b_Ga=p,i=1,p=2,x=1,w=1,h=2,c=2,r=3,X=2,Y=1,z=1,C=1,q=2\x1b\\",
+    )?;
+    assert!(
+        session
+            .frame()?
+            .placements
+            .iter()
+            .any(|placement| placement.row < 0)
+    );
+    retained.render(&mut session)?;
+    let source_texture = retained.images.textures[&1].texture.clone();
+    let first = retained.images.textures[&1].generation;
+    for transition in 0..7 {
+        match transition {
+            1 => {
+                session.feed(b"\x1b_Ga=a,i=1,r=1,z=25,q=2\x1b\\\x1b_Ga=a,i=1,s=3,q=2\x1b\\")?;
+                retained.render(&mut session)?;
+                let deadline = session.next_deadline().expect("native animation deadline");
+                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+                retained.render(&mut session)?;
+                session.feed(b"\x1b_Ga=a,i=1,s=1,q=2\x1b\\")?;
+                assert_ne!(retained.images.textures[&1].generation, first);
+                assert_eq!(retained.images.textures[&1].texture, source_texture);
+            }
+            2 => session.feed(b"\x1b[2;2H\x1b[48;2;70;100;30m \x1b[0m")?,
+            3 => session.resize(5, 3, 4, 4)?,
+            4 => {
+                // A hidden consumer skips these changes and renders only the final state.
+                transmit(
+                    &mut session,
+                    "a=f,f=32,i=1,r=2,s=2,v=2",
+                    &[0, 255, 0, 96].repeat(4),
+                )?;
+                transmit(
+                    &mut session,
+                    "a=f,f=32,i=1,r=2,s=2,v=2",
+                    &[240, 180, 20, 255].repeat(4),
+                )?;
+            }
+            5 => {
+                retained.trim_caches()?;
+                cpu_target.invalidate();
+            }
+            6 => {
+                pollster::block_on(retained.recover(&resources))?;
+                cpu_target.invalidate();
+            }
+            _ => {}
+        }
+        retained.render(&mut session)?;
+        if transition == 2 {
+            assert!(!retained.scene.layers_changed);
+            assert!(retained.scene.dirty.len() < session.frame()?.rows as usize);
+        }
+        let texture = retained.native_texture();
+        let mut readback = Readback::new(&device, texture.width(), texture.height())?;
+        let pixels = readback.read(&device, &queue, texture)?;
+        let mut fresh = resources.renderer(options.clone())?;
+        fresh.render(&mut session)?;
+        assert_eq!(
+            pixels,
+            readback.read(&device, &queue, fresh.native_texture())?,
+            "GPU retained/full mismatch after transition {transition}"
+        );
+        let cpu_pixels = cpu_target.render_session(&mut session)?.rgba();
+        assert_eq!(
+            cpu_pixels,
+            cpu.render_session(&mut session)?.rgba(),
+            "CPU retained/full mismatch after transition {transition}"
+        );
+        for (index, (gpu, cpu)) in pixels
+            .chunks_exact(4)
+            .zip(cpu_pixels.chunks_exact(4))
+            .enumerate()
+        {
+            for channel in 0..4 {
+                assert!(
+                    gpu[channel].abs_diff(cpu[channel]) <= 3,
+                    "transition={transition} pixel={index} channel={channel}: GPU={gpu:?} CPU={cpu:?}"
+                );
+            }
+        }
+        retained.render(&mut session)?;
+        assert!(retained.scene.dirty.is_empty());
+        assert!(!retained.scene.layers_changed);
+        if transition <= 4 {
+            assert_eq!(retained.images.textures[&1].texture, source_texture);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a physical Vulkan GPU"]
 fn native_texture_storage_rejects_aggregate_budget_overflow() -> Result<()> {
     let (device, queue) = native_device()?;
     let shared = ImageResources::new(&device);

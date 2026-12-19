@@ -195,3 +195,203 @@ fn overlapping_sprite_covers_underline_without_hiding_other_decorations() {
         );
     }
 }
+
+#[test]
+fn hyperlink_hover_tracks_wrapped_native_spans_and_independent_views() {
+    let mut session = Session::replay(SessionOptions {
+        columns: 6,
+        rows: 3,
+        ..Default::default()
+    })
+    .unwrap();
+    session
+        .feed(b"\x1b[?25l\x1b]8;;https://example.test\x1b\\abcdefgh\x1b]8;;\x1b\\")
+        .unwrap();
+    let mut view = session.view().unwrap();
+    let options = RenderOptions {
+        show_cursor: false,
+        ..Default::default()
+    };
+    let mut hovered = scene(options.clone());
+    let mut other = scene(options);
+    hovered.update(Source::View(&mut view)).unwrap();
+    other.update(Source::Session(&mut session)).unwrap();
+    assert!(hovered.rows.iter().all(|row| row.underlines.is_empty()));
+    assert!(hovered.hyperlink.set(Some((1, 1))));
+    hovered.update(Source::View(&mut view)).unwrap();
+    assert_eq!(hovered.dirty, vec![0, 1]);
+    assert!(!hovered.rows[0].underlines.is_empty());
+    assert!(!hovered.rows[1].underlines.is_empty());
+    assert!(hovered.rows[2].underlines.is_empty());
+    other.update(Source::Session(&mut session)).unwrap();
+    assert!(other.dirty.is_empty());
+    assert!(other.rows.iter().all(|row| row.underlines.is_empty()));
+    hovered.update(Source::View(&mut view)).unwrap();
+    assert!(hovered.dirty.is_empty());
+    hovered.hyperlink.set(Some((5, 2)));
+    hovered.update(Source::View(&mut view)).unwrap();
+    assert_eq!(hovered.dirty, vec![0, 1]);
+    assert!(hovered.rows.iter().all(|row| row.underlines.is_empty()));
+    hovered.hyperlink.set(Some((0, 0)));
+    hovered.update(Source::View(&mut view)).unwrap();
+    session.feed(b"\x1b[1;1H\x1b[2K").unwrap();
+    hovered.update(Source::View(&mut view)).unwrap();
+    assert!(hovered.rows.iter().all(|row| row.underlines.is_empty()));
+}
+
+#[test]
+fn hyperlink_hover_keeps_selection_search_and_native_decoration_colors() {
+    let mut session = Session::replay(SessionOptions {
+        columns: 12,
+        rows: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    session
+        .feed(b"\x1b[?25l\x1b]8;;https://example.test\x1b\\find\x1b]8;;\x1b\\")
+        .unwrap();
+    session.search("find", None).unwrap();
+    let options = RenderOptions {
+        show_cursor: false,
+        selection_foreground: 0x123456,
+        selection_background: 0xabcdef,
+        ..Default::default()
+    };
+    let mut scene = scene(options);
+    scene.hyperlink.set(Some((0, 0)));
+    scene.update(Source::Session(&mut session)).unwrap();
+    let search_color = scene.rows[0].text[0].color;
+    assert!(
+        scene.rows[0]
+            .underlines
+            .iter()
+            .all(|line| line.color == search_color)
+    );
+    session
+        .select(crate::SelectionInput {
+            kind: "range".into(),
+            column: 0,
+            row: 0,
+            end_column: Some(3),
+            end_row: Some(0),
+            rectangle: false,
+        })
+        .unwrap();
+    scene.update(Source::Session(&mut session)).unwrap();
+    assert_eq!(scene.rows[0].text[0].color, 0x123456);
+    assert!(
+        scene.rows[0]
+            .underlines
+            .iter()
+            .all(|line| line.color == 0x123456)
+    );
+    scene.hyperlink.set(None);
+    scene.update(Source::Session(&mut session)).unwrap();
+    assert_eq!(scene.dirty, vec![0]);
+    assert!(scene.rows[0].underlines.is_empty());
+    assert_eq!(scene.rows[0].text[0].color, 0x123456);
+    session.clear_selection().unwrap();
+    session.search("", None).unwrap();
+    session
+        .feed(b"\r\x1b]8;;https://example.test\x1b\\\x1b[4:3;58:2::230:120:10mfind\x1b[0m\x1b]8;;\x1b\\")
+        .unwrap();
+    scene.update(Source::Session(&mut session)).unwrap();
+    let native = scene.rows[0]
+        .underlines
+        .iter()
+        .map(|line| {
+            (
+                line.x,
+                line.y,
+                line.width,
+                line.height,
+                line.color,
+                line.opacity,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(!native.is_empty());
+    scene.hyperlink.set(Some((0, 0)));
+    scene.update(Source::Session(&mut session)).unwrap();
+    assert_eq!(
+        native,
+        scene.rows[0]
+            .underlines
+            .iter()
+            .map(|line| (
+                line.x,
+                line.y,
+                line.width,
+                line.height,
+                line.color,
+                line.opacity
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn hyperlink_hover_wide_tail_does_not_cross_hard_line_boundaries() {
+    let mut session = Session::replay(SessionOptions {
+        columns: 4,
+        rows: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    session
+        .feed("\x1b[?25l\x1b]8;;https://example.test\x1b\\界ab\r\n界\x1b]8;;\x1b\\".as_bytes())
+        .unwrap();
+    let mut scene = scene(RenderOptions {
+        show_cursor: false,
+        ..Default::default()
+    });
+    scene.hyperlink.set(Some((1, 0)));
+    scene.update(Source::Session(&mut session)).unwrap();
+    assert!(!scene.rows[0].underlines.is_empty());
+    assert!(scene.rows[1].underlines.is_empty());
+    assert!(scene.hyperlink.contains(0, 0, 2));
+    scene.hyperlink.set(Some((1, 1)));
+    scene.update(Source::Session(&mut session)).unwrap();
+    assert_eq!(scene.dirty, vec![0, 1]);
+    assert!(scene.rows[0].underlines.is_empty());
+    assert!(!scene.rows[1].underlines.is_empty());
+    assert!(scene.hyperlink.contains(0, 1, 2));
+}
+
+#[test]
+fn retained_cursor_focus_and_visibility_are_local_to_each_view() {
+    let mut session = Session::replay(SessionOptions {
+        columns: 4,
+        rows: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    session.feed(b"\x1b[5 q").unwrap();
+    let mut first_view = session.view().unwrap();
+    let mut second_view = session.view().unwrap();
+    let mut first = scene(RenderOptions::default());
+    let mut second = scene(RenderOptions::default());
+    first.update(Source::View(&mut first_view)).unwrap();
+    second.update(Source::View(&mut second_view)).unwrap();
+    let now = std::time::Instant::now();
+    first.cursor_policy.set_focused(false, now);
+    first.update(Source::View(&mut first_view)).unwrap();
+    assert_eq!(first.dirty, vec![0]);
+    assert_eq!(
+        first.cursor_policy.render_state().shape,
+        Some(super::super::CursorShape::Hollow)
+    );
+    assert_eq!(first.next_deadline(), None);
+    second.update(Source::View(&mut second_view)).unwrap();
+    assert!(second.dirty.is_empty());
+    assert_eq!(
+        second.cursor_policy.render_state().shape,
+        Some(super::super::CursorShape::Bar)
+    );
+    assert!(second.next_deadline().is_some());
+    first.cursor_policy.set_visible(false, now);
+    first.update(Source::View(&mut first_view)).unwrap();
+    assert_eq!(first.dirty, vec![0]);
+    assert_eq!(first.cursor_policy.render_state().shape, None);
+    assert_eq!(first.next_deadline(), None);
+}

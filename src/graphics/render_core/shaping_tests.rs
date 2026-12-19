@@ -69,14 +69,25 @@ fn runs_keep_cell_anchors_combining_marks_and_fallback() {
 #[test]
 fn unicode_clusters_keep_real_glyphs_and_canonical_accents() {
     let mut resources = resources();
-    for text in ["日", "本", "न", "क्षि", "👩\u{200d}💻", "👍🏽"] {
+    for text in [
+        "日",
+        "本",
+        "न",
+        "क्षि",
+        "ก้",
+        "👩\u{200d}💻",
+        "👍🏽",
+        "🇯🇵",
+        "1\u{fe0f}\u{20e3}",
+        "a\u{323}\u{302}",
+    ] {
         let run = resources.shape(text, &[(0, 0), (text.len(), 2)], false, false);
         assert!(!run.glyphs.is_empty(), "{text:?} lost its glyphs");
         assert!(
             run.glyphs.iter().all(|glyph| glyph.glyph_id != 0),
             "{text:?} contains a missing-glyph box"
         );
-        if matches!(text, "👩\u{200d}💻" | "👍🏽") {
+        if matches!(text, "👩\u{200d}💻" | "👍🏽" | "🇯🇵" | "1\u{fe0f}\u{20e3}") {
             assert_eq!(run.glyphs.len(), 1, "{text:?} lost its emoji ligature");
         }
     }

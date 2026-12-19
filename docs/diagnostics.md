@@ -88,6 +88,19 @@ Run blocking flush operations outside the event loop.
 Recovery diagnostics distinguish incomplete final data from invalid data.
 For checkpoint dependencies and retention, see [recording and recovery](recording-recovery.md).
 
+## Diagnose frame pacing
+
+Use `observability::GraphicsReport::renderer` after backend selection or fallback.
+For direct integrations, use `GraphicsReport::cpu` or pass the configured surface to `GraphicsReport::gpu`.
+The report includes session image permissions and limits. It does not grant access.
+Enable `GpuRenderer::set_performance_tracking(true)` for upload counts and CPU encoding times.
+GPU payload estimates exclude driver allocations.
+
+Keep one `observability::FramePacing` per surface. Call `record` with the render outcome, work duration and monotonic timestamp.
+`metrics()` counts skipped frames and work time. `intervals()` tracks time between successful frames.
+Call `pause()` when the surface becomes hidden. Use compositor feedback to measure display cadence;
+submission timestamps measure application throughput instead.
+
 ## Share diagnostics without content
 
 Session diagnostics exclude text, command arguments, paths, and process names.

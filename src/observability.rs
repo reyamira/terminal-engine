@@ -4,6 +4,10 @@
 //! or raw errors. They describe engine boundaries, not application execution.
 //! Owners decide when to export them; this module starts no tasks or timers.
 
+#[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
+mod graphics;
+#[cfg(any(feature = "render-cpu", feature = "render-gpu"))]
+pub use graphics::{FramePacing, GraphicsBackend, GraphicsReport};
 mod latency;
 mod metrics;
 mod trace;

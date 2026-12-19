@@ -100,6 +100,7 @@ struct Report<'a> {
     dimensions: (u32, u32),
     runs: &'a [Run],
     comparisons: Vec<Comparison>,
+    portable_regions_within_tolerance: bool,
 }
 
 pub fn write(args: &Args, runs: &[Run]) -> Result<()> {
@@ -164,22 +165,32 @@ pub fn write(args: &Args, runs: &[Run]) -> Result<()> {
             worst.metrics.alpha_mae_255
         );
     }
+    // CPU and WGPU share shaping and raster inputs. Unlike native raster
+    // differences, a missing portable glyph is not an accepted backend delta.
+    let portable_regions_within_tolerance = comparisons
+        .iter()
+        .filter(|row| row.pair == "wgpu-cpu")
+        .all(|row| row.metrics.composite_max_255 <= 4);
     let report = Report {
-        schema_version: 1,
+        schema_version: 2,
         pixel_format: "top-left straight RGBA8 sRGB; PNGs encode the same frames",
         metric_definition: "RGB channel absolute errors after byte-space compositing over black and white; p95 pools six channel samples/pixel; over-8 counts pixels with any sample >8; alpha error is separate. All metrics use only the named region, without registration or blur.",
         caveats: [
-            "Ghostty native FreeType/HarfBuzz and cosmic-text/swash rasterization can differ even with the same family, baseline and cell geometry; fc-match records the primary font, not fallback glyph faces.",
+            "Ghostty native FreeType/HarfBuzz and cosmic-text/swash rasterization can differ with matched family, baseline and cell geometry. Fontconfig records primary and charset fallback candidates, not a trace of native glyph faces.",
             "Native sRGB target pixels are unpremultiplied in linear space before sRGB encoding. Faint uses native fixed 0.5 opacity; no unsupported native faint-opacity setting is claimed. Cursor blink is disabled. Held output uses explicit release, not timeout.",
-            "Pixel differences are diagnostic, not a universal parity threshold. Exercise, opaque generation markers, held-frame identity, release updates and repeat identity are separate checks.",
+            "Native pixel differences are diagnostic, not a universal parity threshold. CPU/WGPU regions require a maximum composite error of four byte levels. Grapheme marks, feature regions, fresh redraws, held-frame identity, release updates and repeat identity have separate checks.",
         ],
         dimensions,
         runs,
         comparisons,
+        portable_regions_within_tolerance,
     };
     std::fs::write(
         args.output.join("metrics.json"),
         serde_json::to_vec_pretty(&report)?,
     )?;
+    if !portable_regions_within_tolerance {
+        return Err("CPU/WGPU region error exceeds four byte levels; see metrics.json".into());
+    }
     Ok(())
 }

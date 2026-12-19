@@ -1,6 +1,7 @@
 //! Matched native Ghostty EGL, WGPU, and CPU visual fixtures on real hardware.
 mod backend;
 mod composition;
+mod fidelity;
 mod fixtures;
 mod report;
 
@@ -19,6 +20,7 @@ const ROWS: u32 = 16;
 struct Args {
     output: PathBuf,
     family: String,
+    fallback_families: Vec<String>,
     points: f32,
     node: PathBuf,
     child: Option<String>,
@@ -30,6 +32,7 @@ impl Args {
         let mut args = Self {
             output: "target/gpu-parity".into(),
             family: "DejaVu Sans Mono".into(),
+            fallback_families: Vec::new(),
             points: 12.0,
             node: std::env::var_os("GIZMO_DRM_RENDER_NODE")
                 .map(PathBuf::from)
@@ -42,7 +45,7 @@ impl Args {
         while let Some(flag) = input.next() {
             if flag == "--help" {
                 println!(
-                    "gpu_parity [--output DIR] [--font FAMILY] [--points 12] [--drm-node /dev/dri/renderD128]\nRuns isolated EGL, WGPU, CPU children. Saves matched straight-alpha PNG/RGBA frames and per-region metrics.json. Pixel differences are reported, not treated as failures. Missing features, stale updates, or broken held/released output fail the run."
+                    "gpu_parity [--output DIR] [--font FAMILY] [--fallback FAMILY] [--points 12] [--drm-node /dev/dri/renderD128]\nRuns isolated EGL, WGPU, CPU children. Repeat --fallback to match portable fallback to the native Fontconfig profile. Saves matched straight-alpha PNG/RGBA frames and per-region metrics.json. Native pixel differences are diagnostic. CPU/WGPU regions must match within four byte levels. Missing features, stale updates, or broken held/released output fail the run."
                 );
                 std::process::exit(0);
             }
@@ -52,6 +55,7 @@ impl Args {
             match flag.as_str() {
                 "--output" => args.output = value.into(),
                 "--font" => args.family = value,
+                "--fallback" => args.fallback_families.push(value),
                 "--points" => args.points = value.parse()?,
                 "--drm-node" => args.node = value.into(),
                 "--child" => args.child = Some(value),
@@ -88,6 +92,7 @@ struct Evidence {
     release_changed: bool,
     repeat_identical: bool,
     composition_restored: bool,
+    fresh_identical: bool,
     recovery_identical: Option<bool>,
     scale_roundtrip_identical: Option<bool>,
 }
@@ -100,8 +105,12 @@ struct Run {
     font_family: String,
     font_points: f32,
     fontconfig_match: String,
+    portable_fallback_families: Vec<String>,
+    fontconfig_file: Option<PathBuf>,
+    fontconfig_fallback_matches: Vec<(String, String)>,
     evidence: Vec<Evidence>,
     composition: Option<composition::Proof>,
+    graphemes: fidelity::Proof,
     issues: Vec<String>,
 }
 
@@ -176,6 +185,25 @@ fn valid_probes(case: &str, control: &[u8], enabled: &[u8], cell: (u32, u32)) ->
     if case == "cursor_block_opaque" {
         valid &= get(2 * cell.0 + cell.0 / 2, 12 * cell.1 + cell.1 / 2) == [125, 211, 252, 255];
     }
+    if case == "decoration_contrast" {
+        // All seven fixtures start with low-contrast colors. Each isolated
+        // decoration must contain bright neutral ink after contrast correction.
+        valid &= fixtures::exercised_regions(case).iter().all(|name| {
+            let (_, rect) = fixtures::REGIONS
+                .iter()
+                .find(|(region, _)| region == name)
+                .unwrap();
+            let rect = report::pixels(*rect, cell);
+            (rect[1]..rect[3]).any(|y| {
+                (rect[0]..rect[2]).any(|x| {
+                    let [r, g, b, a] = get(x, y);
+                    let low = r.min(g).min(b);
+                    let high = r.max(g).max(b);
+                    low > 200 && high - low <= 3 && a == 255
+                })
+            })
+        });
+    }
     valid
 }
 
@@ -193,7 +221,8 @@ fn child(args: &Args, name: &str) -> Result<()> {
     } else {
         None
     };
-    let issues = if composition.as_ref().is_none_or(composition::Proof::valid) {
+    let graphemes = fidelity::prove(&mut backend, &args, &directory)?;
+    let mut issues = if composition.as_ref().is_none_or(composition::Proof::valid) {
         Vec::new()
     } else {
         vec![
@@ -201,6 +230,9 @@ fn child(args: &Args, name: &str) -> Result<()> {
                 .into(),
         ]
     };
+    if !graphemes.valid() {
+        issues.push("ordinary text lost marks or changed following cell anchors".into());
+    }
     let mut run = Run {
         backend: name.into(),
         identity: backend.identity().into(),
@@ -213,9 +245,38 @@ fn child(args: &Args, name: &str) -> Result<()> {
             .output()
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
             .unwrap_or_default(),
+        portable_fallback_families: args.fallback_families.clone(),
+        fontconfig_file: std::env::var_os("FONTCONFIG_FILE").map(PathBuf::from),
+        fontconfig_fallback_matches: [
+            ("wide", "65e5"),
+            ("arabic", "0633 0644 0627 0645"),
+            ("devanagari", "0915 094d 0937 093f"),
+            ("thai", "0e20 0e32 0e29 0e44 0e17 0e22"),
+            ("emoji_zwj", "1f469 1f4bb"),
+            ("emoji_modifier", "1f44d 1f3fd"),
+        ]
+        .into_iter()
+        .map(|(region, charset)| {
+            let output = Command::new("fc-match")
+                .args([
+                    "-f",
+                    "%{family}: %{file}\n",
+                    &format!("{}:charset={charset}", args.family),
+                ])
+                .output()?;
+            if !output.status.success() {
+                return Err("fc-match failed to describe the fallback profile".into());
+            }
+            Ok((
+                region.to_owned(),
+                String::from_utf8(output.stdout)?.trim().to_owned(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?,
         evidence: Vec::new(),
         issues,
         composition,
+        graphemes,
     };
     for case in fixtures::CASES {
         backend.detach()?;
@@ -291,6 +352,11 @@ fn child(args: &Args, name: &str) -> Result<()> {
             } else {
                 None
             };
+        // Rebuild backend state against unchanged source content. Compare all
+        // pixels, not only the feature region, with the retained update result.
+        backend.detach()?;
+        backend.configure(&args, fixtures::appearance(case))?;
+        let fresh_identical = backend.capture(&mut session, cell)? == released;
         let update_rect = report::pixels(
             fixtures::REGIONS
                 .iter()
@@ -328,6 +394,7 @@ fn child(args: &Args, name: &str) -> Result<()> {
             release_changed: report::changed(&updated, &released, dimensions.0, update_rect) > 0,
             repeat_identical: released == repeat,
             composition_restored,
+            fresh_identical,
             recovery_identical,
             scale_roundtrip_identical,
         };
@@ -366,6 +433,11 @@ fn child(args: &Args, name: &str) -> Result<()> {
                 "{case}: composition cancel/restore left stale output"
             ));
         }
+        if !evidence.fresh_identical {
+            run.issues.push(format!(
+                "{case}: fresh rendering differs from retained output"
+            ));
+        }
         if evidence.recovery_identical == Some(false) {
             run.issues
                 .push(format!("{case}: recovery changed unchanged output"));
@@ -402,6 +474,9 @@ fn main() -> Result<()> {
                 "--drm-node",
             ])
             .arg(&args.node);
+        for family in &args.fallback_families {
+            command.args(["--fallback", family]);
+        }
         if let Some(reference) = runs.first() {
             let reference: &Run = reference;
             command.args([

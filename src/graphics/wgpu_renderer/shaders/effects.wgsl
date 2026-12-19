@@ -2,6 +2,13 @@ struct EffectUniforms {
     resolution: vec2<f32>,
     time_seconds: f32,
     frame: u32,
+    viewport_origin: vec2<f32>,
+    viewport_size: vec2<f32>,
+    cell_size: vec2<f32>,
+    grid_size: vec2<u32>,
+    delta_seconds: f32,
+    focused: u32,
+    _padding: vec2<u32>,
 };
 @group(0) @binding(0) var input_texture: texture_2d<f32>;
 @group(0) @binding(1) var input_sampler: sampler;

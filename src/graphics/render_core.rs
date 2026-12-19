@@ -5,6 +5,7 @@ pub(crate) mod background;
 mod capture;
 mod cursor;
 pub(crate) mod grid;
+mod hyperlink;
 pub(crate) mod images;
 mod ime;
 mod options;

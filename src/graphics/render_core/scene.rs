@@ -1,6 +1,6 @@
 use super::{
-    CursorRenderState, background::BackgroundLayer, cursor::CursorPolicy, ime::ImeState,
-    search::SearchHighlights, sync::SynchronizedOutput,
+    CursorRenderState, background::BackgroundLayer, cursor::CursorPolicy,
+    hyperlink::HyperlinkHover, ime::ImeState, search::SearchHighlights, sync::SynchronizedOutput,
 };
 use super::{RenderOptions, SharedText, Source, SourceIdentity, TextResources, images::Layers};
 use crate::{Cursor, Error, ErrorKind, Frame, FrameCell, FrameDeltaCursor, FrameRowDelta, Result};
@@ -62,6 +62,7 @@ pub(crate) struct Scene {
     pub(crate) cursor_policy: CursorPolicy,
     pub(crate) ime: ImeState,
     pub(crate) sync: SynchronizedOutput,
+    pub(crate) hyperlink: HyperlinkHover,
     search: SearchHighlights,
     pub layers_changed: bool,
     cursor: Option<CursorState>,
@@ -88,6 +89,7 @@ impl Scene {
             cursor_policy: Default::default(),
             ime: Default::default(),
             sync: Default::default(),
+            hyperlink: Default::default(),
             search: Default::default(),
             layers_changed: false,
             cursor: None,
@@ -255,6 +257,8 @@ impl Scene {
             self.background = frame.background;
             self.cursor = Some(CursorState::from(&frame.cursor));
         }
+        self.hyperlink
+            .update(source, &mut self.dirty_rows, &self.options, &mut budget)?;
         if search_changed {
             self.search.mark_dirty(&mut self.dirty_rows);
         }
@@ -294,6 +298,7 @@ impl Scene {
                     self.cursor_policy.render_state(),
                     &self.ime,
                     &self.search,
+                    &self.hyperlink,
                     &mut resources,
                     &self.options,
                     &mut budget,
@@ -361,6 +366,7 @@ fn build_row(
     cursor_state: CursorRenderState,
     ime: &ImeState,
     search: &SearchHighlights,
+    hyperlink: &HyperlinkHover,
     resources: &mut TextResources,
     options: &RenderOptions,
     budget: &mut usize,
@@ -448,14 +454,33 @@ fn build_row(
         let mut geometry_error = None;
         let mut grid_metrics = resources.grid_metrics;
         grid_metrics.cell_width = span * options.cell_width;
+        let hovered = !ime.covers(column as u32, y) && hyperlink.contains(column as u32, y, span);
+        let hover_underline = hovered
+            && !matches!(
+                cell.underline,
+                "single" | "double" | "curly" | "dotted" | "dashed"
+            );
         let grid = !skip
             && super::grid::rectangles(
                 &cell.text,
-                cell.underline,
+                if hover_underline {
+                    "single"
+                } else {
+                    cell.underline
+                },
                 &grid_metrics,
                 |dx, dy, w, h, underline, coverage| {
                     let (color, opacity) = if underline {
-                        options.decoration_color(cell, highlight, background, cell.underline_color)
+                        options.decoration_color(
+                            cell,
+                            highlight,
+                            background,
+                            if hover_underline {
+                                None
+                            } else {
+                                cell.underline_color
+                            },
+                        )
                     } else {
                         (color, opacity)
                     };

@@ -33,6 +33,7 @@ pub fn options(args: &Args, appearance: Appearance) -> RenderOptions {
         options.baseline = args.baseline;
         options.padding = 0;
         options.appearance = appearance;
+        options.typography.fallback_families = args.fallback_families.clone();
         options
     }
 }

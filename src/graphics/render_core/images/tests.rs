@@ -281,6 +281,33 @@ fn actual_animation_deadline_updates_native_generation_and_pixels() {
 }
 
 #[test]
+fn background_layer_reappears_after_an_empty_update() {
+    let mut session = session();
+    let mut layers = Layers::default();
+    let mut base = Pixmap::new(16, 12).unwrap();
+    base.fill(Color::from_rgba8(30, 60, 90, 255));
+    for background in [Some(&base), None, Some(&base)] {
+        assert!(
+            layers
+                .update_with_context(
+                    &mut Source::Session(&mut session),
+                    &options(),
+                    background,
+                    1,
+                    &SearchHighlights::default(),
+                    &ImeState::default(),
+                )
+                .unwrap()
+        );
+        if background.is_some() {
+            assert_eq!(pixel(&layers.under, 0, 0), [30, 60, 90, 255]);
+        } else {
+            assert!(layers.under.is_none());
+        }
+    }
+}
+
+#[test]
 fn session_and_view_share_pixels_but_frame_rejects_unavailable_images() {
     let mut session = session();
     transmit(&mut session, "a=T,f=24,i=1,s=1,v=1,z=-1", &[255, 0, 0]);

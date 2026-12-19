@@ -380,6 +380,15 @@ Kitty placement compositing runs on the GPU for WGPU, including scaled crops.
 `RenderOptions::background_image` takes host-provided RGBA pixels for either
 backend. The background covers the viewport, not the surrounding padding.
 
+For portable hyperlink highlighting, pass a zero-based viewport cell to
+`set_hyperlink_hover` on a CPU target or GPU renderer. Clear it with `None`
+when the pointer leaves. Highlighting never opens a link.
+
+The shader uniforms include `resolution`, `time_seconds`, `frame`, `delta_seconds`,
+`viewport_origin`, `viewport_size`, `cell_size` (pixels), `grid_size` (cells)
+and `focused` (unsigned flag). The first frame, backward time and resuming
+after disabling effects reset the time delta to zero. Focus does not advance time.
+
 Only use trusted application code with `wgpu_renderer::GpuRenderer::set_postprocess_shaders`.
 Never pass WGSL from terminal output. Each `PostprocessShader` defines
 `fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32>`. Supply time

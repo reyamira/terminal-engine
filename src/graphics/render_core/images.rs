@@ -192,6 +192,7 @@ impl Layers {
             self.placements.clear();
             self.order.clear();
             self.backgrounds.clear();
+            self.base_present = false;
             self.binding = binding;
             self.revision = Some(revision);
             self.cell_size = (cell_width, cell_height);

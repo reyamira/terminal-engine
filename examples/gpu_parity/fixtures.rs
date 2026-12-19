@@ -4,7 +4,7 @@ use terminal_engine::{
     CursorDefaultStyle, CursorDefaults, SelectionInput, Session, SessionOptions, Theme,
 };
 
-pub const CASES: [&str; 16] = [
+pub const CASES: [&str; 20] = [
     "faint",
     "contrast",
     "transparency",
@@ -20,12 +20,16 @@ pub const CASES: [&str; 16] = [
     "ime_edge",
     "ime_overflow",
     "unicode",
+    "scripts",
+    "typography",
+    "decorations",
+    "decoration_contrast",
     "combined",
 ];
 pub const STAGES: [&str; 5] = ["control", "enabled", "updated", "held", "released"];
 
 // Cell rectangles use zero-based coordinates and exclusive right/bottom edges.
-pub const REGIONS: [(&str, [u32; 4]); 14] = [
+pub const REGIONS: [(&str, [u32; 4]); 37] = [
     ("faint", [2, 2, 30, 3]),
     ("contrast", [2, 4, 30, 5]),
     ("transparency", [32, 1, 39, 3]),
@@ -38,7 +42,30 @@ pub const REGIONS: [(&str, [u32; 4]); 14] = [
     ("ime", [2, 12, 16, 13]),
     ("ime_edge", [30, 12, 40, 13]),
     ("ime_overflow", [0, 12, 40, 13]),
-    ("unicode", [2, 1, 30, 2]),
+    ("combining", [2, 1, 3, 2]),
+    ("wide", [3, 1, 7, 2]),
+    ("emoji_zwj", [7, 1, 9, 2]),
+    ("emoji_modifier", [10, 1, 12, 2]),
+    ("text_selector", [13, 1, 14, 2]),
+    ("emoji_selector", [15, 1, 17, 2]),
+    ("flag", [18, 1, 20, 2]),
+    ("keycap", [21, 1, 23, 2]),
+    ("multiple_marks", [24, 1, 25, 2]),
+    ("arabic", [2, 3, 8, 4]),
+    ("devanagari", [10, 3, 18, 4]),
+    ("thai", [21, 3, 30, 4]),
+    ("normal", [2, 5, 7, 6]),
+    ("bold", [8, 5, 13, 6]),
+    ("italic", [14, 5, 19, 6]),
+    ("bold_italic", [20, 5, 25, 6]),
+    ("ligatures", [26, 5, 38, 6]),
+    ("underline_single", [2, 7, 6, 8]),
+    ("underline_double_faint", [7, 7, 11, 8]),
+    ("underline_curly_color", [12, 7, 16, 8]),
+    ("underline_dotted", [17, 7, 21, 8]),
+    ("underline_dashed", [22, 7, 26, 8]),
+    ("strikethrough", [27, 7, 31, 8]),
+    ("overline", [32, 7, 36, 8]),
     ("marker", [0, 0, 1, 1]),
     ("update", [2, 14, 30, 15]),
 ];
@@ -70,7 +97,7 @@ pub fn appearance(case: &str) -> Appearance {
         result.background_opacity = 0.55;
         result.background_opacity_cells = case != "transparency";
     }
-    if matches!(case, "contrast" | "combined") {
+    if matches!(case, "contrast" | "decoration_contrast" | "combined") {
         result.minimum_contrast = 7.0;
     }
     if case.starts_with("cursor_") || case == "combined" {
@@ -136,7 +163,7 @@ pub fn enable(session: &mut Session, case: &str) -> Result<()> {
         session.set_preedit(&format!("{}e\u{301}日本", "long ".repeat(10)))?;
     }
     if case == "unicode" {
-        session.feed("\x1b[?2027h\x1b[2;3He\u{301}日本👩\u{200d}💻\x1b[13;3H".as_bytes())?;
+        session.feed("\x1b[?2027h\x1b[2;3He\u{301}日本👩\u{200d}💻 👍🏽 ☀\u{fe0e} ☀\u{fe0f} 🇯🇵 1\u{fe0f}\u{20e3} a\u{323}\u{302}\x1b[13;3H".as_bytes())?;
         let frame = session.frame()?;
         let row = frame.lines.iter().find(|row| row.viewport_y == 1).unwrap();
         for (column, text, width) in [
@@ -147,6 +174,16 @@ pub fn enable(session: &mut Session, case: &str) -> Result<()> {
             (6, "", 0),
             (7, "👩\u{200d}💻", 2),
             (8, "", 0),
+            (10, "👍🏽", 2),
+            (11, "", 0),
+            (13, "☀\u{fe0e}", 1),
+            (15, "☀\u{fe0f}", 2),
+            (16, "", 0),
+            (18, "🇯🇵", 2),
+            (19, "", 0),
+            (21, "1\u{fe0f}\u{20e3}", 2),
+            (22, "", 0),
+            (24, "a\u{323}\u{302}", 1),
         ] {
             let cell = &row.cells[column];
             if cell.text != text || cell.width != width {
@@ -157,6 +194,43 @@ pub fn enable(session: &mut Session, case: &str) -> Result<()> {
                 .into());
             }
         }
+    }
+    if case == "scripts" {
+        session.feed(
+            "\x1b[?2027h\x1b[4;3Hسلام\x1b[4;11Hक्षि नमस्ते\x1b[4;22Hภาษาไทย\x1b[13;3H".as_bytes(),
+        )?;
+    }
+    if case == "typography" {
+        session.feed(b"\x1b[6;3HAg09!\x1b[6;9H\x1b[1mAg09!\x1b[0m\x1b[6;15H\x1b[3mAg09!\x1b[0m\x1b[6;21H\x1b[1;3mAg09!\x1b[0m\x1b[6;27H!= -> === ffi\x1b[13;3H")?;
+    }
+    if matches!(case, "decorations" | "decoration_contrast") {
+        let colors = if case == "decoration_contrast" {
+            "\x1b[38;2;25;32;46;58;2;25;32;46m"
+        } else {
+            ""
+        };
+        // Spaces isolate decoration geometry from glyph antialiasing.
+        for (column, style) in [
+            (3, "4"),
+            (8, "2;4:2"),
+            (
+                13,
+                if case == "decorations" {
+                    "4:3;58;2;240;90;120"
+                } else {
+                    "4:3"
+                },
+            ),
+            (18, "4:4"),
+            (23, "4:5"),
+            (28, "9"),
+            (33, "53"),
+        ] {
+            session.feed(
+                format!("\x1b[8;{column}H\x1b[0m{colors}\x1b[{style}m    \x1b[0m").as_bytes(),
+            )?;
+        }
+        session.feed(b"\x1b[13;3H")?;
     }
     Ok(())
 }
@@ -183,7 +257,28 @@ pub fn exercised_regions(case: &str) -> &'static [&'static str] {
         "ime" => &["ime"],
         "ime_edge" => &["ime_edge"],
         "ime_overflow" => &["ime_overflow"],
-        "unicode" => &["unicode"],
+        "unicode" => &[
+            "combining",
+            "wide",
+            "emoji_zwj",
+            "emoji_modifier",
+            "text_selector",
+            "emoji_selector",
+            "flag",
+            "keycap",
+            "multiple_marks",
+        ],
+        "scripts" => &["arabic", "devanagari", "thai"],
+        "typography" => &["normal", "bold", "italic", "bold_italic", "ligatures"],
+        "decorations" | "decoration_contrast" => &[
+            "underline_single",
+            "underline_double_faint",
+            "underline_curly_color",
+            "underline_dotted",
+            "underline_dashed",
+            "strikethrough",
+            "overline",
+        ],
         _ => unreachable!(),
     }
 }

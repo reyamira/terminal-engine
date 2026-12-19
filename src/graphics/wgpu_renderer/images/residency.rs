@@ -110,17 +110,30 @@ impl Images {
                     );
                     return Ok(());
                 }
-                // Drop a replaced allocation before creating its successor.
-                self.textures.remove(&resource.id);
-                let image = Rc::new(Image::upload(
-                    &resource,
-                    channels,
-                    device,
-                    queue,
-                    &self.pipeline,
-                    &self.sampler,
-                    &self.performance,
-                ));
+                // Reuse a same-size allocation only after its last view releases it.
+                // Unwrapping also expires the old content key's weak reference.
+                let reusable = self
+                    .textures
+                    .remove(&resource.id)
+                    .filter(|image| {
+                        image.texture.width() == resource.width
+                            && image.texture.height() == resource.height
+                    })
+                    .and_then(|image| Rc::into_inner(image.image));
+                let image = Rc::new(if let Some(mut image) = reusable {
+                    image.write_pixels(&resource, channels, queue, &self.performance);
+                    image
+                } else {
+                    Image::upload(
+                        &resource,
+                        channels,
+                        device,
+                        queue,
+                        &self.pipeline,
+                        &self.sampler,
+                        &self.performance,
+                    )
+                });
                 let key = key.unwrap_or_else(|| ImageKey::Private(Rc::as_ptr(&image)));
                 self.shared.borrow_mut().insert(key, Rc::downgrade(&image));
                 self.textures.insert(
