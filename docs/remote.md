@@ -110,9 +110,15 @@ The host prefers a recent compatible image that the viewer has already received.
 For small changes, it sends a patch without compressing the full image.
 Each receiver checks the content hash before caching an image. Reusing the same immutable pixels does not require another hash.
 
-For large transfers, the sender compares compression time with estimated transmission savings.
-It uses the selected QUIC path's bandwidth estimate or recent delivery confirmed by the viewer.
-If neither is available, it compresses the payload and sends the smaller representation.
+The sender compares transmission savings with measured compression and estimated decompression time.
+It measures local decompression on at most 32 KiB, spread across the payload.
+This estimates receiver work without a full-image decode probe or extra wire messages.
+For larger payloads, it checks actual savings after compression.
+It uses the selected QUIC path's bandwidth estimate when available.
+Otherwise, it uses active write time from a transfer confirmed by the viewer.
+This fallback excludes later application idle time.
+QUIC buffering can make this rate optimistic, so the sender can prefer uncompressed data.
+If neither estimate is available, it compresses the payload and sends the smaller representation.
 Both compressed and uncompressed images use the same negotiated protocol.
 If an update exceeds the image transfer budget, the host uses a checkpoint instead of incomplete deltas.
 

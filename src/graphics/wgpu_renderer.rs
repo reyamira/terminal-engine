@@ -12,6 +12,7 @@ mod effects;
 mod images;
 mod managed;
 mod performance;
+mod policy;
 mod present;
 mod readback;
 mod recovery;
@@ -31,6 +32,7 @@ pub use damage::{PresentationDamageStats, PresentationReceipt, PresentationTarge
 pub use effects::PostprocessShader;
 pub use managed::*;
 pub use performance::PipelinePerformanceStats;
+pub use policy::PresentationPolicy;
 pub use present::PresentationRect;
 pub use readback::Readback;
 pub use resources::{DeviceLossNotifier, GpuResources};
@@ -219,6 +221,10 @@ impl GpuRenderer {
     }
     pub fn options(&self) -> &RenderOptions {
         &self.scene.options
+    }
+    /// Resolved background RGB for filling margins around the retained terminal grid.
+    pub fn background_color(&self) -> u32 {
+        self.scene.background
     }
     pub fn cell_size(&self) -> (u32, u32) {
         (

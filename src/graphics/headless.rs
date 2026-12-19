@@ -404,10 +404,15 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
                     .chunks_exact_mut(4)
                     .zip(over.data()[y * layer_stride..(y + 1) * layer_stride].chunks_exact(4))
                 {
-                    let alpha = f32::from(source[3]) / 255.0;
-                    if alpha == 0.0 {
-                        continue;
+                    match source[3] {
+                        0 => continue,
+                        255 => {
+                            target.copy_from_slice(source);
+                            continue;
+                        }
+                        _ => {}
                     }
+                    let alpha = f32::from(source[3]) / 255.0;
                     let dst_alpha = f32::from(target[3]) / 255.0;
                     let out_alpha = alpha + dst_alpha * (1.0 - alpha);
                     for channel in 0..3 {

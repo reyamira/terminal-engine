@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::BTreeSet, sync::Arc, time::Instant};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 use flate2::{Decompress, FlushDecompress, Status};
 
@@ -59,7 +59,7 @@ pub(crate) async fn send(
     .await
     .map_err(|error| invalid(&format!("image encoder stopped: {error}")))??;
     network::send_bytes(wire, &manifest).await?;
-    let started = Instant::now();
+    let measurement = delivery.start();
     let mut sent = 0;
     for (_, bytes) in &blobs {
         sent += bytes.len();
@@ -68,7 +68,7 @@ pub(crate) async fn send(
         }
     }
     if let Some((last, _)) = blobs.last() {
-        delivery.record(*last, sent, started);
+        delivery.record(*last, sent, measurement);
     }
     Ok(())
 }
@@ -406,6 +406,24 @@ mod tests {
         let mut manifest = encode_manifest(&[], &[]);
         manifest.push(0);
         assert!(decode_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn adaptive_encoding_preserves_small_and_large_blobs() {
+        for size in [4096, CHUNK * 3 + 17] {
+            let raw = vec![42; size];
+            let id = *blake3::hash(&raw).as_bytes();
+            for (rate, compressed) in [(1, true), (u64::MAX, false)] {
+                let encoded = encode_blob(id, &raw, Some(rate)).unwrap();
+                assert_eq!(encoded.description.compressed, compressed);
+                assert_eq!(
+                    decode_blob(&encoded.description, encoded.bytes.into_owned(), None)
+                        .unwrap()
+                        .as_slice(),
+                    raw
+                );
+            }
+        }
     }
 
     #[test]
