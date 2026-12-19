@@ -18,6 +18,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(blocked: bool) -> Self {
+        Self::with_limits(blocked, Limits::default()).await
+    }
+    async fn with_limits(blocked: bool, limits: Limits) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let token_file = directory.path().join("token");
         std::fs::write(&token_file, SECRET).unwrap();
@@ -26,11 +29,16 @@ impl Fixture {
         } else {
             "stty -echo; printf READY; while IFS= read -r line; do printf 'RECEIVED:%s\\n' \"$line\"; done"
         };
-        let session =
-            Session::spawn(vec!["/bin/sh".into(), "-c".into(), script.into()], 80, 24).unwrap();
+        let session = Session::spawn_with_limits(
+            vec!["/bin/sh".into(), "-c".into(), script.into()],
+            80.min(limits.max_columns),
+            24.min(limits.max_rows),
+            limits,
+        )
+        .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let gateway = Gateway::new(session, token_file.clone(), address).unwrap();
+        let gateway = Gateway::with_limits(session, token_file.clone(), address, limits).unwrap();
         let router = gateway.router();
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
@@ -60,7 +68,11 @@ impl Fixture {
             .await
             .unwrap();
         put(&mut socket, json!({"type":"attach","token":SECRET})).await;
-        until(&mut socket, |value| value["type"] == "attached").await;
+        let attached = until(&mut socket, |value| value["type"] == "attached").await;
+        assert_eq!(
+            attached["limits"],
+            serde_json::to_value(self.gateway.state.limits).unwrap()
+        );
         let writer = until(&mut socket, |value| value["type"] == "writer").await;
         assert_eq!(writer["active"], false);
         until(&mut socket, |value| {
@@ -490,7 +502,16 @@ async fn bounds_peer_count_and_websocket_message_size() {
     );
     drop(peers);
     let messages = Fixture::new(false).await;
-    let mut socket = messages.attached().await;
+    let mut socket = messages
+        .socket(&format!("http://{}", messages.address))
+        .await
+        .unwrap();
+    put(&mut socket, json!({"type":"attach","token":SECRET})).await;
+    // Leave the first frame unacknowledged: PTY startup can otherwise race
+    // the expected close with another legitimate output frame.
+    assert_eq!(next(&mut socket).await["type"], "attached");
+    assert_eq!(next(&mut socket).await["type"], "writer");
+    assert_eq!(next(&mut socket).await["type"], "frame");
     socket
         .send(tungstenite::Message::Text(
             "x".repeat(MAX_MESSAGE_BYTES + 1).into(),
@@ -504,4 +525,162 @@ async fn bounds_peer_count_and_websocket_message_size() {
         reply,
         None | Some(Err(_)) | Some(Ok(tungstenite::Message::Close(_)))
     ));
+}
+
+#[test]
+fn validates_limits_and_bounds_serialized_wire_bytes() {
+    let defaults = Limits::default();
+    defaults.validate().unwrap();
+    assert!(
+        Limits {
+            max_peers: 0,
+            ..defaults
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Limits {
+            max_columns: 513,
+            ..defaults
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Limits {
+            max_rows: 257,
+            ..defaults
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Limits {
+            max_input_bytes: defaults.max_message_bytes + 1,
+            ..defaults
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Limits {
+            max_receipts: defaults.max_pending_inputs - 1,
+            ..defaults
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Limits {
+            max_frame_bytes: usize::MAX,
+            ..defaults
+        }
+        .validate()
+        .is_err()
+    );
+    let value = json!({"text":"日本\n\u{0}😀"});
+    let expected = value.to_string();
+    let length = expected.len();
+    assert_eq!(limits::serialized_size(&value, length).unwrap(), length);
+    assert_eq!(limits::serialize(&value, length).unwrap(), expected);
+    assert!(limits::serialized_size(&value, length - 1).is_err());
+    assert!(limits::serialize(&value, length - 1).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_limits_apply_to_attached_peers_input_and_viewports() {
+    let limits = Limits {
+        max_peers: 1,
+        max_pending_inputs: 1,
+        max_receipts: 2,
+        max_message_bytes: 512,
+        max_input_bytes: 8,
+        max_columns: 40,
+        max_rows: 8,
+        graphics_inline_bytes: 0,
+        ..Limits::default()
+    };
+    let fixture = Fixture::with_limits(false, limits).await;
+    let mut socket = fixture.attached().await;
+    claim(&mut socket).await;
+    let id = Uuid::new_v4();
+    put(
+        &mut socket,
+        json!({"type":"input","id":id,"seq":1,"text":"123456789"}),
+    )
+    .await;
+    assert_eq!(status(&mut socket, id, true).await["status"], "rejected");
+    let accepted = Uuid::new_v4();
+    put(
+        &mut socket,
+        json!({"type":"input","id":accepted,"seq":2,"text":"ok"}),
+    )
+    .await;
+    assert_eq!(
+        status(&mut socket, accepted, true).await["status"],
+        "written"
+    );
+    enter(&mut socket, 3).await;
+    until(&mut socket, |value| {
+        value["type"] == "frame" && value["ansi"].as_str().unwrap().contains("RECEIVED:ok")
+    })
+    .await;
+    assert_eq!(fixture.gateway.state.receipt(id), ReceiptStatus::Unknown);
+    assert_eq!(
+        fixture.gateway.state.access.lock().unwrap().receipts.len(),
+        2
+    );
+    put(&mut socket, json!({"type":"resize","columns":41,"rows":8})).await;
+    until(&mut socket, |value| {
+        value["message"] == "resize limit exceeded"
+    })
+    .await;
+    put(&mut socket, json!({"type":"resize","columns":30,"rows":6})).await;
+    until(&mut socket, |value| {
+        value["type"] == "frame" && value["columns"] == 30 && value["rows"] == 6
+    })
+    .await;
+    let error = fixture
+        .socket(&format!("http://{}", fixture.address))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, tungstenite::Error::Http(response)
+        if response.status() == StatusCode::TOO_MANY_REQUESTS));
+    socket
+        .send(tungstenite::Message::Text("x".repeat(513).into()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply,
+        None | Some(Err(_)) | Some(Ok(tungstenite::Message::Close(_)))
+    ));
+}
+
+#[tokio::test]
+async fn configured_pending_input_bound_rejects_concurrent_writes() {
+    let limits = Limits {
+        max_pending_inputs: 1,
+        ..Limits::default()
+    };
+    let fixture = Fixture::with_limits(false, limits).await;
+    let state = &fixture.gateway.state;
+    assert!(state.claim(1));
+    let first = state.input(
+        1,
+        Uuid::new_v4(),
+        BrowserInput::Text { text: "a".into() },
+        true,
+    );
+    let second = state.input(
+        1,
+        Uuid::new_v4(),
+        BrowserInput::Text { text: "b".into() },
+        true,
+    );
+    assert_eq!(first, ReceiptStatus::Queued);
+    assert_eq!(second, ReceiptStatus::Rejected);
 }

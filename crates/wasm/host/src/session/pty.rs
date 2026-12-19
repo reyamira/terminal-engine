@@ -1,86 +1,68 @@
-use anyhow::Result;
-use nix::{
-    fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
-    pty::openpty,
-    sys::signal::{Signal, killpg},
-    unistd::{Pid, setsid},
-};
+//! Host input policy for the engine's shared native PTY process.
+use super::{InputOutcome, PendingWrite};
 use std::{
-    fs::File,
-    io,
-    os::{fd::AsRawFd, unix::process::CommandExt},
-    process::{Child, Command, Stdio},
-    sync::Arc,
+    collections::VecDeque,
+    io::{self, Write},
+    sync::atomic::Ordering,
 };
-use terminal_engine::PtySize;
 
-pub(super) struct Pty {
-    pub master: Arc<File>,
-    pub child: Child,
-}
-impl Pty {
-    pub fn spawn(arguments: Vec<String>, columns: u16, rows: u16) -> Result<Self> {
-        let size = libc::winsize {
-            ws_col: columns,
-            ws_row: rows,
-            ws_xpixel: columns * 8,
-            ws_ypixel: rows * 16,
-        };
-        let pair = openpty(Some(&size), None)?;
-        let master = File::from(pair.master);
-        let slave = File::from(pair.slave);
-        for file in [&master, &slave] {
-            fcntl(file, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+pub(super) fn write_pending(
+    writes: &mut VecDeque<PendingWrite>,
+    master: &mut impl Write,
+) -> io::Result<()> {
+    while let Some(write) = writes.front_mut() {
+        if write
+            .authorized
+            .as_ref()
+            .is_some_and(|lease| !lease.load(Ordering::Acquire))
+        {
+            let mut write = writes.pop_front().unwrap();
+            if let Some(reply) = write.reply.take() {
+                let _ = reply.send(Ok(if write.offset == 0 {
+                    InputOutcome::Rejected
+                } else {
+                    InputOutcome::Interrupted
+                }));
+            }
+            continue;
         }
-        let flags = OFlag::from_bits_truncate(fcntl(&master, FcntlArg::F_GETFL)?);
-        fcntl(&master, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-        let mut command = Command::new(&arguments[0]);
-        command
-            .args(&arguments[1..])
-            .env("TERM", "xterm-256color")
-            .env("COLORTERM", "truecolor")
-            .env("TERM_PROGRAM", "terminal-engine-browser-host")
-            .env_remove("OSC7577_TOKEN")
-            .stdin(Stdio::from(slave.try_clone()?))
-            .stdout(Stdio::from(slave.try_clone()?))
-            .stderr(Stdio::from(slave));
-        // Only async-signal-safe system calls run after fork and before exec.
-        unsafe {
-            command.pre_exec(|| {
-                setsid()?;
-                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        if write.offset == write.bytes.len() {
+            let mut write = writes.pop_front().unwrap();
+            if let Some(reply) = write.reply.take() {
+                let _ = reply.send(Ok(InputOutcome::Written));
+            }
+            continue;
         }
-        let child = command.spawn()?;
-        Ok(Self {
-            master: Arc::new(master),
-            child,
-        })
-    }
-}
-impl Drop for Pty {
-    fn drop(&mut self) {
-        // This child owns a new session and process group. Never signal the host group.
-        let group = Pid::from_raw(self.child.id() as libc::pid_t);
-        let _ = killpg(group, Signal::SIGHUP);
-        let _ = killpg(group, Signal::SIGKILL);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-pub(super) fn resize(master: &File, size: PtySize) -> io::Result<()> {
-    let size = libc::winsize {
-        ws_col: size.columns,
-        ws_row: size.rows,
-        ws_xpixel: size.width,
-        ws_ypixel: size.height,
-    };
-    if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) } < 0 {
-        return Err(io::Error::last_os_error());
+        // Recheck directly before every OS write, including retries and partial writes.
+        match master.write(&write.bytes[write.offset..]) {
+            Ok(0) => {
+                close_input(writes);
+                return Ok(());
+            }
+            Ok(count) => write.offset += count,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if error.raw_os_error() == Some(libc::EIO)
+                    || error.kind() == io::ErrorKind::BrokenPipe =>
+            {
+                close_input(writes);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
+}
+
+pub(super) fn close_input(writes: &mut VecDeque<PendingWrite>) {
+    for mut write in writes.drain(..) {
+        if let Some(reply) = write.reply.take() {
+            let _ = reply.send(Ok(if write.offset == 0 {
+                InputOutcome::Rejected
+            } else {
+                InputOutcome::Interrupted
+            }));
+        }
+    }
 }

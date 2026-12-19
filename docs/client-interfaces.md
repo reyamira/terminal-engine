@@ -28,12 +28,84 @@ A `written` receipt confirms transport delivery, not command execution.
 An unknown receipt is not proof of failure. Check application state before repeating a command.
 A new connection always needs a fresh writer claim. The host keeps recent receipts in memory, not across process restarts.
 
-The host sends complete viewport snapshots with inline image data. The browser acknowledges each rendered frame.
+The browser requests incremental frames. It acknowledges each frame only after rendering it.
+The host references unchanged rows and image data only from the last acknowledged viewport.
+Reconnects and grid changes start with a complete snapshot. Clients without delta support still receive full frames.
 Slow views skip intermediate updates instead of building a frame queue.
 Neither browser mode grants access to host files or shared memory through the graphics protocol.
 
 For browser checks, build the host and run `node crates/wasm/checks/browser.mjs --host PATH_TO_HOST`.
 The checks require `agent-browser`, Chromium, Firefox 150 or later, and Python 3.
+
+The `--host` and `--iroh` builds embed the browser assets. The host binary does not need the source tree at runtime.
+For development, `cargo run --manifest-path crates/wasm/host/Cargo.toml` reads the built assets from `crates/wasm/example` instead.
+
+### Connect two machines with Iroh
+
+The optional native companion carries HTTP and WebSocket traffic over authenticated QUIC.
+The browser still connects to loopback. It does not open a QUIC socket or store a device key.
+Use two trusted machines. Reserve the same loopback port on both so the browser origin matches.
+
+1. Run `crates/wasm/build.sh --iroh` on both machines. The commands below assume the release binaries are on `PATH`.
+2. On the terminal machine, run `terminal-engine-browser-iroh keygen host.key`.
+3. On the browser machine, run `terminal-engine-browser-iroh keygen companion.key`.
+4. Exchange only the printed public identities over a trusted channel. Keep each key file private.
+5. Start the browser host as above with `--port 8179`. Use a different port on both machines if necessary.
+6. On the terminal machine, put the companion identity into `host.json`:
+
+```json
+{"key":"host.key","peer":"COMPANION_PUBLIC_ID","gateway":"127.0.0.1:8179","relays":[]}
+```
+
+Run `terminal-engine-browser-iroh serve host.json`. Transfer its printed endpoint JSON to the browser machine.
+Verify the endpoint identity against the original host identity. Save the verified object as `endpoint.json`.
+On the browser machine, create the configuration with `jq`:
+
+```sh
+jq '{key:"companion.key",host:.,listen:"127.0.0.1:8179",relays:[]}' endpoint.json > companion.json
+terminal-engine-browser-iroh connect companion.json
+```
+
+Open the printed URL. Supply the separate browser access token and claim the writer as usual.
+Pairing authorizes the tunnel, not the terminal. The serving machine fixes the destination.
+Empty relay lists require a reachable direct route. For self-hosted relays, configure the intended relay URLs on both sides before exchanging endpoint data.
+
+### Embed the browser client
+
+From `crates/wasm`, run `npm pack --pack-destination /tmp` to build a local package.
+Install the resulting `.tgz` in the consuming application. No npm registry publication is required.
+Use an ES module bundler that copies `new URL(..., import.meta.url)` assets. Serve WASM as `application/wasm`.
+
+```js
+import { mountTerminal } from '@terminal-engine/browser';
+import '@terminal-engine/browser/view.css';
+
+const terminal = await mountTerminal(document.querySelector('#pane'), {
+  onState(state) {
+    claimButton.disabled = state !== 'read-only';
+    if (state === 'writer') terminal.focus();
+  },
+  onNotice(message) { statusLine.textContent = message; },
+});
+claimButton.onclick = () => terminal.claimWriter();
+connectButton.onclick = () => {
+  terminal.connect(tokenField.value);
+  tokenField.value = '';
+};
+```
+
+Serve the application and `/attach` from the same trusted origin. The bundled host is a loopback example, not a public file server.
+Each mount owns its viewport, input and paste dialog unless the application supplies those controls.
+Use `disconnect()` for a temporary interruption and `dispose()` when removing the pane.
+The client retains unresolved input IDs until disposal. It never persists them across page reloads.
+
+### Choose browser limits
+
+Use `terminal-engine-browser-host --help` for defaults, ranges and byte units.
+For example, `--max-columns 320 --max-rows 140 --graphics-inline-bytes 0` allows larger text grids without image transfer.
+The host enforces the policy. Read `terminal.limits` after attachment or supply `onLimits` to configure application controls.
+Budget for JSON and base64 overhead separately from decoded image bytes. The host disconnects a peer rather than truncating a frame.
+Replay retains its independent 32,768-cell import limit.
 
 ## Live browser output (preview)
 

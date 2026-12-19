@@ -5,7 +5,7 @@ export async function checkInteractive(token) {
   const wasm = await import('/pkg/terminal_engine_wasm.js');
   const exports = await wasm.default();
   const target = document.createElement('div');
-  target.className = 'terminal';
+  target.className = 'terminal-viewport';
   document.body.append(target);
   let callbacks = 0;
   const memory = [];
@@ -78,6 +78,32 @@ export async function checkInteractive(token) {
     clearTimeout(deadline);
     session.dispose();
     window.WebSocket = WebSocketClass;
+  }
+
+  // Two default mounts must not share a writer, paste prompt, or disposable DOM.
+  const { mountTerminal } = await import('/client.js');
+  const roots = [document.createElement('div'), document.createElement('div')];
+  document.body.append(...roots);
+  const ready = roots.map(() => Promise.withResolvers());
+  const clients = await Promise.all(roots.map((root, i) => mountTerminal(root, {
+    onResize: ready[i].resolve,
+    onNotice: message => { if (message) ready[i].reject(new Error(message)); },
+  })));
+  try {
+    for (const client of clients) client.connect(token);
+    await Promise.race([Promise.all(ready.map(r => r.promise)), new Promise((_, reject) => {
+      deadline = setTimeout(() => reject(new Error('Embedded clients did not render')), 6000);
+    })]);
+    for (const client of clients) {
+      assert(!client.canWrite && client.resize(80, 24) === false, 'Observer resized a PTY');
+      assert(client.limits.maxInputBytes === 8192 && client.limits.maxColumns === 280, 'Host limits lost');
+    }
+    clients[0].dispose();
+    assert(!roots[0].childElementCount && roots[1].querySelector('.terminal-row'), 'Disposal crossed mounts');
+  } finally {
+    clearTimeout(deadline);
+    for (const client of clients) client.dispose();
+    for (const root of roots) root.remove();
   }
 
   const endpoint = new URL('/attach', location.href);

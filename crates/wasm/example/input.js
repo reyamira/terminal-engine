@@ -1,16 +1,21 @@
-const MAX_INPUT_BYTES = 16 * 1024;
+const DEFAULT_INPUT_BYTES = 16 * 1024;
 const modifierBits = event => (event.shiftKey ? 1 : 0) | (event.ctrlKey ? 2 : 0)
   | (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0);
 const buttons = ['left', 'middle', 'right'];
 
 // The host owns native encoding, input authority, UUIDs, and delivery receipts.
-export function bindInput({ input, terminal, send, signal, canWrite }) {
+export function bindInput({ input, terminal, send, signal, canWrite, pasteControls = {}, limits = {} }) {
   const controller = new AbortController();
   const document = input.ownerDocument;
-  const dialog = document.getElementById('paste');
-  const preview = document.getElementById('pasteText');
-  const confirm = document.getElementById('confirmPaste');
-  const cancel = document.getElementById('cancelPaste');
+  const dialog = pasteControls.dialog ?? document.getElementById('paste');
+  const preview = pasteControls.preview ?? document.getElementById('pasteText');
+  const confirm = pasteControls.confirm ?? document.getElementById('confirmPaste');
+  const cancel = pasteControls.cancel ?? document.getElementById('cancelPaste');
+  const maxInputBytes = limits.maxInputBytes ?? DEFAULT_INPUT_BYTES;
+  if (!Number.isSafeInteger(maxInputBytes) || maxInputBytes < 1 || maxInputBytes > 1024 * 1024) {
+    throw new Error('Invalid input byte limit');
+  }
+  const encoder = new TextEncoder();
   const note = document.createElement('p');
   preview.before(note);
   const pressed = new Map();
@@ -25,7 +30,13 @@ export function bindInput({ input, terminal, send, signal, canWrite }) {
   const writable = () => !disposed && !signal.aborted && canWrite() && !dialog.open;
   const selected = () => Boolean(document.getSelection?.()?.toString())
     || input.selectionStart !== input.selectionEnd;
-  const emit = payload => { if (writable()) send({ type: 'input', ...payload }); };
+  const fits = (value, overhead = 0) => value.length <= maxInputBytes
+    && encoder.encode(value).byteLength + overhead <= maxInputBytes;
+  const emit = payload => {
+    if (writable() && fits(payload.text || '', payload.kind === 'paste' && payload.reviewed_bracketed ? 12 : 0)) {
+      send({ type: 'input', ...payload });
+    }
+  };
   const clearInput = () => { input.value = ''; };
   const text = value => {
     if (value && !/[\x00-\x1f\x7f]/.test(value)) emit({ kind: 'text', text: value });
@@ -40,7 +51,7 @@ export function bindInput({ input, terminal, send, signal, canWrite }) {
   function scrollKey(event) {
     if (!event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return false;
     const lines = { PageUp: rows() - 1 || 1, PageDown: -(rows() - 1 || 1),
-      Home: 2147483647, End: -2147483647 }[event.key];
+      Home: 10000, End: -10000 }[event.key];
     if (lines === undefined) return false;
     event.preventDefault();
     scroll(lines);
@@ -130,11 +141,10 @@ export function bindInput({ input, terminal, send, signal, canWrite }) {
     const value = event.clipboardData?.getData('text/plain');
     if (!value) return;
     const bracketed = terminal.dataset.bracketedPaste === 'true';
-    const oversized = value.length > MAX_INPUT_BYTES
-      || new TextEncoder().encode(value).byteLength + (bracketed ? 12 : 0) > MAX_INPUT_BYTES;
+    const oversized = !fits(value, bracketed ? 12 : 0);
     paste = oversized ? null : { text: value, reviewed_bracketed: bracketed };
-    preview.textContent = value.length > MAX_INPUT_BYTES ? value.slice(0, MAX_INPUT_BYTES) : value;
-    note.textContent = oversized ? 'Paste exceeds the 16 KiB input budget. Cancel and copy less text.'
+    preview.textContent = value.length > maxInputBytes ? value.slice(0, maxInputBytes) : value;
+    note.textContent = oversized ? `Paste exceeds the ${maxInputBytes}-byte input budget. Cancel and copy less text.`
       : bracketed ? 'Review this text. The application has bracketed paste enabled.'
         : 'Review this text. Bracketed paste is off; newlines can run commands.';
     confirm.disabled = oversized;

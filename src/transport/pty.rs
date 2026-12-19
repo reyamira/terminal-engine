@@ -18,6 +18,7 @@ mod io;
 mod lifecycle;
 mod notification;
 mod output;
+pub(super) mod process;
 pub(crate) mod shell;
 mod shutdown;
 mod spawn;
@@ -248,16 +249,15 @@ impl Pty {
     }
 
     pub fn resize(&self, columns: u16, rows: u16, width: u16, height: u16) -> IoResult<()> {
-        rustix::termios::tcsetwinsize(
-            self.master.as_ref(),
-            rustix::termios::Winsize {
-                ws_row: rows,
-                ws_col: columns,
-                ws_xpixel: width,
-                ws_ypixel: height,
+        process::resize(
+            &self.master,
+            crate::PtySize {
+                columns,
+                rows,
+                width,
+                height,
             },
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -292,44 +292,7 @@ impl Pty {
     // After cancelling delivery, drain the master while the supervisor
     // hangs up the child. A full output queue must not block join.
     fn drain_on_close(&self) {
-        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-        use std::{io::Read, os::fd::AsFd};
-
-        if self.exit.load(Ordering::Acquire) != -1 {
-            return;
-        }
-        // A descendant may retain a silent slave after the leader exits.
-        let wake = Notification::new().ok().map(Arc::new);
-        if let Some(event) = wake.clone() {
-            self.output.set_waker(Arc::new(move || event.notify()));
-        }
-        let mut master = self.master.as_ref();
-        let mut buf = [0; 8192];
-        while self.exit.load(Ordering::Acquire) == -1 {
-            match master.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => break,
-            }
-            let mut fds = [
-                PollFd::new(master.as_fd(), PollFlags::POLLIN),
-                PollFd::new(
-                    wake.as_deref().map_or(master.as_fd(), AsFd::as_fd),
-                    PollFlags::POLLIN,
-                ),
-            ];
-            match poll(&mut fds, PollTimeout::NONE) {
-                Ok(_) => {
-                    if let Some(event) = &wake {
-                        let _ = event.drain();
-                    }
-                }
-                Err(nix::errno::Errno::EINTR) => {}
-                Err(_) => break,
-            }
-        }
+        process::drain_on_close(&self.master, &self.exit, &self.output);
     }
 }
 

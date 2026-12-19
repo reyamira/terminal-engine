@@ -7,6 +7,8 @@
 pub(crate) mod pty;
 #[cfg(feature = "pty")]
 pub mod remote;
+#[cfg(feature = "pty")]
+pub use pty::process::{NativePty, NativePtyWake};
 pub mod stream;
 
 use crate::{Result, termination::ProcessTermination};

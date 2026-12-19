@@ -61,7 +61,7 @@ function textRow(document, cells) {
 }
 
 /** Render independent ANSI viewport snapshots; scrollback remains on the host. */
-export function createView({ terminal, send, signal }) {
+export function createView({ terminal, signal, limits }) {
   const document = terminal.ownerDocument;
   const window = document.defaultView;
   const grid = document.createElement('div');
@@ -84,7 +84,7 @@ export function createView({ terminal, send, signal }) {
   measure.setAttribute('aria-hidden', 'true');
   grid.append(backgroundCanvas, text, cursor, measure);
   terminal.append(grid);
-  const graphics = createGraphics({ terminal: grid, signal });
+  const graphics = createGraphics({ terminal: grid, signal, limits });
   const context = backgroundCanvas.getContext('2d');
   if (!context) {
     graphics.dispose();
@@ -119,7 +119,7 @@ export function createView({ terminal, send, signal }) {
     grid.style.width = `${frame.columns * cellWidth}px`;
     grid.style.height = `${frame.rows * cellHeight}px`;
     grid.style.backgroundColor = color(frame.default_background);
-    const { width, height } = boundedCanvasSize(frame.columns * cellWidth * ratio, frame.rows * cellHeight * ratio);
+    const { width, height } = boundedCanvasSize(frame.columns * cellWidth * ratio, frame.rows * cellHeight * ratio, limits);
     const resized = backgroundCanvas.width !== width || backgroundCanvas.height !== height;
     if (resized) {
       backgroundCanvas.width = width;

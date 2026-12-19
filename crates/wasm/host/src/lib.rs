@@ -1,3 +1,6 @@
+mod delta;
+pub mod limits;
+pub use limits::Limits;
 mod graphics;
 pub mod session;
 mod token;
@@ -51,6 +54,7 @@ struct Shared {
     peers: Arc<Semaphore>,
     next_peer: AtomicU64,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    limits: Limits,
 }
 #[derive(Default)]
 struct Access {
@@ -74,6 +78,8 @@ enum ReceiptStatus {
 enum Client {
     Attach {
         token: String,
+        #[serde(default)]
+        deltas: bool,
     },
     Claim,
     Input {
@@ -92,11 +98,29 @@ enum Client {
     Receipt {
         id: Uuid,
     },
-    Ack,
+    Ack {
+        #[serde(default, rename = "frameId")]
+        frame_id: Option<u64>,
+    },
 }
 
 impl Gateway {
     pub fn new(session: Session, token_file: PathBuf, address: SocketAddr) -> Result<Self> {
+        let limits = session.limits();
+        Self::with_limits(session, token_file, address, limits)
+    }
+
+    pub fn with_limits(
+        session: Session,
+        token_file: PathBuf,
+        address: SocketAddr,
+        limits: Limits,
+    ) -> Result<Self> {
+        limits.validate()?;
+        anyhow::ensure!(
+            session.limits() == limits,
+            "gateway and session limits must match"
+        );
         anyhow::ensure!(
             address.ip().is_loopback(),
             "browser host must bind a loopback address"
@@ -109,10 +133,11 @@ impl Gateway {
             access: Mutex::new(Access::default()),
             writer: watch::channel(None).0,
             revoked: watch::channel(false).0,
-            receipts: broadcast::channel(128).0,
-            peers: Arc::new(Semaphore::new(8)),
+            receipts: broadcast::channel(limits.max_pending_inputs.max(128)).0,
+            peers: Arc::new(Semaphore::new(limits.max_peers)),
             next_peer: AtomicU64::new(1),
             watcher: Mutex::new(None),
+            limits,
         });
         let weak = Arc::downgrade(&state);
         let watcher = token.watch(move || {
@@ -200,12 +225,13 @@ impl Shared {
             .as_ref()
             .filter(|(owner, _)| *owner == peer)
             .map(|(_, lease)| lease.clone());
-        let status = if !valid_size || lease.is_none() || access.pending >= MAX_PENDING_INPUTS {
-            ReceiptStatus::Rejected
-        } else {
-            ReceiptStatus::Queued
-        };
-        while access.receipts.len() >= MAX_RECEIPTS {
+        let status =
+            if !valid_size || lease.is_none() || access.pending >= self.limits.max_pending_inputs {
+                ReceiptStatus::Rejected
+            } else {
+                ReceiptStatus::Queued
+            };
+        while access.receipts.len() >= self.limits.max_receipts {
             if let Some(oldest) = access.completed.pop_front() {
                 access.receipts.remove(&oldest);
             } else {
@@ -275,8 +301,8 @@ async fn upgrade(
     let Ok(permit) = state.peers.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    ws.max_message_size(MAX_MESSAGE_BYTES)
-        .max_frame_size(MAX_MESSAGE_BYTES)
+    ws.max_message_size(state.limits.max_message_bytes)
+        .max_frame_size(state.limits.max_message_bytes)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             let _ = connection(socket, state).await;
@@ -296,7 +322,11 @@ impl Drop for Peer {
 }
 
 async fn send(socket: &mut WebSocket, value: &impl Serialize) -> Result<()> {
-    let json = serde_json::to_string(value)?;
+    let json = limits::serialize(value, Limits::default().max_frame_bytes)?;
+    send_json(socket, json).await
+}
+
+async fn send_json(socket: &mut WebSocket, json: String) -> Result<()> {
     tokio::time::timeout(IO_DEADLINE, socket.send(Message::Text(json.into())))
         .await
         .context("slow peer")??;
@@ -331,7 +361,7 @@ async fn connection(mut socket: WebSocket, state: Arc<Shared>) -> Result<()> {
     let Message::Text(first) = first else {
         return Ok(());
     };
-    let Ok(Client::Attach { token }) = parse(&first) else {
+    let Ok(Client::Attach { token, deltas }) = parse(&first) else {
         error(&mut socket, "attach required").await?;
         return Ok(());
     };
@@ -348,7 +378,11 @@ async fn connection(mut socket: WebSocket, state: Arc<Shared>) -> Result<()> {
     let mut frames = state.session.subscribe();
     let mut receipts = state.receipts.subscribe();
     state.session.create_view(peer.id).await?;
-    send(&mut socket, &serde_json::json!({"type":"attached"})).await?;
+    send(
+        &mut socket,
+        &serde_json::json!({"type":"attached","limits":state.limits}),
+    )
+    .await?;
     send(
         &mut socket,
         &serde_json::json!({"type":"writer","active":false}),
@@ -358,6 +392,7 @@ async fn connection(mut socket: WebSocket, state: Arc<Shared>) -> Result<()> {
     let mut dirty_frame = true;
     let mut sequence = 0u64;
     let mut interested = HashSet::new();
+    let mut delivery = delta::Delivery::new(deltas);
     loop {
         let is_revoked = *revoked.borrow();
         if is_revoked {
@@ -365,21 +400,9 @@ async fn connection(mut socket: WebSocket, state: Arc<Shared>) -> Result<()> {
             break;
         }
         if dirty_frame && !pending_frame {
-            #[derive(Serialize)]
-            struct FrameMessage<'a> {
-                r#type: &'static str,
-                #[serde(flatten)]
-                frame: &'a session::Frame,
-            }
             let frame = state.session.snapshot_view(peer.id).await?;
-            send(
-                &mut socket,
-                &FrameMessage {
-                    r#type: "frame",
-                    frame: &frame,
-                },
-            )
-            .await?;
+            let json = delivery.prepare(frame, state.limits.max_frame_bytes)?;
+            send_json(&mut socket, json).await?;
             pending_frame = true;
             dirty_frame = false;
         }
@@ -418,7 +441,7 @@ async fn connection(mut socket: WebSocket, state: Arc<Shared>) -> Result<()> {
                             BrowserInput::Text { text } | BrowserInput::Key { text, .. } | BrowserInput::Paste { text, .. } => text.len(),
                             BrowserInput::Mouse { .. } => 0,
                         };
-                        let status = state.input(peer.id,id,input,payload_bytes <= MAX_INPUT_BYTES);
+                        let status = state.input(peer.id,id,input,payload_bytes <= state.limits.max_input_bytes);
                         if status == ReceiptStatus::Queued { interested.insert(id); }
                         receipt(&mut socket,id,status).await?;
                     },
@@ -430,14 +453,15 @@ async fn connection(mut socket: WebSocket, state: Arc<Shared>) -> Result<()> {
                     Client::Resize { columns,rows } => {
                         let is_writer = *writer.borrow() == Some(peer.id);
                         if !is_writer { error(&mut socket,"writer required").await?; }
-                        else if !(1..=240).contains(&columns) || !(1..=120).contains(&rows) { error(&mut socket,"resize limit exceeded").await?; }
+                        else if state.limits.validate_viewport(columns,rows).is_err() { error(&mut socket,"resize limit exceeded").await?; }
                         else if state.session.resize(columns,rows).await.is_err() { error(&mut socket,"resize failed").await?; }
+                        else { delivery.reset(); }
                     },
                     Client::Scroll { lines } => {
                         if !(-10000..=10000).contains(&lines) { error(&mut socket,"scroll limit exceeded").await?; }
                         else { state.session.scroll_view(peer.id,lines).await?; dirty_frame = true; }
                     },
-                    Client::Ack => { pending_frame = false; },
+                    Client::Ack { frame_id } => { if delivery.ack(frame_id) { pending_frame = false; } },
                 }
             }
         }
@@ -453,53 +477,70 @@ async fn asset(State(state): State<Arc<Shared>>, Path(path): Path<String>) -> Re
     serve_asset(&state, &path).await
 }
 async fn serve_asset(state: &Shared, path: &str) -> Response {
-    let content_type = match path {
-        "live.html" | "index.html" => "text/html; charset=utf-8",
-        "live.js"
-        | "view.js"
-        | "input.js"
-        | "graphics.js"
-        | "connection.js"
-        | "replay.js"
-        | "pkg/terminal_engine_wasm.js" => "text/javascript; charset=utf-8",
-        "live.css" | "view.css" => "text/css; charset=utf-8",
+    // Keep the development server and the portable binary on the same allowlist.
+    macro_rules! assets {
+        ($($name:literal => $mime:literal),+ $(,)?) => {
+            match path {
+                $($name => {
+                    #[cfg(feature = "bundled-assets")]
+                    let bytes = &include_bytes!(concat!("../../example/", $name))[..];
+                    #[cfg(not(feature = "bundled-assets"))]
+                    let Some(bytes) = read_asset(state, path).await else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    ($mime, bytes)
+                },)+
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            }
+        };
+    }
+    #[cfg(feature = "bundled-assets")]
+    let _ = state;
+    let (content_type, bytes) = assets! {
+        "live.html" => "text/html; charset=utf-8",
+        "index.html" => "text/html; charset=utf-8",
+        "live.js" => "text/javascript",
+        "view.js" => "text/javascript",
+        "input.js" => "text/javascript",
+        "graphics.js" => "text/javascript",
+        "connection.js" => "text/javascript",
+        "client.js" => "text/javascript",
+        "delta.js" => "text/javascript",
+        "replay.js" => "text/javascript",
+        "pkg/terminal_engine_wasm.js" => "text/javascript",
+        "live.css" => "text/css",
+        "view.css" => "text/css",
         "pkg/terminal_engine_wasm_bg.wasm" => "application/wasm",
-        _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+#[cfg(not(feature = "bundled-assets"))]
+async fn read_asset(state: &Shared, path: &str) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../example");
-    let Ok(root) = tokio::fs::canonicalize(root).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Ok(path) = tokio::fs::canonicalize(root.join(path)).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let root = tokio::fs::canonicalize(root).await.ok()?;
+    let path = tokio::fs::canonicalize(root.join(path)).await.ok()?;
     if !path.starts_with(&root) {
-        return StatusCode::NOT_FOUND.into_response();
+        return None;
     }
-    let Ok(mut file) = tokio::fs::File::open(&path).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Ok(metadata) = file.metadata().await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let mut file = tokio::fs::File::open(&path).await.ok()?;
+    let metadata = file.metadata().await.ok()?;
     if !metadata.is_file() || state.token.is_asset(&path, &metadata) {
-        return StatusCode::NOT_FOUND.into_response();
+        return None;
     }
     let mut bytes = Vec::new();
-    match file.read_to_end(&mut bytes).await {
-        Ok(_) => (
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, "no-store"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (header::REFERRER_POLICY, "no-referrer"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    file.read_to_end(&mut bytes).await.ok()?;
+    Some(bytes)
 }
 
 #[cfg(test)]

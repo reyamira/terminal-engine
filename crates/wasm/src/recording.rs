@@ -19,12 +19,19 @@ pub struct Size {
 }
 
 impl Size {
-    pub fn validate(self) -> Result<(), String> {
+    fn validate(self) -> Result<(), String> {
+        self.validate_grid()?;
+        if usize::from(self.columns) * usize::from(self.rows) > 32_768 {
+            return Err("terminal dimensions exceed browser replay limits".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_grid(self) -> Result<(), String> {
         if self.columns == 0
             || self.rows == 0
             || self.columns > 512
             || self.rows > 256
-            || usize::from(self.columns) * usize::from(self.rows) > 32_768
             || self.cell_width > 256
             || self.cell_height > 256
         {
@@ -36,22 +43,12 @@ impl Size {
 
 pub enum Event {
     Started,
-    Output {
-        bytes: Vec<u8>,
-    },
-    Input {
-        _bytes: serde::de::IgnoredAny,
-    },
-    Resize {
-        size: Size,
-    },
-    Exited {
-        code: i32,
-    },
+    Output { bytes: Vec<u8> },
+    Input { _bytes: serde::de::IgnoredAny },
+    Resize { size: Size },
+    Exited { code: i32 },
     Stopped,
-    Marker {
-        _label: serde::de::IgnoredAny,
-    },
+    Marker { _label: serde::de::IgnoredAny },
 }
 
 // Serde's internally tagged enum decoder buffers the entire event before applying
@@ -81,7 +78,9 @@ impl<'de> Deserialize<'de> for Event {
                 )
                 .map_err(de::Error::custom)?,
             },
-            "input" => Self::Input { _bytes: de::IgnoredAny },
+            "input" => Self::Input {
+                _bytes: de::IgnoredAny,
+            },
             "resize" => Self::Resize {
                 size: serde_json::from_str(required(raw.size, "size")?.get())
                     .map_err(de::Error::custom)?,
@@ -91,7 +90,9 @@ impl<'de> Deserialize<'de> for Event {
                     .map_err(de::Error::custom)?,
             },
             "stopped" => Self::Stopped,
-            "marker" => Self::Marker { _label: de::IgnoredAny },
+            "marker" => Self::Marker {
+                _label: de::IgnoredAny,
+            },
             _ => return Err(de::Error::custom("unknown recording event type")),
         })
     }
@@ -179,9 +180,8 @@ impl Recording {
                 }
                 "r" => {
                     let payload = payload.unwrap();
-                    let (columns, rows) = payload
-                        .split_once('x')
-                        .ok_or("resize must be COLSxROWS")?;
+                    let (columns, rows) =
+                        payload.split_once('x').ok_or("resize must be COLSxROWS")?;
                     Event::Resize {
                         size: Size {
                             columns: columns.parse().map_err(|_| "invalid columns")?,
@@ -191,10 +191,7 @@ impl Recording {
                     }
                 }
                 "x" => Event::Exited {
-                    code: payload
-                        .unwrap()
-                        .parse()
-                        .map_err(|_| "invalid exit code")?,
+                    code: payload.unwrap().parse().map_err(|_| "invalid exit code")?,
                 },
                 // Input, markers and unknown extensions are inert data.
                 _ => Event::Marker {
@@ -277,7 +274,10 @@ where
             write!(formatter, "an array with at most {LIMIT} entries")
         }
 
-        fn visit_seq<A: de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        fn visit_seq<A: de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Self::Value, A::Error> {
             let mut values = Vec::new();
             while let Some(value) = sequence.next_element()? {
                 if values.len() == LIMIT {

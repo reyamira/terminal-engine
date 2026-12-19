@@ -25,7 +25,7 @@ class Element extends EventTarget {
   hasPointerCapture(id) { return this.captured.has(id); }
   releasePointerCapture(id) { this.captured.delete(id); }
 }
-function setup() {
+function setup(limits = {}) {
   let selection = '';
   let write = true;
   const document = { getSelection: () => ({ toString: () => selection }) };
@@ -37,7 +37,8 @@ function setup() {
   ids.terminal.grid = new Element(document);
   const controller = new AbortController();
   const sent = [];
-  const dispose = bindInput({ ...ids, send: payload => sent.push(payload), signal: controller.signal, canWrite: () => write });
+  const dispose = bindInput({ ...ids, send: payload => sent.push(payload), signal: controller.signal, canWrite: () => write,
+    pasteControls: { dialog: ids.paste, preview: ids.pasteText, confirm: ids.confirmPaste, cancel: ids.cancelPaste }, limits });
   const fire = (target, name, props = {}) => {
     const event = new Event(name, { cancelable: true });
     Object.assign(event, { key: '', code: '', button: 0, pointerId: 1, pointerType: 'mouse',
@@ -73,6 +74,10 @@ function setup() {
   assert.equal(t.sent.length, count, 'read-only input never reaches PTY');
   t.fire(t.terminal, 'wheel', { deltaY: -3 });
   assert.deepEqual(t.sent.at(-1), { type: 'scroll', lines: 3 }, 'observer scroll remains local');
+  t.fire(t.terminal, 'keydown', { key: 'Home', shiftKey: true });
+  assert.deepEqual(t.sent.at(-1), { type: 'scroll', lines: 10000 });
+  t.fire(t.terminal, 'keydown', { key: 'End', shiftKey: true });
+  assert.deepEqual(t.sent.at(-1), { type: 'scroll', lines: -10000 });
   t.dispose();
 }
 
@@ -141,6 +146,23 @@ function setup() {
   assert(t.fire(t.input, 'drop').defaultPrevented);
   t.fire(t.input, 'input', { data: 'dropped', inputType: 'insertFromDrop' });
   assert.equal(t.sent.length, beforeDrop, 'drop cannot bypass paste review');
+  t.dispose();
+}
+{
+  const t = setup({ maxInputBytes: 16 });
+  t.fire(t.input, 'input', { data: '日本語日本語', inputType: 'insertText' });
+  assert.equal(t.sent.length, 0, 'text respects the configured UTF-8 byte limit');
+  t.fire(t.input, 'input', { data: '日本', inputType: 'insertText' });
+  assert.equal(t.sent.at(-1).text, '日本');
+  t.terminal.dataset.bracketedPaste = 'true';
+  t.fire(t.input, 'paste', { clipboardData: { getData: () => '日本' } });
+  assert(t.confirmPaste.disabled, 'review includes bracketed-paste wrapper bytes');
+  t.fire(t.confirmPaste, 'click');
+  assert.equal(t.sent.length, 1);
+  t.fire(t.input, 'paste', { clipboardData: { getData: () => '😀' } });
+  assert(!t.confirmPaste.disabled, 'exact encoded-byte limit is accepted');
+  t.fire(t.confirmPaste, 'click');
+  assert.equal(t.sent.at(-1).text, '😀');
   t.dispose();
 }
 console.log('Browser input checks passed');

@@ -8,6 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use subtle::ConstantTimeEq;
 
 pub(crate) struct Token {
     value: String,
@@ -58,17 +59,14 @@ impl Token {
         if current.trim() != self.value {
             return false;
         }
-        let mut difference = supplied.len() ^ self.value.len();
-        for (left, right) in supplied.bytes().zip(self.value.bytes()) {
-            difference |= (left ^ right) as usize;
-        }
-        difference == 0
+        supplied.as_bytes().ct_eq(self.value.as_bytes()).into()
     }
 
     pub(crate) fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
     }
 
+    #[cfg(not(feature = "bundled-assets"))]
     pub(crate) fn is_asset(&self, path: &Path, metadata: &std::fs::Metadata) -> bool {
         path == self.path
             || path == self.source

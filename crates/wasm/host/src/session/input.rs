@@ -35,8 +35,11 @@ pub enum BrowserInput {
     },
 }
 
-pub fn encode(session: &mut Session, input: BrowserInput) -> terminal_engine::Result<()> {
-    let max_bytes = crate::MAX_INPUT_BYTES;
+pub fn encode(
+    session: &mut Session,
+    input: BrowserInput,
+    max_bytes: usize,
+) -> terminal_engine::Result<()> {
     match input {
         BrowserInput::Text { text } => {
             bounded(&text, max_bytes)?;

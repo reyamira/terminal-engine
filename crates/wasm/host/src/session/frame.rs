@@ -4,8 +4,6 @@ use serde::Serialize;
 use std::fmt::Write;
 use terminal_engine::{FrameCell, InputModes, Session, View};
 
-const MAX_COLUMNS: u16 = 240;
-const MAX_ROWS: u16 = 120;
 const MAX_ANSI_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -15,6 +13,9 @@ pub struct Frame {
     pub rows: u16,
     pub ansi: String,
     pub images: Vec<GraphicPlacement>,
+    // Byte boundaries into ANSI; skipped on the legacy full-frame wire format.
+    #[serde(skip)]
+    pub(crate) viewport_ends: Vec<usize>,
     #[serde(rename = "input_modes", skip_serializing_if = "Option::is_none")]
     pub input_modes: Option<InputModes>,
     pub mouse_tracking: &'static str,
@@ -22,26 +23,30 @@ pub struct Frame {
     pub mouse_sgr: bool,
     pub scrollback_allowed: bool,
 }
-pub(super) fn validate_size(columns: u16, rows: u16) -> Result<()> {
-    if columns == 0 || columns > MAX_COLUMNS || rows == 0 || rows > MAX_ROWS {
-        bail!("viewport must be 1..240 columns and 1..120 rows");
-    }
-    Ok(())
-}
 
-pub(super) fn capture_view(session: &Session, view: &mut View) -> Result<Frame> {
+pub(super) fn capture_view(
+    session: &Session,
+    view: &mut View,
+    limits: &crate::Limits,
+) -> Result<Frame> {
     let modes = session.input_modes()?;
     let native = view.frame()?;
-    let mut result = visible_ansi(native, modes)?;
-    result.images = graphics::capture_placements(session, &native.placements)?;
+    let mut result = visible_ansi(native, modes, limits)?;
+    result.images = graphics::capture_placements(session, &native.placements, limits)?;
     Ok(result)
 }
 
-fn visible_ansi(native: &terminal_engine::Frame, modes: InputModes) -> Result<Frame> {
+fn visible_ansi(
+    native: &terminal_engine::Frame,
+    modes: InputModes,
+    limits: &crate::Limits,
+) -> Result<Frame> {
     let columns = u16::try_from(native.columns)?;
     let rows = u16::try_from(native.rows)?;
-    validate_size(columns, rows)?;
+    limits.validate_viewport(columns, rows)?;
     let mut ansi = String::with_capacity(usize::from(columns) * usize::from(rows) * 4);
+    let max_ansi_bytes = MAX_ANSI_BYTES.min(limits.max_frame_bytes);
+    let mut viewport_ends = Vec::with_capacity(usize::from(rows) + 2);
     // Disable wrapping while painting absolute rows. No terminal strings, hyperlinks,
     // titles, or child-controlled control bytes leave the host in a viewport frame.
     write!(
@@ -54,6 +59,7 @@ fn visible_ansi(native: &terminal_engine::Frame, modes: InputModes) -> Result<Fr
         (native.background >> 8) & 255,
         native.background & 255
     )?;
+    viewport_ends.push(ansi.len());
     let mut previous: Option<&FrameCell> = None;
     for row in &native.lines {
         let Some(index) = row.index else {
@@ -78,15 +84,16 @@ fn visible_ansi(native: &terminal_engine::Frame, modes: InputModes) -> Result<Fr
                     if !character.is_control() {
                         ansi.push(character);
                     }
-                    if ansi.len() > MAX_ANSI_BYTES {
-                        bail!("visible ANSI frame exceeds 2 MiB");
+                    if ansi.len() > max_ansi_bytes {
+                        bail!("visible ANSI frame exceeds configured byte limit");
                     }
                 }
             }
-            if ansi.len() > MAX_ANSI_BYTES {
-                bail!("visible ANSI frame exceeds 2 MiB");
+            if ansi.len() > max_ansi_bytes {
+                bail!("visible ANSI frame exceeds configured byte limit");
             }
         }
+        viewport_ends.push(ansi.len());
     }
     let cursor = &native.cursor;
     let shape = match cursor.style {
@@ -105,6 +112,10 @@ fn visible_ansi(native: &terminal_engine::Frame, modes: InputModes) -> Result<Fr
     if cursor.visible {
         ansi.push_str("\x1b[?25h");
     }
+    if ansi.len() > max_ansi_bytes {
+        bail!("visible ANSI frame exceeds configured byte limit");
+    }
+    viewport_ends.push(ansi.len());
     let mouse_tracking = if modes.any_mouse {
         "any"
     } else if modes.button_mouse {
@@ -121,6 +132,7 @@ fn visible_ansi(native: &terminal_engine::Frame, modes: InputModes) -> Result<Fr
         rows,
         ansi,
         images: Vec::new(),
+        viewport_ends,
         input_modes: Some(modes),
         mouse_tracking,
         bracketed_paste: modes.bracketed_paste,

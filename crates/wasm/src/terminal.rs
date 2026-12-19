@@ -56,7 +56,7 @@ fn rgb(color: ffi::ColorRgb) -> [u8; 3] {
 
 impl Terminal {
     pub fn new(size: Size) -> Result<Self> {
-        size.validate()?;
+        size.validate_grid()?;
         let mut this = Self {
             terminal: ptr::null_mut(),
             state: ptr::null_mut(),
@@ -115,7 +115,7 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, size: Size) -> Result<()> {
-        size.validate()?;
+        size.validate_grid()?;
         unsafe {
             check(ffi::ghostty_terminal_resize(
                 self.terminal,

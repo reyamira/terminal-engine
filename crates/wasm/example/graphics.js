@@ -1,30 +1,50 @@
-const MAX_DECODED_BYTES = 8 * 1024 * 1024;
-const MAX_IMAGE_EDGE = 2048;
-const MAX_PLACEMENTS = 128;
-const MAX_VIEWPORT_PIXELS = 4 * 1024 * 1024;
+const DEFAULT_LIMITS = {
+  graphicsInlineBytes: 8 * 1024 * 1024,
+  maxImageEdge: 2048,
+  maxGraphicsPlacements: 128,
+  maxViewportPixels: 4 * 1024 * 1024,
+};
 const layers = ['belowBackground', 'belowText', 'aboveText'];
 
 function integer(value, minimum, maximum) {
   return Number.isSafeInteger(value) && value >= minimum && value <= maximum;
 }
 
+function effectiveLimits(limits = {}) {
+  const effective = {};
+  for (const [key, minimum, maximum] of [
+    ['graphicsInlineBytes', 0, 32 * 1024 * 1024],
+    ['maxImageEdge', 1, 8192],
+    ['maxGraphicsPlacements', 0, 1024],
+    ['maxViewportPixels', 1, 16 * 1024 * 1024],
+  ]) {
+    const value = limits[key] ?? DEFAULT_LIMITS[key];
+    if (!integer(value, minimum, maximum)) throw new Error(`Invalid graphics limit: ${key}`);
+    effective[key] = value;
+  }
+  return effective;
+}
+
 /** Shared backing-store bound for image layers and cell backgrounds. */
-export function boundedCanvasSize(width, height) {
+export function boundedCanvasSize(width, height, limits = DEFAULT_LIMITS) {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0
       || width > 65535 || height > 65535) {
     throw new Error('Invalid graphics viewport');
   }
-  const scale = Math.min(1, Math.sqrt(MAX_VIEWPORT_PIXELS / (width * height)));
+  const maximum = limits.maxViewportPixels ?? DEFAULT_LIMITS.maxViewportPixels;
+  if (!integer(maximum, 1, 16 * 1024 * 1024)) throw new Error('Invalid graphics pixel limit');
+  const scale = Math.min(1, Math.sqrt(maximum / (width * height)));
+  const pixelWidth = Math.max(1, Math.min(maximum, Math.floor(width * scale)));
   return {
-    width: Math.max(1, Math.floor(width * scale)),
-    height: Math.max(1, Math.floor(height * scale)),
+    width: pixelWidth,
+    height: Math.max(1, Math.min(Math.floor(maximum / pixelWidth), Math.floor(height * scale))),
   };
 }
 
-function validate(image, remaining) {
+function validate(image, remaining, limits) {
   if (!image || !layers.includes(image.layer)
-      || !integer(image.imageWidth, 1, MAX_IMAGE_EDGE)
-      || !integer(image.imageHeight, 1, MAX_IMAGE_EDGE)) {
+      || !integer(image.imageWidth, 1, limits.maxImageEdge)
+      || !integer(image.imageHeight, 1, limits.maxImageEdge)) {
     throw new Error('Invalid graphics placement');
   }
   const bytes = image.imageWidth * image.imageHeight * 4;
@@ -43,7 +63,8 @@ function validate(image, remaining) {
 }
 
 /** Draw only bounded RGBA pixels supplied by the host, never image URLs. */
-export function createGraphics({ terminal, signal }) {
+export function createGraphics({ terminal, signal, limits = {} }) {
+  limits = effectiveLimits(limits);
   const canvases = layers.map((layer, index) => {
     const canvas = document.createElement('canvas');
     canvas.dataset.graphicsLayer = layer;
@@ -76,7 +97,7 @@ export function createGraphics({ terminal, signal }) {
     for (let index = 0; index < canvases.length; index++) {
       contexts[index].clearRect(0, 0, canvases[index].width, canvases[index].height);
     }
-    if (!Array.isArray(images) || images.length > MAX_PLACEMENTS) {
+    if (!Array.isArray(images) || images.length > limits.maxGraphicsPlacements) {
       throw new Error('Too many graphics placements');
     }
     if (images.length === 0) {
@@ -86,7 +107,7 @@ export function createGraphics({ terminal, signal }) {
     const width = columns * cellWidth;
     const height = rows * cellHeight;
     // Keep three viewport canvases bounded, including very large font/grid sizes.
-    const { width: pixelWidth, height: pixelHeight } = boundedCanvasSize(width, height);
+    const { width: pixelWidth, height: pixelHeight } = boundedCanvasSize(width, height, limits);
     for (let index = 0; index < canvases.length; index++) {
       const canvas = canvases[index];
       if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
@@ -94,8 +115,8 @@ export function createGraphics({ terminal, signal }) {
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
     }
-    let remaining = MAX_DECODED_BYTES;
-    for (const image of images) remaining -= validate(image, remaining);
+    let remaining = limits.graphicsInlineBytes;
+    for (const image of images) remaining -= validate(image, remaining, limits);
     const ordered = [...images].sort((a, b) => layers.indexOf(a.layer) - layers.indexOf(b.layer) || a.z - b.z);
     const scaleX = pixelWidth / (columns * 8);
     const scaleY = pixelHeight / (rows * 16);

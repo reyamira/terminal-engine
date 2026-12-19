@@ -22,13 +22,15 @@ export function runLiveChecks(LiveTerminal) {
     assert(text(frame()).startsWith('界'), 'split Unicode lost');
     assert(frame().cells[0][0].width === 2, 'wide cell lost');
     rejects(() => vt.feed(new Uint8Array(65537)), 'oversized chunk accepted');
-    rejects(() => vt.resize(512, 256), 'oversized grid accepted');
+    rejects(() => vt.resize(513, 256), 'oversized grid accepted');
     assert(frame().columns === 12, 'failed resize changed width');
     vt.resize(18, 5);
     assert(frame().columns === 18 && text(frame()).includes('界'), 'resize lost output');
     vt.feed(new TextEncoder().encode('\r\u001b[48;2;10;20;30mA\u001b[49mB'));
     const row = frame().cells.find(row => row[0].text === 'A');
     assert(row[0].explicit_background && !row[1].explicit_background, 'default background obscures graphics');
+    vt.resize(320, 120);
+    assert(frame().columns === 320, 'live terminal inherited the offline replay cell budget');
   } finally {
     vt.free();
   }

@@ -58,7 +58,8 @@ try {
   await writeFile(join(directory, 'token'), token, { mode: 0o600 });
   await writeFile(join(directory, 'pty.py'), fixture);
   await writeFile(join(directory, 'browser.json'), '{}');
-  host = spawn(resolve(args[1]), ['--port', '0', '--token-file', join(directory, 'token'), '--', 'python3', join(directory, 'pty.py')],
+  host = spawn(resolve(args[1]), ['--port', '0', '--token-file', join(directory, 'token'),
+    '--max-columns', '280', '--max-rows', '140', '--max-input-bytes', '8192', '--', 'python3', join(directory, 'pty.py')],
     { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const url = await new Promise((accept, reject) => {
     let stdout = '', stderr = '';

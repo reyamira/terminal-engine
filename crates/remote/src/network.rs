@@ -87,6 +87,15 @@ impl Network {
         Self::finish_bind(self.builder(&TERMINAL_PROTOCOLS, false)).await
     }
 
+    /// Bind one dedicated application protocol with the same private network policy.
+    /// No terminal protocols, public relays, or address lookup are enabled implicitly.
+    pub async fn bind_protocol(self, alpn: &'static [u8]) -> Result<Endpoint> {
+        if alpn.is_empty() || alpn.len() > 255 {
+            return Err(Error::Invalid("ALPN must contain 1 to 255 bytes".into()));
+        }
+        Self::finish_bind(self.builder(&[alpn], false)).await
+    }
+
     /// Bind terminal traffic with faster direct-to-relay failover.
     ///
     /// With configured relays, paths use 500 ms keepalives and direct paths use
@@ -132,14 +141,10 @@ impl Network {
         Self::finish_bind(builder).await
     }
 
-    fn builder(
-        self,
-        alpns: &'static [&'static [u8]],
-        allow_lookup: bool,
-    ) -> iroh::endpoint::Builder {
+    fn builder(self, alpns: &[&'static [u8]], allow_lookup: bool) -> iroh::endpoint::Builder {
         let policy = RelayPolicy {
             relays: self.relays.iter().cloned().collect(),
-            alpns,
+            alpns: alpns.to_vec(),
             allow_lookup,
         };
         let mut builder = Endpoint::builder(presets::Minimal);
@@ -210,7 +215,7 @@ fn failover_transport(heartbeat: Duration) -> QuicTransportConfig {
 #[derive(Debug)]
 struct RelayPolicy {
     relays: BTreeSet<RelayUrl>,
-    alpns: &'static [&'static [u8]],
+    alpns: Vec<&'static [u8]>,
     allow_lookup: bool,
 }
 

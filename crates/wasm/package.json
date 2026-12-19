@@ -1,8 +1,23 @@
 {
+  "name": "@terminal-engine/browser",
+  "version": "1.2.0-preview.0",
+  "license": "MIT OR Apache-2.0",
   "private": true,
   "type": "module",
+  "exports": {
+    ".": { "types": "./example/client.d.ts", "default": "./example/client.js" },
+    "./view.css": "./example/view.css",
+    "./wasm": "./example/pkg/terminal_engine_wasm.js"
+  },
+  "files": [
+    "example/client.js", "example/client.d.ts", "example/connection.js", "example/delta.js",
+    "example/input.js", "example/graphics.js", "example/view.js", "example/view.css",
+    "example/pkg/terminal_engine_wasm.js", "example/pkg/terminal_engine_wasm_bg.wasm",
+    "example/pkg/*.d.ts", "example/pkg/LICENSE-*", "example/pkg/licenses"
+  ],
   "scripts": {
     "build": "./build.sh",
-    "check": "node checks/replay.mjs"
+    "prepack": "npm run build && cp ../../LICENSE-MIT ../../LICENSE-APACHE example/pkg/ && cp -R ../native/libghostty-vt-sys/licenses example/pkg/",
+    "check": "node checks/replay.mjs && node checks/input.mjs && node checks/delta.mjs"
   }
 }

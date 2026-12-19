@@ -10,11 +10,10 @@ pub use input::BrowserInput;
 use anyhow::{Result, anyhow, bail};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     os::fd::AsFd,
-    os::unix::net::UnixStream,
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -22,7 +21,10 @@ use std::{
         mpsc,
     },
 };
-use terminal_engine::{HostTransport, PtySize, ScrollNavigation, SessionOptions, View};
+use terminal_engine::{
+    HostTransport, PtySize, ScrollNavigation, SessionOptions, View,
+    transport::{NativePty, NativePtyWake},
+};
 use tokio::sync::{oneshot, watch};
 
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
@@ -47,16 +49,15 @@ enum Command {
 
 struct Shared {
     commands: mpsc::SyncSender<Command>,
-    wake: Mutex<UnixStream>,
+    wake: NativePtyWake,
     stopped: Arc<AtomicBool>,
     owner: Mutex<Option<std::thread::JoinHandle<()>>>,
     updates: watch::Sender<u64>,
+    limits: crate::Limits,
 }
 impl Shared {
     fn wake(&self) {
-        if let Ok(mut wake) = self.wake.lock() {
-            let _ = wake.write(&[1]); // A full socket already guarantees a wake.
-        }
+        self.wake.notify();
     }
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
@@ -78,48 +79,63 @@ pub struct Session {
 }
 impl Session {
     pub fn spawn(command: Vec<String>, columns: u16, rows: u16) -> Result<Self> {
-        frame::validate_size(columns, rows)?;
+        Self::spawn_with_limits(command, columns, rows, crate::Limits::default())
+    }
+    pub fn spawn_with_limits(
+        command: Vec<String>,
+        columns: u16,
+        rows: u16,
+        limits: crate::Limits,
+    ) -> Result<Self> {
+        limits.validate()?;
+        limits.validate_viewport(columns, rows)?;
         if command.is_empty() {
             bail!("a command is required");
         }
-        let (wake, receiver_wake) = UnixStream::pair()?;
-        wake.set_nonblocking(true)?;
-        receiver_wake.set_nonblocking(true)?;
-        let (commands, receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
+        let wake = NativePtyWake::new()?;
+        let (commands, receiver) =
+            mpsc::sync_channel(COMMAND_CAPACITY.max(limits.max_pending_inputs));
         let (updates, _) = watch::channel(0);
         let stopped = Arc::new(AtomicBool::new(false));
         let (started, ready) = mpsc::sync_channel(1);
         let actor = ActorContext {
             receiver,
-            wake: receiver_wake,
+            wake: wake.clone(),
             stopped: stopped.clone(),
             updates: updates.clone(),
         };
         let owner = std::thread::Builder::new()
             .name("browser-pty".into())
-            .spawn(move || match Driver::new(command, columns, rows, actor) {
-                Ok(mut driver) => {
-                    let _ = started.send(Ok(()));
-                    if let Err(error) = driver.run() {
-                        eprintln!("browser PTY stopped: {error}");
+            .spawn(
+                move || match Driver::new(command, columns, rows, limits, actor) {
+                    Ok(mut driver) => {
+                        let _ = started.send(Ok(()));
+                        if let Err(error) = driver.run() {
+                            eprintln!("browser PTY stopped: {error}");
+                        }
                     }
-                }
-                Err(error) => {
-                    let _ = started.send(Err(error));
-                }
-            })?;
+                    Err(error) => {
+                        let _ = started.send(Err(error));
+                    }
+                },
+            )?;
         ready
             .recv()
             .map_err(|_| anyhow!("PTY owner stopped during startup"))??;
         Ok(Self {
             shared: Arc::new(Shared {
                 commands,
-                wake: Mutex::new(wake),
+                wake,
                 stopped,
                 owner: Mutex::new(Some(owner)),
                 updates,
+                limits,
             }),
         })
+    }
+
+    pub fn limits(&self) -> crate::Limits {
+        self.shared.limits
     }
 
     fn send(&self, command: Command) -> Result<()> {
@@ -150,7 +166,7 @@ impl Session {
         Ok(rx)
     }
     pub async fn resize(&self, columns: u16, rows: u16) -> Result<()> {
-        frame::validate_size(columns, rows)?;
+        self.shared.limits.validate_viewport(columns, rows)?;
         let (tx, rx) = oneshot::channel();
         self.send(Command::Resize(columns, rows, tx))?;
         rx.await
@@ -184,15 +200,16 @@ impl Session {
 
 struct CaptureTransport {
     bytes: Rc<RefCell<Vec<u8>>>,
-    master: Arc<std::fs::File>,
+    limit: Rc<Cell<usize>>,
+    pty: Rc<NativePty>,
 }
 impl Write for CaptureTransport {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let mut buffer = self.bytes.borrow_mut();
-        if buffer.len().saturating_add(bytes.len()) > MAX_CAPTURE_BYTES {
+        if buffer.len().saturating_add(bytes.len()) > self.limit.get() {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
-                "encoded input or terminal replies exceed 64 KiB",
+                "encoded input or terminal replies exceed byte limit",
             ));
         }
         buffer.extend_from_slice(bytes);
@@ -204,7 +221,7 @@ impl Write for CaptureTransport {
 }
 impl HostTransport for CaptureTransport {
     fn resize(&mut self, size: PtySize) -> io::Result<()> {
-        pty::resize(&self.master, size)
+        self.pty.resize(size)
     }
 }
 
@@ -216,35 +233,59 @@ struct PendingWrite {
 }
 struct ActorContext {
     receiver: mpsc::Receiver<Command>,
-    wake: UnixStream,
+    wake: NativePtyWake,
     stopped: Arc<AtomicBool>,
     updates: watch::Sender<u64>,
 }
 struct Driver {
     context: ActorContext,
-    pty: pty::Pty,
+    pty: Rc<NativePty>,
     engine: terminal_engine::Session,
     views: HashMap<u64, View>,
     captured: Rc<RefCell<Vec<u8>>>,
+    capture_limit: Rc<Cell<usize>>,
+    limits: crate::Limits,
     writes: VecDeque<PendingWrite>,
     closed: bool,
     dirty: bool,
 }
 impl Driver {
-    fn new(command: Vec<String>, columns: u16, rows: u16, context: ActorContext) -> Result<Self> {
-        let pty = pty::Pty::spawn(command, columns, rows)?;
+    fn new(
+        arguments: Vec<String>,
+        columns: u16,
+        rows: u16,
+        limits: crate::Limits,
+        context: ActorContext,
+    ) -> Result<Self> {
         let captured = Rc::new(RefCell::new(Vec::new()));
+        let capture_limit = Rc::new(Cell::new(MAX_CAPTURE_BYTES));
         let mut options = SessionOptions::bounded();
         options.columns = u32::from(columns);
         options.rows = u32::from(rows);
-        crate::graphics::configure(&mut options);
+        crate::graphics::configure(&mut options, &limits);
         options.clipboard_read = false;
         options.clipboard_write = false;
+        options.identity.term_program = "terminal-engine-browser-host".into();
+        let mut command = std::process::Command::new(&arguments[0]);
+        command.args(&arguments[1..]);
+        let pty = Rc::new(NativePty::spawn_command(
+            command,
+            PtySize {
+                columns,
+                rows,
+                width: columns * 8,
+                height: rows * 16,
+            },
+            &options.identity,
+        )?);
+        let wake = context.wake.clone();
+        pty.set_waker(Arc::new(move || wake.notify()));
         let engine = terminal_engine::Session::attach(
             options,
             CaptureTransport {
                 bytes: captured.clone(),
-                master: pty.master.clone(),
+                limit: capture_limit.clone(),
+                pty: pty.clone(),
             },
         )?;
         Ok(Self {
@@ -253,6 +294,8 @@ impl Driver {
             engine,
             views: HashMap::new(),
             captured,
+            capture_limit,
+            limits,
             writes: VecDeque::new(),
             closed: false,
             dirty: false,
@@ -271,7 +314,7 @@ impl Driver {
     fn collect_replies(&mut self) -> Result<()> {
         let bytes = std::mem::take(&mut *self.captured.borrow_mut());
         if !bytes.is_empty() {
-            if self.writes.len() >= COMMAND_CAPACITY {
+            if self.writes.len() >= self.limits.max_pending_inputs {
                 bail!("terminal reply queue exceeded its bound");
             }
             self.writes.push_back(PendingWrite {
@@ -288,17 +331,19 @@ impl Driver {
             Command::Input(input, authorized, reply) => {
                 if self.closed
                     || !authorized.load(Ordering::Acquire)
-                    || self.writes.len() >= COMMAND_CAPACITY
+                    || self.writes.len() >= self.limits.max_pending_inputs
                 {
                     let _ = reply.send(Ok(InputOutcome::Rejected));
                     return Ok(());
                 }
                 self.collect_replies()?;
-                if self.writes.len() >= COMMAND_CAPACITY {
+                if self.writes.len() >= self.limits.max_pending_inputs {
                     let _ = reply.send(Ok(InputOutcome::Rejected));
                     return Ok(());
                 }
-                let result = input::encode(&mut self.engine, input);
+                self.capture_limit.set(self.limits.max_input_bytes);
+                let result = input::encode(&mut self.engine, input, self.limits.max_input_bytes);
+                self.capture_limit.set(MAX_CAPTURE_BYTES);
                 let bytes = std::mem::take(&mut *self.captured.borrow_mut());
                 if result.is_err() {
                     // Nothing reached the PTY. A validation failure is not an interrupted write.
@@ -322,7 +367,7 @@ impl Driver {
                 let _ = reply.send(result);
             }
             Command::CreateView(id, reply) => {
-                let result = if self.views.len() >= 16 {
+                let result = if self.views.len() >= self.limits.max_peers {
                     Err(anyhow!("observer limit reached"))
                 } else {
                     self.engine
@@ -339,7 +384,9 @@ impl Driver {
                     .views
                     .get_mut(&id)
                     .ok_or_else(|| anyhow!("observer not attached"))
-                    .and_then(|view| frame::capture_view(&self.engine, view).map(Arc::new));
+                    .and_then(|view| {
+                        frame::capture_view(&self.engine, view, &self.limits).map(Arc::new)
+                    });
                 let _ = reply.send(result);
             }
             Command::ScrollView(id, lines, reply) => {
@@ -363,69 +410,24 @@ impl Driver {
         Ok(())
     }
     fn write_pending(&mut self) -> Result<()> {
-        while let Some(write) = self.writes.front_mut() {
-            if write
-                .authorized
-                .as_ref()
-                .is_some_and(|lease| !lease.load(Ordering::Acquire))
-            {
-                let mut write = self.writes.pop_front().unwrap();
-                if let Some(reply) = write.reply.take() {
-                    let _ = reply.send(Ok(if write.offset == 0 {
-                        InputOutcome::Rejected
-                    } else {
-                        InputOutcome::Interrupted
-                    }));
-                }
-                continue;
-            }
-            if write.offset == write.bytes.len() {
-                let mut write = self.writes.pop_front().unwrap();
-                if let Some(reply) = write.reply.take() {
-                    let _ = reply.send(Ok(InputOutcome::Written));
-                }
-                continue;
-            }
-            // The lease check directly precedes every nonblocking OS write.
-            match (&*self.pty.master).write(&write.bytes[write.offset..]) {
-                Ok(0) => {
-                    self.close_input();
-                    return Ok(());
-                }
-                Ok(count) => write.offset += count,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error)
-                    if error.raw_os_error() == Some(libc::EIO)
-                        || error.kind() == io::ErrorKind::BrokenPipe =>
-                {
-                    self.close_input();
-                    return Ok(());
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
+        pty::write_pending(&mut self.writes, &mut self.pty.master())?;
         Ok(())
     }
     fn close_input(&mut self) {
-        for mut write in self.writes.drain(..) {
-            if let Some(reply) = write.reply.take() {
-                let _ = reply.send(Ok(if write.offset == 0 {
-                    InputOutcome::Rejected
-                } else {
-                    InputOutcome::Interrupted
-                }));
-            }
-        }
+        pty::close_input(&mut self.writes);
     }
     fn run(&mut self) -> Result<()> {
         let mut buffer = [0u8; 16 * 1024];
         while !self.context.stopped.load(Ordering::Acquire) {
             // Bound each host turn so a busy client cannot starve PTY output.
+            let mut drained = false;
             for _ in 0..COMMAND_CAPACITY {
                 match self.context.receiver.try_recv() {
                     Ok(command) => self.command(command)?,
-                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        drained = true;
+                        break;
+                    }
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 }
             }
@@ -438,10 +440,16 @@ impl Driver {
             }
             let mut descriptors = [
                 PollFd::new(self.context.wake.as_fd(), PollFlags::POLLIN),
-                PollFd::new(self.pty.master.as_fd(), interests),
+                PollFd::new(self.pty.master().as_fd(), interests),
             ];
             let count = if self.closed { 1 } else { 2 };
-            match poll(&mut descriptors[..count], PollTimeout::NONE) {
+            // A bounded dispatch turn can leave commands after its wake bytes were drained.
+            let timeout = if drained {
+                PollTimeout::NONE
+            } else {
+                PollTimeout::ZERO
+            };
+            match poll(&mut descriptors[..count], timeout) {
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(error) => return Err(error.into()),
                 Ok(_) => {}
@@ -451,16 +459,12 @@ impl Driver {
                 .revents()
                 .is_some_and(|flags| !flags.is_empty())
             {
-                while let Ok(count) = self.context.wake.read(&mut buffer) {
-                    if count == 0 {
-                        return Ok(());
-                    }
-                }
+                self.context.wake.drain()?;
             }
             if ready.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) {
                 // A finite read turn keeps cancellation and resize responsive under flood output.
                 for _ in 0..16 {
-                    match (&*self.pty.master).read(&mut buffer) {
+                    match self.pty.master().read(&mut buffer) {
                         Ok(0) => {
                             self.finish()?;
                             break;
@@ -487,7 +491,7 @@ impl Driver {
     fn finish(&mut self) -> Result<()> {
         self.closed = true;
         self.close_input();
-        // Keep the child unreaped until shutdown so its process-group ID cannot be reused.
+        // The shared native supervisor reaps the child independently of PTY EOF.
         // The browser protocol does not expose process exit status.
         self.engine.finish_attached(-1)?;
         self.dirty = true;

@@ -1,4 +1,11 @@
-#terminal {
+.terminal-paste pre {
+  max-height: 45vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.terminal-viewport {
   --terminal-cell-width: 1ch;
   --terminal-cell-height: 20px;
   position: relative;
