@@ -102,7 +102,13 @@ Peers negotiate image delivery separately from ordinary terminal output.
 The host associates decoded pixels with the output that acquired them.
 The viewer uses those pixels, not a file or shared-memory object on the viewer's machine.
 Inline Kitty data still travels in ordinary terminal output and requires no extra grant.
-Use inline images when the two peers do not both support image transfers.
+Each connection must support image transfers, including local connections through a broker or publisher.
+Older connections receive the original terminal output without the separate pixels.
+For those connections, configure the producer to send inline images.
+
+When a viewer has a previous image, the host can send a patch instead of another full image.
+For small changes, the host skips compression of the full image to reduce CPU time.
+If an update exceeds the image transfer budget, the host uses a checkpoint instead of incomplete deltas.
 
 The following registry pins cover the RC.2 observation API. For newer features such as
 `driver` and structured pointer input, use matching packages built from this checkout.

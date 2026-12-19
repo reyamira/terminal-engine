@@ -108,7 +108,6 @@ fn prepare<'a>(batch: &'a Batch, known: &BTreeSet<Id>) -> Result<Vec<Encoded<'a>
             .blobs
             .get(&id)
             .ok_or_else(|| invalid("missing image content"))?;
-        let mut encoded = encode_blob(id, raw)?;
         let bases = batch
             .bases
             .iter()
@@ -118,18 +117,31 @@ fn prepare<'a>(batch: &'a Batch, known: &BTreeSet<Id>) -> Result<Vec<Encoded<'a>
         if let Some((base_id, base)) = super::patches::candidate(raw, bases)
             && let Some((patch, bytes)) = super::patches::encode(raw, base_id, base)
         {
-            let mut candidate = encode_blob(id, &bytes)?;
-            candidate.description.raw = raw.len();
-            candidate.description.patch = patch;
-            let candidate = Encoded {
-                description: candidate.description,
-                bytes: Cow::Owned(candidate.bytes.into_owned()),
+            // Small edits already save at least 75% of the raw bytes. Avoid
+            // compressing the whole frame just to compete with that patch.
+            let small_edit = bytes.len() <= raw.len() / 4;
+            let candidate = encode_blob(id, &bytes)?;
+            let mut description = candidate.description;
+            description.raw = raw.len();
+            description.patch = patch;
+            let payload = match candidate.bytes {
+                Cow::Owned(compressed) => compressed,
+                Cow::Borrowed(_) => bytes,
             };
-            if candidate.bytes.len() < encoded.bytes.len() {
-                encoded = candidate;
+            if !small_edit {
+                let whole = encode_blob(id, raw)?;
+                if whole.bytes.len() <= payload.len() {
+                    blobs.push(whole);
+                    continue;
+                }
             }
+            blobs.push(Encoded {
+                description,
+                bytes: Cow::Owned(payload),
+            });
+        } else {
+            blobs.push(encode_blob(id, raw)?);
         }
-        blobs.push(encoded);
     }
     Ok(blobs)
 }
@@ -179,7 +191,8 @@ fn decode_blob(blob: &Blob, encoded: Vec<u8>, cache: Option<&super::Cache>) -> R
                 .decompress(
                     &encoded[before_in as usize..],
                     &mut chunk[..available],
-                    FlushDecompress::Finish,
+                    // Finish assumes all remaining output fits in this buffer.
+                    FlushDecompress::None,
                 )
                 .map_err(|_| invalid("invalid compressed image content"))?;
             let written = (decoder.total_out() - before_out) as usize;
@@ -395,7 +408,7 @@ mod tests {
 
     #[test]
     fn decompression_rejects_expansion_truncation_and_trailing_bytes() {
-        let raw = vec![42; 4096];
+        let raw = vec![42; CHUNK * 3 + 17];
         let id = *blake3::hash(&raw).as_bytes();
         let mut encoded = encode_blob(id, &raw).unwrap();
         assert!(encoded.description.compressed);

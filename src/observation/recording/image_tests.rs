@@ -24,6 +24,104 @@ fn file_command(path: &str, medium: char, id: u32) -> Vec<u8> {
     .into_bytes()
 }
 
+#[derive(Clone, Default)]
+struct QueryHost(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl Write for QueryHost {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::HostTransport for QueryHost {
+    fn resize(&mut self, _: crate::PtySize) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn isolated_image_queries_block_external_media_without_changing_live_grants() {
+    for medium in ['f', 't', 's'] {
+        for fragmented in [false, true] {
+            let mut file = if medium == 's' {
+                tempfile::Builder::new()
+                    .prefix("terminal-engine-query-")
+                    .tempfile_in("/dev/shm")
+                    .unwrap()
+            } else {
+                tempfile::Builder::new()
+                    .prefix("tty-graphics-protocol-")
+                    .tempfile()
+                    .unwrap()
+            };
+            file.write_all(&[12, 34, 56]).unwrap();
+            let path = if medium == 's' {
+                format!("/{}", file.path().file_name().unwrap().to_str().unwrap())
+            } else {
+                file.path().to_str().unwrap().to_owned()
+            };
+            let command = format!(
+                "\x1b_Ga=q,f=24,s=1,v=1,i=17,t={medium},S=3;{}\x1b\\",
+                STANDARD.encode(path)
+            );
+            let host = QueryHost::default();
+            let mut session = Session::attach(options(), host.clone()).unwrap();
+            let _view = session.view().unwrap();
+            // ESC completes the APC, before the final backslash arrives.
+            let split = if fragmented { command.len() - 2 } else { 0 };
+            session.feed(&command.as_bytes()[..split]).unwrap();
+            session
+                .feed_with_images(&command.as_bytes()[split..], &[])
+                .unwrap();
+            assert_eq!(
+                host.0.borrow().as_slice(),
+                b"\x1b_Gi=17;EINVAL: unsupported medium\x1b\\"
+            );
+            assert_eq!(std::fs::read(file.path()).unwrap(), [12, 34, 56]);
+            assert!(session.with_image(17, |_| ()).is_err());
+
+            host.0.borrow_mut().clear();
+            session.feed(command.as_bytes()).unwrap();
+            assert_eq!(host.0.borrow().as_slice(), b"\x1b_Gi=17;OK\x1b\\");
+            assert_eq!(file.path().exists(), medium == 'f');
+            assert!(session.with_image(17, |_| ()).is_err());
+        }
+    }
+}
+
+#[test]
+fn isolated_image_queries_validate_direct_pixels_without_replacing_images() {
+    let host = QueryHost::default();
+    let mut session = Session::attach(options(), host.clone()).unwrap();
+    let _view = session.view().unwrap();
+    session
+        .feed(b"\x1b_Ga=t,f=24,s=1,v=1,i=17,q=2;AQID\x1b\\")
+        .unwrap();
+    for (pixels, response) in [("BAUG", "OK"), ("BAU=", "EINVAL: invalid data")] {
+        let command = format!("\x1b_Ga=q,f=24,s=1,v=1,i=17;{pixels}\x1b\\");
+        let split = command.len() - 1;
+        session
+            .feed_with_images(&command.as_bytes()[..split], &[])
+            .unwrap();
+        session
+            .feed_with_images(&command.as_bytes()[split..], &[])
+            .unwrap();
+        assert_eq!(
+            host.0.borrow().as_slice(),
+            format!("\x1b_Gi=17;{response}\x1b\\").as_bytes()
+        );
+        session
+            .with_image(17, |image| assert_eq!(image.pixels, [1, 2, 3]))
+            .unwrap();
+        host.0.borrow_mut().clear();
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn acquired_recording_replays_consumed_media_without_host_access() {

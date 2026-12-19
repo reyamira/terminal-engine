@@ -115,6 +115,12 @@ export fn terminal_engine_duplicate_pixels(term: Terminal, ctx: *anyopaque, firs
     replace(
         stage,
         EXEC,
+        "var loading = LoadingImage.init(io, alloc, cmd, storage.image_limits)",
+        "var loading = exchange.init(terminal.image_exchange, io, alloc, cmd, storage.image_limits)",
+    );
+    replace(
+        stage,
+        EXEC,
         "var img = try loading.complete(alloc);",
         "var img = try exchange.complete(terminal.image_exchange, &loading, alloc);",
     );

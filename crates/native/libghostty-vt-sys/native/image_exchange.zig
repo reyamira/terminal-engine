@@ -136,6 +136,9 @@ pub const Exchange = extern struct {
 pub fn init(exchange: ?*Exchange, io: std.Io, alloc: Allocator, cmd: *const @import("graphics_command.zig").Command, limits: images.LoadingImage.Limits) !images.LoadingImage {
     if (exchange) |slot| {
         if (slot.replay and cmd.transmission().?.medium != .direct) {
+            // Queries have no acquired root to replay. Reject every external
+            // medium before LoadingImage can open or unlink a host resource.
+            if (cmd.control == .query) return error.UnsupportedMedium;
             const t = cmd.transmission().?;
             return .{
                 .image = .{ .id = t.image_id, .number = t.image_number },

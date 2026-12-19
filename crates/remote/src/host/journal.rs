@@ -4,9 +4,8 @@ use std::{cell::Cell, collections::VecDeque, rc::Rc};
 use std::{collections::BTreeMap, sync::Arc};
 use terminal_engine::stream;
 
-const MAX_EVENTS: usize = 1024;
+const MAX_EVENTS: usize = images::MAX_RECORDS;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 // Projected checkpoints cannot continue the original terminal's delta stream.
 // Keep both cursor ranges exactly representable by JSON clients using doubles.
 pub(super) const PROJECTED_SEQUENCE: u64 = 1 << 52;
@@ -35,6 +34,7 @@ pub(super) struct Journal {
     clock: Option<Rc<Cell<u64>>>,
     image_batches: VecDeque<(u64, images::Batch)>,
     image_bytes: usize,
+    image_transfers: usize,
     last_output: Option<(u64, u64)>,
 }
 
@@ -56,6 +56,7 @@ impl Default for Journal {
             clock: None,
             image_batches: VecDeque::new(),
             image_bytes: 0,
+            image_transfers: 0,
             last_output: None,
         }
     }
@@ -90,6 +91,7 @@ impl Journal {
             self.bytes = 0;
             self.image_batches.clear();
             self.image_bytes = 0;
+            self.image_transfers = 0;
             return;
         }
         let delta = match event.data {
@@ -127,6 +129,7 @@ impl Journal {
             self.events.clear();
             self.image_batches.clear();
             self.image_bytes = 0;
+            self.image_transfers = 0;
             self.bytes = 0;
             return;
         }
@@ -192,7 +195,10 @@ impl Journal {
             .is_some_and(|(sequence, _)| *sequence < oldest)
         {
             let (_, batch) = self.image_batches.pop_front().unwrap();
-            self.image_bytes -= batch.blobs.values().map(|bytes| bytes.len()).sum::<usize>();
+            for transfer in batch.records.iter().flat_map(|record| &record.transfers) {
+                self.image_bytes -= batch.blobs[&transfer.id].len();
+                self.image_transfers -= 1;
+            }
         }
     }
 
@@ -207,6 +213,12 @@ impl Journal {
         if source != output_sequence || acquired.is_empty() {
             return;
         }
+        if acquired.len() > images::MAX_TRANSFERS {
+            self.events.clear();
+            self.bytes = 0;
+            self.prune_images();
+            return;
+        }
         let mut transfers = Vec::with_capacity(acquired.len());
         let mut blobs = BTreeMap::new();
         let mut bytes = 0usize;
@@ -218,7 +230,7 @@ impl Journal {
                 return;
             };
             bytes = bytes.saturating_add(encoded.len());
-            if bytes > MAX_IMAGE_BYTES || acquired.len() > 1024 {
+            if bytes > images::MAX_BYTES {
                 self.events.clear();
                 self.bytes = 0;
                 self.prune_images();
@@ -236,11 +248,8 @@ impl Journal {
                 .unwrap_or_else(|| Arc::from(encoded));
             blobs.entry(id).or_insert(resource);
         }
-        let bytes = blobs
-            .values()
-            .map(|bytes: &Arc<[u8]>| bytes.len())
-            .sum::<usize>();
         self.image_bytes += bytes;
+        self.image_transfers += acquired.len();
         self.image_batches.push_back((
             sequence,
             images::Batch {
@@ -252,7 +261,8 @@ impl Journal {
                 ..Default::default()
             },
         ));
-        while self.image_bytes > MAX_IMAGE_BYTES {
+        // The replica materializes every reference, even when blobs share storage.
+        while self.image_bytes > images::MAX_BYTES || self.image_transfers > images::MAX_TRANSFERS {
             if let Some((_, delta)) = self.events.pop_front() {
                 self.bytes -= weight(&delta);
             }
@@ -437,5 +447,143 @@ mod tests {
         );
         assert!(journal.drained);
         assert_eq!(journal.sequence, 3);
+    }
+
+    fn acquired(width: u32, height: u32, count: usize) -> Vec<terminal_engine::ImageTransfer> {
+        let image = terminal_engine::AcquiredImage {
+            image_id: 1,
+            image_number: 0,
+            width,
+            height,
+            channels: 4,
+            transient: false,
+            pixels: vec![0; width as usize * height as usize * 4],
+        };
+        (1..=count)
+            .map(|offset| terminal_engine::ImageTransfer {
+                offset,
+                image: image.clone(),
+            })
+            .collect()
+    }
+
+    fn output_images(journal: &mut Journal, acquired: &[terminal_engine::ImageTransfer]) {
+        journal.push(Delta::Output(vec![0; acquired.len()]));
+        journal.last_output = Some((journal.sequence, journal.sequence));
+        journal.capture_images(journal.sequence, acquired);
+    }
+
+    fn image_plan(session: SessionId, since: u64, next: u64) -> images::Plan {
+        images::Plan {
+            since: Cursor {
+                session,
+                sequence: since,
+            },
+            next: Cursor {
+                session,
+                sequence: next,
+            },
+            known: Default::default(),
+        }
+    }
+
+    #[test]
+    fn transfer_budget_evicts_whole_outputs_across_batches() {
+        let session = serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap();
+        let mut journal = Journal::default();
+        output_images(&mut journal, &acquired(1, 1, images::MAX_TRANSFERS - 1));
+        let transfer = acquired(1, 1, 1);
+        output_images(&mut journal, &transfer);
+        let plan = image_plan(session, 0, journal.sequence);
+        let batch = journal.images(&plan).unwrap();
+        assert_eq!(
+            images::Cache::default()
+                .insert_batch(&batch)
+                .unwrap()
+                .iter()
+                .map(|record| record.transfers.len())
+                .sum::<usize>(),
+            images::MAX_TRANSFERS
+        );
+        assert!(journal.deltas(session, Some(plan.since)).is_some());
+
+        output_images(&mut journal, &transfer);
+        assert!(journal.deltas(session, Some(plan.since)).is_none());
+        assert!(
+            journal
+                .images(&image_plan(session, 0, journal.sequence))
+                .is_err()
+        );
+        let retained = image_plan(session, 1, journal.sequence);
+        let deltas = journal.deltas(session, Some(retained.since)).unwrap();
+        assert!(matches!(
+            deltas.as_slice(),
+            [Delta::OutputWithImages(_), Delta::OutputWithImages(_)]
+        ));
+        let batch = journal.images(&retained).unwrap();
+        let records = images::Cache::default().insert_batch(&batch).unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.transfers.len())
+                .sum::<usize>(),
+            2
+        );
+    }
+
+    #[test]
+    fn replay_byte_budget_counts_repeated_references_within_and_across_batches() {
+        let session = serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap();
+        let mut journal = Journal::default();
+        let transfers = acquired(1024, 1024, 2);
+        let bytes = postcard::to_stdvec(&transfers[0].image).unwrap().len();
+        let batch_bytes = bytes * transfers.len();
+        let retained_batches = images::MAX_BYTES / batch_bytes;
+        for _ in 0..=retained_batches {
+            output_images(&mut journal, &transfers);
+        }
+        let expired = image_plan(session, 0, journal.sequence);
+        assert!(journal.deltas(session, Some(expired.since)).is_none());
+        assert!(journal.images(&expired).is_err());
+        let retained = image_plan(session, 1, journal.sequence);
+        let deltas = journal.deltas(session, Some(retained.since)).unwrap();
+        assert_eq!(deltas.len(), retained_batches);
+        assert!(
+            deltas
+                .iter()
+                .all(|delta| matches!(delta, Delta::OutputWithImages(_)))
+        );
+        let batch = journal.images(&retained).unwrap();
+        assert_eq!(batch.blobs.len(), 1);
+        let records = images::Cache::default().insert_batch(&batch).unwrap();
+        let replay_bytes = records
+            .iter()
+            .flat_map(|record| &record.transfers)
+            .map(|transfer| batch.blobs[&transfer.id].len())
+            .sum::<usize>();
+        assert_eq!(replay_bytes, retained_batches * batch_bytes);
+        assert!(replay_bytes <= images::MAX_BYTES);
+    }
+
+    #[test]
+    fn oversized_image_batch_requires_full_state_before_the_tail() {
+        let session = serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap();
+        let mut journal = Journal::default();
+        output_images(&mut journal, &acquired(1, 1, 1));
+        let before_gap = image_plan(session, journal.sequence, journal.sequence).since;
+        output_images(&mut journal, &acquired(1, 1, images::MAX_TRANSFERS + 1));
+        let after_gap = image_plan(session, journal.sequence, journal.sequence).since;
+        journal.push(Delta::Output(b"tail".to_vec()));
+        assert!(journal.deltas(session, Some(before_gap)).is_none());
+        assert!(matches!(
+            journal.deltas(session, Some(after_gap)).unwrap().as_slice(),
+            [Delta::Output(bytes)] if bytes == b"tail"
+        ));
+        output_images(&mut journal, &acquired(1, 1, 1));
+        let batch = journal
+            .images(&image_plan(session, after_gap.sequence, journal.sequence))
+            .unwrap();
+        assert_eq!(batch.records.len(), 1);
+        images::Cache::default().insert_batch(&batch).unwrap();
     }
 }

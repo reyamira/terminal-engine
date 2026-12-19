@@ -426,7 +426,7 @@ impl Link {
             Request::AttachControlled { .. } | Request::DetachIdle
         );
         let request = request.project_live(!self.provider.grant.access.history);
-        let response = match request {
+        let response: Response = match request {
             Request::CollaborationWatch { since } => {
                 let mut wire = timeout(self.config.handshake_timeout, async {
                     let mut wire = network::open(&self.provider.conn).await?;
@@ -498,6 +498,7 @@ impl Link {
                 response
             }
         };
+        let response = response.with_image_support(device::provider_images(&self.provider.conn));
         if !self.provider.valid() {
             return Err(Error::Denied);
         }

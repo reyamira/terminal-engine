@@ -138,25 +138,16 @@ impl ConnectionState<'_> {
                 .call(self.id, self.peer, self.grant.access, request)
                 .await;
             result?
-        };
+        }
+        .with_image_support(
+            self.image_enabled
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
         // Do not disclose a response that completed after its grant was revoked.
         if !self.grant.valid() {
             return Err(Error::Denied);
         }
         match &mut response {
-            Response::Update(update)
-                if !self
-                    .image_enabled
-                    .load(std::sync::atomic::Ordering::Acquire) =>
-            {
-                if let crate::Change::Delta(events) = &mut update.change {
-                    for event in events {
-                        if let crate::Delta::OutputWithImages(bytes) = event {
-                            *event = crate::Delta::Output(std::mem::take(bytes));
-                        }
-                    }
-                }
-            }
             Response::Sessions(sessions) => {
                 if let Some(scope) = self.grant.session {
                     sessions.retain(|session| *session == scope);

@@ -616,9 +616,9 @@ pub(super) async fn local(
             biased;
             _=service.stop.cancelled()=>return,
             _=tx.closed()=>return,
-            result=service.execute(peer,command)=>result,
+            result=service.execute(peer,command,provider_images(&conn))=>result,
         },
-        Ok(command) => service.execute(peer, command).await,
+        Ok(command) => service.execute(peer, command, provider_images(&conn)).await,
         Err(error) => Err(error),
     };
     let send = async {

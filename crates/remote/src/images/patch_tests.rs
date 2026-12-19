@@ -90,6 +90,32 @@ fn incremental_resources_reconstruct_and_forward_from_known_bases() {
 }
 
 #[test]
+fn large_full_frame_and_multi_chunk_patch_roundtrip() {
+    let mut image = resource(512, 288);
+    for pixel in image.pixels.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    let first = batch(1, &image);
+    let full = prepare(&first, &BTreeSet::new()).unwrap();
+    assert!(full[0].description.compressed);
+    assert_eq!(
+        decode_blob(&full[0].description, full[0].bytes.to_vec(), None).unwrap(),
+        first.blobs.values().next().unwrap().as_ref()
+    );
+    let mut cache = Cache::default();
+    cache.insert_batch(&first).unwrap();
+    image.pixels[100..100 + CHUNK * 2].fill(42);
+    let mut update = batch(2, &image);
+    update.bases = first.blobs.clone();
+    let delta = prepare(&update, &cache.ids()).unwrap();
+    assert!(delta[0].description.compressed && delta[0].description.patch != 0);
+    assert_eq!(
+        decode_blob(&delta[0].description, delta[0].bytes.to_vec(), Some(&cache)).unwrap(),
+        update.blobs.values().next().unwrap().as_ref()
+    );
+}
+
+#[test]
 fn patches_require_known_compatible_bases_and_verify_reconstructed_hashes() {
     let mut original = resource(64, 64);
     let first = batch(1, &original);

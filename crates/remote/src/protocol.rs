@@ -386,6 +386,22 @@ pub enum Response {
     RemoteFailure(crate::RemoteFailure),
 }
 
+impl Response {
+    pub(crate) fn with_image_support(mut self, supported: bool) -> Self {
+        if !supported
+            && let Self::Update(update) = &mut self
+            && let Change::Delta(events) = &mut update.change
+        {
+            for event in events {
+                if let Delta::OutputWithImages(bytes) = event {
+                    *event = Delta::Output(std::mem::take(bytes));
+                }
+            }
+        }
+        self
+    }
+}
+
 /// Semantic revisions are independent of output, frame and signal revisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemanticCursor {

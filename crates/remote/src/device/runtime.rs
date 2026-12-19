@@ -285,7 +285,12 @@ impl Runtime {
             }
         }
     }
-    pub async fn execute(&self, peer: EndpointId, cmd: Control) -> Result<Vec<u8>> {
+    pub async fn execute(
+        &self,
+        peer: EndpointId,
+        cmd: Control,
+        session_images: bool,
+    ) -> Result<Vec<u8>> {
         if matches!(cmd, Control::Hosts) || cmd.uses_data_capacity() {
             let routes = self.routes.read().await;
             let (grant, end) = if peer == self.owner {
@@ -360,7 +365,8 @@ impl Runtime {
             return tokio::select! {biased;
                 _=end.cancelled()=>Err(Error::Denied),
                 _=forgotten.cancelled()=>Err(Error::Denied),
-                result=self.broker.call(peer,&grant,&host_route.contact,session,request)=>encode(result?),
+                result=self.broker.call(peer,&grant,&host_route.contact,session,request)=>
+                    encode(result?.with_image_support(session_images)),
             };
         }
         if peer != self.owner {

@@ -216,6 +216,7 @@ async fn serve(
                     conn.remote_id(),
                     super::rpc::engine_errors(&conn),
                     super::rpc::remote_errors(&conn),
+                    super::rpc::provider_images(&conn),
                     config,
                 ));
             }
@@ -234,6 +235,7 @@ async fn handle(
     device: EndpointId,
     engine_errors: bool,
     remote_errors: bool,
+    session_images: bool,
     config: crate::ServerConfig,
 ) -> Result<()> {
     let opening = timeout(
@@ -293,7 +295,7 @@ async fn handle(
             };
             server::reply(
                 &mut wire,
-                result,
+                result.map(|response| response.with_image_support(session_images)),
                 engine_errors,
                 remote_errors,
                 config.reply_timeout,
@@ -314,7 +316,7 @@ async fn handle(
             };
             server::reply(
                 &mut wire,
-                result,
+                result.map(|response| response.with_image_support(session_images)),
                 engine_errors,
                 remote_errors,
                 config.reply_timeout,
@@ -339,7 +341,7 @@ async fn handle(
             };
             server::reply(
                 &mut wire,
-                result,
+                result.map(|response| response.with_image_support(session_images)),
                 engine_errors,
                 remote_errors,
                 config.reply_timeout,
@@ -389,7 +391,9 @@ async fn handle(
                     }
                     server::reply(
                         &mut wire,
-                        host.call(id, peer, access, request).await,
+                        host.call(id, peer, access, request)
+                            .await
+                            .map(|response| response.with_image_support(session_images)),
                         engine_errors,
                         remote_errors,
                         config.reply_timeout,

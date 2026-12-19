@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+mod images;
+
 #[tokio::test]
 async fn local_subscriptions_outlive_reply_deadlines_and_cancel_their_connections() {
     timeout(Duration::from_secs(3), async {
