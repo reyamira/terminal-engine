@@ -58,7 +58,6 @@ impl Image {
         queue: &wgpu::Queue,
         performance: &std::rc::Rc<super::super::performance::Performance>,
     ) {
-        let _measurement = performance.start(super::super::performance::Stage::ImageUpload);
         let expanded;
         let pixels = if channels == 3 {
             expanded = resource

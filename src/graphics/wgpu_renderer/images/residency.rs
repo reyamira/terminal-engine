@@ -120,6 +120,9 @@ impl Images {
                             && image.texture.height() == resource.height
                     })
                     .and_then(|image| Rc::into_inner(image.image));
+                let measurement = self
+                    .performance
+                    .start(super::super::performance::Stage::ImageUpload);
                 let image = Rc::new(if let Some(mut image) = reusable {
                     image.write_pixels(&resource, channels, queue, &self.performance);
                     image
@@ -134,6 +137,7 @@ impl Images {
                         &self.performance,
                     )
                 });
+                drop(measurement);
                 let key = key.unwrap_or_else(|| ImageKey::Private(Rc::as_ptr(&image)));
                 self.shared.borrow_mut().insert(key, Rc::downgrade(&image));
                 self.textures.insert(
