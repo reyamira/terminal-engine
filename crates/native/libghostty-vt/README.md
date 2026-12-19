@@ -1,6 +1,6 @@
 # Reusable Ghostty VT and optional GPU rendering
 
-This is `terminal-engine-vt` 1.1.0, derived from Uzaaft's `libghostty-vt` 0.2.1 safe Rust bindings.
+This is `terminal-engine-vt` 1.2.0, derived from Uzaaft's `libghostty-vt` 0.2.1 safe Rust bindings.
 It retains the upstream API and MIT OR Apache-2.0 license.
 See `UPSTREAM` for the exact Rust revision and local changes.
 Ghostty native code is pinned to `58deb5fb92503433c9da25047f9e7932b0ef1a2c` (VT 1.1.0).
@@ -17,7 +17,7 @@ For a repository checkout, depend directly on the safe package:
 
 ```toml
 [dependencies]
-libghostty-vt = { package = "terminal-engine-vt", path = "/path/to/crates/native/libghostty-vt", version = "=1.1.0", default-features = false, features = ["kitty-graphics", "png"] }
+libghostty-vt = { package = "terminal-engine-vt", path = "/path/to/crates/native/libghostty-vt", version = "=1.2.0", default-features = false, features = ["kitty-graphics", "png"] }
 ```
 
 Add `offscreen` to enable GPU rendering. No consumer root `[patch]` is required.
