@@ -1,9 +1,12 @@
 use crate::{Cursor, Delta, SessionId};
+use crate::{Error, Result, images};
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use std::{collections::BTreeMap, sync::Arc};
 use terminal_engine::stream;
 
 const MAX_EVENTS: usize = 1024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 // Projected checkpoints cannot continue the original terminal's delta stream.
 // Keep both cursor ranges exactly representable by JSON clients using doubles.
 pub(super) const PROJECTED_SEQUENCE: u64 = 1 << 52;
@@ -30,6 +33,9 @@ pub(super) struct Journal {
     events: VecDeque<(u64, Delta)>,
     bytes: usize,
     clock: Option<Rc<Cell<u64>>>,
+    image_batches: VecDeque<(u64, images::Batch)>,
+    image_bytes: usize,
+    last_output: Option<(u64, u64)>,
 }
 
 impl Default for Journal {
@@ -48,6 +54,9 @@ impl Default for Journal {
             events: VecDeque::new(),
             bytes: 0,
             clock: None,
+            image_batches: VecDeque::new(),
+            image_bytes: 0,
+            last_output: None,
         }
     }
 }
@@ -64,6 +73,14 @@ impl Journal {
     }
 
     pub fn event(&mut self, event: stream::Event<'_>) {
+        if let stream::Data::Images {
+            output_sequence,
+            images,
+        } = event.data
+        {
+            self.capture_images(output_sequence, images);
+            return;
+        }
         if let stream::Data::Output(bytes) = event.data
             && bytes.len() > MAX_BYTES
         {
@@ -71,6 +88,8 @@ impl Journal {
             self.dirty = true;
             self.events.clear();
             self.bytes = 0;
+            self.image_batches.clear();
+            self.image_bytes = 0;
             return;
         }
         let delta = match event.data {
@@ -95,6 +114,9 @@ impl Journal {
             _ => return,
         };
         self.push(delta);
+        if matches!(event.data, stream::Data::Output(_)) {
+            self.last_output = Some((event.sequence, self.sequence));
+        }
     }
 
     fn push(&mut self, delta: Delta) {
@@ -103,6 +125,8 @@ impl Journal {
         let bytes = weight(&delta);
         if bytes > MAX_BYTES {
             self.events.clear();
+            self.image_batches.clear();
+            self.image_bytes = 0;
             self.bytes = 0;
             return;
         }
@@ -111,6 +135,7 @@ impl Journal {
         }
         self.bytes += bytes;
         self.events.push_back((self.sequence, delta));
+        self.prune_images();
     }
     fn advance(&mut self) {
         // Each live journal is contiguous. The shared high-water mark only seeds
@@ -141,15 +166,145 @@ impl Journal {
             self.events
                 .iter()
                 .filter(|(seq, _)| *seq > since.sequence)
-                .map(|(_, delta)| delta.clone())
+                .map(|(sequence, delta)| match delta {
+                    Delta::Output(bytes)
+                        if self
+                            .image_batches
+                            .binary_search_by_key(sequence, |(seq, _)| *seq)
+                            .is_ok() =>
+                    {
+                        Delta::OutputWithImages(bytes.clone())
+                    }
+                    _ => delta.clone(),
+                })
                 .collect(),
         )
+    }
+
+    fn prune_images(&mut self) {
+        let oldest = self
+            .events
+            .front()
+            .map_or(self.sequence + 1, |(sequence, _)| *sequence);
+        while self
+            .image_batches
+            .front()
+            .is_some_and(|(sequence, _)| *sequence < oldest)
+        {
+            let (_, batch) = self.image_batches.pop_front().unwrap();
+            self.image_bytes -= batch.blobs.values().map(|bytes| bytes.len()).sum::<usize>();
+        }
+    }
+
+    fn capture_images(
+        &mut self,
+        output_sequence: u64,
+        acquired: &[terminal_engine::ImageTransfer],
+    ) {
+        let Some((source, sequence)) = self.last_output else {
+            return;
+        };
+        if source != output_sequence || acquired.is_empty() {
+            return;
+        }
+        let mut transfers = Vec::with_capacity(acquired.len());
+        let mut blobs = BTreeMap::new();
+        let mut bytes = 0usize;
+        for transfer in acquired {
+            let Ok(encoded) = postcard::to_stdvec(&transfer.image) else {
+                self.events.clear();
+                self.bytes = 0;
+                self.prune_images();
+                return;
+            };
+            bytes = bytes.saturating_add(encoded.len());
+            if bytes > MAX_IMAGE_BYTES || acquired.len() > 1024 {
+                self.events.clear();
+                self.bytes = 0;
+                self.prune_images();
+                return;
+            }
+            let id = *blake3::hash(&encoded).as_bytes();
+            transfers.push(images::Transfer {
+                offset: transfer.offset,
+                id,
+            });
+            let resource = self
+                .image_batches
+                .iter()
+                .find_map(|(_, batch)| batch.blobs.get(&id).cloned())
+                .unwrap_or_else(|| Arc::from(encoded));
+            blobs.entry(id).or_insert(resource);
+        }
+        let bytes = blobs
+            .values()
+            .map(|bytes: &Arc<[u8]>| bytes.len())
+            .sum::<usize>();
+        self.image_bytes += bytes;
+        self.image_batches.push_back((
+            sequence,
+            images::Batch {
+                records: vec![images::Record {
+                    sequence,
+                    transfers,
+                }],
+                blobs,
+                ..Default::default()
+            },
+        ));
+        while self.image_bytes > MAX_IMAGE_BYTES {
+            if let Some((_, delta)) = self.events.pop_front() {
+                self.bytes -= weight(&delta);
+            }
+            self.prune_images();
+        }
+    }
+
+    pub(super) fn images(&self, plan: &images::Plan) -> Result<images::Batch> {
+        let oldest = self
+            .events
+            .front()
+            .map_or(self.sequence, |(sequence, _)| sequence - 1);
+        if plan.next.sequence > self.sequence || plan.since.sequence < oldest {
+            return Err(Error::Invalid(
+                "image range expired; request a full sync".into(),
+            ));
+        }
+        let mut batch = images::Batch {
+            records: Vec::new(),
+            blobs: BTreeMap::new(),
+            bases: BTreeMap::new(),
+        };
+        for (sequence, retained) in &self.image_batches {
+            if *sequence > plan.since.sequence && *sequence <= plan.next.sequence {
+                batch.records.extend(retained.records.iter().cloned());
+                batch.blobs.extend(
+                    retained
+                        .blobs
+                        .iter()
+                        .map(|(id, bytes)| (*id, bytes.clone())),
+                );
+            }
+        }
+        let mut bytes = 0usize;
+        for (_, retained) in self.image_batches.iter().rev() {
+            for (id, resource) in &retained.blobs {
+                if plan.known.contains(id)
+                    && !batch.bases.contains_key(id)
+                    && bytes + resource.len() <= images::MAX_BYTES
+                {
+                    bytes += resource.len();
+                    batch.bases.insert(*id, Arc::clone(resource));
+                }
+            }
+        }
+        Ok(batch)
     }
 }
 
 fn weight(delta: &Delta) -> usize {
     match delta {
-        Delta::Output(bytes) => bytes.len(),
+        Delta::Output(bytes) | Delta::OutputWithImages(bytes) => bytes.len(),
         _ => std::mem::size_of::<Delta>(),
     }
 }

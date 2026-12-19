@@ -274,10 +274,8 @@ impl Capture {
         self.recording
             .events()
             .iter()
-            .flat_map(|event| match &event.kind {
-                recording::Event::Output { bytes } => bytes.as_slice(),
-                _ => &[],
-            })
+            .filter_map(|event| event.kind.output_bytes())
+            .flatten()
             .copied()
     }
 }

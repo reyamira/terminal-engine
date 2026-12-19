@@ -140,6 +140,26 @@ impl SessionRecorder {
         }
     }
 
+    pub fn output_with_images(&mut self, bytes: &[u8], images: Vec<crate::ImageTransfer>) {
+        if images.is_empty() {
+            self.output(bytes);
+            return;
+        }
+        let payload = bytes
+            .len()
+            .saturating_add(crate::ImageTransfer::heap_capacity_bytes(&images));
+        if !bytes.is_empty() && self.prepare_event(payload) {
+            self.recording.version = 3;
+            self.push_unchecked(
+                Event::OutputWithImages {
+                    bytes: bytes.to_vec(),
+                    images,
+                },
+                self.started.elapsed(),
+            );
+        }
+    }
+
     pub fn input(&mut self, bytes: &[u8]) {
         if self.records_input() && !bytes.is_empty() && self.prepare_event(bytes.len()) {
             self.push_unchecked(

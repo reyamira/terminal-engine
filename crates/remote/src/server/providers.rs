@@ -174,6 +174,28 @@ impl Service {
 }
 
 impl ConnectionState<'_> {
+    pub(super) async fn image_batch(
+        &self,
+        plan: crate::images::Plan,
+    ) -> Result<crate::images::Batch> {
+        let link = self
+            .service
+            .active
+            .lock()
+            .unwrap()
+            .get(&self.id)
+            .and_then(|live| live.link.clone());
+        match link {
+            Some(link) => link.images(plan).await,
+            None => {
+                self.service
+                    .host
+                    .images(self.id, self.peer, self.grant.access, plan)
+                    .await
+            }
+        }
+    }
+
     pub(super) async fn detach_provider(&self) {
         let link = self
             .service
@@ -271,10 +293,55 @@ pub(super) struct Link {
     attachment: Uuid,
     access: Access,
     ordered: AsyncMutex<Option<network::Wire>>,
+    image_cache: AsyncMutex<crate::images::Cache>,
     config: ServerConfig,
 }
 
 impl Link {
+    async fn images(&self, mut plan: crate::images::Plan) -> Result<crate::images::Batch> {
+        plan.validate()?;
+        if !self.provider.valid() || !self.provider.grant.access.history {
+            return Err(Error::Denied);
+        }
+        if plan.since.session != self.session || plan.next.session != self.session {
+            return Err(Error::Invalid(
+                "image cursor belongs to another session".into(),
+            ));
+        }
+        if !device::provider_images(&self.provider.conn) {
+            return Ok(crate::images::Batch::default());
+        }
+        let mut cache = self.image_cache.lock().await;
+        let downstream_known = std::mem::replace(&mut plan.known, cache.ids());
+        let mut batch = timeout(self.config.reply_timeout, async {
+            let mut wire = network::open(&self.provider.conn).await?;
+            network::send(
+                &mut wire,
+                &Open::Images {
+                    attachment: self.attachment,
+                    plan,
+                },
+            )
+            .await?;
+            match network::receive(&mut wire).await? {
+                Response::Ok => {}
+                Response::EngineFailure(failure) => return Err(failure.into_error()),
+                Response::RemoteFailure(failure) => return Err(failure.into_error()),
+                Response::Failure(message) => return Err(Error::Remote(message)),
+                _ => return Err(Error::Invalid("unexpected provider image response".into())),
+            }
+            crate::images::receive_batch(&mut wire, &cache).await
+        })
+        .await
+        .map_err(|_| Error::Busy)??;
+        if !self.provider.valid() {
+            return Err(Error::Denied);
+        }
+        cache.complete(&mut batch, &downstream_known)?;
+        cache.insert_batch(&batch)?;
+        Ok(batch)
+    }
+
     async fn attach(
         provider: Arc<Provider>,
         peer: EndpointId,
@@ -327,6 +394,7 @@ impl Link {
             attachment,
             access,
             ordered: AsyncMutex::new(Some(wire)),
+            image_cache: AsyncMutex::new(crate::images::Cache::default()),
         })
     }
 

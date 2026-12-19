@@ -92,6 +92,18 @@ Cancellable calls return `None` on cancellation, or `Some(outcome)` on success.
 `Synchronizer` includes the outcome in `SynchronizationState::Synchronized(outcome)`.
 Foreign clients receive `RemoteObservation.outcome` with the same three cases.
 
+### Images on remote terminals
+
+Only the session host resolves Kitty image files and shared-memory names.
+For trusted local producers, set `Launch.options` with `SessionOptions::with_image_policy` on that host.
+Shared memory permits reads and unlinking on the host. Connecting a viewer does not enable this permission.
+
+Peers negotiate image delivery separately from ordinary terminal output.
+The host associates decoded pixels with the output that acquired them.
+The viewer uses those pixels, not a file or shared-memory object on the viewer's machine.
+Inline Kitty data still travels in ordinary terminal output and requires no extra grant.
+Use inline images when the two peers do not both support image transfers.
+
 The following registry pins cover the RC.2 observation API. For newer features such as
 `driver` and structured pointer input, use matching packages built from this checkout.
 

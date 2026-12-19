@@ -5,7 +5,9 @@ mod continuation;
 pub use continuation::{CheckpointContinuation, CheckpointContinuationLimits};
 #[cfg(feature = "automation")]
 mod automation;
+mod image_delivery;
 mod input;
+pub use image_delivery::{AcquiredImage, ImageTransfer};
 mod inspection;
 mod launch;
 mod lifecycle;

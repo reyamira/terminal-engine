@@ -17,7 +17,7 @@ impl ConnectionState<'_> {
             tokio::select! {
                 result=&mut commands=>return result,
                 Some(_)=background.next(), if !background.is_empty()=>{},
-                stream=network::accept_stream(conn), if background.len()<self.service.config.auxiliary_streams=>{
+                stream=network::accept_stream(conn), if background.len()<self.service.config.auxiliary_streams+2=>{
                     background.push(self.auxiliary(stream?));
                 }
             }
@@ -57,30 +57,32 @@ impl ConnectionState<'_> {
     }
 
     async fn auxiliary(&self, mut wire: network::Wire) -> Result<()> {
-        #[cfg(feature = "blobs")]
-        let request = {
-            let opening = timeout(
-                self.service.config.handshake_timeout,
-                network::receive::<crate::blobs::Opening>(&mut wire),
-            )
-            .await
-            .map_err(|_| Error::Busy)??;
-            match opening {
-                crate::blobs::Opening::Command(request) => request,
-                crate::blobs::Opening::Blobs { artifact_blobs } => {
-                    return timeout(crate::blobs::DEADLINE, self.blobs(wire, artifact_blobs))
-                        .await
-                        .map_err(|_| Error::Busy)?;
-                }
-            }
-        };
-        #[cfg(not(feature = "blobs"))]
-        let request = timeout(
+        let opening = timeout(
             self.service.config.handshake_timeout,
-            network::receive::<Request>(&mut wire),
+            network::receive::<crate::images::Opening>(&mut wire),
         )
         .await
         .map_err(|_| Error::Busy)??;
+        let request = match opening {
+            crate::images::Opening::Images { session_images } => {
+                return self.images(wire, session_images).await;
+            }
+            #[cfg(feature = "blobs")]
+            crate::images::Opening::Blobs { artifact_blobs } => {
+                let _permit = self
+                    .auxiliary_requests
+                    .try_acquire()
+                    .map_err(|_| Error::Busy)?;
+                return timeout(crate::blobs::DEADLINE, self.blobs(wire, artifact_blobs))
+                    .await
+                    .map_err(|_| Error::Busy)?;
+            }
+            crate::images::Opening::Command(request) => request,
+        };
+        let _permit = self
+            .auxiliary_requests
+            .try_acquire()
+            .map_err(|_| Error::Busy)?;
         let result = match self.grant.authorize(&request) {
             Err(error) => Err(error),
             Ok(()) => match request {
@@ -103,6 +105,76 @@ impl ConnectionState<'_> {
             self.service.config.reply_timeout,
         )
         .await
+    }
+
+    async fn images(&self, mut wire: network::Wire, plan: crate::images::Plan) -> Result<()> {
+        let _attachment = self.attachment.read().await;
+        let _permit = match self.image_requests.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return reply(
+                    &mut wire,
+                    Err(Error::Busy),
+                    self.engine_errors(),
+                    self.remote_errors(),
+                    self.service.config.reply_timeout,
+                )
+                .await;
+            }
+        };
+        let result = async {
+            plan.validate()?;
+            if !self
+                .image_enabled
+                .load(std::sync::atomic::Ordering::Acquire)
+                || (self.grant.session.is_some() && !self.grant.access.history)
+            {
+                return Err(Error::Denied);
+            }
+            self.grant.authorize(&Request::Sync {
+                since: Some(plan.since),
+            })?;
+            #[cfg(feature = "device")]
+            let batch = self.image_batch(plan.clone()).await?;
+            #[cfg(not(feature = "device"))]
+            let batch = self
+                .service
+                .host
+                .images(self.id, self.peer, self.grant.access, plan.clone())
+                .await?;
+            if !self.grant.valid() {
+                return Err(Error::Denied);
+            }
+            Ok(batch)
+        }
+        .await;
+        let batch = match result {
+            Ok(batch) => batch,
+            Err(error) => {
+                return reply(
+                    &mut wire,
+                    Err(error),
+                    self.engine_errors(),
+                    self.remote_errors(),
+                    self.service.config.reply_timeout,
+                )
+                .await;
+            }
+        };
+        reply(
+            &mut wire,
+            Ok(Response::Ok),
+            self.engine_errors(),
+            self.remote_errors(),
+            self.service.config.reply_timeout,
+        )
+        .await?;
+        timeout(
+            self.service.config.reply_timeout,
+            crate::images::send(&mut wire, &batch, &plan.known),
+        )
+        .await
+        .map_err(|_| Error::Busy)?
     }
 
     #[cfg(feature = "blobs")]

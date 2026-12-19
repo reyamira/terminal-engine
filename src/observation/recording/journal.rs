@@ -124,8 +124,8 @@ pub struct JournalRecovery {
 }
 impl JournalRecovery {
     /// Decode only trusted native recordings. Bounds do not sandbox native snapshots.
-    /// Malformed complete frames fail; only an incomplete final frame is discarded.
-    /// Version 1 has no checksum. Valid-JSON byte changes can remain undetected.
+    /// Malformed complete frames fail. An unfinished image output is discarded with its suffix.
+    /// Versions 1 and 2 have no checksum. Valid-JSON byte changes can remain undetected.
     /// Save the recovered recording with `Recording::to_json` to migrate its frames.
     pub fn read(reader: impl io::Read, limits: JournalReadLimits) -> crate::Result<Self> {
         reader::recover(reader, limits)
@@ -154,13 +154,33 @@ struct Entry<T> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum OwnedEvent {
-    Output { bytes: Vec<u8> },
-    Input { origin: InputOrigin, bytes: Vec<u8> },
-    Reply { bytes: Vec<u8> },
-    Pointer { data: serde_json::Value },
-    Resize { size: Size },
-    Exited { code: i32 },
-    Marker { label: String },
+    Output {
+        bytes: Vec<u8>,
+        #[serde(default)]
+        images_pending: bool,
+    },
+    Images {
+        images: Vec<crate::ImageTransfer>,
+    },
+    Input {
+        origin: InputOrigin,
+        bytes: Vec<u8>,
+    },
+    Reply {
+        bytes: Vec<u8>,
+    },
+    Pointer {
+        data: serde_json::Value,
+    },
+    Resize {
+        size: Size,
+    },
+    Exited {
+        code: i32,
+    },
+    Marker {
+        label: String,
+    },
     Drained,
     Stopped,
 }
@@ -169,6 +189,10 @@ enum OwnedEvent {
 enum BorrowedEvent<'a> {
     Output {
         bytes: &'a [u8],
+        images_pending: bool,
+    },
+    Images {
+        images: &'a [crate::ImageTransfer],
     },
     Input {
         origin: InputOrigin,

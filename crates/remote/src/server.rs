@@ -401,7 +401,9 @@ struct ConnectionState<'a> {
     service: &'a Service,
     engine_errors: std::sync::atomic::AtomicBool,
     remote_errors: std::sync::atomic::AtomicBool,
-    #[cfg(feature = "blobs")]
+    image_requests: tokio::sync::Semaphore,
+    auxiliary_requests: tokio::sync::Semaphore,
+    image_enabled: std::sync::atomic::AtomicBool,
     attachment: tokio::sync::RwLock<()>,
     #[cfg(feature = "blobs")]
     blob_bytes: std::sync::atomic::AtomicU64,

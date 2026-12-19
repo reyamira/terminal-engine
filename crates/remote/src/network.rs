@@ -401,6 +401,26 @@ pub(crate) async fn send<T: Serialize>(wire: &mut Wire, value: &T) -> Result<()>
     wire.send.send(Bytes::from(bytes)).await.map_err(wire_error)
 }
 
+/// Binary resource frames share framing, but never JSON or the ordered command stream.
+pub(crate) async fn send_bytes(wire: &mut Wire, bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_FRAME {
+        return Err(Error::Invalid("binary frame exceeds the size limit".into()));
+    }
+    wire.send
+        .send(Bytes::copy_from_slice(bytes))
+        .await
+        .map_err(wire_error)
+}
+
+pub(crate) async fn receive_bytes(wire: &mut Wire) -> Result<Vec<u8>> {
+    wire.receive
+        .next()
+        .await
+        .ok_or_else(|| Error::Disconnected("binary stream closed".into()))?
+        .map(|bytes| bytes.to_vec())
+        .map_err(wire_error)
+}
+
 pub(crate) async fn receive<T: DeserializeOwned>(wire: &mut Wire) -> Result<T> {
     let bytes = wire
         .receive

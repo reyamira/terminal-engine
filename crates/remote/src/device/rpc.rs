@@ -22,13 +22,19 @@ const ENGINE_LOCAL: &[u8] = b"terminal-engine/control/2/errors/2";
 const REMOTE_LOCAL: &[u8] = b"terminal-engine/control/2/errors/3";
 // Typed input requires this extension before any new Request identifier is sent.
 const INPUT_LOCAL: &[u8] = b"terminal-engine/control/2/input/1";
+const IMAGES_LOCAL: &[u8] = b"terminal-engine/control/2/images/1";
+const INPUT_IMAGES_LOCAL: &[u8] = b"terminal-engine/control/2/input/1/images/1";
+
+pub(crate) fn provider_images(conn: &Connection) -> bool {
+    conn.alpn() == INPUT_IMAGES_LOCAL
+}
 
 pub(super) fn engine_errors(conn: &Connection) -> bool {
     conn.alpn() == ENGINE_LOCAL || remote_errors(conn)
 }
 
 pub(super) fn remote_errors(conn: &Connection) -> bool {
-    conn.alpn() == REMOTE_LOCAL || conn.alpn() == INPUT_LOCAL
+    conn.alpn() == REMOTE_LOCAL || conn.alpn() == INPUT_LOCAL || provider_images(conn)
 }
 
 pub(crate) fn preflight_input(conn: &Connection, request: &Request) -> Result<()> {
@@ -36,6 +42,7 @@ pub(crate) fn preflight_input(conn: &Connection, request: &Request) -> Result<()
         request,
         Request::Paste { .. } | Request::Mouse { .. } | Request::Focus { .. }
     ) && conn.alpn() != INPUT_LOCAL
+        && !provider_images(conn)
     {
         return Err(invalid(
             "local peer does not support typed input; upgrade the peer",
@@ -69,6 +76,13 @@ struct Terminal {
     request: Request,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Images {
+    host: EndpointId,
+    session: SessionId,
+    plan: crate::images::Plan,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Publish(Vec<SessionId>);
 #[derive(Debug, Serialize, Deserialize)]
@@ -98,10 +112,13 @@ impl Part {
         let typed = alpn == TYPED_LOCAL
             || alpn == ENGINE_LOCAL
             || alpn == REMOTE_LOCAL
-            || alpn == INPUT_LOCAL;
+            || alpn == INPUT_LOCAL
+            || alpn == INPUT_IMAGES_LOCAL;
         match error {
             Error::Denied => Self::Denied,
-            Error::WriterOwned if alpn == REMOTE_LOCAL || alpn == INPUT_LOCAL => {
+            Error::WriterOwned
+                if alpn == REMOTE_LOCAL || alpn == INPUT_LOCAL || alpn == INPUT_IMAGES_LOCAL =>
+            {
                 Self::Remote(Error::WriterOwned.into())
             }
             Error::WriterOwned => Self::Busy,
@@ -111,11 +128,16 @@ impl Part {
             Error::Disconnected(message) if typed => Self::Disconnected(message),
             Error::Io(error) if typed => Self::Io(error.to_string()),
             Error::Engine(error)
-                if alpn == ENGINE_LOCAL || alpn == REMOTE_LOCAL || alpn == INPUT_LOCAL =>
+                if alpn == ENGINE_LOCAL
+                    || alpn == REMOTE_LOCAL
+                    || alpn == INPUT_LOCAL
+                    || alpn == INPUT_IMAGES_LOCAL =>
             {
                 Self::Engine(error.into())
             }
-            Error::Persistence(error) if alpn == REMOTE_LOCAL || alpn == INPUT_LOCAL => {
+            Error::Persistence(error)
+                if alpn == REMOTE_LOCAL || alpn == INPUT_LOCAL || alpn == INPUT_IMAGES_LOCAL =>
+            {
                 Self::Remote(Error::Persistence(error).into())
             }
             // Legacy clients keep their original Failure text. Remote strings
@@ -179,6 +201,8 @@ pub(super) async fn loopback(key: SecretKey) -> Result<Endpoint> {
         .portmapper_config(PortmapperConfig::Disabled)
         .net_report_config(NetReportConfig::minimal())
         .alpns(vec![
+            IMAGES_LOCAL.to_vec(),
+            INPUT_IMAGES_LOCAL.to_vec(),
             INPUT_LOCAL.to_vec(),
             REMOTE_LOCAL.to_vec(),
             ENGINE_LOCAL.to_vec(),
@@ -259,6 +283,7 @@ impl DeviceClient {
 
     async fn connect_local(&self) -> Result<Connection> {
         let options = ConnectOptions::new().with_additional_alpns(vec![
+            INPUT_LOCAL.to_vec(),
             REMOTE_LOCAL.to_vec(),
             ENGINE_LOCAL.to_vec(),
             TYPED_LOCAL.to_vec(),
@@ -266,11 +291,71 @@ impl DeviceClient {
         ]);
         timeout(DEADLINE, async {
             self.endpoint
-                .connect_with_opts(self.local_addr(), INPUT_LOCAL, options)
+                .connect_with_opts(self.local_addr(), INPUT_IMAGES_LOCAL, options)
                 .await
                 .map_err(lost)?
                 .await
                 .map_err(lost)
+        })
+        .await
+        .map_err(lost)?
+    }
+
+    pub(crate) async fn images(
+        &self,
+        host: EndpointId,
+        session: SessionId,
+        plan: crate::images::Plan,
+        cache: &mut crate::images::Cache,
+    ) -> Result<Vec<crate::images::Record>> {
+        plan.validate()?;
+        if plan.since.session != session || plan.next.session != session {
+            return Err(invalid("image cursor belongs to another session"));
+        }
+        let options = ConnectOptions::new().with_additional_alpns(vec![
+            INPUT_IMAGES_LOCAL.to_vec(),
+            INPUT_LOCAL.to_vec(),
+            REMOTE_LOCAL.to_vec(),
+            ENGINE_LOCAL.to_vec(),
+            TYPED_LOCAL.to_vec(),
+            LOCAL.to_vec(),
+        ]);
+        let conn = timeout(DEADLINE, async {
+            self.endpoint
+                .connect_with_opts(self.local_addr(), IMAGES_LOCAL, options)
+                .await
+                .map_err(lost)?
+                .await
+                .map_err(lost)
+        })
+        .await
+        .map_err(lost)??;
+        let _exchange = LocalExchange(conn.clone());
+        if conn.alpn() != IMAGES_LOCAL {
+            return Ok(Vec::new());
+        }
+        timeout(Duration::from_secs(45), async {
+            let mut wire = crate::network::open(&conn).await?;
+            crate::network::send(
+                &mut wire,
+                &Images {
+                    host,
+                    session,
+                    plan,
+                },
+            )
+            .await?;
+            let response = crate::network::receive(&mut wire).await?;
+            match response {
+                crate::Response::Ok => {}
+                crate::Response::EngineFailure(failure) => return Err(failure.into_error()),
+                crate::Response::RemoteFailure(failure) => return Err(failure.into_error()),
+                crate::Response::Failure(message) => return Err(Error::Remote(message)),
+                _ => return Err(invalid("unexpected image response")),
+            }
+            let batch = crate::images::receive_batch(&mut wire, cache).await?;
+            cache.insert_batch(&batch)?;
+            Ok(batch.records)
         })
         .await
         .map_err(lost)?
@@ -421,6 +506,36 @@ pub(super) async fn local(
     data: &std::sync::Arc<Semaphore>,
 ) {
     let peer = conn.remote_id();
+    if conn.alpn() == IMAGES_LOCAL {
+        if peer == service.owner {
+            let Ok(permit) = data.clone().try_acquire_owned() else {
+                return;
+            };
+            admission = permit;
+        }
+        let transfer = async {
+            let mut wire = crate::network::accept_stream(&conn).await?;
+            let request: Images = timeout(DEADLINE, crate::network::receive(&mut wire))
+                .await
+                .map_err(lost)??;
+            let result = service
+                .images(peer, request.host, request.session, request.plan, &mut wire)
+                .await;
+            if let Err(error) = result {
+                crate::server::reply(&mut wire, Err(error), true, true, DEADLINE).await?;
+            }
+            let _ = timeout(DEADLINE, conn.closed()).await;
+            Ok::<_, Error>(())
+        };
+        tokio::select! {
+            biased;
+            _ = service.stop.cancelled() => {}
+            _ = conn.closed() => {}
+            _ = timeout(Duration::from_secs(45), transfer) => {}
+        }
+        drop(admission);
+        return;
+    }
     let Ok(Ok(Some(message))) = timeout(DEADLINE, read_request::<LocalProtocol>(&conn)).await
     else {
         return;

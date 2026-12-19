@@ -1,0 +1,474 @@
+use std::{borrow::Cow, collections::BTreeSet, io::Write, sync::Arc};
+
+use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+
+use super::{Batch, Id, MAX_BYTES, MAX_RECORDS, MAX_TRANSFERS, Record, Transfer, invalid};
+use crate::{
+    Result,
+    network::{self, Wire},
+};
+
+const VERSION: u8 = 1;
+const MANIFEST_LIMIT: usize = 128 * 1024;
+const CHUNK: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct Blob {
+    id: Id,
+    raw: usize,
+    encoded: usize,
+    compressed: bool,
+    patch: u8,
+}
+
+struct Manifest {
+    records: Vec<Record>,
+    blobs: Vec<Blob>,
+}
+
+struct Encoded<'a> {
+    description: Blob,
+    bytes: Cow<'a, [u8]>,
+}
+
+pub(crate) async fn send(wire: &mut Wire, batch: &Batch, known: &BTreeSet<Id>) -> Result<()> {
+    let owned = batch.clone();
+    let known = known.clone();
+    let blobs = tokio::task::spawn_blocking(move || -> Result<_> {
+        prepare(&owned, &known)?
+            .into_iter()
+            .map(|blob| {
+                let bytes = match blob.bytes {
+                    Cow::Owned(bytes) => bytes::Bytes::from(bytes),
+                    Cow::Borrowed(_) => {
+                        bytes::Bytes::from_owner(owned.blobs[&blob.description.id].clone())
+                    }
+                };
+                Ok((blob.description, bytes))
+            })
+            .collect::<Result<Vec<_>>>()
+    })
+    .await
+    .map_err(|error| invalid(&format!("image encoder stopped: {error}")))??;
+    let descriptions: Vec<_> = blobs
+        .iter()
+        .map(|(description, bytes)| Encoded {
+            description: description.clone(),
+            bytes: Cow::Borrowed(bytes),
+        })
+        .collect();
+    let manifest = encode_manifest(&batch.records, &descriptions);
+    network::send_bytes(wire, &manifest).await?;
+    for (_, bytes) in blobs {
+        for chunk in bytes.chunks(CHUNK) {
+            network::send_bytes(wire, chunk).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn receive_batch(wire: &mut Wire, cache: &super::Cache) -> Result<Batch> {
+    let manifest = decode_manifest(&network::receive_bytes(wire).await?)?;
+    let mut batch = Batch {
+        records: manifest.records,
+        ..Batch::default()
+    };
+    let cache = Arc::new(cache.clone());
+    for blob in manifest.blobs {
+        let mut encoded = Vec::with_capacity(blob.encoded);
+        while encoded.len() < blob.encoded {
+            let chunk = network::receive_bytes(wire).await?;
+            if chunk.is_empty() || chunk.len() > CHUNK || chunk.len() > blob.encoded - encoded.len()
+            {
+                return Err(invalid("invalid image content chunk"));
+            }
+            encoded.extend_from_slice(&chunk);
+        }
+        let id = blob.id;
+        let cache = Arc::clone(&cache);
+        let bytes = tokio::task::spawn_blocking(move || decode_blob(&blob, encoded, Some(&cache)))
+            .await
+            .map_err(|error| invalid(&format!("image decoder stopped: {error}")))??;
+        batch.blobs.insert(id, Arc::from(bytes));
+    }
+    Ok(batch)
+}
+
+fn prepare<'a>(batch: &'a Batch, known: &BTreeSet<Id>) -> Result<Vec<Encoded<'a>>> {
+    let required = super::validate_batch(batch)?;
+    if known.len() > MAX_TRANSFERS {
+        return Err(invalid("too many known image hashes"));
+    }
+    let mut blobs = Vec::new();
+    for id in required {
+        if known.contains(&id) {
+            continue;
+        }
+        let raw = batch
+            .blobs
+            .get(&id)
+            .ok_or_else(|| invalid("missing image content"))?;
+        let mut encoded = encode_blob(id, raw)?;
+        let bases = batch
+            .bases
+            .iter()
+            .chain(batch.blobs.iter())
+            .filter(|(base, _)| known.contains(*base))
+            .map(|(id, bytes)| (id, bytes.as_ref()));
+        if let Some((base_id, base)) = super::patches::candidate(raw, bases)
+            && let Some((patch, bytes)) = super::patches::encode(raw, base_id, base)
+        {
+            let mut candidate = encode_blob(id, &bytes)?;
+            candidate.description.raw = raw.len();
+            candidate.description.patch = patch;
+            let candidate = Encoded {
+                description: candidate.description,
+                bytes: Cow::Owned(candidate.bytes.into_owned()),
+            };
+            if candidate.bytes.len() < encoded.bytes.len() {
+                encoded = candidate;
+            }
+        }
+        blobs.push(encoded);
+    }
+    Ok(blobs)
+}
+
+fn encode_blob(id: Id, raw: &[u8]) -> Result<Encoded<'_>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw)?;
+    let compressed = encoder.finish()?;
+    let bytes = if compressed.len() < raw.len() {
+        Cow::Owned(compressed)
+    } else {
+        Cow::Borrowed(raw)
+    };
+    Ok(Encoded {
+        description: Blob {
+            id,
+            raw: raw.len(),
+            encoded: bytes.len(),
+            compressed: matches!(bytes, Cow::Owned(_)),
+            patch: 0,
+        },
+        bytes,
+    })
+}
+
+fn decode_blob(blob: &Blob, encoded: Vec<u8>, cache: Option<&super::Cache>) -> Result<Vec<u8>> {
+    validate_blob(blob)?;
+    if encoded.len() != blob.encoded {
+        return Err(invalid("incorrect encoded image length"));
+    }
+    let mut bytes = if blob.compressed {
+        // One extra byte detects expansion beyond the advertised size without
+        // letting a compressed input choose an unbounded allocation.
+        let initial = if blob.patch == 0 {
+            blob.raw
+        } else {
+            blob.encoded.min(blob.raw)
+        };
+        let mut decoded = Vec::with_capacity(initial);
+        let mut decoder = Decompress::new(true);
+        let mut chunk = [0; CHUNK];
+        loop {
+            let before_in = decoder.total_in();
+            let before_out = decoder.total_out();
+            let available = chunk.len().min(blob.raw + 1 - decoded.len());
+            let status = decoder
+                .decompress(
+                    &encoded[before_in as usize..],
+                    &mut chunk[..available],
+                    FlushDecompress::Finish,
+                )
+                .map_err(|_| invalid("invalid compressed image content"))?;
+            let written = (decoder.total_out() - before_out) as usize;
+            let required = decoded.len() + written;
+            if required > blob.raw {
+                return Err(invalid("compressed image exceeds the decoded size limit"));
+            }
+            if required > decoded.capacity() {
+                let capacity = decoded
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(required)
+                    .min(blob.raw);
+                decoded.reserve_exact(capacity - decoded.len());
+            }
+            decoded.extend_from_slice(&chunk[..written]);
+            if status == Status::StreamEnd {
+                if (blob.patch == 0 && decoded.len() != blob.raw)
+                    || decoder.total_in() != encoded.len() as u64
+                {
+                    return Err(invalid(
+                        "incorrect compressed image length or trailing content",
+                    ));
+                }
+                break;
+            }
+            if before_in == decoder.total_in() && before_out == decoder.total_out() {
+                return Err(invalid("truncated compressed image content"));
+            }
+        }
+        decoded
+    } else {
+        encoded
+    };
+    if blob.patch != 0 {
+        let id = super::patches::base_id(&bytes)?;
+        let base = cache
+            .and_then(|cache| cache.get(&id))
+            .ok_or_else(|| invalid("missing image patch base"))?;
+        bytes = super::patches::apply(blob.patch, blob.raw, &bytes, base)?;
+    }
+    if blake3::hash(&bytes).as_bytes() != &blob.id {
+        return Err(invalid("image content hash mismatch"));
+    }
+    Ok(bytes)
+}
+
+fn validate_blob(blob: &Blob) -> Result<()> {
+    if blob.raw > MAX_BYTES
+        || !matches!(blob.patch, 0 | 2 | 4)
+        || (blob.compressed && (blob.encoded == 0 || blob.encoded >= blob.raw))
+        || (!blob.compressed && blob.patch == 0 && blob.encoded != blob.raw)
+        || (blob.patch != 0 && (blob.encoded == 0 || blob.encoded >= blob.raw))
+    {
+        return Err(invalid("invalid image content lengths"));
+    }
+    Ok(())
+}
+
+fn encode_manifest(records: &[Record], blobs: &[Encoded<'_>]) -> Vec<u8> {
+    let transfers: usize = records.iter().map(|record| record.transfers.len()).sum();
+    let mut bytes = Vec::with_capacity(9 + records.len() * 12 + transfers * 40 + blobs.len() * 49);
+    bytes.push(VERSION);
+    bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for record in records {
+        bytes.extend_from_slice(&record.sequence.to_le_bytes());
+        bytes.extend_from_slice(&(record.transfers.len() as u32).to_le_bytes());
+        for transfer in &record.transfers {
+            bytes.extend_from_slice(&(transfer.offset as u64).to_le_bytes());
+            bytes.extend_from_slice(&transfer.id);
+        }
+    }
+    bytes.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+    for blob in blobs {
+        bytes.extend_from_slice(&blob.description.id);
+        bytes.extend_from_slice(&(blob.description.raw as u64).to_le_bytes());
+        bytes.extend_from_slice(&(blob.description.encoded as u64).to_le_bytes());
+        bytes.push(blob.description.patch + u8::from(blob.description.compressed));
+    }
+    bytes
+}
+
+fn decode_manifest(mut bytes: &[u8]) -> Result<Manifest> {
+    if bytes.len() > MANIFEST_LIMIT || take::<1>(&mut bytes)?[0] != VERSION {
+        return Err(invalid("invalid image manifest"));
+    }
+    let record_count = u32::from_le_bytes(take(&mut bytes)?) as usize;
+    if record_count > MAX_RECORDS {
+        return Err(invalid("too many image records"));
+    }
+    let mut records = Vec::with_capacity(record_count);
+    let mut transfer_count = 0;
+    for _ in 0..record_count {
+        let sequence = u64::from_le_bytes(take(&mut bytes)?);
+        let count = u32::from_le_bytes(take(&mut bytes)?) as usize;
+        if count > MAX_TRANSFERS - transfer_count {
+            return Err(invalid("too many image transfers"));
+        }
+        transfer_count += count;
+        let mut transfers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let offset = usize::try_from(u64::from_le_bytes(take(&mut bytes)?))
+                .map_err(|_| invalid("image offset exceeds the platform limit"))?;
+            transfers.push(Transfer {
+                offset,
+                id: take(&mut bytes)?,
+            });
+        }
+        records.push(Record {
+            sequence,
+            transfers,
+        });
+    }
+    let required = super::references(&records)?;
+    let count = u32::from_le_bytes(take(&mut bytes)?) as usize;
+    if count > required.len() {
+        return Err(invalid("too many image content entries"));
+    }
+    let mut blobs = Vec::with_capacity(count);
+    let mut previous = None;
+    let mut total = 0;
+    for _ in 0..count {
+        let id = take(&mut bytes)?;
+        let raw = usize::try_from(u64::from_le_bytes(take(&mut bytes)?))
+            .map_err(|_| invalid("image content exceeds the platform limit"))?;
+        let encoded = usize::try_from(u64::from_le_bytes(take(&mut bytes)?))
+            .map_err(|_| invalid("image content exceeds the platform limit"))?;
+        let encoding = take::<1>(&mut bytes)?[0];
+        if encoding > 5 {
+            return Err(invalid("invalid image compression"));
+        }
+        let blob = Blob {
+            id,
+            raw,
+            encoded,
+            compressed: encoding & 1 != 0,
+            patch: encoding & !1,
+        };
+        validate_blob(&blob)?;
+        if !required.contains(&id) || previous.is_some_and(|prior| prior >= id) {
+            return Err(invalid(
+                "image content entries must be referenced, unique, and ordered",
+            ));
+        }
+        previous = Some(id);
+        total += raw;
+        if total > MAX_BYTES {
+            return Err(invalid("image batch exceeds the decoded size limit"));
+        }
+        blobs.push(blob);
+    }
+    if !bytes.is_empty() {
+        return Err(invalid("trailing image manifest content"));
+    }
+    Ok(Manifest { records, blobs })
+}
+
+fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
+    let (value, rest) = bytes
+        .split_at_checked(N)
+        .ok_or_else(|| invalid("truncated image manifest"))?;
+    *bytes = rest;
+    Ok(value.try_into().expect("fixed length image field"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_manifest_deduplicates_content_and_omits_known_hashes() {
+        let raw: Arc<[u8]> = Arc::from(&b"opaque image bytes"[..]);
+        let id = *blake3::hash(&raw).as_bytes();
+        let batch = Batch {
+            records: vec![Record {
+                sequence: 7,
+                transfers: vec![Transfer { offset: 3, id }, Transfer { offset: 27, id }],
+            }],
+            blobs: [(id, raw)].into(),
+            ..Batch::default()
+        };
+        let encoded = prepare(&batch, &BTreeSet::new()).unwrap();
+        assert_eq!(encoded.len(), 1);
+        let manifest = decode_manifest(&encode_manifest(&batch.records, &encoded)).unwrap();
+        assert_eq!(manifest.records, batch.records);
+        assert_eq!(manifest.blobs.len(), 1);
+        assert_eq!(
+            decode_blob(&manifest.blobs[0], encoded[0].bytes.to_vec(), None).unwrap(),
+            b"opaque image bytes"
+        );
+        let known = prepare(&batch, &BTreeSet::from([id])).unwrap();
+        assert!(
+            decode_manifest(&encode_manifest(&batch.records, &known))
+                .unwrap()
+                .blobs
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn content_corruption_and_incorrect_lengths_are_rejected() {
+        let raw = b"opaque image bytes";
+        let id = *blake3::hash(raw).as_bytes();
+        let encoded = encode_blob(id, raw).unwrap();
+        let mut corrupted = encoded.bytes.to_vec();
+        corrupted[0] ^= 1;
+        assert!(decode_blob(&encoded.description, corrupted, None).is_err());
+        assert!(decode_blob(&encoded.description, Vec::new(), None).is_err());
+        let mut manifest = encode_manifest(&[], &[]);
+        manifest.push(0);
+        assert!(decode_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn decompression_rejects_expansion_truncation_and_trailing_bytes() {
+        let raw = vec![42; 4096];
+        let id = *blake3::hash(&raw).as_bytes();
+        let mut encoded = encode_blob(id, &raw).unwrap();
+        assert!(encoded.description.compressed);
+        assert_eq!(
+            decode_blob(&encoded.description, encoded.bytes.to_vec(), None).unwrap(),
+            raw
+        );
+        encoded.description.raw -= 1;
+        assert!(decode_blob(&encoded.description, encoded.bytes.to_vec(), None).is_err());
+        encoded.description.raw += 2;
+        assert!(decode_blob(&encoded.description, encoded.bytes.to_vec(), None).is_err());
+        encoded.description.raw -= 1;
+        let mut truncated = encoded.bytes.to_vec();
+        truncated.pop();
+        encoded.description.encoded = truncated.len();
+        assert!(decode_blob(&encoded.description, truncated, None).is_err());
+        let mut trailing = encoded.bytes.to_vec();
+        trailing.push(0);
+        encoded.description.encoded = trailing.len();
+        assert!(decode_blob(&encoded.description, trailing, None).is_err());
+        encoded.description.raw = MAX_BYTES + 1;
+        assert!(decode_blob(&encoded.description, Vec::new(), None).is_err());
+    }
+
+    #[test]
+    fn manifest_bounds_are_checked_before_allocating_content() {
+        let mut manifest = vec![VERSION];
+        manifest.extend_from_slice(&((MAX_RECORDS + 1) as u32).to_le_bytes());
+        assert!(decode_manifest(&manifest).is_err());
+        let mut manifest = vec![VERSION];
+        manifest.extend_from_slice(&1u32.to_le_bytes());
+        manifest.extend_from_slice(&1u64.to_le_bytes());
+        manifest.extend_from_slice(&((MAX_TRANSFERS + 1) as u32).to_le_bytes());
+        assert!(decode_manifest(&manifest).is_err());
+        let id = *blake3::hash(b"one").as_bytes();
+        let other = *blake3::hash(b"two").as_bytes();
+        let records = vec![Record {
+            sequence: 1,
+            transfers: vec![
+                Transfer { offset: 0, id },
+                Transfer {
+                    offset: 1,
+                    id: other,
+                },
+            ],
+        }];
+        let mut blobs = vec![
+            Encoded {
+                description: Blob {
+                    id,
+                    raw: MAX_BYTES,
+                    encoded: MAX_BYTES,
+                    compressed: false,
+                    patch: 0,
+                },
+                bytes: Cow::Borrowed(&[]),
+            },
+            Encoded {
+                description: Blob {
+                    id: other,
+                    raw: 1,
+                    encoded: 1,
+                    compressed: false,
+                    patch: 0,
+                },
+                bytes: Cow::Borrowed(&[]),
+            },
+        ];
+        blobs.sort_by_key(|blob| blob.description.id);
+        assert!(decode_manifest(&encode_manifest(&records, &blobs)).is_err());
+    }
+}
+
+#[cfg(test)]
+#[path = "patch_tests.rs"]
+mod patch_tests;

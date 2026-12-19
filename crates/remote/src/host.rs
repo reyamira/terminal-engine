@@ -114,6 +114,7 @@ struct Call {
 
 enum HostRequest {
     Remote(Request),
+    Images(crate::images::Plan),
     ValidateArtifact(ArtifactGuard),
     Writer(SessionId),
     RevokeControl(SessionId),
@@ -121,6 +122,7 @@ enum HostRequest {
 
 enum Reply {
     Response(Response),
+    Images(crate::images::Batch),
     Pending(Attachment, watch::Receiver<()>),
     Artifact(ArtifactGuard, oneshot::Receiver<Result<Response>>),
     Writer(Option<Uuid>),
@@ -316,7 +318,7 @@ impl Host {
                                 config.recording_limits,
                             )?;
                         }
-                        session.start_stream(
+                        session.start_stream_with_images(
                             stream::Options::default(),
                             move |event: stream::Event<'_>| {
                                 sink.borrow_mut().event(event);

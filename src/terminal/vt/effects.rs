@@ -339,8 +339,14 @@ pub fn write(
     effects: &RefCell<Effects>,
     mut bytes: &[u8],
     views: &mut crate::session::view::ViewFeed,
-) -> Result<()> {
+    images: Option<&[crate::ImageTransfer]>,
+    image_offset_base: usize,
+    capture_images: bool,
+) -> Result<Vec<crate::ImageTransfer>> {
     use libghostty_vt::terminal::Boundary;
+    let mut acquired = Vec::new();
+    let mut offset = 0;
+    let mut image_index = 0;
     while let Some(first) = bytes.first() {
         {
             let mut state = effects.borrow_mut();
@@ -362,20 +368,60 @@ pub fn write(
         if let Some(document) = &mut effects.borrow_mut().document {
             document.capture_screen(terminal);
         }
-        let stop = views.write(terminal, bytes, Boundary::OSC_START | Boundary::OSC_END)?;
-        let consumed = stop.as_ref().map_or(bytes.len(), |stop| stop.consumed);
+        let next_image = images.and_then(|images| images.get(image_index));
+        // Supply owned pixels only on the byte that completes their APC.
+        // Earlier chunks can initialize an external load, but never open its medium.
+        let (part, image) = match next_image {
+            Some(transfer) if transfer.offset == image_offset_base + offset + 1 => {
+                (&bytes[..1], Some(transfer.image.decoded()))
+            }
+            Some(transfer) => (
+                &bytes[..transfer.offset - image_offset_base - offset - 1],
+                None,
+            ),
+            None => (bytes, None),
+        };
+        let (stop, resource, completed_external) = views.write(
+            terminal,
+            part,
+            Boundary::OSC_START | Boundary::OSC_END,
+            capture_images,
+            images.is_some(),
+            image,
+        )?;
+        let consumed = stop.as_ref().map_or(part.len(), |stop| stop.consumed);
+        offset += consumed;
+        if images.is_some() && completed_external {
+            let expected = next_image.ok_or("unexpected acquired image during replay")?;
+            if expected.offset != image_offset_base + offset {
+                return Err(crate::Error::data("acquired image APC boundary mismatch"));
+            }
+            image_index += 1;
+        } else if image.is_some() {
+            return Err(crate::Error::data(
+                "acquired image has no matching external transmission",
+            ));
+        }
+        if let Some(resource) = resource {
+            acquired.push(crate::ImageTransfer {
+                offset,
+                image: resource,
+            });
+        }
         effects
             .borrow_mut()
             .output_marks
             .observe_stream(&bytes[..consumed], stop.as_ref());
-        let Some(stop) = stop else {
-            break;
-        };
+        bytes = &bytes[consumed..];
         #[cfg(feature = "document")]
-        if let Some(document) = &mut effects.borrow_mut().document {
+        if stop.is_some()
+            && let Some(document) = &mut effects.borrow_mut().document
+        {
             document.capture_screen(terminal);
         }
-        bytes = &bytes[stop.consumed..];
     }
-    Ok(())
+    if images.is_some_and(|images| image_index != images.len()) {
+        return Err(crate::Error::data("unapplied acquired images"));
+    }
+    Ok(acquired)
 }

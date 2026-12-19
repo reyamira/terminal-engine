@@ -56,18 +56,43 @@ pub struct Size {
 #[non_exhaustive]
 pub enum Event {
     Started,
-    Output { bytes: Vec<u8> },
-    Input { bytes: Vec<u8> },
-    Resize { size: Size },
-    Exited { code: i32 },
+    Output {
+        bytes: Vec<u8>,
+    },
+    /// Original output with owned decoded external image acquisitions.
+    OutputWithImages {
+        bytes: Vec<u8>,
+        images: Vec<crate::ImageTransfer>,
+    },
+    Input {
+        bytes: Vec<u8>,
+    },
+    Resize {
+        size: Size,
+    },
+    Exited {
+        code: i32,
+    },
     Stopped,
-    Marker { label: String },
+    Marker {
+        label: String,
+    },
 }
 
 impl Event {
+    pub fn output_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Output { bytes } | Self::OutputWithImages { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+
     fn heap_capacity_bytes(&self) -> usize {
         match self {
             Self::Output { bytes } | Self::Input { bytes } => bytes.capacity(),
+            Self::OutputWithImages { bytes, images } => bytes
+                .capacity()
+                .saturating_add(crate::ImageTransfer::heap_capacity_bytes(images)),
             Self::Marker { label } => label.capacity(),
             _ => 0,
         }
@@ -192,7 +217,7 @@ impl Recording {
 
     /// Read a native recording from a trusted source. Playback decodes native snapshots.
     /// Use standard asciicast import for untrusted interchange files.
-    /// Versions 1 and 2 retain their source version when saved again.
+    /// Existing recordings retain their source version when saved again.
     /// JSON has no checksum; validation cannot detect every valid-JSON byte change.
     /// This does not convert snapshots between incompatible native builds.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
@@ -208,7 +233,8 @@ pub(crate) fn apply_event(
     exit_code: &mut Option<i32>,
 ) -> Result<()> {
     match event {
-        Event::Output { bytes } => session.feed(bytes)?,
+        Event::Output { bytes } => session.feed_with_images(bytes, &[])?,
+        Event::OutputWithImages { bytes, images } => session.feed_with_images(bytes, images)?,
         Event::Resize { size } => {
             session.resize(size.columns, size.rows, size.cell_width, size.cell_height)?
         }
@@ -240,3 +266,6 @@ mod compatibility;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod image_tests;

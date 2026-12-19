@@ -27,7 +27,17 @@ pub(super) fn encode(exchange: &Exchange, max_bytes: usize) -> Result<Vec<u8>> {
         .map_err(|_| crate::Error::invalid("exchange payload length overflow"))?;
     let digest = Sha256::digest(&bytes[HEADER_BYTES..]);
     bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    // Preserve v1 interoperability when no output needs the new event type.
+    let version = if exchange
+        .recording
+        .as_ref()
+        .is_some_and(super::Recording::has_images)
+    {
+        FORMAT_VERSION
+    } else {
+        1
+    };
+    bytes[8..12].copy_from_slice(&version.to_le_bytes());
     bytes[12..20].copy_from_slice(&length.to_le_bytes());
     bytes[20..HEADER_BYTES].copy_from_slice(&digest);
     Ok(bytes)
@@ -41,7 +51,7 @@ pub(super) fn decode(bytes: &[u8], max_bytes: usize) -> Result<Exchange> {
         return Err(crate::Error::data("invalid exchange header"));
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if version != FORMAT_VERSION {
+    if !(1..=FORMAT_VERSION).contains(&version) {
         return Err(crate::Error::data("unsupported exchange version"));
     }
     let length = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
@@ -52,7 +62,18 @@ pub(super) fn decode(bytes: &[u8], max_bytes: usize) -> Result<Exchange> {
     if Sha256::digest(payload).as_slice() != &bytes[20..HEADER_BYTES] {
         return Err(crate::Error::data("exchange integrity check failed"));
     }
-    serde_json::from_slice(payload).map_err(crate::Error::from)
+    let exchange: Exchange = serde_json::from_slice(payload)?;
+    if version == 1
+        && exchange
+            .recording
+            .as_ref()
+            .is_some_and(super::Recording::has_images)
+    {
+        return Err(crate::Error::data(
+            "image transfers require exchange version 2",
+        ));
+    }
+    Ok(exchange)
 }
 
 struct BoundedWriter<'a> {

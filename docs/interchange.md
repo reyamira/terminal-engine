@@ -39,7 +39,8 @@ Command ranges use UTF-8 byte offsets. Export removes annotations whose target b
 Input and native snapshots require separate disclosure grants.
 Native snapshots can include hidden history, inactive screens, images, and parser continuation.
 Raw recording output can include secrets, OSC metadata, markers, and image protocol bytes.
-The `images` grant controls detached image attachments only. Disable `recording` to remove in-band image data.
+The `images` grant controls detached attachments and pixels acquired from files or shared memory during recording.
+Without this grant, export preserves the terminal bytes but removes the acquired pixels. Disable `recording` to remove inline image data.
 Category redaction does not search for secrets inside allowed content. It does not guarantee memory erasure.
 The redaction report retains prior export omissions. It is informational, not proof from a trusted sender.
 
@@ -70,9 +71,13 @@ Replay caps decoded image storage and scrollback bytes with the supplied limits,
 Initial dimensions and every resize must fit the configured column, row, and cell limits.
 Native trust can restore the initial native state and continuation when the installed native engine supports its snapshot version.
 Portable initial ANSI cannot preserve inactive screens, hidden history, initial images, or partial parser state.
-Later image protocol output remains in recorded bytes. Its rendering depends on the terminal backend and caller policy.
+For later output, replay uses the recorded image bytes instead of opening the original file or shared-memory object.
+If the archive omits those pixels, replay does not retrieve them from your computer.
 Detached RGB and RGBA resources retain pixels and viewport-relative placement data.
 Use `Image::capture` inside the existing image-resource visitor. Imported attachments do not read files or shared memory.
+Import checks placement layers, nonempty rectangles and source bounds. Recorded transfers and attachments share the image count and byte limits.
+With a rendering feature enabled, pass the matching viewport frame, its attachments and capture limits to `RenderableFrame::from_exchange`.
+This creates a detached render input for CPU or GPU rendering without opening host resources.
 
 Semantic revisions are preserved as observations. They do not become recording timestamps or establish process identity.
 Command references remain document-scoped. An imported history entry does not become a live `Document` entry.
@@ -84,7 +89,7 @@ The envelope contains these consecutive fields:
 | Field | Encoding |
 | --- | --- |
 | Magic | Eight bytes: `TESESS\0\n` |
-| Format version | Four-byte little-endian integer; currently `1` |
+| Format version | Four-byte little-endian integer: `2` for recorded image transfers, `1` otherwise |
 | Payload length | Eight-byte little-endian integer |
 | Payload digest | 32 raw SHA-256 bytes |
 | Payload | UTF-8 JSON |

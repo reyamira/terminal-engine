@@ -78,6 +78,7 @@ fn finish_reply(host: &mut HostOwner, connection: Uuid, reply: Reply) -> Result<
         }
         Reply::Pending(..) => panic!("request cannot wait for screen changes"),
         Reply::Writer(..) => panic!("remote request cannot inspect writers"),
+        Reply::Images(..) => panic!("remote request cannot request image resources"),
     }
 }
 

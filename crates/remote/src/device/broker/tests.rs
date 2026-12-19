@@ -4,6 +4,8 @@ use std::{future::Future, process::Command, task::Poll, time::Duration};
 
 mod attachment;
 mod collaboration;
+#[cfg(target_os = "linux")]
+mod images;
 mod semantic;
 
 struct Fixture {
@@ -93,6 +95,51 @@ impl Fixture {
         self.broker.shutdown().await;
         self.server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn image_forwarding_preserves_app_scope_and_expiry() {
+    let endpoint = Network::direct(SecretKey::generate()).bind().await.unwrap();
+    let host = Contact {
+        name: "unreachable".into(),
+        addr: endpoint.addr(),
+    };
+    let broker = Broker::new(endpoint);
+    let app = SecretKey::generate().public();
+    let new_id = || {
+        terminal_engine::Session::replay(Default::default())
+            .unwrap()
+            .id()
+    };
+    let session = new_id();
+    let other = new_id();
+    let cursor = crate::Cursor {
+        session,
+        sequence: 0,
+    };
+    let plan = crate::images::Plan {
+        since: cursor,
+        next: cursor,
+        known: Default::default(),
+    };
+    for grant in [
+        grant(Access::READ_ONLY, Some(session)),
+        grant(Access::ALL, Some(other)),
+        Grant {
+            access: Access::ALL,
+            session: None,
+            expires: Some(0),
+        },
+    ] {
+        assert!(matches!(
+            broker
+                .images(app, &grant, &host, session, plan.clone())
+                .await,
+            Err(Error::Denied)
+        ));
+    }
+    assert!(broker.state.lock().unwrap().slots.is_empty());
+    broker.shutdown().await;
 }
 
 #[tokio::test]

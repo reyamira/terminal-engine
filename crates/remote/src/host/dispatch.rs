@@ -80,6 +80,20 @@ impl<S: HostedSessions> HostOwner<S> {
     pub(super) fn dispatch(&mut self, call: &mut Call) -> Result<Reply> {
         let connection = call.connection;
         let request = match &mut call.request {
+            HostRequest::Images(plan) => {
+                plan.validate()?;
+                let handle = self.attached(connection)?;
+                if handle.session_id() != plan.next.session {
+                    return Err(invalid("image request attachment mismatch"));
+                }
+                let batch = self
+                    .attachments
+                    .state(handle.session_id())
+                    .unwrap()
+                    .borrow()
+                    .images(plan)?;
+                return Ok(Reply::Images(batch));
+            }
             HostRequest::RevokeControl(session) => {
                 self.attachments.revoke_writer(*session).map_err(remote)?;
                 for attached in self

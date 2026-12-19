@@ -320,14 +320,30 @@ impl ViewFeed {
         terminal: &mut Terminal<'_, '_>,
         bytes: &[u8],
         boundaries: libghostty_vt::terminal::Boundary,
-    ) -> Result<Option<libghostty_vt::terminal::WriteStop>> {
+        capture: bool,
+        replay: bool,
+        image: Option<libghostty_vt::terminal::image_exchange::DecodedImage<'_>>,
+    ) -> Result<(
+        Option<libghostty_vt::terminal::WriteStop>,
+        Option<crate::AcquiredImage>,
+        bool,
+    )> {
         use libghostty_vt::terminal::image_exchange::ImageTurn;
         let share = !self.replicas.borrow().is_empty();
-        if !share && self.decode.is_none() {
-            return Ok(terminal.vt_write_until(bytes, boundaries)?);
+        if !share && !capture && !replay && self.decode.is_none() {
+            return Ok((terminal.vt_write_until(bytes, boundaries)?, None, false));
         }
-        let mut turn =
-            ImageTurn::capture(terminal, bytes, boundaries, share, self.decode.is_some())?;
+        let mut turn = if replay {
+            ImageTurn::replay(terminal, bytes, boundaries, image)?
+        } else {
+            ImageTurn::capture(
+                terminal,
+                bytes,
+                boundaries,
+                share || capture,
+                self.decode.is_some(),
+            )?
+        };
         if let (Some(stats), Some((bytes, elapsed))) = (&mut self.decode, turn.decoded) {
             stats.images = stats.images.saturating_add(1);
             stats.decoded_bytes = stats.decoded_bytes.saturating_add(bytes as u64);
@@ -339,7 +355,14 @@ impl ViewFeed {
                 Ok(())
             });
         }
-        Ok(turn.stop)
+        let resource = turn.acquired();
+        let completed_external = resource.is_some();
+        let acquired = if capture {
+            resource.map(crate::AcquiredImage::acquire)
+        } else {
+            None
+        };
+        Ok((turn.stop, acquired, completed_external))
     }
 
     pub(crate) fn resize(&self, columns: u32, rows: u32, cell_width: u32, cell_height: u32) {

@@ -109,6 +109,7 @@ impl Host {
                     }
                     Reply::Artifact(..) => unreachable!("watch cannot start artifact work"),
                     Reply::Writer(..) => unreachable!("remote request cannot inspect writers"),
+                    Reply::Images(..) => unreachable!("watch cannot request image resources"),
                 }
             }
         }
@@ -119,6 +120,7 @@ impl Host {
             Reply::Response(response) => Ok(response),
             Reply::Pending(..) => unreachable!("only watch can wait"),
             Reply::Writer(..) => unreachable!("remote request cannot inspect writers"),
+            Reply::Images(..) => unreachable!("remote request cannot request image resources"),
             Reply::Artifact(handle, receive) => {
                 let result = tokio::select! {
                     result = receive => result.map_err(|error| Error::Disconnected(error.to_string()))?,
@@ -135,6 +137,22 @@ impl Host {
                 .await?;
                 result
             }
+        }
+    }
+
+    pub(crate) async fn images(
+        &self,
+        connection: Uuid,
+        peer: EndpointId,
+        access: Access,
+        plan: crate::images::Plan,
+    ) -> Result<crate::images::Batch> {
+        match self
+            .ask(connection, peer, access, HostRequest::Images(plan), None)
+            .await?
+        {
+            Reply::Images(batch) => Ok(batch),
+            _ => unreachable!("image request returns image resources"),
         }
     }
 

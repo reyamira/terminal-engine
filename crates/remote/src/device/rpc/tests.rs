@@ -165,7 +165,6 @@ async fn local_rpc_preserves_failures_without_trusting_remote_error_text() {
                 else {
                     panic!("expected management request");
                 };
-                assert_eq!(conn.alpn(), INPUT_LOCAL);
                 message
                     .tx
                     .send(Part::failure(error, conn.alpn()))

@@ -28,7 +28,7 @@ pub(super) fn recover(reader: impl Read, limits: JournalReadLimits) -> Result<Jo
         Frame::Complete(bytes) => serde_json::from_slice(bytes)?,
         _ => return Err(invalid("incomplete journal header").into()),
     };
-    if header.version != 1 {
+    if !matches!(header.version, 1 | 2) {
         return Err(invalid("unsupported journal version").into());
     }
     let mut recording = Recording {
@@ -51,6 +51,7 @@ pub(super) fn recover(reader: impl Read, limits: JournalReadLimits) -> Result<Jo
     let mut side_events = Vec::new();
     let mut previous = Duration::ZERO;
     let mut stopped = false;
+    let mut pending_output = None;
     let status = loop {
         let entry: Entry<OwnedEvent> = match reader.next()? {
             Frame::Complete(bytes) if !stopped => serde_json::from_slice(bytes)?,
@@ -71,7 +72,41 @@ pub(super) fn recover(reader: impl Read, limits: JournalReadLimits) -> Result<Jo
         previous = entry.at;
         let mut metadata = None;
         let event = match entry.event {
-            OwnedEvent::Output { bytes } => Some(Event::Output { bytes }),
+            OwnedEvent::Output {
+                bytes,
+                images_pending,
+            } => {
+                if pending_output.is_some() {
+                    return Err(invalid("output follows unfinished image acquisition").into());
+                }
+                if images_pending {
+                    pending_output = Some((recording.events.len(), side_events.len()));
+                }
+                Some(Event::Output { bytes })
+            }
+            OwnedEvent::Images { images } => {
+                let index = pending_output
+                    .take()
+                    .map(|(index, _)| index)
+                    .or_else(|| {
+                        recording
+                            .events
+                            .iter()
+                            .rposition(|event| event.kind.output_bytes().is_some())
+                    })
+                    .ok_or_else(|| invalid("image acquisition has no output"))?;
+                let event = &mut recording.events[index];
+                let Event::Output { bytes } = &mut event.kind else {
+                    return Err(invalid("duplicate image acquisition for output").into());
+                };
+                crate::ImageTransfer::validate_all(bytes, &images)?;
+                if !images.is_empty() {
+                    let bytes = std::mem::take(bytes);
+                    event.kind = Event::OutputWithImages { bytes, images };
+                    recording.version = 3;
+                }
+                None
+            }
             OwnedEvent::Input { origin, bytes } => {
                 metadata = Some(JournalSideEventKind::InputOrigin { origin });
                 Some(Event::Input { bytes })
@@ -83,6 +118,9 @@ pub(super) fn recover(reader: impl Read, limits: JournalReadLimits) -> Result<Jo
             OwnedEvent::Exited { code } => Some(Event::Exited { code }),
             OwnedEvent::Marker { label } => Some(Event::Marker { label }),
             OwnedEvent::Stopped => {
+                if pending_output.is_some() {
+                    return Err(invalid("stop follows unfinished image acquisition").into());
+                }
                 stopped = true;
                 Some(Event::Stopped)
             }
@@ -119,6 +157,11 @@ pub(super) fn recover(reader: impl Read, limits: JournalReadLimits) -> Result<Jo
             recording.events.push(RecordedEvent { at: entry.at, kind });
         }
     };
+    if let Some((events, metadata)) = pending_output {
+        recording.events.truncate(events);
+        side_events.truncate(metadata);
+        previous = recording.duration();
+    }
     if !stopped {
         recording.events.push(RecordedEvent {
             at: previous,

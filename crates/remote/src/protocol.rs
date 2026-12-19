@@ -35,6 +35,7 @@ impl Capabilities {
             "engine_errors",
             "remote_errors",
             "controlled_attachments",
+            "session_images",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -66,6 +67,7 @@ impl NegotiatedProtocol {
             capabilities: {
                 let mut capabilities = Capabilities::native(true);
                 capabilities.operations.remove("artifact_blobs");
+                capabilities.operations.remove("session_images");
                 capabilities.operations.remove("typed_paste");
                 capabilities.operations.remove("typed_mouse");
                 capabilities.operations.remove("typed_focus");
@@ -133,6 +135,8 @@ pub(crate) struct Negotiation {
     /// Both peers must opt in before sending appended remote-error response tags.
     #[serde(default)]
     pub remote_errors: bool,
+    #[serde(default)]
+    pub session_images: bool,
 }
 
 impl Negotiation {
@@ -142,6 +146,7 @@ impl Negotiation {
             maximum: PROTOCOL_VERSION,
             engine_errors: true,
             remote_errors: true,
+            session_images: true,
         }
     }
 
@@ -162,6 +167,9 @@ impl Negotiation {
         }
         if !self.remote_errors {
             capabilities.operations.remove("remote_errors");
+        }
+        if !self.session_images {
+            capabilities.operations.remove(crate::images::OPERATION);
         }
         Ok(NegotiatedProtocol {
             version: PROTOCOL_VERSION,
@@ -445,6 +453,8 @@ pub enum Delta {
         code: Option<i32>,
     },
     Drained,
+    /// The output references acquired pixels on a negotiated image stream.
+    OutputWithImages(#[serde(with = "binary")] Vec<u8>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

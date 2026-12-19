@@ -58,6 +58,30 @@ impl TargetControl {
         super::reader::update_response(self.session, response)
     }
 
+    /// Fetch acquired images before applying an update to a caller-owned replica.
+    pub async fn apply_update(
+        &self,
+        replica: &mut crate::Replica,
+        update: Update,
+    ) -> Result<crate::SyncOutcome> {
+        self.check_open()?;
+        super::reader::validate_cursor(self.session, Some(update.cursor))?;
+        let Some(plan) = replica.image_plan(&update) else {
+            return replica.apply(update);
+        };
+        match self
+            .target
+            .images(self.session, plan, replica.image_cache())
+            .await
+        {
+            Ok(records) => replica.apply_image_records(update, records),
+            Err(error) => {
+                replica.invalidate();
+                Err(error)
+            }
+        }
+    }
+
     /// Wait on an independent subscription. Dropping this future preserves lease evidence.
     pub async fn watch(&mut self, since: Cursor) -> Result<Update> {
         self.check_open()?;

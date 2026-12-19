@@ -84,7 +84,21 @@ impl DeviceClient {
         request: Request,
     ) -> Result<SyncOutcome> {
         match self.remote(host, Some(session), request).await? {
-            Response::Update(update) => replica.apply(update),
+            Response::Update(update) => {
+                let Some(plan) = replica.image_plan(&update) else {
+                    return replica.apply(update);
+                };
+                match self
+                    .images(host, session, plan, replica.image_cache())
+                    .await
+                {
+                    Ok(records) => replica.apply_image_records(update, records),
+                    Err(error) => {
+                        replica.invalidate();
+                        Err(error)
+                    }
+                }
+            }
             _ => Err(unexpected()),
         }
     }

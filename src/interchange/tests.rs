@@ -276,7 +276,24 @@ fn image_pixels_and_annotation_ranges_are_validated_without_decoding_native_stat
         format: "rgba",
         pixels: &[1, 2, 3, 4],
     };
-    let image = Image::capture(&resource, &[], Limits::default()).unwrap();
+    let placement = crate::ImagePlacement {
+        image_id: resource.id,
+        generation: resource.generation,
+        layer: "above_text",
+        column: -1,
+        width: 32,
+        height: 24,
+        source_width: 1,
+        source_height: 1,
+        placement_id: 1,
+        z: 0,
+        row: 0,
+        offset_x: 0,
+        offset_y: 0,
+        source_x: 0,
+        source_y: 0,
+    };
+    let image = Image::capture(&resource, &[placement], Limits::default()).unwrap();
     let mut exchange = Exchange::new(size());
     exchange.annotations.push(Annotation {
         id: "image".into(),
@@ -287,6 +304,12 @@ fn image_pixels_and_annotation_ranges_are_validated_without_decoding_native_stat
     let bytes = exchange.export(content(), Limits::default()).unwrap();
     let mut imported = Exchange::import(&bytes, Limits::default()).unwrap();
     assert_eq!(imported.images[0].pixels, [1, 2, 3, 4]);
+    imported.images[0].placements[0].source_x = u32::MAX;
+    assert!(imported.validate(Limits::default()).is_err());
+    imported.images[0].placements[0].source_x = 0;
+    imported.images[0].placements[0].layer = "unknown".into();
+    assert!(imported.validate(Limits::default()).is_err());
+    imported.images[0].placements[0].layer = "above_text".into();
     imported.images[0].width = 2;
     assert!(imported.validate(Limits::default()).is_err());
     let reference = Reference {
@@ -482,6 +505,64 @@ fn imported_replay_cannot_load_host_images_with_live_session_grants() {
                 "medium {medium}, native trust {trust_native}"
             );
             assert_eq!(std::fs::read(file.path()).unwrap(), [12, 34, 56]);
+        }
+    }
+}
+
+#[test]
+fn external_recording_pixels_require_disclosure_and_never_reopen_the_file() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), [18, 90, 75]).unwrap();
+    let name = STANDARD.encode(file.path().as_os_str().as_encoded_bytes());
+    let sequence = format!("\x1b_Ga=T,f=24,s=1,v=1,i=17,t=f,S=3;{name}\x1b\\");
+    let live = SessionOptions {
+        image_file_access: true,
+        ..options()
+    };
+    let mut session = Session::replay(live.clone()).unwrap();
+    session
+        .start_recording(crate::recording::Options::default())
+        .unwrap();
+    session.feed(sequence.as_bytes()).unwrap();
+    let recording = session.stop_recording().unwrap();
+    std::fs::write(file.path(), [1, 2, 3]).unwrap();
+    let limits = Limits::default();
+    let restricted = Disclosure {
+        images: false,
+        ..content()
+    };
+    for (capture, export, visible) in [
+        (content(), content(), true),
+        (restricted, content(), false),
+        (content(), restricted, false),
+    ] {
+        let exchange =
+            Exchange::capture(size(), Some(&recording), None, None, capture, limits).unwrap();
+        let bytes = exchange.export(export, limits).unwrap();
+        let imported = Exchange::import(&bytes, limits).unwrap();
+        assert_eq!(imported.redactions.images, !visible);
+        let recording = imported.recording.unwrap();
+        let replay = recording
+            .replay(Duration::MAX, live.clone(), limits)
+            .unwrap();
+        let pixels = replay.session.with_image(17, |image| image.pixels.to_vec());
+        if visible {
+            assert_eq!(pixels.unwrap(), [18, 90, 75]);
+            assert!(
+                recording
+                    .replay(
+                        Duration::MAX,
+                        live.clone(),
+                        Limits {
+                            max_image_bytes: 2,
+                            ..limits
+                        }
+                    )
+                    .is_err()
+            );
+        } else {
+            assert!(pixels.is_err());
         }
     }
 }

@@ -92,6 +92,53 @@ fn encode(value: impl Serialize) -> Result<Vec<u8>> {
 }
 
 impl Runtime {
+    pub(super) async fn images(
+        &self,
+        peer: EndpointId,
+        host: EndpointId,
+        session: SessionId,
+        plan: crate::images::Plan,
+        wire: &mut crate::network::Wire,
+    ) -> Result<()> {
+        let routes = self.routes.read().await;
+        let (grant, end) = if peer == self.owner {
+            (
+                Grant {
+                    access: Access::ALL,
+                    session: None,
+                    expires: None,
+                },
+                self.stop.clone(),
+            )
+        } else {
+            let app = routes
+                .apps
+                .get(&peer)
+                .filter(|app| app.value.valid())
+                .ok_or(Error::Denied)?;
+            (app.value.clone(), app.end.clone())
+        };
+        let route = routes.hosts.get(&host).ok_or(Error::Denied)?;
+        let (route, forgotten) = (route.value.clone(), route.end.clone());
+        drop(routes);
+        let known = plan.known.clone();
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(Error::Denied),
+            _ = end.cancelled() => Err(Error::Denied),
+            _ = forgotten.cancelled() => Err(Error::Denied),
+            _ = crate::server::wait_expiry(grant.expires) => Err(Error::Denied),
+            result = async {
+                let batch = self.broker.images(peer, &grant, &route.contact, session, plan).await?;
+                if !grant.valid() || end.is_cancelled() || forgotten.is_cancelled() {
+                    return Err(Error::Denied);
+                }
+                crate::server::reply(wire, Ok(crate::Response::Ok), true, true, std::time::Duration::from_secs(15)).await?;
+                crate::images::send(wire, &batch, &known).await
+            } => result,
+        }
+    }
+
     pub fn address(&self) -> EndpointAddr {
         let mut addr = self.endpoint.addr();
         for relay in &self.relay_urls {

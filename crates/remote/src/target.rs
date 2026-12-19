@@ -152,7 +152,7 @@ impl TargetClient {
     /// Refresh the replica. On `Full`, rebind session-derived views and renderers.
     pub async fn sync(&mut self) -> Result<SyncOutcome> {
         let update = self.control.sync(self.replica.cursor()).await?;
-        self.replica.apply(update)
+        self.control.apply_update(&mut self.replica, update).await
     }
 
     /// Wait for one update; an empty replica first receives a full sync.
@@ -163,7 +163,7 @@ impl TargetClient {
             Some(_) if self.replica.is_complete() => Ok(SyncOutcome::Unchanged),
             Some(since) => {
                 let update = self.control.watch(since).await?;
-                self.replica.apply(update)
+                self.control.apply_update(&mut self.replica, update).await
             }
         }
     }

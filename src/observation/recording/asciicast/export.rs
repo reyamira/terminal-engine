@@ -74,7 +74,9 @@ impl Recording {
         let mut input = Utf8Stream::default();
         for event in &self.events {
             match &event.kind {
-                Event::Output { bytes } => output.write(bytes, event.at, "o", &mut stream)?,
+                Event::Output { bytes } | Event::OutputWithImages { bytes, .. } => {
+                    output.write(bytes, event.at, "o", &mut stream)?
+                }
                 Event::Input { bytes } if options.include_input => {
                     input.write(bytes, event.at, "i", &mut stream)?
                 }

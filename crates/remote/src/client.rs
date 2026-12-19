@@ -22,6 +22,7 @@ pub use config::ClientConfig;
 mod commands;
 mod connection;
 mod diagnostics;
+mod images;
 
 /// The transport lifecycle. Reconnection never restores writer authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +111,9 @@ struct Inner {
     generation: AtomicU64,
     closed: CancellationToken,
     evidence: Arc<std::sync::Mutex<CommandEvidence>>,
+    image_requests: tokio::sync::Semaphore,
+    #[cfg(feature = "device")]
+    image_cache: Mutex<(Option<crate::SessionId>, crate::images::Cache)>,
     #[cfg(feature = "blobs")]
     blobs: tokio::sync::Semaphore,
 }

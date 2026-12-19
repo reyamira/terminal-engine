@@ -7,6 +7,9 @@ use super::{
 use crate::{Error, ErrorKind, Frame, FrameCell, FrameRow, ImagePlacement, ImageResource, Result};
 use std::mem::size_of;
 
+#[cfg(feature = "interchange")]
+mod exchange;
+
 /// Limits for one detached renderable frame. Limits reject the entire capture.
 /// `max_bytes` counts owned frame metadata, UTF-8, image pixels, and search ranges;
 /// it excludes allocator overhead and the live source's existing memory.
@@ -170,7 +173,9 @@ fn check_frame(frame: &Frame, options: &FrameCaptureOptions, budget: &mut Budget
 }
 
 fn validate_placement(placement: &ImagePlacement, image: &ImageResource<'_>) -> Result<()> {
-    if placement.width == 0
+    if placement.image_id != image.id
+        || placement.generation != image.generation
+        || placement.width == 0
         || placement.height == 0
         || placement.source_width == 0
         || placement.source_height == 0

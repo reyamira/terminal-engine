@@ -15,12 +15,40 @@ struct Exchange {
     context: *mut c_void,
     replay: bool,
     share: bool,
+    external_only: bool,
+    external: bool,
+}
+
+/// Validated decoded pixels, borrowed only for one native exchange.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodedImage<'a> {
+    pub id: u32,
+    pub number: u32,
+    pub width: u32,
+    pub height: u32,
+    pub channels: u8,
+    pub transient: bool,
+    pub pixels: &'a [u8],
+}
+
+#[repr(C)]
+struct ImageData {
+    id: u32,
+    number: u32,
+    width: u32,
+    height: u32,
+    channels: u32,
+    transient: bool,
+    pixels: *const u8,
+    len: usize,
 }
 
 unsafe extern "C" {
     fn terminal_engine_set_exchange(term: ffi::Terminal, slot: *mut Exchange);
     fn terminal_engine_release_image(pixels: *mut c_void);
     fn terminal_engine_share_snapshot(source: ffi::Terminal, dest: ffi::Terminal);
+    fn terminal_engine_image_data(pixels: *mut c_void, data: *mut ImageData);
+    fn terminal_engine_import_image(data: *const ImageData) -> *mut c_void;
     fn terminal_engine_duplicate_pixels(
         term: ffi::Terminal,
         ctx: *mut c_void,
@@ -120,6 +148,8 @@ impl<'a> ImageTurn<'a> {
             context: ptr::from_mut(&mut timer).cast(),
             replay: false,
             share,
+            external_only: false,
+            external: false,
         };
         let stop = {
             let _reset = exchange.attach(terminal);
@@ -134,6 +164,82 @@ impl<'a> ImageTurn<'a> {
             decoded: timer.decoded,
             stop,
             bytes: &bytes[..consumed],
+        })
+    }
+
+    /// Replay external acquisitions without opening any host resource.
+    /// Direct image commands still use their original inline payload.
+    pub fn replay(
+        terminal: &mut Terminal<'_, '_>,
+        bytes: &'a [u8],
+        boundaries: Boundary,
+        image: Option<DecodedImage<'_>>,
+    ) -> Result<Self> {
+        let mut exchange = Exchange {
+            pixels: ptr::null_mut(),
+            timer: None,
+            context: ptr::null_mut(),
+            replay: true,
+            share: true,
+            external_only: true,
+            external: false,
+        };
+        if let Some(image) = image {
+            let data = ImageData {
+                id: image.id,
+                number: image.number,
+                width: image.width,
+                height: image.height,
+                channels: image.channels.into(),
+                transient: image.transient,
+                pixels: image.pixels.as_ptr(),
+                len: image.pixels.len(),
+            };
+            // SAFETY: native code validates the dimensions and copies the slice.
+            exchange.pixels = unsafe { terminal_engine_import_image(&data) };
+            if exchange.pixels.is_null() {
+                return Err(super::Error::InvalidValue);
+            }
+        }
+        let stop = {
+            let _reset = exchange.attach(terminal);
+            terminal.vt_write_until(bytes, boundaries | Boundary::APC_END)?
+        };
+        exchange.external_only = false;
+        let consumed = stop.as_ref().map_or(bytes.len(), |stop| stop.consumed);
+        Ok(Self {
+            exchange,
+            decoded: None,
+            stop,
+            bytes: &bytes[..consumed],
+        })
+    }
+
+    pub fn acquired(&self) -> Option<DecodedImage<'_>> {
+        if !self.exchange.external || self.exchange.pixels.is_null() {
+            return None;
+        }
+        let mut data = ImageData {
+            id: 0,
+            number: 0,
+            width: 0,
+            height: 0,
+            channels: 0,
+            transient: false,
+            pixels: ptr::null(),
+            len: 0,
+        };
+        // SAFETY: the exchange owns this root, which outlives the returned borrow.
+        unsafe { terminal_engine_image_data(self.exchange.pixels, &mut data) };
+        Some(DecodedImage {
+            id: data.id,
+            number: data.number,
+            width: data.width,
+            height: data.height,
+            channels: data.channels as u8,
+            transient: data.transient,
+            // SAFETY: native image_data exposes exactly the owned decoded root.
+            pixels: unsafe { std::slice::from_raw_parts(data.pixels, data.len) },
         })
     }
 

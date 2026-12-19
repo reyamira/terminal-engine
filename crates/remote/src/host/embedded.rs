@@ -178,7 +178,7 @@ impl EmbeddedHost {
                 if source.id() != id {
                     return Err(invalid("session mutation returned a different identity"));
                 }
-                Ok(source.observe_output(move |event| sink.borrow_mut().event(event)))
+                Ok(source.observe_output_with_images(move |event| sink.borrow_mut().event(event)))
             })
             .expect("selected session exists");
         let subscription = subscription?;

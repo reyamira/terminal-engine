@@ -70,6 +70,11 @@ struct Writer {
     expires: Option<u64>,
 }
 
+enum Reply {
+    Terminal(Response),
+    Images(crate::images::Batch),
+}
+
 impl Broker {
     pub fn new(endpoint: iroh::Endpoint) -> Self {
         let input_key = blake3::derive_key(
@@ -94,6 +99,53 @@ impl Broker {
         session: Option<SessionId>,
         request: Request,
     ) -> Result<Response> {
+        match self
+            .exchange(app, grant, host, session, request, None)
+            .await?
+        {
+            Reply::Terminal(response) => Ok(response),
+            Reply::Images(_) => unreachable!("terminal exchange returns terminal response"),
+        }
+    }
+
+    pub(super) async fn images(
+        &self,
+        app: EndpointId,
+        grant: &Grant,
+        host: &Contact,
+        session: SessionId,
+        plan: crate::images::Plan,
+    ) -> Result<crate::images::Batch> {
+        plan.validate()?;
+        if grant.session.is_some() && !grant.access.history {
+            return Err(Error::Denied);
+        }
+        if plan.since.session != session || plan.next.session != session {
+            return Err(Error::Invalid(
+                "image cursor belongs to another session".into(),
+            ));
+        }
+        let request = Request::Sync {
+            since: Some(plan.since),
+        };
+        match self
+            .exchange(app, grant, host, Some(session), request, Some(plan))
+            .await?
+        {
+            Reply::Images(batch) => Ok(batch),
+            Reply::Terminal(_) => unreachable!("image exchange returns image batch"),
+        }
+    }
+
+    async fn exchange(
+        &self,
+        app: EndpointId,
+        grant: &Grant,
+        host: &Contact,
+        session: Option<SessionId>,
+        request: Request,
+        images: Option<crate::images::Plan>,
+    ) -> Result<Reply> {
         let session = authorize(grant, session, &request)?;
         let request = request.project_live(grant.session.is_some() && !grant.access.history);
         // Presence and control belong to one app. Never merge app identities into
@@ -200,12 +252,27 @@ impl Broker {
                 })
                 .await?;
             if initialized && matches!(request, Request::Attach { .. }) {
-                return Ok(Response::Attached(session.unwrap()));
+                return Ok(Reply::Terminal(Response::Attached(session.unwrap())));
+            }
+            if let Some(plan) = images {
+                if !client
+                    .negotiated_protocol()
+                    .await?
+                    .capabilities
+                    .supports(crate::images::OPERATION)
+                {
+                    return Ok(Reply::Images(crate::images::Batch {
+                        records: Vec::new(),
+                        blobs: Default::default(),
+                        ..Default::default()
+                    }));
+                }
+                return client.image_batch(plan).await.map(Reply::Images);
             }
             // A slot never changes attachment. A watch needs no command lock and
             // cannot return data from another session while a writer is active.
             if request.is_subscription() {
-                return client.call(request).await;
+                return client.call(request).await.map(Reply::Terminal);
             }
             let ownership = slot.ordered.clone().lock_owned().await;
             // Once admitted, an exchange drains even if its caller disappears.
@@ -268,7 +335,10 @@ impl Broker {
                     let _ = send.send(response);
                 });
             }
-            receive.await.unwrap_or_else(|_| Err(closed()))
+            receive
+                .await
+                .unwrap_or_else(|_| Err(closed()))
+                .map(Reply::Terminal)
         };
         let response = tokio::select! {
             biased;
@@ -282,9 +352,9 @@ impl Broker {
             return Err(Error::Denied);
         }
         match response? {
-            Response::Sessions(ids) => Ok(Response::Sessions(
+            Reply::Terminal(Response::Sessions(ids)) => Ok(Reply::Terminal(Response::Sessions(
                 ids.into_iter().filter(|id| grant.allows(*id)).collect(),
-            )),
+            ))),
             response => Ok(response),
         }
     }

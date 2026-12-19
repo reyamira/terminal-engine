@@ -49,6 +49,12 @@ pub struct Event<'a> {
 pub enum Data<'a> {
     /// Raw read, before parsing and any replies it triggers.
     Output(&'a [u8]),
+    /// Decoded external resources for the preceding output, after native acquisition.
+    /// Only explicit image subscribers receive this data.
+    Images {
+        output_sequence: u64,
+        images: &'a [crate::ImageTransfer],
+    },
     /// Accepted by the transport, not proof the child consumed it.
     Input(InputOrigin, &'a [u8]),
     /// Structured accepted pointer input using the serialized MouseInput schema.
@@ -94,6 +100,8 @@ pub struct Subscription {
 struct Observer {
     // The subscription owns the sink, so dropping it releases captured output immediately.
     sequence: u64,
+    output_sequence: u64,
+    images: bool,
     sink: Box<dyn FnMut(Event<'_>)>,
 }
 
@@ -102,6 +110,8 @@ pub(crate) struct Capture {
     sink: Option<Box<dyn Sink>>,
     options: Options,
     sequence: u64,
+    images: bool,
+    output_sequence: u64,
     drained: bool,
     error: Option<Error>,
     observers: Vec<Weak<RefCell<Observer>>>,
@@ -109,6 +119,15 @@ pub(crate) struct Capture {
 
 impl Capture {
     pub(crate) fn start(&mut self, options: Options, sink: impl Sink + 'static) -> Result<()> {
+        self.start_with_images(options, sink, false)
+    }
+
+    pub(crate) fn start_with_images(
+        &mut self,
+        options: Options,
+        sink: impl Sink + 'static,
+        images: bool,
+    ) -> Result<()> {
         self.check()?;
         if self.sink.is_some() {
             return Err("a stream sink is already installed".into());
@@ -116,15 +135,27 @@ impl Capture {
         self.sink = Some(Box::new(sink));
         self.options = options;
         self.sequence = 0;
+        self.images = images;
+        self.output_sequence = 0;
         self.drained = false;
         Ok(())
     }
 
     pub(crate) fn observe(&mut self, sink: impl FnMut(Event<'_>) + 'static) -> Subscription {
+        self.observe_with_images(sink, false)
+    }
+
+    pub(crate) fn observe_with_images(
+        &mut self,
+        sink: impl FnMut(Event<'_>) + 'static,
+        images: bool,
+    ) -> Subscription {
         self.observers
             .retain(|observer| observer.strong_count() != 0);
         let observer = Rc::new(RefCell::new(Observer {
             sequence: 0,
+            output_sequence: 0,
+            images,
             sink: Box::new(sink),
         }));
         self.observers.push(Rc::downgrade(&observer));
@@ -183,18 +214,40 @@ impl Capture {
                     continue;
                 };
                 let mut observer = observer.borrow_mut();
+                let data = match data {
+                    Data::Images { images, .. } if observer.images => Data::Images {
+                        output_sequence: observer.output_sequence,
+                        images,
+                    },
+                    Data::Images { .. } => continue,
+                    data => data,
+                };
                 if let Some(sequence) = observer.sequence.checked_add(1) {
                     observer.sequence = sequence;
+                    if matches!(data, Data::Output(_)) {
+                        observer.output_sequence = sequence;
+                    }
                     (observer.sink)(Event { sequence, at, data });
                 }
             }
         }
+        let data = match data {
+            Data::Images { images, .. } if self.images => Data::Images {
+                output_sequence: self.output_sequence,
+                images,
+            },
+            Data::Images { .. } => return,
+            data => data,
+        };
         let Some(sink) = &mut self.sink else { return };
         let Some(sequence) = self.sequence.checked_add(1) else {
             self.fail(io::Error::other("stream sequence exhausted"));
             return;
         };
         self.sequence = sequence;
+        if matches!(data, Data::Output(_)) {
+            self.output_sequence = sequence;
+        }
         if let Err(error) = sink.event(Event { sequence, at, data }) {
             self.fail(error);
         }
@@ -202,6 +255,27 @@ impl Capture {
 
     pub(crate) fn output(&mut self, at: Instant, bytes: &[u8]) {
         self.emit(Data::Output(bytes), Some(at));
+    }
+
+    pub(crate) fn captures_images(&self) -> bool {
+        (self.images && self.sink.is_some())
+            || self.observers.iter().any(|observer| {
+                observer
+                    .upgrade()
+                    .is_some_and(|observer| observer.borrow().images)
+            })
+    }
+
+    pub(crate) fn images(&mut self, images: &[crate::ImageTransfer]) {
+        if self.captures_images() {
+            self.emit(
+                Data::Images {
+                    output_sequence: 0,
+                    images,
+                },
+                None,
+            );
+        }
     }
 
     pub(crate) fn semantic(&mut self, kind: &'static str, data: &serde_json::Value) {

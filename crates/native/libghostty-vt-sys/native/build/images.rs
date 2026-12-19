@@ -30,12 +30,24 @@ export fn terminal_engine_set_exchange(term: Terminal, slot: ?*exchange.Exchange
 export fn terminal_engine_release_image(pixels: *exchange.Shared) void {
     pixels.release();
 }
+export fn terminal_engine_image_data(pixels: *exchange.Shared, data: *exchange.ImageData) void {
+    data.* = exchange.imageData(pixels);
+}
+export fn terminal_engine_import_image(data: *const exchange.ImageData) ?*exchange.Shared {
+    return exchange.importImage(data) catch null;
+}
 export fn terminal_engine_share_snapshot(source: Terminal, dest: Terminal) void {
     exchange.shareSnapshot(source.?.terminal, dest.?.terminal);
 }
 export fn terminal_engine_duplicate_pixels(term: Terminal, ctx: *anyopaque, first: exchange.Visit) u64 {
     return exchange.duplicates(term.?.terminal, ctx, first);
 }"#,
+    );
+    replace(
+        stage,
+        IMAGE,
+        "pub const LoadingImage = struct {",
+        "pub const LoadingImage = struct {\n    external: bool = false,",
     );
     replace(
         stage,

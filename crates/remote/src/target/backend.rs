@@ -178,6 +178,45 @@ impl Target {
         }
     }
 
+    pub(super) async fn images(
+        &self,
+        session: SessionId,
+        plan: crate::images::Plan,
+        cache: &mut crate::images::Cache,
+    ) -> Result<Vec<crate::images::Record>> {
+        if plan.since.session != session || plan.next.session != session {
+            return Err(crate::Error::Invalid("image plan session mismatch".into()));
+        }
+        match &self.0 {
+            Backend::Local(local) => {
+                let connection = local
+                    .connection
+                    .lock()
+                    .unwrap()
+                    .ok_or_else(|| crate::Error::Disconnected("local target closed".into()))?;
+                let batch = local
+                    .host
+                    .images(connection, local.peer, local.access, plan)
+                    .await?;
+                cache.insert_batch(&batch)?;
+                Ok(batch.records)
+            }
+            Backend::Remote { client, .. } => {
+                if !client
+                    .negotiated_protocol()
+                    .await?
+                    .capabilities
+                    .supports(crate::images::OPERATION)
+                {
+                    return Ok(Vec::new());
+                }
+                client.images(plan, cache).await
+            }
+            #[cfg(feature = "device")]
+            Backend::Device { client, host } => client.images(*host, session, plan, cache).await,
+        }
+    }
+
     /// Only the direct client owns its endpoint. A broker manages its own routes.
     pub(super) fn direct_client(&self) -> Option<&Client> {
         match &self.0 {

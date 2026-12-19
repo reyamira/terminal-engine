@@ -42,6 +42,10 @@ pub(crate) enum Open {
         access: Access,
         expires: Option<u64>,
     },
+    Images {
+        attachment: Uuid,
+        plan: crate::images::Plan,
+    },
 }
 
 impl Runtime {
@@ -243,6 +247,43 @@ async fn handle(
         _ => None,
     };
     match opening {
+        Open::Images { attachment, plan } => {
+            let known = plan.known.clone();
+            let result = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                _ = wire.cancelled() => return Ok(()),
+                result = host.images(attachment, device, Access::READ_ONLY, plan) => result,
+            };
+            let batch = match result {
+                Ok(batch) => batch,
+                Err(error) => {
+                    return server::reply(
+                        &mut wire,
+                        Err(error),
+                        engine_errors,
+                        remote_errors,
+                        config.reply_timeout,
+                    )
+                    .await;
+                }
+            };
+            server::reply(
+                &mut wire,
+                Ok(crate::Response::Ok),
+                engine_errors,
+                remote_errors,
+                config.reply_timeout,
+            )
+            .await?;
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => Ok(()),
+                result = timeout(config.reply_timeout, crate::images::send(&mut wire, &batch, &known)) => {
+                    result.map_err(|_| Error::Busy)?
+                }
+            }
+        }
         Open::CollaborationWatch { attachment, since } => {
             let result = tokio::select! {
                 biased;

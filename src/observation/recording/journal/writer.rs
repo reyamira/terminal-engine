@@ -55,6 +55,7 @@ struct Writer<W> {
     scratch: Vec<u8>,
     failure: Option<(io::ErrorKind, String)>,
     stopped: bool,
+    image_transfers: bool,
 }
 
 impl<W: Write + 'static> JournalWriter<W> {
@@ -105,11 +106,12 @@ impl<W: Write + 'static> JournalWriter<W> {
             scratch: Vec::new(),
             failure: None,
             stopped: false,
+            image_transfers: false,
         };
         state.writer.write_all(MAGIC)?;
         (state.flush_storage)(&mut state.writer)?;
         state.frame(&HeaderRef {
-            version: 1,
+            version: 2,
             size: initial.initial_size(),
             initial_viewport_row: initial.initial_viewport_row,
             checkpoint: &initial.checkpoints()[0],
@@ -124,6 +126,10 @@ impl<W: Write + 'static> JournalWriter<W> {
         JournalHandle {
             state: self.state.clone(),
         }
+    }
+
+    pub(crate) fn expect_image_transfers(&mut self) {
+        self.state.borrow_mut().image_transfers = true;
     }
 }
 
@@ -238,7 +244,11 @@ impl<W: Write> Sink for JournalWriter<W> {
         let mut state = self.state.borrow_mut();
         state.check()?;
         let data = match event.data {
-            Data::Output(bytes) => BorrowedEvent::Output { bytes },
+            Data::Output(bytes) => BorrowedEvent::Output {
+                bytes,
+                images_pending: state.image_transfers,
+            },
+            Data::Images { images, .. } => BorrowedEvent::Images { images },
             Data::Input(origin, bytes) if state.options.record_input => {
                 BorrowedEvent::Input { origin, bytes }
             }

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Version of the exchange envelope and its JSON payload schema.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Category-level disclosure. All sensitive categories require explicit opt-in.
 /// These controls do not find secrets within an allowed category.
@@ -37,7 +37,7 @@ pub struct Disclosure {
     pub command_output: bool,
     pub semantic_timeline: bool,
     pub metadata: bool,
-    /// Controls detached image resources, not images embedded in raw output.
+    /// Controls detached images and acquired recording pixels, not inline output.
     pub images: bool,
     pub annotations: bool,
 }
@@ -141,6 +141,10 @@ impl Exchange {
             if disclosure.recording {
                 exchange.dimensions = recording.initial_size();
                 exchange.recording = Some(Recording::capture(recording, disclosure, limits)?);
+                exchange.redactions.images = !disclosure.images
+                    && recording.events().iter().any(|event| {
+                        matches!(event.kind, crate::recording::Event::OutputWithImages { .. })
+                    });
                 exchange.redactions.input = !disclosure.input
                     && recording
                         .events()
@@ -215,6 +219,9 @@ impl Exchange {
             self.redactions.recording |= self.recording.take().is_some();
         }
         if let Some(recording) = &mut self.recording {
+            if !disclosure.images {
+                self.redactions.images |= recording.strip_images();
+            }
             if !disclosure.input {
                 let before = recording.events.len();
                 recording

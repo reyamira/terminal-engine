@@ -20,6 +20,7 @@ pub mod execution;
 mod files;
 mod host;
 mod identity;
+mod images;
 mod keys;
 mod launch;
 pub mod mobility;

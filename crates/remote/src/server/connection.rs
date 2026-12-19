@@ -62,7 +62,9 @@ pub(super) async fn serve(
                         id, peer, grant: &grant, service: &service,
                         engine_errors: std::sync::atomic::AtomicBool::new(false),
                         remote_errors: std::sync::atomic::AtomicBool::new(false),
-                        #[cfg(feature = "blobs")]
+                        image_requests: tokio::sync::Semaphore::new(2),
+                        auxiliary_requests: tokio::sync::Semaphore::new(service.config.auxiliary_streams),
+                        image_enabled: std::sync::atomic::AtomicBool::new(false),
                         attachment: tokio::sync::RwLock::new(()),
                         #[cfg(feature = "blobs")]
                         blob_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -112,7 +114,6 @@ impl Drop for ActiveGuard<'_> {
 
 impl ConnectionState<'_> {
     pub(super) async fn host_call(&self, request: Request) -> Result<Response> {
-        #[cfg(feature = "blobs")]
         let _attachment = if matches!(
             request,
             Request::Attach { .. } | Request::AttachControlled { .. } | Request::DetachIdle
@@ -143,6 +144,19 @@ impl ConnectionState<'_> {
             return Err(Error::Denied);
         }
         match &mut response {
+            Response::Update(update)
+                if !self
+                    .image_enabled
+                    .load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                if let crate::Change::Delta(events) = &mut update.change {
+                    for event in events {
+                        if let crate::Delta::OutputWithImages(bytes) = event {
+                            *event = crate::Delta::Output(std::mem::take(bytes));
+                        }
+                    }
+                }
+            }
             Response::Sessions(sessions) => {
                 if let Some(scope) = self.grant.session {
                     sessions.retain(|session| *session == scope);
@@ -186,6 +200,12 @@ impl ConnectionState<'_> {
                     result
                         .as_ref()
                         .is_ok_and(|protocol| protocol.capabilities.supports("remote_errors")),
+                    std::sync::atomic::Ordering::Release,
+                );
+                self.image_enabled.store(
+                    result.as_ref().is_ok_and(|protocol| {
+                        protocol.capabilities.supports(crate::images::OPERATION)
+                    }),
                     std::sync::atomic::Ordering::Release,
                 );
                 result?;

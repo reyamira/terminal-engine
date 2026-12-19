@@ -113,6 +113,9 @@ impl Client {
                 generation: AtomicU64::new(0),
                 closed: CancellationToken::new(),
                 evidence: Arc::new(std::sync::Mutex::new(CommandEvidence::default())),
+                image_requests: tokio::sync::Semaphore::new(2),
+                #[cfg(feature = "device")]
+                image_cache: Mutex::new((None, crate::images::Cache::default())),
                 #[cfg(feature = "blobs")]
                 blobs: tokio::sync::Semaphore::new(2),
             }),

@@ -46,7 +46,7 @@ impl Recording {
             .iter()
             .filter(|event| disclosure.input || !matches!(event.kind, Event::Input { .. }))
             .fold(0usize, |total, event| {
-                total.saturating_add(event_payload_bytes(&event.kind))
+                total.saturating_add(event_payload_bytes(&event.kind, disclosure.images))
             });
         if payload_bytes > limits.max_bytes {
             return Err(crate::Error::invalid(
@@ -89,11 +89,38 @@ impl Recording {
                 .events()
                 .iter()
                 .filter(|event| disclosure.input || !matches!(event.kind, Event::Input { .. }))
-                .cloned()
+                .map(|event| match &event.kind {
+                    Event::OutputWithImages { bytes, .. } if !disclosure.images => RecordedEvent {
+                        at: event.at,
+                        kind: Event::Output {
+                            bytes: bytes.clone(),
+                        },
+                    },
+                    _ => event.clone(),
+                })
                 .collect(),
             native_initial,
             retention_stop: source.retention_stop_reason(),
         })
+    }
+
+    pub(super) fn has_images(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event.kind, Event::OutputWithImages { .. }))
+    }
+
+    pub(super) fn strip_images(&mut self) -> bool {
+        let mut stripped = false;
+        for event in &mut self.events {
+            if let Event::OutputWithImages { bytes, .. } = &mut event.kind {
+                event.kind = Event::Output {
+                    bytes: std::mem::take(bytes),
+                };
+                stripped = true;
+            }
+        }
+        stripped
     }
 
     pub fn duration(&self) -> Duration {
@@ -168,7 +195,7 @@ impl Recording {
         })
     }
 
-    pub(super) fn validate(&self, limits: Limits) -> Result<()> {
+    pub(super) fn validate(&self, limits: Limits) -> Result<(usize, usize)> {
         super::data::validate_size(self.initial_size, limits)?;
         if self.events.len() > limits.max_events || self.duration() > limits.max_duration {
             return Err(crate::Error::data("exchange recording limit exceeded"));
@@ -183,7 +210,7 @@ impl Recording {
         });
         let payload_bytes = self.events.iter().fold(
             self.initial_ansi.len().saturating_add(native_bytes),
-            |total, event| total.saturating_add(event_payload_bytes(&event.kind)),
+            |total, event| total.saturating_add(event_payload_bytes(&event.kind, true)),
         );
         if payload_bytes > limits.max_bytes {
             return Err(crate::Error::data("exchange recording byte limit exceeded"));
@@ -206,11 +233,28 @@ impl Recording {
             return Err(crate::Error::data("exchange recording must end with stop"));
         }
         let mut previous = Duration::ZERO;
+        let (mut count, mut pixels) = (0usize, 0usize);
         for (index, event) in self.events.iter().enumerate() {
             if event.at < previous {
                 return Err(crate::Error::data("exchange event times must be monotonic"));
             }
             match event.kind {
+                Event::OutputWithImages {
+                    ref bytes,
+                    ref images,
+                } => {
+                    count = count.saturating_add(images.len());
+                    if images.is_empty() || count > limits.max_images {
+                        return Err(crate::Error::data("invalid recording image count"));
+                    }
+                    crate::ImageTransfer::validate_all(bytes, images)?;
+                    for transfer in images {
+                        pixels = pixels.saturating_add(transfer.image.pixels.len());
+                    }
+                    if pixels > limits.max_image_bytes {
+                        return Err(crate::Error::data("recording image byte limit exceeded"));
+                    }
+                }
                 Event::Resize { size } => super::data::validate_size(size, limits)?,
                 Event::Started if index != 0 => {
                     return Err(crate::Error::data("duplicate exchange recording start"));
@@ -222,13 +266,20 @@ impl Recording {
             }
             previous = event.at;
         }
-        Ok(())
+        Ok((count, pixels))
     }
 }
 
-fn event_payload_bytes(event: &Event) -> usize {
+fn event_payload_bytes(event: &Event, include_images: bool) -> usize {
     match event {
         Event::Output { bytes } | Event::Input { bytes } => bytes.len(),
+        Event::OutputWithImages { bytes, images } if include_images => images.iter().fold(
+            bytes
+                .len()
+                .saturating_add(std::mem::size_of_val(images.as_slice())),
+            |size, transfer| size.saturating_add(transfer.image.pixels.len()),
+        ),
+        Event::OutputWithImages { bytes, .. } => bytes.len(),
         Event::Marker { label } => label.len(),
         _ => 0,
     }

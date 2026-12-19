@@ -111,6 +111,32 @@ pub struct ImagePlacement {
     pub source_height: u32,
 }
 
+impl ImagePlacement {
+    pub(crate) fn validate(&self, width: u32, height: u32) -> Result<()> {
+        // Destinations can be scaled or partly off-screen. Only the source
+        // rectangle must fit inside the attachment's decoded pixel buffer.
+        if !matches!(
+            self.layer.as_str(),
+            "below_background" | "below_text" | "above_text"
+        ) || self.width == 0
+            || self.height == 0
+            || self.source_width == 0
+            || self.source_height == 0
+            || self
+                .source_x
+                .checked_add(self.source_width)
+                .is_none_or(|end| end > width)
+            || self
+                .source_y
+                .checked_add(self.source_height)
+                .is_none_or(|end| end > height)
+        {
+            return Err(crate::Error::data("invalid exchange image placement"));
+        }
+        Ok(())
+    }
+}
+
 impl Image {
     /// Copy a resource while its native visitor keeps the pixels alive.
     /// Only placements for this exact image generation are retained.
@@ -282,8 +308,13 @@ impl Exchange {
         {
             return Err(crate::Error::data("exchange item limit exceeded"));
         }
+        let mut image_bytes = 0usize;
         if let Some(recording) = &self.recording {
-            recording.validate(limits)?;
+            let (count, bytes) = recording.validate(limits)?;
+            if count > limits.max_images - self.images.len() {
+                return Err(crate::Error::data("exchange image count exceeded"));
+            }
+            image_bytes = bytes;
             if recording.initial_size != self.dimensions {
                 return Err(crate::Error::data("exchange recording dimensions disagree"));
             }
@@ -324,7 +355,6 @@ impl Exchange {
             }
         }
         let mut image_keys = HashSet::with_capacity(self.images.len());
-        let mut image_bytes = 0usize;
         let mut placements = 0usize;
         for image in &self.images {
             if !image_keys.insert(image.key) {
@@ -338,6 +368,9 @@ impl Exchange {
                 return Err(crate::Error::data(
                     "exchange image placement limit exceeded",
                 ));
+            }
+            for placement in &image.placements {
+                placement.validate(image.width, image.height)?;
             }
             image_bytes = image_bytes
                 .checked_add(image.pixels.len())

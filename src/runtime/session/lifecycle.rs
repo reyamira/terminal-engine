@@ -226,7 +226,7 @@ impl Session {
         let Some(chunk) = self.pty.as_ref().and_then(pty::Pty::take_output) else {
             return Ok(0);
         };
-        let result = self.ingest(&chunk.bytes[..chunk.used], &chunk.reads);
+        let result = self.ingest(&chunk.bytes[..chunk.used], &chunk.reads, None);
         let used = chunk.used;
         self.pty.as_ref().unwrap().recycle_output(chunk);
         result?;
@@ -282,18 +282,61 @@ impl Session {
         self.mode() != SessionMode::Replay && self.outbound.exit_code().is_none()
     }
 
-    fn ingest(&mut self, bytes: &[u8], reads: &[(usize, Instant)]) -> Result<()> {
+    fn ingest(
+        &mut self,
+        bytes: &[u8],
+        reads: &[(usize, Instant)],
+        images: Option<&[crate::ImageTransfer]>,
+    ) -> Result<()> {
         let started = Instant::now();
+        let capture_images = self.effects.borrow().stream.captures_images();
+        #[cfg(feature = "recording")]
+        let capture_images = capture_images || self.is_recording();
+        let mut acquired = Vec::new();
         if self.effects.borrow().stream.active() {
             let mut start = 0;
             for &(end, at) in reads {
                 let part = &bytes[start..end];
                 self.effects.borrow_mut().stream.output(at, part);
-                vt::write(&mut self.terminal, &self.effects, part, &mut self.views)?;
+                let transfers = images.map(|images| {
+                    let begin = images.partition_point(|image| image.offset <= start);
+                    let finish = images.partition_point(|image| image.offset <= end);
+                    &images[begin..finish]
+                });
+                let part_images = vt::write(
+                    &mut self.terminal,
+                    &self.effects,
+                    part,
+                    &mut self.views,
+                    transfers,
+                    start,
+                    capture_images,
+                )?;
+                self.effects.borrow_mut().stream.images(&part_images);
+                #[cfg(feature = "recording")]
+                if self.is_recording() {
+                    let mut part_images = part_images;
+                    for transfer in &mut part_images {
+                        transfer.offset += start;
+                    }
+                    if acquired.is_empty() {
+                        acquired = part_images;
+                    } else {
+                        acquired.extend(part_images);
+                    }
+                }
                 start = end;
             }
         } else {
-            vt::write(&mut self.terminal, &self.effects, bytes, &mut self.views)?;
+            acquired = vt::write(
+                &mut self.terminal,
+                &self.effects,
+                bytes,
+                &mut self.views,
+                images,
+                0,
+                capture_images,
+            )?;
         }
         {
             let mut effects = self.effects.borrow_mut();
@@ -301,7 +344,9 @@ impl Session {
         }
         self.resources.record_ingest(bytes.len(), started.elapsed());
         #[cfg(feature = "recording")]
-        self.record_change(|recorder| recorder.output(bytes));
+        self.record_change(|recorder| recorder.output_with_images(bytes, acquired));
+        #[cfg(not(feature = "recording"))]
+        drop(acquired);
         #[cfg(feature = "automation")]
         {
             self.last_output = Some(Instant::now());
@@ -324,6 +369,23 @@ impl Session {
     /// Feed with the original host read time. Sequence numbers, not timestamps,
     /// define the order of effects when earlier reads sat in a queue.
     pub fn feed_at(&mut self, bytes: &[u8], read_at: Instant) -> Result<()> {
+        self.feed_at_inner(bytes, read_at, None)
+    }
+
+    pub(super) fn feed_images(
+        &mut self,
+        bytes: &[u8],
+        images: &[crate::ImageTransfer],
+    ) -> Result<()> {
+        self.feed_at_inner(bytes, Instant::now(), Some(images))
+    }
+
+    fn feed_at_inner(
+        &mut self,
+        bytes: &[u8],
+        read_at: Instant,
+        images: Option<&[crate::ImageTransfer]>,
+    ) -> Result<()> {
         #[cfg(feature = "pty")]
         if self.pty.is_some() {
             return Err("cannot feed an owned PTY".into());
@@ -334,7 +396,7 @@ impl Session {
         if bytes.is_empty() {
             return self.check_reply();
         }
-        self.ingest(bytes, &[(bytes.len(), read_at)])?;
+        self.ingest(bytes, &[(bytes.len(), read_at)], images)?;
         self.refresh()?;
         self.check_reply()
     }

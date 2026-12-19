@@ -48,6 +48,7 @@ impl Session {
         mut writer: crate::recording::JournalWriter<W>,
         options: crate::recording::JournalOptions,
     ) -> Result<crate::recording::JournalHandle> {
+        writer.expect_image_transfers();
         if let Some(code) = self.exit_code {
             crate::stream::Sink::event(
                 &mut writer,
@@ -59,7 +60,7 @@ impl Session {
             )?;
         }
         let handle = writer.handle();
-        self.start_stream(Self::journal_stream_options(options), writer)?;
+        self.start_stream_with_images(Self::journal_stream_options(options), writer)?;
         Ok(handle)
     }
 

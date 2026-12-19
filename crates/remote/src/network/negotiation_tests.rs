@@ -21,6 +21,7 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
                 maximum,
                 engine_errors: true,
                 remote_errors: true,
+                session_images: true,
             }
             .select(crate::Capabilities::native(false))
             .is_err()
@@ -31,10 +32,12 @@ fn incompatible_ranges_and_unavailable_operations_fail_before_dispatch() {
         maximum: 3,
         engine_errors: true,
         remote_errors: true,
+        session_images: false,
     }
     .select(crate::Capabilities::native(false))
     .unwrap();
     assert_eq!(selected.version, crate::PROTOCOL_VERSION);
+    assert!(!selected.capabilities.supports(crate::images::OPERATION));
     assert!(
         selected
             .preflight(&Request::Upload {

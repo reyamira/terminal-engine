@@ -32,7 +32,7 @@ impl Size {
 
 impl Recording {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.version != 1 && self.version != 2 {
+        if !matches!(self.version, 1..=3) {
             return Err(crate::Error::data("unsupported native recording version"));
         }
         self.size.validate()?;
@@ -60,6 +60,14 @@ impl Recording {
             }
             match &event.kind {
                 Event::Resize { size } => size.validate()?,
+                Event::OutputWithImages { bytes, images } => {
+                    if self.version < 3 || images.is_empty() {
+                        return Err(crate::Error::data(
+                            "invalid acquired-image recording version",
+                        ));
+                    }
+                    crate::ImageTransfer::validate_all(bytes, images)?;
+                }
                 Event::Started if index != 0 => {
                     return Err(crate::Error::data("duplicate recording start"));
                 }
@@ -102,7 +110,8 @@ impl Recording {
                 if let Event::Exited { code } = event.kind {
                     exit_code = Some(code);
                 }
-                if let (Some(applied), Event::Output { bytes }) = (&mut applied_bytes, &event.kind)
+                if let (Some(applied), Some(bytes)) =
+                    (&mut applied_bytes, event.kind.output_bytes())
                 {
                     *applied = applied.checked_add(bytes.len() as u64).ok_or_else(|| {
                         crate::Error::data("recording applied-byte watermark overflow")

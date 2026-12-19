@@ -45,6 +45,7 @@ impl<W: Write> Sink for JsonLines<W> {
         line.serialize_entry("at_us", &offset)?;
         let kind = match event.data {
             Data::Output(_) => "output",
+            Data::Images { .. } => "images",
             Data::Input(..) => "input",
             Data::Pointer(_) => "pointer",
             Data::Semantic { .. } => "semantic",
@@ -56,6 +57,13 @@ impl<W: Write> Sink for JsonLines<W> {
         };
         line.serialize_entry("kind", kind)?;
         match event.data {
+            Data::Images {
+                output_sequence,
+                images,
+            } => {
+                line.serialize_entry("output_sequence", &output_sequence)?;
+                line.serialize_entry("images", images)?;
+            }
             Data::Semantic { kind, data } => {
                 line.serialize_entry("semantic", kind)?;
                 line.serialize_entry("data", data)?;

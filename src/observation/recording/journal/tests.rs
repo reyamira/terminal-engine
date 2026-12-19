@@ -205,7 +205,17 @@ fn incomplete_tail_recovers_only_complete_events_and_reader_bounds_precede_alloc
     source.stop_stream().unwrap();
     let bytes = bytes.0.borrow();
     let boundaries = frames(&bytes);
-    let (start, end) = boundaries[2];
+    // Cut the second output, not the acquisition-complete frame for the first.
+    let (start, end) = boundaries
+        .iter()
+        .copied()
+        .skip(1)
+        .filter(|&(start, end)| {
+            let entry: serde_json::Value = serde_json::from_slice(&bytes[start + 4..end]).unwrap();
+            entry["event"]["type"] == "output"
+        })
+        .nth(1)
+        .unwrap();
     for cut in start..end {
         let recovered = read(&bytes[..cut]);
         assert_eq!(
@@ -584,4 +594,60 @@ fn disk_exhaustion_recovers_complete_prefix_and_restarts_in_a_new_journal() {
                 .ends_with("restarted")
         );
     }
+}
+
+#[test]
+fn journal_embeds_acquisitions_and_drops_an_unfinished_resource_output() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&[12, 34, 56]).unwrap();
+    let bytes = Buffer::default();
+    let mut source = Session::replay(SessionOptions {
+        image_file_access: true,
+        ..options()
+    })
+    .unwrap();
+    source
+        .start_recording_to(bytes.clone(), JournalOptions::default())
+        .unwrap();
+    source.feed(b"before").unwrap();
+    source
+        .feed(
+            format!(
+                "\x1b_Ga=t,f=24,s=1,v=1,i=17,t=f,q=2;{}\x1b\\",
+                STANDARD.encode(file.path().to_str().unwrap()),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    source.stop_stream().unwrap();
+    drop(file);
+    let recovered = read(&bytes.0.borrow());
+    assert_eq!(recovered.status, RecoveryStatus::Complete);
+    let mut playback = Playback::new(recovered.recording, options()).unwrap();
+    playback.seek(Duration::MAX).unwrap();
+    playback
+        .session()
+        .with_image(17, |image| assert_eq!(image.pixels, [12, 34, 56]))
+        .unwrap();
+
+    let bytes = bytes.0.borrow();
+    let mut saw_image_output = false;
+    for (offset, end) in frames(&bytes).into_iter().skip(1) {
+        let value: serde_json::Value = serde_json::from_slice(&bytes[offset + 4..end]).unwrap();
+        if value["event"]["type"] == "images"
+            && !value["event"]["images"].as_array().unwrap().is_empty()
+        {
+            saw_image_output = true;
+            for end in [offset, offset + (end - offset) / 2] {
+                let recovered = read(&bytes[..end]);
+                let mut playback = Playback::new(recovered.recording, options()).unwrap();
+                playback.seek(Duration::MAX).unwrap();
+                assert_eq!(playback.session().screen_text().unwrap(), "before");
+                assert!(playback.session().with_image(17, |_| ()).is_err());
+            }
+            break;
+        }
+    }
+    assert!(saw_image_output);
 }
