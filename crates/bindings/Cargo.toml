@@ -1,6 +1,6 @@
 [package]
 name = "terminal-engine-bindings"
-version = "1.0.0-rc.4"
+version = "1.0.0"
 edition = "2024"
 publish = false
 description = "UniFFI bindings for terminal-engine"
@@ -19,11 +19,11 @@ device = ["remote", "terminal-engine-remote/device"]
 directory = ["device", "terminal-engine-remote/directory"]
 
 [dependencies]
-terminal-engine = { path = "../..", version = "=1.0.0-rc.4", features = ["automation", "document"] }
+terminal-engine = { path = "../..", version = "=1.0.0", features = ["automation", "document"] }
 uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
 thiserror = "2"
 serde_json = "1"
-terminal-engine-remote = { path = "../remote", version = "=1.0.0-rc.4", optional = true }
+terminal-engine-remote = { path = "../remote", version = "=1.0.0", optional = true }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"], optional = true }
 
 [dev-dependencies]

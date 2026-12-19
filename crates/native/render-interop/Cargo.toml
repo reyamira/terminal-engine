@@ -1,6 +1,6 @@
 [package]
 name = "terminal-engine-render-interop"
-version = "1.0.0-rc.4"
+version = "1.0.0"
 edition = "2024"
 description = "Linux Vulkan DMA-BUF transport for WGPU"
 license = "MIT OR Apache-2.0"

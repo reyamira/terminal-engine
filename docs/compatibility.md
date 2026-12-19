@@ -5,8 +5,8 @@ A matching version does not grant terminal access or prove command success.
 
 ## Releases and source checkouts
 
-The project is pre-1.0. Incompatible public API changes require a minor version bump.
-Patch releases preserve the public API contract.
+Incompatible public API changes require a new major version.
+Minor and patch releases preserve the public API contract.
 Additive features must preserve existing behavior and feature-only builds.
 Release checks compare the candidate with a published baseline and review public API changes.
 See [release preparation](distribution.md#verification-and-release) for the commands and limits.
@@ -21,8 +21,7 @@ Use path dependencies when you need unreleased features.
 
 ## Contract for 1.x
 
-These rules start with the first stable 1.0 release. A release candidate is for testing, not a stable baseline.
-Until then, use the pre-1.0 rules above.
+Version 1.0.0 is the stable baseline. Release candidates are for testing.
 
 | Surface | Compatibility within 1.x |
 | --- | --- |
@@ -223,7 +222,7 @@ Dropping it releases the lock immediately, including during a fork.
 ### Migrating from `0.9.0` to the next release
 
 These are Rust source changes. They do not introduce a new protocol or persistence format.
-They require a new minor version before 1.0, or a new major version.
+They require a new major version.
 
 Construct evolving options with `Default` and assign the fields you need.
 Outside the defining crate, even a literal ending in `..Default::default()` no longer compiles for these types.

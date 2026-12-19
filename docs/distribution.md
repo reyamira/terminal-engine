@@ -37,7 +37,7 @@ PTY exercise. They test engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
-All eight workspace packages target `1.0.0-rc.4`, with exact local dependency versions.
+All eight workspace packages target `1.0.0`, with exact local dependency versions.
 Seven packages support registry publication. The UniFFI host is not a registry crate.
 
 ## Linux binary baseline
@@ -146,11 +146,11 @@ GPU builds. Use the manual GPU workflow for Windows DX12 or physical Metal.
 Build the Python wheel when the bindings change or when distributing it.
 
 Before release, review package names, licenses and native source notices.
-Install `tomlkit` for `prepare`. Use a minor bump for incompatible changes before version `1.0`.
-For example, to prepare a release based on the published `0.2.1`:
+Install `tomlkit` for `prepare`. Use a major version bump for incompatible changes.
+For example, to verify the first stable release against the published `1.0.0-rc.4`:
 
 ```sh
-python3 scripts/release.py prepare 1.0.0-rc.4
+python3 scripts/release.py prepare 1.0.0
 ```
 
 The driver accepts canonical `MAJOR.MINOR.PATCH` and `MAJOR.MINOR.PATCH-rc.N` versions, with a positive RC number.
@@ -164,7 +164,7 @@ Review the version changes, exact sibling pins, lockfiles and license inventory.
 Commit the candidate before running the release checks:
 
 ```sh
-python3 scripts/release.py check 0.2.1
+python3 scripts/release.py check 1.0.0-rc.4
 ```
 
 The argument to `check` is the **previous** registry version. The command
@@ -174,7 +174,7 @@ command to resume after a failure. Neither `prepare` nor `check` uploads crates.
 Use a Linux native-offscreen build host with the pinned native inputs above.
 
 For just the compatibility and feature checks, run
-`bash scripts/check-release.sh 0.2.1`. Append `--api-only` or `--features-only`
+`bash scripts/check-release.sh 1.0.0-rc.4`. Append `--api-only` or `--features-only`
 to select one stage. Do not set `DOCS_RS` in your shell.
 Published RC versions can also serve as API baselines, for example `check 1.0.0-rc.1`.
 Use the full version, including the RC suffix, for `publish` and `verify`.
@@ -186,7 +186,7 @@ for remote protocols, generated bindings, native checkpoints, and upgrade notes.
 The gate uses `cargo-hack`, `cargo-semver-checks` and `cargo-public-api`
 with a nightly Rust toolchain. Compare against a published version, not a Git ref.
 Review each package's additions, removals and signature changes under
-`$CARGO_TARGET_DIR/api-diff/0.2.1/` (default `target/graphics/api-diff/0.2.1/`).
+`$CARGO_TARGET_DIR/api-diff/1.0.0-rc.4/` (default `target/graphics/api-diff/1.0.0-rc.4/`).
 The reports include full, default and no-default-feature surfaces for each published library.
 Version-aware semver checks enforce release policy. Breaking releases also retain a compatible-release diagnostic.
 Review the [Rust API gate](development.md#rust-api-review-and-release-checks) for report formats, experimental boundaries and limits.
@@ -202,11 +202,11 @@ Only the explicit `publish` command uploads crates. It requires registry
 credentials and the candidate and baseline versions, in that order:
 
 ```sh
-python3 scripts/release.py publish 1.0.0-rc.4 0.2.1
+python3 scripts/release.py publish 1.0.0 1.0.0-rc.4
 ```
 
 To check published archive checksums and source revision without uploading,
-run `python3 scripts/release.py verify 1.0.0-rc.4` from the released revision.
+run `python3 scripts/release.py verify 1.0.0` from the released revision.
 After an interrupted upload, rerun `publish` to check which archives reached
 crates.io. If any are still missing, confirm their absence before adding
 `--resume`. The driver rejects any conflicting archive or source revision.
