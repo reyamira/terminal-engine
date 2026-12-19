@@ -114,10 +114,12 @@ The sender compares transmission savings with measured compression and estimated
 It measures local decompression on at most 32 KiB, spread across the payload.
 This estimates receiver work without a full-image decode probe or extra wire messages.
 For larger payloads, it checks actual savings after compression.
-It uses the selected QUIC path's bandwidth estimate when available.
-Otherwise, it uses active write time from a transfer confirmed by the viewer.
-This fallback excludes later application idle time.
-QUIC buffering can make this rate optimistic, so the sender can prefer uncompressed data.
+It uses the selected QUIC path's measured bandwidth estimate when available.
+Otherwise, it uses the congestion window divided by the measured round-trip time.
+This gives an upper bound, not a measurement of delivered image throughput.
+Loss and protocol overhead can reduce the actual rate.
+It waits for QUIC acknowledgement feedback before using either value.
+Neither source counts buffered writes as delivered bytes or includes application idle time.
 If neither estimate is available, it compresses the payload and sends the smaller representation.
 Both compressed and uncompressed images use the same negotiated protocol.
 If an update exceeds the image transfer budget, the host uses a checkpoint instead of incomplete deltas.

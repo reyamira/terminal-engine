@@ -45,51 +45,135 @@ impl crate::HostTransport for QueryHost {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn isolated_image_queries_block_external_media_without_changing_live_grants() {
+fn image_queries_follow_live_grants_and_isolate_replayed_host_resources() {
     for medium in ['f', 't', 's'] {
-        for fragmented in [false, true] {
-            let mut file = if medium == 's' {
-                tempfile::Builder::new()
-                    .prefix("terminal-engine-query-")
-                    .tempfile_in("/dev/shm")
-                    .unwrap()
-            } else {
-                tempfile::Builder::new()
-                    .prefix("tty-graphics-protocol-")
-                    .tempfile()
-                    .unwrap()
-            };
-            file.write_all(&[12, 34, 56]).unwrap();
-            let path = if medium == 's' {
-                format!("/{}", file.path().file_name().unwrap().to_str().unwrap())
-            } else {
-                file.path().to_str().unwrap().to_owned()
-            };
-            let command = format!(
-                "\x1b_Ga=q,f=24,s=1,v=1,i=17,t={medium},S=3;{}\x1b\\",
-                STANDARD.encode(path)
-            );
-            let host = QueryHost::default();
-            let mut session = Session::attach(options(), host.clone()).unwrap();
-            let _view = session.view().unwrap();
-            // ESC completes the APC, before the final backslash arrives.
-            let split = if fragmented { command.len() - 2 } else { 0 };
-            session.feed(&command.as_bytes()[..split]).unwrap();
-            session
-                .feed_with_images(&command.as_bytes()[split..], &[])
+        for (allowed, storage) in [(false, 4096), (true, 4096), (true, 0)] {
+            for fragmented in [false, true] {
+                let mut file = if medium == 's' {
+                    tempfile::Builder::new()
+                        .prefix("terminal-engine-query-")
+                        .tempfile_in("/dev/shm")
+                        .unwrap()
+                } else {
+                    tempfile::Builder::new()
+                        .prefix("tty-graphics-protocol-")
+                        .tempfile()
+                        .unwrap()
+                };
+                file.write_all(&[12, 34, 56]).unwrap();
+                let path = if medium == 's' {
+                    format!("/{}", file.path().file_name().unwrap().to_str().unwrap())
+                } else {
+                    file.path().to_str().unwrap().to_owned()
+                };
+                let command = format!(
+                    "\x1b_Ga=q,f=24,s=1,v=1,i=17,t={medium},S=3;{}\x1b\\",
+                    STANDARD.encode(path)
+                );
+                let host = QueryHost::default();
+                let mut session = Session::attach(
+                    SessionOptions {
+                        image_storage_limit: storage,
+                        image_file_access: allowed,
+                        image_temp_file_access: allowed,
+                        image_shared_memory_access: allowed,
+                        ..options()
+                    },
+                    host.clone(),
+                )
                 .unwrap();
-            assert_eq!(
-                host.0.borrow().as_slice(),
-                b"\x1b_Gi=17;EINVAL: unsupported medium\x1b\\"
-            );
-            assert_eq!(std::fs::read(file.path()).unwrap(), [12, 34, 56]);
-            assert!(session.with_image(17, |_| ()).is_err());
+                session.set_image_decode_tracking(true);
+                let view = session.view().unwrap();
+                // ESC completes the APC, before the final backslash arrives.
+                let split = if fragmented { command.len() - 2 } else { 0 };
+                session.feed(&command.as_bytes()[..split]).unwrap();
+                session
+                    .feed_with_images(&command.as_bytes()[split..], &[])
+                    .unwrap();
+                let denied: &[u8] = if storage == 0 {
+                    b""
+                } else {
+                    b"\x1b_Gi=17;EINVAL: unsupported medium\x1b\\"
+                };
+                assert_eq!(host.0.borrow().as_slice(), denied);
+                assert_eq!(std::fs::read(file.path()).unwrap(), [12, 34, 56]);
 
-            host.0.borrow_mut().clear();
-            session.feed(command.as_bytes()).unwrap();
-            assert_eq!(host.0.borrow().as_slice(), b"\x1b_Gi=17;OK\x1b\\");
-            assert_eq!(file.path().exists(), medium == 'f');
-            assert!(session.with_image(17, |_| ()).is_err());
+                host.0.borrow_mut().clear();
+                session.feed(command.as_bytes()).unwrap();
+                let supported = allowed && storage != 0;
+                let expected: &[u8] = if supported {
+                    b"\x1b_Gi=17;OK\x1b\\"
+                } else {
+                    denied
+                };
+                assert_eq!(host.0.borrow().as_slice(), expected);
+                assert_eq!(file.path().exists(), !supported || medium == 'f');
+                if !supported || medium == 'f' {
+                    assert_eq!(std::fs::read(file.path()).unwrap(), [12, 34, 56]);
+                }
+                assert!(session.with_image(17, |_| ()).is_err());
+                assert!(view.with_image(17, |_| ()).is_err());
+                assert_eq!(session.image_decode_stats().unwrap().images, 0);
+                assert_eq!(session.memory_usage().unwrap().native_image_bytes(), 0);
+                let capabilities = session.graphics_capabilities().unwrap();
+                let granted = match medium {
+                    'f' => capabilities.file_access,
+                    't' => capabilities.temp_file_access,
+                    's' => capabilities.shared_memory_access,
+                    _ => unreachable!(),
+                };
+                assert_eq!(granted, supported);
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_graphics_discovery_uses_standard_queries_and_reply_policy() {
+    use crate::ReplyPolicy;
+
+    // This is the installed terminal-browser's probe, followed by primary DA.
+    const PROBE: &[u8] = b"\x1b_Gi=4207,a=q,t=d,f=24,s=1,v=1;AAAA\x1b\\\x1b[c";
+    for storage in [0, 4096] {
+        for policy in [
+            ReplyPolicy::Native,
+            ReplyPolicy::HostManaged,
+            ReplyPolicy::Disabled,
+        ] {
+            for mirrored in [false, true] {
+                let host = QueryHost::default();
+                let mut session = Session::attach(
+                    SessionOptions {
+                        image_storage_limit: storage,
+                        reply_policy: policy,
+                        ..SessionOptions::default()
+                    },
+                    host.clone(),
+                )
+                .unwrap();
+                let _view = mirrored.then(|| session.view().unwrap());
+                session.set_image_decode_tracking(true);
+                for chunk in PROBE.chunks(7) {
+                    session.feed(chunk).unwrap();
+                }
+                let replies = std::mem::take(&mut *host.0.borrow_mut());
+                let supported = session.graphics_capabilities().unwrap().direct;
+                assert_eq!(supported, storage != 0);
+                if policy == ReplyPolicy::Native {
+                    let da = if supported {
+                        replies.strip_prefix(b"\x1b_Gi=4207;OK\x1b\\").unwrap()
+                    } else {
+                        replies.as_slice()
+                    };
+                    assert!(da.starts_with(b"\x1b[?") && da.ends_with(b"c"));
+                    assert!(!da.contains(&b'G'));
+                } else {
+                    assert!(replies.is_empty());
+                }
+                assert!(session.with_image(4207, |_| ()).is_err());
+                assert_eq!(session.image_decode_stats().unwrap().images, 0);
+                assert_eq!(session.memory_usage().unwrap().native_image_bytes(), 0);
+            }
         }
     }
 }

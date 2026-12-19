@@ -39,7 +39,7 @@ pub(crate) async fn send(
     known: BTreeSet<Id>,
     delivery: &Delivery<'_>,
 ) -> Result<()> {
-    let bandwidth = delivery.bandwidth(&known);
+    let bandwidth = delivery.bandwidth();
     let (manifest, blobs) = tokio::task::spawn_blocking(move || -> Result<_> {
         let prepared = prepare_for(&batch, &known, bandwidth)?;
         let manifest = encode_manifest(&batch.records, &prepared);
@@ -47,11 +47,10 @@ pub(crate) async fn send(
             .into_iter()
             .map(|blob| {
                 let id = blob.description.id;
-                let bytes = match blob.bytes {
+                match blob.bytes {
                     Cow::Owned(bytes) => bytes::Bytes::from(bytes),
                     Cow::Borrowed(_) => bytes::Bytes::from_owner(batch.blobs[&id].clone()),
-                };
-                (id, bytes)
+                }
             })
             .collect::<Vec<_>>();
         Ok((manifest, blobs))
@@ -59,16 +58,10 @@ pub(crate) async fn send(
     .await
     .map_err(|error| invalid(&format!("image encoder stopped: {error}")))??;
     network::send_bytes(wire, &manifest).await?;
-    let measurement = delivery.start();
-    let mut sent = 0;
-    for (_, bytes) in &blobs {
-        sent += bytes.len();
+    for bytes in &blobs {
         for chunk in bytes.chunks(CHUNK) {
             network::send_bytes(wire, chunk).await?;
         }
-    }
-    if let Some((last, _)) = blobs.last() {
-        delivery.record(*last, sent, measurement);
     }
     Ok(())
 }

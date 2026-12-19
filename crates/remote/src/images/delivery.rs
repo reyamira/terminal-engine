@@ -1,14 +1,13 @@
 //! Per-connection compression decisions. No timers or additional wire messages.
 use std::{
     io::Write,
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use flate2::{Compression, Decompress, FlushDecompress, write::ZlibEncoder};
-use iroh::endpoint::{Connection, PathId};
+use iroh::endpoint::{Connection, PathStats};
 
-use super::{Id, Result, invalid};
+use super::{Result, invalid};
 
 // Bound the probe independently of image size. Spread it across the payload,
 // since image headers and the first rows rarely represent the whole frame.
@@ -17,88 +16,37 @@ const WINDOWS: usize = 4;
 
 pub(crate) struct Delivery<'a> {
     connection: &'a Connection,
-    previous: Mutex<Option<Transfer>>,
-}
-
-struct Transfer {
-    path: PathId,
-    last: Id,
-    elapsed: Duration,
-    bytes: usize,
-}
-
-pub(super) struct Measurement {
-    path: PathId,
-    started: Instant,
 }
 
 impl<'a> Delivery<'a> {
     pub(crate) fn new(connection: &'a Connection) -> Self {
-        Self {
-            connection,
-            previous: Mutex::new(None),
-        }
+        Self { connection }
     }
 
-    pub(super) fn bandwidth(&self, known: &std::collections::BTreeSet<Id>) -> Option<u64> {
+    pub(super) fn bandwidth(&self) -> Option<u64> {
         let paths = self.connection.paths();
         let path = paths.iter().find(|path| path.is_selected())?;
-        // Some controllers (notably CUBIC) do not report delivery rate.
-        // Fall back to active writes, not time until the next viewer request.
-        path.stats()
-            .bandwidth_estimate
-            .filter(|rate| *rate > 0)
-            .or_else(|| {
-                let previous = self.previous.lock().unwrap();
-                let transfer = previous.as_ref()?;
-                if transfer.path != path.id() || !known.contains(&transfer.last) {
-                    return None;
-                }
-                transfer_rate(transfer.bytes, transfer.elapsed)
-            })
-    }
-
-    pub(super) fn start(&self) -> Option<Measurement> {
-        let paths = self.connection.paths();
-        let path = paths.iter().find(|path| path.is_selected())?;
-        Some(Measurement {
-            path: path.id(),
-            started: Instant::now(),
-        })
-    }
-
-    pub(super) fn record(&self, last: Id, bytes: usize, measurement: Option<Measurement>) {
-        let Some(measurement) = measurement else {
-            return;
-        };
-        let elapsed = measurement.started.elapsed();
-        // Small writes mostly measure buffering and latency, not bulk transfer.
-        if bytes < SAMPLE {
-            return;
-        }
-        let paths = self.connection.paths();
-        let Some(path) = paths.iter().find(|path| path.is_selected()) else {
-            return;
-        };
-        let mut previous = self.previous.lock().unwrap();
-        if path.id() != measurement.path {
-            *previous = None;
-            return;
-        }
-        // Queueing makes this an optimistic rate, which avoids over-compressing.
-        // Freeze the interval here: later idle time must not lower the estimate.
-        *previous = Some(Transfer {
-            path: path.id(),
-            last,
-            bytes,
-            elapsed,
-        });
+        path_bandwidth(&path.stats())
     }
 }
 
-fn transfer_rate(bytes: usize, elapsed: Duration) -> Option<u64> {
-    let bits = bytes as u128 * 8 * 1_000_000_000;
-    u64::try_from(bits.checked_div(elapsed.as_nanos())?).ok()
+fn path_bandwidth(stats: &PathStats) -> Option<u64> {
+    // An initial RTT or controller rate is not measured path feedback yet.
+    if stats.frame_rx.acks == 0 && stats.frame_rx.path_acks == 0 {
+        return None;
+    }
+    // Controller estimates use QUIC delivery feedback, not local write speed.
+    // CUBIC does not report one. Its window/RTT is a conservative upper bound
+    // on sustained throughput: loss and protocol overhead can only reduce it.
+    // Neither source includes application idle time or buffered write time.
+    stats
+        .bandwidth_estimate
+        .filter(|rate| *rate > 0)
+        .or_else(|| {
+            let bits = stats.cwnd as u128 * 8 * 1_000_000_000;
+            let rate = bits.checked_div(stats.rtt.as_nanos())?;
+            u64::try_from(rate).ok().filter(|rate| *rate > 0)
+        })
 }
 
 fn worthwhile(saved: usize, cost: Duration, bits_per_second: u64) -> bool {
@@ -194,12 +142,54 @@ mod tests {
     }
 
     #[test]
-    fn transfer_rate_uses_active_write_duration() {
-        assert_eq!(
-            transfer_rate(1024 * 1024, Duration::from_millis(10)),
-            Some(838_860_800)
-        );
-        assert_eq!(transfer_rate(1024 * 1024, Duration::ZERO), None);
+    fn buffered_writes_cannot_hide_a_slow_quic_path() {
+        let mut stats = PathStats::default();
+        stats.cwnd = 64 * 1024;
+        stats.rtt = Duration::from_millis(100);
+        stats.frame_rx.acks = 1;
+        let rate = path_bandwidth(&stats).unwrap();
+        assert_eq!(rate, 5_242_880);
+        let cost = Duration::from_micros(100);
+        assert!(worthwhile(4096, cost, rate));
+        // A MiB accepted by a local buffer in 10 us is not path throughput.
+        let buffered_rate = 1024 * 1024 * 8 * 100_000;
+        assert!(!worthwhile(4096, cost, buffered_rate));
+        stats.bandwidth_estimate = Some(1_000_000);
+        assert_eq!(path_bandwidth(&stats), Some(1_000_000));
+    }
+
+    #[test]
+    fn idle_traffic_and_lifetime_totals_do_not_lower_the_rate() {
+        let mut stats = PathStats::default();
+        stats.cwnd = 64 * 1024;
+        stats.rtt = Duration::from_millis(10);
+        stats.frame_rx.acks = 1;
+        stats.udp_tx.bytes = 1024 * 1024;
+        assert_eq!(path_bandwidth(&stats), Some(52_428_800));
+        // Idle keepalives and acknowledgements change counters, not capacity.
+        stats.udp_tx.bytes += 1200;
+        stats.udp_rx.bytes += 1200;
+        stats.sent_packets += 10;
+        assert_eq!(path_bandwidth(&stats), Some(52_428_800));
+        stats.rtt = Duration::from_millis(100);
+        assert_eq!(path_bandwidth(&stats), Some(5_242_880));
+    }
+
+    #[test]
+    fn missing_transport_feedback_keeps_bandwidth_unknown() {
+        let mut stats = PathStats::default();
+        stats.cwnd = 64 * 1024;
+        stats.rtt = Duration::from_millis(10);
+        stats.bandwidth_estimate = Some(1_000_000);
+        assert_eq!(path_bandwidth(&stats), None);
+        stats.frame_rx.acks = 1;
+        assert_eq!(path_bandwidth(&stats), Some(1_000_000));
+        stats.bandwidth_estimate = Some(0);
+        stats.rtt = Duration::ZERO;
+        assert_eq!(path_bandwidth(&stats), None);
+        stats.rtt = Duration::from_millis(10);
+        stats.cwnd = 0;
+        assert_eq!(path_bandwidth(&stats), None);
     }
 
     #[test]

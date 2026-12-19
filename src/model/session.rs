@@ -1,4 +1,4 @@
-use super::Theme;
+use super::{DEFAULT_IMAGE_STORAGE_LIMIT, ImagePolicy, Theme};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -99,10 +99,6 @@ impl std::fmt::Display for SessionId {
     }
 }
 
-/// No configured Kitty image budget. Native storage uses the platform's
-/// largest `usize` limit and still allocates only as images arrive.
-pub const DEFAULT_IMAGE_STORAGE_LIMIT: u64 = u64::MAX;
-
 fn default_image_storage_limit() -> u64 {
     DEFAULT_IMAGE_STORAGE_LIMIT
 }
@@ -201,50 +197,6 @@ impl Default for TerminalPolicy {
             clipboard: ClipboardPolicy::default(),
             images: ImagePolicy::default(),
         }
-    }
-}
-
-/// Application grants for Kitty images. Host resources are denied by default.
-///
-/// Apply this builder with [`SessionOptions::with_image_policy`]. The session
-/// stores only the existing image options, not a second policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(default, deny_unknown_fields)]
-pub struct ImagePolicy {
-    pub storage_limit: Option<u64>,
-    pub file_access: bool,
-    pub temp_file_access: bool,
-    pub shared_memory_access: bool,
-}
-
-impl ImagePolicy {
-    /// Limit decoded image bytes per screen. Zero disables the protocol.
-    #[must_use]
-    pub fn with_storage_limit(mut self, bytes_per_screen: u64) -> Self {
-        self.storage_limit = Some(bytes_per_screen);
-        self
-    }
-
-    /// Permit image reads from host files under the engine's account.
-    #[must_use]
-    pub fn with_file_access(mut self, allowed: bool) -> Self {
-        self.file_access = allowed;
-        self
-    }
-
-    /// Permit image reads and deletion of validated temporary image files.
-    #[must_use]
-    pub fn with_temp_file_access(mut self, allowed: bool) -> Self {
-        self.temp_file_access = allowed;
-        self
-    }
-
-    /// Permit image reads and unlinking of named host shared-memory objects.
-    #[must_use]
-    pub fn with_shared_memory_access(mut self, allowed: bool) -> Self {
-        self.shared_memory_access = allowed;
-        self
     }
 }
 

@@ -215,6 +215,32 @@ It can still read granted host resources and consume temporary files or shared-m
 When storage is disabled, the engine sends no Kitty response.
 Automatic responses also require a live transport and `ReplyPolicy::Native`.
 
+Applications inside the terminal can discover graphics support with standard Kitty queries.
+They do not need terminal-name checks or engine-specific environment variables.
+Send this direct query, then primary device attributes (`CSI c`):
+
+```text
+ESC _ G i=4207,a=q,t=d,f=24,s=1,v=1;AAAA ESC \ ESC [ c
+```
+
+Here, `ESC` means byte `0x1b`; spaces between control-sequence parts are for readability only.
+`ESC _ G i=4207;OK ESC \` confirms direct image support.
+Use a distinct nonzero image ID to match each response.
+An error, a device-attributes reply without the matching success, or a bounded response deadline must not imply graphics support.
+
+Probe shared memory separately; direct support does not grant shared-memory access.
+Create a POSIX shared-memory object containing three RGB bytes.
+Send `a=q,t=s,f=24,s=1,v=1,S=3,i=<id>` with the base64-encoded object name as its payload.
+Keep the object available until the terminal handles the query.
+An `OK` response confirms access to that object under the current session policy.
+The terminal unlinks an opened object, including during a query.
+If the probe fails, use a supported direct transfer instead.
+Queries do not change grants, retain images, or count as image decodes.
+Recorded and mirrored output cannot use external queries to acquire host resources.
+
+Some producers probe direct graphics but select shared-memory transport only through their own options.
+The host can inspect `graphics_capabilities()` before offering that transport, but cannot make an unchanged producer probe it automatically.
+
 Recording playback and portable imports remove host-resource grants, even when supplied options enable them.
 Native snapshots do not preserve grants.
 An application that restores trusted native state must supply its own policy.

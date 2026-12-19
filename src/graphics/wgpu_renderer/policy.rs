@@ -5,6 +5,9 @@ use wgpu::{PresentMode, SurfaceCapabilities};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PresentationPolicy {
+    /// Follow display pacing, replacing stale queued frames where supported.
+    /// Unlike low latency, allow overlap between CPU and GPU work.
+    Auto,
     /// Queue frames in order, synchronized to the display.
     #[default]
     Synchronized,
@@ -21,7 +24,7 @@ impl PresentationPolicy {
         let modes = &capabilities.present_modes;
         match self {
             Self::Uncapped if modes.contains(&Immediate) => Immediate,
-            Self::Uncapped | Self::LowLatency if modes.contains(&Mailbox) => Mailbox,
+            Self::Auto | Self::Uncapped | Self::LowLatency if modes.contains(&Mailbox) => Mailbox,
             _ => Fifo,
         }
     }
@@ -30,7 +33,7 @@ impl PresentationPolicy {
     pub fn frame_latency(self) -> u32 {
         match self {
             Self::LowLatency => 1,
-            Self::Synchronized | Self::Uncapped => 2,
+            Self::Auto | Self::Synchronized | Self::Uncapped => 2,
         }
     }
 }
@@ -39,12 +42,13 @@ impl PresentationPolicy {
 mod tests {
     use super::*;
     use PresentMode::{Fifo, Immediate, Mailbox};
-    use PresentationPolicy::{LowLatency, Synchronized, Uncapped};
+    use PresentationPolicy::{Auto, LowLatency, Synchronized, Uncapped};
 
     #[test]
     fn only_uncapped_can_tear_and_missing_modes_fall_back() {
         let mut caps = SurfaceCapabilities::default();
         caps.present_modes = vec![Immediate, Mailbox, Fifo];
+        assert_eq!(Auto.select(&caps), Mailbox);
         assert_eq!(Synchronized.select(&caps), Fifo);
         assert_eq!(LowLatency.select(&caps), Mailbox);
         assert_eq!(Uncapped.select(&caps), Immediate);
@@ -52,6 +56,7 @@ mod tests {
         assert_eq!(Uncapped.select(&caps), Mailbox);
         caps.present_modes.remove(0);
         assert_eq!(Uncapped.select(&caps), Fifo);
+        assert_eq!(Auto.select(&caps), Fifo);
         assert_eq!(LowLatency.select(&caps), Fifo);
     }
 }
