@@ -65,6 +65,9 @@ def inventory(distribution=False):
     paths = set(ROOT.glob("LICENSE*"))
     for directory in ("crates", "resources/ghostty"):
         for path in (ROOT / directory).rglob("*"):
+            # npm prepack copies notices here. The SDK archive check verifies those copies.
+            if path.is_relative_to(ROOT / "crates/wasm/example/pkg"):
+                continue
             if {"dist", "target", "node_modules"}.intersection(path.relative_to(ROOT).parts):
                 continue
             if path.is_file() and (path.name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))
