@@ -233,7 +233,7 @@ fn animated_clipped_placements_match_full_redraw_after_lifecycle_changes() -> Re
     )?;
     transmit(
         &mut session,
-        "a=f,f=32,i=1,s=2,v=2,z=60000",
+        "a=f,f=32,i=1,s=2,v=2",
         &[0, 0, 255, 200].repeat(4),
     )?;
     // Scroll the first placement above the viewport, then crop another at its right edge.
@@ -253,12 +253,11 @@ fn animated_clipped_placements_match_full_redraw_after_lifecycle_changes() -> Re
     for transition in 0..7 {
         match transition {
             1 => {
-                session.feed(b"\x1b_Ga=a,i=1,r=1,z=25,q=2\x1b\\\x1b_Ga=a,i=1,s=3,q=2\x1b\\")?;
+                // Select the second frame without playback. All four render
+                // paths must see the same pixels, independent of GPU latency.
+                session.feed(b"\x1b_Ga=a,i=1,s=1,c=2,q=2\x1b\\")?;
                 retained.render(&mut session)?;
-                let deadline = session.next_deadline().expect("native animation deadline");
-                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
-                retained.render(&mut session)?;
-                session.feed(b"\x1b_Ga=a,i=1,s=1,q=2\x1b\\")?;
+                assert!(session.next_deadline().is_none());
                 assert_ne!(retained.images.textures[&1].generation, first);
                 assert_eq!(retained.images.textures[&1].texture, source_texture);
             }

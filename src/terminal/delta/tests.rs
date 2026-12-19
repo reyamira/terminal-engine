@@ -1,4 +1,5 @@
 mod delivery;
+mod generated;
 mod reconstruction;
 
 use super::*;
@@ -20,7 +21,10 @@ fn session(columns: u32, rows: u32) -> Session {
 // Deliberately reconstruct only from the wire representation. In particular,
 // native RowId values are never inspected or interpreted by this consumer.
 fn apply(previous: &mut Option<Value>, delta: FrameDelta<'_>) {
-    let delta = serde_json::to_value(delta).unwrap();
+    apply_wire(previous, serde_json::to_value(delta).unwrap());
+}
+
+fn apply_wire(previous: &mut Option<Value>, delta: Value) {
     let mut rows = BTreeMap::new();
     if !delta["base"].is_null() {
         let old = previous.as_ref().expect("increment without a baseline");

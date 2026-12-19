@@ -258,8 +258,7 @@ fn actual_animation_deadline_updates_native_generation_and_pixels() {
         .feed(
             b"\x1b_Ga=T,f=32,i=1,s=1,v=1,z=-1,q=2;/wAA/w==\x1b\\\
         \x1b_Ga=f,f=32,i=1,s=1,v=1,z=60,q=2;AAD//w==\x1b\\\
-        \x1b_Ga=a,i=1,r=1,z=25,q=2\x1b\\\
-        \x1b_Ga=a,i=1,s=3,q=2\x1b\\",
+        \x1b_Ga=a,i=1,r=1,z=25,q=2\x1b\\",
         )
         .unwrap();
     let mut view = session.view().unwrap();
@@ -269,6 +268,10 @@ fn actual_animation_deadline_updates_native_generation_and_pixels() {
         .unwrap();
     let generation = view.frame().unwrap().placements[0].generation;
     assert_eq!(pixel(&layers.under, 0, 0), [255, 0, 0, 255]);
+    // Start only after sampling the initial pixels. One pass (v=2) parks
+    // on blue even if the scheduler wakes us after the final frame's gap.
+    session.feed(b"\x1b_Ga=a,i=1,s=3,v=2,q=2\x1b\\").unwrap();
+    view.frame().unwrap();
     let deadline = view.next_deadline().expect("native animation deadline");
     std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
     assert!(
