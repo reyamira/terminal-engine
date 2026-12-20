@@ -33,8 +33,8 @@ pub struct PathStats {
     pub mtu: u16,
 }
 
-impl From<&iroh::endpoint::PathStats> for PathStats {
-    fn from(stats: &iroh::endpoint::PathStats) -> Self {
+impl PathStats {
+    pub(super) fn from_native(stats: &iroh::endpoint::PathStats) -> Self {
         Self {
             rtt_micros: micros(stats.rtt),
             sent_datagrams: stats.udp_tx.datagrams,
@@ -61,7 +61,7 @@ pub(super) fn path_snapshots(connection: &Connection) -> Vec<PathSnapshot> {
         .map(|path| PathSnapshot {
             route: route_kind(path.remote_addr()),
             selected: connection.close_reason().is_none() && path.is_selected(),
-            stats: PathStats::from(&path.stats()),
+            stats: PathStats::from_native(&path.stats()),
         })
         .collect()
 }
@@ -118,7 +118,7 @@ mod tests {
         native.sent_bytes = 800;
         native.lost_packets = 2;
         native.bandwidth_estimate = None;
-        let stats = PathStats::from(&native);
+        let stats = PathStats::from_native(&native);
         assert_eq!(stats.rtt_micros, u64::MAX);
         assert_eq!(stats.sent_udp_bytes, 900);
         assert_eq!(stats.sent_bytes, 800);

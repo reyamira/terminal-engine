@@ -58,6 +58,63 @@ struct Wire {
     bytes: u64,
 }
 
+impl Wire {
+    fn since(self, before: Self) -> Result<Self> {
+        Ok(Self {
+            packets: self
+                .packets
+                .checked_sub(before.packets)
+                .ok_or("wire packet counter decreased")?,
+            bytes: self
+                .bytes
+                .checked_sub(before.bytes)
+                .ok_or("wire byte counter decreased")?,
+        })
+    }
+}
+
+struct WireSnapshot {
+    sampled_at: Instant,
+    udp: Wire,
+    tcp: Wire,
+}
+
+impl WireSnapshot {
+    fn from_nft(value: &serde_json::Value, started: Instant, finished: Instant) -> Result<Self> {
+        Ok(Self {
+            // nft does not expose its capture time. Align both samples to command midpoints.
+            sampled_at: started + finished.duration_since(started) / 2,
+            udp: named_counter(value, "wire_udp")?,
+            tcp: named_counter(value, "wire_tcp")?,
+        })
+    }
+
+    fn since(self, before: Self) -> Result<IdleMeasurement> {
+        let elapsed = self
+            .sampled_at
+            .checked_duration_since(before.sampled_at)
+            .filter(|elapsed| !elapsed.is_zero())
+            .ok_or("idle counter snapshots have no positive interval")?;
+        Ok(IdleMeasurement {
+            elapsed,
+            udp: self.udp.since(before.udp)?,
+            tcp: self.tcp.since(before.tcp)?,
+        })
+    }
+}
+
+struct IdleMeasurement {
+    elapsed: Duration,
+    udp: Wire,
+    tcp: Wire,
+}
+
+impl IdleMeasurement {
+    fn bytes_per_second(&self) -> f64 {
+        (self.udp.bytes as f64 + self.tcp.bytes as f64) / self.elapsed.as_secs_f64()
+    }
+}
+
 fn named_counter(value: &serde_json::Value, name: &str) -> Result<Wire> {
     let counter = value["nftables"]
         .as_array()
@@ -141,13 +198,11 @@ impl Firewall {
         Ok(())
     }
 
-    fn wire(&self, protocol: &str) -> Result<Wire> {
-        let name = format!("wire_{protocol}");
-        let value = serde_json::from_str(&command(
-            "nft",
-            &["-j", "list", "counter", "inet", TABLE, &name],
-        )?)?;
-        named_counter(&value, &name)
+    fn wire(&self) -> Result<WireSnapshot> {
+        let started = Instant::now();
+        let output = command("nft", &["-j", "list", "table", "inet", TABLE])?;
+        let finished = Instant::now();
+        WireSnapshot::from_nft(&serde_json::from_str(&output)?, started, finished)
     }
 
     fn dropped_packets(&self) -> Result<u64> {
@@ -323,23 +378,18 @@ async fn case(
 }
 
 async fn idle(client: &Client, firewall: &Firewall, duration: Duration, label: &str) -> Result<()> {
-    let udp = firewall.wire("udp")?;
-    let tcp = firewall.wire("tcp")?;
-    let started = Instant::now();
-    // This timer defines the measurement window. No application requests run in it.
+    let before = firewall.wire()?;
+    // This timer defines the idle pause. No application requests run between the snapshots.
     tokio::time::sleep(duration).await;
-    let elapsed = started.elapsed();
-    let udp_after = firewall.wire("udp")?;
-    let tcp_after = firewall.wire("tcp")?;
+    let measurement = firewall.wire()?.since(before)?;
     println!(
         "phase={label} idle_elapsed_us={} idle_udp_packets={} idle_udp_ip_bytes={} idle_tcp_packets={} idle_tcp_ip_bytes={} idle_ip_bytes_per_s={:.2} accounting=namespace_output_including_probes_and_relay_tcp application_requests=0",
-        elapsed.as_micros(),
-        udp_after.packets - udp.packets,
-        udp_after.bytes - udp.bytes,
-        tcp_after.packets - tcp.packets,
-        tcp_after.bytes - tcp.bytes,
-        ((udp_after.bytes - udp.bytes) + (tcp_after.bytes - tcp.bytes)) as f64
-            / elapsed.as_secs_f64()
+        measurement.elapsed.as_micros(),
+        measurement.udp.packets,
+        measurement.udp.bytes,
+        measurement.tcp.packets,
+        measurement.tcp.bytes,
+        measurement.bytes_per_second()
     );
     if !client
         .paths()
@@ -686,26 +736,132 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wire_counter_selects_name_and_keeps_large_byte_values() {
-        let value = serde_json::json!({"nftables": [
+    fn idle_snapshots_align_both_protocols_and_include_command_time() {
+        let before = serde_json::json!({"nftables": [
             {"metainfo": {}},
             {"counter": {"name": "wire_tcp", "packets": 4, "bytes": 300}},
             {"counter": {"name": "wire_udp", "packets": 9, "bytes": 4294967400u64}}
         ]});
+        let after = serde_json::json!({"nftables": [
+            {"counter": {"name": "unrelated", "packets": 100, "bytes": 9999}},
+            {"counter": {"name": "wire_udp", "packets": 12, "bytes": 4294968000u64}},
+            {"counter": {"name": "wire_tcp", "packets": 6, "bytes": 700}}
+        ]});
+        let start = Instant::now();
+        let before =
+            WireSnapshot::from_nft(&before, start, start + Duration::from_millis(200)).unwrap();
+        // The pause is one second, but unequal command times make the sampled interval 1.4s.
+        let after = WireSnapshot::from_nft(
+            &after,
+            start + Duration::from_millis(1200),
+            start + Duration::from_millis(1800),
+        )
+        .unwrap();
+        let measurement = after.since(before).unwrap();
+        assert_eq!(measurement.elapsed, Duration::from_millis(1400));
         assert_eq!(
-            named_counter(&value, "wire_udp").unwrap(),
+            measurement.udp,
             Wire {
-                packets: 9,
-                bytes: 4294967400
+                packets: 3,
+                bytes: 600
             }
         );
-        assert!(named_counter(&value, "missing").is_err());
-        assert!(
-            named_counter(
-                &serde_json::json!({"nftables": [{"counter": {"name": "wire_udp", "bytes": 4}}]}),
-                "wire_udp"
-            )
-            .is_err()
+        assert_eq!(
+            measurement.tcp,
+            Wire {
+                packets: 2,
+                bytes: 400
+            }
         );
+        assert!((measurement.bytes_per_second() - 1000.0 / 1.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn idle_snapshot_requires_complete_unsigned_counters() {
+        let now = Instant::now();
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"nftables": [
+                {"counter": {"name": "wire_udp", "packets": 1, "bytes": 4}}
+            ]}),
+            serde_json::json!({"nftables": [
+                {"counter": {"name": "wire_udp", "packets": 1, "bytes": 4}},
+                {"counter": {"name": "wire_tcp", "bytes": 4}}
+            ]}),
+            serde_json::json!({"nftables": [
+                {"counter": {"name": "wire_udp", "packets": 1, "bytes": 4}},
+                {"counter": {"name": "wire_tcp", "packets": 1, "bytes": -1}}
+            ]}),
+        ] {
+            assert!(WireSnapshot::from_nft(&value, now, now).is_err());
+        }
+    }
+
+    #[test]
+    fn idle_measurement_rejects_nonpositive_time_and_counter_resets() {
+        let start = Instant::now();
+        let counts = Wire {
+            packets: 3,
+            bytes: 8,
+        };
+        let snapshot = |sampled_at, udp, tcp| WireSnapshot {
+            sampled_at,
+            udp,
+            tcp,
+        };
+        for sampled_at in [start, start - Duration::from_millis(1)] {
+            assert!(
+                snapshot(sampled_at, counts, counts)
+                    .since(snapshot(start, counts, counts))
+                    .is_err()
+            );
+        }
+        for reset in [
+            Wire {
+                packets: 2,
+                bytes: 8,
+            },
+            Wire {
+                packets: 3,
+                bytes: 7,
+            },
+        ] {
+            for (udp, tcp) in [(reset, counts), (counts, reset)] {
+                assert!(
+                    snapshot(start + Duration::from_secs(1), udp, tcp)
+                        .since(snapshot(start, counts, counts))
+                        .is_err()
+                );
+            }
+        }
+        let idle = snapshot(start + Duration::from_secs(1), counts, counts)
+            .since(snapshot(start, counts, counts))
+            .unwrap();
+        assert_eq!(idle.udp, Wire::default());
+        assert_eq!(idle.tcp, Wire::default());
+        assert_eq!(idle.bytes_per_second(), 0.0);
+    }
+
+    #[test]
+    fn idle_rate_does_not_overflow_combined_byte_counts() {
+        let start = Instant::now();
+        let measurement = WireSnapshot {
+            sampled_at: start + Duration::from_secs(2),
+            udp: Wire {
+                packets: 1,
+                bytes: u64::MAX,
+            },
+            tcp: Wire {
+                packets: 1,
+                bytes: u64::MAX,
+            },
+        }
+        .since(WireSnapshot {
+            sampled_at: start,
+            udp: Wire::default(),
+            tcp: Wire::default(),
+        })
+        .unwrap();
+        assert_eq!(measurement.bytes_per_second(), u64::MAX as f64);
     }
 }

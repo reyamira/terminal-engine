@@ -187,6 +187,67 @@ def stage(state, binary, config_path, probe_url, ca_file=None,
     return release
 
 
+def validate_tls(directory):
+    """Authenticate the staged TLS identity without opening a listener."""
+    record = read_json(directory / "deployment.json")
+    target = validate_url(record["probe_url"])
+    client_context = ssl.create_default_context(
+        cafile=str(directory / "ca.crt") if record["custom_ca"] else None)
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(
+        str(directory / "relay.crt"), str(directory / "relay.key"), password=lambda: "")
+    client_input, client_output = ssl.MemoryBIO(), ssl.MemoryBIO()
+    server_input, server_output = ssl.MemoryBIO(), ssl.MemoryBIO()
+    client = client_context.wrap_bio(
+        client_input, client_output, server_hostname=target.hostname)
+    server = server_context.wrap_bio(server_input, server_output, server_side=True)
+    completed = set()
+    while len(completed) != 2:
+        for endpoint in (client, server):
+            if endpoint not in completed:
+                try:
+                    endpoint.do_handshake()
+                    completed.add(endpoint)
+                except ssl.SSLWantReadError:
+                    pass
+        transferred = False
+        for output, incoming in ((client_output, server_input), (server_output, client_input)):
+            data = output.read()
+            if data:
+                incoming.write(data)
+                transferred = True
+        if not transferred and len(completed) != 2:
+            raise ValueError("Offline TLS validation could not complete")
+
+
+def renewal_release(state, binary, certificate, private_key):
+    if (state / "pending.json").exists():
+        raise ValueError("Unfinished deployment requires offline recovery before renewal")
+    old = current(state)
+    directory = release_path(state, old)
+    record = read_json(directory / "deployment.json")
+    target = stage(state, binary, directory / "relay.json", record["probe_url"],
+                   directory / "ca.crt" if record["custom_ca"] else None,
+                   certificate, private_key)
+    validate_tls(release_path(state, target))
+    return old, target
+
+
+def renew(state, binary, certificate, private_key, offline=False):
+    if not offline:
+        old, target = renewal_release(state, binary, certificate, private_key)
+        return control(state, {"op": "apply", "release": target, "expected": old})
+    # The supervisor holds this same lock throughout its lifetime. Do not infer
+    # that it stopped from a missing, stale, or temporarily unavailable socket.
+    with exclusive(state):
+        old, target = renewal_release(state, binary, certificate, private_key)
+        pending(state, old, target)
+        activate(state, target)
+        write_json(state / "previous.json", {"release": old})
+        clear_pending(state)
+        return {"release": target, "offline": True}
+
+
 def probe(directory, timeout=DEADLINE):
     record = read_json(directory / "deployment.json")
     target = validate_url(record["probe_url"])
@@ -489,6 +550,8 @@ def main():
         if name == "renew":
             command.add_argument("--certificate", required=True)
             command.add_argument("--private-key", required=True)
+            command.add_argument("--offline", action="store_true",
+                                 help="Replace TLS while stopped; validate without opening listeners")
         if name in ("bootstrap", "recover", "apply", "rollback"):
             command.add_argument("release", nargs="?" if name == "rollback" else None)
     commands.add_parser("fleet").add_argument("manifest")
@@ -520,13 +583,7 @@ def main():
                 clear_pending(state)
                 result = {"release": args.release, "offline": True}
         elif args.command == "renew":
-            old = current(state)
-            directory = release_path(state, old)
-            record = read_json(directory / "deployment.json")
-            target = stage(state, args.binary, directory / "relay.json", record["probe_url"],
-                           directory / "ca.crt" if record["custom_ca"] else None,
-                           args.certificate, args.private_key)
-            result = control(state, {"op": "apply", "release": target, "expected": old})
+            result = renew(state, args.binary, args.certificate, args.private_key, args.offline)
         else:
             target = args.release or read_json(state / "previous.json")["release"]
             result = control(state, {"op": args.command, "release": target,

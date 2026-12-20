@@ -129,7 +129,7 @@ impl Client {
                     } => TransportEvent::PathClosed {
                         generation,
                         route: route_kind(&remote_addr),
-                        stats: PathStats::from(last_stats.as_ref()),
+                        stats: PathStats::from_native(last_stats.as_ref()),
                     },
                     PathEvent::Selected { remote_addr, .. } => {
                         select_path(&mut selected, generation, route_kind(&remote_addr))

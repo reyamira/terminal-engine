@@ -146,6 +146,65 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(manage.current(self.state), target)
         self.assertFalse((self.state / "pending.json").exists())
 
+    def test_offline_renewal_validates_before_activation_and_keeps_policy(self):
+        old = self.release(["approved"])
+        directory = manage.release_path(self.state, old)
+        manage.write_json(directory / "deployment.json", {
+            "probe_url": "https://relay.test/healthz", "custom_ca": True,
+        })
+        (directory / "ca.crt").write_bytes(b"trust-snapshot")
+        target = self.release(["approved"])
+        manage.activate(self.state, old)
+        with patch.object(manage, "stage", return_value=target) as stage, \
+                patch.object(manage, "validate_tls", side_effect=ValueError("expired")), \
+                patch.object(manage, "control") as control:
+            with self.assertRaisesRegex(ValueError, "expired"):
+                manage.renew(self.state, "device", "new.crt", "new.key", offline=True)
+        self.assertEqual(manage.current(self.state), old)
+        self.assertFalse((self.state / "pending.json").exists())
+        control.assert_not_called()
+        stage.assert_called_once_with(
+            self.state, "device", directory / "relay.json", "https://relay.test/healthz",
+            directory / "ca.crt", "new.crt", "new.key")
+        with patch.object(manage, "stage", return_value=target), \
+                patch.object(manage, "validate_tls") as validate, \
+                patch.object(manage, "control") as control:
+            result = manage.renew(self.state, "device", "new.crt", "new.key", offline=True)
+        validate.assert_called_once_with(manage.release_path(self.state, target))
+        self.assertEqual(result, {"release": target, "offline": True})
+        self.assertEqual(manage.current(self.state), target)
+        self.assertEqual(manage.read_json(self.state / "previous.json"), {"release": old})
+        self.assertFalse((self.state / "pending.json").exists())
+        control.assert_not_called()
+
+    def test_offline_renewal_rejects_running_supervisor_and_pending_recovery(self):
+        old = self.release(["approved"])
+        manage.activate(self.state, old)
+        with manage.exclusive(self.state), patch.object(manage, "stage") as stage:
+            with self.assertRaisesRegex(ValueError, "in use"):
+                manage.renew(self.state, "device", "new.crt", "new.key", offline=True)
+        stage.assert_not_called()
+        manage.pending(self.state, old, old)
+        with patch.object(manage, "stage") as stage:
+            with self.assertRaisesRegex(ValueError, "recovery before renewal"):
+                manage.renew(self.state, "device", "new.crt", "new.key", offline=True)
+        stage.assert_not_called()
+        self.assertEqual(manage.current(self.state), old)
+        self.assertTrue((self.state / "pending.json").exists())
+
+    def test_online_renewal_uses_acknowledged_apply_without_offline_fallback(self):
+        old = self.release(["approved"])
+        target = self.release(["approved"])
+        manage.activate(self.state, old)
+        with patch.object(manage, "renewal_release", return_value=(old, target)), \
+                patch.object(manage, "control", side_effect=ConnectionRefusedError) as control:
+            with self.assertRaises(ConnectionRefusedError):
+                manage.renew(self.state, "device", "new.crt", "new.key")
+        control.assert_called_once_with(
+            self.state, {"op": "apply", "release": target, "expected": old})
+        self.assertEqual(manage.current(self.state), old)
+        self.assertFalse((self.state / "pending.json").exists())
+
     def test_fleet_revocation_quarantines_stale_nodes_without_rolling_back(self):
         entries = []
         old_ids = {}

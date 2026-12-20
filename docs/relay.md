@@ -169,8 +169,40 @@ Set `TERMINAL_ENGINE_DEVICE` if the binary has another installed path.
 For another ACME client, pass its PEM directory as the second hook argument.
 Run the hook only after the client has committed a matching certificate and key.
 Renewal keeps the current listeners, trust roots, and approved endpoint IDs.
-It snapshots both PEM files, then uses the normal acknowledged deployment and rollback path.
-A malformed, expired, untrusted, or unreachable replacement cannot report a successful renewal.
+It snapshots both PEM files and validates their TLS identity before activation.
+Validation checks the matching key, trust chain, certificate validity, and probe hostname without opening listeners.
+Online renewal then uses the normal acknowledged deployment and rollback path.
+A malformed, expired, untrusted, or unreachable replacement cannot report a successful online renewal.
+
+### Expired certificate at startup
+
+An expired active certificate can prevent the supervisor from completing its startup health probe.
+The online hook cannot reach the management socket in that state.
+It never switches to offline renewal automatically.
+
+Stop the instance through your normal service administration process.
+Then renew as the relay user:
+
+```sh
+python3 /opt/terminal-engine/scripts/relay/manage.py renew \
+  /var/lib/terminal-engine-relay/east --offline \
+  --certificate /srv/relay/east/fullchain.pem \
+  --private-key /srv/relay/east/privkey.pem
+```
+
+Alternatively, run the supplied hook with `RELAY_OFFLINE=1`.
+Its default remains online renewal.
+Offline renewal requires exclusive ownership of the state lock.
+It rejects a running supervisor and any pending recovery record.
+Complete interrupted recovery before attempting renewal.
+
+Offline renewal preserves the current listeners, approved endpoint IDs, probe URL, and trust roots.
+It validates the replacement through Python's OpenSSL-backed TLS implementation before changing the active release.
+Validation opens no network listeners and makes no network requests.
+The command records the previous release and reports `offline`, not live health.
+An interruption during activation retains the pending recovery record.
+
+Restart the instance, then run `health` to verify the live generation and HTTPS endpoint.
 
 ## Multiple relay coordination
 
@@ -265,5 +297,5 @@ cargo test -p terminal-engine-remote --features relay-server --lib \
   device::relay::tests::live_relay_reload_rotates_tls_revokes_admission_and_preserves_invalid_changes -- --exact
 ```
 
-The Python checks cover private snapshots, strict probes, rollback permissions, interrupted recovery, and fleet failure handling.
+The Python checks cover private snapshots, strict probes, offline renewal locks, rollback permissions, interrupted recovery, and fleet failure handling.
 The Rust check covers TLS rotation, rejected reloads, revoked admission, empty admission, and detached handshake teardown.
