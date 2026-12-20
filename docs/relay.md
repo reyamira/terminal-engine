@@ -4,17 +4,21 @@ The optional `relay-server` feature uses Iroh 1.7 and TLS-only relay admission.
 Relay admission does not grant terminal access.
 The existing [device relay commands](device.md#optional-private-infrastructure) remain available.
 
-`scripts/relay/manage.py` adds deployment control around those commands.
+`terminal-engine-device relay manage` runs deployment operations in Rust.
 It supports private configuration snapshots, external ACME renewal, health probes, rollback, and coordinated relay changes.
 It does not obtain certificates, change DNS, change firewall rules, or deploy to external hosts automatically.
 
 ## Requirements
 
-Use Linux, Python 3.10 or later, and a `terminal-engine-device` binary built with `relay-server`.
+Use Linux and a `terminal-engine-device` binary built with `relay-server`.
 The systemd template uses a dedicated `terminal-engine-relay` account.
 Install the binary at `/usr/local/bin/terminal-engine-device`.
-Install `scripts/relay/` at `/opt/terminal-engine/scripts/relay/`.
-Keep the installed scripts owned by an administrator.
+Keep the binary and service template owned by an administrator. No Python or shell hook is required.
+Use `terminal-engine-device relay manage --help` for the command list.
+
+If you used the earlier Python supervisor, stop it before replacing the service unit.
+Keep the existing state directory, release snapshots and recovery records.
+Restart with `relay manage serve` instead of bootstrapping again. Update any ACME deploy hook as described below.
 
 Use a separate state directory for each relay instance.
 The relay user must own that directory with mode `0700`.
@@ -52,7 +56,7 @@ For this example, use `/var/lib/terminal-engine-relay/east` as the state directo
 Stage the configuration as the relay user:
 
 ```sh
-python3 /opt/terminal-engine/scripts/relay/manage.py stage \
+terminal-engine-device relay manage stage \
   /var/lib/terminal-engine-relay/east /srv/relay/east/relay.json \
   --probe-url https://east.example.net:8443/healthz
 ```
@@ -70,28 +74,28 @@ It never disables certificate verification.
 Use the release ID to select the initial configuration:
 
 ```sh
-python3 /opt/terminal-engine/scripts/relay/manage.py bootstrap \
+terminal-engine-device relay manage bootstrap \
   /var/lib/terminal-engine-relay/east RELEASE_ID
 ```
 
-Install `scripts/relay/terminal-engine-relay@.service` in the systemd unit directory.
+Install `terminal-engine-relay@.service` from the tools archive or `scripts/relay/` in the systemd unit directory.
 Load the unit, then start `terminal-engine-relay@east.service` through your normal service administration process.
 For a foreground instance, run this command as the relay user:
 
 ```sh
-python3 /opt/terminal-engine/scripts/relay/manage.py serve \
+terminal-engine-device relay manage serve \
   /var/lib/terminal-engine-relay/east
 ```
 
-The supervisor owns the relay child and waits for its startup report.
-It verifies network health before accepting deployment requests.
-Only the supervisor may send reload or health signals to its child.
-Use the management commands instead of sending signals directly.
+The supervisor runs the relay in the same process.
+It verifies network health before accepting deployment requests and printing a JSON `ready` event.
+Use management commands for changes. Use `SIGINT` or `SIGTERM` for graceful shutdown.
+Only the separate `relay serve CONFIG` command supports signal-based reload and health reporting.
 
 ## Health probes
 
 ```sh
-python3 /opt/terminal-engine/scripts/relay/manage.py health \
+terminal-engine-device relay manage health \
   /var/lib/terminal-engine-relay/east
 ```
 
@@ -116,11 +120,11 @@ Stage each complete configuration before applying it.
 Then apply its release ID:
 
 ```sh
-python3 /opt/terminal-engine/scripts/relay/manage.py apply \
+terminal-engine-device relay manage apply \
   /var/lib/terminal-engine-relay/east NEW_RELEASE_ID
 ```
 
-The supervisor atomically changes the release pointer and sends `SIGHUP`.
+The supervisor atomically changes the release pointer and reloads the relay in process.
 It requires the next acknowledged generation and the matching HTTPS health probe.
 A successful command stores the previous release ID.
 Listener changes require a separate instance and an explicit traffic change.
@@ -133,7 +137,7 @@ If that deployment fails after it starts, the supervisor stops the relay and pre
 To restore the previous release, use:
 
 ```sh
-python3 /opt/terminal-engine/scripts/relay/manage.py rollback \
+terminal-engine-device relay manage rollback \
   /var/lib/terminal-engine-relay/east
 ```
 
@@ -156,17 +160,16 @@ The supplied hook does not install or configure an ACME client.
 For Certbot, configure this deploy hook for the certificate used by the instance:
 
 ```sh
-/opt/terminal-engine/scripts/relay/acme-renew.sh /var/lib/terminal-engine-relay/east
+/usr/local/bin/terminal-engine-device relay manage acme /var/lib/terminal-engine-relay/east
 ```
 
 Certbot supplies `RENEWED_LINEAGE`.
 The hook reads `fullchain.pem` and `privkey.pem` from that directory.
-When run as root, it copies the PEM files into a private temporary directory before granting the relay user access.
-It removes those temporary copies when the command ends.
-Set `RELAY_USER` if the service uses another account.
-Set `TERMINAL_ENGINE_DEVICE` if the binary has another installed path.
+When run as root, the command reads both PEM files, then drops supplementary groups and switches to the relay account.
+It does not write temporary key copies or open relay state as root.
+Set `RELAY_USER` if the service uses an account other than `terminal-engine-relay`.
 
-For another ACME client, pass its PEM directory as the second hook argument.
+For another ACME client, pass the PEM directory after the state directory.
 Run the hook only after the client has committed a matching certificate and key.
 Renewal keeps the current listeners, trust roots, and approved endpoint IDs.
 It snapshots both PEM files and validates their TLS identity before activation.
@@ -184,20 +187,20 @@ Stop the instance through your normal service administration process.
 Then renew as the relay user:
 
 ```sh
-python3 /opt/terminal-engine/scripts/relay/manage.py renew \
+terminal-engine-device relay manage renew \
   /var/lib/terminal-engine-relay/east --offline \
   --certificate /srv/relay/east/fullchain.pem \
   --private-key /srv/relay/east/privkey.pem
 ```
 
-Alternatively, run the supplied hook with `RELAY_OFFLINE=1`.
+Alternatively, use `terminal-engine-device relay manage acme STATE PEM_DIRECTORY --offline`.
 Its default remains online renewal.
 Offline renewal requires exclusive ownership of the state lock.
 It rejects a running supervisor and any pending recovery record.
 Complete interrupted recovery before attempting renewal.
 
 Offline renewal preserves the current listeners, approved endpoint IDs, probe URL, and trust roots.
-It validates the replacement through Python's OpenSSL-backed TLS implementation before changing the active release.
+It validates the replacement with rustls before changing the active release.
 Validation opens no network listeners and makes no network requests.
 The command records the previous release and reports `offline`, not live health.
 An interruption during activation retains the pending recovery record.
@@ -231,7 +234,7 @@ Replace the example IDs with actual staged release IDs.
 Run the coordinator as the account that owns these local instances:
 
 ```sh
-python3 scripts/relay/manage.py fleet /srv/relay/fleet.json
+terminal-engine-device relay manage fleet /srv/relay/fleet.json
 ```
 
 The coordinator checks every active instance and candidate before changing an instance.
@@ -258,7 +261,7 @@ After an interrupted change, startup refuses service until an operator completes
 Stop the service before running recovery:
 
 ```sh
-python3 /opt/terminal-engine/scripts/relay/manage.py recover \
+terminal-engine-device relay manage recover \
   /var/lib/terminal-engine-relay/east CANDIDATE_RELEASE_ID
 ```
 
@@ -291,11 +294,10 @@ See [device relay recovery](device.md#optional-private-infrastructure) for termi
 These checks use temporary files and test fixtures. They do not deploy an external relay.
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/relay -p 'test_*.py'
-bash -n scripts/relay/acme-renew.sh
+cargo test -p terminal-engine-remote --features relay-server --bin terminal-engine-device --test relay_management
 cargo test -p terminal-engine-remote --features relay-server --lib \
   device::relay::tests::live_relay_reload_rotates_tls_revokes_admission_and_preserves_invalid_changes -- --exact
 ```
 
-The Python checks cover private snapshots, strict probes, offline renewal locks, rollback permissions, interrupted recovery, and fleet failure handling.
-The Rust check covers TLS rotation, rejected reloads, revoked admission, empty admission, and detached handshake teardown.
+The device checks cover private snapshots, strict probes, offline renewal locks, rollback permissions, interrupted recovery and fleet changes.
+The library check covers TLS rotation, rejected reloads, revoked admission, empty admission and detached handshake teardown.

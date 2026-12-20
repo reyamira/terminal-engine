@@ -78,7 +78,7 @@ cp crates/operations/typescript/wire-codec.ts crates/operations/examples/integra
 "$ops" remote manifest --surface cli > "$bundle/clients/remote.json"
 cp LICENSE-* scripts/license-inventory.json resources/ghostty/NOTICE*.txt resources/ghostty/licenses/* "$bundle/licenses/"
 cp -R crates/native/libghostty-vt-sys/licenses "$bundle/licenses/native"
-cp docs/{client-interfaces,device,remote,supervisor}.md "$bundle/"
+cp docs/{client-interfaces,device,relay,remote,supervisor}.md scripts/relay/terminal-engine-relay@.service "$bundle/"
 (
   cd "$bundle"
   find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS

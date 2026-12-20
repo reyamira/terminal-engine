@@ -286,6 +286,10 @@ trusted LANs. Set `discovery.dns` to your DNS origin and `discovery.publisher`
 to your own pkarr URL for signed relay publication. No public lookup is required.
 Use `discover` to inspect addresses; `remember` saves a verified host.
 
+For managed deployments, use `terminal-engine-device relay manage --help`.
+See [private relay operations](relay.md) for staging, certificate renewal, health checks and rollback.
+The following commands run a relay directly, without deployment management.
+
 With `relay-server`, prepare a private TLS relay configuration in `relay.json`:
 
 ```json
