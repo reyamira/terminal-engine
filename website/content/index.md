@@ -5,26 +5,30 @@ Use it inside an application, without a window, or across authenticated remote c
 
 ## Start here
 
-[Run the Rust quickstart](/docs/quickstart) to feed terminal bytes and search the resulting screen without starting a process.
-You need no window or renderer.
+<Cards>
+  <Card title="Run the Rust quickstart" href="/docs/quickstart">
+    Feed terminal bytes and search the resulting screen without starting a process.
+    You need no window or renderer.
+  </Card>
+</Cards>
 
 A `Session` owns terminal state. A `View` provides an independent scroll position, search, and selection over that state.
 Your application owns windows, panes, clipboard policy, and shortcuts.
 
 ## Choose a task
 
-| Task | Guide |
-| --- | --- |
-| Embed a terminal or attach your own transport | [Embedding](/docs/embedding) |
-| Run bounded commands without a window | [Automation](/docs/automation) |
-| Try CLI, MCP, or remote host/client examples | [Operations](/docs/operations) |
-| Connect to remote or container terminals | [Remote terminals](/docs/remote) |
-| Keep shells outside your application | [Supervision](/docs/supervisor) |
-| Embed sessions in Python | [Python](/docs/python) |
-| Capture screenshots or render terminal views | [Rendering and accessibility](/docs/rendering) |
-| Record output or recover terminal state | [Recording and recovery](/docs/recording-recovery) |
-| Read terminal activity reports | [Terminal intelligence](/docs/intelligence) |
-| Coordinate commands across sessions | [Workflows](/docs/workflows) |
+<Cards>
+  <Card title="Embedding" href="/docs/embedding" description="Embed a terminal or attach your own transport." />
+  <Card title="Automation" href="/docs/automation" description="Run bounded commands without a window." />
+  <Card title="Operations" href="/docs/operations" description="Try CLI, MCP, or remote host/client examples." />
+  <Card title="Remote terminals" href="/docs/remote" description="Connect to remote or container terminals." />
+  <Card title="Supervision" href="/docs/supervisor" description="Keep shells outside your application." />
+  <Card title="Python" href="/docs/python" description="Embed sessions in Python." />
+  <Card title="Rendering and accessibility" href="/docs/rendering" description="Capture screenshots or render terminal views." />
+  <Card title="Recording and recovery" href="/docs/recording-recovery" description="Record output or recover terminal state." />
+  <Card title="Terminal intelligence" href="/docs/intelligence" description="Read terminal activity reports." />
+  <Card title="Workflows" href="/docs/workflows" description="Coordinate commands across sessions." />
+</Cards>
 
 ## Choose a session source
 
@@ -33,8 +37,10 @@ Your application owns windows, panes, clipboard policy, and shortcuts.
 - Use `Session::spawn` when the engine must own a local PTY and child process.
 - Use `terminal-engine-remote` when a host or supervisor owns the live session.
 
+<Callout title="Session ownership">
 Views share one terminal grid. Use separate sessions for shells with independent sizes.
 A remote connection does not keep a shell alive by itself; the host must retain the session.
+</Callout>
 
 ## Build and integrate
 
@@ -43,5 +49,8 @@ The [quickstart](/docs/quickstart) uses `session` with default features disabled
 See [development](/docs/development) for build requirements and [examples](/docs/examples) for runnable integrations.
 
 Before deploying, read [diagnostics](/docs/diagnostics) and the [compatibility contract](/docs/compatibility).
+
+<Callout type="warn" title="Treat terminal data as untrusted">
 Terminal contents, recordings, and error messages can contain secrets.
 Treat terminal reports and detected links as untrusted data, not authorization.
+</Callout>
