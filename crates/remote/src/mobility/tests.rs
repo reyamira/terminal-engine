@@ -181,7 +181,7 @@ async fn authenticated_reference_and_reconnect_never_restore_writer() -> Result<
             let mut writer = reference.attach(target).await?;
             writer.claim().await?;
             writer.reconnect().await?;
-            assert_eq!(writer.lease(), LeaseState::Uncertain);
+            assert_eq!(writer.lease(), LeaseState::Unclaimed);
             assert!(writer.send("never reclaim").await.is_err());
             writer.claim().await?;
             writer.resize(86, 27).await?;

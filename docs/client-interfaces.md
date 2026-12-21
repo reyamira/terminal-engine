@@ -286,6 +286,12 @@ Drawing resumes when `onDevice` finishes. Output, resizes and font changes in th
 If recovery fails, `onError` receives the error and the canvas stops updating. Input and readable text continue to work.
 Offer a control that calls `surface.recover()` to try again. The local example shows one.
 
+A successful first frame does not prove that the GPU will stay available. A browser can withdraw it at any time.
+Handle a `WebGpuUnavailableError` from `onError` as carefully as one from `createWebGpuSurface`.
+After repeated GPU crashes, Chrome refuses new devices for a while. In one test, a retry succeeded after two minutes without a reload.
+A mounted terminal cannot change its surface. To switch to the text surface, dispose the session and mount again.
+`session.dispose()` also disposes the backend, so keep any shell state that you need outside it.
+
 #### Read packed frames in another renderer
 
 `FrameReader` from `@reyamira/terminal-engine/packed` supplies only the rows that changed after your last successful draw.

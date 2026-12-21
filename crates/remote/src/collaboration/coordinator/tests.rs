@@ -340,7 +340,7 @@ async fn reconnect_resets_presence_and_cancellation_preserves_host_control() {
         );
         assert_eq!(
             coordinator.client_mut(reference).unwrap().lease(),
-            LeaseState::Uncertain
+            LeaseState::Unclaimed
         );
         contender.claim().await.unwrap();
         contender.close().await.unwrap();

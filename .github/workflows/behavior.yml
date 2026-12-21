@@ -57,7 +57,7 @@ jobs:
           program_timeline_captures document:: observation::recording::
       - name: Embedded sessions, delivery receipts, device leases and provider isolation
         run: |
-          cargo test --locked -p terminal-engine-remote --features device,delivery-store --lib -- host:: delivery:: device::broker:: device::registry:: target::device_tests:: server::
+          cargo test --locked -p terminal-engine-remote --features device,delivery-store --lib -- host:: delivery:: device::broker:: device::registry:: target:: server:: mobility:: collaboration::
           cargo test --locked -p terminal-engine-remote --features device,delivery-store --test providers --test reliability --test supervisor --test recovery
       - name: Local and remote language bindings
         run: cargo test --locked -p terminal-engine-bindings --features device --lib
