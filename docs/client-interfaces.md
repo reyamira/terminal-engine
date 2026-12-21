@@ -128,8 +128,7 @@ Call `free()` on disposal. This parser neither connects to a host nor authorizes
 
 ## Browser-local sessions
 
-Use `mountLocalTerminal` from `@reyamira/terminal-engine/local` in a build from this checkout.
-The published 1.3.0 package does not include this entry point.
+Use `mountLocalTerminal` from `@reyamira/terminal-engine/local` with browser SDK 1.3.1 or later.
 Use `mountTerminal` instead for an authenticated connection to a native PTY.
 
 Supply a `LiveTerminal`, a backend, and a viewport inside the terminal container.

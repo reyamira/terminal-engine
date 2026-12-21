@@ -28,8 +28,8 @@ SDK="$PWD/crates/node/dist"
 mkdir -p /tmp/terminal-engine-node-app
 cd /tmp/terminal-engine-node-app
 npm install --ignore-scripts --offline --omit=optional --no-audit --no-fund \
-  "$SDK/terminal-engine-node-1.3.0.tgz" \
-  "$SDK/terminal-engine-node-linux-x64-gnu-1.3.0.tgz"
+  "$SDK/terminal-engine-node-1.3.1.tgz" \
+  "$SDK/terminal-engine-node-linux-x64-gnu-1.3.1.tgz"
 ./node_modules/.bin/terminal-engine-node local
 ./node_modules/.bin/terminal-engine-node run /usr/bin/printf 'hello\n'
 ```
