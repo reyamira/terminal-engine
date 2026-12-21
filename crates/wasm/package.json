@@ -21,6 +21,18 @@
       "types": "./example/local.d.ts",
       "default": "./example/local.js"
     },
+    "./packed": {
+      "types": "./example/packed.d.ts",
+      "default": "./example/packed.js"
+    },
+    "./webgpu": {
+      "types": "./example/webgpu.d.ts",
+      "default": "./example/webgpu.js"
+    },
+    "./text": {
+      "types": "./example/text-surface.d.ts",
+      "default": "./example/text-surface.js"
+    },
     "./view.css": "./example/view.css",
     "./wasm": "./example/pkg/terminal_engine_wasm.js"
   },
@@ -29,6 +41,16 @@
     "example/client.d.ts",
     "example/local.js",
     "example/local.d.ts",
+    "example/packed.js",
+    "example/packed.d.ts",
+    "example/screen.js",
+    "example/text-mirror.js",
+    "example/text-surface.js",
+    "example/text-surface.d.ts",
+    "example/webgpu.js",
+    "example/webgpu.d.ts",
+    "example/webgpu-shaders.js",
+    "example/glyphs.js",
     "example/connection.js",
     "example/delta.js",
     "example/input.js",
@@ -45,6 +67,7 @@
   "scripts": {
     "build": "./build.sh",
     "prepack": "npm run build && python3 ../../scripts/package-browser.py notices",
-    "check": "node checks/replay.mjs && node checks/input.mjs && node checks/local.mjs && node checks/delta.mjs"
+    "check": "node checks/replay.mjs && node checks/input.mjs && node checks/local.mjs && node checks/delta.mjs && node checks/packed.mjs",
+    "check:webgpu": "node checks/webgpu.mjs"
   }
 }

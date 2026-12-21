@@ -24,7 +24,8 @@ export function createPasteControls(root) {
 
 // The caller owns encoding, input authority, UUIDs, and delivery receipts.
 export function bindInput({ input, terminal, send, signal, canWrite, pasteControls = {}, limits = {},
-  captureScroll = true, escapeFocus = false, preserveBrowserShortcuts = true }) {
+  captureScroll = true, escapeFocus = false, preserveBrowserShortcuts = true, hasSelection = () => false,
+  cellAt = () => null }) {
   const controller = new AbortController();
   const document = input.ownerDocument;
   const dialog = pasteControls.dialog ?? document.getElementById('paste');
@@ -88,7 +89,7 @@ export function bindInput({ input, terminal, send, signal, canWrite, pasteContro
     // Keep clipboard shortcuts and assistive navigation in the browser.
     if (event.metaKey || (event.ctrlKey && !event.altKey &&
       (event.key.toLowerCase() === 'v' || event.key === 'Insert'
-        || (event.key.toLowerCase() === 'c' && (event.shiftKey || selected()))
+        || (event.key.toLowerCase() === 'c' && (event.shiftKey || selected() || hasSelection()))
         || (preserveBrowserShortcuts && ['f', 'l', 'n', 'r', 't', 'w'].includes(event.key.toLowerCase()))))) return;
     if (event.shiftKey && ['Insert', 'Delete'].includes(event.key)) return;
     if (['Alt', 'AltGraph', 'Control', 'Meta', 'Shift', 'CapsLock', 'NumLock', 'ScrollLock'].includes(event.key)) return;
@@ -193,6 +194,9 @@ export function bindInput({ input, terminal, send, signal, canWrite, pasteContro
   }
 
   function position(event) {
+    // A canvas can extend past its last whole cell, so its owner maps pointers.
+    const cell = cellAt(event.clientX, event.clientY);
+    if (cell) return { column: cell.column, row: cell.row, column_fraction: 0, row_fraction: 0 };
     const grid = terminal.querySelector('[data-terminal-grid]');
     if (!grid) return null;
     const rect = grid.getBoundingClientRect();

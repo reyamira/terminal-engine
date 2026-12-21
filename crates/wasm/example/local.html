@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terminal Engine · Browser-local terminal</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #10151b; color: #e4edf6; }
+  body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto 1fr; }
+  header { display: flex; gap: 16px; align-items: center; padding: 8px 16px; }
+  h1 { font-size: 18px; margin: 0; }
+  #terminal { position: relative; min-height: 0; margin: 0 16px 16px; }
+  #viewport { position: absolute; inset: 0; overflow: hidden; }
+  canvas { display: block; }
+  .terminal-local-input { outline: 0; resize: none; font-family: monospace; }
+</style>
+<header>
+  <h1>Browser-local terminal</h1>
+  <label><input id="graphics" type="checkbox"> Application graphics</label>
+  <label><input id="effect" type="checkbox"> Scanline effect</label>
+  <output id="status">Loading WebAssembly…</output>
+</header>
+<div id="terminal"><div id="viewport"></div></div>
+<script type="module" src="./local-demo.js"></script>
+</html>

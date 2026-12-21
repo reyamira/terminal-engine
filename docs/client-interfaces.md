@@ -163,11 +163,117 @@ It permits tabs, carriage returns and line feeds. Use `onError` to display rejec
 Call `session.resize(columns, rows)` to update both sides.
 When unmounting, call `session.dispose()` before `terminal.free()`.
 
+### Draw with WebGPU
+
+Supply a `surface` instead of `onFrame` to let the SDK draw. One canvas then holds text, images and your own graphics.
+
+```js
+import { mountLocalTerminal } from '@reyamira/terminal-engine/local';
+import { createWebGpuSurface, WebGpuUnavailableError } from '@reyamira/terminal-engine/webgpu';
+import { createTextSurface } from '@reyamira/terminal-engine/text';
+import init, { LiveTerminal } from '@reyamira/terminal-engine/wasm';
+
+await init();
+const terminal = LiveTerminal.withOptions(80, 24, {
+  scrollbackLines: 5000,
+  imageBytes: 32 * 1024 * 1024,
+});
+const font = { family: '"JetBrains Mono", monospace', size: 16 };
+let surface;
+try {
+  canvas.dataset.terminalGrid = '';
+  surface = await createWebGpuSurface({ canvas, terminal, font });
+} catch (error) {
+  if (!(error instanceof WebGpuUnavailableError)) throw error;
+  canvas.remove();
+  surface = createTextSurface({ viewport, terminal, font });
+}
+const session = mountLocalTerminal(container, { viewport, terminal, surface, backend });
+```
+
+Put the canvas inside `viewport`, and give `viewport` a size. The container needs `position: relative`.
+The mount follows the size of the viewport and the display density. It resizes the terminal and calls `backend.resize`.
+When unmounting, call `session.dispose()`, `surface.dispose()` and `terminal.free()` in that order.
+
+The mount also supplies the browser behavior that a canvas lacks:
+
+- Drag, double-click and triple-click select cells, words and lines. Hold Alt to select a rectangle.
+- The browser's copy command copies the selection, including rows outside the viewport.
+- The wheel and Shift+PageUp scroll history. In a full-screen program, the wheel sends arrow keys.
+- Mouse reporting uses SGR coordinates. Hold Shift to select text while a program reports the mouse.
+- IME composition appears at the cursor. The backend receives only the committed text.
+- A visually hidden element contains the readable screen text. The SDK does not announce new output.
+
+Set `captureScroll: false` to keep wheel scrolling for the page.
+The text surface has no colors, cursor or images, but it accepts the same input.
+
+#### Add application graphics and effects
+
+`below` and `above` receive the frame's command encoder and texture view. Use `loadOp: 'load'` and pipelines that target `PAINT_FORMAT`.
+Cells with the default background are transparent to graphics drawn by `below`.
+`geometry` gives the grid origin and cell size in canvas pixels, so graphics can align with text.
+
+```js
+surface = await createWebGpuSurface({
+  canvas, terminal, device,
+  onDevice(device) { pipeline = createPipeline(device, PAINT_FORMAT); },
+  below({ encoder, view, geometry, time }) { drawScene(encoder, view, geometry, time); },
+  effects: [`fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(color.rgb * (0.9 + 0.1 * sin(effect.time_seconds)), color.a);
+  }`],
+});
+```
+
+Effects use the same WGSL contract as the [native renderer](rendering.md). Supply only trusted source, never terminal output.
+The surface draws when the terminal changes. For animation, call `surface.invalidate()` once for each animation frame.
+
+Pass `device` to share your application's `GPUDevice`. Without it, the surface requests and owns one.
+After device loss, an owned device recovers by itself. For a shared device, call `surface.recover(replacement)` from `onDeviceLost`.
+`onDevice` runs again after each recovery so that you can rebuild your pipelines.
+
+#### Read packed frames in another renderer
+
+`FrameReader` from `@reyamira/terminal-engine/packed` supplies only the rows that changed after your last successful draw.
+
+```js
+const reader = new FrameReader(terminal);
+reader.read(frame => {
+  if (frame.change === 'full') resetGrid(frame.columns, frame.rows);
+  frame.changedRows.forEach((row, index) => {
+    for (let column = 0; column < frame.columns; column++) {
+      const at = (index * frame.columns + column) * CELL_WORDS;
+      drawCell(row, column, cellText(frame, at), cellForeground(frame.cells, at));
+    }
+  });
+  moveCursor(frame.cursor);
+});
+```
+
+The arrays borrow WASM memory. Use them before the callback returns, and before you read image pixels.
+A change of `state` has no cells: only the cursor, modes or scroll position moved. A resize or an unknown revision gives a `full` frame.
+When `placements` is not null, it is the complete list of visible images.
+Cache textures by `imageId` and `generation`. Read pixels with `terminal.imagePixels(imageId)` only when the generation is new.
+Several readers can follow one terminal. `terminal.frame()` still returns complete JSON frames.
+
+#### Connect a browser shell
+
+`LocalBackend` does not depend on a particular shell. For an interpreter with an `execute(line)` function, start from
+`crates/wasm/example/command-backend.js`, which adds a minimal line editor. A runtime with its own terminal input needs only an adapter.
+Build the SDK, serve `crates/wasm` as described below, and open `/example/local.html` for a complete integration.
+Run `node crates/wasm/checks/webgpu.mjs` to test it in Chrome on your GPU. Add `--software` for a computer without one.
+
+#### Limits
+
+`scrollbackLines` accepts up to 100,000 lines. Ghostty removes history in pages, so slightly more can remain.
+`imageBytes` limits decoded images for each screen. Images arrive only as inline data, never from files or shared memory.
+Without `withOptions`, a terminal keeps no history and no images.
+The canvas draws a steady cursor and ignores blinking text. It does not draw ligatures.
+
 ## Browser replay
 
 The offline player renders portable recording JSON and asciicast v2.
 It does not start a PTY, restore native checkpoints, or connect to the interactive host.
-The Canvas example supports seeking and resize events, not images or scrollback.
+The Canvas replay example supports seeking and resize events, not images or scrollback.
 
 With the [native inputs](distribution.md#source-bundles-and-offline-consumers) available, run:
 

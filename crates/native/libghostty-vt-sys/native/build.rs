@@ -19,11 +19,16 @@ mod shell;
 mod staging;
 #[path = "build/terminal.rs"]
 mod terminal;
+#[path = "build/wasm.rs"]
+mod wasm;
 
 pub use pinned_source::{global_cache_dir, zig};
 
 pub fn stage_source(out: &Path, stage: &Path) {
     pinned_source::extract_source(out, stage);
+    if cfg!(feature = "kitty-graphics") && env::var("TARGET").unwrap().starts_with("wasm") {
+        wasm::enable_images(stage);
+    }
     if cfg!(feature = "osc-context") {
         shell::adapt(stage);
         terminal::enable_context(stage);
