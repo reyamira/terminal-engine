@@ -179,6 +179,7 @@ class WebGpuSurface {
   async setEffects(sources) {
     const request = ++this.#effectRequest;
     for (;;) {
+      const { device } = this;
       try {
         const installed = await this.#renderer.setEffects(sources);
         if (installed && !this.#disposed) this.onInvalidate?.();
@@ -186,7 +187,8 @@ class WebGpuSurface {
       } catch (error) {
         // A loss is reported in a later task. Compile again on the next device.
         await new Promise(resolve => setTimeout(resolve));
-        if (this.#ready || this.#disposed) throw error;
+        // Recovery can also have finished by now, so compare devices, not only state.
+        if (this.#disposed || (this.#ready && device === this.device)) throw error;
         await this.recover();
         if (request !== this.#effectRequest || this.#disposed) return false;
       }

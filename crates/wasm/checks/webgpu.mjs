@@ -319,9 +319,26 @@ async function checkSurface() {
   draw(6);
   assert(all(cell(0, 0), [7, 8, 9]) && share(cell(1, 0, 2), inked) > 0.1 && all(cell(0, 1), veil([255, 0, 0]), 3), 'recovery redraws text, fonts, graphics and effects');
   assert(errors.length === 0, `no surface errors: ${errors}`);
+  // The other order: recovery finishes before the rejected compilation resumes.
+  const nativeTimeout = globalThis.setTimeout;
+  let held = 0;
+  const replaced = new Promise(resolve => { surface.onInvalidate = () => { if (surface.ready) resolve(); }; });
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay !== undefined) return nativeTimeout(callback, delay, ...args);
+    held++;
+    replaced.then(() => nativeTimeout(callback, 0));
+  };
+  const late = surface.setEffects([invert]).then(value => ({ value }), error => ({ error }));
+  surface.device.destroy();
+  const outcome = await late;
+  globalThis.setTimeout = nativeTimeout;
+  assert(held === 1, `the compilation was rejected by the loss: ${held}`);
+  assert(outcome.value === true, `an effect survives a recovery that finishes first: ${outcome.error}`);
+  draw(7);
+  assert(all(cell(0, 0), [248, 247, 246]), `the late effect is installed: ${cell(0, 0)[0]}`);
   const finalDevice = surface.device;
   surface.dispose();
-  assert((await finalDevice.lost).reason === 'destroyed' && lost.length === 1, 'dispose releases the device without recovery');
+  assert((await finalDevice.lost).reason === 'destroyed' && lost.length === 2, 'dispose releases the device without recovery');
   terminal.free();
   assert(gpuErrors.length === 0, `GPU validation: ${gpuErrors.join('\n')}`);
   GPUQueue.prototype.submit = submit;
