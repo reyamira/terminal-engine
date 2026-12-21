@@ -2,11 +2,8 @@ use super::driver::{check_updates, run_driver};
 use super::subscription::EvaluationKey;
 use super::{Cancel, Condition, ConditionPoll, Error, Observation, Poll, RevisionGuard, Wait};
 use crate::{InputReceipt, KeyInput, MouseInput, Scheduler, SessionId, SessionUpdate};
-use std::{
-    collections::VecDeque,
-    num::NonZeroUsize,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
+use web_time::Instant;
 
 /// Maximum work in one sequence poll. Raw input can span multiple polls.
 /// Encoded keyboard and mouse actions are atomic and must fit `bytes`.

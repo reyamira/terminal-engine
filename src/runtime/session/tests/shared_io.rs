@@ -4,8 +4,9 @@ use std::{
     num::NonZeroUsize,
     process::Command,
     sync::{Arc, mpsc},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 struct HeldInput {
     started: mpsc::Sender<()>,

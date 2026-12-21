@@ -2,7 +2,8 @@
 
 use super::{Source, SourceIdentity};
 use crate::Result;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Latest synchronized-output state observed by a portable renderer.
 #[derive(Clone, Copy, Debug, Default)]

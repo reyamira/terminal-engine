@@ -14,10 +14,8 @@ pub use limits::{WorkflowEffectiveConfig, WorkflowLimits};
 use super::{Cancel, Condition, RevisionGuard};
 use crate::{InputReceipt, Scheduler, SessionId, SessionUpdate};
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt,
-    time::{Duration, Instant},
-};
+use std::{fmt, time::Duration};
+use web_time::Instant;
 
 /// Default host ceiling. Trusted hosts can override it with [`WorkflowLimits`].
 pub const MAX_STEPS: usize = 1024;

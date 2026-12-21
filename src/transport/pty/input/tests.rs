@@ -326,7 +326,7 @@ fn segmented_reader_rollback_and_receipts_preserve_prior_submissions() {
 #[test]
 #[ignore = "timing case: cargo test --lib pty::input::tests::small_append_with_backlog -- --ignored --nocapture"]
 fn small_append_with_backlog() {
-    use std::time::Instant;
+    use web_time::Instant;
     const APPEND_BYTES: usize = 64;
     const BATCHES: usize = 64;
     for backlog in [spool::SEGMENT_BYTES, spool::SEGMENT_BYTES * 8] {

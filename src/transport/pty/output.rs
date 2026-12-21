@@ -8,8 +8,9 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 // A working buffer size, not an output or queue limit.
 const CHUNK_BYTES: usize = 64 * 1024;

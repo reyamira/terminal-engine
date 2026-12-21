@@ -1,0 +1,25 @@
+[package]
+name = "terminal-engine-rust-webgpu"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+terminal-engine = { path = "../..", default-features = false, features = ["render-gpu", "png"] }
+# The engine creates session IDs with UUID v4, which needs an entropy source on wasm.
+uuid = { version = "1", features = ["js"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
+
+[profile.release]
+lto = true
+opt-level = "s"
+codegen-units = 1
+strip = "debuginfo"

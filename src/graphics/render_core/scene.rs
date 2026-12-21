@@ -121,7 +121,7 @@ impl Scene {
         Ok(false)
     }
 
-    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+    pub fn next_deadline(&self) -> Option<web_time::Instant> {
         self.sync
             .next_deadline()
             .or_else(|| self.cursor_policy.next_deadline())
@@ -192,7 +192,7 @@ impl Scene {
             &frame.cursor,
             self.ime.active(),
             activity,
-            std::time::Instant::now(),
+            web_time::Instant::now(),
             self.options.show_cursor
                 && frame.cursor.row < frame.rows
                 && frame.cursor.column < frame.columns,

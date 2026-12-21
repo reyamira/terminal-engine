@@ -1,8 +1,9 @@
 use crate::{ProcessTermination, Session};
 use std::{
     sync::{Arc, mpsc},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 pub(super) fn interaction_argv() -> Vec<String> {
     [

@@ -2,7 +2,7 @@ use super::Session;
 use crate::{Error, ErrorKind, ProcessTermination, Result};
 use std::time::Duration;
 #[cfg(feature = "pty")]
-use std::time::Instant;
+use web_time::Instant;
 
 /// Signal whole process groups by default, never a reused numeric process ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

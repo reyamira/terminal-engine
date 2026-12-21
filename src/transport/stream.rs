@@ -6,8 +6,8 @@ use std::{
     fs::File,
     io::{self, Read, Seek},
     rc::{Rc, Weak},
-    time::Instant,
 };
+use web_time::Instant;
 
 #[cfg(feature = "recording")]
 mod writer;

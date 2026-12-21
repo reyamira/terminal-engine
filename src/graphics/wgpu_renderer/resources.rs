@@ -237,6 +237,16 @@ impl GpuResources {
         super::GpuRenderer::new(self, options)
     }
 
+    /// Use in-memory font files, for hosts without a file system. These replace
+    /// `font_files`; combine them with `load_system_fonts: false` in a browser.
+    pub fn renderer_with_fonts(
+        &self,
+        options: super::RenderOptions,
+        fonts: Vec<Arc<Vec<u8>>>,
+    ) -> Result<super::GpuRenderer> {
+        super::GpuRenderer::new_with_fonts(self, options, Some(fonts))
+    }
+
     /// The first reported device loss, shared by all renderers in this pool.
     /// Without callback installation or forwarding, loss cannot be observed here.
     pub fn device_loss(&self) -> Option<crate::Error> {

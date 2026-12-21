@@ -12,7 +12,7 @@ use libghostty_vt::offscreen::{
 };
 use std::io;
 #[cfg(feature = "native-offscreen")]
-use std::time::Instant;
+use web_time::Instant;
 
 impl Session {
     pub fn cursor_defaults(&self) -> CursorDefaults {

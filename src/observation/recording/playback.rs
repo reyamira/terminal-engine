@@ -1,9 +1,7 @@
 use super::{Recording, apply_event};
 use crate::{Result, Session, SessionOptions};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
+use web_time::Instant;
 
 /// Process-free playback. Input events are metadata and never reach a transport.
 /// The host schedules `tick` with `next_deadline`; playback creates no timer thread.

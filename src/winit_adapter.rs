@@ -15,7 +15,8 @@ pub use keyboard::physical_key;
 
 use crate::interaction::{InteractionEvent, MouseButton, PointerAction, ScrollAxesEvent};
 use crate::{KeyAction, KeyInput};
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
+use web_time::Instant;
 use winit::{
     event::{ElementState, Ime, KeyEvent, Modifiers, MouseScrollDelta, WindowEvent},
     event_loop::{ControlFlow, EventLoopProxy},

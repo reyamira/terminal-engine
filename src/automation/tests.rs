@@ -1093,10 +1093,8 @@ fn repeated_reports_prove_current_state_freshness_after_input() {
 
 #[cfg(all(feature = "pty", unix))]
 pub(super) fn queued_report_session() -> (Scheduler, SessionId) {
-    use std::{
-        sync::{Arc, mpsc},
-        time::Instant,
-    };
+    use std::sync::{Arc, mpsc};
+    use web_time::Instant;
     let mut command = std::process::Command::new("/bin/sh");
     command.args([
         "-c",

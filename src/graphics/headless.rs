@@ -115,7 +115,7 @@ pub struct Target {
 
 impl Target {
     /// Earliest host wake-up for cursor blinking or synchronized output release.
-    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+    pub fn next_deadline(&self) -> Option<web_time::Instant> {
         self.scene.next_deadline()
     }
 

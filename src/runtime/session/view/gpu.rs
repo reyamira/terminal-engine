@@ -3,7 +3,7 @@ use crate::Result;
 use libghostty_vt::offscreen::{
     GpuAppearance, GpuFontOptions, GpuFrame, GpuMetrics, GpuPixels, GpuRenderer,
 };
-use std::time::Instant;
+use web_time::Instant;
 
 impl View {
     /// Render this observer's viewport, selection, and search without owner input.

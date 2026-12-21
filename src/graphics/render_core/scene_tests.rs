@@ -373,7 +373,7 @@ fn retained_cursor_focus_and_visibility_are_local_to_each_view() {
     let mut second = scene(RenderOptions::default());
     first.update(Source::View(&mut first_view)).unwrap();
     second.update(Source::View(&mut second_view)).unwrap();
-    let now = std::time::Instant::now();
+    let now = web_time::Instant::now();
     first.cursor_policy.set_focused(false, now);
     first.update(Source::View(&mut first_view)).unwrap();
     assert_eq!(first.dirty, vec![0]);

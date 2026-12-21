@@ -1,10 +1,8 @@
 use super::{Data, Event, Sink};
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use serde::{Serialize, Serializer, ser::SerializeMap};
-use std::{
-    io::{self, Write},
-    time::Instant,
-};
+use std::io::{self, Write};
+use web_time::Instant;
 
 /// Incremental engine event recording, not asciicast or a native snapshot.
 /// Each JSON line has a version, sequence, signed read/dispatch offset in

@@ -1,6 +1,7 @@
 use super::Scheduler;
 use crate::{Error, Result, SessionId, ShutdownOptions, ShutdownOutcome, ShutdownSignalMode};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// A fixed set of shutdown requests. Sessions remain owned and serviced by the scheduler.
 /// Dropping this handle does not cancel shutdown or discard output.

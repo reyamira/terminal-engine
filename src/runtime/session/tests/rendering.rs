@@ -263,8 +263,9 @@ fn owned_resize_answers_queued_queries_at_the_old_geometry() {
     use std::{
         process::Command,
         sync::{Arc, mpsc},
-        time::{Duration, Instant},
+        time::Duration,
     };
+    use web_time::Instant;
 
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(

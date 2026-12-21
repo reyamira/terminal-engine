@@ -45,8 +45,8 @@ use std::{
     cell::RefCell,
     io::{self, Write},
     rc::Rc,
-    time::Instant,
 };
+use web_time::Instant;
 
 pub(crate) fn temporary_file() -> io::Result<std::fs::File> {
     #[cfg(unix)]

@@ -82,6 +82,7 @@ impl GpuRenderer {
         &mut self,
         source: Source<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        mut compose: Option<&mut super::Compose<'_>>,
     ) -> Result<()> {
         let mut source = source;
         if !self.scene.sync.same_source(&source) {
@@ -153,6 +154,7 @@ impl GpuRenderer {
             .update(&shared.queue, Resolution { width, height });
         if self.clear_target
             || self.effects.active()
+            || compose.is_some()
             || (!self.scene.dirty.is_empty()
                 && self.scene.options.appearance.background_alpha() != 255)
         {
@@ -286,6 +288,9 @@ impl GpuRenderer {
         if full {
             self.clear(encoder, self.scene.background);
         }
+        if let Some(compose) = &mut compose {
+            compose(super::CompositionStage::Below, &self.paint_texture, encoder);
+        }
         self.encode_background(encoder)?;
         // Only split the ordinary text pass when an image interrupts paint order.
         let mut start = 0;
@@ -322,6 +327,9 @@ impl GpuRenderer {
             pass.draw(underline_end..decoration_end, 0..1);
         }
         self.encode_native_images(encoder, images::Layer::AboveText)?;
+        if let Some(compose) = &mut compose {
+            compose(super::CompositionStage::Above, &self.paint_texture, encoder);
+        }
         self.resolve_paint(encoder);
         self.encode_effects(encoder)?;
         self.presentation_damage.record(

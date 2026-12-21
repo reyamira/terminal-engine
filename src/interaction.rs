@@ -12,7 +12,7 @@
 //! let mut view = session.view()?;
 //! let mut controller = InteractionController::for_view(&view);
 //! let effect = controller.handle(InteractionTarget::View(&mut view),
-//!     InteractionEvent::Search("beta".into()), std::time::Instant::now())?;
+//!     InteractionEvent::Search("beta".into()), web_time::Instant::now())?;
 //! assert!(matches!(effect, InteractionEffect::SearchChanged(result) if result.total_matches == 1));
 //! assert!(controller.next_deadline().is_none());
 //! # Ok::<(), terminal_engine::Error>(())
@@ -29,8 +29,9 @@ use crate::{Error, GestureInput, Result, Session, SessionId, View};
 use crate::{KeyAction, KeyInput, PhysicalKey};
 pub use events::*;
 pub use remote::{RemoteInteractionIntent, RemoteInteractionResult, RemoteInteractionState};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 pub use target::InteractionTarget;
+use web_time::Instant;
 
 #[derive(Clone, Copy)]
 enum Capture {

@@ -4,8 +4,8 @@ use std::{
     cell::Cell,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
 };
+use web_time::Instant;
 
 mod presentation;
 

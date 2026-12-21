@@ -14,8 +14,9 @@ use std::{
     process::{Child, Command},
     sync::{Arc, atomic::Ordering, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 

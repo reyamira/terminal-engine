@@ -5,7 +5,7 @@ use crate::{
     TerminalIntelligence,
 };
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use web_time::Instant;
 
 /// Exact native terminal modes. These are not screen-content classifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

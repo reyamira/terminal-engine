@@ -2,9 +2,9 @@
 use super::Pty;
 use crate::ShutdownSignalMode;
 use nix::sys::signal::Signal;
-use std::time::Instant;
 #[cfg(target_os = "linux")]
 use std::{os::fd::OwnedFd, sync::Arc};
+use web_time::Instant;
 
 pub(crate) struct Shutdown {
     deadline: Instant,

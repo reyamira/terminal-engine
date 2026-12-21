@@ -7,7 +7,8 @@ use crate::{
     InputDelivery, InputDeliveryState, InputReceipt, OutputBarrier, Scheduler, SessionId,
     SessionUpdate,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Native hold metadata, independent of renderer presentation policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

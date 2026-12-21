@@ -1,5 +1,6 @@
 use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Match an occurrence that is not wholly retained from the pre-input viewport.
 /// State cannot distinguish identical redraws from unchanged text. Diff work has

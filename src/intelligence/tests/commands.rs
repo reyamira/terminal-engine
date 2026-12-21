@@ -1,5 +1,6 @@
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 #[test]
 fn command_timing_uses_explicit_markers_and_preserves_repeated_ends() {

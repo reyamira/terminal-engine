@@ -104,8 +104,9 @@ fn input_receipt_and_captured_output_have_distinct_delivery_boundaries() {
     use std::{
         process::Command,
         sync::{Arc, mpsc},
-        time::{Duration, Instant},
+        time::Duration,
     };
+    use web_time::Instant;
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "read -r line; printf done"]);
     let mut session = Session::spawn_command(SessionOptions::default(), command).unwrap();

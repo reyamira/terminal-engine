@@ -1,12 +1,8 @@
 //! Private extension to the bundled VT library. The owner writes up to one
 //! APC boundary; replicas consume that same slice before the next write.
 use super::{Boundary, Result, Terminal, WriteStop, ffi};
-use std::{
-    collections::HashSet,
-    ffi::c_void,
-    ptr,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, ffi::c_void, ptr, time::Duration};
+use web_time::Instant;
 
 #[repr(C)]
 struct Exchange {

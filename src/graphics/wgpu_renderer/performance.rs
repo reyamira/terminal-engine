@@ -1,10 +1,7 @@
 //! Opt-in CPU measurements. No device queries, GPU waits, or clocks when disabled.
 use super::GpuRenderer;
-use std::{
-    cell::Cell,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, rc::Rc, time::Duration};
+use web_time::Instant;
 
 /// Cumulative CPU work and encoded-work counters for one renderer.
 ///

@@ -11,6 +11,8 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::{Pid, getsid, tcgetpgrp},
 };
+#[cfg(feature = "shared-io")]
+use std::os::fd::BorrowedFd;
 use std::{
     fs::File,
     io,
@@ -21,8 +23,7 @@ use std::{
         atomic::{AtomicI32, Ordering},
     },
 };
-#[cfg(feature = "shared-io")]
-use std::{os::fd::BorrowedFd, time::Instant};
+use web_time::Instant;
 
 pub(super) fn foreground_group(master: &File, pid: u32) -> Option<Pid> {
     let group = tcgetpgrp(master).ok()?;

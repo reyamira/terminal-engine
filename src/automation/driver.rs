@@ -1,6 +1,7 @@
 use super::{Cancel, Error, Observation, Poll};
 use crate::{Scheduler, SessionId, SessionUpdate};
-use std::{sync::atomic::Ordering, time::Instant};
+use std::sync::atomic::Ordering;
+use web_time::Instant;
 
 impl Cancel {
     /// Publish cancellation before waking the owner, including a cancellation

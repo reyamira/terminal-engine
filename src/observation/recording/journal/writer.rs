@@ -10,8 +10,9 @@ use std::{
     io::{self, Write},
     path::Path,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 /// Incremental stream sink with bounded scratch memory and no retained timeline.
 /// A write failure permanently poisons this writer; recover its complete prefix.

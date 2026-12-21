@@ -4,7 +4,8 @@ use super::{
     RetentionStatus, Size,
 };
 use crate::{PtySize, Result};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Session hooks call this only after the corresponding operation succeeds.
 /// Terminal replies must never pass through `input`.

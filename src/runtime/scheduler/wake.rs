@@ -5,8 +5,9 @@ use super::{SessionId, SessionWake};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::{
     sync::{atomic::Ordering, mpsc::RecvTimeoutError},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 impl SchedulerWake {
     /// Whether both handles notify the same scheduler owner.

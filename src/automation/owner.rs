@@ -13,8 +13,9 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle, ThreadId},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 /// Host state constructed and destroyed on the scheduler thread; it need not be `Send`.
 pub trait Handler: 'static {

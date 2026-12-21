@@ -45,6 +45,15 @@ use resources::{FORMAT, TextGroup, Vertex, texture};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use targets::TARGET_USAGE;
 
+/// Where application graphics enter a composed frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositionStage {
+    Below,
+    Above,
+}
+
+pub type Compose<'a> = dyn FnMut(CompositionStage, &wgpu::Texture, &mut wgpu::CommandEncoder) + 'a;
+
 fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
 }
@@ -72,6 +81,7 @@ pub(crate) fn gpu_error(error: impl std::error::Error + Send + Sync + 'static) -
             };
             break;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(error) = source.downcast_ref::<wgpu::hal::DeviceError>() {
             kind = match error {
                 wgpu::hal::DeviceError::Lost => ErrorKind::DeviceLost,
@@ -249,7 +259,7 @@ impl GpuRenderer {
     }
 
     /// Earliest host wake-up for a blinking cursor or synchronized output release.
-    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+    pub fn next_deadline(&self) -> Option<web_time::Instant> {
         self.scene.next_deadline()
     }
 
@@ -290,8 +300,36 @@ impl GpuRenderer {
         if let Some(error) = self.device_loss() {
             return Err(error);
         }
+        self.encode_with(source.into(), encoder, None)
+    }
+
+    /// Encode an update with application graphics between the terminal's layers.
+    ///
+    /// `compose` runs after the background clear and again after the last terminal
+    /// layer, before postprocessing. It draws into the given texture through an
+    /// `Rgba8UnormSrgb` view with `LoadOp::Load`; contents are linear-premultiplied.
+    /// It may submit the encoder and replace it, so that commands from another
+    /// encoder run in between. Every row is redrawn on each call.
+    pub fn encode_composed<'a>(
+        &mut self,
+        source: impl Into<Source<'a>>,
+        encoder: &mut wgpu::CommandEncoder,
+        compose: &mut Compose<'_>,
+    ) -> Result<()> {
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
+        self.encode_with(source.into(), encoder, Some(compose))
+    }
+
+    fn encode_with(
+        &mut self,
+        source: Source<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        compose: Option<&mut Compose<'_>>,
+    ) -> Result<()> {
         self.resources.ensure_unbatched()?;
-        let result = self.encode_inner(source.into(), encoder);
+        let result = self.encode_inner(source, encoder, compose);
         let result = result.and_then(|()| match self.device_loss() {
             Some(error) => Err(error),
             None => Ok(()),

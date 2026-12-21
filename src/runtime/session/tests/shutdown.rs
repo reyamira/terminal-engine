@@ -2,8 +2,9 @@ use crate::{ErrorKind, ProcessTermination, Session, SessionOptions, ShutdownOpti
 use std::{
     process::Command,
     sync::{Arc, mpsc},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 const LIMIT: Duration = Duration::from_secs(2);
 

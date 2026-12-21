@@ -20,13 +20,8 @@ use crate::{
     ProcessTermination, Scheduler, Session, SessionOptions, resources::SessionResourceLimits,
     stream,
 };
-use std::{
-    cell::RefCell,
-    num::NonZeroUsize,
-    process::Command,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, num::NonZeroUsize, process::Command, rc::Rc, time::Duration};
+use web_time::Instant;
 
 /// Bounds for a one-shot command. Configure arguments, environment and cwd on `Command`.
 #[derive(Clone, Copy, Debug)]

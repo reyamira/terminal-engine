@@ -5974,6 +5974,7 @@ dependencies = [
  "tiny-skia 0.12.0",
  "unicode-segmentation",
  "uuid",
+ "web-time",
  "wgpu",
  "winit",
 ]
@@ -6089,6 +6090,7 @@ dependencies = [
  "rustversion",
  "terminal-engine-vt-sys",
  "tracing",
+ "web-time",
 ]
 
 [[package]]

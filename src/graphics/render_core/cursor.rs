@@ -4,10 +4,8 @@ use super::{
 };
 use crate::{Cursor, FrameCell, Result};
 use qwertty_term_sprite::{Metrics, Sprite};
-use std::{
-    mem::size_of,
-    time::{Duration, Instant},
-};
+use std::{mem::size_of, time::Duration};
+use web_time::Instant;
 
 /// Cursor shapes supported by the native renderer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

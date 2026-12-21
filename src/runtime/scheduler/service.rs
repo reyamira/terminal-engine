@@ -5,11 +5,8 @@ use super::{Entry, Scheduler, SchedulerConfig, SessionUpdate, resources};
 use crate::{Session, SessionId};
 #[cfg(feature = "pty")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use web_time::Instant;
 
 pub(super) const DEFAULT_SERVICE_TIME_BUDGET: Duration = Duration::from_millis(4);
 // Keep short responses responsive without letting them starve bulk producers.

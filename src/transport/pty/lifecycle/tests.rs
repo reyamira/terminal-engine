@@ -13,8 +13,9 @@ use std::{
     process::Command,
     sync::{atomic::Ordering, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 #[test]
 fn drop_kills_hup_ignoring_foreground_job_after_shell_exits() {

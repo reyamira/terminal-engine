@@ -10,10 +10,8 @@ use super::{Entry, Scheduler};
 use crate::session::resources::{ScrollbackCompression, SessionResourceLimits};
 use crate::{Result, Session, SessionId};
 use libghostty_vt::terminal::CompressionActivity;
-use std::{
-    num::NonZeroUsize,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroUsize, time::Duration};
+use web_time::Instant;
 
 /// Host memory-pressure events. The host owns the operating-system subscription.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -68,7 +68,7 @@ pub struct RenderHold {
     /// Changes on each new hold, including holds separated within one write.
     pub epoch: u64,
     /// Monotonic start time; absent after a parser reset, resize, or release.
-    pub started: Option<std::time::Instant>,
+    pub started: Option<web_time::Instant>,
 }
 
 impl<'alloc: 'cb, 'cb> Terminal<'alloc, 'cb> {
@@ -136,7 +136,7 @@ impl<'alloc: 'cb, 'cb> Terminal<'alloc, 'cb> {
         let hold = unsafe { &mut (*self.vtable).render_hold };
         if held {
             hold.epoch = hold.epoch.wrapping_add(1);
-            hold.started = Some(std::time::Instant::now());
+            hold.started = Some(web_time::Instant::now());
         } else {
             hold.started = None;
         }

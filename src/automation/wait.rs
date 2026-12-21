@@ -3,8 +3,9 @@ use super::{Cancel, Condition, ConditionPoll, Error, InputBoundary, Observation,
 use crate::{Scheduler, Session, SessionId, SessionUpdate};
 use std::{
     sync::{Arc, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 impl Wait {
     pub fn new(

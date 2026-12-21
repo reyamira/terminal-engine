@@ -35,8 +35,9 @@ use crate::{SchedulerWake, Session, SessionId, SessionInfo, TerminalIntelligence
 use std::{
     fmt,
     sync::{Arc, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 /// Conditions inspect native state and explicit reports, never inferred screen content.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

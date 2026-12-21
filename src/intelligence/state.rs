@@ -1,4 +1,4 @@
-use std::time::Instant;
+use web_time::Instant;
 
 use super::{
     CommandHistory, CommandId, CommandRecord, Event, PromptId, PromptRecord, TerminalIntelligence,

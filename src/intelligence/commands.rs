@@ -1,8 +1,6 @@
 //! Bounded shell boundaries and timing, without command lines or terminal content.
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, time::Duration};
+use web_time::Instant;
 
 use super::{ShellPhase, ShellPromptKind, ShellProtocol, ShellSignal};
 

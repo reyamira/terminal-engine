@@ -1,6 +1,7 @@
 use super::{Mutation, Scheduler};
 use crate::{Error, Result, Session, SessionId};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Presentation state for one exact session identity and one renderer.
 /// Keep this state while hidden. Call `invalidate` after renderer or surface changes.

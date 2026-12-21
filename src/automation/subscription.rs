@@ -1,6 +1,7 @@
 use super::{Cancel, Condition, Error, Poll, Wait, driver::check_updates};
 use crate::{Scheduler, Session, SessionId, SessionUpdate};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Cheap invalidation key. Reading it does not capture terminal text or query processes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

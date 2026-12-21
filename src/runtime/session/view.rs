@@ -8,8 +8,9 @@ use libghostty_vt::{screen::Screen, terminal::ScrollViewport};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 mod frames;
 mod gesture;

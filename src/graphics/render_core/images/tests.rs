@@ -273,7 +273,7 @@ fn actual_animation_deadline_updates_native_generation_and_pixels() {
     session.feed(b"\x1b_Ga=a,i=1,s=3,v=2,q=2\x1b\\").unwrap();
     view.frame().unwrap();
     let deadline = view.next_deadline().expect("native animation deadline");
-    std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    std::thread::sleep(deadline.saturating_duration_since(web_time::Instant::now()));
     assert!(
         layers
             .update(&mut Source::View(&mut view), &options())

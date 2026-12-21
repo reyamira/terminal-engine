@@ -154,7 +154,9 @@ impl<'a> GpuBatch<'a> {
         self.renderers.push(renderer);
         let result = match self.resources.device_loss() {
             Some(error) => Err(error),
-            None => self.renderers[index].encode_inner(source, self.encoder.as_mut().unwrap()),
+            None => {
+                self.renderers[index].encode_inner(source, self.encoder.as_mut().unwrap(), None)
+            }
         };
         self.finish_encode(result)?;
         Ok(index)

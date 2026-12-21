@@ -16,11 +16,8 @@ use libghostty_vt::{
 use serde_json::json;
 #[cfg(feature = "pty")]
 use std::sync::{Arc, atomic::Ordering};
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, rc::Rc, time::Duration};
+use web_time::Instant;
 
 #[cfg(feature = "pty")]
 pub(super) struct OutputTurn {

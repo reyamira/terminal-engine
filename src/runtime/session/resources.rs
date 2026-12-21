@@ -1,9 +1,7 @@
 use super::Session;
 use crate::Result;
-use std::{
-    num::NonZeroUsize,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroUsize, time::Duration};
+use web_time::Instant;
 
 mod diagnostics;
 pub use diagnostics::{PtyDiagnostics, SessionDiagnostics, SessionWork, WorkerKind};

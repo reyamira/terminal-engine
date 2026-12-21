@@ -9,8 +9,9 @@ use nix::{
 use std::{
     fs::File,
     os::fd::{AsFd, OwnedFd},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 const GRACE: Duration = Duration::from_millis(500);
 

@@ -20,8 +20,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 /// Limits apply between transport buffers; parsing one buffer is atomic.
 #[derive(Clone, Copy, Debug)]

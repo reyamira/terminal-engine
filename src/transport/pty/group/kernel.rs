@@ -10,8 +10,9 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 pub(super) const WAKE: Token = Token(0);
 const SOURCES: usize = 5;

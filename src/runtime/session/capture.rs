@@ -54,7 +54,7 @@ impl Session {
                 &mut writer,
                 crate::stream::Event {
                     sequence: 1,
-                    at: std::time::Instant::now(),
+                    at: web_time::Instant::now(),
                     data: crate::stream::Data::Exit(crate::ProcessTermination::Exited { code }),
                 },
             )?;

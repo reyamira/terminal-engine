@@ -244,7 +244,7 @@ impl Pty {
         self.output.generation()
     }
 
-    pub(crate) fn wait_for_activity(&self, generation: u64, deadline: std::time::Instant) {
+    pub(crate) fn wait_for_activity(&self, generation: u64, deadline: web_time::Instant) {
         self.output.wait(generation, deadline);
     }
 

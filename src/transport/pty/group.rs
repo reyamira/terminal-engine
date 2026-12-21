@@ -11,8 +11,8 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::Instant,
 };
+use web_time::Instant;
 
 const MAX_SHARDS: usize = 64;
 const COMMAND_LIMIT: usize = 64;
