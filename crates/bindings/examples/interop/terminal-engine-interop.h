@@ -11,14 +11,29 @@
 extern "C" {
 #endif
 
+/* Check this scalar before passing handles or structs across the boundary.
+ * The upper 16 bits identify the ABI family. The lower 16 bits count
+ * compatible additions. A newer library minor accepts an older client. */
+#define TE_INTEROP_ABI_VERSION UINT32_C(0x00010001)
+uint32_t te_interop_abi_version(void);
+
+static inline int te_interop_abi_compatible(uint32_t runtime) {
+  return (runtime >> 16) == (TE_INTEROP_ABI_VERSION >> 16) &&
+         runtime >= TE_INTEROP_ABI_VERSION;
+}
+
 #define TE_INTEROP_OK UINT32_C(0)
 #define TE_INTEROP_ENGINE_ERROR UINT32_C(1)
 #define TE_INTEROP_INVALID_ARGUMENT UINT32_C(2)
 #define TE_INTEROP_TIMED_OUT UINT32_C(3)
 #define TE_INTEROP_CLOSED UINT32_C(4)
 #define TE_INTEROP_PANIC UINT32_C(5)
+#define TE_INTEROP_CANCELLED UINT32_C(6)
+#define TE_INTEROP_ALREADY_COMPLETED UINT32_C(7)
+#define TE_INTEROP_BUSY UINT32_C(8)
 
 typedef struct InteropSession te_interop_session;
+typedef struct WaitOperation te_interop_wait;
 typedef struct {
   uint8_t *data;
   size_t len;
@@ -67,6 +82,33 @@ uint32_t te_interop_wait_text(const te_interop_session *session,
 uint32_t te_interop_wait_exit(const te_interop_session *session,
                               uint32_t timeout_ms, te_interop_observation *out,
                               te_interop_buffer *error);
+
+/* Since experimental ABI 1.1: start registers the wait and clears *out on
+ * failure. The timeout starts at registration, not at result collection.
+ * A session accepts one pending wait. Another start returns BUSY until the
+ * owner completes the first wait. Collect its result to observe cancellation.
+ * result blocks and consumes the outcome once, even on timeout or cancellation.
+ * A second collector gets ALREADY_COMPLETED. cancel may run concurrently
+ * with result and is idempotent. It cannot override a completed outcome.
+ * Free each wait once after all its calls return, even after session shutdown.
+ * Freeing an uncollected wait requests cancellation. Neither cancel nor free
+ * closes the session or affects other waits. */
+uint32_t te_interop_wait_text_start(const te_interop_session *session,
+                                    const char *expected, uint32_t timeout_ms,
+                                    const te_interop_wait **out,
+                                    te_interop_buffer *error);
+uint32_t te_interop_wait_exit_start(const te_interop_session *session,
+                                    uint32_t timeout_ms,
+                                    const te_interop_wait **out,
+                                    te_interop_buffer *error);
+uint32_t te_interop_wait_result(const te_interop_wait *wait,
+                                te_interop_observation *out,
+                                te_interop_buffer *error);
+uint32_t te_interop_wait_cancel(const te_interop_wait *wait,
+                                te_interop_buffer *error);
+uint32_t te_interop_wait_free(const te_interop_wait *wait,
+                              te_interop_buffer *error);
+
 uint32_t te_interop_observe(const te_interop_session *session,
                             te_interop_observation *out,
                             te_interop_buffer *error);

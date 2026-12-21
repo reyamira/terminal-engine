@@ -8,12 +8,17 @@ use std::{
 };
 use terminal_engine_bindings::{BindingError, Observation, Session};
 
+mod wait;
+
 const OK: u32 = 0;
 const ENGINE_ERROR: u32 = 1;
 const INVALID_ARGUMENT: u32 = 2;
 const TIMED_OUT: u32 = 3;
 const CLOSED: u32 = 4;
 const PANIC: u32 = 5;
+const CANCELLED: u32 = 6;
+const ALREADY_COMPLETED: u32 = 7;
+const BUSY: u32 = 8;
 
 type Result<T, E = (u32, String)> = std::result::Result<T, E>;
 
@@ -76,6 +81,9 @@ fn binding(error: BindingError) -> (u32, String) {
     let code = match error {
         BindingError::TimedOut => TIMED_OUT,
         BindingError::Closed => CLOSED,
+        BindingError::Cancelled => CANCELLED,
+        BindingError::AlreadyCompleted => ALREADY_COMPLETED,
+        BindingError::Busy => BUSY,
         _ => ENGINE_ERROR,
     };
     (code, error.to_string())
@@ -117,6 +125,12 @@ unsafe fn borrow_session<'a>(value: *const InteropSession) -> Result<&'a Session
     unsafe { value.as_ref() }
         .map(|value| value.0.as_ref())
         .ok_or_else(|| (INVALID_ARGUMENT, "session pointer is NULL".to_owned()))
+}
+
+/// Experimental ABI revision, independent of the Cargo package version.
+#[unsafe(no_mangle)]
+pub extern "C" fn te_interop_abi_version() -> u32 {
+    0x0001_0001
 }
 
 /// All exported pointer contracts are specified in terminal-engine-interop.h.

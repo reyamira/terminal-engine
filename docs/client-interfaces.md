@@ -425,6 +425,13 @@ The checks compare UTF-8 input, accepted byte ranges, delivery, resize, errors a
 Run `bash crates/bindings/examples/interop/run-proof.sh` to exercise local PTYs from C.
 This example tests native access without relying on UniFFI internals.
 The example header does not define a stable ABI. Do not ship it as an engine SDK.
+
+Before opening a session, check `te_interop_abi_compatible(te_interop_abi_version())`.
+This compares experimental ABI versions, not package versions.
+To interrupt a wait without closing the session, use `te_interop_wait_text_start` or `te_interop_wait_exit_start`.
+Call `te_interop_wait_result` once on a worker thread. Another thread can call `te_interop_wait_cancel`.
+If completion wins the race, the original result stands. Otherwise the worker receives `TE_INTEROP_CANCELLED`.
+After all calls return, release the handle with `te_interop_wait_free`, even for a cancelled wait.
 Use the [operation clients](#typed-operations-and-typescript) for host-managed sessions and permission checks.
 
 ## Generated Python
