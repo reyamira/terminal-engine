@@ -3,8 +3,28 @@ const modifierBits = event => (event.shiftKey ? 1 : 0) | (event.ctrlKey ? 2 : 0)
   | (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0);
 const buttons = ['left', 'middle', 'right'];
 
-// The host owns native encoding, input authority, UUIDs, and delivery receipts.
-export function bindInput({ input, terminal, send, signal, canWrite, pasteControls = {}, limits = {} }) {
+export function createPasteControls(root) {
+  const document = root.ownerDocument;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'terminal-paste';
+  dialog.setAttribute('aria-label', 'Review terminal paste');
+  const preview = document.createElement('pre');
+  preview.dir = 'ltr';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.textContent = 'Cancel';
+  cancel.autofocus = true;
+  const confirm = document.createElement('button');
+  confirm.type = 'button';
+  confirm.textContent = 'Send to terminal';
+  dialog.append(preview, cancel, confirm);
+  root.append(dialog);
+  return { dialog, preview, cancel, confirm };
+}
+
+// The caller owns encoding, input authority, UUIDs, and delivery receipts.
+export function bindInput({ input, terminal, send, signal, canWrite, pasteControls = {}, limits = {},
+  captureScroll = true, escapeFocus = false, preserveBrowserShortcuts = true }) {
   const controller = new AbortController();
   const document = input.ownerDocument;
   const dialog = pasteControls.dialog ?? document.getElementById('paste');
@@ -53,6 +73,7 @@ export function bindInput({ input, terminal, send, signal, canWrite, pasteContro
     const lines = { PageUp: rows() - 1 || 1, PageDown: -(rows() - 1 || 1),
       Home: 10000, End: -10000 }[event.key];
     if (lines === undefined) return false;
+    if (!captureScroll) return true;
     event.preventDefault();
     scroll(lines);
     return true;
@@ -61,13 +82,14 @@ export function bindInput({ input, terminal, send, signal, canWrite, pasteContro
   listen(input, 'keydown', event => {
     if (scrollKey(event)) return;
     if (!writable()) return;
+    if (escapeFocus && event.key === 'Tab' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) return;
     if (event.isComposing || composing || event.keyCode === 229 || ['Dead', 'Process', 'Unidentified'].includes(event.key)) return;
     committedComposition = null;
-    // Keep copy, paste, browser shortcuts, and assistive navigation in the browser.
+    // Keep clipboard shortcuts and assistive navigation in the browser.
     if (event.metaKey || (event.ctrlKey && !event.altKey &&
       (event.key.toLowerCase() === 'v' || event.key === 'Insert'
         || (event.key.toLowerCase() === 'c' && (event.shiftKey || selected()))
-        || ['f', 'l', 'n', 'r', 't', 'w'].includes(event.key.toLowerCase())))) return;
+        || (preserveBrowserShortcuts && ['f', 'l', 'n', 'r', 't', 'w'].includes(event.key.toLowerCase()))))) return;
     if (event.shiftKey && ['Insert', 'Delete'].includes(event.key)) return;
     if (['Alt', 'AltGraph', 'Control', 'Meta', 'Shift', 'CapsLock', 'NumLock', 'ScrollLock'].includes(event.key)) return;
     const printable = Array.from(event.key).length === 1 && !/[\x00-\x1f\x7f]/.test(event.key);
@@ -216,7 +238,7 @@ export function bindInput({ input, terminal, send, signal, canWrite, pasteContro
   listen(terminal, 'click', event => {
     if (event.button === 0 && writable() && !selected()) input.focus({ preventScroll: true });
   });
-  listen(terminal, 'wheel', event => {
+  if (captureScroll) listen(terminal, 'wheel', event => {
     if (event.ctrlKey || event.metaKey || dialog.open) return;
     const grid = terminal.querySelector('[data-terminal-grid]');
     const lineHeight = (grid?.getBoundingClientRect().height || rows() * 20) / rows();

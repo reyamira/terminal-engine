@@ -126,6 +126,44 @@ Use `JSON.parse(terminal.frame())` once per paint, not once per packet.
 The frame uses replay cell geometry; playback time and exit status are not live session signals.
 Call `free()` on disposal. This parser neither connects to a host nor authorizes input.
 
+## Browser-local sessions
+
+Use `mountLocalTerminal` from `@reyamira/terminal-engine/local` in a build from this checkout.
+The published 1.3.0 package does not include this entry point.
+Use `mountTerminal` instead for an authenticated connection to a native PTY.
+
+Supply a `LiveTerminal`, a backend, and a viewport inside the terminal container.
+The SDK captures keyboard input at the viewport and asks for confirmation before sending pasted text.
+The backend handles line editing, commands, and echo. Do not echo keys in the renderer.
+
+```js
+import { mountLocalTerminal } from '@reyamira/terminal-engine/local';
+import init, { LiveTerminal } from '@reyamira/terminal-engine/wasm';
+
+await init();
+const terminal = new LiveTerminal(80, 24);
+const session = mountLocalTerminal(container, {
+  viewport, terminal, backend,
+  onFrame: json => draw(JSON.parse(json)),
+  onExit: code => console.log('Session ended', code),
+  onError: message => console.error(message),
+});
+```
+
+Implement `LocalBackend` for your runtime. In `start(events)`, connect the output stream to `events.write(bytes)`.
+Pass input strings from `send(data)` to the runtime. Forward `resize(columns, rows)` in the order your runtime expects.
+Use `events.error(message)` for a recoverable error. Call `events.exit(code)` to end the session.
+Exit stops input and preserves the last scheduled frame. It does not dispose the backend.
+Stop the runtime and release its resources in `dispose()`.
+
+Click the viewport or call `session.focus()` to start typing. Shift+Tab moves focus out of the terminal.
+If the runtime supports bracketed paste, keep `viewport.dataset.bracketedPaste` set to `'true'` while that mode is active.
+The SDK rejects a paste if the mode changes during review or if the text contains terminal control characters.
+It permits tabs, carriage returns and line feeds. Use `onError` to display rejection messages.
+
+Call `session.resize(columns, rows)` to update both sides.
+When unmounting, call `session.dispose()` before `terminal.free()`.
+
 ## Browser replay
 
 The offline player renders portable recording JSON and asciicast v2.

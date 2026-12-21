@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BROWSER = ROOT / "crates/wasm"
 REQUIRED = {
     "package.json", "example/client.js", "example/client.d.ts", "example/connection.js",
+    "example/local.js", "example/local.d.ts",
     "example/delta.js", "example/input.js", "example/graphics.js", "example/view.js",
     "example/view.css", "example/pkg/terminal_engine_wasm.js",
     "example/pkg/terminal_engine_wasm.d.ts", "example/pkg/terminal_engine_wasm_bg.wasm",
@@ -54,6 +55,7 @@ def validate(version=None):
             if any(entry["version"] != version for entry in local):
                 raise ValueError(f"{path.with_name('Cargo.lock').relative_to(ROOT)}: stale local release versions")
     for target in (package["exports"]["."]["types"], package["exports"]["."]["default"],
+                   package["exports"]["./local"]["types"], package["exports"]["./local"]["default"],
                    package["exports"]["./view.css"], package["exports"]["./wasm"]):
         if not target.startswith("./") or target[2:] not in REQUIRED:
             raise ValueError(f"Browser SDK export is not a packaged entry point: {target}")

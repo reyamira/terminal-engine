@@ -1,31 +1,12 @@
 import init from './pkg/terminal_engine_wasm.js';
 import { BrowserSession } from './connection.js';
-import { bindInput } from './input.js';
+import { bindInput, createPasteControls } from './input.js';
 import { createView } from './view.js';
 
 let ready;
 function initialize() {
   // Concurrent mounts must share a single wasm-bindgen instance and memory.
   return ready ??= init().catch(error => { ready = undefined; throw error; });
-}
-
-function createPasteControls(root) {
-  const document = root.ownerDocument;
-  const dialog = document.createElement('dialog');
-  dialog.className = 'terminal-paste';
-  dialog.setAttribute('aria-label', 'Review terminal paste');
-  const preview = document.createElement('pre');
-  preview.dir = 'ltr';
-  const cancel = document.createElement('button');
-  cancel.type = 'button';
-  cancel.textContent = 'Cancel';
-  cancel.autofocus = true;
-  const confirm = document.createElement('button');
-  confirm.type = 'button';
-  confirm.textContent = 'Send to terminal';
-  dialog.append(preview, cancel, confirm);
-  root.append(dialog);
-  return { dialog, preview, cancel, confirm };
 }
 
 /** Mount without connecting. The embedder owns access prompts and writer consent. */

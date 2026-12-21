@@ -1,7 +1,7 @@
 {
   "name": "@reyamira/terminal-engine",
-  "version": "1.3.0",
-  "description": "Browser terminal SDK with bounded replay, live PTY sessions, and Ghostty rendering",
+  "version": "1.4.0-preview.0",
+  "description": "Browser terminal SDK with local runtimes, live PTY sessions, bounded replay, and Ghostty rendering",
   "license": "MIT OR Apache-2.0",
   "publishConfig": {
     "access": "public"
@@ -17,12 +17,18 @@
       "types": "./example/client.d.ts",
       "default": "./example/client.js"
     },
+    "./local": {
+      "types": "./example/local.d.ts",
+      "default": "./example/local.js"
+    },
     "./view.css": "./example/view.css",
     "./wasm": "./example/pkg/terminal_engine_wasm.js"
   },
   "files": [
     "example/client.js",
     "example/client.d.ts",
+    "example/local.js",
+    "example/local.d.ts",
     "example/connection.js",
     "example/delta.js",
     "example/input.js",
@@ -39,6 +45,6 @@
   "scripts": {
     "build": "./build.sh",
     "prepack": "npm run build && python3 ../../scripts/package-browser.py notices",
-    "check": "node checks/replay.mjs && node checks/input.mjs && node checks/delta.mjs"
+    "check": "node checks/replay.mjs && node checks/input.mjs && node checks/local.mjs && node checks/delta.mjs"
   }
 }
