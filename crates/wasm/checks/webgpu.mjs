@@ -1,88 +1,9 @@
-// Run after build.sh: node crates/wasm/checks/webgpu.mjs [--software]
+// Run after build.sh: node crates/wasm/checks/webgpu.mjs [--software | --firefox]
 // Needs font files from subset-fonts.py in example/fonts: latin.ttf, latin-bold.ttf and japanese.otf.
 // Needs Chrome or Chromium (CHROMIUM=/path). Uses the real GPU, or SwiftShader with --software.
 // BROWSER_EVIDENCE_DIR retains screenshots.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { createServer } from 'node:http';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { extname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const root = fileURLToPath(new URL('../example/', import.meta.url));
-const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' };
-const requested = [];
-const server = createServer(async (request, response) => {
-  const { pathname } = new URL(request.url, 'http://localhost');
-  requested.push(pathname);
-  if (pathname === '/blank.html') return response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>check</title>');
-  try {
-    if (pathname.includes('..')) throw new Error('path');
-    const body = await readFile(join(root, pathname));
-    response.writeHead(200, { 'content-type': types[extname(pathname)] ?? 'application/octet-stream' }).end(body);
-  } catch { response.writeHead(404).end(); }
-});
-await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const origin = `http://127.0.0.1:${server.address().port}`;
-
-async function launch(flags) {
-  const profile = await mkdtemp(join(tmpdir(), 'terminal-engine-webgpu-'));
-  const browser = spawn(process.env.CHROMIUM || '/usr/bin/google-chrome-stable', ['--headless=new', '--no-first-run',
-    `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--window-size=1000,700', ...flags, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
-  const endpoint = await new Promise((resolve, reject) => {
-    let output = '';
-    browser.stderr.on('data', data => { output += data; const match = output.match(/ws:\/\/\S+/); if (match) resolve(match[0]); });
-    browser.once('exit', code => reject(new Error(`Chrome exited ${code}: ${output}`)));
-  });
-  const [page] = (await (await fetch(`http://${new URL(endpoint).host}/json`)).json()).filter(target => target.type === 'page');
-  const socket = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise(resolve => { socket.onopen = resolve; });
-  const pending = new Map();
-  const waiting = [];
-  const errors = [];
-  let next = 0;
-  socket.onmessage = ({ data }) => {
-    const message = JSON.parse(data);
-    if (message.id) { pending.get(message.id)(message); pending.delete(message.id); return; }
-    if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.exception?.description);
-    if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') errors.push(message.params.args.map(a => a.value ?? a.description).join(' '));
-    if (message.method === 'Log.entryAdded' && message.params.entry.level === 'error' && /WebGPU|WGSL|GPU/.test(message.params.entry.text)) errors.push(message.params.entry.text);
-    const index = waiting.findIndex(item => item.method === message.method);
-    if (index >= 0) waiting.splice(index, 1)[0].resolve();
-  };
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    pending.set(++next, message => message.error ? reject(new Error(`${method}: ${message.error.message}`)) : resolve(message.result));
-    socket.send(JSON.stringify({ id: next, method, params }));
-  });
-  for (const domain of ['Page', 'Runtime', 'Log']) await send(`${domain}.enable`);
-  return {
-    errors, send,
-    async open(path) {
-      const loaded = new Promise(resolve => waiting.push({ method: 'Page.loadEventFired', resolve }));
-      await send('Page.navigate', { url: origin + path });
-      await loaded;
-    },
-    async run(script, ...args) {
-      const { result, exceptionDetails } = await send('Runtime.evaluate', { awaitPromise: true, returnByValue: true,
-        expression: `(${script})(${args.map(value => JSON.stringify(value)).join(',')})` });
-      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-      return result.value;
-    },
-    async screenshot(name) {
-      if (!process.env.BROWSER_EVIDENCE_DIR) return;
-      const { data } = await send('Page.captureScreenshot', { format: 'png' });
-      await writeFile(join(process.env.BROWSER_EVIDENCE_DIR, `${name}.png`), Buffer.from(data, 'base64'));
-    },
-    async close() {
-      socket.close();
-      const exited = new Promise(resolve => browser.once('exit', resolve));
-      browser.kill();
-      await exited;
-      await rm(profile, { recursive: true, force: true, maxRetries: 5 });
-    },
-  };
-}
+import { launch, launchFirefox, origin, requested, server } from './page.mjs';
 
 // Runs in the page against the public modules.
 async function checkSurface() {
@@ -307,8 +228,8 @@ async function checkSurface() {
   // Loss: effects, fonts and host pipelines return, including an effect that was compiling.
   await surface.setEffects([invert]);
   draw();
-  const recovered = new Promise(resolve => { surface.onInvalidate = () => { if (surface.ready) resolve(); }; });
   const old = surface.device;
+  const recovered = new Promise(resolve => { surface.onInvalidate = () => { if (surface.ready && surface.device !== old) resolve(); }; });
   const interrupted = surface.setEffects([invert, invert]);
   old.destroy();
   feed('\x1b[H\x1b[2J\x1b[48;2;7;8;9m \x1b[0m鬱');
@@ -322,7 +243,8 @@ async function checkSurface() {
   // The other order: recovery finishes before the rejected compilation resumes.
   const nativeTimeout = globalThis.setTimeout;
   let held = 0;
-  const replaced = new Promise(resolve => { surface.onInvalidate = () => { if (surface.ready) resolve(); }; });
+  const second = surface.device;
+  const replaced = new Promise(resolve => { surface.onInvalidate = () => { if (surface.ready && surface.device !== second) resolve(); }; });
   globalThis.setTimeout = (callback, delay, ...args) => {
     if (delay !== undefined) return nativeTimeout(callback, delay, ...args);
     held++;
@@ -332,7 +254,9 @@ async function checkSurface() {
   surface.device.destroy();
   const outcome = await late;
   globalThis.setTimeout = nativeTimeout;
-  assert(held === 1, `the compilation was rejected by the loss: ${held}`);
+  await replaced;
+  // Firefox lets the compilation finish; Chrome rejects it.
+  assert(held === (navigator.userAgent.includes('Firefox') ? 0 : 1), `the compilation was rejected by the loss: ${held}`);
   assert(outcome.value === true, `an effect survives a recovery that finishes first: ${outcome.error}`);
   draw(7);
   assert(all(cell(0, 0), [248, 247, 246]), `the late effect is installed: ${cell(0, 0)[0]}`);
@@ -344,6 +268,108 @@ async function checkSurface() {
   GPUQueue.prototype.submit = submit;
   const { vendor, architecture, isFallbackAdapter } = adapter.info;
   return { adapter: [vendor, architecture, isFallbackAdapter ? 'software' : 'hardware'].join(' '), samples: samples.length };
+}
+
+// Failed downloads and recovery must report, keep the terminal usable, and accept a retry.
+async function checkFailures() {
+  const assert = (value, message) => { if (!value) throw new Error(message); };
+  const block = (...paths) => fetch(`/check/block?${paths.join(',')}`);
+  const { createWebGpuSurface, createWebGpuTerminal, FontLoadError, JAPANESE_RANGES, WebGpuUnavailableError } = await import('/webgpu.js');
+  const encoder = new TextEncoder();
+  const terminal = await createWebGpuTerminal(20, 4);
+  const canvas = document.createElement('canvas');
+  document.body.append(canvas);
+  const errors = [];
+  let reported = null;
+  const nextError = () => new Promise(resolve => { reported = resolve; });
+  let deviceHook = () => {};
+  const latin = { source: '/fonts/latin.ttf' };
+  const options = { canvas, terminal, fonts: [latin, '/fonts/latin-bold.ttf', { source: '/fonts/japanese.otf', ranges: JAPANESE_RANGES }],
+    onDevice: device => deviceHook(device), onError: error => { errors.push(error); reported?.(error); } };
+  const rejection = promise => promise.then(() => null, error => error);
+  const count = pattern => performance.getEntriesByType('resource').filter(entry => entry.name.includes(pattern)).length;
+
+  await block('/fonts/latin.ttf');
+  const essential = await rejection(createWebGpuSurface({ ...options, canvas: document.createElement('canvas') }));
+  assert(essential instanceof FontLoadError && essential.source === '/fonts/latin.ttf' && /404/.test(essential.message), `the first font is essential: ${essential}`);
+  assert(errors.length === 0, 'a rejection is not reported twice');
+
+  await block('/fonts/latin-bold.ttf', '/fonts/japanese.otf');
+  const surface = await createWebGpuSurface(options);
+  assert(errors.length === 1 && errors[0].source === '/fonts/latin-bold.ttf', 'a missing bold font does not stop the terminal');
+  const grid = surface.fit(400, 100, 1);
+  terminal.resize(grid.columns, grid.rows);
+  const feed = text => terminal.feed(encoder.encode(text));
+  const pixels = () => { surface.invalidate(); surface.setTheme({}); surface.render({ time: 1 });
+    const copy = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d'); copy.drawImage(canvas, 0, 0);
+    return copy.getImageData(0, 0, canvas.width, canvas.height).data.join(); };
+  feed('\x1b[?25l\x1b[1mbold\x1b[0m 鬱');
+  let failed = nextError();
+  pixels();
+  assert((await failed).source === '/fonts/japanese.otf', 'a failed optional font is reported');
+  const boxes = pixels();
+  assert(errors.length === 2, 'a failed font does not load on every frame');
+  await block();
+  const loads = count('japanese.otf');
+  let changed = new Promise(resolve => { surface.onInvalidate = () => { if (count('japanese.otf') > loads) resolve(); }; });
+  surface.retryFonts();
+  surface.render({ time: 1 });
+  await changed;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const complete = pixels();
+  assert(complete !== boxes && errors.length === 2, 'retryFonts loads fonts that failed');
+
+  // A damaged file must not stop later fonts from loading.
+  const damaged = new Uint8Array(await (await fetch('/fonts/latin.ttf')).arrayBuffer()).slice(0, 200);
+  await surface.setFonts([latin, damaged, '/fonts/latin-bold.ttf', '/fonts/japanese.otf']);
+  assert(errors.length === 3 && errors[2] instanceof FontLoadError && errors[2].source === damaged, `a damaged font is reported: ${errors[2]}`);
+  assert(pixels() === complete, 'other fonts still draw');
+  const older = surface.setFonts([{ source: () => new Promise(resolve => setTimeout(resolve, 50, '/fonts/latin-bold.ttf')) }]);
+  const newer = surface.setFonts([latin, '/fonts/latin-bold.ttf', '/fonts/japanese.otf']);
+  assert((await Promise.all([older, newer]))[0] === null && pixels() === complete, 'the latest fonts win');
+
+  // No adapter after a loss: the terminal still accepts output, and recover() can be repeated.
+  const { requestAdapter } = GPU.prototype;
+  GPU.prototype.requestAdapter = async () => null;
+  failed = nextError();
+  surface.device.destroy();
+  const unavailable = await failed;
+  assert(unavailable instanceof WebGpuUnavailableError && unavailable.code === 'no-device' && !surface.ready, `recovery failure is reported: ${unavailable}`);
+  feed('\r\nwhile lost');
+  assert(surface.render() === false, 'rendering waits for a device');
+  assert(await rejection(surface.recover()) instanceof WebGpuUnavailableError, 'a retry can fail again');
+  assert(await rejection(surface.setEffects([])) instanceof WebGpuUnavailableError, 'effects report the missing device');
+  await surface.setFonts([latin, '/fonts/latin-bold.ttf', '/fonts/japanese.otf']);
+  assert(surface.setFont({ size: 20 }).columns < grid.columns, 'a font change while the device is lost gives its grid');
+  surface.setFont({ size: 16 });
+  GPU.prototype.requestAdapter = requestAdapter;
+
+  // The application's own setup can also fail during recovery.
+  deviceHook = async () => { throw new Error('pipeline setup failed'); };
+  assert((await rejection(surface.recover()))?.message === 'pipeline setup failed' && !surface.ready, 'drawing waits for a complete onDevice');
+  // A device that dies during onDevice is replaced again.
+  let setups = 0;
+  deviceHook = async device => { if (++setups === 1) { device.destroy(); await device.lost; } };
+  changed = new Promise(resolve => { surface.onInvalidate = () => { if (setups === 2 && surface.ready) resolve(); }; });
+  await surface.recover();
+  await changed;
+  const recovered = pixels();
+  feed('\x1b[2;1H\x1b[K');
+  assert(recovered !== complete && pixels() === complete, 'the recovered surface shows the current terminal');
+
+  // Disposal during a failing recovery releases everything quietly.
+  const before = errors.length;
+  GPU.prototype.requestAdapter = async () => null;
+  surface.device.destroy();
+  await surface.device.lost;
+  const pending = rejection(surface.recover());
+  surface.dispose();
+  await pending;
+  GPU.prototype.requestAdapter = requestAdapter;
+  assert(errors.length === before, 'a disposed surface reports nothing');
+  terminal.free();
+  canvas.remove();
+  return 'passed';
 }
 
 async function measure() {
@@ -400,6 +426,15 @@ async function checkDemo(browser) {
 }
 
 const software = process.argv.includes('--software');
+if (process.argv.includes('--firefox')) {
+  const firefox = await launchFirefox();
+  try {
+    await firefox.open('/blank.html');
+    console.log(`Firefox ${firefox.version} surface`, await firefox.run(checkSurface.toString()));
+    console.log('Failures', await firefox.run(checkFailures.toString()));
+  } finally { await firefox.close(); server.close(); }
+  process.exit();
+}
 const flags = software ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
   '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--use-angle=swiftshader']
   : ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan'];
@@ -410,6 +445,8 @@ try {
   await browser.run(`() => import('/client.js').then(() => {})`);
   assert(!requested.some(path => path.includes('webgpu')), 'other clients never request the WebGPU module');
   console.log('Surface', await browser.run(checkSurface.toString()));
+  assert.deepEqual(browser.errors, []);
+  console.log('Failures', await browser.run(checkFailures.toString()));
   assert.deepEqual(browser.errors, []);
   if (!software) console.log('CPU milliseconds per frame', await browser.run(measure.toString()));
 

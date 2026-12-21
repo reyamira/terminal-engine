@@ -3,7 +3,7 @@ import init, { LiveTerminal } from './pkg/terminal_engine_wasm.js';
 import { mountLocalTerminal } from './local.js';
 import { createCommandBackend } from './command-backend.js';
 import { createTextSurface } from './text-surface.js';
-import { createWebGpuSurface, createWebGpuTerminal, JAPANESE_RANGES, PAINT_FORMAT, WebGpuUnavailableError } from './webgpu.js';
+import { FontLoadError, createWebGpuSurface, createWebGpuTerminal, JAPANESE_RANGES, PAINT_FORMAT, WebGpuUnavailableError } from './webgpu.js';
 
 const element = id => document.getElementById(id);
 const viewport = element('viewport');
@@ -90,12 +90,20 @@ try {
       element('status').textContent = 'WebGPU';
     },
     onDeviceLost: () => { element('status').textContent = 'Recovering the GPU…'; },
-    onError: error => { element('status').textContent = error.message; } });
+    onError: error => { element('status').textContent = error.message; element('retry').hidden = false; } });
+  element('retry').addEventListener('click', () => {
+    element('retry').hidden = true;
+    surface.retryFonts();
+    surface.recover().then(() => { element('status').textContent = 'WebGPU'; }, error => {
+      element('status').textContent = error.message;
+      element('retry').hidden = false;
+    });
+  });
   viewport.append(canvas);
   element('graphics').addEventListener('change', () => surface.invalidate());
   element('effect').addEventListener('change', event => surface.setEffects(event.target.checked ? [scanlines] : []));
 } catch (error) {
-  if (!(error instanceof WebGpuUnavailableError)) throw error;
+  if (!(error instanceof WebGpuUnavailableError || error instanceof FontLoadError)) throw error;
   // The small module is enough without a GPU.
   terminal?.free();
   await init();

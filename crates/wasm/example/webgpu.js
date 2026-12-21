@@ -1,7 +1,7 @@
 import { CELL_WORDS, FrameReader } from './packed.js';
-import { FontSet, JAPANESE_RANGES } from './fonts.js';
+import { FontLoadError, FontSet, JAPANESE_RANGES } from './fonts.js';
 
-export { JAPANESE_RANGES };
+export { FontLoadError, JAPANESE_RANGES };
 /** Host pipelines that draw into a layer must target this format. */
 export const PAINT_FORMAT = 'rgba8unorm-srgb';
 const MAX_COLUMNS = 512;
@@ -45,6 +45,8 @@ class WebGpuSurface {
   #terminal;
   #renderer;
   #fonts;
+  #checkFont;
+  #fontRequest = null;
   #options;
   #font;
   #theme;
@@ -63,7 +65,8 @@ class WebGpuSurface {
   /** Called when a draw is needed for a reason other than terminal output. */
   onInvalidate = null;
 
-  constructor(renderer, fonts, options) {
+  constructor(renderer, fonts, checkFont, options) {
+    this.#checkFont = checkFont;
     this.#renderer = renderer;
     this.#fonts = fonts;
     this.#options = options;
@@ -97,9 +100,15 @@ class WebGpuSurface {
       if (this.#disposed || device !== this.device) return;
       this.#ready = false;
       this.#options.onDeviceLost?.({ reason, message });
-      this.recover().catch(error => { if (!this.#disposed) this.#options.onError?.(error); });
+      this.recover().catch(this.#report);
     });
   }
+
+  #report = error => {
+    if (this.#disposed) return;
+    if (this.#options.onError) this.#options.onError(error);
+    else console.error(error);
+  };
 
   /**
    * Replace a lost device. This runs by itself after a loss. Call it again to retry
@@ -107,15 +116,28 @@ class WebGpuSurface {
    */
   recover() {
     if (this.#disposed || this.#ready) return Promise.resolve();
-    this.#recovery ??= this.#renderer.recover().then(() => {
-      if (this.#disposed) { this.device.destroy(); this.#renderer.free(); return; }
-      this.#ready = true;
-      this.#views = null;
-      this.#watch();
-      this.#options.onDevice?.(this.device);
-      this.invalidate();
-    }).finally(() => { this.#recovery = null; });
+    this.#recovery ??= this.#replaceDevice();
     return this.#recovery;
+  }
+
+  async #replaceDevice() {
+    try {
+      await this.#renderer.recover().catch(error => { throw deviceError(error); });
+      this.#views = null;
+      // Drawing resumes only after the application has its pipelines again.
+      if (!this.#disposed) await this.#options.onDevice?.(this.device);
+    } catch (error) {
+      this.device.destroy();
+      this.#recovery = null;
+      if (this.#disposed) this.#renderer.free();
+      throw error;
+    }
+    this.#recovery = null;
+    if (this.#disposed) { this.device.destroy(); this.#renderer.free(); return; }
+    this.#ready = true;
+    // If the replacement is already lost, this starts another recovery.
+    this.#watch();
+    this.invalidate();
   }
 
   #configure() {
@@ -154,15 +176,24 @@ class WebGpuSurface {
     return this.fit(this.#box.width, this.#box.height, this.#box.requested);
   }
 
-  /** Replace the font files. Resolves to the grid that now fits. */
+  /** Replace the font files. Resolves to the grid that now fits, or null when a later call won. */
   async setFonts(fonts) {
-    const next = new FontSet(fonts);
-    await next.loadRequired();
-    if (this.#disposed) return null;
+    const next = this.#fontRequest = new FontSet(fonts, this.#checkFont);
+    await next.loadRequired(this.#report);
+    if (this.#disposed || this.#fontRequest !== next) return null;
     this.#renderer.setFonts(next.files);
     this.#fonts = next;
     this.#reader.invalidate();
     return this.setFont({});
+  }
+
+  /** Try fonts that failed again, for example after the network returns. */
+  retryFonts() {
+    this.#fonts.retry();
+    this.#reader.invalidate();
+    // Fonts without ranges load now. Others load if their characters are visible.
+    this.#loadFonts([]);
+    this.onInvalidate?.();
   }
 
   setTheme(theme) {
@@ -249,13 +280,16 @@ class WebGpuSurface {
       for (let at = 0; at < clusters.length; at += clusters[at] + 1) {
         for (let index = 1; index <= clusters[at]; index++) seen.add(clusters[at + index]);
       }
-      if (!seen.size) return;
-      this.#fonts.request([...seen], () => {
-        if (this.#disposed) return;
-        this.#renderer.setFonts(this.#fonts.files);
-        this.onInvalidate?.();
-      }, error => { if (!this.#disposed) this.#options.onError?.(error); });
+      if (seen.size) this.#loadFonts([...seen]);
     });
+  }
+
+  #loadFonts(codePoints) {
+    this.#fonts.request(codePoints, () => {
+      if (this.#disposed) return;
+      this.#renderer.setFonts(this.#fonts.files);
+      this.onInvalidate?.();
+    }, this.#report);
   }
 
   #drawGraphics(time) {
@@ -289,6 +323,12 @@ class WebGpuSurface {
   }
 }
 
+/** Bad fonts and unknown names are caller errors, not missing hardware. */
+function deviceError(error) {
+  if (!error.message.startsWith('GPU unavailable: ')) return error;
+  return new WebGpuUnavailableError('no-device', 'The GPU did not provide the requested device', { cause: error });
+}
+
 /**
  * Draw a terminal from `createWebGpuTerminal` on one canvas, with optional host
  * graphics and effects. The engine creates the GPUDevice; `onDevice` shares it.
@@ -298,19 +338,15 @@ export async function createWebGpuSurface(options) {
   if (!(options.terminal instanceof module.LiveTerminal)) {
     throw new TypeError('Create the terminal with createWebGpuTerminal, so that it shares the renderer\'s memory');
   }
-  const fonts = new FontSet(options.fonts);
-  await fonts.loadRequired();
+  const fonts = new FontSet(options.fonts, module.checkFont);
+  await fonts.loadRequired(error => options.onError ? options.onError(error) : console.error(error));
   let renderer;
   try {
     renderer = await module.WebGpuRenderer.create(options.canvas, fonts.files, options.deviceRequest);
   } catch (error) {
-    // Bad fonts and unknown names are caller errors, not missing hardware.
-    if (/device|adapter|limit|feature/i.test(error.message) && !/unknown|must be/.test(error.message)) {
-      throw new WebGpuUnavailableError('no-device', 'The GPU did not provide the requested device', { cause: error });
-    }
-    throw error;
+    throw deviceError(error);
   }
-  const surface = new WebGpuSurface(renderer, fonts, options);
+  const surface = new WebGpuSurface(renderer, fonts, module.checkFont, options);
   try {
     const { clientWidth, clientHeight } = options.canvas.parentElement ?? options.canvas;
     surface.fit(clientWidth || 640, clientHeight || 384);

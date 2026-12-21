@@ -1,0 +1,8 @@
+{
+  "name": "terminal-engine-bashkit-example",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@everruns/bashkit-wasm": "0.24.0"
+  }
+}

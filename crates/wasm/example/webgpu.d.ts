@@ -77,11 +77,14 @@ export interface WebGpuSurfaceOptions {
   effects?: string[];
   /** Features and limits that host graphics need. */
   deviceRequest?: WebGpuDeviceRequest;
-  /** Create host pipelines here. Called at the start and after each recovery. */
+  /** Create host pipelines here. Called at the start and after each recovery. Drawing waits for it. */
   onDevice?(device: GPUDevice): void | Promise<void>;
   /** Recovery starts by itself after this call. */
   onDeviceLost?(info: { reason: GPUDeviceLostReason; message: string }): void;
-  /** A failed recovery or a font that did not load. */
+  /**
+   * A failed recovery (retry with `recover`) or a `FontLoadError` for a font after
+   * the first (retry with `retryFonts`). Defaults to `console.error`.
+   */
   onError?(error: Error): void;
 }
 
@@ -107,14 +110,21 @@ export interface WebGpuSurface extends TerminalSurface {
   setTheme(theme: TerminalTheme): void;
   /** Returns the grid that now fits. Resize the terminal to it. */
   setFont(font: TerminalFontOptions): { columns: number; rows: number } | null;
-  /** Replace the font files. Resolves to the grid that now fits. */
+  /** Replace the font files. Resolves to the grid that now fits, or null when a later call won. */
   setFonts(fonts: readonly TerminalFont[]): Promise<{ columns: number; rows: number } | null>;
+  /** Load failed fonts again, for example after the network returns. */
+  retryFonts(): void;
   /** Retry a failed recovery. */
   recover(): Promise<void>;
 }
 
 /** Host pipelines that draw into a layer must target this format. */
 export const PAINT_FORMAT: 'rgba8unorm-srgb';
+
+/** A font did not load or is damaged. `createWebGpuSurface` rejects with it only for the first font. */
+export class FontLoadError extends Error {
+  readonly source: FontSource;
+}
 
 export class WebGpuUnavailableError extends Error {
   readonly code: 'unsupported' | 'no-adapter' | 'no-device';

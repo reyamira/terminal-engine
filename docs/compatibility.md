@@ -178,6 +178,13 @@ A live process needs a live owner. Recovery files cannot replace the [supervisor
 
 ## Upgrade notes
 
+### Changes after `1.3.1`
+
+- The browser SDK adds the optional entries `/webgpu`, `/text` and `/packed`. Existing imports, JSON frames and `onFrame` mounts are unchanged.
+  See [Draw with WebGPU](client-interfaces.md#draw-with-webgpu) for fonts, fallback and recovery.
+- When a program changes the default colors, every native row now updates. Remove a full refresh that worked around stale colors.
+- Cells erased with an explicit background now report `background_explicit`. Renderers that use this field can draw more backgrounds.
+
 In `0.2.0`, external discovery, relay hosting, and tailnet authorization moved behind `discovery`, `relay-server`, and `tailnet`.
 Configured relay connections and private remembered routes do not need these features.
 

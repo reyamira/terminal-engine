@@ -89,6 +89,11 @@ struct Gpu {
     resources: GpuResources,
 }
 
+/// `webgpu.js` recognizes this prefix. Browsers word their own messages differently.
+fn unavailable(error: impl std::fmt::Display) -> JsError {
+    js(format!("GPU unavailable: {error}"))
+}
+
 async fn open(
     instance: &wgpu::Instance,
     surface: &wgpu::Surface<'static>,
@@ -101,7 +106,7 @@ async fn open(
             ..Default::default()
         })
         .await
-        .map_err(js)?;
+        .map_err(unavailable)?;
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("terminal"),
@@ -110,7 +115,7 @@ async fn open(
             ..GpuResources::recommended_device_descriptor()
         })
         .await
-        .map_err(js)?;
+        .map_err(unavailable)?;
     let resources = GpuResources::new(&device, &queue);
     resources.install_device_lost_callback();
     Ok(Gpu {
@@ -128,6 +133,8 @@ struct State {
     /// The output revision on the canvas.
     presented: Option<u64>,
     effect_request: u32,
+    /// Settings that changed while the device was lost. Recovery applies them.
+    deferred: Option<(RenderOptions, Option<Fonts>)>,
 }
 
 struct Shared {
@@ -164,6 +171,15 @@ fn configure(options: &mut RenderOptions, files: &Fonts) -> Result<(), JsError> 
     Ok(())
 }
 
+/// Reject a damaged font file before it reaches the renderer.
+#[wasm_bindgen(js_name = checkFont)]
+pub fn check_font(file: &Uint8Array) -> Result<(), JsError> {
+    match font_families(&file.to_vec()).map_err(js)?.is_empty() {
+        true => Err(js("the file contains no usable font")),
+        false => Ok(()),
+    }
+}
+
 #[wasm_bindgen]
 impl WebGpuRenderer {
     pub async fn create(
@@ -198,6 +214,7 @@ impl WebGpuRenderer {
                 config: None,
                 presented: None,
                 effect_request: 0,
+                deferred: None,
             }),
         })))
     }
@@ -218,7 +235,7 @@ impl WebGpuRenderer {
     pub fn set_fonts(&self, files: Vec<Uint8Array>) -> Result<(), JsError> {
         let files = fonts(&files);
         let mut state = self.0.state.borrow_mut();
-        let mut options = state.renderer.options().clone();
+        let mut options = state.options().clone();
         configure(&mut options, &files)?;
         state.reconfigure(options, Some(files))
     }
@@ -238,7 +255,7 @@ impl WebGpuRenderer {
     ) -> Result<Vec<u32>, JsError> {
         let cell = CellMetrics::measure(&primary.to_vec(), font_size, line_height).map_err(js)?;
         let mut state = self.0.state.borrow_mut();
-        let mut options = state.renderer.options().clone();
+        let mut options = state.options().clone();
         options.font_size = font_size;
         options.cell_width = cell.cell_width;
         options.cell_height = cell.cell_height;
@@ -442,6 +459,9 @@ impl WebGpuRenderer {
                 state.layers = None;
                 state.config = None;
                 state.presented = None;
+                if let Some((options, files)) = state.deferred.take() {
+                    state.reconfigure(options, files).map_err(fail)?;
+                }
                 state.renderer.prepare_postprocess_shaders(&effects)
             };
             let prepared = match compile {
@@ -460,7 +480,19 @@ impl WebGpuRenderer {
 }
 
 impl State {
+    fn options(&self) -> &RenderOptions {
+        match &self.deferred {
+            Some((options, _)) => options,
+            None => self.renderer.options(),
+        }
+    }
+
     fn reconfigure(&mut self, options: RenderOptions, files: Option<Fonts>) -> Result<(), JsError> {
+        if self.renderer.device_loss().is_some() {
+            let earlier = self.deferred.take().and_then(|(_, files)| files);
+            self.deferred = Some((options, files.or(earlier)));
+            return Ok(());
+        }
         self.renderer.reconfigure(options, files).map_err(js)?;
         // Revisions restart with the replacement renderer.
         self.presented = None;

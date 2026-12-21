@@ -45,7 +45,7 @@ interface LocalTerminalBase {
 }
 
 /** The application draws JSON frames. */
-export interface LocalFrameOptions extends LocalTerminalBase {
+export interface LocalTerminalOptions extends LocalTerminalBase {
   terminal: LocalTerminal;
   surface?: undefined;
   /** Receive the current frame at mount and after output or resize, once per animation frame. */
@@ -66,8 +66,6 @@ export interface LocalSurfaceOptions extends LocalTerminalBase {
   captureScroll?: boolean;
 }
 
-export type LocalTerminalOptions = LocalFrameOptions | LocalSurfaceOptions;
-
 export interface LocalTerminalMount {
   focus(): void;
   resize(columns: number, rows: number): void;
@@ -76,4 +74,4 @@ export interface LocalTerminalMount {
 }
 
 /** Mount without moving focus. Shift+Tab leaves terminal input. Without a surface, wheel events scroll the page. */
-export function mountLocalTerminal(root: HTMLElement, options: LocalTerminalOptions): LocalTerminalMount;
+export function mountLocalTerminal(root: HTMLElement, options: LocalTerminalOptions | LocalSurfaceOptions): LocalTerminalMount;

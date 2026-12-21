@@ -172,7 +172,7 @@ so one canvas holds text, images and your own graphics.
 import { mountLocalTerminal } from '@reyamira/terminal-engine/local';
 import { createTextSurface } from '@reyamira/terminal-engine/text';
 import init, { LiveTerminal } from '@reyamira/terminal-engine/wasm';
-import { createWebGpuSurface, createWebGpuTerminal, JAPANESE_RANGES, WebGpuUnavailableError }
+import { createWebGpuSurface, createWebGpuTerminal, FontLoadError, JAPANESE_RANGES, WebGpuUnavailableError }
   from '@reyamira/terminal-engine/webgpu';
 
 const limits = { scrollbackLines: 5000, imageBytes: 32 * 1024 * 1024 };
@@ -183,7 +183,7 @@ try {
   canvas.dataset.terminalGrid = '';
   surface = await createWebGpuSurface({ canvas, terminal, fonts });
 } catch (error) {
-  if (!(error instanceof WebGpuUnavailableError)) throw error;
+  if (!(error instanceof WebGpuUnavailableError || error instanceof FontLoadError)) throw error;
   canvas.remove();
   terminal?.free();
   await init();
@@ -222,7 +222,10 @@ WOFF and WOFF2 are not supported. Let your server compress the files with Brotli
 The first font sets the cell size. Later fonts are fallbacks, in order. A bold or italic file of the first family supplies that style.
 Without such a file, the renderer makes bold and italic shapes from the regular font.
 A font with `ranges` loads only when one of its characters appears. Until then, that text shows a missing-glyph box.
-Listen for `onError` to learn that a font did not load. Call `surface.setFonts(fonts)` to replace the files.
+
+If the first font does not load, `createWebGpuSurface` rejects with `FontLoadError`.
+Any other font that fails goes to `onError`, and text continues without it.
+Call `surface.retryFonts()` to try failed fonts again, or `surface.setFonts(fonts)` to replace all files.
 
 Make small files from fonts that you can distribute. This needs fontTools:
 
@@ -279,7 +282,9 @@ Do not call `device.destroy()`. `surface.dispose()` releases the device, togethe
 
 After device loss, the surface calls `onDeviceLost`, creates a replacement and calls `onDevice` again.
 Create every pipeline, buffer and texture again in `onDevice`. Fonts, effects and terminal contents return by themselves.
-If recovery fails, `onError` receives the error. Call `surface.recover()` to try again.
+Drawing resumes when `onDevice` finishes. Output, resizes and font changes in the meantime are kept.
+If recovery fails, `onError` receives the error and the canvas stops updating. Input and readable text continue to work.
+Offer a control that calls `surface.recover()` to try again. The local example shows one.
 
 #### Read packed frames in another renderer
 
@@ -310,8 +315,14 @@ Several readers can follow one terminal. `terminal.frame()` still returns comple
 
 `LocalBackend` does not depend on a particular shell. For an interpreter with an `execute(line)` function, start from
 `crates/wasm/example/command-backend.js`, which adds a minimal line editor. A runtime with its own terminal input needs only an adapter.
+
+For a real shell, `crates/wasm/example/bashkit` runs [Bashkit](https://github.com/everruns/bashkit) with line editing, pipes, `vi` and images.
+Its `backend.js` is the complete adapter. Copy it into your application. Bashkit is a dependency of that example only, not of the SDK.
+Run `npm ci` in the example directory, then open `/example/bashkit/`. The check is `node crates/wasm/checks/bashkit.mjs`.
+
 Build the SDK and the font files above, serve `crates/wasm` as described below, and open `/example/local.html` for a complete integration.
-Run `node crates/wasm/checks/webgpu.mjs` to test it in Chrome on your GPU. Add `--software` for a computer without one.
+Run `node crates/wasm/checks/webgpu.mjs` to test it in Chrome on your GPU. Add `--software` for a computer without one, or `--firefox` for the renderer checks in Firefox.
+The renderer checks pass in Chrome and in Firefox 162 on Linux, with WebGPU enabled by preference in both. Safari is not tested.
 
 #### Limits
 
