@@ -320,3 +320,33 @@ fn owned_resize_answers_queued_queries_at_the_old_geometry() {
     assert!(text.contains("old-size-ok"), "{text:?}");
     assert!(text.contains("new-size-ok"), "{text:?}");
 }
+
+#[test]
+fn default_color_changes_update_untouched_and_erased_cells() {
+    let mut session = Session::replay(SessionOptions {
+        columns: 3,
+        rows: 2,
+        ..SessionOptions::default()
+    })
+    .unwrap();
+    session.feed(b"a\x1b[2;1H\x1b[41m\x1b[K").unwrap();
+    session.frame().unwrap();
+    // No cell is written after this, so only the color change can refresh rows.
+    session.feed(b"\x1b]11;#102030\x07").unwrap();
+    let frame = session.frame().unwrap();
+    assert_eq!(frame.background, 0x102030);
+    assert!(frame.lines[0].cells.iter().all(|cell| cell.bg == 0x102030));
+    assert!(
+        frame.lines[0]
+            .cells
+            .iter()
+            .all(|cell| !cell.background_explicit)
+    );
+    assert!(frame.lines[1].cells.iter().all(|cell| cell.bg != 0x102030));
+    assert!(
+        frame.lines[1]
+            .cells
+            .iter()
+            .all(|cell| cell.background_explicit)
+    );
+}

@@ -1,22 +1,36 @@
-import type { LiveTerminal } from './pkg/terminal_engine_wasm.js';
+import type { LiveTerminal, LiveTerminalOptions } from './pkg/terminal_engine_wasm.js';
+import type { WebGpuDeviceRequest } from './pkg-webgpu/terminal_engine_webgpu.js';
 import type { TerminalSurface } from './local.js';
 
-export interface TerminalFont {
-  /** CSS font family list. The browser supplies fallback, for example for Japanese. */
-  family: string;
-  /** CSS pixels. */
-  size: number;
-  /** Multiple of the size. Defaults to the font's own height, so box drawing connects. */
+export type { WebGpuDeviceRequest };
+/** An uncompressed TrueType or OpenType file: a URL, bytes, or a function that supplies either. */
+export type FontSource = string | URL | ArrayBuffer | ArrayBufferView
+  | (() => string | URL | ArrayBuffer | ArrayBufferView | Promise<string | URL | ArrayBuffer | ArrayBufferView>);
+
+/**
+ * The first font sets the cell size and draws text. Later fonts are fallbacks, in
+ * order, and supply bold or italic faces of the same family. With `ranges`, a font
+ * loads only after one of its characters appears.
+ */
+export type TerminalFont = FontSource | {
+  source: FontSource;
+  /** Inclusive code point pairs. The first font cannot have ranges. */
+  ranges?: readonly (readonly [number, number])[];
+};
+export const JAPANESE_RANGES: readonly (readonly [number, number])[];
+
+export interface TerminalFontOptions {
+  /** CSS pixels. Defaults to 16. */
+  size?: number;
+  /** Multiple of the size. Defaults to the font's own height. */
   lineHeight?: number;
-  weight?: string | number;
-  boldWeight?: string | number;
+  ligatures?: boolean;
 }
 
-/** Colors are 0xRRGGBB. */
+/** Colors are 0xRRGGBB. Terminal programs and the host set text colors with OSC sequences. */
 export interface TerminalTheme {
-  /** Null follows the terminal's cursor color, then its foreground. */
-  cursor?: number | null;
   selectionBackground?: number;
+  /** Null uses the renderer's default. */
   selectionForeground?: number | null;
   /** From 0 to 1. Applies to the default background, not to colored cells. */
   backgroundOpacity?: number;
@@ -35,10 +49,11 @@ export interface GridGeometry {
   readonly pixelRatio: number;
 }
 
-export interface TerminalScene {
-  /** Record passes here. Do not finish or submit it. */
+export interface HostScene {
+  readonly device: GPUDevice;
+  /** Shared by both layers and submitted by the SDK. Do not finish it. */
   readonly encoder: GPUCommandEncoder;
-  /** Attach with `loadOp: 'load'`. Contents are premultiplied. */
+  /** A transparent layer with the size of `geometry`. Attach it with `loadOp: 'load'`. */
   readonly view: GPUTextureView;
   readonly format: typeof PAINT_FORMAT;
   readonly geometry: GridGeometry;
@@ -47,54 +62,66 @@ export interface TerminalScene {
 
 export interface WebGpuSurfaceOptions {
   canvas: HTMLCanvasElement;
+  /** From `createWebGpuTerminal`. */
   terminal: LiveTerminal;
-  /** Share an application device. The application then owns loss recovery and disposal. */
-  device?: GPUDevice;
-  format?: 'bgra8unorm' | 'rgba8unorm';
-  font?: Partial<TerminalFont>;
+  fonts: readonly TerminalFont[];
+  font?: TerminalFontOptions;
   theme?: TerminalTheme;
   /** CSS pixels around the grid. */
   padding?: number;
-  /** Draw application graphics under the cells. Cells with a default background are transparent. */
-  below?(scene: TerminalScene): void;
-  /** Draw application graphics over the cells, before effects. */
-  above?(scene: TerminalScene): void;
+  /** Draw under the cells. Cells with the default background show this layer. */
+  below?(scene: HostScene): void;
+  /** Draw over the cells, before effects. */
+  above?(scene: HostScene): void;
   /** Trusted WGSL. See `setEffects`. */
   effects?: string[];
-  /** Create application pipelines here. Called at the start and after each recovery. */
-  onDevice?(device: GPUDevice): void;
-  onDeviceLost?(info: { reason: GPUDeviceLostReason; message: string; recovering: boolean }): void;
-  /** A failed recovery, or an image that the GPU cannot hold. */
+  /** Features and limits that host graphics need. */
+  deviceRequest?: WebGpuDeviceRequest;
+  /** Create host pipelines here. Called at the start and after each recovery. */
+  onDevice?(device: GPUDevice): void | Promise<void>;
+  /** Recovery starts by itself after this call. */
+  onDeviceLost?(info: { reason: GPUDeviceLostReason; message: string }): void;
+  /** A failed recovery or a font that did not load. */
   onError?(error: Error): void;
 }
 
 export interface WebGpuSurface extends TerminalSurface {
+  /** Created by the engine and replaced by recovery. */
   readonly device: GPUDevice;
   /** False between device loss and recovery. Rendering is then a no-op. */
   readonly ready: boolean;
   readonly geometry: GridGeometry;
-  /** Draw when something changed. `time` is seconds for effects and application passes. */
+  readonly nextDeadline: number | null;
+  /** Draw when something changed. `time` is seconds for effects and host graphics. */
   render(options?: { time?: number }): boolean;
-  /** Draw again although the terminal did not change. Call it for each animation frame. */
+  /** Host graphics changed. Call it for each animation frame. */
   invalidate(): void;
   /**
    * Replace the effect chain. Each source defines
    * `fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32>`. Never pass
-   * terminal output or other untrusted text. Invalid WGSL keeps the previous chain.
+   * terminal output or other untrusted text. The previous effects draw until the new
+   * ones are ready. Resolves to false when a later call replaced this one. Invalid
+   * WGSL rejects and keeps the previous effects.
    */
-  setEffects(sources: string[]): Promise<void>;
+  setEffects(sources: string[]): Promise<boolean>;
   setTheme(theme: TerminalTheme): void;
-  /** Resolves to the grid that now fits. Call without arguments after a web font loads. */
-  setFont(font?: Partial<TerminalFont>): Promise<{ columns: number; rows: number } | null>;
-  /** Rebuild after losing an application device. */
-  recover(device?: GPUDevice): Promise<void>;
+  /** Returns the grid that now fits. Resize the terminal to it. */
+  setFont(font: TerminalFontOptions): { columns: number; rows: number } | null;
+  /** Replace the font files. Resolves to the grid that now fits. */
+  setFonts(fonts: readonly TerminalFont[]): Promise<{ columns: number; rows: number } | null>;
+  /** Retry a failed recovery. */
+  recover(): Promise<void>;
 }
 
+/** Host pipelines that draw into a layer must target this format. */
 export const PAINT_FORMAT: 'rgba8unorm-srgb';
 
 export class WebGpuUnavailableError extends Error {
   readonly code: 'unsupported' | 'no-adapter' | 'no-device';
 }
 
-/** Rejects with `WebGpuUnavailableError`, before using the canvas, when no GPU is available. */
+/** Load the module early, or from another location. Checks for an adapter before downloading. */
+export function loadWebGpu(source?: string | URL | Request | Response | BufferSource | WebAssembly.Module): Promise<unknown>;
+/** Rejects with `WebGpuUnavailableError` before downloading the module when no GPU is available. */
+export function createWebGpuTerminal(columns: number, rows: number, options?: LiveTerminalOptions): Promise<LiveTerminal>;
 export function createWebGpuSurface(options: WebGpuSurfaceOptions): Promise<WebGpuSurface>;

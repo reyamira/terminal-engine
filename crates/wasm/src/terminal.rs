@@ -1,14 +1,9 @@
 //! Owns the native VT handles. No callbacks, PTY, filesystem or browser grants.
-use crate::recording::Size;
-use libghostty_vt_sys as ffi;
-use serde::Serialize;
-use std::{
-    ffi::c_void,
-    hash::{DefaultHasher, Hash, Hasher},
-    ptr,
+use crate::state::{
+    Limits, NativeCell, Result, Revisions, RowHashes, Scroll, SelectionUnit, Size, ViewState,
 };
-
-pub type Result<T, E = String> = std::result::Result<T, E>;
+use libghostty_vt_sys as ffi;
+use std::{ffi::c_void, ptr};
 
 pub struct Terminal {
     pub(crate) terminal: ffi::Terminal,
@@ -21,78 +16,6 @@ pub struct Terminal {
     pub size: Size,
     pub revisions: Revisions,
     pub view: ViewState,
-}
-
-/// Everything a browser session opts into. The default keeps no history or images.
-#[derive(Clone, Copy, Default)]
-pub struct Limits {
-    pub scrollback_lines: usize,
-    pub scrollback_bytes: usize,
-    pub image_bytes: u64,
-}
-
-/// The revision at which each part of the viewport last changed. Readers keep
-/// their own position, so several can follow one terminal and miss updates safely.
-#[derive(Default)]
-pub struct Revisions {
-    pub current: u64,
-    pub full: u64,
-    pub rows: Vec<u64>,
-    /// Contents of rows a packed reader has seen. Ghostty reports the rows a
-    /// cursor enters and leaves as dirty, so a dirty row may hold the same cells.
-    pub hashes: Vec<Option<u64>>,
-    pub images: u64,
-    pub state: u64,
-}
-
-#[derive(Clone, Default, PartialEq)]
-pub struct ViewState {
-    pub foreground: [u8; 3],
-    pub background: [u8; 3],
-    pub cursor: [u16; 2],
-    pub cursor_visible: bool,
-    pub cursor_blinking: bool,
-    pub cursor_wide_tail: bool,
-    pub cursor_style: ffi::CursorStyle::Type,
-    pub cursor_color: Option<[u8; 3]>,
-    pub scroll_total: u32,
-    pub scroll_offset: u32,
-    /// Bit positions are documented beside the decoder in `example/packed.js`.
-    pub modes: u32,
-}
-
-#[derive(Hash)]
-pub struct NativeCell<'a> {
-    pub text: &'a str,
-    pub foreground: [u8; 3],
-    pub background: [u8; 3],
-    pub explicit_background: bool,
-    pub underline_color: Option<[u8; 3]>,
-    pub flags: u16,
-    pub width: u8,
-    pub selected: bool,
-}
-
-#[derive(Serialize)]
-pub struct Cell {
-    pub text: String,
-    pub foreground: [u8; 3],
-    pub background: [u8; 3],
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub explicit_background: bool,
-    pub flags: u16,
-    pub width: u8,
-}
-
-#[derive(Serialize)]
-pub struct Frame {
-    pub columns: u16,
-    pub rows: u16,
-    pub cells: Vec<Vec<Cell>>,
-    pub default_background: [u8; 3],
-    pub cursor: Option<[u16; 2]>,
-    pub position_ms: f64,
-    pub exit_code: Option<i32>,
 }
 
 pub(crate) fn check(code: ffi::Result::Type) -> Result<()> {
@@ -160,6 +83,18 @@ impl Terminal {
                 ffi::TerminalOption::CLIPBOARD_WRITE_MAX_BYTES,
                 input(&0usize),
             ))?;
+            // Ghostty applies OSC 10 and 11 only when both colors have a default.
+            for (option, level) in [
+                (ffi::TerminalOption::COLOR_FOREGROUND, 255),
+                (ffi::TerminalOption::COLOR_BACKGROUND, 0),
+            ] {
+                let color = ffi::ColorRgb {
+                    r: level,
+                    g: level,
+                    b: level,
+                };
+                this.set(option, input(&color))?;
+            }
             this.configure_images(limits.image_bytes)?;
             check(ffi::ghostty_render_state_new(ptr::null(), &mut this.state))?;
             check(ffi::ghostty_render_state_row_iterator_new(
@@ -179,9 +114,10 @@ impl Terminal {
         Ok(this)
     }
 
-    pub fn write(&mut self, bytes: &[u8]) {
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
         // Handles stay live, bytes remain valid for the synchronous parser call.
         unsafe { ffi::ghostty_terminal_vt_write(self.terminal, bytes.as_ptr(), bytes.len()) }
+        Ok(())
     }
 
     pub fn resize(&mut self, size: Size) -> Result<()> {
@@ -298,7 +234,11 @@ impl Terminal {
             let view = self.read_view()?;
             let next = self.revisions.current + 1;
             let mut changed = false;
+            // Cells without their own color change too, but are not reported dirty.
+            let recolored =
+                (view.foreground, view.background) != (self.view.foreground, self.view.background);
             if dirty == ffi::RenderStateDirty::FULL
+                || recolored
                 || self.revisions.rows.len() != usize::from(self.size.rows)
             {
                 self.revisions.rows.clear();
@@ -475,43 +415,19 @@ impl Terminal {
         Ok(())
     }
 
-    pub fn frame(&mut self, position_ms: f64, exit_code: Option<i32>) -> Result<Frame> {
-        self.refresh()?;
-        let columns = usize::from(self.size.columns);
-        let mut cells: Vec<Vec<Cell>> = Vec::with_capacity(usize::from(self.size.rows));
-        self.visit_rows(
-            |_, _| true,
-            |y, cell| {
-                if cells.len() == y as usize {
-                    cells.push(Vec::with_capacity(columns));
-                }
-                cells[y as usize].push(Cell {
-                    text: cell.text.to_owned(),
-                    foreground: cell.foreground,
-                    background: cell.background,
-                    explicit_background: cell.explicit_background,
-                    flags: cell.flags,
-                    width: cell.width,
-                });
-                Ok(())
-            },
-        )?;
-        Ok(Frame {
-            columns: self.size.columns,
-            rows: self.size.rows,
-            cells,
-            default_background: self.view.background,
-            cursor: self.view.cursor_visible.then_some(self.view.cursor),
-            position_ms,
-            exit_code,
-        })
-    }
-
-    pub fn scroll(
-        &mut self,
-        tag: ffi::TerminalScrollViewportTag::Type,
-        value: ffi::TerminalScrollViewportValue,
-    ) -> Result<()> {
+    pub fn scroll(&mut self, scroll: Scroll) -> Result<()> {
+        use ffi::TerminalScrollViewportTag as Tag;
+        use ffi::TerminalScrollViewportValue as Value;
+        let (tag, value) = match scroll {
+            Scroll::Rows(delta) => (
+                Tag::DELTA,
+                Value {
+                    delta: delta as isize,
+                },
+            ),
+            Scroll::To(row) => (Tag::ROW, Value { row: row as usize }),
+            Scroll::Bottom => (Tag::BOTTOM, Value::default()),
+        };
         let behavior = ffi::TerminalScrollViewport { tag, value };
         unsafe {
             check(ffi::ghostty_terminal_scroll_viewport(
@@ -556,9 +472,9 @@ impl Terminal {
             rectangle: false,
         };
         let code = match unit {
-            SelectionUnit::Cells { rectangle } => {
+            SelectionUnit::Cells | SelectionUnit::Rectangle => {
                 selection.end = self.grid_ref(end)?;
-                selection.rectangle = rectangle;
+                selection.rectangle = matches!(unit, SelectionUnit::Rectangle);
                 ffi::Result::SUCCESS
             }
             SelectionUnit::Word => {
@@ -611,42 +527,6 @@ impl Terminal {
             result
         }
     }
-}
-
-/// Hashes consecutive cells of each visited row.
-#[derive(Default)]
-pub struct RowHashes {
-    finished: Vec<(u32, u64)>,
-    current: Option<(u32, DefaultHasher)>,
-}
-
-impl RowHashes {
-    pub fn add(&mut self, y: u32, cell: &NativeCell<'_>) {
-        if self.current.as_ref().is_none_or(|(row, _)| *row != y) {
-            self.close();
-            self.current = Some((y, DefaultHasher::new()));
-        }
-        if let Some((_, hasher)) = &mut self.current {
-            cell.hash(hasher);
-        }
-    }
-
-    fn close(&mut self) {
-        if let Some((row, hasher)) = self.current.take() {
-            self.finished.push((row, hasher.finish()));
-        }
-    }
-
-    pub fn finish(mut self) -> Vec<(u32, u64)> {
-        self.close();
-        self.finished
-    }
-}
-
-pub enum SelectionUnit {
-    Cells { rectangle: bool },
-    Word,
-    Line,
 }
 
 /// Safety: the formatter's terminal must be live, and the selection must be current.

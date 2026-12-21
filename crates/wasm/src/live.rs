@@ -1,10 +1,9 @@
 use crate::{
     packed::Packed,
-    recording::Size,
-    terminal::{Limits, SelectionUnit, Terminal},
+    state::{Limits, Scroll, SelectionUnit, Size},
+    terminal::Terminal,
 };
 use js_sys::{Reflect, Uint8Array, Uint32Array};
-use libghostty_vt_sys as ffi;
 use wasm_bindgen::prelude::*;
 
 const MAX_SCROLLBACK_LINES: f64 = 100_000.0;
@@ -31,7 +30,7 @@ export interface LiveTerminalOptions {
 /// A process-free VT for an ordered stream of host output.
 #[wasm_bindgen]
 pub struct LiveTerminal {
-    terminal: Terminal,
+    pub(crate) terminal: Terminal,
     scratch: Vec<u8>,
     packed: Packed,
     /// RGBA expansion of an image stored in another format.
@@ -109,6 +108,16 @@ impl LiveTerminal {
         ))
     }
 
+    #[wasm_bindgen(getter)]
+    pub fn columns(&self) -> u32 {
+        self.terminal.size.columns.into()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn rows(&self) -> u32 {
+        self.terminal.size.rows.into()
+    }
+
     /// Check the JS buffer before copying it into WebAssembly memory.
     pub fn feed(&mut self, output: &Uint8Array) -> Result<(), JsError> {
         let len = output.length() as usize;
@@ -117,8 +126,7 @@ impl LiveTerminal {
         }
         self.scratch.resize(len, 0);
         output.copy_to(&mut self.scratch);
-        self.terminal.write(&self.scratch);
-        Ok(())
+        self.terminal.write(&self.scratch).map_err(js)
     }
 
     pub fn resize(&mut self, columns: f64, rows: f64) -> Result<(), JsError> {
@@ -188,48 +196,42 @@ impl LiveTerminal {
     /// Undefined after the image is deleted or evicted.
     #[wasm_bindgen(js_name = imageInfo)]
     pub fn image_info(&self, id: u32) -> Result<Option<Vec<u32>>, JsError> {
-        Ok(self.terminal.image(id).map_err(js)?.map(|image| {
-            vec![
-                image.width,
-                image.height,
-                image.generation as u32,
-                (image.generation >> 32) as u32,
-            ]
-        }))
+        self.terminal
+            .with_image(id, |image| {
+                Ok(vec![
+                    image.width,
+                    image.height,
+                    image.generation as u32,
+                    (image.generation >> 32) as u32,
+                ])
+            })
+            .map_err(js)
     }
 
     /// Borrowed straight-alpha RGBA bytes. Upload or copy them immediately.
     #[wasm_bindgen(js_name = imagePixels)]
     pub fn image_pixels(&mut self, id: u32) -> Result<Option<Uint8Array>, JsError> {
-        use ffi::KittyImageFormat as Format;
-        let Some(image) = self.terminal.image(id).map_err(js)? else {
-            return Ok(None);
-        };
-        self.pixels = Vec::new();
-        if image.format == Format::RGBA {
-            return Ok(Some(unsafe { Uint8Array::view(image.pixels) }));
-        }
-        self.pixels
-            .reserve_exact(image.width as usize * image.height as usize * 4);
-        match image.format {
-            Format::RGB => {
-                for &[r, g, b] in image.pixels.as_chunks().0 {
-                    self.pixels.extend([r, g, b, 255]);
+        let mut rgba = Vec::new();
+        let native = self
+            .terminal
+            .with_image(id, |image| {
+                if image.channels == 4 {
+                    return Ok(Some(unsafe { Uint8Array::view(image.pixels) }));
                 }
-            }
-            Format::GRAY_ALPHA => {
-                for &[luma, alpha] in image.pixels.as_chunks().0 {
-                    self.pixels.extend([luma, luma, luma, alpha]);
+                rgba.reserve_exact(image.width as usize * image.height as usize * 4);
+                for pixel in image.pixels.chunks_exact(usize::from(image.channels)) {
+                    rgba.extend(match *pixel {
+                        [luma] => [luma, luma, luma, 255],
+                        [luma, alpha] => [luma, luma, luma, alpha],
+                        [r, g, b] => [r, g, b, 255],
+                        _ => unreachable!("channels are at most four"),
+                    });
                 }
-            }
-            Format::GRAY => {
-                for &luma in image.pixels {
-                    self.pixels.extend([luma, luma, luma, 255]);
-                }
-            }
-            _ => return Err(JsError::new("unsupported stored image format")),
-        }
-        Ok(Some(unsafe { Uint8Array::view(&self.pixels) }))
+                Ok(None)
+            })
+            .map_err(js)?;
+        self.pixels = rgba;
+        Ok(native.map(|view| view.unwrap_or_else(|| unsafe { Uint8Array::view(&self.pixels) })))
     }
 
     /// Advance animated images on a monotonic millisecond clock.
@@ -245,36 +247,19 @@ impl LiveTerminal {
 
     /// Move the viewport by rows. Negative values show older output.
     pub fn scroll(&mut self, rows: i32) -> Result<(), JsError> {
-        self.terminal
-            .scroll(
-                ffi::TerminalScrollViewportTag::DELTA,
-                ffi::TerminalScrollViewportValue {
-                    delta: rows as isize,
-                },
-            )
-            .map_err(js)
+        self.terminal.scroll(Scroll::Rows(rows)).map_err(js)
     }
 
     /// Put an absolute row at the top of the viewport. Row zero is the oldest line.
     #[wasm_bindgen(js_name = scrollToRow)]
     pub fn scroll_to_row(&mut self, row: u32) -> Result<(), JsError> {
-        self.terminal
-            .scroll(
-                ffi::TerminalScrollViewportTag::ROW,
-                ffi::TerminalScrollViewportValue { row: row as usize },
-            )
-            .map_err(js)
+        self.terminal.scroll(Scroll::To(row)).map_err(js)
     }
 
     /// Follow new output again.
     #[wasm_bindgen(js_name = scrollToBottom)]
     pub fn scroll_to_bottom(&mut self) -> Result<(), JsError> {
-        self.terminal
-            .scroll(
-                ffi::TerminalScrollViewportTag::BOTTOM,
-                ffi::TerminalScrollViewportValue::default(),
-            )
-            .map_err(js)
+        self.terminal.scroll(Scroll::Bottom).map_err(js)
     }
 
     /// Select between two cells, inclusive. Rows are absolute, as in `scrollToRow`.
@@ -288,7 +273,11 @@ impl LiveTerminal {
     ) -> Result<(), JsError> {
         self.terminal
             .select(
-                SelectionUnit::Cells { rectangle },
+                if rectangle {
+                    SelectionUnit::Rectangle
+                } else {
+                    SelectionUnit::Cells
+                },
                 [start_column, start_row],
                 [end_column, end_row],
             )
@@ -318,7 +307,7 @@ impl LiveTerminal {
 
     /// Selected plain text, including scrolled-out rows. Empty without a selection.
     #[wasm_bindgen(js_name = selectionText)]
-    pub fn selection_text(&self) -> Result<String, JsError> {
+    pub fn selection_text(&mut self) -> Result<String, JsError> {
         self.terminal.selection_text().map_err(js)
     }
 
@@ -347,19 +336,4 @@ impl LiveTerminal {
             self.terminal.size.cell_height,
         )
     }
-}
-
-/// WGSL shared with the native renderer, so one effect source runs on both.
-#[wasm_bindgen(js_name = shaderSource)]
-pub fn shader_source(name: &str) -> Option<String> {
-    match name {
-        "effects" => Some(include_str!(
-            "../../../src/graphics/wgpu_renderer/shaders/effects.wgsl"
-        )),
-        "resolve" => Some(include_str!(
-            "../../../src/graphics/wgpu_renderer/shaders/resolve.wgsl"
-        )),
-        _ => None,
-    }
-    .map(str::to_owned)
 }

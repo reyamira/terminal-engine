@@ -1,6 +1,9 @@
 //! Packed incremental frames. Buffers are reused; JavaScript reads them in place.
 //! `example/packed.js` is the only decoder of this layout. Change both together.
-use crate::terminal::{Result, RowHashes, Terminal};
+use crate::{
+    state::{Result, RowHashes},
+    terminal::Terminal,
+};
 use libghostty_vt_sys as ffi;
 
 pub const VERSION: u32 = 1;

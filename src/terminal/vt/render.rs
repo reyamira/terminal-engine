@@ -134,7 +134,12 @@ impl Renderer {
         let captured = snapshot.overscan()?;
         let capture_changed = captured.above != self.frame.overscan_above
             || captured.below != self.frame.overscan_below;
-        if force || screen_changed || dimensions_changed || capture_changed {
+        let colors = snapshot.colors()?;
+        let (background, foreground) = (rgb(colors.background), rgb(colors.foreground));
+        // Cells store resolved colors, but Ghostty does not report rows as dirty
+        // when only the default colors change.
+        let recolored = background != self.frame.background || foreground != self.frame.foreground;
+        if force || screen_changed || dimensions_changed || capture_changed || recolored {
             snapshot.set_dirty(Dirty::Full)?;
         }
         self.images.update(
@@ -152,9 +157,8 @@ impl Renderer {
         self.frame.rows = rows;
         self.frame.overscan_above = captured.above;
         self.frame.overscan_below = captured.below;
-        let colors = snapshot.colors()?;
-        self.frame.background = rgb(colors.background);
-        self.frame.foreground = rgb(colors.foreground);
+        self.frame.background = background;
+        self.frame.foreground = foreground;
         // Native dirty flags accumulate until a frame client consumes the rows.
         if capture.is_some() {
             let dirty_state = snapshot.dirty()?;
@@ -244,12 +248,14 @@ impl Renderer {
                     };
                     let style = cell.style()?;
                     let mut fg = cell.fg_color()?.unwrap_or(colors.foreground);
-                    let mut bg = cell.bg_color()?.unwrap_or(colors.background);
+                    let background = cell.bg_color()?;
+                    let mut bg = background.unwrap_or(colors.background);
                     if style.inverse {
                         std::mem::swap(&mut fg, &mut bg);
                     }
                     target.pre_faint_foreground = (style.faint || style.invisible).then(|| rgb(fg));
-                    target.background_explicit = !matches!(style.bg_color, StyleColor::None);
+                    // Erased cells keep their SGR background without a style.
+                    target.background_explicit = background.is_some();
                     if style.faint {
                         fg = Rgb {
                             r: fg.r / 2,

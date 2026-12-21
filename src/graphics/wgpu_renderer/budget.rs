@@ -137,7 +137,10 @@ impl GpuRenderer {
         );
         let mut usage = GpuMemoryUsage {
             texture_bytes: if self.external_target { 0 } else { output },
-            external_texture_bytes: if self.external_target { output } else { 0 },
+            external_texture_bytes: self
+                .layers
+                .texture_bytes()
+                .saturating_add(if self.external_target { output } else { 0 }),
             // Positioned bindings retain immutable placement uniforms.
             buffer_bytes: self
                 .vertex_buffer

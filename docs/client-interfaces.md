@@ -165,34 +165,41 @@ When unmounting, call `session.dispose()` before `terminal.free()`.
 
 ### Draw with WebGPU
 
-Supply a `surface` instead of `onFrame` to let the SDK draw. One canvas then holds text, images and your own graphics.
+Supply a `surface` instead of `onFrame` to let the SDK draw. The native engine renderer runs in the browser,
+so one canvas holds text, images and your own graphics.
 
 ```js
 import { mountLocalTerminal } from '@reyamira/terminal-engine/local';
-import { createWebGpuSurface, WebGpuUnavailableError } from '@reyamira/terminal-engine/webgpu';
 import { createTextSurface } from '@reyamira/terminal-engine/text';
 import init, { LiveTerminal } from '@reyamira/terminal-engine/wasm';
+import { createWebGpuSurface, createWebGpuTerminal, JAPANESE_RANGES, WebGpuUnavailableError }
+  from '@reyamira/terminal-engine/webgpu';
 
-await init();
-const terminal = LiveTerminal.withOptions(80, 24, {
-  scrollbackLines: 5000,
-  imageBytes: 32 * 1024 * 1024,
-});
-const font = { family: '"JetBrains Mono", monospace', size: 16 };
-let surface;
+const limits = { scrollbackLines: 5000, imageBytes: 32 * 1024 * 1024 };
+const fonts = ['/fonts/latin.ttf', '/fonts/latin-bold.ttf', { source: '/fonts/japanese.otf', ranges: JAPANESE_RANGES }];
+let terminal, surface;
 try {
+  terminal = await createWebGpuTerminal(80, 24, limits);
   canvas.dataset.terminalGrid = '';
-  surface = await createWebGpuSurface({ canvas, terminal, font });
+  surface = await createWebGpuSurface({ canvas, terminal, fonts });
 } catch (error) {
   if (!(error instanceof WebGpuUnavailableError)) throw error;
   canvas.remove();
-  surface = createTextSurface({ viewport, terminal, font });
+  terminal?.free();
+  await init();
+  terminal = LiveTerminal.withOptions(80, 24, limits);
+  surface = createTextSurface({ viewport, terminal });
 }
 const session = mountLocalTerminal(container, { viewport, terminal, surface, backend });
 ```
 
+The WebGPU module is a separate download. The SDK checks for a GPU adapter before it requests the module.
+Clients that do not import `/webgpu`, and browsers without WebGPU, never download it.
+Create the terminal with `createWebGpuTerminal`, because the renderer reads it in the same WASM memory.
+
 Put the canvas inside `viewport`, and give `viewport` a size. The container needs `position: relative`.
 The mount follows the size of the viewport and the display density. It resizes the terminal and calls `backend.resize`.
+The canvas covers whole cells. The mount gives the rest of the viewport the terminal's background color.
 When unmounting, call `session.dispose()`, `surface.dispose()` and `terminal.free()` in that order.
 
 The mount also supplies the browser behavior that a canvas lacks:
@@ -207,15 +214,43 @@ The mount also supplies the browser behavior that a canvas lacks:
 Set `captureScroll: false` to keep wheel scrolling for the page.
 The text surface has no colors, cursor or images, but it accepts the same input.
 
+#### Supply fonts
+
+A browser does not give WASM its installed fonts. Supply uncompressed TrueType or OpenType files as URLs, bytes or functions.
+WOFF and WOFF2 are not supported. Let your server compress the files with Brotli or gzip instead.
+
+The first font sets the cell size. Later fonts are fallbacks, in order. A bold or italic file of the first family supplies that style.
+Without such a file, the renderer makes bold and italic shapes from the regular font.
+A font with `ranges` loads only when one of its characters appears. Until then, that text shows a missing-glyph box.
+Listen for `onError` to learn that a font did not load. Call `surface.setFonts(fonts)` to replace the files.
+
+Make small files from fonts that you can distribute. This needs fontTools:
+
+```sh
+crates/wasm/subset-fonts.py --latin NotoSansMono-Regular.ttf --latin-bold NotoSansMono-Bold.ttf \
+  --japanese NotoSansCJK-Regular.ttc
+```
+
+| File from Noto fonts | Coverage | Brotli size |
+| --- | --- | ---: |
+| `latin.ttf` | Latin, Greek, Cyrillic, punctuation, currency, arrows, symbols | 109 KB |
+| `latin-bold.ttf` | The same characters in bold | 112 KB |
+| `japanese.otf` | JIS X 0208 and half-width katakana, regular weight | 1,401 KB |
+
+JIS X 0208 has the kana and 6,355 kanji of ordinary text. Rare names can need characters outside it.
+The renderer draws box, block, Braille and Powerline symbols itself, so fonts do not need them.
+No emoji font is included. Add one to `fonts` if your output needs emoji.
+
 #### Add application graphics and effects
 
-`below` and `above` receive the frame's command encoder and texture view. Use `loadOp: 'load'` and pipelines that target `PAINT_FORMAT`.
-Cells with the default background are transparent to graphics drawn by `below`.
+`below` and `above` draw into transparent layers under and over the cells. Use the given encoder and view with `loadOp: 'load'`.
+Pipelines must target `PAINT_FORMAT`. Colors are premultiplied. Cells with the default background show the lower layer.
 `geometry` gives the grid origin and cell size in canvas pixels, so graphics can align with text.
 
 ```js
 surface = await createWebGpuSurface({
-  canvas, terminal, device,
+  canvas, terminal, fonts,
+  deviceRequest: { features: ['float32-filterable'], limits: { maxBindGroups: 4 } },
   onDevice(device) { pipeline = createPipeline(device, PAINT_FORMAT); },
   below({ encoder, view, geometry, time }) { drawScene(encoder, view, geometry, time); },
   effects: [`fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
@@ -224,16 +259,32 @@ surface = await createWebGpuSurface({
 });
 ```
 
-Effects use the same WGSL contract as the [native renderer](rendering.md). Supply only trusted source, never terminal output.
-The surface draws when the terminal changes. For animation, call `surface.invalidate()` once for each animation frame.
+The layers are retained. Terminal output redraws only its own rows and does not call your functions.
+Call `surface.invalidate()` when your graphics change, for example once for each animation frame.
+A frame uses one terminal submission, plus one submission when your graphics change.
 
-Pass `device` to share your application's `GPUDevice`. Without it, the surface requests and owns one.
-After device loss, an owned device recovers by itself. For a shared device, call `surface.recover(replacement)` from `onDeviceLost`.
-`onDevice` runs again after each recovery so that you can rebuild your pipelines.
+Effects use the same WGSL contract as the [native renderer](rendering.md) and cover text, images and your graphics.
+Supply only trusted source, never terminal output. Effects redraw the complete grid on each draw.
+`surface.setEffects(sources)` compiles while the previous effects continue to draw. If calls overlap, the last one wins.
+
+#### Share the device
+
+The engine creates the `GPUDevice` and shares it through `onDevice` and `surface.device`. It cannot use a device that you created.
+Use `deviceRequest` for the features and limits that your graphics need. Unknown names reject with an ordinary error.
+A request that the GPU cannot satisfy rejects with `WebGpuUnavailableError` and the code `no-device`.
+
+You can submit your own command encoders to `device.queue` at any time. You cannot record into the engine's encoder.
+Submit work that a layer depends on before the next `render`. Queue order then keeps the result correct.
+Do not call `device.destroy()`. `surface.dispose()` releases the device, together with everything that you created on it.
+
+After device loss, the surface calls `onDeviceLost`, creates a replacement and calls `onDevice` again.
+Create every pipeline, buffer and texture again in `onDevice`. Fonts, effects and terminal contents return by themselves.
+If recovery fails, `onError` receives the error. Call `surface.recover()` to try again.
 
 #### Read packed frames in another renderer
 
 `FrameReader` from `@reyamira/terminal-engine/packed` supplies only the rows that changed after your last successful draw.
+It works with terminals from both modules.
 
 ```js
 const reader = new FrameReader(terminal);
@@ -259,7 +310,7 @@ Several readers can follow one terminal. `terminal.frame()` still returns comple
 
 `LocalBackend` does not depend on a particular shell. For an interpreter with an `execute(line)` function, start from
 `crates/wasm/example/command-backend.js`, which adds a minimal line editor. A runtime with its own terminal input needs only an adapter.
-Build the SDK, serve `crates/wasm` as described below, and open `/example/local.html` for a complete integration.
+Build the SDK and the font files above, serve `crates/wasm` as described below, and open `/example/local.html` for a complete integration.
 Run `node crates/wasm/checks/webgpu.mjs` to test it in Chrome on your GPU. Add `--software` for a computer without one.
 
 #### Limits
@@ -267,7 +318,6 @@ Run `node crates/wasm/checks/webgpu.mjs` to test it in Chrome on your GPU. Add `
 `scrollbackLines` accepts up to 100,000 lines. Ghostty removes history in pages, so slightly more can remain.
 `imageBytes` limits decoded images for each screen. Images arrive only as inline data, never from files or shared memory.
 Without `withOptions`, a terminal keeps no history and no images.
-The canvas draws a steady cursor and ignores blinking text. It does not draw ligatures.
 
 ## Browser replay
 

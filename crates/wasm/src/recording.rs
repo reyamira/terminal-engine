@@ -1,5 +1,6 @@
 //! Portable subset of `interchange::Recording` and asciicast v2.
 //! Native snapshots and input events never reach the terminal.
+use crate::state::Size;
 use serde::{Deserialize, Deserializer, de};
 use std::time::Duration;
 
@@ -10,32 +11,11 @@ const MAX_SECONDS: u64 = 86_400;
 // Repeated large resizes must not turn a small recording into unbounded reflow work.
 const MAX_RESIZE_CELLS: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy, Deserialize)]
-pub struct Size {
-    pub columns: u16,
-    pub rows: u16,
-    pub cell_width: u32,
-    pub cell_height: u32,
-}
-
 impl Size {
     fn validate(self) -> Result<(), String> {
         self.validate_grid()?;
         if usize::from(self.columns) * usize::from(self.rows) > 32_768 {
             return Err("terminal dimensions exceed browser replay limits".into());
-        }
-        Ok(())
-    }
-
-    pub fn validate_grid(self) -> Result<(), String> {
-        if self.columns == 0
-            || self.rows == 0
-            || self.columns > 512
-            || self.rows > 256
-            || self.cell_width > 256
-            || self.cell_height > 256
-        {
-            return Err("terminal dimensions exceed browser limits".into());
         }
         Ok(())
     }

@@ -204,6 +204,22 @@ it and evicts inactive views. Restore normal pressure when the host recovers.
 After device loss, create a replacement `GpuResources` pool and await
 `recover(&resources)`. Rebind external targets and supply visible sources again.
 
+If the renderer cannot stay borrowed across an `await`, call `rebind(&resources)`.
+Then prepare its shader chain again as described below.
+
+Use `set_host_layers(below, above)` to composite application textures under and over
+the terminal, before postprocessing. The textures must match the output size and use
+`Rgba8Unorm` with an `Rgba8UnormSrgb` view. The renderer retains them. Call
+`host_layers_changed()` after drawing into them again, and replace them after a resize.
+
+`set_postprocess_shaders` waits while it borrows the renderer. To continue drawing,
+await `prepare_postprocess_shaders(&shaders)?` separately, then call `install_postprocess`.
+
+Use `GpuResources::renderer_with_fonts` to supply font files as bytes. `CellMetrics::measure`
+gives the matching cell size and baseline. `font_families` lists the names in a file.
+`reconfigure(options, fonts)` changes fonts, sizes or colors and keeps effects and layers.
+The [browser SDK](client-interfaces.md#draw-with-webgpu) uses this renderer through WebGPU.
+
 Both portable renderers use `RenderOptions.typography`. For example,
 `options.typography.features = vec![(*b"ss01", 1)]` selects a stylistic set.
 Use `ShapingBoundary::Cell` to prevent ligatures across cell boundaries.

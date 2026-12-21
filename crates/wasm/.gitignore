@@ -1,3 +1,5 @@
 /target/
 /host/target/
 /example/pkg/
+/example/pkg-webgpu/
+/example/fonts/

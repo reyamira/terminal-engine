@@ -15,13 +15,19 @@ REQUIRED = {
     "package.json", "example/client.js", "example/client.d.ts", "example/connection.js",
     "example/local.js", "example/local.d.ts", "example/packed.js", "example/packed.d.ts",
     "example/screen.js", "example/text-mirror.js", "example/text-surface.js", "example/text-surface.d.ts",
-    "example/webgpu.js", "example/webgpu.d.ts", "example/webgpu-shaders.js", "example/glyphs.js",
+    "example/webgpu.js", "example/webgpu.d.ts", "example/fonts.js", "subset-fonts.py",
     "example/delta.js", "example/input.js", "example/graphics.js", "example/view.js",
     "example/view.css", "example/pkg/terminal_engine_wasm.js",
     "example/pkg/terminal_engine_wasm.d.ts", "example/pkg/terminal_engine_wasm_bg.wasm",
     "example/pkg/LICENSE-MIT", "example/pkg/LICENSE-APACHE", "example/pkg/SHA256SUMS",
     "example/pkg/licenses/cargo-inventory.json", "example/pkg/licenses/native/NOTICE",
+    "example/pkg-webgpu/terminal_engine_webgpu.js", "example/pkg-webgpu/terminal_engine_webgpu.d.ts",
+    "example/pkg-webgpu/terminal_engine_webgpu_bg.wasm",
+    "example/pkg-webgpu/LICENSE-MIT", "example/pkg-webgpu/LICENSE-APACHE", "example/pkg-webgpu/SHA256SUMS",
+    "example/pkg-webgpu/licenses/cargo-inventory.json", "example/pkg-webgpu/licenses/native/NOTICE",
 }
+# Each generated WASM module carries its own notices and checksums.
+MODULES = {"example/pkg/": (), "example/pkg-webgpu/": ("--features", "webgpu")}
 
 
 def validate(version=None):
@@ -87,9 +93,11 @@ def notices(destination, manifests):
     for path in (ROOT / "resources/ghostty").glob("NOTICE*.txt"):
         shutil.copyfile(path, licenses / path.name)
     packages = {}
-    for manifest, platform in manifests:
+    for manifest, platform, *features in manifests:
+        # Without a selection, cover every feature that the manifest offers.
+        selected = features[0] if features else ("--all-features",)
         metadata = json.loads(subprocess.check_output(
-            ["cargo", "metadata", "--locked", "--offline", "--all-features", "--format-version=1",
+            ["cargo", "metadata", "--locked", "--offline", *selected, "--format-version=1",
              "--filter-platform", platform, "--manifest-path", str(manifest)], cwd=ROOT, text=True))
         for package in metadata["packages"]:
             packages[package["id"]] = package
@@ -106,7 +114,14 @@ def notices(destination, manifests):
                 paths.add(source / package["license_file"])
             # Some dual-licensed crates ship only the SPDX declaration.
             # Distribute these under the Apache option with its full text.
-            if not paths and package.get("license") == "MIT OR Apache-2.0":
+            if not paths and package["name"] == "harfrust":
+                # The crate omits its MIT notice. This copy comes from its release commit.
+                target.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(BROWSER / "licenses/HARFRUST-MIT", target / "LICENSE-MIT")
+                row["notices"] = ["LICENSE-MIT"]
+                inventory.append(row)
+                continue
+            if not paths and package.get("license") in ("MIT OR Apache-2.0", "Apache-2.0"):
                 target.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / "LICENSE-APACHE", target / "LICENSE-APACHE")
                 row["selected_license"] = "Apache-2.0"
@@ -155,21 +170,23 @@ def validate_archive(path, version=None):
         if packed != package:
             raise ValueError("Packed browser metadata differs from package.json")
         for name in files:
-            if name not in REQUIRED and not name.startswith("example/pkg/licenses/") and not (
-                    name.startswith("example/pkg/") and name.endswith(".d.ts")) and name not in (
+            generated = any(name.startswith(module + "licenses/") or (name.startswith(module) and name.endswith(".d.ts"))
+                            for module in MODULES)
+            if name not in REQUIRED and not generated and name not in (
                         "README", "README.md", "LICENSE", "LICENSE.md"):
                 raise ValueError(f"Unexpected browser npm payload: {name}")
-        sums = archive.extractfile(files["example/pkg/SHA256SUMS"]).read().decode()
-        covered = set()
-        for line in sums.splitlines():
-            digest, name = line.split("  ", 1)
-            key = "example/pkg/" + name
-            if key not in files or key in covered:
-                raise ValueError(f"Invalid SDK checksum entry: {name}")
-            with archive.extractfile(files[key]) as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                    raise ValueError(f"SDK checksum mismatch: {name}")
-            covered.add(key)
-        if covered != {name for name in files if name.startswith("example/pkg/")} - {"example/pkg/SHA256SUMS"}:
-            raise ValueError("SDK checksums do not cover every generated file and notice")
+        for module in MODULES:
+            sums = archive.extractfile(files[module + "SHA256SUMS"]).read().decode()
+            covered = set()
+            for line in sums.splitlines():
+                digest, name = line.split("  ", 1)
+                key = module + name
+                if key not in files or key in covered:
+                    raise ValueError(f"Invalid SDK checksum entry: {name}")
+                with archive.extractfile(files[key]) as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                        raise ValueError(f"SDK checksum mismatch: {name}")
+                covered.add(key)
+            if covered != {name for name in files if name.startswith(module)} - {module + "SHA256SUMS"}:
+                raise ValueError("SDK checksums do not cover every generated file and notice")
     return package

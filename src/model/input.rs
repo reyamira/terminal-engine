@@ -275,6 +275,15 @@ pub struct SelectionInput {
     pub rectangle: bool,
 }
 
+/// What `Session::select_retained` selects between or at its positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionUnit {
+    Cells,
+    Rectangle,
+    Word,
+    Line,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

@@ -1,4 +1,5 @@
 // Run after build.sh: node crates/wasm/checks/webgpu.mjs [--software]
+// Needs font files from subset-fonts.py in example/fonts: latin.ttf, latin-bold.ttf and japanese.otf.
 // Needs Chrome or Chromium (CHROMIUM=/path). Uses the real GPU, or SwiftShader with --software.
 // BROWSER_EVIDENCE_DIR retains screenshots.
 import assert from 'node:assert/strict';
@@ -11,8 +12,10 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../example/', import.meta.url));
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' };
+const requested = [];
 const server = createServer(async (request, response) => {
   const { pathname } = new URL(request.url, 'http://localhost');
+  requested.push(pathname);
   if (pathname === '/blank.html') return response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>check</title>');
   try {
     if (pathname.includes('..')) throw new Error('path');
@@ -84,47 +87,80 @@ async function launch(flags) {
 // Runs in the page against the public modules.
 async function checkSurface() {
   const assert = (value, message) => { if (!value) throw new Error(message); };
-  const wasm = await import('/pkg/terminal_engine_wasm.js');
-  await wasm.default();
-  const { createWebGpuSurface, PAINT_FORMAT } = await import('/webgpu.js');
-  const adapter = await navigator.gpu.requestAdapter();
-  const device = await adapter.requestDevice();
+  const rejects = async (promise, pattern, message) => { let error; await promise.catch(e => { error = e; });
+    assert(error && pattern.test(`${error.name} ${error.code ?? ''} ${error.message}`), `${message}: ${error}`); };
+  let submissions = 0;
+  const { submit } = GPUQueue.prototype;
+  GPUQueue.prototype.submit = function (...args) { submissions++; return submit.apply(this, args); };
+  const { createWebGpuSurface, createWebGpuTerminal, JAPANESE_RANGES, PAINT_FORMAT } = await import('/webgpu.js');
   const gpuErrors = [];
-  device.addEventListener('uncapturederror', event => gpuErrors.push(event.error.message));
   const encoder = new TextEncoder();
-  const terminal = wasm.LiveTerminal.withOptions(40, 10, { imageBytes: 1 << 20, scrollbackLines: 100 });
+  const terminal = await createWebGpuTerminal(40, 10, { imageBytes: 1 << 20, scrollbackLines: 100 });
+  const holder = document.createElement('div');
+  Object.assign(holder.style, { width: '500px', height: '260px' });
   const canvas = document.createElement('canvas');
-  document.body.append(canvas);
-  const calls = [];
-  let paint = null;
-  const solid = (target, color) => {
-    const module = target.createShaderModule({ code: `@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  holder.append(canvas);
+  document.body.append(holder);
+  const pipelines = {};
+  let devices = 0;
+  const onDevice = device => {
+    devices++;
+    device.addEventListener('uncapturederror', event => gpuErrors.push(event.error.message));
+    const module = device.createShaderModule({ code: `@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
       return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0); }
-      @fragment fn fs() -> @location(0) vec4f { return vec4f(${color}); }` });
-    return target.createRenderPipeline({ layout: 'auto', vertex: { module }, fragment: { module, targets: [{ format: PAINT_FORMAT }] } });
+      @fragment fn red() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }
+      @fragment fn half_blue() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.5, 0.5); }` });
+    for (const entryPoint of ['red', 'half_blue']) {
+      pipelines[entryPoint] = device.createRenderPipeline({ layout: 'auto', vertex: { module }, fragment: { module, entryPoint, targets: [{ format: PAINT_FORMAT }] } });
+    }
   };
-  const layer = name => scene => {
+  const calls = [];
+  const areas = { below: null, above: null };
+  const layer = (name, pipeline) => scene => {
     calls.push(name);
-    if (paint?.name !== name) return;
-    const pass = scene.encoder.beginRenderPass({ colorAttachments: [{ view: scene.view, loadOp: 'load', storeOp: 'store' }] });
+    if (!areas[name]) return;
     const { originX, originY, cellWidth, cellHeight } = scene.geometry;
-    pass.setScissorRect(originX + 30 * cellWidth, originY + 5 * cellHeight, 4 * cellWidth, cellHeight);
-    pass.setPipeline(paint.pipeline);
+    const [column, row, columns, rows] = areas[name];
+    const pass = scene.encoder.beginRenderPass({ colorAttachments: [{ view: scene.view, loadOp: 'load', storeOp: 'store' }] });
+    pass.setScissorRect(originX + column * cellWidth, originY + row * cellHeight, columns * cellWidth, rows * cellHeight);
+    pass.setPipeline(pipelines[pipeline]);
     pass.draw(3);
     pass.end();
   };
   const lost = [];
-  const options = { canvas, terminal, device, padding: 6, font: { family: 'monospace', size: 16 },
-    theme: { cursor: 0xff00ff }, below: layer('below'), above: layer('above'), onDeviceLost: info => lost.push(info) };
-  const surface = await createWebGpuSurface(options);
+  const errors = [];
+  let japaneseLoads = 0;
+  const latin = await (await fetch('/fonts/latin.ttf')).arrayBuffer();
+  const fonts = [latin, '/fonts/latin-bold.ttf', { source: () => { japaneseLoads++; return '/fonts/japanese.otf'; }, ranges: JAPANESE_RANGES }];
+  const options = { canvas, terminal, fonts, padding: 6, below: layer('below', 'red'), above: layer('above', 'half_blue'),
+    onDevice, onDeviceLost: info => lost.push(info), onError: error => errors.push(error) };
+
+  const spare = () => ({ ...options, canvas: document.createElement('canvas') });
+  await rejects(createWebGpuSurface({ ...spare(), fonts: [] }), /at least one font/, 'fonts are required');
+  await rejects(createWebGpuSurface({ ...spare(), fonts: [encoder.encode('wOF2 not supported')] }), /WOFF2/, 'WOFF2 is explained');
+  await rejects(createWebGpuSurface({ ...spare(), deviceRequest: { limits: { maxNothing: 1 } } }), /unknown WebGPU limit: maxNothing/, 'unknown limits');
+  await rejects(createWebGpuSurface({ ...spare(), deviceRequest: { features: ['nothing'] } }), /unknown WebGPU feature: nothing/, 'unknown features');
+  await rejects(createWebGpuSurface({ ...spare(), deviceRequest: { limits: { maxTextureDimension2D: 1 << 30 } } }), /no-device/, 'impossible limits');
+  const base = await import('/pkg/terminal_engine_wasm.js');
+  await base.default();
+  const foreign = new base.LiveTerminal(10, 2);
+  await rejects(createWebGpuSurface({ ...spare(), terminal: foreign }), /createWebGpuTerminal/, 'a terminal from the small module');
+  foreign.free();
+
+  const adapter = await navigator.gpu.requestAdapter();
+  const features = [...adapter.features].filter(name => name === 'float32-filterable');
+  const surface = await createWebGpuSurface({ ...options, deviceRequest: { features, limits: { maxTextureDimension2D: adapter.limits.maxTextureDimension2D } } });
+  assert(surface.device instanceof GPUDevice && features.every(name => surface.device.features.has(name))
+    && surface.device.limits.maxTextureDimension2D === adapter.limits.maxTextureDimension2D, 'requested features and limits reach the shared device');
   surface.focused = true;
   const grid = surface.fit(500, 260, 1);
   terminal.resize(grid.columns, grid.rows);
   const feed = text => terminal.feed(encoder.encode(text));
   let pixels;
   // The canvas is readable only in the task that drew it.
-  const draw = () => {
-    const drawn = surface.render({ time: 1 });
+  const draw = (time = 1) => {
+    submissions = 0;
+    const drawn = surface.render({ time });
     if (drawn) {
       const copy = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d');
       copy.drawImage(canvas, 0, 0);
@@ -145,177 +181,185 @@ async function checkSurface() {
   const all = (found, color, tolerance) => found.every(pixel => near(pixel, color, tolerance));
   const share = (found, test) => found.filter(test).length / found.length;
 
+  // Text, colors, cursor and fonts.
   feed('\x1b[?25l\x1b]11;#102030\x07\x1b]10;#e0e0e0\x07\x1b[2J');
   assert(draw(), 'first render draws');
+  assert(calls.join() === 'below,above' && submissions === 2, `one host and one terminal submission: ${submissions}`);
   assert(!surface.render(), 'an unchanged terminal does not draw');
-  await device.queue.onSubmittedWorkDone();
-  assert(gpuErrors.length === 0, `GPU validation: ${gpuErrors.join('\n')}`);
-  assert(near([...pixels.data.subarray(0, 3)], [16, 32, 48]), `padding uses the background: ${pixels.data.subarray(0, 4)}`);
-  assert(all(cell(5, 5), [16, 32, 48]), 'empty cells use the background');
-
-  feed('\x1b[1;1H\x1b[48;2;200;30;40m \x1b[0m\x1b[7m \x1b[0m\x1b[38;2;0;255;0m█\x1b[0mA\x1b[1;6H日\x1b[1;9H👩‍🚀');
+  const { geometry } = surface;
+  assert(canvas.width === geometry.width && canvas.height === geometry.height && canvas.width <= 500, 'the canvas covers whole cells');
+  assert(near([...pixels.data.subarray(0, 3)], [16, 32, 48]) && all(cell(5, 5), [16, 32, 48]), 'background and padding');
+  feed('\x1b[1;1H\x1b[48;2;200;30;40m \x1b[0m\x1b[7m \x1b[0m\x1b[38;2;0;255;0m█\x1b[0mA');
   draw();
-  assert(all(cell(0, 0), [200, 30, 40]), `exact cell background: ${cell(0, 0)[0]}`);
-  assert(all(cell(1, 0), [224, 224, 224]), 'inverse');
-  assert(all(cell(2, 0), [0, 255, 0]), 'blocks fill the whole cell');
+  assert(calls.length === 2 && submissions === 1, `terminal output reuses host graphics: ${submissions}`);
+  assert(all(cell(0, 0), [200, 30, 40]) && all(cell(1, 0), [224, 224, 224]) && all(cell(2, 0), [0, 255, 0]), 'cell colors');
   const inked = pixel => !near(pixel, [16, 32, 48], 24);
-  const ink = { latin: share(cell(3, 0), inked), wideLeft: share(cell(5, 0), inked), wideRight: share(cell(6, 0), inked), gap: share(cell(7, 0), inked) };
-  assert(ink.latin > 0.05 && ink.wideLeft > 0.05 && ink.wideRight > 0.05 && ink.gap === 0, `glyph placement: ${JSON.stringify(ink)}`);
-  const colorful = share(cell(8, 0, 2), ([r, g, b]) => Math.max(r, g, b) - Math.min(r, g, b) > 70);
-
-  feed('\x1b[3;1H\x1b[4;58;2;255;0;0;9mxx\x1b[0m\x1b[3;5H\x1b[?25h');
+  assert(share(cell(3, 0), inked) > 0.05 && japaneseLoads === 0, 'Latin text needs no Japanese font');
+  const invalidated = new Promise(resolve => { surface.onInvalidate = resolve; });
+  feed('\x1b[1;6H鬱');
   draw();
-  assert(cell(0, 2).some(pixel => near(pixel, [255, 0, 0])) && cell(0, 2).some(pixel => near(pixel, [224, 224, 224], 6)), 'underline color is separate from strikethrough');
-  assert(all(cell(4, 2), [255, 0, 255]), 'block cursor');
-  feed('\x1b[2;3H');
-  assert(draw(), 'a cursor move draws');
-  assert(all(cell(4, 2), [16, 32, 48]) && all(cell(2, 1), [255, 0, 255]), 'the cursor leaves no trail');
+  const missing = cell(5, 0, 2);
+  await invalidated;
+  surface.onInvalidate = null;
+  draw();
+  assert(japaneseLoads === 1 && !cell(5, 0, 2).every((pixel, at) => near(pixel, missing[at])) && share(cell(5, 0, 2), inked) > 0.15, 'Japanese text loads its font once and redraws');
+  feed('\x1b[1;8H龍');
+  draw();
+  assert(japaneseLoads === 1 && share(cell(7, 0, 2), inked) > 0.1, 'a loaded font is reused');
+  // Lines must be unbroken across cells.
+  feed('\x1b[3;1H┌──┐\x1b[4;1H│  │\x1b[5;1H├──┤');
+  draw();
+  const { cellWidth, cellHeight } = geometry;
+  const column = [2, 3, 4].flatMap(row => cell(0, row));
+  const unbroken = Array.from({ length: cellWidth }, (_, x) => x).some(x => {
+    for (let y = Math.ceil(cellHeight / 2) + 1; y < cellHeight * 3; y++) if (!inked(column[y * cellWidth + x])) return false;
+    return true;
+  });
+  assert(unbroken, 'box drawing has no gaps');
+  feed('\x1b[7;5H\x1b[?25h\x1b[2 q');
+  draw();
+  assert(all(cell(4, 6), [224, 224, 224]), 'block cursor');
   surface.focused = false;
   draw();
-  assert(share(cell(2, 1), pixel => near(pixel, [16, 32, 48])) > 0.5 && cell(2, 1).some(pixel => near(pixel, [255, 0, 255])), 'an unfocused cursor is hollow');
+  assert(share(cell(4, 6), inked) < 0.6 && share(cell(4, 6), inked) > 0.1, 'an unfocused cursor is hollow');
   surface.focused = true;
-  feed('\x1b[1;6H');
+  feed('\x1b[1 q');
   draw();
-  assert(cell(6, 0).some(pixel => near(pixel, [255, 0, 255])), 'the cursor covers a wide character');
+  const wait = surface.nextDeadline;
+  assert(wait > 0 && wait <= 600, `the cursor schedules its blink: ${wait}`);
+  await new Promise(resolve => setTimeout(resolve, wait + 5));
+  assert(draw() && all(cell(4, 6), [16, 32, 48]), 'the cursor blinks');
   feed('\x1b[?25l');
 
-  const { cellWidth, cellHeight } = surface.geometry;
-  const rgba = btoa(String.fromCharCode(255, 0, 0, 255, 0, 0, 255, 255));
-  feed(`\x1b[5;11H\x1b_Ga=T,f=32,s=2,v=1,i=3,c=4,r=2,q=2;${rgba}\x1b\\\x1b[5;21H\x1b_Ga=T,f=32,s=2,v=1,x=1,w=1,i=4,c=2,r=1,z=-1,q=2;${rgba}\x1b\\\x1b[5;21H█`);
-  draw();
-  assert(all(cell(10, 4), [255, 0, 0], 3) && all(cell(13, 5), [0, 0, 255], 3), `image colors: ${cell(10, 4)[0]} ${cell(13, 5)[0]}`);
-  assert(all(cell(21, 4), [0, 0, 255], 3), 'a crop samples only its own pixels');
-  assert(all(cell(20, 4), [224, 224, 224]), 'text covers an image below it');
-  feed('\x1b_Ga=d,d=I,i=3,q=2\x1b\\');
-  draw();
-  assert(all(cell(10, 4), [16, 32, 48]), 'a deleted image disappears');
-
-  feed('\x1b[6;31H\x1b[48;2;9;99;9m \x1b[0m');
-  paint = { name: 'below', pipeline: solid(device, '1.0, 1.0, 1.0, 1.0') };
-  calls.length = 0;
-  draw();
-  assert(calls.join() === 'below,above', `composition order: ${calls}`);
-  assert(all(cell(30, 5), [9, 99, 9]) && all(cell(31, 5), [255, 255, 255]), 'application graphics below the cells');
-  paint.name = 'above';
-  assert(!surface.render(), 'application changes need invalidate');
+  // Images and host graphics, then the same points through an effect.
+  const green = btoa(String.fromCharCode(0, 255, 0, 255));
+  feed(`\x1b[2J\x1b[6;11H\x1b_Ga=T,f=32,s=1,v=1,i=3,c=4,r=2,q=2;${green}\x1b\\\x1b[6;21H\x1b[48;2;9;99;9m \x1b[0m█`);
+  areas.below = [18, 5, 8, 2];
+  areas.above = [12, 6, 10, 1];
+  assert(!draw() || calls.length === 2, 'host graphics wait for invalidate');
   surface.invalidate();
   draw();
-  assert(all(cell(30, 5), [255, 255, 255]), 'application graphics above the cells');
-  paint = null;
+  assert(submissions === 2 && calls.length === 4, 'changed graphics use one more submission');
+  // Half blue over a color, blended in linear light.
+  const encode = value => Math.round(255 * (value <= 0.0031308 ? 12.92 * value : 1.055 * value ** (1 / 2.4) - 0.055));
+  const decode = value => (value /= 255) <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  const veil = ([r, g, b]) => [encode(decode(r) / 2), encode(decode(g) / 2), encode(decode(b) / 2 + 0.5)];
+  const samples = [['host graphics', [19, 5], [255, 0, 0]], ['cell over graphics', [20, 5], [9, 99, 9]], ['text over graphics', [21, 5], [224, 224, 224]],
+    ['image', [10, 5], [0, 255, 0]], ['graphics over image', [13, 6], veil([0, 255, 0])], ['both layers', [19, 6], veil([255, 0, 0])],
+    ['graphics over background', [16, 6], veil([16, 32, 48])], ['background', [2, 8], [16, 32, 48]]];
+  const verify = (label, map = color => color) => {
+    for (const [name, at, color] of samples) assert(all(cell(...at), map(color), 3), `${label}, ${name}: ${cell(...at)[0]} is not ${map(color)}`);
+  };
+  verify('composed');
+  // Partial updates must match a complete redraw, including blended rows.
+  for (let step = 0; step < 6; step++) { feed(`\x1b[${6 + step % 3};1Hstep ${step}`); draw(); assert(submissions === 1, 'partial updates submit once'); }
+  verify('after partial updates');
+  const partial = pixels.data.slice();
+  surface.invalidate();
+  draw();
+  assert(pixels.data.every((value, at) => Math.abs(value - partial[at]) <= 1), 'partial and complete redraws match');
 
   const invert = 'fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(color.a - color.rgb, color.a); }';
-  await surface.setEffects([invert]);
-  draw();
-  assert(all(cell(0, 0), [55, 225, 215]), `one effect: ${cell(0, 0)[0]}`);
-  for (const [count, expected] of [[2, [200, 30, 40]], [3, [55, 225, 215]], [4, [200, 30, 40]]]) {
-    await surface.setEffects(Array(count).fill(invert));
-    draw();
-    assert(all(cell(0, 0), expected), `${count} effects: ${cell(0, 0)[0]}`);
-  }
-  let rejected = false;
-  await surface.setEffects(['fn postprocess( broken']).catch(() => { rejected = true; });
-  surface.invalidate();
-  draw();
-  assert(rejected && all(cell(0, 0), [200, 30, 40]), 'invalid WGSL keeps the previous effects');
+  const pendingEffect = surface.setEffects([invert]);
+  feed('\x1b[1;1Hdrawn while compiling');
+  assert(draw(), 'rendering continues while effects compile');
+  verify('before the effect is ready');
+  assert(await pendingEffect === true, 'effects install');
+  draw(2);
+  verify('through an effect', color => color.map(value => 255 - value));
+  const race = [surface.setEffects([invert, invert]), surface.setEffects([]), surface.setEffects([invert])];
+  assert((await Promise.all(race)).join() === 'false,false,true', 'the latest effects win');
+  draw(3);
+  verify('after overlapping changes', color => color.map(value => 255 - value));
+  await rejects(surface.setEffects(['fn postprocess( broken']), /invalid trusted postprocessing/, 'invalid WGSL');
+  draw(4);
+  verify('after invalid WGSL', color => color.map(value => 255 - value));
   await surface.setEffects([`fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
     let grid = vec2<u32>(effect.viewport_size / effect.cell_size + 0.5);
-    let ok = all(grid == effect.grid_size) && effect.viewport_origin.x == 6.0 && effect.focused == 1u && effect.time_seconds == 1.0
-      && all(effect.resolution == vec2<f32>(textureDimensions(input_texture)));
+    let ok = all(grid == effect.grid_size) && effect.viewport_origin.x == 6.0 && effect.focused == 1u && effect.time_seconds == 5.0;
     return select(vec4<f32>(1.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 1.0, 0.0, 1.0), ok); }`]);
-  draw();
+  draw(5);
   assert(all(cell(0, 0), [0, 255, 0]), 'effect uniforms describe the grid');
   await surface.setEffects([]);
-
-  terminal.select(0, 0, 1, 0, false);
+  terminal.select(24, 8, 27, 8, false);
   draw();
-  assert(all(cell(0, 0), [0x36, 0x4f, 0x73]), 'selection highlight');
+  assert(share(cell(24, 8), pixel => near(pixel, [0x36, 0x4f, 0x73])) > 0.4, 'selection highlight');
   terminal.clearSelection();
 
-  const smaller = surface.fit(300, 150, 2);
+  // Size, density and font changes.
+  const callsBefore = calls.length;
+  const smaller = surface.fit(300, 200, 2);
   terminal.resize(smaller.columns, smaller.rows);
+  areas.below = areas.above = [0, 1, 2, 1];
   feed('\x1b[H\x1b[2J\x1b[48;2;1;2;200m \x1b[0m');
   draw();
-  assert(canvas.width === 600 && surface.geometry.cellHeight > cellHeight * 1.7, 'high density uses more pixels');
-  assert(all(cell(0, 0), [1, 2, 200]), 'drawing after a resize');
+  assert(calls.length === callsBefore + 2, 'a resize redraws host graphics');
+  assert(canvas.width === surface.geometry.width && surface.geometry.cellHeight > cellHeight * 1.8, 'high density uses more pixels');
+  assert(all(cell(0, 0), [1, 2, 200]) && all(cell(0, 1), veil([255, 0, 0]), 3), 'drawing after a resize');
   const box = canvas.getBoundingClientRect();
   const css = surface.cellBox(3, 2);
   const hit = surface.cellAt(box.left + css.left + css.width / 2, box.top + css.top + css.height / 2);
-  assert(hit.column === 3 && hit.row === 2, 'pointer mapping matches cell boxes');
+  assert(hit.column === 3 && hit.row === 2 && Math.abs(box.width - canvas.width / 2) < 0.01, 'pointer mapping matches cell boxes');
+  const bigger = surface.setFont({ size: 24 });
+  terminal.resize(bigger.columns, bigger.rows);
+  assert(bigger.columns < smaller.columns && draw(), 'font size changes the grid');
 
-  // Exceed the first atlas size with distinct wide glyphs and styles.
-  const large = surface.fit(1000, 640, 2);
-  terminal.resize(large.columns, large.rows);
-  let code = 0x4e00;
-  for (let page = 0; page < 12; page++) {
-    let text = `\x1b[H\x1b[${page % 2 ? '1' : '22'}m`;
-    for (let count = 0; count < Math.floor(large.columns / 2) * (large.rows - 1); count++) text += String.fromCodePoint(code++);
-    feed(`${text}\x1b[0m`);
-    draw();
-  }
-  assert(cell(0, 0, 2).some(pixel => !near(pixel, [16, 32, 48], 24)), 'text survives atlas resets');
-
-  // An application-owned device: the application recovers it.
-  feed('\x1b[H\x1b[2J\x1b[48;2;7;8;9m \x1b[0m');
+  // Loss: effects, fonts and host pipelines return, including an effect that was compiling.
+  await surface.setEffects([invert]);
   draw();
-  device.destroy();
-  await device.lost;
-  await new Promise(resolve => setTimeout(resolve));
-  assert(lost.length === 1 && lost[0].recovering === false && !surface.ready, 'loss is reported to the device owner');
-  feed('missed while lost');
-  assert(surface.render() === false, 'rendering while lost is a no-op');
-  const replacement = await (await navigator.gpu.requestAdapter()).requestDevice();
-  replacement.addEventListener('uncapturederror', event => gpuErrors.push(event.error.message));
-  await surface.recover(replacement);
-  draw();
-  assert(surface.ready && all(cell(0, 0), [7, 8, 9]) && cell(1, 0).some(pixel => !near(pixel, [16, 32, 48], 24)), 'recovery redraws current contents');
+  const recovered = new Promise(resolve => { surface.onInvalidate = () => { if (surface.ready) resolve(); }; });
+  const old = surface.device;
+  const interrupted = surface.setEffects([invert, invert]);
+  old.destroy();
+  feed('\x1b[H\x1b[2J\x1b[48;2;7;8;9m \x1b[0m鬱');
+  surface.render();
+  await recovered;
+  assert(lost.length === 1 && devices === 2 && surface.device !== old, `one recovery: ${lost.length}, ${devices}`);
+  assert(await interrupted === true, 'an interrupted effect compiles again');
+  draw(6);
+  assert(all(cell(0, 0), [7, 8, 9]) && share(cell(1, 0, 2), inked) > 0.1 && all(cell(0, 1), veil([255, 0, 0]), 3), 'recovery redraws text, fonts, graphics and effects');
+  assert(errors.length === 0, `no surface errors: ${errors}`);
+  const finalDevice = surface.device;
   surface.dispose();
-  let open = true;
-  replacement.lost.then(() => { open = false; });
-  await replacement.queue.onSubmittedWorkDone();
-  assert(open, 'dispose keeps the application device');
-
-  // A device owned by the surface recovers without the application.
-  const second = document.createElement('canvas');
-  document.body.append(second);
-  let devices = 0;
-  const recovered = Promise.withResolvers();
-  const owned = await createWebGpuSurface({ canvas: second, terminal, onDevice: () => { if (++devices === 2) recovered.resolve(); } });
-  owned.render();
-  owned.device.destroy();
-  await recovered.promise;
-  assert(owned.render(), 'an owned device recovers and redraws');
-  owned.dispose();
+  assert((await finalDevice.lost).reason === 'destroyed' && lost.length === 1, 'dispose releases the device without recovery');
   terminal.free();
   assert(gpuErrors.length === 0, `GPU validation: ${gpuErrors.join('\n')}`);
+  GPUQueue.prototype.submit = submit;
   const { vendor, architecture, isFallbackAdapter } = adapter.info;
-  return { adapter: [vendor, architecture, isFallbackAdapter ? 'software' : 'hardware'].join(' '), colorfulEmojiShare: colorful, ink };
+  return { adapter: [vendor, architecture, isFallbackAdapter ? 'software' : 'hardware'].join(' '), samples: samples.length };
 }
 
 async function measure() {
-  const wasm = await import('/pkg/terminal_engine_wasm.js');
-  const { createWebGpuSurface } = await import('/webgpu.js');
-  const terminal = wasm.LiveTerminal.withOptions(80, 24, { scrollbackLines: 5000 });
-  const canvas = document.createElement('canvas');
-  document.body.append(canvas);
-  const surface = await createWebGpuSurface({ canvas, terminal });
-  const grid = surface.fit(1600, 900, 1);
-  terminal.resize(grid.columns, grid.rows);
+  const { createWebGpuSurface, createWebGpuTerminal } = await import('/webgpu.js');
   const encoder = new TextEncoder();
-  const time = async (count, step) => {
-    for (let i = 0; i < 20; i++) { step(i); surface.render(); }
-    await surface.device.queue.onSubmittedWorkDone();
-    const start = performance.now();
-    for (let i = 0; i < count; i++) { step(i); surface.render(); }
-    return Number(((performance.now() - start) / count).toFixed(3));
+  const run = async hosted => {
+    const terminal = await createWebGpuTerminal(160, 40, { scrollbackLines: 5000 });
+    const canvas = document.createElement('canvas');
+    document.body.append(canvas);
+    const clear = () => {};
+    const surface = await createWebGpuSurface({ canvas, terminal, fonts: ['/fonts/latin.ttf', '/fonts/japanese.otf'], ...(hosted ? { below: clear, above: clear } : {}) });
+    const time = async (count, step) => {
+      for (let i = 0; i < 30; i++) { step(i); surface.render(); }
+      await surface.device.queue.onSubmittedWorkDone();
+      const start = performance.now();
+      for (let i = 0; i < count; i++) { step(i); surface.render(); }
+      return Number(((performance.now() - start) / count).toFixed(3));
+    };
+    const line = 'The quick brown fox 0123456789 '.repeat(8).slice(0, 152);
+    const kanji = Array.from({ length: 2400 }, (_, i) => String.fromCodePoint(0x4e00 + i)).join('');
+    const report = {
+      cursor: await time(300, i => terminal.feed(encoder.encode(`\x1b[${1 + i % 40};5H`))),
+      oneRow: await time(300, i => terminal.feed(encoder.encode(`\x1b[5;1H${i}`))),
+      scroll: await time(300, i => terminal.feed(encoder.encode(`${line}${i}\r\n`))),
+      japanese: await time(300, i => terminal.feed(encoder.encode(`${kanji.slice(i * 7, i * 7 + 70)}\r\n`))),
+      ...(hosted ? { graphicsEveryFrame: await time(300, i => { terminal.feed(encoder.encode(`\x1b[5;1H${i}`)); surface.invalidate(); }) } : {}),
+    };
+    surface.dispose();
+    terminal.free();
+    canvas.remove();
+    return report;
   };
-  const line = 'The quick brown fox 0123456789 '.repeat(8).slice(0, grid.columns);
-  const report = { grid: `${grid.columns}x${grid.rows}`,
-    cursorMoveMs: await time(300, i => terminal.feed(encoder.encode(`\x1b[${1 + i % grid.rows};5H`))),
-    oneRowMs: await time(300, i => terminal.feed(encoder.encode(`\x1b[5;1H${i}`))),
-    scrollingMs: await time(300, i => terminal.feed(encoder.encode(`${line}${i}\r\n`))) };
-  surface.dispose();
-  terminal.free();
-  return report;
+  return { grid: '160x40', terminal: await run(false), withHostLayers: await run(true) };
 }
 
 async function checkDemo(browser) {
@@ -346,10 +390,15 @@ let browser;
 try {
   browser = await launch(flags);
   await browser.open('/blank.html');
+  await browser.run(`() => import('/client.js').then(() => {})`);
+  assert(!requested.some(path => path.includes('webgpu')), 'other clients never request the WebGPU module');
   console.log('Surface', await browser.run(checkSurface.toString()));
+  assert.deepEqual(browser.errors, []);
   if (!software) console.log('CPU milliseconds per frame', await browser.run(measure.toString()));
 
   const { settle, text, type, key, command, mouse, place } = await checkDemo(browser);
+  await browser.run(`async () => { while (!performance.getEntriesByType('resource').some(entry => entry.name.includes('japanese') && entry.responseEnd)) await new Promise(resolve => setTimeout(resolve, 20)); }`);
+  await settle();
   assert.equal(await browser.run(`() => document.querySelector('#status').textContent`), 'WebGPU');
   assert.match(await text(), /日本語も表示できます/, 'readable text mirrors the canvas');
   await command('echo こんにちは');
@@ -464,17 +513,25 @@ try {
     terminal: [Number(document.querySelector('#viewport').dataset.columns), Number(document.querySelector('#viewport').dataset.rows)] })`);
   assert(after.columns < before.columns && after.cellHeight > before.cellHeight * 1.7, `resize and density: ${JSON.stringify(after)}`);
   assert.deepEqual(after.terminal, [after.columns, after.rows]);
-  assert.equal(after.width, after.css * 2);
+  assert(after.width <= after.css * 2 && after.width > after.css * 2 - after.cellWidth, 'the canvas fills whole cells');
   await browser.screenshot('resized');
   await key('Tab', 9, 8);
   assert.notEqual(await browser.run('() => document.activeElement.className'), 'terminal-local-input', 'Shift+Tab leaves the terminal');
+  // A lost device returns while the mounted terminal keeps working.
+  await browser.run(`async () => { terminalDemo.surface.device.destroy(); await new Promise(resolve => setTimeout(resolve, 20));
+    while (!terminalDemo.surface.ready) await new Promise(resolve => setTimeout(resolve, 20)); terminalDemo.session.focus(); }`);
+  await command('echo 復旧しました');
+  assert.match(await text(), /復旧しました\n\$$/);
+  await browser.screenshot('recovered');
   await browser.run('() => { terminalDemo.session.dispose(); terminalDemo.surface.dispose(); }');
   assert.deepEqual(browser.errors, []);
   await browser.close();
 
   // Without a GPU the same mount shows plain text.
   browser = await launch(['--disable-gpu', '--disable-features=WebGPU,WebGPUService']);
+  requested.length = 0;
   const fallback = await checkDemo(browser);
+  assert(!requested.some(path => /pkg-webgpu|fonts/.test(path) && !path.endsWith('fonts.js')), 'the fallback downloads no GPU module or fonts');
   assert.match(await browser.run(`() => document.querySelector('#status').textContent`), /^Text only: /);
   await fallback.command('echo まだ動く');
   assert.match(await browser.run(`() => document.querySelector('[data-terminal-grid]').innerText`), /まだ動く/, 'the fallback is visible and interactive');

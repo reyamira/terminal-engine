@@ -19,6 +19,8 @@ export interface TerminalSurface {
   focused: boolean;
   /** Set by the mount. The surface calls it when it needs a new draw. */
   onInvalidate: (() => void) | null;
+  /** Milliseconds until the surface needs another draw, or null. */
+  readonly nextDeadline?: number | null;
   dispose(): void;
 }
 

@@ -4,6 +4,8 @@ pub(crate) mod appearance;
 pub(crate) mod background;
 mod capture;
 mod cursor;
+#[cfg(feature = "render-gpu")]
+pub(crate) mod fonts;
 pub(crate) mod grid;
 mod hyperlink;
 pub(crate) mod images;

@@ -10,6 +10,7 @@ mod damage;
 mod drawing;
 mod effects;
 mod images;
+mod layers;
 mod managed;
 mod performance;
 mod policy;
@@ -24,12 +25,14 @@ pub(crate) mod tests;
 pub use crate::render_core::{
     Appearance, CellColor, CursorRenderState, CursorShape, EmojiPresentation, FrameCaptureOptions,
     ImeAttribute, ImeComposition, ImeRect, ImeStyle, ImeUnderline, RenderOptions, RenderableFrame,
-    ShapingBoundary, Source, SynchronizedOutputState, Typography, background::*,
+    ShapingBoundary, Source, SynchronizedOutputState, Typography,
+    background::*,
+    fonts::{CellMetrics, font_families},
 };
 pub use batch::GpuBatch;
 pub use budget::GpuMemoryUsage;
 pub use damage::{PresentationDamageStats, PresentationReceipt, PresentationTarget};
-pub use effects::PostprocessShader;
+pub use effects::{PostprocessShader, PreparedPostprocess};
 pub use managed::*;
 pub use performance::PipelinePerformanceStats;
 pub use policy::PresentationPolicy;
@@ -44,15 +47,6 @@ use glyphon::{Resolution, TextRenderer, Viewport};
 use resources::{FORMAT, TextGroup, Vertex, texture};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use targets::TARGET_USAGE;
-
-/// Where application graphics enter a composed frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompositionStage {
-    Below,
-    Above,
-}
-
-pub type Compose<'a> = dyn FnMut(CompositionStage, &wgpu::Texture, &mut wgpu::CommandEncoder) + 'a;
 
 fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
@@ -125,6 +119,7 @@ pub struct GpuRenderer {
     external_target: bool,
     images: images::Images,
     effects: effects::EffectsState,
+    layers: layers::HostLayers,
     pub(crate) scene: Scene,
     viewport: Viewport,
     text_renderer: TextRenderer,
@@ -202,6 +197,7 @@ impl GpuRenderer {
             external_target: false,
             images,
             effects: Default::default(),
+            layers: Default::default(),
             scene: Scene::new(text, options),
             viewport,
             text_renderer,
@@ -300,36 +296,8 @@ impl GpuRenderer {
         if let Some(error) = self.device_loss() {
             return Err(error);
         }
-        self.encode_with(source.into(), encoder, None)
-    }
-
-    /// Encode an update with application graphics between the terminal's layers.
-    ///
-    /// `compose` runs after the background clear and again after the last terminal
-    /// layer, before postprocessing. It draws into the given texture through an
-    /// `Rgba8UnormSrgb` view with `LoadOp::Load`; contents are linear-premultiplied.
-    /// It may submit the encoder and replace it, so that commands from another
-    /// encoder run in between. Every row is redrawn on each call.
-    pub fn encode_composed<'a>(
-        &mut self,
-        source: impl Into<Source<'a>>,
-        encoder: &mut wgpu::CommandEncoder,
-        compose: &mut Compose<'_>,
-    ) -> Result<()> {
-        if let Some(error) = self.device_loss() {
-            return Err(error);
-        }
-        self.encode_with(source.into(), encoder, Some(compose))
-    }
-
-    fn encode_with(
-        &mut self,
-        source: Source<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-        compose: Option<&mut Compose<'_>>,
-    ) -> Result<()> {
         self.resources.ensure_unbatched()?;
-        let result = self.encode_inner(source, encoder, compose);
+        let result = self.encode_inner(source.into(), encoder);
         let result = result.and_then(|()| match self.device_loss() {
             Some(error) => Err(error),
             None => Ok(()),

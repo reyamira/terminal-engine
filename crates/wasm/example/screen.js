@@ -18,7 +18,7 @@ export function bindScreen({ root, viewport, input, terminal, surface, signal, c
   const listen = (target, name, handler) => target.addEventListener(name, handler, { signal });
   let state = null;
   let anchor = null;
-  let imageTimer = null;
+  let deadline = null;
   let selected = false;
 
   function select(change) {
@@ -83,19 +83,23 @@ export function bindScreen({ root, viewport, input, terminal, surface, signal, c
   }
 
   function paint() {
-    clearTimeout(imageTimer);
-    // A deadline, not a poll: the terminal reports when its next image frame is due.
-    const due = terminal.tickImages(performance.now());
-    if (due !== undefined) imageTimer = setTimeout(schedule, Math.max(0, due - performance.now()));
+    clearTimeout(deadline);
+    const now = performance.now();
+    const image = terminal.tickImages(now);
     reader.read(frame => {
       mirror.update(frame);
       Object.assign(input.style, { color: css(frame.foreground), background: css(frame.background) });
+      // The canvas covers whole cells, so the viewport fills the remainder.
+      viewport.style.backgroundColor = css(frame.background);
       state = { cursor: frame.cursor, modes: frame.modes, scroll: frame.scroll, rows: frame.rows };
       Object.assign(viewport.dataset, { columns: frame.columns, rows: frame.rows,
         mouseTracking: frame.modes.mouseTracking, bracketedPaste: frame.modes.bracketedPaste });
     });
     if (state.cursor.visible) placeInput();
     surface.render();
+    // Deadlines, not polls: the next image frame, or the next cursor blink.
+    const waits = [image === undefined ? null : image - now, surface.nextDeadline].filter(wait => wait != null);
+    if (waits.length) deadline = setTimeout(schedule, Math.max(0, Math.min(...waits)));
   }
 
   function fit() {
@@ -118,7 +122,7 @@ export function bindScreen({ root, viewport, input, terminal, surface, signal, c
 
   signal.addEventListener('abort', () => {
     observer.disconnect();
-    clearTimeout(imageTimer);
+    clearTimeout(deadline);
     surface.onInvalidate = null;
   }, { once: true });
 

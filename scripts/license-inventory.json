@@ -5219,6 +5219,8 @@
     "crates/vendor/glyphon/LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
     "crates/vendor/glyphon/LICENSE-ZLIB": "b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a",
     "crates/vendor/glyphon/UPSTREAM": "24fd7707f019172d745ef77ee8480d34ae18ece3071dc90a32e4dcc893f158b6",
+    "crates/wasm/licenses/HARFRUST-MIT": "3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2",
+    "crates/wasm/licenses/upstream.json": "5073bedaab1b218395956b90c87c59e7367746364655b892790edd8b8ef184a2",
     "resources/ghostty/NOTICE-dependencies.txt": "03b05381566dbdf0632a88c607abedbdb5e6b42a50d7ad0dad64feee5f927166",
     "resources/ghostty/NOTICE.txt": "b9f18fe1086dc633286930ab78c6b142e005081873687be39f76c79964924e43",
     "resources/ghostty/licenses/GHOSTTY-MIT.txt": "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1",

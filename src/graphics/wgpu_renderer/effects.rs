@@ -38,6 +38,14 @@ impl PostprocessShader {
 
 const EFFECT_UNIFORM_BYTES: u64 = 64;
 
+/// A compiled shader chain that is ready to install on its device.
+pub struct PreparedPostprocess {
+    device: wgpu::Device,
+    pipelines: Vec<wgpu::RenderPipeline>,
+    shaders: Vec<PostprocessShader>,
+    resources: Option<(wgpu::BindGroupLayout, wgpu::Sampler, wgpu::Buffer)>,
+}
+
 #[derive(Default)]
 pub(crate) struct EffectsState {
     pipelines: Vec<wgpu::RenderPipeline>,
@@ -116,6 +124,51 @@ impl GpuRenderer {
     /// Effects run before `native_texture()`, readback, and presentation consume
     /// output. Do not render concurrently on this device while awaiting validation.
     pub async fn set_postprocess_shaders(&mut self, shaders: &[PostprocessShader]) -> Result<()> {
+        let prepared = self.prepare_postprocess_shaders(shaders)?.await?;
+        self.install_postprocess(prepared)
+    }
+
+    /// The installed shader chain, for example to rebuild it on another device.
+    pub fn postprocess_shaders(&self) -> &[PostprocessShader] {
+        &self.effects.shaders
+    }
+
+    /// Install a compiled chain. It must come from this renderer's current device.
+    pub fn install_postprocess(&mut self, prepared: PreparedPostprocess) -> Result<()> {
+        if let Some(error) = self.device_loss() {
+            return Err(error);
+        }
+        if prepared.device != self.device {
+            return Err(invalid(
+                "prepared postprocessing belongs to a different GPU device",
+            ));
+        }
+        self.effects.pipelines = prepared.pipelines;
+        self.effects.shaders = prepared.shaders;
+        self.effects.targets.clear();
+        if let Some((layout, sampler, uniform)) = prepared.resources {
+            self.effects.layout = Some(layout);
+            self.effects.sampler = Some(sampler);
+            self.effects.uniform = Some(uniform);
+        } else {
+            self.effects.layout = None;
+            self.effects.sampler = None;
+            self.effects.uniform = None;
+            self.effects.previous_time = None;
+        }
+        self.invalidate();
+        Ok(())
+    }
+
+    /// Compile a chain without borrowing the renderer while validation runs.
+    ///
+    /// Rendering can continue with the installed chain until
+    /// [`Self::install_postprocess`]. The error scope closes before this returns, so
+    /// other work on the device is never attributed to these shaders.
+    pub fn prepare_postprocess_shaders(
+        &self,
+        shaders: &[PostprocessShader],
+    ) -> Result<impl Future<Output = Result<PreparedPostprocess>> + use<>> {
         if let Some(error) = self.device_loss() {
             return Err(error);
         }
@@ -124,17 +177,6 @@ impl GpuRenderer {
                 .ok_or_else(|| invalid("shader source size overflow"))
         })?;
         self.scene.options.check_bytes(0, bytes)?;
-        if shaders.is_empty() {
-            self.effects.pipelines.clear();
-            self.effects.shaders.clear();
-            self.effects.layout = None;
-            self.effects.sampler = None;
-            self.effects.uniform = None;
-            self.effects.targets.clear();
-            self.effects.previous_time = None;
-            self.invalidate();
-            return Ok(());
-        }
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let layout = self
             .device
@@ -218,12 +260,6 @@ impl GpuRenderer {
                     }),
             );
         }
-        if let Some(error) = scope.pop().await {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("invalid trusted postprocessing shader: {error}"),
-            ));
-        }
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("terminal effect sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -236,14 +272,22 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.effects.pipelines = pipelines;
-        self.effects.shaders = shaders.to_vec();
-        self.effects.layout = Some(layout);
-        self.effects.sampler = Some(sampler);
-        self.effects.uniform = Some(uniform);
-        self.effects.targets.clear();
-        self.invalidate();
-        Ok(())
+        let validation = scope.pop();
+        let prepared = PreparedPostprocess {
+            device: self.device.clone(),
+            resources: (!pipelines.is_empty()).then_some((layout, sampler, uniform)),
+            pipelines,
+            shaders: shaders.to_vec(),
+        };
+        Ok(async move {
+            match validation.await {
+                Some(error) => Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid trusted postprocessing shader: {error}"),
+                )),
+                None => Ok(prepared),
+            }
+        })
     }
 
     /// Supply elapsed host time in seconds. No internal clock or timer runs.

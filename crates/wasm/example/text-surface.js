@@ -1,6 +1,13 @@
 import { FrameReader } from './packed.js';
 import { TextMirror } from './text-mirror.js';
-import { measureFont } from './glyphs.js';
+
+function measureFont({ family, size, lineHeight }) {
+  const context = new OffscreenCanvas(1, 1).getContext('2d');
+  context.font = `${size}px ${family}`;
+  const box = context.measureText('M');
+  const natural = box.fontBoundingBoxAscent + box.fontBoundingBoxDescent;
+  return { cellWidth: Math.max(1, box.width), cellHeight: Math.max(1, Math.ceil(lineHeight ? lineHeight * size : natural)) };
+}
 
 /**
  * Plain readable text for browsers without WebGPU. It accepts the same mount and
@@ -11,7 +18,7 @@ export function createTextSurface({ viewport, terminal, font }) {
   const mirror = new TextMirror(viewport.ownerDocument);
   const { element } = mirror;
   const face = { family: 'monospace', size: 16, ...font };
-  const { cellWidth, cellHeight } = measureFont(face, 1);
+  const { cellWidth, cellHeight } = measureFont(face);
   // The mount already provides text for assistive technology.
   element.setAttribute('aria-hidden', 'true');
   element.dataset.terminalGrid = '';

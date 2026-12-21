@@ -49,8 +49,7 @@
     "example/text-surface.d.ts",
     "example/webgpu.js",
     "example/webgpu.d.ts",
-    "example/webgpu-shaders.js",
-    "example/glyphs.js",
+    "example/fonts.js",
     "example/connection.js",
     "example/delta.js",
     "example/input.js",
@@ -62,7 +61,14 @@
     "example/pkg/*.d.ts",
     "example/pkg/LICENSE-*",
     "example/pkg/licenses",
-    "example/pkg/SHA256SUMS"
+    "example/pkg/SHA256SUMS",
+    "example/pkg-webgpu/terminal_engine_webgpu.js",
+    "example/pkg-webgpu/terminal_engine_webgpu_bg.wasm",
+    "example/pkg-webgpu/*.d.ts",
+    "example/pkg-webgpu/LICENSE-*",
+    "example/pkg-webgpu/licenses",
+    "example/pkg-webgpu/SHA256SUMS",
+    "subset-fonts.py"
   ],
   "scripts": {
     "build": "./build.sh",

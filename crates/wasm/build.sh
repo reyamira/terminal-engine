@@ -13,10 +13,17 @@ if (( $# > 1 )) || [[ $# == 1 && $1 != --host && $1 != --iroh ]]; then
   echo 'Usage: crates/wasm/build.sh [--host | --iroh]' >&2
   exit 2
 fi
-cargo build --locked --release --target wasm32-unknown-unknown --manifest-path "$here/Cargo.toml"
 # Install with: cargo install wasm-bindgen-cli --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
-"$repo/target/wasm-bindgen-0.2.130/bin/wasm-bindgen" --target web --out-dir "$here/example/pkg" --out-name terminal_engine_wasm \
-  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/terminal_engine_wasm.wasm"
+bind() {
+  "$repo/target/wasm-bindgen-0.2.130/bin/wasm-bindgen" --target web --remove-name-section --out-dir "$here/example/$1" --out-name "$2" \
+    "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/terminal_engine_wasm.wasm"
+}
+module=(cargo build --locked --release --target wasm32-unknown-unknown --manifest-path "$here/Cargo.toml")
+"${module[@]}"
+bind pkg terminal_engine_wasm
+# The WebGPU module is separate, so that other browser clients never download it.
+"${module[@]}" --features webgpu
+bind pkg-webgpu terminal_engine_webgpu
 if [[ ${1:-} == --iroh ]]; then
   cargo build --locked --release --manifest-path "$here/host/Cargo.toml" --features bundled-assets,iroh --bins
 elif [[ ${1:-} == --host ]]; then

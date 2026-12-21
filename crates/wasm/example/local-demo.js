@@ -3,11 +3,14 @@ import init, { LiveTerminal } from './pkg/terminal_engine_wasm.js';
 import { mountLocalTerminal } from './local.js';
 import { createCommandBackend } from './command-backend.js';
 import { createTextSurface } from './text-surface.js';
-import { createWebGpuSurface, PAINT_FORMAT, WebGpuUnavailableError } from './webgpu.js';
+import { createWebGpuSurface, createWebGpuTerminal, JAPANESE_RANGES, PAINT_FORMAT, WebGpuUnavailableError } from './webgpu.js';
 
 const element = id => document.getElementById(id);
 const viewport = element('viewport');
-const font = { family: 'monospace', size: 16 };
+// Create these with ../subset-fonts.py. The Japanese file loads when Japanese text appears.
+const fonts = ['./fonts/latin.ttf', './fonts/latin-bold.ttf', { source: './fonts/japanese.otf', ranges: JAPANESE_RANGES }]
+  .map(font => typeof font === 'string' ? new URL(font, import.meta.url) : { ...font, source: new URL(font.source, import.meta.url) });
+const limits = { scrollbackLines: 5000, imageBytes: 32 * 1024 * 1024 };
 
 async function samplePng() {
   const canvas = new OffscreenCanvas(240, 120);
@@ -75,23 +78,29 @@ const scanlines = `fn postprocess(color: vec4<f32>, uv: vec2<f32>) -> vec4<f32> 
   return vec4<f32>(color.rgb * line, color.a);
 }`;
 
-await init();
-const terminal = LiveTerminal.withOptions(80, 24, { scrollbackLines: 5000, imageBytes: 32 * 1024 * 1024 });
+let terminal;
 let surface;
 try {
+  terminal = await createWebGpuTerminal(80, 24, limits);
   const canvas = document.createElement('canvas');
   canvas.dataset.terminalGrid = '';
   canvas.setAttribute('aria-hidden', 'true');
-  surface = await createWebGpuSurface({ canvas, terminal, font, below: drawGraphics, onDevice: createGraphics,
+  surface = await createWebGpuSurface({ canvas, terminal, fonts, below: drawGraphics, onDevice(device) {
+      createGraphics(device);
+      element('status').textContent = 'WebGPU';
+    },
     onDeviceLost: () => { element('status').textContent = 'Recovering the GPU…'; },
     onError: error => { element('status').textContent = error.message; } });
   viewport.append(canvas);
-  element('status').textContent = 'WebGPU';
   element('graphics').addEventListener('change', () => surface.invalidate());
   element('effect').addEventListener('change', event => surface.setEffects(event.target.checked ? [scanlines] : []));
 } catch (error) {
   if (!(error instanceof WebGpuUnavailableError)) throw error;
-  surface = createTextSurface({ viewport, terminal, font });
+  // The small module is enough without a GPU.
+  terminal?.free();
+  await init();
+  terminal = LiveTerminal.withOptions(80, 24, limits);
+  surface = createTextSurface({ viewport, terminal });
   element('status').textContent = `Text only: ${error.message}`;
   element('graphics').disabled = element('effect').disabled = true;
 }

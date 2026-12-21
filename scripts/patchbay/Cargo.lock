@@ -3542,6 +3542,7 @@ dependencies = [
  "tempfile",
  "terminal-engine-vt",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -3592,6 +3593,7 @@ dependencies = [
  "int-enum",
  "png",
  "terminal-engine-vt-sys",
+ "web-time",
 ]
 
 [[package]]

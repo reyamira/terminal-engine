@@ -17,10 +17,44 @@ impl GpuRenderer {
         Ok(())
     }
 
-    pub(super) async fn recovery_renderer(&self, resources: &GpuResources) -> Result<Self> {
+    /// Move to a replacement device without waiting. Postprocessing stops until the
+    /// host prepares and installs its chain again; everything else behaves as in
+    /// [`Self::recover`]. Use this when the renderer cannot stay borrowed across
+    /// an `await`.
+    pub fn rebind(&mut self, resources: &GpuResources) -> Result<()> {
+        self.resources.ensure_unbatched()?;
         resources.ensure_unbatched()?;
-        let fonts = self
-            .resources
+        let mut replacement = Self::new_with_fonts(
+            resources,
+            self.scene.options.clone(),
+            Some(self.font_data()),
+        )?;
+        replacement.take_scene_from(self);
+        *self = replacement;
+        Ok(())
+    }
+
+    /// Change fonts, sizes or colors on the same device, keeping postprocessing,
+    /// host layers, focus, IME and hover state. `None` keeps the current font bytes.
+    /// An external target returns to an internal one. Failure changes nothing.
+    pub fn reconfigure(
+        &mut self,
+        options: super::RenderOptions,
+        fonts: Option<Vec<std::sync::Arc<Vec<u8>>>>,
+    ) -> Result<()> {
+        self.resources.ensure_unbatched()?;
+        let fonts = fonts.unwrap_or_else(|| self.font_data());
+        let mut next = Self::new_with_fonts(&self.resources, options.clone(), Some(fonts))?;
+        next.take_scene_from(self);
+        next.scene.options = options;
+        next.effects = std::mem::take(&mut self.effects);
+        next.layers = std::mem::take(&mut self.layers);
+        *self = next;
+        Ok(())
+    }
+
+    fn font_data(&self) -> Vec<std::sync::Arc<Vec<u8>>> {
+        self.resources
             .0
             .borrow()
             .text_groups
@@ -28,9 +62,16 @@ impl GpuRenderer {
             .find(|(_, _, group)| group.as_ptr() == Rc::as_ptr(&self.text_group))
             .expect("a live renderer retains its text group")
             .1
-            .clone();
-        let mut replacement =
-            Self::new_with_fonts(resources, self.scene.options.clone(), Some(fonts))?;
+            .clone()
+    }
+
+    pub(super) async fn recovery_renderer(&self, resources: &GpuResources) -> Result<Self> {
+        resources.ensure_unbatched()?;
+        let mut replacement = Self::new_with_fonts(
+            resources,
+            self.scene.options.clone(),
+            Some(self.font_data()),
+        )?;
         replacement.restore_effects_from(self).await?;
         Ok(replacement)
     }

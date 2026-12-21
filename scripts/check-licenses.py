@@ -66,7 +66,7 @@ def inventory(distribution=False):
     for directory in ("crates", "resources/ghostty"):
         for path in (ROOT / directory).rglob("*"):
             # npm prepack copies notices here. The SDK archive check verifies those copies.
-            if path.is_relative_to(ROOT / "crates/wasm/example/pkg"):
+            if any(path.is_relative_to(ROOT / "crates/wasm/example" / name) for name in ("pkg", "pkg-webgpu")):
                 continue
             if {"dist", "target", "node_modules"}.intersection(path.relative_to(ROOT).parts):
                 continue

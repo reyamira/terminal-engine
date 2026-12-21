@@ -13,13 +13,25 @@ resolver = "3"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# The native renderer and session, for the separate WebGPU module. Its terminal
+# has the same JavaScript interface; Replay stays in the default module.
+webgpu = ["dep:terminal-engine", "dep:uuid", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:web-time", "dep:wgpu"]
+
 [dependencies]
 js-sys = { version = "0.3", default-features = false }
 libghostty-vt-sys = { package = "terminal-engine-vt-sys", path = "../native/libghostty-vt-sys", version = "=1.3.1", features = ["kitty-graphics"] }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+terminal-engine = { path = "../..", version = "=1.3.1", default-features = false, features = ["render-gpu", "png"], optional = true }
+# Session IDs use UUID v4, which needs an entropy source in the browser.
+uuid = { version = "1", features = ["js"], optional = true }
 wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = { version = "0.4", optional = true }
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"], optional = true }
+web-time = { version = "1", optional = true }
+wgpu = { version = "31.0.1", default-features = false, features = ["serde"], optional = true }
 
 [profile.release]
 lto = true

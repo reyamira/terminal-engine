@@ -21,7 +21,7 @@ import tempfile
 import tarfile
 
 sys.dont_write_bytecode = True
-from browser_package import BROWSER, ROOT, checksums, notices, validate, validate_archive
+from browser_package import BROWSER, MODULES, ROOT, checksums, notices, validate, validate_archive
 
 
 def run(*args, cwd=ROOT, capture=False, env=None):
@@ -106,7 +106,7 @@ def artifacts(output, release_version):
         if expected:
             raise ValueError(f"Missing browser binaries: {sorted(expected)}")
         (bundle / "PLATFORM.txt").write_text(platform_info(binaries.iterdir(), host, baseline))
-        notices(bundle, [(BROWSER / "Cargo.toml", "wasm32-unknown-unknown"), (manifest, host)])
+        notices(bundle, [(BROWSER / "Cargo.toml", "wasm32-unknown-unknown", ()), (manifest, host)])
         (bundle / "BUILD.json").write_text(json.dumps({
             "sdk": {"name": package["name"], "version": package["version"], "tarball": sdk.name},
             "target": host, "glibc_baseline": baseline or None,
@@ -155,11 +155,12 @@ def main():
             print(f"Validated {result['name']} {result['version']}")
         elif args.command == "notices":
             validate()
-            destination = BROWSER / "example/pkg"
-            if not (destination / "terminal_engine_wasm_bg.wasm").is_file():
-                raise ValueError("Build browser WASM before collecting SDK notices")
-            notices(destination, [(BROWSER / "Cargo.toml", "wasm32-unknown-unknown")])
-            checksums(destination)
+            for module, features in MODULES.items():
+                destination = BROWSER / module
+                if not any(destination.glob("*_bg.wasm")):
+                    raise ValueError("Build browser WASM before collecting SDK notices")
+                notices(destination, [(BROWSER / "Cargo.toml", "wasm32-unknown-unknown", features)])
+                checksums(destination)
         else:
             artifacts(args.output.resolve(), args.release_version)
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:

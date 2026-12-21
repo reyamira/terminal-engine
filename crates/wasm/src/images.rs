@@ -1,11 +1,11 @@
 //! Kitty image storage for browser-local terminals. Pixels stay in the native
 //! store; the host reads each image once per generation.
-use crate::terminal::{Result, Terminal, check, input, out};
+use crate::{
+    state::{Image, PLACEMENT_WORDS, Result},
+    terminal::{Terminal, check, input, out},
+};
 use libghostty_vt_sys as ffi;
 use std::{ffi::c_void, io::Cursor, ptr, sync::Once};
-
-/// Words per drawable placement. `example/packed.js` documents the order.
-pub const PLACEMENT_WORDS: usize = 16;
 
 pub fn install_png_decoder() {
     static INSTALL: Once = Once::new();
@@ -79,14 +79,6 @@ unsafe extern "C" fn decode_png(
     true
 }
 
-pub struct Image<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub generation: u64,
-    pub format: ffi::KittyImageFormat::Type,
-    pub pixels: &'a [u8],
-}
-
 impl Terminal {
     fn graphics(&self) -> Result<ffi::KittyGraphics> {
         let mut graphics: ffi::KittyGraphics = ptr::null_mut();
@@ -146,7 +138,11 @@ impl Terminal {
     }
 
     /// The current pixels of a stored image, or `None` after deletion or eviction.
-    pub fn image(&self, id: u32) -> Result<Option<Image<'_>>> {
+    pub fn with_image<R>(
+        &self,
+        id: u32,
+        read: impl FnOnce(Image<'_>) -> Result<R>,
+    ) -> Result<Option<R>> {
         use ffi::KittyGraphicsImageData as Data;
         let graphics = self.graphics()?;
         // The borrow of self keeps the store unchanged while pixels are in use.
@@ -173,13 +169,21 @@ impl Terminal {
                 return Ok(None);
             }
             check(code)?;
-            Ok(Some(Image {
+            let channels = match format {
+                ffi::KittyImageFormat::GRAY => 1,
+                ffi::KittyImageFormat::GRAY_ALPHA => 2,
+                ffi::KittyImageFormat::RGB => 3,
+                ffi::KittyImageFormat::RGBA => 4,
+                _ => return Err("unsupported stored image format".into()),
+            };
+            read(Image {
                 width,
                 height,
                 generation,
-                format,
+                channels,
                 pixels: std::slice::from_raw_parts(pixels.ptr, pixels.len),
-            }))
+            })
+            .map(Some)
         }
     }
 

@@ -82,7 +82,6 @@ impl GpuRenderer {
         &mut self,
         source: Source<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        mut compose: Option<&mut super::Compose<'_>>,
     ) -> Result<()> {
         let mut source = source;
         if !self.scene.sync.same_source(&source) {
@@ -152,9 +151,10 @@ impl GpuRenderer {
         let mut shared = self.resources.0.borrow_mut();
         self.viewport
             .update(&shared.queue, Resolution { width, height });
+        self.layers.validate(&self.texture)?;
         if self.clear_target
             || self.effects.active()
-            || compose.is_some()
+            || self.layers.changed()
             || (!self.scene.dirty.is_empty()
                 && self.scene.options.appearance.background_alpha() != 255)
         {
@@ -288,12 +288,20 @@ impl GpuRenderer {
         if full {
             self.clear(encoder, self.scene.background);
         }
-        if let Some(compose) = &mut compose {
-            compose(super::CompositionStage::Below, &self.paint_texture, encoder);
-        }
         self.encode_background(encoder)?;
         // Only split the ordinary text pass when an image interrupts paint order.
         let mut start = 0;
+        if self.layers.has(super::layers::HostLayer::Below) {
+            if base_end != 0 {
+                let shared = self.resources.0.borrow();
+                let mut pass = self.row_pass(encoder);
+                pass.set_pipeline(&shared.rectangles);
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.draw(0..base_end, 0..1);
+            }
+            self.encode_host_layer(encoder, super::layers::HostLayer::Below, full);
+            start = base_end;
+        }
         for (layer, end) in [
             (images::Layer::BelowBackground, base_end),
             (images::Layer::BelowText, cells_end),
@@ -327,9 +335,7 @@ impl GpuRenderer {
             pass.draw(underline_end..decoration_end, 0..1);
         }
         self.encode_native_images(encoder, images::Layer::AboveText)?;
-        if let Some(compose) = &mut compose {
-            compose(super::CompositionStage::Above, &self.paint_texture, encoder);
-        }
+        self.encode_host_layer(encoder, super::layers::HostLayer::Above, full);
         self.resolve_paint(encoder);
         self.encode_effects(encoder)?;
         self.presentation_damage.record(
@@ -341,6 +347,7 @@ impl GpuRenderer {
             self.clear_target || self.scene.dirty.len() == self.scene.rows.len(),
         );
         self.clear_target = false;
+        self.layers.mark_drawn();
         Ok(())
     }
 }

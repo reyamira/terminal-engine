@@ -195,7 +195,9 @@ impl Iterator for DamageRegions<'_> {
 }
 
 impl GpuRenderer {
-    pub(crate) fn output_revision(&self) -> u64 {
+    /// Changes whenever an update draws into the output texture. A host can skip
+    /// presentation while this value stays the same.
+    pub fn output_revision(&self) -> u64 {
         self.presentation_damage.revision
     }
 

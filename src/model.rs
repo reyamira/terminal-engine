@@ -17,7 +17,7 @@ pub use image_policy::{AdaptiveImageBudget, DEFAULT_IMAGE_STORAGE_LIMIT, ImagePo
 pub use input::{
     GestureInput, GestureOptions, InputCursor, InputModes, KeyAction, KeyInput, KeyboardOptions,
     KittyKeyboardFlags, MacosOptionAsAlt, MouseInput, PhysicalKey, ScrollNavigation,
-    SelectionBehavior, SelectionInput, is_valid_key_text,
+    SelectionBehavior, SelectionInput, SelectionUnit, is_valid_key_text,
 };
 pub use search::{CellPosition, SearchMatch, SearchResult};
 pub use session::{

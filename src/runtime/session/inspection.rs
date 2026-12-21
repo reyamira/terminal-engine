@@ -2,8 +2,8 @@ use super::{format_selection, selection_match};
 use crate::{
     Result,
     model::{
-        CursorDefaultStyle, CursorDefaults, ReadFormat, ReadScope, ScrollNavigation, SearchResult,
-        SelectionInput,
+        CellPosition, CursorDefaultStyle, CursorDefaults, ReadFormat, ReadScope, ScrollNavigation,
+        SearchResult, SelectionInput, SelectionUnit,
     },
 };
 use libghostty_vt::{
@@ -75,6 +75,29 @@ pub(super) fn select(
                 ));
             }
         }
+    };
+    terminal.set_selection(selection)?;
+    Ok(())
+}
+
+pub(super) fn select_retained(
+    terminal: &Terminal<'_, '_>,
+    unit: SelectionUnit,
+    start: CellPosition,
+    end: CellPosition,
+) -> Result<()> {
+    let at = |cell: CellPosition| -> Result<_> {
+        let x = u16::try_from(cell.column)
+            .map_err(|_| crate::Error::invalid("column exceeds native range"))?;
+        let point = Point::Screen(Coordinate { x, y: cell.row });
+        Ok(terminal.grid_ref(point)?)
+    };
+    let start = at(start)?;
+    let selection = match unit {
+        SelectionUnit::Cells => Some(terminal.select(start, at(end)?, false)),
+        SelectionUnit::Rectangle => Some(terminal.select(start, at(end)?, true)),
+        SelectionUnit::Word => terminal.select_word(start).finish()?,
+        SelectionUnit::Line => terminal.select_line(start).finish()?,
     };
     terminal.set_selection(selection)?;
     Ok(())

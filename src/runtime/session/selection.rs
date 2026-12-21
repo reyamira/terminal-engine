@@ -33,6 +33,22 @@ impl Session {
         self.selection_text()
     }
 
+    /// Select by absolute rows, where row zero is the oldest retained line.
+    ///
+    /// Unlike [`Self::select`], positions can lie outside the viewport. Selecting a
+    /// word or line at an empty position clears the selection.
+    pub fn select_retained(
+        &mut self,
+        unit: crate::SelectionUnit,
+        start: CellPosition,
+        end: CellPosition,
+    ) -> Result<()> {
+        inspection::select_retained(&self.terminal, unit, start, end)?;
+        self.force_changed();
+        self.refresh()?;
+        Ok(())
+    }
+
     pub fn clear_selection(&mut self) -> Result<()> {
         inspection::clear_selection(&self.terminal)?;
         self.force_changed();
