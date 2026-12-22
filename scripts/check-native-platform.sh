@@ -30,7 +30,8 @@ te_native_build_env "$root"
 export PYTHON=${PYTHON:-python3}
 export PYTHONDONTWRITEBYTECODE=1
 unset PYTHONOPTIMIZE LD_LIBRARY_PATH LD_PRELOAD DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES
-case $(rustc -vV | sed -n 's/^host: //p') in
+host=$(rustc -vV | sed -n 's/^host: //p')
+case $host in
     x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-unknown-linux-musl|x86_64-apple-darwin|aarch64-apple-darwin) ;;
     *) echo 'Unsupported native SDK validation host.' >&2; exit 2 ;;
 esac
@@ -38,10 +39,9 @@ case $(uname -s) in
     Linux) library=libterminal_engine_interop.so.1; rpath="-Wl,-rpath,\$ORIGIN/../lib" ;;
     Darwin) library=libterminal_engine_interop.dylib; rpath='-Wl,-rpath,@loader_path/../lib' ;;
 esac
-# These builds use Cargo offline. Fetch both independent lockfiles first.
+# Both the library and the wheel's license inventory use the independent C manifest.
 stage 'locked dependency fetch'
-cargo fetch --locked --manifest-path crates/c/Cargo.toml
-cargo fetch --locked
+cargo fetch --locked --manifest-path crates/c/Cargo.toml --target "$host"
 mkdir -p "$out/lib" "$out/bin" "$out/src" "$out/include"
 stage 'C ABI layout and native library build'
 "${CC:-cc}" -std=c11 -Icrates/c -fsyntax-only crates/c/abi-contract.c

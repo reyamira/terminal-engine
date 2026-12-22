@@ -53,6 +53,9 @@ if [[ $consumer == true ]]; then
   [[ -n $expected && ${actual%% *} == "$expected" ]] || { printf 'Ghostty archive checksum mismatch.\n' >&2; exit 2; }
   expected=$(sed -n 's/^pub const ZIG_VERSION: &str = "\([^"]*\)";.*/\1/p' "$pins")
   [[ $("${ZIG:-zig}" version) == "$expected" ]] || { printf 'Select pinned Zig %s with ZIG.\n' "$expected" >&2; exit 2; }
+  # Reuse Zig's content-addressed compiler cache, not native build outputs.
+  source scripts/native-build-env.sh
+  te_native_build_env "$root"
 fi
 cargo metadata --offline --locked --no-deps --format-version 1 > "$output/workspace.json"
 mapfile -t packages < <(python3 - "$output/workspace.json" <<'PY'

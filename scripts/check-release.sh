@@ -7,7 +7,8 @@ if [[ $# -lt 1 || $# -gt 2 || ! ${2:-all} =~ ^(all|--api-only|--features-only)$ 
 fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 python3 scripts/release_versions.py -- "$1"
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$PWD/target/graphics"}
+source scripts/native-build-env.sh
+te_native_build_env "$PWD"
 if [[ ${DOCS_RS+x} ]]; then
   echo "Unset DOCS_RS: only the isolated API builder may skip native linking." >&2
   exit 2

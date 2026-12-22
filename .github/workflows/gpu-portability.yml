@@ -4,6 +4,9 @@ on:
   pull_request:
     paths: &paths
       - '.github/workflows/gpu-portability.yml'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - 'fuzz/**'
       - 'Cargo.*'
       - 'build.rs'
       - 'src/**'
@@ -20,6 +23,11 @@ on:
     paths: *paths
   workflow_dispatch:
     inputs:
+      apple_runner:
+        description: 'Metal compile provider. Use GitHub if Blacksmith is unavailable. Third-party charges may apply.'
+        type: choice
+        default: blacksmith
+        options: [blacksmith, github]
       hardware:
         description: 'Run the real Metal probe on a trusted macOS GPU runner'
         type: boolean
@@ -44,6 +52,14 @@ jobs:
       pull-requests: read
     outputs:
       gpu: ${{ steps.paths.outputs.gpu }}
+      # Fork repositories and untrusted PR authors never use paid runners.
+      metal_runner: >-
+        ${{ !github.event.repository.fork &&
+            (github.event_name != 'pull_request' ||
+             (github.event.pull_request.head.repo.full_name == github.repository &&
+              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) &&
+            inputs.apple_runner != 'github' &&
+            'blacksmith-6vcpu-macos-15' || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -53,12 +69,14 @@ jobs:
           filters: |
             gpu:
               - '.github/workflows/gpu-portability.yml'
+              - '.cargo/**'
+              - 'rust-toolchain*'
               - 'scripts/check-gpu-portability.sh'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'build.rs'
-              - 'src/{lib,error,graphics,intelligence,interaction,model,runtime,terminal,transport}.rs'
-              - 'src/{graphics,intelligence,interaction,model,runtime,terminal}/**'
+              - 'src/{lib,error,graphics,intelligence,interaction,model,observability,runtime,terminal,transport}.rs'
+              - 'src/{graphics,intelligence,interaction,model,observability,runtime,terminal}/**'
               - 'src/transport/stream{.rs,/**}'
               - 'crates/native/libghostty-vt/**'
               - 'crates/native/libghostty-vt-sys/**'
@@ -89,7 +107,7 @@ jobs:
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.gpu == 'true'
     # Hosted runners prove compilation and linking, not GPU hardware support.
-    runs-on: ${{ fromJSON('{"vulkan":"ubuntu-latest","metal":"macos-15","dx12":"windows-2025"}')[matrix.backend] }}
+    runs-on: ${{ matrix.backend == 'metal' && needs.changes.outputs.metal_runner || fromJSON('{"vulkan":"ubuntu-latest","dx12":"windows-2025"}')[matrix.backend] }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -100,29 +118,44 @@ jobs:
         shell: bash
     env:
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      # This job proves code generation and linking, not optimized GPU execution.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
       CARGO_TARGET_DIR: target/gpu-portability
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+          # The verified main-only cache below owns Zig build artifacts.
+          use-cache: false
       - name: Restore Rust and native dependency cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
+        id: compile-cache
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+          path: &compile-cache-paths |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
             target/gpu-portability
-          key: gpu-native-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
-          restore-keys: |
-            gpu-native-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
+            .zig-cache
+          # Separate providers, backends and build profiles; PRs only restore.
+          key: gpu-compile-v2-${{ matrix.backend }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.backend == 'metal' && needs.changes.outputs.metal_runner || 'github' }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**', 'build.rs', '.github/workflows/gpu-portability.yml') }}
       - name: Report build environment
         run: |
           rustc --version
           zig version
       - name: Compile and link portable consumers
         run: bash scripts/check-gpu-portability.sh build
+      - name: Save verified compilation cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !github.event.repository.fork && steps.compile-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *compile-cache-paths
+          key: ${{ steps.compile-cache.outputs.cache-primary-key }}
       - name: Report compilation coverage
         if: always()
         run: echo 'Compilation job only. See its build result. No GPU hardware was verified.' >> "$GITHUB_STEP_SUMMARY"

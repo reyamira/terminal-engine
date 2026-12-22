@@ -139,6 +139,12 @@ Do not infer support for another architecture, C library or operating system fro
 Run `bash scripts/check-native-platform.sh target/native-sdk-platform/result` on each native validation host.
 The CI matrix runs C and installed Python checks on Linux ARM64 and both Mac architectures.
 Use `bash scripts/check-native-musl.sh` on x86-64 Linux with Docker and network access for the Alpine check.
+The Linux seven-client check covers changes confined to the non-Python language wrappers.
+Run **Native SDK validation** manually for the full platform matrix.
+Trusted Apple Silicon jobs use Blacksmith by default. Forks use GitHub runners.
+If Blacksmith has no capacity, select `apple_runner: github` in the native SDK or portable GPU workflow.
+For an Apple Silicon SDK check alone, set `release_sha` to the full release commit.
+Do not use a provider change to dismiss a failed test.
 Inspect `runtime.json` for the linked dependencies and macOS deployment target. These jobs do not certify all seven SDKs on those hosts.
 
 ## Python wheels

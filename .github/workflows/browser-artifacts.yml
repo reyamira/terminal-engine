@@ -26,6 +26,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: target/browser-artifacts
       CARGO_INCREMENTAL: '0'
+      WASM_BINDGEN_VERSION: '0.2.130'
+      CARGO_ZIGBUILD_VERSION: '0.25.0'
       TERMINAL_ENGINE_GLIBC: ${{ inputs.glibc }}
       RELEASE_PREPARED: ${{ inputs.release }}
     steps:
@@ -36,25 +38,38 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+          use-cache: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Validate browser package metadata
+        run: python3 scripts/package-browser.py check
+      # Tool binaries are independent of the application's lockfiles and glibc target.
+      - uses: actions/cache@v4
+        id: tools
+        with:
+          path: |
+            target/wasm-bindgen-${{ env.WASM_BINDGEN_VERSION }}/bin/wasm-bindgen
+            target/browser-tools/bin/cargo-zigbuild
+          key: browser-tools-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-wasm${{ env.WASM_BINDGEN_VERSION }}-zigbuild${{ env.CARGO_ZIGBUILD_VERSION }}
+      - name: Install pinned packaging tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/browser-tool-build
+        run: |
+          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root target/browser-tools
+          cargo install wasm-bindgen-cli --bin wasm-bindgen --version "$WASM_BINDGEN_VERSION" --locked --root "target/wasm-bindgen-$WASM_BINDGEN_VERSION"
+      - name: Select packaging tools
+        run: echo "$PWD/target/browser-tools/bin" >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            .zig-cache
             ~/.cargo/git
             target/browser-artifacts
-            target/wasm-bindgen-0.2.130
-          key: browser-artifacts-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
-          restore-keys: |
-            browser-artifacts-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
-      - name: Install pinned packaging tools
-        run: |
-          cargo install cargo-zigbuild --version 0.25.0 --locked
-          cargo install wasm-bindgen-cli --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
-      - name: Validate browser package metadata
-        run: python3 scripts/package-browser.py check
+          key: browser-artifacts-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-glibc${{ inputs.glibc }}-${{ hashFiles('crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
       - name: Build local archives without publishing
         run: |
           if [[ "$RELEASE_PREPARED" == true ]]; then

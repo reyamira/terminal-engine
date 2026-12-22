@@ -1,2 +1,5 @@
 /target/
+/.zig-cache/
+/.omp/mcp.json
+/.omp/mcp.json.lock
 __pycache__/
