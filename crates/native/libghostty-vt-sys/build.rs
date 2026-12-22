@@ -84,6 +84,7 @@ fn main() {
     }
     for name in [
         "TE_CI_VT",
+        "TE_CI_VT_MANIFEST_SHA256",
         "GHOSTTY_SOURCE_DIR",
         "GHOSTTY_SOURCE_ARCHIVE",
         "GHOSTTY_ZIG_SYSTEM_DIR",
@@ -104,6 +105,10 @@ fn main() {
         import_ci_vt(PathBuf::from(prefix));
         return;
     }
+    assert!(
+        env::var_os("TE_CI_VT_MANIFEST_SHA256").is_none(),
+        "TE_CI_VT_MANIFEST_SHA256 requires TE_CI_VT"
+    );
 
     if env::var_os("CARGO_FEATURE_OFFSCREEN").is_some() {
         offscreen::build();
@@ -200,6 +205,27 @@ fn import_ci_vt(install_prefix: PathBuf) {
         install_prefix.is_absolute() && install_prefix.is_dir(),
         "TE_CI_VT must name an absolute, verified install directory: {}",
         install_prefix.display()
+    );
+    let trusted_manifest = env::var("TE_CI_VT_MANIFEST_SHA256").expect(
+        "TE_CI_VT requires TE_CI_VT_MANIFEST_SHA256 from the attestation-verified artifact",
+    );
+    let package =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"));
+    if package.join("Cargo.toml.orig").exists() {
+        println!("cargo:rerun-if-changed=Cargo.toml.orig");
+    }
+    // Reuse the producer's packaged verifier. Never trust the install's own
+    // manifest without the digest supplied by the authenticated transport.
+    let mut verify = Command::new("python3");
+    verify
+        .arg("-B")
+        .arg(package.join("native/ci_vt.py"))
+        .arg("verify")
+        .arg(&install_prefix)
+        .arg(trusted_manifest);
+    run(
+        verify,
+        "CI VT identity, trusted manifest and inventory verification",
     );
     // Cargo tracks the full tree, including the verified inventory and headers.
     println!("cargo:rerun-if-changed={}", install_prefix.display());

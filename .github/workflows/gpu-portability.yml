@@ -18,6 +18,10 @@ on:
       vt_artifact:
         type: string
         default: ''
+      linux_only:
+        description: 'Build only the routine Linux source and Vulkan consumers'
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       apple_runner:
@@ -33,14 +37,28 @@ on:
         description: 'Compile and link the Windows DX12 consumer'
         type: boolean
         default: false
+      linux_only:
+        description: 'Build Linux source and Vulkan only. Cannot combine with hardware or windows.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  invalid-request:
+    if: inputs.linux_only && (inputs.hardware || inputs.windows)
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo '::error::linux_only cannot be combined with hardware or windows.'
+          exit 2
+
   source:
     name: Independent source consumer
-    if: inputs.source || github.event_name == 'workflow_dispatch'
+    if: >-
+      (inputs.source || github.event_name == 'workflow_dispatch') &&
+      !(inputs.linux_only && (inputs.hardware || inputs.windows))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -71,8 +89,20 @@ jobs:
           mkdir -p target/source-check
           tar -xzf target/packages/terminal-engine-source.tar.gz -C target/source-check
           bash scripts/check-external-consumer.sh --source target/source-check/terminal-engine --features ""
+      - name: Remove workspace outputs before caching source dependencies
+        if: &save-source-cache >-
+          github.ref == 'refs/heads/main' && !github.event.pull_request &&
+          !github.event.repository.fork && steps.source-cache.outputs.cache-hit != 'true'
+        run: |
+          # Both the packaged source and the temporary consumer are new on each run.
+          cargo clean --release --locked --offline \
+            --manifest-path target/source-check/terminal-engine/Cargo.toml \
+            --target-dir "$PWD/target/external-consumer" -p terminal-engine
+          rm -f target/external-consumer/release/terminal-engine-external-check{,.d}
+          find target/external-consumer/release/deps -name 'terminal_engine_external_check-*' -delete
+          rm -rf target/external-consumer/release/.fingerprint/terminal-engine-external-check-*
       - name: Save verified source consumer dependencies
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && !github.event.repository.fork && steps.source-cache.outputs.cache-hit != 'true'
+        if: *save-source-cache
         uses: actions/cache/save@v4
         with:
           path: *source-cache-paths
@@ -80,7 +110,13 @@ jobs:
 
   compile:
     name: ${{ matrix.backend }} / native compile and link
-    if: inputs.compile || github.event_name == 'workflow_dispatch'
+    if: >-
+      (inputs.compile || github.event_name == 'workflow_dispatch') &&
+      !(inputs.linux_only && (inputs.hardware || inputs.windows))
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
     # Hosted runners prove compilation and linking, not GPU hardware support.
     # A caller cannot request a macOS runner from a pull request.
     runs-on: >-
@@ -92,7 +128,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: >-
-          ${{ fromJSON(github.event_name != 'workflow_dispatch' && '["vulkan"]' ||
+          ${{ fromJSON((github.event_name != 'workflow_dispatch' || inputs.linux_only) && '["vulkan"]' ||
                        inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]') }}
     defaults:
       run:
@@ -144,8 +180,14 @@ jobs:
           if [[ -z ${TE_CI_VT:-} ]]; then zig version; fi
       - name: Compile and link portable consumers
         run: bash scripts/check-gpu-portability.sh build
+      - name: Remove workspace outputs before caching compiled dependencies
+        if: &save-compile-cache >-
+          github.ref == 'refs/heads/main' && !github.event.pull_request &&
+          !github.event.repository.fork && steps.compile-cache.outputs.cache-hit != 'true'
+        # Cargo preserves dependencies and removes the library and both example variants.
+        run: cargo clean --release --locked --offline -p terminal-engine
       - name: Save verified compilation cache
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && !github.event.repository.fork && steps.compile-cache.outputs.cache-hit != 'true'
+        if: *save-compile-cache
         uses: actions/cache/save@v4
         with:
           path: *compile-cache-paths
@@ -158,7 +200,7 @@ jobs:
     name: metal / physical GPU execution and readback
     needs: source
     # Never expose trusted runners to pull requests or automatic push jobs.
-    if: github.event_name == 'workflow_dispatch' && inputs.hardware && !github.event.repository.fork && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware && !inputs.linux_only && !github.event.repository.fork && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: [self-hosted, macOS, gpu]
     timeout-minutes: 20
     defaults:

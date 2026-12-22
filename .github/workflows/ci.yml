@@ -11,10 +11,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Full validation, or validation plus version-checked browser archives. No publication.
+        description: Linux checks, full validation, release validation, or publish only the CI VT package from main.
         type: choice
         default: full
-        options: [full, release]
+        options: [linux, full, release, prebuild-vt]
       apple_runner:
         description: Apple Silicon provider. Third-party charges may apply.
         type: choice
@@ -23,6 +23,8 @@ on:
 
 permissions:
   contents: read
+  packages: read
+  attestations: read
 
 # Only superseded PR checks are disposable. An unrelated push must not cancel a release.
 concurrency:
@@ -69,7 +71,7 @@ jobs:
           key=$(python3 -B scripts/ci-vt.py key)
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - name: Check for a trusted VT installation without downloading it
-        if: steps.plan.outputs.vt != ''
+        if: steps.plan.outputs.vt != '' && inputs.mode != 'prebuild-vt' && !env.ACT
         id: vt
         uses: actions/cache/restore@v4
         with:
@@ -85,12 +87,15 @@ jobs:
     timeout-minutes: 15
     outputs:
       artifact: ${{ steps.share.outputs.artifact-id && format('ghostty-vt-{0}', github.run_attempt) || '' }}
+      package: ${{ steps.package.outputs.key }}
+      package_id: ${{ steps.bundle.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: ./.github/actions/ghostty-vt
+        id: setup
       - name: Share VT with this run only
         if: needs.plan.outputs.vt == 'share'
         id: share
@@ -100,6 +105,64 @@ jobs:
           path: target/ci-vt
           if-no-files-found: error
           retention-days: 1
+      - name: Package a new main build or explicitly seed the registry
+        id: package
+        if: >-
+          github.ref == 'refs/heads/main' && !github.event.repository.fork &&
+          ((github.event_name == 'push' && steps.setup.outputs.built == 'true') ||
+           (github.event_name == 'workflow_dispatch' && inputs.mode == 'prebuild-vt'))
+        run: |
+          python3 -B scripts/ci-vt.py verify
+          tar -czf ghostty-vt.tar.gz LICENSE-APACHE LICENSE-MIT \
+            crates/native/libghostty-vt-sys/{LICENSE,LICENSE-APACHE,UPSTREAM,licenses} crates/bindings/licenses \
+            -C target ci-vt
+          key=$(python3 -B scripts/ci-vt.py key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        id: bundle
+        if: steps.package.outputs.key != ''
+        with:
+          name: vt-package-${{ github.run_attempt }}
+          path: ghostty-vt.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish-vt:
+    name: Sign and store the Linux CI dependency
+    needs: vt
+    if: >-
+      github.ref == 'refs/heads/main' && !github.event.repository.fork &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.mode == 'prebuild-vt') &&
+      needs.vt.outputs.package != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      packages: write
+    # No checkout or build commands in the job with write permissions.
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.vt.outputs.package_id }}
+          merge-multiple: true
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ghostty-vt.tar.gz
+          create-storage-record: false
+      - uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+        with:
+          version: 1.5.0
+      - name: Push the attested archive under its native input key
+        env:
+          KEY: ${{ needs.vt.outputs.package }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          oras push --username "$GITHUB_ACTOR" --password-stdin \
+            --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            "ghcr.io/${GITHUB_REPOSITORY,,}-ci-vt:$KEY" ghostty-vt.tar.gz:application/gzip <<< "$GH_TOKEN"
 
   contracts:
     # A cache hit skips the producer. A failed producer must still stop its consumers.
@@ -115,9 +178,33 @@ jobs:
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.clients == 'true' }}
     uses: ./.github/workflows/native-sdk.yml
     with:
-      scope: ${{ github.event_name == 'workflow_dispatch' && 'full' || 'clients' }}
+      release_artifact: ${{ inputs.mode == 'release' }}
+      scope: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'linux' && 'full' || 'clients' }}
       apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
       vt_artifact: ${{ needs.vt.outputs.artifact }}
+
+  sign-sdk:
+    name: Sign the tested Linux SDK preview
+    needs: native
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'release' &&
+      github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main' &&
+      needs.native.outputs.package_id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.native.outputs.package_id }}
+          merge-multiple: true
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ needs.native.outputs.package_name }}
+          create-storage-record: false
 
   portable:
     needs: [plan, vt]
@@ -126,6 +213,7 @@ jobs:
     with:
       source: ${{ needs.plan.outputs.source == 'true' }}
       compile: ${{ needs.plan.outputs.gpu == 'true' }}
+      linux_only: ${{ inputs.mode == 'linux' }}
       apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
       vt_artifact: ${{ needs.vt.outputs.artifact }}
 

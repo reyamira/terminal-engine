@@ -51,7 +51,7 @@ def affected(paths):
         elif path == ".github/workflows/browser-artifacts.yml":
             checks.add("browser")
         elif not path.startswith(("examples/", "fuzz/", "crates/node/", "scripts/")) or path in (
-            "scripts/ci.py", "scripts/test-ci.py", "scripts/ci-vt.py"
+            "scripts/ci.py", "scripts/test-ci.py", "scripts/ci-vt.py", "scripts/install-vt.sh"
         ):
             # Shared manifests, VT, build configuration and unknown inputs: don't guess.
             return ROUTINE
@@ -109,7 +109,11 @@ def git(*args):
 
 def plan(event, payload, repo):
     if event == "workflow_dispatch":
-        return ROUTINE, "Full manual validation"
+        if payload.get("inputs", {}).get("mode") == "prebuild-vt":
+            if payload["ref"] not in ("main", "refs/heads/main") or payload["repository"]["fork"]:
+                raise ValueError("Only the upstream main branch can publish VT prebuilts")
+            return {"seed-vt"}, "Prepare only the Linux CI dependency"
+        return ROUTINE, "Manual validation"
     proof = None
     if event == "pull_request":
         base = payload["pull_request"]["base"]["sha"]

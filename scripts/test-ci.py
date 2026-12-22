@@ -55,6 +55,15 @@ class Routing(unittest.TestCase):
     def test_manual_validation_never_consults_pr_results(self):
         self.assertEqual(ci.plan("workflow_dispatch", {}, "org/repo")[0], ci.ROUTINE)
 
+    def test_prebuild_only_on_upstream_main(self):
+        for ref, fork in (("refs/heads/main", False), ("refs/heads/main", True), ("refs/heads/topic", False)):
+            event = {"inputs": {"mode": "prebuild-vt"}, "ref": ref, "repository": {"fork": fork}}
+            if fork or ref != "refs/heads/main":
+                with self.assertRaises(ValueError):
+                    ci.plan("workflow_dispatch", event, "org/repo")
+            else:
+                self.assertEqual(ci.plan("workflow_dispatch", event, "org/repo")[0], {"seed-vt"})
+
 
 class MergeProof(unittest.TestCase):
     def setUp(self):
