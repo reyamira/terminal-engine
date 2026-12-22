@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine"
-version = "1.6.0-rc.1"
+version = "1.6.0"
 dependencies = [
  "base64",
  "bytemuck",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-glyphon"
-version = "1.6.0-rc.1"
+version = "1.6.0"
 dependencies = [
  "cosmic-text",
  "etagere",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt"
-version = "1.6.0-rc.1"
+version = "1.6.0"
 dependencies = [
  "bitflags 2.13.2",
  "int-enum",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt-sys"
-version = "1.6.0-rc.1"
+version = "1.6.0"
 dependencies = [
  "sha2",
 ]

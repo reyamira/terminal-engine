@@ -156,18 +156,20 @@ async fn real_peers_keep_rooms_identities_events_and_control_separate() {
             )
             .await
             .unwrap();
-        peer_second
-            .collaborate(Command::Presence {
-                name: "same label".into(),
-            })
-            .await
-            .unwrap();
         let cancel = CancellationToken::new();
         let (changed, snapshot) = coordinator.watch(&cancel).await.unwrap();
         assert_eq!(changed, references[0]);
         let snapshot = snapshot.unwrap();
         assert!(snapshot.events.iter().any(|event| matches!(&event.kind,
             super::super::EventKind::Notification { text, .. } if text == "only this attachment")));
+        // Independent wire watches can complete in either order. Publish the
+        // second room's change only after the first room's event is delivered.
+        peer_second
+            .collaborate(Command::Presence {
+                name: "same label".into(),
+            })
+            .await
+            .unwrap();
         let (changed, snapshot) = coordinator.watch(&cancel).await.unwrap();
         assert_eq!(changed, references[1]);
         assert!(
@@ -294,10 +296,28 @@ async fn reconnect_resets_presence_and_cancellation_preserves_host_control() {
             .insert(reference, remote(&server, &key, session).await)
             .unwrap_err();
         let mut rejected_client = rejected.client;
+        let rejected_id = rejected_client.collaboration().await.unwrap().you;
+        let mut active = server.subscribe_active();
         rejected_client.close().await.unwrap();
+        // Closing the client does not await the host's attachment cleanup.
+        // No other connection changes here; removal publishes after host cleanup.
+        active.changed().await.unwrap();
+        assert!(
+            server
+                .active()
+                .iter()
+                .all(|client| client.id != rejected_id)
+        );
         // Consume the rejected attachment's join/leave events before waiting idle.
         let cancel = CancellationToken::new();
-        coordinator.watch(&cancel).await.unwrap().1.unwrap();
+        let (_, snapshot) = coordinator.watch(&cancel).await.unwrap();
+        assert!(
+            snapshot
+                .unwrap()
+                .participants
+                .iter()
+                .all(|participant| participant.id != rejected_id)
+        );
         {
             let waiting = coordinator.watch(&cancel);
             tokio::pin!(waiting);

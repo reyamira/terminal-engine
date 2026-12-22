@@ -1,6 +1,6 @@
 {
   "name": "@reyamira/terminal-engine",
-  "version": "1.6.0-rc.1",
+  "version": "1.6.0",
   "description": "Browser terminal SDK with local runtimes, live PTY sessions, bounded replay, and Ghostty rendering",
   "license": "MIT OR Apache-2.0",
   "publishConfig": {

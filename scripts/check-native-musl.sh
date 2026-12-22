@@ -20,10 +20,14 @@ trap report_timing EXIT
 if [[ ${1:-} != --inside ]]; then
     (($# == 0)) || { echo 'Usage: bash scripts/check-native-musl.sh' >&2; exit 2; }
     [[ $(uname -s):$(uname -m) == Linux:x86_64 ]] || { echo 'This musl check requires a Linux x86_64 Docker host.' >&2; exit 2; }
+    # Allow 3 GB for each worker. The default leaves a shared workstation usable.
+    cpus=${TE_MUSL_CPUS:-2}
+    [[ $cpus =~ ^[1-9][0-9]*$ ]] || { echo 'TE_MUSL_CPUS must be a positive integer.' >&2; exit 2; }
+    memory=$((cpus * 3))g
     mkdir -p target/native-sdk-musl/cache
     stage 'Alpine container'
-    docker run --rm --init --cpus=2 --memory=6g --memory-swap=6g \
-        -e CARGO_BUILD_JOBS=2 -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_RELEASE_OPT_LEVEL=0 \
+    docker run --rm --init --cpus="$cpus" --memory="$memory" --memory-swap="$memory" \
+        -e CARGO_BUILD_JOBS="$cpus" -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_RELEASE_OPT_LEVEL=0 \
         -e TE_MUSL_UID="$(id -u)" -e TE_MUSL_GID="$(id -g)" \
         -e HOME=/work/target/native-sdk-musl/cache/home \
         -e CARGO_HOME=/work/target/native-sdk-musl/cache/cargo-home \
@@ -50,39 +54,24 @@ stage 'Python packaging tools'
 python3 -m venv "$root/target/native-sdk-musl/python-tools"
 export PYTHON=$root/target/native-sdk-musl/python-tools/bin/python
 "$PYTHON" -m pip install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
-# Recheck the cached archive against official metadata before extracting the tool.
+# Verify the archive on each run, then extract it again. Never execute a restored compiler.
 stage 'verified Zig compiler'
 version=$(sed -n 's/^pub const ZIG_VERSION: &str = "\([^"]*\)";.*/\1/p' crates/native/libghostty-vt-sys/native/inputs.rs)
+# From https://ziglang.org/download/index.json. Change it together with ZIG_VERSION.
+zig_checksum=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 zig=$root/target/native-sdk-musl/zig-$version
 downloads=$root/target/native-sdk-musl/cache/downloads
 mkdir -p "$downloads"
-"$PYTHON" - "$version" "$zig" "$downloads" <<'PY'
-import hashlib
-import json
-from pathlib import Path
-import shutil
-import subprocess
-import sys
-import urllib.request
-
-version, output, downloads = sys.argv[1:]
-with urllib.request.urlopen('https://ziglang.org/download/index.json', timeout=60) as response:
-    release = json.load(response)[version]['x86_64-linux']
-archive = Path(downloads) / f'zig-{version}-x86_64-linux.tar.xz'
-if not archive.exists():
-    temporary = archive.with_suffix('.download')
-    with urllib.request.urlopen(release['tarball'], timeout=60) as response, temporary.open('wb') as target:
-        shutil.copyfileobj(response, target)
-    temporary.replace(archive)
-with archive.open('rb') as source:
-    if hashlib.file_digest(source, 'sha256').hexdigest() != release['shasum']:
-        raise SystemExit('Zig archive checksum mismatch')
-# Never execute an unverified compiler restored separately from its archive.
-if Path(output).exists():
-    shutil.rmtree(output)
-Path(output).mkdir()
-subprocess.run(['tar', '-xJf', str(archive), '--strip-components=1', '-C', output], check=True)
-PY
+zig_archive=$downloads/zig-$version-x86_64-linux.tar.xz
+if [[ ! -f $zig_archive ]]; then
+    curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 \
+        "https://ziglang.org/download/$version/zig-x86_64-linux-$version.tar.xz" --output "$zig_archive.download"
+    mv "$zig_archive.download" "$zig_archive"
+fi
+printf '%s  %s\n' "$zig_checksum" "$zig_archive" | sha256sum -c -
+rm -rf "$zig"
+mkdir "$zig"
+tar -xJf "$zig_archive" --strip-components=1 -C "$zig"
 export PATH=$zig:$PATH
 [[ $(zig version) == "$version" ]] || { echo 'Unexpected Zig compiler version.' >&2; exit 1; }
 stage 'verified native source'

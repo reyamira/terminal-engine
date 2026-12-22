@@ -440,8 +440,10 @@ def main():
                 check(args.baseline)
             elif args.command == "artifacts":
                 version, _ = packages()
+                # The WASM modules and native host otherwise each start a cold Zig cache.
+                env = {"ZIG_GLOBAL_CACHE_DIR": str(ROOT / "target/zig-global-cache"), **os.environ}
                 run(sys.executable, "scripts/package-browser.py", "artifacts",
-                    "--release-version", version, "--output", args.output.resolve(), build=True)
+                    "--release-version", version, "--output", args.output.resolve(), env=env, build=True)
             elif args.command == "publish":
                 publish(args.version, args.baseline, args.resume)
             else:

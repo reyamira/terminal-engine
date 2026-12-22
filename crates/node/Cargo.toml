@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "terminal-engine-node"
-version = "1.6.0-rc.1"
+version = "1.6.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 [dependencies]
 napi = { version = "3.17", default-features = false, features = ["napi6", "tokio_rt"] }
 napi-derive = "3.7"
-terminal-engine-bindings = { path = "../bindings", version = "=1.6.0-rc.1" }
+terminal-engine-bindings = { path = "../bindings", version = "=1.6.0" }
 tokio = { version = "1", features = ["rt"] }
 
 [build-dependencies]
