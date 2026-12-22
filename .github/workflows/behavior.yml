@@ -1,46 +1,56 @@
 name: Engine behavior
 
 on:
-  pull_request:
-    paths: &paths
-      - '.github/workflows/behavior.yml'
-      - '.cargo/**'
-      - 'Cargo.*'
-      - 'build.rs'
-      - 'rust-toolchain*'
-      - 'crates/bindings/**'
-      - 'crates/operations/**'
-      - 'crates/remote/**'
-      - 'src/**'
-      - 'crates/native/libghostty-vt*/**'
-      - 'resources/terminal-engine/**'
-      - 'resources/ghostty/**'
-      - 'tests/**'
-  push:
-    branches: [main]
-    paths: *paths
+  workflow_call:
+    inputs:
+      groups:
+        description: Comma-separated core,remote,bindings,operations groups, or all
+        required: true
+        type: string
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: behavior-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   contracts:
+    name: Selected engine, remote, binding and operation contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_DIR: target/behavior/cargo
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
     steps:
+      - name: Select contract groups
+        id: groups
+        shell: bash
+        env:
+          REQUESTED_GROUPS: ${{ github.event_name == 'workflow_dispatch' && 'all' || inputs.groups }}
+        run: |
+          requested="$REQUESTED_GROUPS"
+          if [[ "$requested" == all ]]; then
+            requested=core,remote,bindings,operations
+          fi
+          if [[ ! "$requested" =~ ^(core|remote|bindings|operations)(,(core|remote|bindings|operations))*$ ]]; then
+            echo "::error::Expected core,remote,bindings,operations groups, or all"
+            exit 1
+          fi
+          declare -A selected=()
+          IFS=, read -r -a groups <<< "$requested"
+          for group in "${groups[@]}"; do
+            selected["$group"]=true
+          done
+          for group in core remote bindings operations; do
+            echo "$group=${selected[$group]:-false}" >> "$GITHUB_OUTPUT"
+          done
+          echo "full=$([[ ${#selected[@]} == 4 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+      # Every group enables engine sessions and the vendored Ghostty Zig build.
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
@@ -56,10 +66,11 @@ jobs:
             ~/.cargo/git/db
             target/behavior/cargo/debug
             .zig-cache
-          key: behavior-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-test0-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**', '.github/workflows/behavior.yml') }}
+          key: behavior-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-test0-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**') }}
           restore-keys: |
             behavior-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-test0-
       - name: Input, transport, service lifetime, views and durable replay
+        if: steps.groups.outputs.core == 'true'
         run: >-
           cargo test --locked -p terminal-engine --lib --features history-store,automation --
           interaction:: transport::pty::group:: runtime::attachment::
@@ -67,16 +78,32 @@ jobs:
           runtime::session::resources:: automation::sequence:: fresh_prompt primary_prompt_state
           program_timeline_captures document:: observation::recording::
       - name: Embedded sessions, delivery receipts, device leases and provider isolation
+        if: steps.groups.outputs.remote == 'true'
         run: |
           cargo test --locked -p terminal-engine-remote --features device,delivery-store --lib -- host:: delivery:: device::broker:: device::registry:: target:: server:: mobility:: collaboration::
           cargo test --locked -p terminal-engine-remote --features device,delivery-store --test providers --test reliability --test supervisor --test recovery
       - name: Local and remote language bindings
+        if: steps.groups.outputs.bindings == 'true'
         run: cargo test --locked -p terminal-engine-bindings --features device --lib
       - name: Persistent socket contracts
+        if: steps.groups.outputs.operations == 'true'
         run: >-
           cargo test --locked -p terminal-engine-operations --no-default-features --features persistent --lib -- persistent::
+      - name: Remove workspace artifacts before caching dependencies
+        if: &save-cache >-
+          github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+          steps.groups.outputs.full == 'true' && steps.cache.outcome == 'success' &&
+          steps.cache.outputs.cache-hit != 'true'
+        run: |
+          # Cargo removes matching artifacts and fingerprints without touching native dependencies.
+          # Keep Ghostty's staged source and native outputs together for safe cache reuse.
+          cargo clean --profile test \
+            -p terminal-engine \
+            -p terminal-engine-remote \
+            -p terminal-engine-bindings \
+            -p terminal-engine-operations
       - name: Save verified compiled cache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.cache.outputs.cache-hit != 'true'
+        if: *save-cache
         uses: actions/cache/save@v4
         with:
           path: *cache-paths

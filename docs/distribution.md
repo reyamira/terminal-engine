@@ -139,10 +139,11 @@ Do not infer support for another architecture, C library or operating system fro
 Run `bash scripts/check-native-platform.sh target/native-sdk-platform/result` on each native validation host.
 The CI matrix runs C and installed Python checks on Linux ARM64 and both Mac architectures.
 Use `bash scripts/check-native-musl.sh` on x86-64 Linux with Docker and network access for the Alpine check.
-The Linux seven-client check covers changes confined to the non-Python language wrappers.
-Run **Native SDK validation** manually for the full platform matrix.
-Trusted Apple Silicon jobs use Blacksmith by default. Forks use GitHub runners.
-If Blacksmith has no capacity, select `apple_runner: github` in the native SDK or portable GPU workflow.
+The Linux seven-client job checks the C ABI, wrappers, upgrades, ownership and decoder behavior.
+Automatic runs do not allocate Macs, Linux ARM64 or Alpine hosts.
+Run **Native SDK validation** with `scope: full` for that matrix alone.
+On the upstream repository, manual Apple Silicon jobs use Blacksmith by default. Forks use GitHub runners.
+If Blacksmith has no capacity, select `apple_runner: github` before starting the manual check.
 For an Apple Silicon SDK check alone, set `release_sha` to the full release commit.
 Do not use a provider change to dismiss a failed test.
 Inspect `runtime.json` for the linked dependencies and macOS deployment target. These jobs do not certify all seven SDKs on those hosts.
@@ -205,9 +206,31 @@ Review each result. RustSec covers known Rust advisories, not native Zig sources
 ## Verification and release
 
 During development, run the tests for the changed behavior and its callers.
-Push checks cover engine contracts, source packaging and relevant portable
-GPU builds. Use the manual GPU workflow for Windows DX12 or physical Metal.
-Build the Python wheel when the bindings change or when distributing it.
+**Terminal Engine CI** selects Linux checks from the changed paths on PRs and pushes to `main`.
+Documentation-only changes need no compilation. A remote change runs the remote and binding contracts,
+not every SDK installer. C and wrapper changes run all seven installed clients.
+For rendering changes, the portable job compiles and links the Linux Vulkan consumers.
+The run summary lists the selected checks.
+
+On a merge, CI reuses successful same-repository PR validation only for the same source tree and both parents.
+Missing evidence, different parents or a changed tree require fresh checks.
+This does not authorize publication or replace release checks. A new PR revision cancels its superseded run.
+
+Before distribution, run **Terminal Engine CI** on the exact candidate:
+
+```sh
+gh workflow run ci.yml --ref main -f mode=release
+```
+
+`release` runs all contract groups, the independent source consumer, all native SDK platforms,
+Vulkan and Metal compilation, and the browser package build. It does not publish.
+Use `mode=full` for the same validation without building distribution archives for the browser.
+Use **Portable GPU backends** separately for Windows DX12 or the trusted default-branch physical Metal check.
+Compilation alone does not verify hardware.
+
+Use the browser artifact from the successful release run instead of rebuilding it.
+Check its `SHA256SUMS`, the source commit in `BUILD.json` and the target platform before distribution.
+Keep the native SDK validation baselines separate from public packages.
 
 Before release, review package names, licenses and native source notices.
 Install `tomlkit` for `prepare`. Use a major version bump for incompatible changes.

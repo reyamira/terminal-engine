@@ -1,26 +1,20 @@
 name: Portable GPU backends
 
 on:
-  pull_request:
-    paths: &paths
-      - '.github/workflows/gpu-portability.yml'
-      - '.cargo/**'
-      - 'rust-toolchain*'
-      - 'fuzz/**'
-      - 'Cargo.*'
-      - 'build.rs'
-      - 'src/**'
-      - 'crates/**'
-      - 'examples/**'
-      - 'tests/**'
-      - 'resources/**'
-      - 'scripts/**'
-      - 'docs/**'
-      - 'README.md'
-      - 'LICENSE*'
-  push:
-    branches: [main]
-    paths: *paths
+  workflow_call:
+    inputs:
+      source:
+        description: 'Build the independent source consumer'
+        type: boolean
+        required: true
+      compile:
+        description: 'Compile and link the Linux Vulkan consumers'
+        type: boolean
+        required: true
+      apple_runner:
+        description: 'Metal compile provider: blacksmith or github'
+        type: string
+        default: blacksmith
   workflow_dispatch:
     inputs:
       apple_runner:
@@ -40,56 +34,29 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: gpu-portability-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      gpu: ${{ steps.paths.outputs.gpu }}
-      # A same-repository branch requires write access. Private members can appear as CONTRIBUTOR.
-      metal_runner: >-
-        ${{ !github.event.repository.fork &&
-            (github.event_name != 'pull_request' ||
-             (github.event.pull_request.head.repo.full_name == github.repository &&
-              github.event.pull_request.user.type == 'User' && !endsWith(github.actor, '[bot]'))) &&
-            inputs.apple_runner != 'github' &&
-            'blacksmith-6vcpu-macos-15' || 'macos-15' }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
-        id: paths
-        if: github.event_name != 'workflow_dispatch'
-        with:
-          filters: |
-            gpu:
-              - '.github/workflows/gpu-portability.yml'
-              - '.cargo/**'
-              - 'rust-toolchain*'
-              - 'scripts/check-gpu-portability.sh'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'build.rs'
-              - 'src/{lib,error,graphics,intelligence,interaction,model,observability,runtime,terminal,transport}.rs'
-              - 'src/{graphics,intelligence,interaction,model,observability,runtime,terminal}/**'
-              - 'src/transport/stream{.rs,/**}'
-              - 'crates/native/libghostty-vt/**'
-              - 'crates/native/libghostty-vt-sys/**'
-              - 'crates/vendor/glyphon/**'
-              - 'examples/gpu_portability/**'
-
   source:
     name: Independent source consumer
+    if: inputs.source || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+      - name: Restore source consumer dependencies
+        uses: actions/cache/restore@v4
+        id: source-cache
+        with:
+          path: &source-cache-paths |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target/external-consumer
+          key: gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-
       - name: Fetch locked Rust dependencies
         run: cargo fetch --locked
       - name: Check locked dependency licenses
@@ -101,18 +68,29 @@ jobs:
           mkdir -p target/source-check
           tar -xzf target/packages/terminal-engine-source.tar.gz -C target/source-check
           bash scripts/check-external-consumer.sh --source target/source-check/terminal-engine --features ""
+      - name: Save verified source consumer dependencies
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && !github.event.repository.fork && steps.source-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *source-cache-paths
+          key: ${{ steps.source-cache.outputs.cache-primary-key }}
 
   compile:
-    name: ${{ matrix.backend }} / native compilation only
-    needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.gpu == 'true'
+    name: ${{ matrix.backend }} / native compile and link
+    if: inputs.compile || github.event_name == 'workflow_dispatch'
     # Hosted runners prove compilation and linking, not GPU hardware support.
-    runs-on: ${{ matrix.backend == 'metal' && needs.changes.outputs.metal_runner || fromJSON('{"vulkan":"ubuntu-latest","dx12":"windows-2025"}')[matrix.backend] }}
+    # A caller cannot request a macOS runner from a pull request.
+    runs-on: >-
+      ${{ matrix.backend == 'metal' &&
+          (!github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'macos-15') ||
+          fromJSON('{"vulkan":"ubuntu-latest","dx12":"windows-2025"}')[matrix.backend] }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        backend: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]') }}
+        backend: >-
+          ${{ fromJSON(github.event_name != 'workflow_dispatch' && '["vulkan"]' ||
+                       inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]') }}
     defaults:
       run:
         shell: bash
@@ -132,6 +110,12 @@ jobs:
           version: 0.17.1
           # The verified main-only cache below owns Zig build artifacts.
           use-cache: false
+      - name: Select compilation cache
+        run: |
+          echo "CACHE_PREFIX=gpu-compile-v2-$BACKEND-$RUNNER_OS-$RUNNER_ARCH-$PROVIDER-rust1.96.0-zig0.17.1-release0-" >> "$GITHUB_ENV"
+        env:
+          BACKEND: ${{ matrix.backend }}
+          PROVIDER: ${{ matrix.backend == 'metal' && (!github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'macos-15') || 'github' }}
       - name: Restore Rust and native dependency cache
         uses: actions/cache/restore@v4
         id: compile-cache
@@ -143,7 +127,8 @@ jobs:
             target/gpu-portability
             .zig-cache
           # Separate providers, backends and build profiles; PRs only restore.
-          key: gpu-compile-v2-${{ matrix.backend }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.backend == 'metal' && needs.changes.outputs.metal_runner || 'github' }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**', 'build.rs', '.github/workflows/gpu-portability.yml') }}
+          key: ${{ env.CACHE_PREFIX }}${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**', 'build.rs') }}
+          restore-keys: ${{ env.CACHE_PREFIX }}
       - name: Report build environment
         run: |
           rustc --version
@@ -151,7 +136,7 @@ jobs:
       - name: Compile and link portable consumers
         run: bash scripts/check-gpu-portability.sh build
       - name: Save verified compilation cache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !github.event.repository.fork && steps.compile-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && !github.event.repository.fork && steps.compile-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *compile-cache-paths
@@ -161,10 +146,10 @@ jobs:
         run: echo 'Compilation job only. See its build result. No GPU hardware was verified.' >> "$GITHUB_STEP_SUMMARY"
 
   hardware:
-    name: metal / real hardware smoke
+    name: metal / physical GPU execution and readback
     needs: source
     # Never expose trusted runners to pull requests or automatic push jobs.
-    if: github.event_name == 'workflow_dispatch' && inputs.hardware
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware && !github.event.repository.fork && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: [self-hosted, macOS, gpu]
     timeout-minutes: 20
     defaults:
@@ -175,20 +160,13 @@ jobs:
       CARGO_TARGET_DIR: target/gpu-portability
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Restore compiled native dependencies
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/gpu-portability
-          key: gpu-native-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
-          restore-keys: |
-            gpu-native-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
+          use-cache: false
       - name: Check real hardware backend
         # The smoke rejects software adapters and checks readback and rebind.
         run: bash scripts/check-gpu-portability.sh hardware --backend metal

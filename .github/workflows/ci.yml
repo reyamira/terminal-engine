@@ -1,0 +1,93 @@
+name: Terminal Engine CI
+# The run title identifies the synthetic merge that checkout tests, not just the PR head.
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('PR #{0} / {1}', github.event.number, github.sha) ||
+      format('{0} / {1}', inputs.mode || 'Push', github.sha) }}
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Full validation, or validation plus version-checked browser archives. No publication.
+        type: choice
+        default: full
+        options: [full, release]
+      apple_runner:
+        description: Apple Silicon provider. Third-party charges may apply.
+        type: choice
+        default: blacksmith
+        options: [blacksmith, github]
+
+permissions:
+  contents: read
+
+# Only superseded PR checks are disposable. An unrelated push must not cancel a release.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Select checks and validate inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+      clients: ${{ steps.plan.outputs.clients }}
+      source: ${{ steps.plan.outputs.source }}
+      gpu: ${{ steps.plan.outputs.gpu }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Resolve changes and check for identical PR validation
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: python3 -B scripts/ci.py
+      - name: Check planning rules
+        run: python3 -B scripts/test-ci.py
+      - name: Check C ABI declarations before installing SDKs
+        if: steps.plan.outputs.clients == 'true'
+        run: cc -std=c11 -Icrates/c -fsyntax-only crates/c/abi-contract.c
+      - name: Check browser package metadata
+        if: steps.plan.outputs.browser == 'true' && inputs.mode != 'release'
+        run: python3 -B scripts/package-browser.py check
+
+  contracts:
+    needs: plan
+    if: needs.plan.outputs.groups != ''
+    uses: ./.github/workflows/behavior.yml
+    with:
+      groups: ${{ needs.plan.outputs.groups }}
+
+  native:
+    needs: plan
+    if: needs.plan.outputs.clients == 'true'
+    uses: ./.github/workflows/native-sdk.yml
+    with:
+      scope: ${{ github.event_name == 'workflow_dispatch' && 'full' || 'clients' }}
+      apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
+
+  portable:
+    needs: plan
+    if: needs.plan.outputs.source == 'true' || needs.plan.outputs.gpu == 'true'
+    uses: ./.github/workflows/gpu-portability.yml
+    with:
+      source: ${{ needs.plan.outputs.source == 'true' }}
+      compile: ${{ needs.plan.outputs.gpu == 'true' }}
+      apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
+
+  archives:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'release'
+    uses: ./.github/workflows/browser-artifacts.yml
+    with:
+      release: true
