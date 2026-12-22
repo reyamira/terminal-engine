@@ -73,6 +73,7 @@ jobs:
       packages: read
       attestations: read
     env:
+      RUSTUP_TOOLCHAIN: '1.96.0'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
       CARGO_TARGET_DIR: target/native-sdk-ci/cargo
@@ -81,30 +82,29 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: ./.github/actions/ghostty-vt
-        with:
-          artifact: ${{ inputs.vt_artifact }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24.0'
-          cache: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: Find preinstalled SDKs
+      - name: Install Rust and Python tools while checking installed SDKs
         id: installed-sdks
         shell: bash
         env:
-          PIN_SWIFT: ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'full' }}
+          FULL: ${{ inputs.scope == 'full' }}
         run: |
+          # Ubuntu provides rustup. Join both installs before any build uses them.
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update &
+          rust=$!
+          python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1 &
+          pip=$!
+
+          if [[ $(node --version 2>/dev/null) =~ ^v22\.[0-9]+\.[0-9]+$ ]] && command -v npm >/dev/null; then
+            echo 'node=true' >> "$GITHUB_OUTPUT"
+          fi
+          # The installed consumer requires Go 1.23+. Full checks still use 1.24.0.
+          if [[ $FULL != true && $(GOTOOLCHAIN=local go version 2>/dev/null) =~ ^go\ version\ go1\.([0-9]+)\.[0-9]+\ linux/amd64$ ]] &&
+            ((BASH_REMATCH[1] >= 23)); then
+            echo 'go=true' >> "$GITHUB_OUTPUT"
+          fi
           if command -v dotnet >/dev/null &&
             dotnet --list-sdks | awk '$1 ~ /^10\.0\.[0-9]+$/ {found=1} END {exit !found}'; then
             echo 'dotnet=true' >> "$GITHUB_OUTPUT"
@@ -113,11 +113,32 @@ jobs:
           swift_version=$(swift --version 2>/dev/null || true)
           if [[ $swift_version =~ ^Swift\ version\ 6\.([0-9]+)(\.[0-9]+)?[[:space:]] ]]; then
             swift_minor=${BASH_REMATCH[1]}
-            if ((swift_minor >= 2)) && [[ $PIN_SWIFT != true || $swift_minor == 2 ]]; then
+            if ((swift_minor >= 2)) && [[ $FULL != true || $swift_minor == 2 ]]; then
               printf '%s\n' "$swift_version"
               echo 'swift=true' >> "$GITHUB_OUTPUT"
             fi
           fi
+          status=0
+          wait "$rust" || status=$?
+          wait "$pip" || status=$?
+          if ((status)); then exit "$status"; fi
+          rustc --version
+      - uses: ./.github/actions/ghostty-vt
+        with:
+          artifact: ${{ inputs.vt_artifact }}
+      - uses: actions/setup-node@v4
+        if: steps.installed-sdks.outputs.node != 'true'
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v5
+        if: steps.installed-sdks.outputs.go != 'true'
+        with:
+          go-version: '1.24.0'
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
       - uses: actions/setup-dotnet@v4
         if: steps.installed-sdks.outputs.dotnet != 'true'
         with:
@@ -142,10 +163,9 @@ jobs:
         with:
           path: target/native-language-toolchain/downloads
           key: native-tools-v1-kotlin2.1.20-jna5.18.1
-      - name: Install SDK packaging tools
+      - name: Prepare Kotlin, JNA and locked Cargo dependencies
         shell: bash
         run: |
-          python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
           # The SDK gate finds Kotlin and JNA in this directory.
           tools=target/native-language-toolchain
           mkdir -p "$tools/downloads"
