@@ -99,6 +99,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
       # This job proves code generation and linking, not optimized GPU execution.
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+      LIBGHOSTTY_VT_SYS_OPTIMIZE: ${{ github.event_name == 'workflow_dispatch' && 'ReleaseFast' || 'Debug' }}
       CARGO_TARGET_DIR: target/gpu-portability
     steps:
       - uses: actions/checkout@v4
