@@ -1,0 +1,221 @@
+name: Native SDK validation
+
+on:
+  pull_request:
+    paths: &paths
+      - '.github/workflows/native-sdk.yml'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'crates/**'
+      - 'src/**'
+      - 'resources/**'
+      - 'scripts/**'
+      - 'LICENSE*'
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-sdk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  seven-sdks:
+    name: Seven installed SDKs / Linux x86_64 glibc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+      CARGO_TARGET_DIR: target/native-sdk-ci/cargo
+      TE_SDK_SAVE_BASELINE: ${{ github.workspace }}/target/native-sdk-ci/baseline.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.0'
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: '6.2'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/native-sdk-ci/cargo
+          key: seven-sdk-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
+          restore-keys: |
+            seven-sdk-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
+      - name: Install SDK packaging tools
+        shell: bash
+        run: |
+          python3 -m pip install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
+          npm install --global typescript@5.7.3
+          sudo apt-get update
+          sudo apt-get install --yes vim
+          mkdir -p "$RUNNER_TEMP/native-tools"
+          curl --fail --location --retry 2 https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip --output "$RUNNER_TEMP/native-tools/kotlin.zip"
+          unzip -q "$RUNNER_TEMP/native-tools/kotlin.zip" -d "$RUNNER_TEMP/native-tools"
+          echo "$RUNNER_TEMP/native-tools/kotlinc/bin" >> "$GITHUB_PATH"
+          curl --fail --location --retry 2 https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar --output "$RUNNER_TEMP/native-tools/jna.jar"
+          echo "JNA_JAR=$RUNNER_TEMP/native-tools/jna.jar" >> "$GITHUB_ENV"
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path crates/c/Cargo.toml
+      - name: Check C ABI layout assertions
+        run: cc -std=c11 -Icrates/c -fsyntax-only crates/c/abi-contract.c
+      - name: Install all seven SDKs and replace only the native library
+        shell: bash
+        run: |
+          mkdir -p target/native-sdk-ci
+          bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
+      - name: Extract tested library and record runtime requirements
+        shell: bash
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
+          archive="$CARGO_TARGET_DIR/packages/terminal-engine-c-$version-preview-x86_64-unknown-linux-gnu-directory.tar.gz"
+          mkdir -p target/native-sdk-ci/sdk
+          tar -xzf "$archive" --strip-components=1 -C target/native-sdk-ci/sdk
+          python3 scripts/report-native-runtime.py target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1 target/native-sdk-ci/runtime.json
+      - name: Ownership stress and instrumented C consumer
+        shell: bash
+        run: |
+          bash crates/c/stress.sh "$PWD/target/native-sdk-ci/sdk" 10000
+          TE_STRESS_SANITIZE=1 bash crates/c/stress.sh "$PWD/target/native-sdk-ci/sdk" 32
+      - name: Decoder rejection properties and instrumented boundary
+        shell: bash
+        run: |
+          cargo test --manifest-path crates/c/Cargo.toml --lib --release --locked --offline --features directory sdk::properties
+          bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
+          bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
+      - name: Preserve verified upgrade baseline and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-baseline-linux-x86_64-glibc-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            target/native-sdk-ci/baseline.tar.gz
+            target/native-sdk-ci/baseline.tar.gz.sha256
+            target/native-sdk-ci/runtime.json
+      - name: Preserve validation logs and runtime reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-seven-language-log
+          if-no-files-found: warn
+          path: |
+            target/native-sdk-ci/gate.log
+            target/native-sdk-ci/runtime.json
+            target/native-sdk-ci/decoder-report.json
+            target/native-sdk-ci/decoder-sanitized-report.json
+      - name: Report coverage limits
+        if: always()
+        run: |
+          echo 'The seven-language upgrade gate runs on Ubuntu 24.04 x86_64 glibc. Saved binaries require the capture host libc or newer. See the gate result; artifacts do not prove older Linux or other SDK platforms.' >> "$GITHUB_STEP_SUMMARY"
+
+  native-platform:
+    name: Native C and Python / ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, macos-15-intel, macos-15]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+      CARGO_TARGET_DIR: target/native-sdk-platform/cargo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/native-sdk-platform/cargo
+          key: platform-sdk-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
+          restore-keys: |
+            platform-sdk-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
+      - name: Install packaging tools
+        run: python3 -m pip install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
+      - name: Build and run native consumers and installed wheel
+        shell: bash
+        run: |
+          mkdir -p target/native-sdk-platform/result
+          bash scripts/check-native-platform.sh target/native-sdk-platform/result 2>&1 | tee target/native-sdk-platform/check.log
+      - name: Preserve runtime requirements and validation packages
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-platform-${{ matrix.runner }}
+          if-no-files-found: warn
+          path: |
+            target/native-sdk-platform/check.log
+            target/native-sdk-platform/result/runtime.json
+            target/native-sdk-platform/result/schema.json
+            target/native-sdk-platform/result/python/wheels/*.whl
+      - name: Report coverage limits
+        if: always()
+        run: |
+          echo 'Native C and installed Python local PTY checks only. See step results and runtime.json. No older OS, other language SDK, remote/device transport or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
+
+  musl:
+    name: Native C and Python / Alpine x86_64 musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and execute inside Alpine
+        shell: bash
+        run: |
+          mkdir -p target/native-sdk-musl
+          bash scripts/check-native-musl.sh 2>&1 | tee target/native-sdk-musl/check.log
+      - name: Preserve musl requirements and validation packages
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-platform-linux-x86_64-musl
+          if-no-files-found: warn
+          path: |
+            target/native-sdk-musl/check.log
+            target/native-sdk-musl/result/runtime.json
+            target/native-sdk-musl/result/schema.json
+            target/native-sdk-musl/result/python/wheels/*.whl
+      - name: Report coverage limits
+        if: always()
+        run: |
+          echo 'Alpine 3.23 x86_64 native C and installed Python local PTY checks only. No musllinux certification, older musl, arm64 musl, other language SDK or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"

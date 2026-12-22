@@ -199,7 +199,7 @@ Review linked libraries and redistribution notices before distribution.
 Linux verification does not prove ARM64, musl, or macOS execution.
 Windows, browsers, Electron-specific packaging, GPU rendering, remote clients, and document APIs are outside this Node package's supported surface.
 The Python package offers additional generated client APIs.
-The experimental C interface remains separate and unchanged.
+The N-API addon uses Rust session owners directly. It does not use the [C ABI](client-interfaces.md#native-c-sdk) shared by Python, Swift and Kotlin.
 
 ## Verify packaged consumers
 

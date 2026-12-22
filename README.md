@@ -69,7 +69,7 @@ The [roadmap to 1.0](https://github.com/reyamira/terminal-engine/blob/v1.5.0/doc
 | Connect to remote or container terminals | [Remote guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/remote.md) | `terminal-engine-remote`, or `remote` process adapters |
 | Share a device service between applications | [Device guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/device.md) | Remote crate's `device` feature |
 | Keep shells outside the application | [Supervisor guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/supervisor.md) | Remote crate's `device` feature |
-| Embed sessions in Python | [Python guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/python.md) | UniFFI module and native library |
+| Embed sessions in Python | [Python guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/python.md) | Generated module and matching native library |
 | Embed local PTYs in Node.js | [Node.js installation and examples](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/node.md) | JavaScript wrapper and matching native addon |
 | Replay a recording in a browser | [Browser replay](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/client-interfaces.md#browser-replay) | Optional WASM preview |
 | Capture screenshots or present views | [Rendering and accessibility](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/rendering.md) | `render-cpu`, `render-gpu`, `accessibility` |
@@ -80,6 +80,10 @@ These links target the matching release. For unreleased changes, read `docs/` in
 See [runnable examples](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/examples.md) and the [client support tiers](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/compatibility.md#client-support-tiers).
 Use path dependencies for unreleased features.
 Commands that use `scripts/`, `crates/`, or examples require a checkout or extracted source bundle.
+
+In this checkout, Python, Swift and Kotlin use the same C ABI.
+See `docs/client-interfaces.md` for the Linux x86-64 glibc SDK preview and instructions to generate clients from its library.
+The Node.js addon uses the Rust session owners directly through N-API.
 
 ## Build a multi-device environment
 

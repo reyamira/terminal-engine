@@ -398,10 +398,12 @@ Open `http://127.0.0.1:8179/example/` and select a recording.
 
 ## Host-native Swift and Kotlin
 
+The generated clients use the [native C ABI](#native-c-sdk). Packaging requires Python 3.11+ and `packaging`.
 Run `bash crates/bindings/package-native.sh swift --remote` for a local SwiftPM dependency.
 Keep the generated `lib` directory with the package.
 For Kotlin/JVM, set `JNA_JAR` and run `bash crates/bindings/package-native.sh kotlin --remote`.
 Include the generated jar, JNA and Kotlin standard library on the classpath.
+Kotlin keeps the `uniffi.terminal_engine_bindings` package name for source compatibility.
 These packages target the build host, not iOS or Android.
 
 ## Native Node.js
@@ -409,7 +411,7 @@ These packages target the build host, not iOS or Android.
 Run `npm --prefix crates/node run build` with the native inputs configured.
 This builds a napi-rs addon, the JavaScript package and a host-specific binary package under `crates/node/dist`.
 Run `npm --prefix crates/node run test:package` to test an installed package pair.
-The addon provides direct access to local PTYs. Only use it from trusted code.
+The N-API addon uses Rust session owners directly, not the C ABI. Only use it from trusted code.
 See the [Node.js guide](node.md) for offline installation, runnable examples and lifecycle rules.
 
 After building the addon, compare the same PTY scenarios across the four native clients:
@@ -420,23 +422,166 @@ python3 crates/bindings/conformance/run.py --languages python swift kotlin node
 
 The checks compare UTF-8 input, accepted byte ranges, delivery, resize, errors and child exit status.
 
-## Experimental C consumer
+## Native C SDK
 
-Run `bash crates/bindings/examples/interop/run-proof.sh` to exercise local PTYs from C.
-This example tests native access without relying on UniFFI internals.
-The example header does not define a stable ABI. Do not ship it as an engine SDK.
+The SDK archive targets x86-64 Linux with glibc. It is a preview, not a published binary release.
+The [C header](../crates/c/terminal-engine-interop.h) preserves the direct ABI 1.1 functions and layouts for local PTYs.
+Python, Swift, Kotlin, JavaScript/TypeScript, Go and C# use the `te_sdk_*` extension in the same library.
+The engine package version and C ABI version are independent.
+
+### Check all seven SDKs
+
+Run `bash scripts/check-native-sdks.sh` on x86-64 Linux with glibc.
+Use the [offline native inputs](distribution.md#source-bundles-and-offline-consumers) and the [Python wheel tools](python.md#install-an-independent-package).
+Set `PYTHON` to that environment's interpreter if it is not under `target/python-tools`.
+Install a C compiler, `pkg-config`, GNU binutils and coreutils, Vim, Swift, Kotlin/JVM, a JDK, Node.js, npm, TypeScript, Go and the .NET 10 SDK.
+Set `JNA_JAR` to the JNA runtime jar.
+
+The check installs clients outside the checkout and exercises local PTYs, private remote hosts and approved device applications.
+It runs the same installed clients against a replacement library. No language is optional.
+The gate also tests a simulated newer ABI minor with extra declarations and different Rust optimization settings.
+To preserve a known-good client set, choose a new path outside the checkout:
+
+```sh
+TE_SDK_SAVE_BASELINE=/path/to/clients.tar.gz bash scripts/check-native-sdks.sh
+```
+
+Keep the archive and its `.sha256` file together. Store them with the candidate's release evidence.
+Use only trusted baselines: the archive contains executable code. A checksum does not authenticate its source.
+For each later candidate on the same target, run:
+
+```sh
+TE_SDK_BASELINE=/path/to/clients.tar.gz bash scripts/check-native-sdks.sh
+```
+
+This checks the current clients and replays the saved clients without regenerating or relinking them.
+An ordinary `--directory` SDK archive contains only the C clients. Use `crates/c/run-proof.sh --baseline` with its extracted prefix instead.
+Neither check publishes packages or certifies other platforms.
+
+### Build JavaScript/TypeScript, Go and C# packages
+
+
+The Node.js client queues up to 4,096 events or 8 MiB per session.
+If JavaScript falls behind, `EventListener.on_overflow` reports the missing sequence range, event count and output bytes.
+Without that handler, Node emits `TERMINAL_ENGINE_EVENT_OVERFLOW`. Exit and drain notifications remain available.
+In Go, `Close` prevents new work without waiting for active calls. You can still cancel or shut down an active operation.
+In Swift, call `try validateNativeSDK()` before nonthrowing operations to handle a mismatched library.
+Use a trusted full SDK on x86-64 Linux with glibc. Run these commands from the checkout:
+
+```sh
+archive=$(bash crates/c/package.sh --directory)
+sdk=$(mktemp -d)
+tar -xzf "$archive" --strip-components=1 -C "$sdk"
+export TERMINAL_ENGINE_SDK_PREFIX="$sdk"
+js=$(bash crates/bindings/typescript/package.sh "$sdk" "$(mktemp -d)")
+python3 crates/bindings/go/generate.py "$sdk/schema.json" "$sdk/go"
+feed=$(mktemp -d)
+bash crates/bindings/csharp/package.sh "$sdk" "$feed"
+```
+
+- **Node.js 20+:** Install the tarball with `npm install "$js"` in the application. Import `@terminal-engine/native` for the asynchronous API and TypeScript declarations.
+  Keep `TERMINAL_ENGINE_SDK_PREFIX` set at runtime. The build needs Node headers, a C++ compiler and npm access or cached development dependencies.
+  Await `shutdown()` before `dispose()`. The separate `@terminal-engine/node` package uses the Rust API directly.
+- **Go 1.23+:** Use a local `replace` directive for `github.com/reyamira/terminal-engine/sdk/go` pointing to `$sdk/go`.
+  Enable cgo. Set `CGO_CFLAGS="-I$sdk/include"` and `CGO_LDFLAGS="-L$sdk/lib"` when building.
+  Set `LD_LIBRARY_PATH="$sdk/lib"` when running. Close owned handles after use.
+- **C# on .NET 10:** Use `dotnet add PROJECT package TerminalEngine --source "$feed"` with the path to your project.
+  The NuGet package includes the native library. Use `using` for owned objects. Keep blocking calls off the UI thread.
+
+### Build and check an archive
+
+Build from a checkout with the [offline build inputs](distribution.md), a C11 compiler, GNU binutils, Python 3.11+ and `packaging`.
+The proof also requires `pkg-config`, `/proc`, `/bin/sh`, `/bin/cat`, `stty`, `dd` and `od`.
+By default the library includes local sessions. Add `--remote`, `--device` or `--directory` to `package.sh` for the corresponding client APIs.
+
+```sh
+archive=$(bash crates/c/package.sh)
+bash crates/c/run-proof.sh --archive "$archive"
+```
+
+The proof checks schema upgrades and runs both the direct and extended C clients.
+To compare against a previous build, keep its entire extracted SDK directory:
+
+```sh
+bash crates/c/run-proof.sh --archive "$archive" --baseline /path/to/old-sdk
+```
+
+The baseline check runs the saved executable without relinking, then builds its source against the saved header and the new library.
+This tests the selected builds on this host, not compatibility across releases or platforms.
+Use trusted archives only. Review `notices/REDISTRIBUTION.txt` before distribution.
+Verify the archive's `.sha256` file. Inspect `BUILD.json` for the library hash and glibc requirement before installation.
+The archive build rejects glibc requirements above 2.39.
+
+### Generate clients from the same library
+
+From the checkout, extract the archive and use its library without rebuilding it:
+
+```sh
+sdk=$(mktemp -d)
+tar -xzf "$archive" --strip-components=1 -C "$sdk"
+bash crates/bindings/generate-bindings.sh \
+  --library "$sdk/lib/libterminal_engine_interop.so.1" python swift kotlin
+```
+
+Generation uses the Python 3.11+ standard library. The generator loads the library to discover its features.
+Use a trusted library built for this host. Keep each generated module with its copy of the library.
+Without `--library`, the generator builds the library first. For example, use `bash crates/bindings/generate-bindings.sh --remote python swift kotlin`.
+
+### Direct local PTY interface
+
+From the extracted SDK root, compile and run a client without Rust or the engine checkout:
+
+```sh
+cd "$sdk"
+export PKG_CONFIG_PATH="$PWD/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cc -std=c11 -pthread examples/c-proof.c examples/scenario.c \
+  $(pkg-config --cflags --libs terminal-engine) -o client
+LD_LIBRARY_PATH="$PWD/lib" ./client
+python3 examples/python-proof.py "$PWD/lib/libterminal_engine_interop.so.1"
+```
 
 Before opening a session, check `te_interop_abi_compatible(te_interop_abi_version())`.
-This compares experimental ABI versions, not package versions.
+ABI 1.1 requires the same major version and a library minor version of at least 1.
+Treat every nonzero status as failure. Free returned text and error buffers with `te_interop_buffer_free`, not `free`.
+An input receipt records admission, not child processing. A successful exit wait includes the final output.
 To interrupt a wait without closing the session, use `te_interop_wait_text_start` or `te_interop_wait_exit_start`.
 Call `te_interop_wait_result` once on a worker thread. Another thread can call `te_interop_wait_cancel`.
 If completion wins the race, the original result stands. Otherwise the worker receives `TE_INTEROP_CANCELLED`.
 After all calls return, release the handle with `te_interop_wait_free`, even for a cancelled wait.
-Use the [operation clients](#typed-operations-and-typescript) for host-managed sessions and permission checks.
+`te_interop_shutdown` stops and joins the session owner. It does not free handles.
+After all session calls return, call `te_interop_session_free` once.
+
+### Extended interface
+
+Before calling the extension, require `te_sdk_abi_compatible(te_interop_abi_version())`. The minimum is ABI 1.2.
+Older preview libraries with experimental extension symbols do not meet this requirement.
+If you load a replacement library dynamically, resolve the required `te_sdk_*` symbols before calling them.
+Pass your expected UTF-8 JSON schema to `te_sdk_validate` to check that the runtime supports your methods and layouts.
+Free the diagnostic buffer with `te_interop_buffer_free` on every status.
+Use `te_sdk_schema` to read the library's UTF-8 JSON schema before selecting a method.
+The [source schema](../crates/c/schema.json) lists all variants; the library reports only its compiled features.
+These include local controllers, observers and documents, plus optional remote, device and directory clients.
+
+Call `te_sdk_call` with a method name such as `Session.spawn` and binary arguments in schema order.
+Follow the header's encoding rules. For instance methods, encode the receiver first.
+On `TE_INTEROP_ENGINE_ERROR`, decode the method's typed error. Other failures return UTF-8 diagnostics.
+`TE_INTEROP_PANIC` includes result encoding failures. The operation may have completed. Do not resend input on that basis.
+Free each schema or call output exactly once with `te_interop_buffer_free`, including error results.
+
+Object handles are process-local integers, not direct-interface pointers. Keep them alive through every call that borrows them.
+Use `Session.shutdown` to stop and join the owner. Call `te_sdk_release` once per returned handle, including handles inside records.
+Do not unload the library while calls, handles or callbacks remain active.
+
+When spawning with a listener, keep its context valid until the final callback with a null event, even if spawn fails.
+Copy any needed event data before returning. Do not block, re-enter the owner or let exceptions cross the C boundary.
+
+Available methods do not grant permission. The application still decides whether to paste, open links or access the clipboard.
+Remote writes require host permission and writer ownership. Device access also requires application approval.
+Use the [operation clients](#typed-operations-and-typescript) for sessions managed through Opcon.
 
 ## Generated Python
 
-Generate Python from the built UniFFI library with `crates/bindings/generate-bindings.sh --remote python`.
+Run `bash crates/bindings/generate-bindings.sh --remote python` for a [Python client](python.md) with remote support.
 The generated API uses native typed records for terminal intelligence, semantic events, commands, and document pages.
 Child reports remain untrusted data.
 

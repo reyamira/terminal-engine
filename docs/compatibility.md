@@ -73,7 +73,7 @@ Only extend the reviewed boundary when consumers need the foreign type. Do not a
 | Stable from 1.0 | Published Rust APIs, documented CLI, MCP and Opcon operations | Use the 1.x contracts above. This does not stabilize generated machine code or a Rust dynamic ABI. |
 | Supported source integrations | Python and Node.js | Install the wrapper and native binary as one matching build. Rebuild for each target and test the application before upgrading. |
 | Preview | WASM recording replay | Use the matching JavaScript glue and WASM binary. No browser PTY or remote host guarantee. |
-| Experimental | C reference adapter | No stable C ABI. Rebuild the header, adapter and client together. |
+| Preview | [Native C SDK](client-interfaces.md#native-c-sdk) | Linux x86-64 with glibc. Check the direct ABI version and discover extension methods from the library. No cross-release guarantee. |
 | Outside the 1.0 commitments | Swift and Kotlin examples | Host-specific generation only. No mobile SDK or binary compatibility promise. |
 
 Support does not imply publication to PyPI or npm. See [client interfaces](client-interfaces.md) and [packaging](distribution.md).
@@ -155,6 +155,20 @@ After a retention gap, obtain a fresh baseline rather than inferring missing evi
 See [recording and recovery](recording-recovery.md) and [terminal intelligence](intelligence.md).
 
 ## Generated bindings and Python wheels
+
+Python, Swift, Kotlin, Go, C# and `@terminal-engine/native` use the same C ABI.
+The separate `@terminal-engine/node` package uses Rust session owners directly through N-API.
+The direct C functions retain their ABI 1.1 layouts. The `te_sdk_*` extension requires ABI 1.2 or newer within family 1.
+These numbers describe the library contract, not the engine package version.
+Before passing any handles, compare the runtime with the minimum for the interface you use.
+Check the installed schema separately for optional capabilities. A compatible version does not grant remote permissions.
+Within this ABI family, compatible updates must preserve exported signatures, status codes, ownership rules and C layouts.
+For each enabled feature, they must also preserve method signatures, record field order and variant tags in the installed schema.
+Add new methods or named types instead of extending positional records. Check a saved SDK with `crates/c/run-proof.sh --baseline` before replacing its library.
+Do not remove or reuse a published symbol, method name, status number or variant tag within an ABI family.
+Deprecation changes the recommendation, not the contract. Keep deprecated operations callable until the next incompatible ABI family.
+An incompatible change requires a new ABI family and a different library identity. Existing binaries must not load that library as a compatible replacement.
+When migrating from UniFFI, replace both the generated code and its library. Kotlin retains the `uniffi.terminal_engine_bindings` namespace.
 
 Generate the language module and native library from the same source revision and selected features.
 Keep those files together when installing or distributing them.
@@ -279,9 +293,8 @@ Do not retry a command merely because an engine error reports I/O failure. It is
 Use `Error::kind()` for GPU recovery decisions. Device loss, recovery required, out-of-memory and timeout are distinct.
 Inspect `std::error::Error::source()` for diagnostic causes when available.
 Regenerate bindings with the native library to receive the new categories.
-The generator and runtime now use UniFFI 0.33. Regenerate Python, Kotlin and Swift together.
-Python generation needs Python 3.11+ with tar extraction filters, `patch`, and the locked Cargo registry archives.
-The Python template patch normalizes buffer inputs before UniFFI's bulk copy. Review it before any generator upgrade.
+At that time, Python, Kotlin and Swift used UniFFI 0.33. Python generation required a patched generator.
+For current builds, use the [shared C library](client-interfaces.md#generate-clients-from-the-same-library).
 For existing `JournalOptions` literals, set `durability` to `JournalDurability::EveryFrame` to preserve per-frame synchronization.
 
 Review `<crate>.surface.json` beside each release API diff for open and closed enums and external type references.

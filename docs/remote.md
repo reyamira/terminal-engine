@@ -200,7 +200,7 @@ terminal-engine-operations --allow claim --allow send remote --key-file device.k
 Replace `UUID` with the listed session ID. Use `remote ... batch` for JSON
 lines or `remote ... mcp` for MCP. The client grants do not override host
 policy. The Rust API also supports live revocation with `Server::set_access`.
-To include the UniFFI client, run `bash crates/bindings/generate-bindings.sh --remote python`.
+To generate the native Python client, run `bash crates/bindings/generate-bindings.sh --remote python`.
 
 Direct mode disables relays and public endpoint lookup. For a self-hosted
 [Iroh relay](https://docs.iroh.computer/concepts/relays), set `"relays":

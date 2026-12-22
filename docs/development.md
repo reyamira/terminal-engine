@@ -190,7 +190,8 @@ It records each variant's extensibility separately from its parent enum.
 An open enum can still have closed variants that consumers construct and match.
 An optional feature does not make its published Rust API experimental.
 
-Unpublished UniFFI bindings have no registry Rust baseline.
+The unpublished `terminal-engine-bindings` crate has no registry Rust baseline.
+Use the [native SDK checks](client-interfaces.md#build-and-check-an-archive) for C clients and schema upgrades.
 Node and browser crates use separate workspaces and remain outside this Rust release gate.
 Their generated interfaces need separate consumer checks.
 Standalone Iroh labs also remain experimental and outside the published API contract.

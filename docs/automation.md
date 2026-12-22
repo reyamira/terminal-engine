@@ -179,7 +179,8 @@ a snapshot: a safety timeout is not an explicit release by the application.
 
 Opcon defines the command contracts, including connection-local socket
 commands. Inspect them with `schema --surface cli`, `schema --surface mcp`
-or `schema --surface socket`. UniFFI calls the engine directly.
+or `schema --surface socket`. Python, Swift and Kotlin call the engine
+through the [native C ABI](client-interfaces.md#native-c-sdk), not through Opcon.
 
 Use `manifest --surface cli` (or `mcp` or `socket`) to obtain a projected
 contract and fingerprint. Save the trusted identity when generating your
