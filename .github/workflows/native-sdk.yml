@@ -60,15 +60,18 @@ jobs:
       - uses: swift-actions/setup-swift@v2
         with:
           swift-version: '6.2'
-      - uses: actions/cache@v4
+      # Only successful main runs publish compiled caches. PRs can restore them.
+      - uses: actions/cache/restore@v4
+        id: seven-cache
         with:
-          path: |
+          path: &seven-cache-paths |
             ~/.cargo/registry
             ~/.cargo/git
             target/native-sdk-ci/cargo
-          key: seven-sdk-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
+            target/zig-global-cache
+          key: seven-sdk-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', '.github/workflows/native-sdk.yml') }}-${{ github.sha }}
           restore-keys: |
-            seven-sdk-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
+            seven-sdk-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', '.github/workflows/native-sdk.yml') }}-
       - name: Install SDK packaging tools
         shell: bash
         run: |
@@ -107,9 +110,18 @@ jobs:
       - name: Decoder rejection properties and instrumented boundary
         shell: bash
         run: |
-          cargo test --manifest-path crates/c/Cargo.toml --lib --release --locked --offline --features directory sdk::properties
-          bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
-          bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
+          source scripts/native-build-env.sh
+          te_native_build_env "$PWD"
+          te_native_rustflags "$PWD"
+          te_native_timed 'decoder Rust properties' cargo test --manifest-path crates/c/Cargo.toml --lib --release --locked --offline --features directory "${TE_NATIVE_CARGO_FLAGS[@]}" sdk::properties
+          te_native_timed 'decoder C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
+          te_native_timed 'decoder instrumented C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
+      - name: Save verified compiled cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.seven-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *seven-cache-paths
+          key: ${{ steps.seven-cache.outputs.cache-primary-key }}
       - name: Preserve verified upgrade baseline and checksums
         uses: actions/upload-artifact@v4
         with:
@@ -161,15 +173,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: platform-cache
         with:
-          path: |
+          path: &platform-cache-paths |
             ~/.cargo/registry
             ~/.cargo/git
             target/native-sdk-platform/cargo
-          key: platform-sdk-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
+            target/zig-global-cache
+          key: platform-sdk-v2-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', '.github/workflows/native-sdk.yml') }}-${{ github.sha }}
           restore-keys: |
-            platform-sdk-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
+            platform-sdk-v2-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', '.github/workflows/native-sdk.yml') }}-
       - name: Install packaging tools
         run: python3 -m pip install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
       - name: Build and run native consumers and installed wheel
@@ -177,6 +191,12 @@ jobs:
         run: |
           mkdir -p target/native-sdk-platform/result
           bash scripts/check-native-platform.sh target/native-sdk-platform/result 2>&1 | tee target/native-sdk-platform/check.log
+      - name: Save verified compiled cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.platform-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *platform-cache-paths
+          key: ${{ steps.platform-cache.outputs.cache-primary-key }}
       - name: Preserve runtime requirements and validation packages
         if: always()
         uses: actions/upload-artifact@v4
@@ -199,11 +219,26 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: musl-cache
+        with:
+          path: &musl-cache-paths |
+            target/native-sdk-musl/cache
+            target/native-sdk-musl/cargo
+          key: musl-sdk-v2-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-musl.sh', '.github/workflows/native-sdk.yml') }}-${{ github.sha }}
+          restore-keys: |
+            musl-sdk-v2-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-${{ hashFiles('Cargo.lock', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-musl.sh', '.github/workflows/native-sdk.yml') }}-
       - name: Build and execute inside Alpine
         shell: bash
         run: |
           mkdir -p target/native-sdk-musl
           bash scripts/check-native-musl.sh 2>&1 | tee target/native-sdk-musl/check.log
+      - name: Save verified compiled cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.musl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *musl-cache-paths
+          key: ${{ steps.musl-cache.outputs.cache-primary-key }}
       - name: Preserve musl requirements and validation packages
         if: always()
         uses: actions/upload-artifact@v4

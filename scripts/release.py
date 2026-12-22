@@ -26,6 +26,7 @@ import urllib.request
 sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
 from release_versions import parse_version, prepare, workspace
 from browser_package import validate as validate_browser
+from build_lock import build_lock
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "target/release-driver"
@@ -37,10 +38,15 @@ class ReleaseError(Exception):
     pass
 
 
-def run(*args, capture=False, env=None):
+def run(*args, capture=False, env=None, build=False):
     print("+ " + shlex.join(map(str, args)), flush=True)
-    result = subprocess.run(list(map(str, args)), cwd=ROOT, env=env, check=True,
-                            stdout=subprocess.PIPE if capture else None)
+    lock = build_lock(ROOT, os.environ if env is None else env) if build else contextlib.nullcontext(None)
+    with lock as descriptor:
+        if descriptor is not None:
+            env = dict(os.environ if env is None else env, TE_BUILD_LOCK_FD=str(descriptor))
+        result = subprocess.run(list(map(str, args)), cwd=ROOT, env=env, check=True,
+                                stdout=subprocess.PIPE if capture else None,
+                                pass_fds=() if descriptor is None else (descriptor,))
     return result.stdout if capture else None
 
 
@@ -260,7 +266,7 @@ def check(baseline):
         if stage in receipt["completed"]:
             print(f"Reusing successful stage: {stage}")
         else:
-            run(*commands[stage])
+            run(*commands[stage], build=stage in ("api", "features", "registry"))
             if fingerprint(baseline, tools)[0] != identity:
                 raise ReleaseError("Release inputs changed during check; no successful stage was recorded")
             if stage == "registry":
@@ -435,7 +441,7 @@ def main():
             elif args.command == "artifacts":
                 version, _ = packages()
                 run(sys.executable, "scripts/package-browser.py", "artifacts",
-                    "--release-version", version, "--output", args.output.resolve())
+                    "--release-version", version, "--output", args.output.resolve(), build=True)
             elif args.command == "publish":
                 publish(args.version, args.baseline, args.resume)
             else:
