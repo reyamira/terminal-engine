@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- check.sh stages this project with generated sources, schema.json, notices and the
+       native library. The NuGet package then needs no other files or packages. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- Schema fields and variants have no descriptions to document. -->
+    <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
+    <PackageId>TerminalEngine</PackageId>
+    <Authors>Terminal Engine contributors</Authors>
+    <Description>Terminal Engine SDK for local, remote and device terminal sessions.</Description>
+    <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="schema.json" LogicalName="TerminalEngine.schema.json" />
+    <None Include="runtimes/linux-x64/native/libterminal_engine_interop.so"
+          Pack="true" PackagePath="runtimes/linux-x64/native/" />
+    <None Include="LICENSE-MIT;LICENSE-APACHE" Pack="true" PackagePath="/" />
+    <None Include="notices/**" Pack="true" PackagePath="notices/" />
+    <None Include="BUILD.json" Pack="true" PackagePath="/" />
+  </ItemGroup>
+</Project>

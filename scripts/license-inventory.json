@@ -184,34 +184,6 @@
       "MIT OR Apache-2.0"
     ],
     [
-      "askama",
-      "0.16.1",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "6024d73179f43f15ccd2b881bfea6fee7f3a46ec53f33b52210dea749ebebaa4",
-      "MIT OR Apache-2.0"
-    ],
-    [
-      "askama_derive",
-      "0.16.1",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "071ee5ebf2138e3ad180e0aacf6940c2cab5e6d8333741d9925c7bee2b153f39",
-      "MIT OR Apache-2.0"
-    ],
-    [
-      "askama_macros",
-      "0.16.1",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "643e1c7cbb6aec1d920332fe51a7c0d8219e273dcb8602db03f5263e4d16487b",
-      "MIT OR Apache-2.0"
-    ],
-    [
-      "askama_parser",
-      "0.16.1",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "2c5ae75772275d268b03ab8bdccdd12117b6169ee23256942b34e46c9f476583",
-      "MIT OR Apache-2.0"
-    ],
-    [
       "asn1-rs",
       "0.7.2",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -322,13 +294,6 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06",
       "Apache-2.0 OR MIT"
-    ],
-    [
-      "basic-toml",
-      "0.1.10",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "ba62675e8242a4c4e806d12f11d136e626e6c8361d6b829310732241652a178a",
-      "MIT OR Apache-2.0"
     ],
     [
       "binary-merge",
@@ -496,27 +461,6 @@
       "0.3.0",
       "registry+https://github.com/rust-lang/crates.io-index",
       "95a66a987056935f7efce4ab5668920b5d0dac4a7c99991a67395f13702ddd20",
-      "MIT"
-    ],
-    [
-      "camino",
-      "1.2.6",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "bbbad30e4b4c14a39e3cc8aed085a12a327257c316619c93581e017bc52be591",
-      "MIT OR Apache-2.0"
-    ],
-    [
-      "cargo-platform",
-      "0.3.3",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "dd0061da739915fae12ea00e16397555ed4371a6bb285431aab930f61b0aa4ba",
-      "MIT OR Apache-2.0"
-    ],
-    [
-      "cargo_metadata",
-      "0.23.1",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "ef987d17b0a113becdd19d3d0022d04d7ef41f9efe4f3fb63ac44ba61df3ade9",
       "MIT"
     ],
     [
@@ -1206,13 +1150,6 @@
       "MIT OR Apache-2.0"
     ],
     [
-      "fs-err",
-      "3.3.2",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "b5c95b673b8f6f7235229ae11c5642d81b04c2e64c1e2fb417bc0cf73ca45f29",
-      "MIT OR Apache-2.0"
-    ],
-    [
       "futures",
       "0.3.34",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -1400,13 +1337,6 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "2c4ee00b289aba7a9e5306d57c2d05499b2e5dc427f84ac708bd2c090212cf3e",
       "Apache-2.0"
-    ],
-    [
-      "goblin",
-      "0.8.2",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "1b363a30c165f666402fe6a3024d3bec7ebc898f96a4a23bd1c99f8dbf3f4f47",
-      "MIT"
     ],
     [
       "gpu-allocator",
@@ -3369,20 +3299,6 @@
       "MIT OR Apache-2.0"
     ],
     [
-      "scroll",
-      "0.12.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "6ab8598aa408498679922eff7fa985c25d58a90771bd6be794434c5277eab1a6",
-      "MIT"
-    ],
-    [
-      "scroll_derive",
-      "0.12.1",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "1783eabc414609e28a5ba76aee5ddd52199f7107a0b24c2e9746a1ecc34a683d",
-      "MIT"
-    ],
-    [
       "sctk-adwaita",
       "0.10.1",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -3600,13 +3516,6 @@
       "MIT"
     ],
     [
-      "siphasher",
-      "1.0.5",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e",
-      "MIT OR Apache-2.0"
-    ],
-    [
       "skrifa",
       "0.40.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -3640,13 +3549,6 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59",
       "MIT OR Apache-2.0"
-    ],
-    [
-      "smawk",
-      "0.3.3",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100",
-      "MIT"
     ],
     [
       "smithay-client-toolkit",
@@ -3859,13 +3761,6 @@
       "MIT OR Apache-2.0"
     ],
     [
-      "target-lexicon",
-      "0.13.6",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da",
-      "Apache-2.0 WITH LLVM-exception"
-    ],
-    [
       "tempfile",
       "3.27.0",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -3934,13 +3829,6 @@
       null,
       null,
       "MIT OR Apache-2.0"
-    ],
-    [
-      "textwrap",
-      "0.16.4",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "6ecfad6c3abc80a577f2b91c1e412ee57e7a060d430b553c1b0c940974ebcd49",
-      "MIT"
     ],
     [
       "thiserror",
@@ -4286,69 +4174,6 @@
       "MIT OR Apache-2.0"
     ],
     [
-      "uniffi",
-      "0.33.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "555ca4a960ec148b0448352af0e06b41c11c553c544cf729d6309ce5fc31841b",
-      "MPL-2.0"
-    ],
-    [
-      "uniffi_bindgen",
-      "0.33.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "ce7d75a679688cd81f926e032fd5240319157193bbae971376cb3136e2a799f7",
-      "MPL-2.0"
-    ],
-    [
-      "uniffi_core",
-      "0.33.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "dcc9bbafb4b538edcfd917ad8d3cc3ad2475fe05d6da7992df17558421d9a9a3",
-      "MPL-2.0"
-    ],
-    [
-      "uniffi_internal_macros",
-      "0.33.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "7a13da6d52fb64a98183c1b6ce8b37ad01acda03c352236ee57955f2284009bc",
-      "MPL-2.0"
-    ],
-    [
-      "uniffi_macros",
-      "0.33.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "892e82e7b88e0867998216064a004a1588b5faa93423f3bbfcaf51a32762614e",
-      "MPL-2.0"
-    ],
-    [
-      "uniffi_meta",
-      "0.33.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "2e8f2f688292e9fe840229d24141e0413df248a86dd6866063c8216721b37d86",
-      "MPL-2.0"
-    ],
-    [
-      "uniffi_parse_rs",
-      "0.33.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "5ac58f04ed5f6bbdc54fa6ad8e6baf6efb0fbfdd6b247536c8d2f5eab3007dc9",
-      "MPL-2.0"
-    ],
-    [
-      "uniffi_pipeline",
-      "0.33.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "368c2ee526938c4bf06dedd486713506c5453ef9fde3b66c56d9426faa6e6886",
-      "MPL-2.0"
-    ],
-    [
-      "uniffi_udl",
-      "0.33.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "4c5e85827544ffa991a8c39a6d1a5d4b915cd04b3fc550ad977ddd80e44768f7",
-      "MPL-2.0"
-    ],
-    [
       "universal-hash",
       "0.6.1",
       "registry+https://github.com/rust-lang/crates.io-index",
@@ -4585,13 +4410,6 @@
       "registry+https://github.com/rust-lang/crates.io-index",
       "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297",
       "CDLA-Permissive-2.0"
-    ],
-    [
-      "weedle2",
-      "5.0.0",
-      "registry+https://github.com/rust-lang/crates.io-index",
-      "998d2c24ec099a87daf9467808859f9d82b61f1d9c9701251aea037f514eae0e",
-      "MIT"
     ],
     [
       "wgpu",
@@ -5173,6 +4991,18 @@
     "LICENSE-MIT": "5aee8c8a645b8d451f11826190572553465c20fe5e756c31dba07594c659daa8",
     "crates/bindings/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
     "crates/bindings/LICENSE-MIT": "5aee8c8a645b8d451f11826190572553465c20fe5e756c31dba07594c659daa8",
+    "crates/bindings/licenses/BEARSSL-MIT": "771bf18c8633ea69ec9b07d2e604c4b99b7bef41b0f5ce6385d24df4448f61ca",
+    "crates/bindings/licenses/FOOT-MIT": "d534a23a31500a0ac958d9634b84f532bd73ff1aca1bb8f7debbcbebc16ff39a",
+    "crates/bindings/licenses/GENAWAITER-MIT": "9db8c227866461cb0c7cb8821d610df84da33244aff62fc15fcaf515342f5517",
+    "crates/bindings/licenses/GO-BSD3": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
+    "crates/bindings/licenses/HIGHWAY-BSD3": "d25e82e26acd42ca3ccc9993622631163425b869b9e16284226d534cff6470f2",
+    "crates/bindings/licenses/MUSL-COPYRIGHT": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af",
+    "crates/bindings/licenses/MUSL-MATH": "840ab733cffc4273d7751971813479ecd6b0cca239b4305aeeb518acac0c06d7",
+    "crates/bindings/licenses/OBJC2-MIT": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5",
+    "crates/bindings/licenses/SIMDUTF-ISADETECTION-BSD3": "204bbed08ddeeecb362b4da36d3479a0167b7356a9d6024a24f9833affbe228a",
+    "crates/bindings/licenses/X11-RGB": "eb3b0a2c9810a0a364cd813377713a223651c17ae8be97c62c2e5d680f71f843",
+    "crates/bindings/licenses/ZIG-MIT": "5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177",
+    "crates/bindings/licenses/upstream.json": "84e6332ea1a4001f7460cc3764a0f46eee522331017580031b8506765e2ecb60",
     "crates/native/libghostty-vt/LICENSE": "64afe9aa17b5a1bf58375ea0e1bcfef3503b2ef85c1cfae7e00c3f7555f29137",
     "crates/native/libghostty-vt/LICENSE-APACHE": "c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c",
     "crates/native/libghostty-vt/UPSTREAM": "6808a18249470ca07d74b047e2a21b5b6269403066ea4af63228b56d826f6102",
@@ -5221,7 +5051,7 @@
     "crates/vendor/glyphon/UPSTREAM": "24fd7707f019172d745ef77ee8480d34ae18ece3071dc90a32e4dcc893f158b6",
     "crates/wasm/licenses/HARFRUST-MIT": "3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2",
     "crates/wasm/licenses/upstream.json": "5073bedaab1b218395956b90c87c59e7367746364655b892790edd8b8ef184a2",
-    "resources/ghostty/NOTICE-dependencies.txt": "03b05381566dbdf0632a88c607abedbdb5e6b42a50d7ad0dad64feee5f927166",
+    "resources/ghostty/NOTICE-dependencies.txt": "036d079cb659877ed7507301d42ebd5a8b8ace6e30e41f4c9e0f4e2ce727ae0e",
     "resources/ghostty/NOTICE.txt": "b9f18fe1086dc633286930ab78c6b142e005081873687be39f76c79964924e43",
     "resources/ghostty/licenses/GHOSTTY-MIT.txt": "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1",
     "resources/ghostty/shell-integration/fish/vendor_conf.d/ghostty-shell-integration.fish": "f9098f219bb2058aa1b57f0c8bb7a1307cb3f4ec4ccb4bcf848045bee12f5fa0",

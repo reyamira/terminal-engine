@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "files": [
+    {
+      "file": "BEARSSL-MIT",
+      "source": "https://bearssl.org/gitweb/?p=BearSSL;a=blob_plain;f=LICENSE.txt;hb=4b6046412"
+    },
+    {
+      "file": "FOOT-MIT",
+      "source": "https://codeberg.org/dnkl/foot/raw/tag/1.20.0/LICENSE"
+    },
+    {
+      "file": "GENAWAITER-MIT",
+      "source": "https://crates.io/crates/genawaiter/0.99.1"
+    },
+    {
+      "file": "GO-BSD3",
+      "source": "https://raw.githubusercontent.com/golang/go/go1.17/LICENSE"
+    },
+    {
+      "file": "HIGHWAY-BSD3",
+      "source": "https://raw.githubusercontent.com/google/highway/66486a10623fa0d72fe91260f96c892e41aceb06/LICENSE-BSD3"
+    },
+    {
+      "file": "MUSL-COPYRIGHT",
+      "source": "https://codeberg.org/ziglang/zig/raw/tag/0.17.1/lib/libc/musl/COPYRIGHT"
+    },
+    {
+      "file": "MUSL-MATH",
+      "source": "https://git.musl-libc.org/cgit/musl/tree/src/math?h=v1.1.18"
+    },
+    {
+      "file": "OBJC2-MIT",
+      "source": "https://raw.githubusercontent.com/madsmtm/objc2/9961247c1a82027d6edbe6c516011b1363b9354c/LICENSE.txt"
+    },
+    {
+      "file": "SIMDUTF-ISADETECTION-BSD3",
+      "source": "https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/pkg/simdutf/vendor/simdutf.h"
+    },
+    {
+      "file": "X11-RGB",
+      "source": "https://gitlab.freedesktop.org/xorg/app/rgb/-/raw/fb06ee0b71ec15d63b6ee4797f954187ec014a37/COPYING"
+    },
+    {
+      "file": "ZIG-MIT",
+      "source": "https://codeberg.org/ziglang/zig/raw/tag/0.17.1/LICENSE"
+    }
+  ]
+}

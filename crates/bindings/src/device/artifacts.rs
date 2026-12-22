@@ -1,7 +1,6 @@
 use super::*;
 use crate::{ArtifactKind, ArtifactManifest};
 
-#[uniffi::export]
 impl DeviceClient {
     /// Freeze an immutable native export under the application's existing history grant.
     /// Recording export seals opted-in capture. Neither operation grants writer authority.

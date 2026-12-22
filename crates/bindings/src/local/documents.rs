@@ -3,33 +3,10 @@ use super::*;
 pub use document::{Boundary as DocumentBoundary, Unavailable as DocumentUnavailable};
 use terminal_engine::document;
 
-#[uniffi::remote(Enum)]
-#[non_exhaustive]
-pub enum DocumentBoundary {
-    Completed,
-    Prompt,
-    ProcessExit,
-    Reset,
-    ContextExit,
-}
-#[uniffi::remote(Enum)]
-#[non_exhaustive]
-pub enum DocumentUnavailable {
-    Privacy,
-    MissingStart,
-    MissingCompletion,
-    GridUnavailable,
-    Capacity,
-    CaptureFailed,
-    Disabled,
-}
-
-#[derive(uniffi::Enum)]
 pub enum DocumentOutput {
     Available { text: String },
     Unavailable { reason: DocumentUnavailable },
 }
-#[derive(uniffi::Enum)]
 pub enum DocumentExitFilter {
     Any,
     Success,
@@ -37,19 +14,16 @@ pub enum DocumentExitFilter {
     Code { code: i32 },
     Unknown,
 }
-#[derive(uniffi::Enum)]
 pub enum DocumentAvailability {
     Any,
     Available,
     Unavailable,
 }
-#[derive(uniffi::Enum)]
 pub enum DocumentOrder {
     OldestFirst,
     NewestFirst,
 }
 
-#[derive(uniffi::Record)]
 pub struct DocumentQuery {
     pub literal: Option<String>,
     pub exit: DocumentExitFilter,
@@ -86,7 +60,6 @@ impl DocumentQuery {
     }
 }
 
-#[derive(uniffi::Record)]
 pub struct DocumentCommand {
     pub reference: DocumentReference,
     pub command_id: u64,
@@ -114,7 +87,6 @@ impl From<&document::Command> for DocumentCommand {
         }
     }
 }
-#[derive(uniffi::Record)]
 pub struct DocumentGaps {
     pub evicted_commands: u64,
     pub dropped_through: Option<DocumentReference>,
@@ -133,7 +105,6 @@ impl From<document::Gaps> for DocumentGaps {
         }
     }
 }
-#[derive(uniffi::Record)]
 pub struct DocumentPage {
     pub commands: Vec<DocumentCommand>,
     /// Opaque native cursor. Reuse only with the same query and document.
@@ -183,7 +154,6 @@ pub(super) fn page(
     })
 }
 
-#[uniffi::export]
 impl Session {
     /// Read typed captured commands, without native screens. None means no retained document.
     /// Limits are 1..=256 commands and 8 MiB of output per response.

@@ -2,10 +2,10 @@
 
 Use Python to embed local terminal sessions or connect to an approved remote host.
 The supported Python runtime is Python 3.10 or later on 64-bit Linux and macOS.
-Build tools require an updated Python 3.11 or later, `patch`, Rust, Zig, and the native prerequisites in [development](development.md).
-The build interpreter must provide `tarfile.data_filter` for safe source extraction.
+Generation uses the Python 3.11+ standard library.
+To build the native library, install Rust, Zig and the native prerequisites in [development](development.md).
 Python has no runtime package dependencies.
-The wheel includes its generated UniFFI module and native library.
+The wheel includes a generated ctypes module and its matching [native C library](client-interfaces.md#native-c-sdk).
 
 ## Install an independent package
 
@@ -14,7 +14,7 @@ Use an empty output directory so the install command selects only the new wheel.
 
 ```sh
 python3 -m venv target/python-tools
-target/python-tools/bin/python -m pip install build 'setuptools>=77' 'wheel>=0.45'
+target/python-tools/bin/python -m pip install packaging build 'setuptools>=77' 'wheel>=0.45'
 PYTHON="$PWD/target/python-tools/bin/python" \
   bash crates/bindings/package-python.sh --out-dir target/python-local
 ```
@@ -83,7 +83,7 @@ Restart Python processes after replacement.
 Do not replace only the shared library or generated module.
 The builder rejects native versions or features that do not match the source and generated API.
 On import, packaged clients check the native digest, operating system, architecture, compiled version, and feature set.
-UniFFI also checks interface signatures.
+The generated module requires the shared C ABI and its SDK extension.
 These checks detect accidental mismatches; they do not authenticate an untrusted wheel.
 `native_build_info()` returns the compiled engine version and feature list as JSON.
 
@@ -105,7 +105,7 @@ Build a direct-host fixture and verify a directory-enabled wheel:
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/graphics"
 cargo build --release --locked --manifest-path crates/bindings/Cargo.toml \
-  --features bindgen,directory --example remote_python
+  --features directory --example remote_python
 PYTHON="$PWD/target/python-tools/bin/python" \
   bash crates/bindings/package-python.sh --directory \
   --out-dir target/python-directory \
@@ -134,6 +134,8 @@ The default output directory is `target/bindings/python`.
 Keep its generated module and shared library together on `PYTHONPATH`.
 Generation copies the native library into that output directory.
 Later builds for another feature variant do not replace that copy.
+If you already have a [native SDK archive](client-interfaces.md#generate-clients-from-the-same-library), use `--library FILE` with its extracted shared library.
+The generator reads the enabled features from that library.
 Use the [Python proof](../crates/bindings/python/proof.py) as a complete PTY example.
 Its basic session lifecycle is:
 
@@ -216,7 +218,7 @@ The time budget is checked between requests, not during a request.
 
 ## Waits, input, and errors
 
-`Session` embeds a local session through UniFFI.
+`Session` embeds a local session through the shared C ABI.
 Its methods are blocking foreign calls, not Python coroutines.
 `wait`, `wait_text`, `wait_exit`, and `interact` return a `WaitOperation`.
 Call `result()` once to obtain an `Observation`.
@@ -228,7 +230,7 @@ The host must coordinate concurrent input producers.
 Local failures raise `te.BindingError` variants.
 For example, `result()` raises `te.BindingError.TimedOut`, `Cancelled`, or `Closed`.
 It does not return a result with a `failure` field.
-`BindingError.Engine` carries an error `category` and diagnostic `message`.
+`BindingError.Engine` carries an error `category` and diagnostic `detail`.
 Match the category rather than parsing that message.
 
 `send(bytes, guard)` and `key(event, guard)` return an admission receipt.
@@ -298,6 +300,7 @@ Pause capture before private output. A pause also disables snapshots for that do
 `stop_document()` retains captured data; `clear_document()` drops it.
 
 Generate with `--remote` for `RemoteClient`, `--device` for `DeviceClient`, or `--directory` for device directory lookup.
+Compiled features do not grant host permissions, device application approval or writer ownership.
 These clients raise `te.RemoteError`, not `te.BindingError`.
 For uncertain remote input, retain its UUID and query `receipt`; do not replay input automatically.
 `RemoteClient.watch()` watches terminal replica updates, not the host semantic subscription.
@@ -330,7 +333,7 @@ Such re-entry raises `BindingError.ReentrantCall`.
 
 Regenerate every language module after changing the native library or selected features.
 Install generated code and its native library together.
-UniFFI signature checks do not make incompatible record layouts compatible.
+Do not reuse an older UniFFI library with these clients. The direct C ABI version alone does not describe the generated records.
 Do not mix generated modules or libraries from different releases.
 
 Added record fields have binding constructor defaults:

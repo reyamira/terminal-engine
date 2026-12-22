@@ -1,0 +1,23 @@
+{
+  global:
+    te_interop_abi_version;
+    te_interop_buffer_free;
+    te_interop_observe;
+    te_interop_resize;
+    te_interop_send;
+    te_interop_session_free;
+    te_interop_shutdown;
+    te_interop_spawn;
+    te_interop_wait_cancel;
+    te_interop_wait_exit;
+    te_interop_wait_exit_start;
+    te_interop_wait_free;
+    te_interop_wait_result;
+    te_interop_wait_text;
+    te_interop_wait_text_start;
+    te_sdk_call;
+    te_sdk_release;
+    te_sdk_schema;
+    te_sdk_validate;
+  local: *;
+};

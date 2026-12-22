@@ -1,4 +1,4 @@
-//! UniFFI bindings. Engine state stays on one dedicated owner thread.
+//! Shared Rust API for native SDKs. Engine state stays on one dedicated owner thread.
 //! Callbacks run synchronously on that thread and must return promptly.
 #[cfg(feature = "remote")]
 mod artifact;
@@ -34,10 +34,7 @@ use std::{
 };
 use terminal_engine::automation::{Cancel, owner::Owner};
 
-uniffi::setup_scaffolding!();
-
 /// Identify the compiled native API, independently of package or source metadata.
-#[uniffi::export]
 pub fn native_build_info() -> String {
     let mut features = vec!["local"];
     if cfg!(feature = "remote") {
@@ -60,7 +57,7 @@ type Result<T, E = BindingError> = std::result::Result<T, E>;
 type Reply<T> = mpsc::SyncSender<Result<T>>;
 type Receipts = Arc<Mutex<Vec<Arc<InputReceipt>>>>;
 
-#[derive(Debug, uniffi::Enum)]
+#[derive(Debug)]
 pub enum EngineErrorCategory {
     State,
     InvalidInput,
@@ -76,7 +73,7 @@ pub enum EngineErrorCategory {
     Timeout,
 }
 
-#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum BindingError {
     #[error("engine: {detail}")]
     Engine {
@@ -151,15 +148,12 @@ fn internal(error: impl std::fmt::Display) -> BindingError {
 }
 
 /// Native condition syntax and evaluation, shared with Rust and operation hosts.
-#[derive(uniffi::Object)]
 pub struct Condition {
     native: terminal_engine::automation::Condition,
 }
 
-#[uniffi::export]
 impl Condition {
     /// Parse the native serde representation. This does not evaluate terminal state.
-    #[uniffi::constructor]
     pub fn from_json(json: String) -> Result<Arc<Self>> {
         let native =
             serde_json::from_str(&json).map_err(|error| BindingError::InvalidCondition {
@@ -174,12 +168,10 @@ impl Condition {
 }
 
 /// Admission only: delivery does not prove that the child processed these bytes.
-#[derive(uniffi::Object)]
 pub struct InputReceipt {
     native: terminal_engine::InputReceipt,
 }
 
-#[uniffi::export]
 impl InputReceipt {
     pub fn session_id(&self) -> String {
         self.native.session_id.to_string()
@@ -194,7 +186,6 @@ impl InputReceipt {
     }
 }
 
-#[derive(uniffi::Record)]
 pub struct Observation {
     pub session_id: String,
     pub text: String,
@@ -212,7 +203,6 @@ pub struct Observation {
     pub synchronization_epoch: u64,
 }
 
-#[derive(uniffi::Enum)]
 pub enum Event {
     Output { bytes: Vec<u8> },
     Resize { columns: u32, rows: u32 },
@@ -221,19 +211,16 @@ pub enum Event {
 }
 
 /// Raw output can contain secrets, including input echoed by the child.
-#[uniffi::export(callback_interface)]
 pub trait EventListener: Send + Sync {
     fn on_event(&self, sequence: u64, event: Event);
 }
 
-#[derive(uniffi::Record)]
 pub struct Timing {
     pub iterations: u32,
     pub elapsed_ns: u64,
     pub revision: u64,
 }
 
-#[derive(uniffi::Object)]
 pub struct WaitOperation {
     cancel: Cancel,
     result: Mutex<Option<mpsc::Receiver<Result<Observation>>>>,
@@ -241,7 +228,6 @@ pub struct WaitOperation {
     owner: ThreadId,
 }
 
-#[uniffi::export]
 impl WaitOperation {
     /// Cancellation wakes the owner without acquiring engine state.
     pub fn cancel(&self) {
@@ -276,7 +262,6 @@ impl Drop for WaitOperation {
 }
 
 /// Literal process launch settings. Environment values never undergo shell expansion.
-#[derive(uniffi::Record)]
 pub struct SpawnOptions {
     pub program: String,
     pub arguments: Vec<String>,
@@ -285,26 +270,19 @@ pub struct SpawnOptions {
     pub working_directory: Option<String>,
     pub environment: std::collections::HashMap<String, String>,
     pub inherit_environment: bool,
-    #[uniffi(default = None)]
     pub terminal: Option<TerminalSettings>,
-    #[uniffi(default = None)]
     pub retention: Option<RetentionSettings>,
-    #[uniffi(default = None)]
     pub owner: Option<OwnerSettings>,
     /// Shared bound for pending waits and interactions. Defaults to one.
-    #[uniffi(default = None)]
     pub pending_operation_limit: Option<u64>,
 }
 
-#[derive(uniffi::Object)]
 pub struct Session {
     owner: Arc<Owner<owner::Request>>,
 }
 
-#[uniffi::export]
 impl Session {
     /// Launch a literal executable with arguments, without shell interpolation.
-    #[uniffi::constructor]
     pub fn spawn(
         program: String,
         arguments: Vec<String>,
@@ -332,7 +310,6 @@ impl Session {
 
     /// Launch with an explicit directory and environment on the owner thread.
     /// Clearing inheritance does not disable the terminal's required PTY environment.
-    #[uniffi::constructor]
     pub fn spawn_with_options(
         options: SpawnOptions,
         listener: Option<Box<dyn EventListener>>,

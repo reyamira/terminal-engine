@@ -186,5 +186,5 @@ Record the candidate, target, workload and observed results for each claim. A su
 - Archive a compiled client per supported target. Replace only the library with each compatible candidate.
   Require that unchanged binary to pass the same scenarios without rebuilding, regenerating bindings or relinking.
   Reject incompatible ABI versions before creating a session. Check older headers against new releases as a separate source test.
-- Run the same contract through each advertised language wrapper. The [current C adapter](client-interfaces.md#experimental-c-consumer)
-  is a reference, not the stable ABI. Language generator support alone does not establish binary compatibility.
+- Run the same contract through each advertised language wrapper. The [native C SDK](client-interfaces.md#native-c-sdk)
+  is a preview. Language generator support alone does not establish binary compatibility.

@@ -7,6 +7,7 @@ on:
       - 'Cargo.*'
       - 'build.rs'
       - 'crates/bindings/**'
+      - 'crates/c/**'
       - 'crates/operations/**'
       - 'crates/remote/**'
       - 'src/**'
@@ -64,3 +65,4 @@ jobs:
       - name: Persistent socket contracts
         run: >-
           cargo test --locked -p terminal-engine-operations --no-default-features --features persistent --lib -- persistent::
+

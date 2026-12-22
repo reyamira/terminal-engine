@@ -4,7 +4,7 @@ use crate::{SemanticCommand, SemanticTimelineBatch, TerminalIntelligence};
 use std::sync::Mutex;
 use terminal_engine_remote::{SemanticCursor, SemanticUpdate};
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
 pub struct RemoteSemanticCursor {
     pub session_id: String,
     pub revision: u64,
@@ -30,14 +30,12 @@ impl From<SemanticCursor> for RemoteSemanticCursor {
     }
 }
 
-#[derive(uniffi::Record)]
 pub struct RemoteSemanticSnapshot {
     pub intelligence: TerminalIntelligence,
     pub active_command_id: Option<u64>,
     pub commands: Vec<SemanticCommand>,
 }
 
-#[derive(uniffi::Record)]
 pub struct RemoteSemanticUpdate {
     pub cursor: RemoteSemanticCursor,
     pub timeline: SemanticTimelineBatch,
@@ -57,7 +55,6 @@ impl From<SemanticUpdate> for RemoteSemanticUpdate {
     }
 }
 
-#[derive(uniffi::Object)]
 pub struct RemoteSemanticSubscription {
     client: Arc<RemoteClient>,
     cursor: Arc<Mutex<Option<SemanticCursor>>>,
@@ -65,7 +62,6 @@ pub struct RemoteSemanticSubscription {
     closed: tokio::sync::watch::Sender<bool>,
 }
 
-#[uniffi::export]
 impl RemoteClient {
     /// Read current host evidence, including a snapshot, without changing a subscription cursor.
     /// Requires negotiated semantic support and remote history access.
@@ -103,7 +99,6 @@ impl RemoteClient {
     }
 }
 
-#[uniffi::export]
 impl RemoteSemanticSubscription {
     /// Last successfully returned cursor. Timeout, cancellation and failures do not advance it.
     pub fn cursor(&self) -> Result<Option<RemoteSemanticCursor>> {

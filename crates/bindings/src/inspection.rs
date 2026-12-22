@@ -1,8 +1,7 @@
-//! Owner-thread inspection and keyboard admission for generated bindings.
+//! Owner-thread inspection and keyboard admission for native SDKs.
 use crate::{InputReceipt, KeyInput, Result, RevisionGuard, Session, owner};
 use std::sync::Arc;
 
-#[uniffi::export]
 impl Session {
     /// Encode one key with live terminal modes and return admission evidence.
     /// Empty encodings have zero-byte receipts. Delivery never proves child processing.

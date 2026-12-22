@@ -18,18 +18,39 @@ case "${1:-}" in
     *) usage >&2; exit 2 ;;
 esac
 require() { command -v "$1" >/dev/null || { echo "Missing required tool: $1" >&2; exit 2; }; }
+python="${PYTHON:-python3}"
 case "$language" in
-    python) require python3 ;;
+    python) require "$python" ;;
     swift) require swift ;;
     kotlin)
         require kotlinc
         require java
-        [[ -f "${JNA_JAR:-}" ]] || { echo "Set JNA_JAR to an existing JNA runtime jar required by UniFFI Kotlin." >&2; exit 2; }
+        [[ -f "${JNA_JAR:-}" ]] || { echo "Set JNA_JAR to an existing JNA runtime jar." >&2; exit 2; }
         [[ "$JNA_JAR" == /* ]] || export JNA_JAR="$PWD/$JNA_JAR"
         ;;
 esac
 remote=false
-for argument in "$@"; do [[ "$argument" != --remote ]] || remote=true; done
+profile=release
+profile_value=false
+feature_value=false
+skip_value=false
+for argument in "$@"; do
+    if $skip_value; then skip_value=false; continue; fi
+    if $profile_value; then profile=$argument; profile_value=false; continue; fi
+    if $feature_value; then
+        case ",$argument," in
+            *,remote,*|*,device,*|*,directory,*) remote=true ;;
+        esac
+        feature_value=false
+        continue
+    fi
+    case $argument in
+        --remote|--device|--directory) remote=true ;;
+        --features) feature_value=true ;;
+        --profile) profile_value=true ;;
+        --library|--out-dir) skip_value=true ;;
+    esac
+done
 if [[ "$language" == python ]]; then
     generated="$("$binding_root/generate-bindings.sh" "$language" "$@")"
     destination="$generated/$language"
@@ -39,20 +60,26 @@ fi
 run_remote() {
     workspace="$(cd "$binding_root/../.." && pwd)"
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$workspace/target/graphics}"
-    if [[ -z "${GHOSTTY_SOURCE_ARCHIVE:-}" && -f "$workspace/target/sources/ghostty.tar.gz" ]]; then
+    [[ "$CARGO_TARGET_DIR" == /* ]] || export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
+    if [[ -z "${GHOSTTY_SOURCE_DIR:-}" && -z "${GHOSTTY_SOURCE_ARCHIVE:-}" && -f "$workspace/target/sources/ghostty.tar.gz" ]]; then
         export GHOSTTY_SOURCE_ARCHIVE="$workspace/target/sources/ghostty.tar.gz"
     fi
     if [[ -z "${GHOSTTY_ZIG_SYSTEM_DIR:-}" && -d "$workspace/target/sources/deps" ]]; then
         export GHOSTTY_ZIG_SYSTEM_DIR="$workspace/target/sources/deps"
     fi
-    cargo build --locked --release --manifest-path "$binding_root/Cargo.toml" --features remote,bindgen --example remote_python
+    build_flags=(--locked --offline --manifest-path "$binding_root/Cargo.toml" --features remote --example remote_python)
+    [[ "$profile" != release ]] || build_flags+=(--release)
+    cargo build "${build_flags[@]}" >&2
     # Do not inherit Cargo's loader paths into the foreign client.
-    "$CARGO_TARGET_DIR/release/examples/remote_python" "$@"
+    "$CARGO_TARGET_DIR/$profile/examples/remote_python" "$@"
 }
 case "$language" in
     python)
-        PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" python3 "$binding_root/python/proof.py"
-        PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" python3 "$binding_root/python/contracts.py"
+        PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" "$python" "$binding_root/python/proof.py"
+        PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" "$python" "$binding_root/python/contracts.py"
+        if $remote; then
+            PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" run_remote "$python" "$binding_root/python/remote-proof.py"
+        fi
         ;;
     swift)
         reference="$destination-reference"

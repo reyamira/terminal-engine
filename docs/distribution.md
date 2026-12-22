@@ -61,7 +61,8 @@ The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
 All eight workspace packages target `1.5.0`, with exact local dependency versions.
-Seven packages support registry publication. The UniFFI host is not a registry crate.
+Seven packages support registry publication. `terminal-engine-bindings` is not a registry crate.
+See the [native C SDK preview](client-interfaces.md#native-c-sdk) to package the shared library or generate Python, Swift and Kotlin clients from it.
 
 ## Linux binary baseline
 
@@ -108,10 +109,43 @@ Identical archives require identical build inputs, linked binaries and generated
 Review dynamic library requirements, licenses and corresponding source obligations before redistribution.
 This command does not upload artifacts or install a service.
 
+## Native SDK release checks
+
+Before distributing a native SDK, run the [seven installed client checks](client-interfaces.md#check-all-seven-sdks).
+Save the first accepted baseline for each target. For upgrades, use the original baseline and the most recent release baseline separately.
+Keep their digests in a trusted release record. Never replace a failing baseline with the current candidate.
+
+For the Linux x86-64 archive, glibc 2.39 is the maximum permitted build requirement.
+Read `BUILD.json` for the actual library requirement, enabled features, toolchains, input hashes and source information.
+A missing source record means that the packager could not establish the origin of a supplied library.
+Do not use that record as proof of origin. Verify each `.sha256` sidecar against a trusted digest before installation.
+After extraction, run `sha256sum -c SHA256SUMS` in the C SDK directory.
+Review the bundled dependency inventory and license texts before redistribution.
+To compare archives, keep the source revision, working tree state, toolchains, build inputs and `SOURCE_DATE_EPOCH` fixed.
+
+For Linux x86-64 with glibc, extract the candidate SDK into an empty directory and set `sdk` to its absolute path.
+Run the lifecycle checks with the installed library:
+
+```sh
+bash crates/c/stress.sh "$sdk" 10000
+TE_STRESS_SANITIZE=1 bash crates/c/stress.sh "$sdk" 32
+bash crates/c/decoder/run.sh --library "$sdk/lib/libterminal_engine_interop.so.1" --sanitize --rounds 32
+```
+
+The sanitizer build instruments the C client. It does not instrument Rust or Zig code in a prebuilt library.
+Run the resource checks without sanitizer overhead. Keep the results with the platform and package records.
+Do not infer support for another architecture, C library or operating system from a successful Linux run.
+
+Run `bash scripts/check-native-platform.sh target/native-sdk-platform/result` on each native validation host.
+The CI matrix runs C and installed Python checks on Linux ARM64 and both Mac architectures.
+Use `bash scripts/check-native-musl.sh` on x86-64 Linux with Docker and network access for the Alpine check.
+Inspect `runtime.json` for the linked dependencies and macOS deployment target. These jobs do not certify all seven SDKs on those hosts.
+
 ## Python wheels
 
-For a local Python wheel, install `build`, `setuptools>=77` and `wheel>=0.45`
-in a virtual environment. Run `bash crates/bindings/package-python.sh --directory`.
+For a Python wheel, install `packaging`, `build`, `setuptools>=77` and `wheel>=0.45`
+in a Python 3.11+ virtual environment. Run `bash crates/bindings/package-python.sh --directory` for local, remote, device and directory clients.
+For local sessions only, omit `--directory`.
 The packager tests an installed wheel in an isolated environment.
 The wheel version identifies the build: `+local`, `+remote`, `+device` or `+directory`.
 Select one exact build per environment. The variants install the same module.
@@ -154,7 +188,7 @@ The standalone workspaces have independent lockfiles.
 ```sh
 (
   set -e
-  for dir in . crates/node crates/wasm crates/wasm/host crates/bindings/examples/interop scripts/iroh-lab scripts/patchbay fuzz examples/gpu-terminal; do
+  for dir in . crates/node crates/wasm crates/wasm/host crates/c scripts/iroh-lab scripts/patchbay fuzz examples/gpu-terminal; do
     cargo deny --manifest-path "$dir/Cargo.toml" --workspace --all-features --locked check advisories sources
   done
 )
