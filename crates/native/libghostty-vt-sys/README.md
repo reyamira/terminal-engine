@@ -80,8 +80,45 @@ Existing crates do not replace this package's private renderer and OSC adaptatio
   It targets VT 1.0.1, not this package's pinned VT 1.1.0 sources and adapters.
 
 This package does not download native binaries.
-An automatic prebuilt path would need verified artifacts for the exact source revision, adapters, target, and build options.
-The pinned source build remains the fallback.
+The pinned source build remains the default.
+
+### Opt in to the signed Linux CI archive
+
+The public CI archive can replace Zig for native x86_64 Linux GNU builds on systems compatible with Ubuntu 24.04.
+It contains a baseline-CPU, ReleaseFast static VT library with `kitty-graphics` and `osc-context`.
+It does not contain the offscreen renderer.
+Enable both features and disable `offscreen`, `pkg-config`, `link-dynamic`, and `bindgen-tool`.
+For example, a direct raw-binding dependency can use:
+
+```toml
+terminal-engine-vt-sys = { version = "=1.6.0", features = ["kitty-graphics", "osc-context"] }
+```
+
+Use the repository's prebuilt download script to authenticate `ghostty-vt.tar.gz` with GitHub attestations before extraction.
+The transport must verify the repository, CI signer workflow, `refs/heads/main`, and GitHub-hosted runner identity.
+It supplies the extracted `ci-vt` directory and the SHA256 of `ci-vt/manifest.json` from the authenticated archive.
+Keep that trusted digest outside the installation.
+Never derive it from an unverified download or from a modified installation.
+Set these values before building your Rust application:
+
+```sh
+export TE_CI_VT=/absolute/path/to/ci-vt
+export TE_CI_VT_MANIFEST_SHA256='<manifest SHA256 supplied by the verified download>'
+export LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast
+cargo build --release
+```
+
+The directory must use a canonical absolute path without symlinks.
+The consumer needs Python 3.11 or later, but does not need Zig.
+The build script makes no network requests on this path.
+Before linking, it checks the trusted manifest digest, exact native input identity, complete file inventory, and every installed file's SHA256.
+The identity covers this package's build script, original Cargo manifest, and all `native/` inputs.
+Published Cargo packages use `Cargo.toml.orig` to preserve the checkout identity after Cargo normalizes `Cargo.toml`.
+Cargo tracks the installation tree and trust variables, so ordinary file changes trigger verification again.
+Changing a library and its manifest together still fails against the trusted digest.
+Do not modify installation files during a build or reset their timestamps to bypass Cargo's change detection.
+An incompatible target, feature set, source override, CPU override, optimization mode, or identity fails without a source-build fallback.
+Unset both `TE_CI_VT` variables to return to the normal source build.
 [Cargo artifact dependencies](https://doc.rust-lang.org/cargo/reference/unstable.html#artifact-dependencies) remain unstable and do not supply these native artifacts.
 
 ## Distribution
@@ -89,5 +126,5 @@ The pinned source build remains the fallback.
 The package includes Rust sources, build scripts, native adapters, attribution, and license notices.
 The fetched Ghostty/Zig packages preserve their own source manifests and licenses.
 Distributors must collect those exact sources and applicable notices for binaries, including z2d MPL-2.0 obligations.
-This repository supplies no binary packaging tool. Distributors must collect sources and notices themselves.
+The VT archive does not package consumer applications or replace their source and notice obligations.
 Do not treat the Rust package's SPDX label as the license for every linked native component.

@@ -189,6 +189,81 @@ def open_baseline(archive, destination):
     print(tree)
 
 
+def export_sdk(archive, sdk, destination, commit):
+    """Copy the unchanged tested SDK, never its compiled language clients."""
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(CHECKOUT / "scripts"))
+    from native_package import GLIBC_LIMIT, sdk_record, sha256
+    from release_versions import parse_version
+
+    record = sdk_record(sdk)
+    parse_version(record["version"])
+    name = f"terminal-engine-c-{record['version']}-preview-x86_64-unknown-linux-gnu-directory"
+    if archive.name != name + ".tar.gz":
+        raise SystemExit("The tested SDK must keep its original preview archive name")
+    target, source = record["target"], record["source"]
+    if (record["schema"] != 1 or record["name"] != "terminal-engine-c"
+            or record["features"] != ["local", "remote", "device", "directory"]
+            or target["os"] != "linux" or target["architecture"] != "x86_64"
+            or not target["minimum_glibc"]
+            or tuple(map(int, target["minimum_glibc"].split("."))) > tuple(map(int, GLIBC_LIMIT.split(".")))
+            or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or not source or source["commit"] != commit or source["dirty"] is not False
+            or source["profile"] != "release"
+            or source["settings"].get("TE_SDK_COMPAT_BUILD", "0") != "0"):
+        raise SystemExit("SDK build metadata does not identify the tested release source and target")
+    inspect(sdk)
+    required = {"include", "lib", "examples", "bin", "schema.json", "BUILD.json",
+                "LICENSE-MIT", "LICENSE-APACHE", "notices", "SHA256SUMS"}
+    if {path.name for path in sdk.iterdir()} != required:
+        raise SystemExit("Unexpected SDK contents; language clients must not be distributed")
+    for license in ("LICENSE-MIT", "LICENSE-APACHE"):
+        if (sdk / license).read_bytes() != (CHECKOUT / license).read_bytes():
+            raise SystemExit(f"SDK project license differs: {license}")
+    notices = sdk / "notices"
+    inventory = json.loads((notices / "license-inventory.json").read_text())
+    if (inventory["schema"] != 2 or inventory["version"] != record["version"]
+            or inventory["features"] != record["features"]
+            or inventory["target"] != "x86_64-unknown-linux-gnu"
+            or not all(inventory[key] for key in ("cargo", "native", "rust"))
+            or not (notices / "REDISTRIBUTION.txt").is_file()):
+        raise SystemExit("SDK license inventory does not match its build metadata")
+    notice_files = [*inventory["rust"], *(name for group in ("cargo", "native")
+                    for component in inventory[group] for name in component["notices"])]
+    for relative in notice_files:
+        path = notices / relative
+        if not path.resolve().is_relative_to(notices.resolve()) or not path.is_file() or not path.stat().st_size:
+            raise SystemExit(f"Missing SDK component notice: {relative}")
+    payload = {path.relative_to(sdk).as_posix(): path for path in sdk.rglob("*") if path.is_file()}
+    digests = {relative: sha256(path) for relative, path in sorted(payload.items())}
+    sums = "".join(f"{digest}  {relative}\n" for relative, digest in digests.items()
+                   if relative != "SHA256SUMS")
+    if (sdk / "SHA256SUMS").read_text() != sums:
+        raise SystemExit("Tested SDK files do not match SHA256SUMS")
+    if sidecar(archive).read_text() != f"{sha256(archive)}  {archive.name}\n":
+        raise SystemExit("Tested SDK archive checksum mismatch")
+    expected = {name, *(f"{name}/{path.relative_to(sdk).as_posix()}" for path in sdk.rglob("*"))}
+    with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getmembers()
+        if len(members) != len(expected) or {member.name for member in members} != expected:
+            raise SystemExit("SDK archive members differ from the tested SDK")
+        for member in members:
+            path = sdk / Path(member.name).relative_to(name)
+            if member.issym() and path.is_symlink() and member.linkname == os.readlink(path):
+                continue
+            if member.isdir() and path.is_dir() and not path.is_symlink():
+                continue
+            if member.isfile() and path.is_file() and not path.is_symlink():
+                with tar.extractfile(member) as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() == digests[path.relative_to(sdk).as_posix()]:
+                        continue
+            raise SystemExit(f"SDK archive differs from the tested SDK: {member.name}")
+    destination.mkdir()
+    shutil.copyfile(archive, destination / archive.name)
+    shutil.copyfile(sidecar(archive), destination / sidecar(archive).name)
+    print(destination / archive.name)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -203,11 +278,18 @@ def main():
     command = commands.add_parser("open", help="verify and extract ARCHIVE")
     command.add_argument("archive", type=Path)
     command.add_argument("destination", type=Path)
+    command = commands.add_parser("export-sdk", help="copy the exact tested Linux SDK for release signing")
+    command.add_argument("archive", type=Path)
+    command.add_argument("sdk", type=Path)
+    command.add_argument("destination", type=Path)
+    command.add_argument("commit")
     args = parser.parse_args()
     if args.command == "seal":
         seal(args.output)
     elif args.command == "save":
         save(args.sdk.resolve(), args.checks.resolve(), args.archive, args.languages)
+    elif args.command == "export-sdk":
+        export_sdk(args.archive, args.sdk.resolve(), args.destination, args.commit)
     else:
         open_baseline(args.archive, args.destination)
 

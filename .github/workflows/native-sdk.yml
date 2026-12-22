@@ -14,6 +14,17 @@ on:
       vt_artifact:
         type: string
         default: ''
+      release_artifact:
+        description: 'Expose the tested Linux SDK only for the trusted main release dispatch.'
+        type: boolean
+        default: false
+    outputs:
+      package_id:
+        value: ${{ jobs.seven-sdks.outputs.package_id }}
+      package_name:
+        value: ${{ jobs.seven-sdks.outputs.package_name }}
+      package_artifact:
+        value: ${{ jobs.seven-sdks.outputs.package_artifact }}
   workflow_dispatch:
     inputs:
       scope:
@@ -53,6 +64,10 @@ jobs:
     name: Seven installed SDKs / Linux x86_64 glibc
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      package_id: ${{ steps.release-upload.outputs.artifact-id }}
+      package_name: ${{ steps.release-package.outputs.package_name }}
+      package_artifact: ${{ steps.release-upload.outputs.artifact-id && format('native-sdk-package-linux-x86_64-glibc-{0}', github.run_attempt) || '' }}
     permissions:
       contents: read
       packages: read
@@ -183,6 +198,32 @@ jobs:
           te_native_timed 'decoder Rust properties' cargo test --manifest-path crates/c/Cargo.toml --lib --release --locked --offline --features directory "${TE_NATIVE_CARGO_FLAGS[@]}" sdk::properties
           te_native_timed 'decoder C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
           te_native_timed 'decoder instrumented C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
+      - name: Preserve the exact tested SDK for release signing
+        id: release-package
+        if: >-
+          inputs.release_artifact && github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork &&
+          !inputs.release_sha
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
+          archive="$CARGO_TARGET_DIR/packages/terminal-engine-c-$version-preview-x86_64-unknown-linux-gnu-directory.tar.gz"
+          python3 -I scripts/native-sdk-baseline.py export-sdk "$archive" target/native-sdk-ci/sdk target/native-sdk-ci/release "$SOURCE_COMMIT"
+          cp target/native-sdk-ci/runtime.json target/native-sdk-ci/release/
+          echo "package_name=$(basename "$archive")" >> "$GITHUB_OUTPUT"
+      - name: Upload the tested Linux SDK separately from test clients
+        id: release-upload
+        if: steps.release-package.outputs.package_name != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-package-linux-x86_64-glibc-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          path: target/native-sdk-ci/release/
       - name: Save verified tool downloads
         if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.tool-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

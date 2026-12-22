@@ -109,6 +109,32 @@ Identical archives require identical build inputs, linked binaries and generated
 Review dynamic library requirements, licenses and corresponding source obligations before redistribution.
 This command does not upload artifacts or install a service.
 
+## Use a signed Linux prebuild
+
+For Rust projects, start from the matching Terminal Engine source checkout on Ubuntu 24.04 x86-64.
+Install ORAS 1.5, GitHub CLI, `jq` and Python 3.11 or newer.
+Use an authenticated GitHub CLI session to verify GitHub attestations.
+
+```sh
+bash scripts/install-vt.sh
+```
+
+Copy the three printed exports into the shell that runs Cargo.
+Keep the manifest digest with the installation. Do not derive a replacement digest from an existing installation.
+This selects the static VT library with `kitty-graphics` and `osc-context`. It does not include the offscreen renderer.
+If the package is unavailable, omit the exports to build from pinned sources with Zig.
+Do not bypass a failed signature or integrity check.
+
+For applications using the native C interface, download the Linux `directory` preview archive from a release that includes it.
+Set `commit` to the trusted release commit, `archive` to the downloaded path and `sdk` to a new directory.
+This installation needs GitHub CLI, `jq` and GNU tools, not Cargo or Zig.
+
+```sh
+bash scripts/install-native-sdk.sh "$commit" "$archive" "$sdk"
+export PKG_CONFIG_PATH="$sdk/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+pkg-config --cflags --libs terminal-engine
+```
+
 ## Native SDK release checks
 
 Before distributing a native SDK, run the [seven installed client checks](client-interfaces.md#check-all-seven-sdks).
@@ -221,6 +247,7 @@ If CI cannot find or access the package, it builds from pinned sources.
 Only `main` can save VT for later runs. On a push, a new shared build also populates the registry.
 To seed the registry from an existing trusted cache, run `gh workflow run ci.yml --ref main -f mode=prebuild-vt`.
 This signs and stores a CI dependency, not a release or an SDK.
+GitHub creates new container packages as private. Review the notices and access settings before enabling public downloads.
 
 On a merge, CI reuses successful same-repository PR validation only for the same source tree and both parents.
 Missing evidence, different parents or a changed tree require fresh checks.
@@ -245,6 +272,9 @@ Compilation alone does not verify hardware.
 Use the browser artifact from the successful release run instead of rebuilding it.
 Check its `SHA256SUMS`, the source commit in `BUILD.json` and the target platform before distribution.
 Keep the native SDK validation baselines separate from public packages.
+For a successful `release` run on `main`, download `native-sdk-package-linux-x86_64-glibc-<attempt>`.
+Attach its signed preview archive, checksum and runtime report unchanged to the matching release.
+Do not publish the separate client baseline. The workflow signs the archive but does not create a release.
 
 Before release, review package names, licenses and native source notices.
 Install `tomlkit` for `prepare`. Use a major version bump for incompatible changes.

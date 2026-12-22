@@ -51,7 +51,7 @@ def affected(paths):
         elif path == ".github/workflows/browser-artifacts.yml":
             checks.add("browser")
         elif not path.startswith(("examples/", "fuzz/", "crates/node/", "scripts/")) or path in (
-            "scripts/ci.py", "scripts/test-ci.py", "scripts/ci-vt.py"
+            "scripts/ci.py", "scripts/test-ci.py", "scripts/ci-vt.py", "scripts/install-vt.sh"
         ):
             # Shared manifests, VT, build configuration and unknown inputs: don't guess.
             return ROUTINE
