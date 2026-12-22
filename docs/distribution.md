@@ -238,6 +238,11 @@ not every SDK installer. C and wrapper changes run all seven installed clients.
 For rendering changes, the portable job compiles and links the Linux Vulkan consumers.
 The run summary lists the selected checks.
 
+For the seven Linux SDKs, one runner builds the candidate, the compatibility library and the test fixtures.
+Three runners verify the same archive digest before extracting and testing their assigned clients.
+CI saves the combined upgrade baseline only after all seven installed clients pass.
+The local `scripts/check-native-sdks.sh` command runs the same checks on one machine.
+
 The Linux x86_64 contract, SDK and Vulkan jobs share one optimized static Ghostty VT build.
 On a cache miss, CI looks for the matching build in `ghcr.io/reyamira/terminal-engine-ci-vt`.
 It verifies the archive's GitHub attestation from `ci.yml` on `main` before extraction.

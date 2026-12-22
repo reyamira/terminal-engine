@@ -1,0 +1,183 @@
+name: Installed SDK clients
+
+on:
+  workflow_call:
+    inputs:
+      group:
+        description: 'One fixed client group: swift-c, kotlin-typescript, or csharp-go-python.'
+        type: string
+        required: true
+      input_artifact_id:
+        type: string
+        required: true
+      input_sha256:
+        type: string
+        required: true
+      pin_swift:
+        type: boolean
+        default: false
+    outputs:
+      artifact_id:
+        value: ${{ jobs.clients.outputs.artifact_id }}
+      sha256:
+        value: ${{ jobs.clients.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  clients:
+    name: Installed SDKs / ${{ inputs.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: Validate client group
+        shell: bash
+        env:
+          SDK_GROUP: ${{ inputs.group }}
+        run: |
+          case "$SDK_GROUP" in
+            swift-c|kotlin-typescript|csharp-go-python) ;;
+            *) echo '::error::Unsupported SDK client group.'; exit 2 ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        if: inputs.group == 'kotlin-typescript'
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        if: inputs.group == 'kotlin-typescript'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@v5
+        if: inputs.group == 'csharp-go-python'
+        with:
+          go-version: '1.24.0'
+          cache: false
+      - name: Find preinstalled Swift
+        id: installed-swift
+        if: inputs.group == 'swift-c'
+        shell: bash
+        env:
+          PIN_SWIFT: ${{ inputs.pin_swift }}
+        run: |
+          # Routine checks reuse compatible Swift 6; manual full checks retain 6.2.
+          swift_version=$(swift --version 2>/dev/null || true)
+          if [[ $swift_version =~ ^Swift\ version\ 6\.([0-9]+)(\.[0-9]+)?[[:space:]] ]]; then
+            swift_minor=${BASH_REMATCH[1]}
+            if ((swift_minor >= 2)) && [[ $PIN_SWIFT != true || $swift_minor == 2 ]]; then
+              printf '%s\n' "$swift_version"
+              echo 'swift=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - uses: swift-actions/setup-swift@v2
+        if: inputs.group == 'swift-c' && steps.installed-swift.outputs.swift != 'true'
+        with:
+          swift-version: '6.2'
+      - name: Find preinstalled .NET
+        id: installed-dotnet
+        if: inputs.group == 'csharp-go-python'
+        shell: bash
+        run: |
+          if command -v dotnet >/dev/null &&
+            dotnet --list-sdks | awk '$1 ~ /^10\.0\.[0-9]+$/ {found=1} END {exit !found}'; then
+            echo 'dotnet=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-dotnet@v4
+        if: inputs.group == 'csharp-go-python' && steps.installed-dotnet.outputs.dotnet != 'true'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install Python packaging tools
+        if: inputs.group == 'csharp-go-python'
+        run: python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
+      - uses: actions/cache/restore@v4
+        id: tool-cache
+        if: inputs.group == 'kotlin-typescript'
+        with:
+          path: target/native-language-toolchain/downloads
+          key: native-tools-v1-kotlin2.1.20-jna5.18.1
+      - name: Install verified Kotlin and JNA
+        if: inputs.group == 'kotlin-typescript'
+        shell: bash
+        run: |
+          # The SDK gate finds Kotlin and JNA in this directory.
+          tools=target/native-language-toolchain
+          mkdir -p "$tools/downloads"
+          download() {
+            curl --fail --location --retry 3 --retry-max-time 60 --connect-timeout 30 --max-time 300 "$1" --output "$2.part" &&
+              mv "$2.part" "$2"
+          }
+          kotlin=$tools/downloads/kotlin-compiler-2.1.20.zip
+          jna=$tools/downloads/jna-5.18.1.jar
+          jna_path=net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
+          [[ -f $kotlin ]] || download https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip "$kotlin"
+          # Maven Central can reject shared runner addresses with HTTP 429. Google hosts a mirror.
+          [[ -f $jna ]] || download "https://repo.maven.apache.org/maven2/$jna_path" "$jna" ||
+            download "https://maven-central.storage-download.googleapis.com/maven2/$jna_path" "$jna"
+          # Check cached and downloaded files alike before use.
+          sha256sum --check - <<SUMS
+          a118197b0de55ffab2bc8d5cd03a5e39033cfb53383d6931bc761dec0784891a  $kotlin
+          260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557  $jna
+          SUMS
+          unzip -q "$kotlin" -d "$tools"
+      - name: Download prepared SDK inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ inputs.input_artifact_id }}
+          path: ${{ runner.temp }}/input-transfer
+          merge-multiple: true
+      - name: Verify and unpack SDK inputs
+        shell: bash
+        env:
+          INPUT_SHA256: ${{ inputs.input_sha256 }}
+        run: python3 -I scripts/sdk-transfer.py unpack "$RUNNER_TEMP/input-transfer/inputs.tar.gz" "$RUNNER_TEMP/inputs" "$INPUT_SHA256"
+      - name: Run installed SDK clients
+        shell: bash
+        env:
+          SDK_GROUP: ${{ inputs.group }}
+        run: |
+          case "$SDK_GROUP" in
+            swift-c) languages=(swift c) ;;
+            kotlin-typescript) languages=(kotlin typescript) ;;
+            csharp-go-python) languages=(csharp go python) ;;
+          esac
+          bash scripts/check-native-sdks.sh clients "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/checks" "${languages[@]}" 2>&1 | tee "$RUNNER_TEMP/clients.log"
+      - name: Seal client transfer
+        id: pack
+        shell: bash
+        run: |
+          digest=$(python3 -I scripts/sdk-transfer.py pack "$RUNNER_TEMP/checks" "$RUNNER_TEMP/clients.tar.gz")
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - name: Upload sealed clients
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-clients-${{ inputs.group }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          path: ${{ runner.temp }}/clients.tar.gz
+      - name: Save verified tool downloads
+        if: inputs.group == 'kotlin-typescript' && github.ref == 'refs/heads/main' && !github.event.pull_request && steps.tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/native-language-toolchain/downloads
+          key: ${{ steps.tool-cache.outputs.cache-primary-key }}
+      - name: Preserve client validation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-client-log-${{ inputs.group }}
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/clients.log
+            ${{ runner.temp }}/checks/*/check.log

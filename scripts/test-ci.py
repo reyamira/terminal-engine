@@ -16,6 +16,8 @@ class Routing(unittest.TestCase):
             ("crates/bindings/python/runtime.py", {"source", "clients"}),
             ("crates/bindings/src/lib.rs", {"source", "clients", "bindings"}),
             ("crates/c/ffi.rs", {"source", "clients"}),
+            ("scripts/sdk-transfer.py", {"source", "clients"}),
+            (".github/workflows/sdk-clients.yml", {"clients"}),
             ("crates/wasm/package.json", {"source", "browser"}),
             ("src/graphics/mod.rs", {"source", "gpu"}),
             ("src/observability/mod.rs", ci.CONTRACTS | {"gpu", "source"}),

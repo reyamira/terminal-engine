@@ -61,10 +61,12 @@ jobs:
       ${{ contains(fromJSON('["clients","full"]'), inputs.scope) &&
           contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) &&
           !inputs.release_sha }}
-    name: Seven installed SDKs / Linux x86_64 glibc
+    name: Prepare native SDK inputs / Linux x86_64 glibc
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
+      input_artifact_id: ${{ steps.input-upload.outputs.artifact-id }}
+      input_sha256: ${{ steps.input-pack.outputs.sha256 }}
       package_id: ${{ steps.release-upload.outputs.artifact-id }}
       package_name: ${{ steps.release-package.outputs.package_name }}
       package_artifact: ${{ steps.release-upload.outputs.artifact-id && format('native-sdk-package-linux-x86_64-glibc-{0}', github.run_attempt) || '' }}
@@ -76,7 +78,6 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
       CARGO_TARGET_DIR: target/native-sdk-ci/cargo
-      TE_SDK_SAVE_BASELINE: ${{ github.workspace }}/target/native-sdk-ci/baseline.tar.gz
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,44 +89,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24.0'
-          cache: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: Find preinstalled SDKs
-        id: installed-sdks
-        shell: bash
-        env:
-          PIN_SWIFT: ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'full' }}
-        run: |
-          if command -v dotnet >/dev/null &&
-            dotnet --list-sdks | awk '$1 ~ /^10\.0\.[0-9]+$/ {found=1} END {exit !found}'; then
-            echo 'dotnet=true' >> "$GITHUB_OUTPUT"
-          fi
-          # Routine checks reuse compatible Swift 6; manual full checks retain 6.2.
-          swift_version=$(swift --version 2>/dev/null || true)
-          if [[ $swift_version =~ ^Swift\ version\ 6\.([0-9]+)(\.[0-9]+)?[[:space:]] ]]; then
-            swift_minor=${BASH_REMATCH[1]}
-            if ((swift_minor >= 2)) && [[ $PIN_SWIFT != true || $swift_minor == 2 ]]; then
-              printf '%s\n' "$swift_version"
-              echo 'swift=true' >> "$GITHUB_OUTPUT"
-            fi
-          fi
-      - uses: actions/setup-dotnet@v4
-        if: steps.installed-sdks.outputs.dotnet != 'true'
-        with:
-          dotnet-version: '10.0.x'
-      - uses: swift-actions/setup-swift@v2
-        if: steps.installed-sdks.outputs.swift != 'true'
-        with:
-          swift-version: '6.2'
       # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
       - uses: actions/cache/restore@v4
         id: seven-cache
@@ -137,55 +100,21 @@ jobs:
             .zig-cache
           key: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-sdks.sh') }}
           restore-keys: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-
-      - uses: actions/cache/restore@v4
-        id: tool-cache
-        with:
-          path: target/native-language-toolchain/downloads
-          key: native-tools-v1-kotlin2.1.20-jna5.18.1
-      - name: Install SDK packaging tools
+      - name: Fetch native build dependencies
         shell: bash
         run: |
-          python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
-          if [[ $(tsc --version 2>/dev/null || true) != 'Version 5.7.3' ]]; then
-            npm install --global typescript@5.7.3
-          fi
-          # The SDK gate finds Kotlin and JNA in this directory.
-          tools=target/native-language-toolchain
-          mkdir -p "$tools/downloads"
-          download() {
-            curl --fail --location --retry 3 --retry-max-time 60 --connect-timeout 30 --max-time 300 "$1" --output "$2.part" &&
-              mv "$2.part" "$2"
-          }
-          kotlin=$tools/downloads/kotlin-compiler-2.1.20.zip
-          jna=$tools/downloads/jna-5.18.1.jar
-          jna_path=net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
-          [[ -f $kotlin ]] || download https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip "$kotlin"
-          # Maven Central can reject shared runner addresses with HTTP 429. Google hosts a mirror.
-          [[ -f $jna ]] || download "https://repo.maven.apache.org/maven2/$jna_path" "$jna" ||
-            download "https://maven-central.storage-download.googleapis.com/maven2/$jna_path" "$jna"
-          # Check cached and downloaded files alike before use.
-          sha256sum --check - <<SUMS
-          a118197b0de55ffab2bc8d5cd03a5e39033cfb53383d6931bc761dec0784891a  $kotlin
-          260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557  $jna
-          SUMS
-          unzip -q "$kotlin" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
-      - name: Install all seven SDKs and replace only the native library
+      - name: Build and validate SDKs and transport fixtures once
         shell: bash
         env:
           TE_SDK_STRESS: '1'
         run: |
           mkdir -p target/native-sdk-ci
-          bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
-      - name: Extract tested library and record runtime requirements
+          bash scripts/check-native-sdks.sh prepare "$RUNNER_TEMP/inputs" 2>&1 | tee target/native-sdk-ci/gate.log
+      - name: Record tested library runtime requirements
         shell: bash
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
-          archive="$CARGO_TARGET_DIR/packages/terminal-engine-c-$version-preview-x86_64-unknown-linux-gnu-directory.tar.gz"
-          mkdir -p target/native-sdk-ci/sdk
-          tar -xzf "$archive" --strip-components=1 -C target/native-sdk-ci/sdk
-          python3 scripts/report-native-runtime.py target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1 target/native-sdk-ci/runtime.json
+        run: python3 scripts/report-native-runtime.py "$RUNNER_TEMP/inputs/candidate/lib/libterminal_engine_interop.so.1" target/native-sdk-ci/runtime.json
       - name: Decoder rejection properties and instrumented boundary
         shell: bash
         run: |
@@ -193,8 +122,23 @@ jobs:
           te_native_build_env "$PWD"
           te_native_rustflags "$PWD"
           te_native_timed 'decoder Rust properties' cargo test --manifest-path crates/c/Cargo.toml --lib --release --locked --offline --features directory "${TE_NATIVE_CARGO_FLAGS[@]}" sdk::properties
-          te_native_timed 'decoder C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
-          te_native_timed 'decoder instrumented C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
+          te_native_timed 'decoder C properties' bash crates/c/decoder/run.sh --library "$RUNNER_TEMP/inputs/candidate/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
+          te_native_timed 'decoder instrumented C properties' bash crates/c/decoder/run.sh --library "$RUNNER_TEMP/inputs/candidate/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
+      - name: Seal prepared SDK inputs
+        id: input-pack
+        shell: bash
+        run: |
+          digest=$(python3 -I scripts/sdk-transfer.py pack "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/inputs.tar.gz")
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - name: Upload prepared SDK inputs
+        id: input-upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-inputs-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          path: ${{ runner.temp }}/inputs.tar.gz
       - name: Preserve the exact tested SDK for release signing
         id: release-package
         if: >-
@@ -208,7 +152,7 @@ jobs:
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
           archive="$CARGO_TARGET_DIR/packages/terminal-engine-c-$version-preview-x86_64-unknown-linux-gnu-directory.tar.gz"
-          python3 -I scripts/native-sdk-baseline.py export-sdk "$archive" target/native-sdk-ci/sdk target/native-sdk-ci/release "$SOURCE_COMMIT"
+          python3 -I scripts/native-sdk-baseline.py export-sdk "$archive" "$RUNNER_TEMP/inputs/candidate" target/native-sdk-ci/release "$SOURCE_COMMIT"
           cp target/native-sdk-ci/runtime.json target/native-sdk-ci/release/
           echo "package_name=$(basename "$archive")" >> "$GITHUB_OUTPUT"
       - name: Upload the tested Linux SDK separately from test clients
@@ -221,12 +165,6 @@ jobs:
           retention-days: 30
           compression-level: 0
           path: target/native-sdk-ci/release/
-      - name: Save verified tool downloads
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.tool-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: target/native-language-toolchain/downloads
-          key: ${{ steps.tool-cache.outputs.cache-primary-key }}
       - name: Remove workspace outputs from compiled cache
         if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true'
         run: &prune-compiled-cache |
@@ -241,17 +179,6 @@ jobs:
         with:
           path: *seven-cache-paths
           key: ${{ steps.seven-cache.outputs.cache-primary-key }}
-      - name: Preserve verified upgrade baseline and checksums
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-sdk-baseline-linux-x86_64-glibc-${{ github.sha }}
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
-          path: |
-            target/native-sdk-ci/baseline.tar.gz
-            target/native-sdk-ci/baseline.tar.gz.sha256
-            target/native-sdk-ci/runtime.json
       - name: Preserve validation logs and runtime reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -267,6 +194,107 @@ jobs:
         if: always()
         run: |
           echo 'The seven-language upgrade gate runs on Ubuntu 24.04 x86_64 glibc. Saved binaries require the capture host libc or newer. See the gate result; artifacts do not prove older Linux or other SDK platforms.' >> "$GITHUB_STEP_SUMMARY"
+
+  swift-c:
+    needs: seven-sdks
+    uses: ./.github/workflows/sdk-clients.yml
+    with:
+      group: swift-c
+      input_artifact_id: ${{ needs.seven-sdks.outputs.input_artifact_id }}
+      input_sha256: ${{ needs.seven-sdks.outputs.input_sha256 }}
+      pin_swift: ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'full' }}
+
+  kotlin-typescript:
+    needs: seven-sdks
+    uses: ./.github/workflows/sdk-clients.yml
+    with:
+      group: kotlin-typescript
+      input_artifact_id: ${{ needs.seven-sdks.outputs.input_artifact_id }}
+      input_sha256: ${{ needs.seven-sdks.outputs.input_sha256 }}
+
+  csharp-go-python:
+    needs: seven-sdks
+    uses: ./.github/workflows/sdk-clients.yml
+    with:
+      group: csharp-go-python
+      input_artifact_id: ${{ needs.seven-sdks.outputs.input_artifact_id }}
+      input_sha256: ${{ needs.seven-sdks.outputs.input_sha256 }}
+
+  seven-sdk-baseline:
+    name: Save verified seven-SDK baseline / Linux x86_64 glibc
+    needs: [seven-sdks, swift-c, kotlin-typescript, csharp-go-python]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download prepared SDK inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.seven-sdks.outputs.input_artifact_id }}
+          path: ${{ runner.temp }}/input-transfer
+          merge-multiple: true
+      - name: Download Swift and C clients
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.swift-c.outputs.artifact_id }}
+          path: ${{ runner.temp }}/client-transfer/swift-c
+          merge-multiple: true
+      - name: Download Kotlin and TypeScript clients
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.kotlin-typescript.outputs.artifact_id }}
+          path: ${{ runner.temp }}/client-transfer/kotlin-typescript
+          merge-multiple: true
+      - name: Download C#, Go and Python clients
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.csharp-go-python.outputs.artifact_id }}
+          path: ${{ runner.temp }}/client-transfer/csharp-go-python
+          merge-multiple: true
+      - name: Verify transfers and combine the seven clients
+        shell: bash
+        env:
+          INPUT_SHA256: ${{ needs.seven-sdks.outputs.input_sha256 }}
+          SWIFT_C_SHA256: ${{ needs.swift-c.outputs.sha256 }}
+          KOTLIN_TYPESCRIPT_SHA256: ${{ needs.kotlin-typescript.outputs.sha256 }}
+          CSHARP_GO_PYTHON_SHA256: ${{ needs.csharp-go-python.outputs.sha256 }}
+        run: |
+          python3 -I scripts/sdk-transfer.py unpack "$RUNNER_TEMP/input-transfer/inputs.tar.gz" "$RUNNER_TEMP/inputs" "$INPUT_SHA256"
+          mkdir "$RUNNER_TEMP/unpacked" "$RUNNER_TEMP/checks"
+          python3 -I scripts/sdk-transfer.py unpack "$RUNNER_TEMP/client-transfer/swift-c/clients.tar.gz" "$RUNNER_TEMP/unpacked/swift-c" "$SWIFT_C_SHA256"
+          python3 -I scripts/sdk-transfer.py unpack "$RUNNER_TEMP/client-transfer/kotlin-typescript/clients.tar.gz" "$RUNNER_TEMP/unpacked/kotlin-typescript" "$KOTLIN_TYPESCRIPT_SHA256"
+          python3 -I scripts/sdk-transfer.py unpack "$RUNNER_TEMP/client-transfer/csharp-go-python/clients.tar.gz" "$RUNNER_TEMP/unpacked/csharp-go-python" "$CSHARP_GO_PYTHON_SHA256"
+          mv "$RUNNER_TEMP/unpacked/swift-c/swift" "$RUNNER_TEMP/unpacked/swift-c/c" "$RUNNER_TEMP/checks/"
+          mv "$RUNNER_TEMP/unpacked/kotlin-typescript/kotlin" "$RUNNER_TEMP/unpacked/kotlin-typescript/typescript" "$RUNNER_TEMP/checks/"
+          mv "$RUNNER_TEMP/unpacked/csharp-go-python/csharp" "$RUNNER_TEMP/unpacked/csharp-go-python/go" "$RUNNER_TEMP/unpacked/csharp-go-python/python" "$RUNNER_TEMP/checks/"
+      - name: Save verified upgrade baseline and runtime requirements
+        shell: bash
+        run: |
+          bash scripts/check-native-sdks.sh save "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/checks" "$RUNNER_TEMP/baseline.tar.gz" 2>&1 | tee "$RUNNER_TEMP/baseline.log"
+          python3 scripts/report-native-runtime.py "$RUNNER_TEMP/inputs/candidate/lib/libterminal_engine_interop.so.1" "$RUNNER_TEMP/runtime.json"
+      - name: Preserve verified upgrade baseline and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-baseline-linux-x86_64-glibc-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/baseline.tar.gz
+            ${{ runner.temp }}/baseline.tar.gz.sha256
+            ${{ runner.temp }}/runtime.json
+      - name: Preserve baseline validation log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-baseline-log
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/baseline.log
 
   native-platform:
     # Reusable workflows inherit the caller's event. PRs must never allocate native hosts.

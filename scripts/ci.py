@@ -46,7 +46,8 @@ def affected(paths):
             checks.update(("source", "gpu"))
         elif path == ".github/workflows/behavior.yml":
             checks.update(CONTRACTS)
-        elif path == ".github/workflows/native-sdk.yml":
+        elif path in (".github/workflows/native-sdk.yml", ".github/workflows/sdk-clients.yml",
+                      "scripts/sdk-transfer.py"):
             checks.add("clients")
         elif path == ".github/workflows/browser-artifacts.yml":
             checks.add("browser")
