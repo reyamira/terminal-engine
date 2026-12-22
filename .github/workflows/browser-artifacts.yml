@@ -1,6 +1,26 @@
 name: Browser release artifacts
 
 on:
+  workflow_call:
+    inputs:
+      release:
+        description: 'Require release-prepared SDK, browser crates and engine versions'
+        type: boolean
+        default: true
+      glibc:
+        description: 'GNU/Linux glibc baseline (2.MINOR)'
+        type: string
+        default: '2.28'
+    outputs:
+      artifact-id:
+        description: 'Immutable ID of the verified browser and GNU/Linux archives'
+        value: ${{ jobs.package.outputs.artifact-id }}
+      artifact-url:
+        description: 'Authenticated download URL for the verified archives'
+        value: ${{ jobs.package.outputs.artifact-url }}
+      artifact-digest:
+        description: 'SHA-256 digest of the uploaded artifact'
+        value: ${{ jobs.package.outputs.artifact-digest }}
   workflow_dispatch:
     inputs:
       release:
@@ -15,14 +35,17 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: browser-artifacts-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   package:
+    name: Build verified browser and GNU/Linux archives
+    # Calls retain the caller's event. Only explicit dispatches can use release caches.
+    if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/pull/')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      artifact-id: ${{ steps.archives.outputs.artifact-id }}
+      artifact-url: ${{ steps.archives.outputs.artifact-url }}
+      artifact-digest: ${{ steps.archives.outputs.artifact-digest }}
     env:
       CARGO_TARGET_DIR: target/browser-artifacts
       CARGO_INCREMENTAL: '0'
@@ -32,18 +55,23 @@ jobs:
       RELEASE_PREPARED: ${{ inputs.release }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate browser package inputs
+        run: |
+          [[ "$TERMINAL_ENGINE_GLIBC" =~ ^2\.[0-9]+$ ]] || { echo 'Expected glibc 2.MINOR' >&2; exit 2; }
+          if [[ "$RELEASE_PREPARED" == true ]]; then
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+            python3 scripts/package-browser.py check --version "$version"
+          else
+            python3 scripts/package-browser.py check
+          fi
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
           targets: wasm32-unknown-unknown
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-          use-cache: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Validate browser package metadata
-        run: python3 scripts/package-browser.py check
       # Tool binaries are independent of the application's lockfiles and glibc target.
       - uses: actions/cache@v4
         id: tools
@@ -52,15 +80,6 @@ jobs:
             target/wasm-bindgen-${{ env.WASM_BINDGEN_VERSION }}/bin/wasm-bindgen
             target/browser-tools/bin/cargo-zigbuild
           key: browser-tools-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-wasm${{ env.WASM_BINDGEN_VERSION }}-zigbuild${{ env.CARGO_ZIGBUILD_VERSION }}
-      - name: Install pinned packaging tools
-        if: steps.tools.outputs.cache-hit != 'true'
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/browser-tool-build
-        run: |
-          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root target/browser-tools
-          cargo install wasm-bindgen-cli --bin wasm-bindgen --version "$WASM_BINDGEN_VERSION" --locked --root "target/wasm-bindgen-$WASM_BINDGEN_VERSION"
-      - name: Select packaging tools
-        run: echo "$PWD/target/browser-tools/bin" >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
           path: |
@@ -70,6 +89,27 @@ jobs:
             ~/.cargo/git
             target/browser-artifacts
           key: browser-artifacts-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-glibc${{ inputs.glibc }}-${{ hashFiles('crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
+          restore-keys: |
+            browser-artifacts-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-glibc${{ inputs.glibc }}-
+      - name: Install pinned packaging tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/browser-tool-build
+        run: |
+          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root target/browser-tools
+          cargo install wasm-bindgen-cli --bin wasm-bindgen --version "$WASM_BINDGEN_VERSION" --locked --root "target/wasm-bindgen-$WASM_BINDGEN_VERSION"
+      - name: Select packaging tools
+        run: echo "$PWD/target/browser-tools/bin" >> "$GITHUB_PATH"
+      - name: Verify pinned packaging tools
+        run: |
+          test "$(target/browser-tools/bin/cargo-zigbuild --version)" = "cargo-zigbuild $CARGO_ZIGBUILD_VERSION"
+          test "$("target/wasm-bindgen-$WASM_BINDGEN_VERSION/bin/wasm-bindgen" --version)" = "wasm-bindgen $WASM_BINDGEN_VERSION"
+      - name: Provision verified Zig and shared compilation cache
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          # .zig-cache is already in the target-specific compilation cache.
+          use-cache: false
       - name: Build local archives without publishing
         run: |
           if [[ "$RELEASE_PREPARED" == true ]]; then
@@ -77,12 +117,47 @@ jobs:
           else
             python3 scripts/package-browser.py artifacts
           fi
+      - name: Verify archive checksums and source provenance
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tarfile
+
+          output = Path("target/packages")
+          sums, = output.glob("terminal-engine-browser-host-*-SHA256SUMS")
+          subprocess.run(["sha256sum", "--check", sums.name], cwd=output, check=True)
+          host, = output.glob("terminal-engine-browser-host-*.tar.gz")
+          with tarfile.open(host, "r:gz") as archive:
+              build = json.load(archive.extractfile(f"{host.name.removesuffix('.tar.gz')}/BUILD.json"))
+          if build["source_commit"] != os.environ["GITHUB_SHA"] or build["source_dirty"]:
+              raise SystemExit("Browser archives do not match the clean workflow source commit")
+          if build["glibc_baseline"] != os.environ["TERMINAL_ENGINE_GLIBC"]:
+              raise SystemExit("Browser archive glibc baseline differs from the requested baseline")
+          PY
       - name: Preserve host, Iroh, SDK and checksums
         uses: actions/upload-artifact@v4
+        id: archives
         with:
           name: browser-gnu-linux-${{ runner.arch }}
           if-no-files-found: error
+          # Both payload archives are already compressed.
+          compression-level: 0
           path: |
             target/packages/reyamira-terminal-engine-*.tgz
             target/packages/terminal-engine-browser-host-*.tar.gz
             target/packages/terminal-engine-browser-host-*-SHA256SUMS
+      - name: Record verified archive handoff
+        env:
+          DOWNLOAD_URL: ${{ steps.archives.outputs.artifact-url }}
+          DIGEST: ${{ steps.archives.outputs.artifact-digest }}
+        run: |
+          {
+            echo "Verified [browser and GNU/Linux archives]($DOWNLOAD_URL) for $GITHUB_SHA"
+            echo "Artifact SHA-256: $DIGEST"
+            echo '```'
+            cat target/packages/terminal-engine-browser-host-*-SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,34 +1,23 @@
 name: Native SDK validation
 
 on:
-  pull_request:
-    paths: &paths
-      - '.github/workflows/native-sdk.yml'
-      - '.cargo/**'
-      - 'rust-toolchain*'
-      - 'Cargo.*'
-      - 'build.rs'
-      - 'crates/bindings/**'
-      - 'crates/c/**'
-      - 'crates/native/libghostty-vt*/**'
-      - 'crates/remote/**'
-      - 'crates/operations/Cargo.toml'
-      - 'crates/native/render-interop/Cargo.toml'
-      - 'crates/vendor/glyphon/Cargo.toml'
-      - 'src/**'
-      - 'resources/**'
-      - 'scripts/check-native-*'
-      - 'scripts/native*'
-      - 'scripts/build_lock.py'
-      - 'scripts/browser_package.py'
-      - 'scripts/replay-native-client.sh'
-      - 'scripts/report-native-runtime.py'
-      - 'LICENSE*'
-  push:
-    branches: [main]
-    paths: *paths
+  workflow_call:
+    inputs:
+      scope:
+        description: 'clients runs the seven-SDK gate; full also runs native platform checks.'
+        type: string
+        required: true
+      apple_runner:
+        description: 'Apple Silicon provider.'
+        type: string
+        default: blacksmith
   workflow_dispatch:
     inputs:
+      scope:
+        description: 'Validation scope. A pinned release SHA runs Apple Silicon only with full scope.'
+        type: choice
+        default: full
+        options: [clients, full]
       apple_runner:
         description: 'Apple Silicon provider. Use GitHub if Blacksmith is unavailable. Third-party charges may apply.'
         type: choice
@@ -41,13 +30,23 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: native-sdk-${{ github.ref }}-${{ inputs.release_sha || 'full' }}-${{ inputs.apple_runner || 'default' }}
-  cancel-in-progress: true
-
 jobs:
+  invalid-request:
+    if: >-
+      ${{ !contains(fromJSON('["clients","full"]'), inputs.scope) ||
+          !contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) ||
+          (inputs.release_sha && inputs.scope != 'full') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo '::error::Choose a supported runner and scope. A pinned Apple SHA requires full scope.'
+          exit 2
+
   seven-sdks:
-    if: ${{ !inputs.release_sha }}
+    if: >-
+      ${{ contains(fromJSON('["clients","full"]'), inputs.scope) &&
+          contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) &&
+          !inputs.release_sha }}
     name: Seven installed SDKs / Linux x86_64 glibc
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -85,8 +84,7 @@ jobs:
       - uses: swift-actions/setup-swift@v2
         with:
           swift-version: '6.2'
-      # Only successful main runs publish caches. Main compiles changed inputs from clean,
-      # so an entry never collects old artifacts. Other refs can start from the nearest one.
+      # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
       - uses: actions/cache/restore@v4
         id: seven-cache
         with:
@@ -96,7 +94,7 @@ jobs:
             target/native-sdk-ci/cargo
             .zig-cache
           key: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-sdks.sh') }}
-          restore-keys: ${{ github.ref != 'refs/heads/main' && format('seven-sdk-v3-{0}-{1}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-', runner.os, runner.arch) || '' }}
+          restore-keys: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-
       - uses: actions/cache/restore@v4
         id: tool-cache
         with:
@@ -129,8 +127,6 @@ jobs:
           unzip -q "$kotlin" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
-      - name: Check C ABI layout assertions
-        run: cc -std=c11 -Icrates/c -fsyntax-only crates/c/abi-contract.c
       - name: Install all seven SDKs and replace only the native library
         shell: bash
         run: |
@@ -159,13 +155,13 @@ jobs:
           te_native_timed 'decoder C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
           te_native_timed 'decoder instrumented C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
       - name: Save verified tool downloads
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.tool-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.tool-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: target/native-language-toolchain/downloads
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
       - name: Remove workspace outputs from compiled cache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.seven-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true'
         run: &prune-compiled-cache |
           # A new checkout always rebuilds these. Keep dependencies and Zig's build cache.
           cd "$CARGO_TARGET_DIR"
@@ -173,7 +169,7 @@ jobs:
           rm -rf packages release/examples release/libterminal_engine* release/terminal-engine-* \
             release/build/terminal-engine-vt-sys-*/out/ghostty-vt-source
       - name: Save verified compiled cache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.seven-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *seven-cache-paths
@@ -184,6 +180,7 @@ jobs:
           name: native-sdk-baseline-linux-x86_64-glibc-${{ github.sha }}
           if-no-files-found: error
           retention-days: 30
+          compression-level: 0
           path: |
             target/native-sdk-ci/baseline.tar.gz
             target/native-sdk-ci/baseline.tar.gz.sha256
@@ -204,49 +201,23 @@ jobs:
         run: |
           echo 'The seven-language upgrade gate runs on Ubuntu 24.04 x86_64 glibc. Saved binaries require the capture host libc or newer. See the gate result; artifacts do not prove older Linux or other SDK platforms.' >> "$GITHUB_STEP_SUMMARY"
 
-  changes:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      platform: ${{ steps.paths.outputs.platform }}
-      # A same-repository branch requires write access. Private members can appear as CONTRIBUTOR.
-      trusted: >-
-        ${{ !github.event.repository.fork &&
-            (github.event_name != 'pull_request' ||
-             (github.event.pull_request.head.repo.full_name == github.repository &&
-              github.event.pull_request.user.type == 'User' && !endsWith(github.actor, '[bot]'))) }}
-    steps:
-      - uses: actions/checkout@v4
-        if: github.event_name == 'push'
-      # The Linux gate above covers these clients. Only C and Python run on other hosts.
-      - uses: dorny/paths-filter@v3
-        id: paths
-        if: github.event_name != 'workflow_dispatch'
-        with:
-          predicate-quantifier: every
-          filters: |
-            platform:
-              - '**'
-              - '!crates/bindings/{csharp,go,kotlin,swift,typescript}/**'
-              - '!crates/c/{decoder,contract}/**'
-              - '!scripts/{check-native-sdks.sh,native-sdk-baseline.py,replay-native-client.sh,native-device-fixture.py}'
-
   native-platform:
-    needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.platform != 'false'
-    name: Native C and Python / ${{ matrix.runner }}
+    # Reusable workflows inherit the caller's event. PRs must never allocate native hosts.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'full' &&
+          contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) }}
+    name: Native C and installed Python / ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Forks use GitHub capacity. Manual fallback never masks a test failure.
+        # Full validation adds ARM Linux and both Macs; pinned releases use only Apple Silicon.
+        # Forks use GitHub capacity. A manual provider choice never masks a test failure.
         runner: >-
           ${{ fromJSON(format('[{0}"{1}"]',
             inputs.release_sha && ' ' || '"ubuntu-24.04-arm","macos-15-intel",',
-            (needs.changes.outputs.trusted != 'true' || inputs.apple_runner == 'github') && 'macos-15' ||
+            (github.event.repository.fork || inputs.apple_runner == 'github') && 'macos-15' ||
             inputs.apple_runner == 'namespace-6x14' && 'nscloud-macos-sequoia-arm64-6x14' ||
             inputs.apple_runner == 'namespace-12x28' && 'nscloud-macos-sequoia-arm64-12x28' ||
             inputs.apple_runner == 'blacksmith-12vcpu' && 'blacksmith-12vcpu-macos-15' ||
@@ -259,6 +230,12 @@ jobs:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
       CARGO_TARGET_DIR: target/native-sdk-platform/cargo
     steps:
+      - name: Validate pinned release input
+        if: inputs.release_sha
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          [[ $RELEASE_SHA =~ ^[0-9a-f]{40}$ ]]
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
@@ -294,7 +271,7 @@ jobs:
             target/native-sdk-platform/cargo
             .zig-cache
           key: platform-sdk-v3-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh') }}
-          restore-keys: ${{ github.ref != 'refs/heads/main' && format('platform-sdk-v3-{0}-{1}-rust1.96.0-zig0.17.1-release0-', matrix.runner, runner.arch) || '' }}
+          restore-keys: platform-sdk-v3-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-
       - name: Install packaging tools
         run: python3 -m pip install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
       - name: Build and run native consumers and installed wheel
@@ -303,10 +280,10 @@ jobs:
           mkdir -p target/native-sdk-platform/result
           bash scripts/check-native-platform.sh target/native-sdk-platform/result 2>&1 | tee target/native-sdk-platform/check.log
       - name: Remove workspace outputs from compiled cache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
         run: *prune-compiled-cache
       - name: Save verified compiled cache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *platform-cache-paths
@@ -328,9 +305,11 @@ jobs:
           echo 'Native C and installed Python local PTY checks only. See step results and runtime.json. No older OS, other language SDK, remote/device transport or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
 
   musl:
-    needs: changes
-    if: ${{ !inputs.release_sha && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.platform != 'false') }}
-    name: Native C and Python / Alpine x86_64 musl
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'full' &&
+          contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) &&
+          !inputs.release_sha }}
+    name: Native C and installed Python / Alpine x86_64 musl
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -346,7 +325,7 @@ jobs:
             target/native-sdk-musl/cache/zig
             target/native-sdk-musl/cargo
           key: musl-sdk-v3-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-musl.sh') }}
-          restore-keys: ${{ github.ref != 'refs/heads/main' && format('musl-sdk-v3-{0}-{1}-alpine3.23-rust1.96-zig0.17.1-release0-pic-', runner.os, runner.arch) || '' }}
+          restore-keys: musl-sdk-v3-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-
       # The pinned Zig and Ghostty archives. The check verifies both before use.
       - uses: actions/cache/restore@v4
         id: musl-downloads
@@ -359,18 +338,18 @@ jobs:
           mkdir -p target/native-sdk-musl
           TE_MUSL_CPUS=$(nproc) bash scripts/check-native-musl.sh 2>&1 | tee target/native-sdk-musl/check.log
       - name: Save verified tool downloads
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.musl-downloads.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.musl-downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: target/native-sdk-musl/cache/downloads
           key: ${{ steps.musl-downloads.outputs.cache-primary-key }}
       - name: Remove workspace outputs from compiled cache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.musl-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.musl-cache.outputs.cache-hit != 'true'
         env:
           CARGO_TARGET_DIR: target/native-sdk-musl/cargo
         run: *prune-compiled-cache
       - name: Save verified compiled cache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.musl-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.musl-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *musl-cache-paths

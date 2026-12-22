@@ -1,0 +1,138 @@
+"""Select Linux checks for a PR or push. Manual validation never reuses a PR."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+
+CONTRACTS = {"core", "remote", "bindings", "operations"}
+ROUTINE = CONTRACTS | {"source", "gpu", "clients", "browser"}
+
+
+def affected(paths):
+    """Use the union of both sides of every change, including moves and deletions."""
+    checks = set()
+    for path in paths:
+        if path.startswith(("docs/", "website/")) or path in (".gitignore", "README.md"):
+            continue
+        if path.startswith(("crates/", "src/", "resources/", "scripts/", "examples/", "tests/", "fuzz/", "LICENSE")):
+            checks.add("source")
+        if path.startswith(("src/graphics/", "crates/vendor/glyphon/", "examples/gpu_portability/")) or path == "src/graphics.rs":
+            checks.add("gpu")
+        elif path.startswith(("src/", "resources/")):
+            checks.update(CONTRACTS)
+            if not path.startswith(("src/automation/", "src/document/", "src/transport/pty/", "resources/")):
+                checks.add("gpu")
+        elif path.startswith("tests/"):
+            checks.add("core")
+        elif path.startswith("crates/operations/"):
+            checks.add("operations")
+        elif path.startswith("crates/remote/"):
+            checks.update(("remote", "bindings"))
+        elif path.startswith(("crates/c/", "crates/bindings/")):
+            checks.add("clients")
+            if path.startswith("crates/bindings/src/") or path == "crates/bindings/Cargo.toml":
+                checks.add("bindings")
+        elif path.startswith(("crates/wasm/", "scripts/package-browser", "scripts/browser_package")):
+            checks.add("browser")
+            if path == "scripts/browser_package.py":
+                checks.add("clients")  # Also used for native notices.
+        elif path.startswith(("scripts/native", "scripts/check-native-", "scripts/report-native-",
+                              "scripts/replay-native-", "scripts/build_lock", "LICENSE")):
+            checks.add("clients")
+        elif path in ("scripts/check-gpu-portability.sh", ".github/workflows/gpu-portability.yml"):
+            checks.update(("source", "gpu"))
+        elif path == ".github/workflows/behavior.yml":
+            checks.update(CONTRACTS)
+        elif path == ".github/workflows/native-sdk.yml":
+            checks.add("clients")
+        elif path == ".github/workflows/browser-artifacts.yml":
+            checks.add("browser")
+        elif not path.startswith(("examples/", "fuzz/", "crates/node/", "scripts/")) or path in (
+            "scripts/ci.py", "scripts/test-ci.py"
+        ):
+            # Shared manifests, VT, build configuration and unknown inputs: don't guess.
+            return ROUTINE
+    return checks
+
+
+def api(path):
+    result = subprocess.check_output(["gh", "api", path], timeout=10)
+    return json.loads(result)
+
+
+def verified_merge(repo, before, parents, tree):
+    """Accept only a successful same-repo PR run on this precise merge result."""
+    if len(parents) != 2 or parents[0] != before:
+        return None
+    head = parents[1]
+    try:
+        runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={head}&per_page=10")
+        for run in runs["workflow_runs"]:
+            if (run["event"] != "pull_request" or run["head_sha"] != head
+                    or not run["head_repository"] or run["head_repository"]["full_name"] != repo
+                    or run["path"] != ".github/workflows/ci.yml"):
+                continue
+            # Don't search past a newer failure or pending run for the same head.
+            if run["status"] != "completed" or run["conclusion"] != "success":
+                return None
+            match = re.fullmatch(r"PR #\d+ / ([0-9a-f]{40})", run["display_title"])
+            if not match:
+                return None
+            # Actions reports the PR branch head, not the synthetic commit it tested.
+            # Resolve that commit on GitHub; never download code or artifacts from a PR.
+            tested = api(f"repos/{repo}/git/commits/{match[1]}")
+            if tested["tree"]["sha"] == tree and [p["sha"] for p in tested["parents"]] == parents:
+                return run["html_url"]
+            return None
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Cannot establish PR coverage ({error}); running push checks.")
+    return None
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def plan(event, payload, repo):
+    if event == "workflow_dispatch":
+        return ROUTINE, "Full manual validation"
+    if event == "pull_request":
+        base = payload["pull_request"]["base"]["sha"]
+    elif event == "push":
+        base = payload["before"]
+        tree, *parents = git("show", "-s", "--format=%T %P", "HEAD").decode().split()
+        proof = verified_merge(repo, base, parents, tree)
+        if proof:
+            return set(), f"Identical merge tree and parents: [successful PR validation]({proof})"
+    else:
+        raise ValueError(f"Unexpected CI event: {event}")
+    try:
+        # The checkout has two generations. Multi-commit pushes can lack the old tip.
+        diff = git("diff", "--no-renames", "--name-only", "-z", base, "HEAD", "--")
+    except subprocess.CalledProcessError:
+        return ROUTINE, "Base unavailable: run all Linux checks"
+    paths = os.fsdecode(diff).split("\0")[:-1]
+    return affected(paths), f"{len(paths)} changed paths"
+
+
+def main():
+    env = os.environ
+    checks, reason = plan(env["GITHUB_EVENT_NAME"], json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text()),
+                          env["GITHUB_REPOSITORY"])
+    with open(env["GITHUB_OUTPUT"], "a") as output:
+        print("groups=" + ",".join(sorted(checks & CONTRACTS)), file=output)
+        for name in sorted(ROUTINE - CONTRACTS):
+            print(f"{name}={str(name in checks).lower()}", file=output)
+    with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+        print(reason, file=summary)
+        if checks:
+            print("\nSelected: " + ", ".join(sorted(checks)), file=summary)
+        else:
+            print("\nNo compilation needed.", file=summary)
+
+
+if __name__ == "__main__":
+    main()
