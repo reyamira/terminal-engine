@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if (($# != 2)); then
+  echo 'Usage: bash crates/bindings/typescript/package.sh SDK_PREFIX EMPTY_OUTPUT_DIRECTORY' >&2
+  exit 2
+fi
+source_dir=$(cd -P "$(dirname "$0")" && pwd)
+root=$(cd "$source_dir/../../.." && pwd)
+prefix=$1
+output=$2
+for path in "$prefix" "$output"; do
+  [[ $path == /* && -d $path ]] || { echo 'Arguments must be absolute existing directories.' >&2; exit 2; }
+done
+output=$(cd -P "$output" && pwd)
+case $output/ in "$root/"*) echo 'The output directory must be outside the checkout.' >&2; exit 2 ;; esac
+[[ -z $(ls -A "$output") ]] || { echo 'The output directory must be empty.' >&2; exit 2; }
+python=${PYTHON:-python3}
+package_tool=$root/scripts/native_package.py
+version=$("$python" "$package_tool" version "$prefix")
+package=$output/package
+mkdir -p "$package/src" "$package/native"
+cp "$source_dir/package.json" "$source_dir/tsconfig.json" "$source_dir/generate.mjs" "$source_dir/build-native.mjs" "$package/"
+cp "$source_dir/src/runtime.ts" "$package/src/"
+cp "$source_dir/native/bridge.cc" "$package/native/"
+cp "$prefix/LICENSE-MIT" "$prefix/LICENSE-APACHE" "$prefix/BUILD.json" "$package/"
+node - "$version" "$package/package.json" <<'JS'
+const fs = require('node:fs');
+const [, , version, path] = process.argv;
+const pkg = JSON.parse(fs.readFileSync(path, 'utf8'));
+pkg.version = version;
+fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + '\n');
+JS
+node "$package/generate.mjs" "$prefix/schema.json" "$package/src"
+(
+  cd "$package"
+  npm install --ignore-scripts --no-audit --no-fund --prefer-offline >&2
+  TERMINAL_ENGINE_SDK_PREFIX=$prefix npm run build >&2
+  npm pack --ignore-scripts --pack-destination "$output" >&2
+)
+shopt -s nullglob
+archives=("$output/"*.tgz)
+if ((${#archives[@]} != 1)); then
+  echo 'Expected exactly one npm package archive.' >&2
+  exit 1
+fi
+"$python" "$package_tool" checksum "${archives[0]}"
+printf '%s\n' "${archives[0]}"

@@ -1,4 +1,8 @@
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import uniffi.terminal_engine_bindings.*
 
 private fun quote(value: String): String = buildString {
@@ -45,6 +49,14 @@ fun main() {
         } catch (_: BindingException.InvalidCondition) {
             errors.add("invalid_condition")
         }
+        val callbackEvents = ConcurrentLinkedQueue<Pair<ULong, Event>>()
+        val callbackDrained = CountDownLatch(1)
+        val listener = object : EventListener {
+            override fun onEvent(sequence: ULong, event: Event) {
+                callbackEvents.add(sequence to event)
+                if (event is Event.Drained) callbackDrained.countDown()
+            }
+        }
         val session = Session.spawnWithOptions(
             SpawnOptions(
                 program = "/bin/sh", arguments = listOf("-c", settings.getValue("script")),
@@ -52,7 +64,7 @@ fun main() {
                 environment = mapOf("BINDING_TITLE" to settings.getValue("title"),
                     "BINDING_LITERAL" to settings.getValue("literal"), "BINDING_EXIT_CODE" to code.toString()),
                 inheritEnvironment = false,
-            ), null,
+            ), listener,
         )
         try {
             val ready = session.waitText("ready", 3000u).use { it.result() }
@@ -105,6 +117,15 @@ fun main() {
                     check(final.text.contains("received:$received"))
                     check(!final.alive && final.outputDrained && final.exitCode == code)
                     check(final.columns == resizedColumns && final.rows == resizedRows)
+                    check(callbackDrained.await(3, TimeUnit.SECONDS)) { "callback stream did not drain" }
+                    val callbacks = callbackEvents.toList()
+                    check(callbacks.zipWithNext().all { (before, after) -> before.first < after.first })
+                    check(callbacks.any { (_, event) -> event is Event.Exit && event.code == code })
+                    val callbackOutput = ByteArrayOutputStream()
+                    for ((_, event) in callbacks) {
+                        if (event is Event.Output) callbackOutput.write(event.bytes)
+                    }
+                    check(callbackOutput.toString("UTF-8").contains("received:$received"))
                     val delivery = session.inputDelivery(receipt)
                     check(delivery.acceptedBytes == textBytes && delivery.deliveredBytes == textBytes)
                     check(delivery.state == InputDeliveryState.DELIVERED)

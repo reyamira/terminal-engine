@@ -20,7 +20,7 @@ def parse_version(value):
 # Independently locked consumers of workspace crates, not frozen release fixtures.
 CONSUMERS = (
     "scripts/iroh-lab", "scripts/patchbay", "crates/wasm", "crates/wasm/host",
-    "crates/bindings/examples/interop", "crates/node", "fuzz", "examples/gpu-terminal",
+    "crates/c", "crates/node", "fuzz", "examples/gpu-terminal",
 )
 
 
@@ -44,7 +44,7 @@ def prepare(version):
     node = ROOT / "crates/node"
     browser = ROOT / "crates/wasm"
     edits = {}
-    for path in (*manifests, node / "Cargo.toml", browser / "Cargo.toml",
+    for path in (*manifests, ROOT / "crates/c/Cargo.toml", node / "Cargo.toml", browser / "Cargo.toml",
                  browser / "host/Cargo.toml"):
         data = tomlkit.parse(path.read_text())
         data["package"]["version"] = version

@@ -1,9 +1,90 @@
 import Foundation
 import TerminalEngine
 
+private final class CallbackEvidence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sequence: UInt64?
+    private var event: Event?
+
+    func record(sequence: UInt64, event: Event) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let previous = self.sequence {
+            precondition(sequence > previous, "callback sequence did not advance")
+        }
+        self.sequence = sequence
+        self.event = event
+    }
+
+    var received: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return event != nil
+    }
+}
+
+private final class ProofListener: EventListener, @unchecked Sendable {
+    let evidence: CallbackEvidence
+    init(_ evidence: CallbackEvidence) { self.evidence = evidence }
+    func onEvent(sequence: UInt64, event: Event) {
+        evidence.record(sequence: sequence, event: event)
+    }
+}
+
+private func callbackOwnershipProof() throws {
+    let evidence = CallbackEvidence()
+    var listener: ProofListener? = ProofListener(evidence)
+    weak var retained = listener
+    var session: Session? = try Session.spawnWithOptions(options: SpawnOptions(
+        program: "/bin/sh", arguments: ["-c", "IFS= read -r line; printf 'callback:%s' \"$line\""],
+        columns: 80, rows: 24, workingDirectory: "/tmp", environment: [:],
+        inheritEnvironment: false
+    ), listener: listener)
+    listener = nil
+    precondition(retained != nil, "native owner did not retain the listener")
+    _ = try session!.send(bytes: Data("proof\n".utf8), guard: nil)
+    let final = try session!.waitExit(timeoutMs: 3000).result()
+    precondition(final.text.contains("callback:proof"))
+    try session!.shutdown()
+    session = nil
+    precondition(evidence.received, "native listener received no events")
+    precondition(retained == nil, "native listener leaked after shutdown")
+
+    var failedListener: ProofListener? = ProofListener(CallbackEvidence())
+    weak var failedRetained = failedListener
+    do {
+        let unexpected = try Session.spawnWithOptions(options: SpawnOptions(
+            program: "/terminal-engine-missing-program", arguments: [],
+            columns: 80, rows: 24, workingDirectory: "/tmp", environment: [:],
+            inheritEnvironment: false
+        ), listener: failedListener)
+        try? unexpected.shutdown()
+        preconditionFailure("invalid executable was accepted")
+    } catch BindingError.Engine {}
+    failedListener = nil
+    precondition(failedRetained == nil, "native listener leaked after spawn failure")
+}
+
 @main
 struct BindingProof {
     static func main() throws {
+        if CommandLine.arguments.contains("--expect-schema-error") {
+            do {
+                try validateNativeSDK()
+            } catch let error as TerminalEngineRuntimeError {
+                print("Swift schema rejected: \(error.detail)")
+                return
+            }
+            throw NSError(domain: "SwiftSchemaProof", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Swift accepted an incompatible native SDK"
+            ])
+        }
+        try validateNativeSDK()
+        if CommandLine.arguments.contains("--schema-only") {
+            print("Swift schema accepted")
+            return
+        }
+        try callbackOwnershipProof()
         let fixture = ProcessInfo.processInfo.environment["TERMINAL_ENGINE_CONFORMANCE_FIXTURE"]
             ?? "crates/bindings/conformance/local-pty.tsv"
         var settings = [String: String]()

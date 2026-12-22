@@ -60,7 +60,9 @@ object RemoteProof {
                                 }
                                 var update = subscription.next(3000u)
                                 while (!client.semanticSnapshot().snapshot!!.commands.any { it.completionObserved }) {
-                                    update = subscription.next(3000u)
+                                    val remaining = deadline - System.nanoTime()
+                                    check(remaining > 0) { "missing remote semantic completion" }
+                                    update = subscription.next(maxOf(1L, remaining / 1_000_000L).toUInt())
                                 }
                                 check(update.cursor.revision > initial.cursor.revision)
                                 check(!update.timeline.gap)

@@ -1,0 +1,25 @@
+[package]
+name = "terminal-engine-c"
+version = "1.5.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Terminal Engine native SDK for local, remote and device sessions"
+
+# Lock the SDK independently, like the Node and WebAssembly packages.
+[workspace]
+
+[lib]
+name = "terminal_engine_interop"
+path = "ffi.rs"
+# The SDK linker exports only the public C contract, not dependency symbols.
+crate-type = ["staticlib"]
+
+[features]
+remote = ["terminal-engine-bindings/remote"]
+device = ["remote", "terminal-engine-bindings/device"]
+directory = ["device", "terminal-engine-bindings/directory"]
+
+[dependencies]
+serde_json = "1.0"
+terminal-engine-bindings = { path = "../bindings", version = "=1.5.0" }

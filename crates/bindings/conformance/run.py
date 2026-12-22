@@ -3,7 +3,7 @@
 
 Example (reuse a release library and the repository-local Kotlin toolchain):
   python3 crates/bindings/conformance/run.py --languages python swift kotlin \
-      --library target/graphics/release/libterminal_engine_bindings.so
+      --library target/bindings/python/libterminal_engine_bindings.so
 
 Add node to --languages after building crates/node. No packages are downloaded.
 """
@@ -58,7 +58,7 @@ def main():
     parser.add_argument("--languages", nargs="+", choices=("python", "swift", "kotlin", "node"),
                         default=["python", "swift", "kotlin"])
     parser.add_argument("--fixture", type=Path, default=Path(__file__).with_name("local-pty.tsv"))
-    parser.add_argument("--library", type=Path, help="reuse an existing release UniFFI library")
+    parser.add_argument("--library", type=Path, help="reuse an existing native SDK library")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "target/conformance")
     parser.add_argument("--node-command", default="node crates/node/tests/conformance.cjs",
                         help="command for the already-built Node adapter; no shell evaluation")
@@ -69,9 +69,14 @@ def main():
     expected = fixture_expectations(fixture)
     environment = os.environ.copy()
     environment["TERMINAL_ENGINE_CONFORMANCE_FIXTURE"] = str(fixture)
+    environment.setdefault("PYTHON", sys.executable)
     environment.setdefault("CARGO_TARGET_DIR", str(ROOT / "target/graphics"))
-    environment.setdefault("GHOSTTY_SOURCE_ARCHIVE", str(ROOT / "target/sources/ghostty.tar.gz"))
-    environment.setdefault("GHOSTTY_ZIG_SYSTEM_DIR", str(ROOT / "target/sources/deps"))
+    archive = ROOT / "target/sources/ghostty.tar.gz"
+    dependencies = ROOT / "target/sources/deps"
+    if archive.is_file() and not environment.get("GHOSTTY_SOURCE_DIR"):
+        environment.setdefault("GHOSTTY_SOURCE_ARCHIVE", str(archive))
+    if dependencies.is_dir():
+        environment.setdefault("GHOSTTY_ZIG_SYSTEM_DIR", str(dependencies))
     # Use local toolchains only when callers have not selected their own tools.
     toolchain = ROOT / "target/native-language-toolchain"
     if "kotlin" in args.languages and toolchain.is_dir():
@@ -91,7 +96,7 @@ def main():
         generated = Path(execute(command + native, environment, args.timeout).strip())
         if library is None:
             extension = "dylib" if sys.platform == "darwin" else "so"
-            library = Path(environment["CARGO_TARGET_DIR"]) / f"release/libterminal_engine_bindings.{extension}"
+            library = generated / native[0] / f"libterminal_engine_bindings.{extension}"
     results = {}
     for language in args.languages:
         if language == "python":
@@ -99,7 +104,7 @@ def main():
             client_environment["PYTHONPATH"] = os.pathsep.join(filter(None, [
                 str(generated / "python"), environment.get("PYTHONPATH", ""),
             ]))
-            output = execute([sys.executable, BINDINGS / "python/conformance.py"],
+            output = execute([environment["PYTHON"], BINDINGS / "python/conformance.py"],
                              client_environment, args.timeout)
         elif language == "node":
             output = execute(shlex.split(args.node_command), environment, args.timeout)

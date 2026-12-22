@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "files": [
+    {
+      "file": "GENAWAITER-MIT",
+      "source": "https://crates.io/crates/genawaiter/0.99.1"
+    },
+    {
+      "file": "HIGHWAY-BSD3",
+      "source": "https://raw.githubusercontent.com/google/highway/66486a10623fa0d72fe91260f96c892e41aceb06/LICENSE-BSD3"
+    },
+    {
+      "file": "ZIG-MIT",
+      "source": "https://codeberg.org/ziglang/zig/raw/tag/0.17.1/LICENSE"
+    }
+  ]
+}

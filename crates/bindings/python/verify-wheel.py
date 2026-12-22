@@ -50,9 +50,7 @@ dist = distribution('terminal-engine-bindings')
 files = {str(file) for file in dist.files}
 for suffix in ('LICENSE-MIT', 'LICENSE-APACHE', 'notices/native/NOTICE',
                'notices/resources/GHOSTTY-MIT.txt', 'notices/REDISTRIBUTION.txt',
-               'notices/license-inventory.json', 'notices/uniffi/MPL-2.0',
-               'notices/uniffi/NOTICE', 'notices/uniffi/upstream.crate',
-               'notices/uniffi/uniffi-bulk.patch'):
+               'notices/license-inventory.json'):
     assert any(file.endswith('.dist-info/licenses/' + suffix) for file in files), suffix
 print(json.dumps({'installed_package': str(root), **info}))
 
@@ -144,11 +142,17 @@ def main():
             parser.error("Native library does not match its build input digest")
         for suffix in ("LICENSE-MIT", "LICENSE-APACHE", "notices/native/NOTICE",
                        "notices/resources/GHOSTTY-MIT.txt", "notices/REDISTRIBUTION.txt",
-                       "notices/license-inventory.json", "notices/uniffi/MPL-2.0",
-                       "notices/uniffi/NOTICE", "notices/uniffi/upstream.crate",
-                       "notices/uniffi/uniffi-bulk.patch"):
+                       "notices/license-inventory.json"):
             if dist_info + "/licenses/" + suffix not in names:
                 parser.error("Missing redistribution notice: " + suffix)
+        inventory = json.loads(archive.read(dist_info + "/licenses/notices/license-inventory.json"))
+        if inventory["version"] != info["engine_version"] or inventory["features"] != info["features"]:
+            parser.error("License inventory does not describe this native library")
+        listed = inventory["rust"] + [notice for row in inventory["cargo"] + inventory["native"]
+                                      for notice in row["notices"]]
+        missing = [notice for notice in listed if dist_info + "/licenses/notices/" + notice not in names]
+        if missing:
+            parser.error(f"Missing component notices: {missing}")
         record_path = dist_info + "/RECORD"
         recorded = set()
         for name, digest, size in csv.reader(io.StringIO(archive.read(record_path).decode())):

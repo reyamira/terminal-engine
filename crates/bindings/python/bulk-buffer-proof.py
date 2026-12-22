@@ -1,11 +1,9 @@
-"""Check real UniFFI byte-buffer ownership and optionally measure lowering cost."""
+"""Check C SDK byte-buffer ownership and optionally measure encoding cost."""
 
 import argparse
 from array import array
-import ctypes
 import json
 import statistics
-import struct
 import time
 
 import terminal_engine_bindings as te
@@ -22,7 +20,11 @@ class ShortBytes(bytes):
 
 
 def proof():
-    converter = te._UniffiFfiConverterBytes
+    def encode(value):
+        writer = te._Writer()
+        writer.write("Vec<u8>", value)
+        return writer.data
+
     payload = bytes(range(256)) + b"\x00\xff\x00"
     typed = array("I", [0, 0x01020304, 0xFFFFFFFF])
     cases = [
@@ -41,66 +43,54 @@ def proof():
     ]
     for value in cases:
         expected = memoryview(value).tobytes()
-        converter.check_lower(value)
-        lowered = converter.lower(value)
-        assert lowered.len == len(expected) + 4
-        assert ctypes.string_at(lowered.data, lowered.len) == (
-            len(expected).to_bytes(4, "big") + expected
-        )
-        # lift consumes and frees the native buffer. The result must own its bytes.
-        lifted = converter.lift(lowered)
-        assert lifted == expected
-        assert isinstance(lifted, bytes)
-        builder = te._UniffiRustBufferBuilder()
-        try:
-            builder.write(value)
-            buffer = builder.finalize()
-            try:
-                assert buffer.len == len(expected)
-                assert ctypes.string_at(buffer.data, buffer.len) == expected
-            finally:
-                buffer.free()
-        finally:
-            builder.discard()
+        lowered = encode(value)
+        assert lowered == len(expected).to_bytes(4, "little") + expected
+        lifted = te._Reader(memoryview(lowered)).decode("Vec<u8>")
+        lowered[:] = b"x" * len(lowered)
+        assert isinstance(lifted, bytes) and lifted == expected
     mutable = bytearray(payload)
-    lowered = converter.lower(mutable)
+    lowered = encode(mutable)
     mutable[:] = b"x" * len(mutable)
-    assert converter.lift(lowered) == payload
+    assert te._Reader(memoryview(lowered)).decode("Vec<u8>") == payload
     for invalid in (None, "text", [1, 2, 3]):
         try:
-            converter.check_lower(invalid)
+            encode(invalid)
         except TypeError:
             pass
         else:
             raise AssertionError("non-buffer accepted")
-    # Failed scalar packing must not consume builder storage. A later write must
-    # still produce an intact buffer, including when reserve grows the allocation.
-    builder = te._UniffiRustBufferBuilder()
+    # A failed scalar write must leave previous fields and the next blob intact.
+    writer = te._Writer()
+    writer.write("u8", 42)
     try:
-        try:
-            builder.write_i8(128)
-        except (OverflowError, struct.error):
-            pass
-        else:
-            raise AssertionError("out-of-range integer accepted")
-        builder.write(b"prefix")
-        builder.write(payload)
-        buffer = builder.finalize()
-        try:
-            assert ctypes.string_at(buffer.data, buffer.len) == b"prefix" + payload
-        finally:
-            buffer.free()
-    finally:
-        builder.discard()
-    # All public input methods use this converter. Check a typed non-contiguous
-    # buffer through send(), not only through the serialization helper.
-    session = te.Session.spawn("/bin/cat", [], 80, 24, None)
+        writer.write("i8", 128)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("out-of-range integer accepted")
+    writer.write("Vec<u8>", payload)
+    assert writer.data == b"*" + len(payload).to_bytes(4, "little") + payload
+
+    # Exercise the real C input and borrowed event buffers. Keep the bytes until
+    # after shutdown, when the native event storage is no longer accessible.
+    output = []
+
+    class Listener(te.EventListener):
+        def on_event(self, sequence, event):
+            if isinstance(event, te.Event.OUTPUT):
+                output.append(event.bytes)
+
+    session = te.Session.spawn("/bin/cat", [], 80, 24, Listener())
     try:
         source = memoryview(array("H", [0x4141, 0x4242, 0x4343]))[::2]
         receipt = session.send(source, None)
         assert receipt.end() - receipt.start() == source.nbytes
+        session.send(b"\r", None)
+        session.wait_text("AACC", 3000).result()
     finally:
         session.shutdown()
+    assert output and all(isinstance(chunk, bytes) for chunk in output)
+    assert b"AACC" in b"".join(output)
     print(json.dumps({"bulk_buffer_cases": len(cases), "public_typed_send": True}))
 
 
@@ -112,8 +102,7 @@ def benchmark():
         for _ in range(3):
             started = time.perf_counter_ns()
             for _ in range(iterations):
-                lowered = te._UniffiFfiConverterBytes.lower(payload)
-                lowered.free()
+                te._Writer().write("Vec<u8>", payload)
             samples.append((time.perf_counter_ns() - started) / iterations)
         results.append(
             {

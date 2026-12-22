@@ -6,7 +6,8 @@ usage() {
 Usage: package-native.sh swift|kotlin [GENERATOR_OPTIONS...]
 Generate a host-native Swift package or a Kotlin/JVM jar with its native library.
 Options pass unchanged to generate-bindings.sh. No dependencies are downloaded.
-Swift requires swift and Python 3.10+; Kotlin requires kotlinc, Python 3.10+, and JNA_JAR.
+Swift requires swift and Python 3.11+; Kotlin requires kotlinc, Python 3.11+, and JNA_JAR.
+Swift packaging also requires readelf on Linux or otool on macOS.
 Swift consumers add the emitted path as a local package dependency and use
 .product(name: "TerminalEngine", package: "swift-package"). Import TerminalEngine.
 Kotlin consumers add terminal-engine.jar and JNA to their classpath, plus the
@@ -14,8 +15,9 @@ Kotlin standard library. JNA loads the embedded host-native library automaticall
 The source jar contains the generated Kotlin API. No publishing occurs.
 Packages target only this host OS and architecture, not iOS, Android, or universal macOS.
 Keep the Swift package's lib directory with its sources when moving the package.
-Packages include project, native and resource notices plus the Cargo license inventory.
-Review notices/REDISTRIBUTION.txt before redistribution; this is not license approval.
+Packages include BUILD.json and the notices for the linked components.
+Each archive has a .sha256 file. Read notices/REDISTRIBUTION.txt before redistribution.
+With --library, only a library inside an extracted native SDK keeps its source record.
 Kotlin targets JVM 1.8 bytecode. JNA and Kotlin runtime requirements still apply.
 SOURCE_DATE_EPOCH defaults to the ZIP epoch. Archives sort entries and normalize modes.
 Reproduction requires identical generated bindings, native library and toolchains.
@@ -41,6 +43,14 @@ case "$language" in
         [[ "$JNA_JAR" == /* ]] || export JNA_JAR="$PWD/$JNA_JAR"
         ;;
 esac
+package_options=()
+arguments=("$@")
+for ((i = 0; i + 1 < $#; i++)); do
+    case ${arguments[i]} in
+        --library) package_options+=(--from "${arguments[i + 1]}") ;;
+        --profile) package_options+=(--profile "${arguments[i + 1]}") ;;
+    esac
+done
 generated="$("$binding_root/generate-bindings.sh" "$language" "$@")"
 source="$generated/$language"
 case "$(uname -s)" in
@@ -54,11 +64,13 @@ case "$(uname -m)" in
     *) echo 'Only x86_64 and aarch64 host architectures are supported.' >&2; exit 2 ;;
 esac
 package="$generated/$language-package"
-"${PYTHON:-python3}" "$binding_root/python/prepare-package.py" --native "$language" "$source" "$package" >&2
+# Keep only Swift's build cache from an earlier package in this directory.
+if [[ -d $package ]]; then find "$package" -mindepth 1 -maxdepth 1 ! -name .build -exec rm -rf {} +; fi
+scripts=$(cd "$binding_root/../../scripts" && pwd)
+"${PYTHON:-python3}" "$scripts/native_package.py" prepare "$source/$library" "$package" \
+    ${package_options[@]+"${package_options[@]}"} >&2
 case "$language" in
     swift)
-        package="$generated/swift-package"
-        rm -rf "$package/lib"
         mkdir -p "$package/Sources/TerminalEngine" "$package/Sources/terminal_engine_bindingsFFI" "$package/lib"
         cp "$source/terminal_engine_bindings.swift" "$package/Sources/TerminalEngine/"
         swift_os=Linux
@@ -70,7 +82,27 @@ case "$language" in
 SWIFT
         cp "$source/terminal_engine_bindingsFFI.h" "$package/Sources/terminal_engine_bindingsFFI/"
         cp "$source/terminal_engine_bindingsFFI.modulemap" "$package/Sources/terminal_engine_bindingsFFI/module.modulemap"
-        cp -L "$source/$library" "$package/lib/$library"
+        link_name=terminal_engine_bindings
+        if [[ "$os" == linux ]]; then
+            require readelf
+            library_file="$(readelf -d "$source/$library" | "${PYTHON:-python3}" -c '
+import re, sys
+match = re.search(r"\(SONAME\).*\[([^]]+)\]", sys.stdin.read())
+print(match[1] if match else sys.argv[1])
+' "$library")"
+            [[ "$library_file" != */* ]] || { echo 'Swift packages require a basename ELF soname.' >&2; exit 2; }
+            link_name=:$library_file
+        else
+            require otool
+            install_name="$(otool -D "$source/$library" | sed -n '2s/^[[:space:]]*//p')"
+            library_file=${install_name#@rpath/}
+            [[ "$install_name" == @rpath/lib*.dylib && "$library_file" != */* ]] || {
+                echo 'Swift packages require an @rpath basename Mach-O install name.' >&2; exit 2;
+            }
+            link_name=${library_file#lib}
+            link_name=${link_name%.dylib}
+        fi
+        cp -L "$source/$library" "$package/lib/$library_file"
         swift_platforms=''
         if [[ "$os" == darwin ]]; then
             minimum_macos="$("${PYTHON:-python3}" -c 'import platform; print(".".join(platform.mac_ver()[0].split(".")[:2]))')"
@@ -88,7 +120,7 @@ let package = Package(
     targets: [
         .systemLibrary(name: "terminal_engine_bindingsFFI"),
         .target(name: "TerminalEngine", dependencies: ["terminal_engine_bindingsFFI"], linkerSettings: [
-            .linkedLibrary("terminal_engine_bindings"),
+            .linkedLibrary("$link_name"),
             .unsafeFlags(["-L", nativeLibrary, "-Xlinker", "-rpath", "-Xlinker", nativeLibrary]),
         ]),
     ]
@@ -97,58 +129,53 @@ SWIFT
         swift build --package-path "$package" --configuration release >&2
         ;;
     kotlin)
-        package="$generated/kotlin-package"
-        rm -rf "$package/resources"
-        mkdir -p "$package/resources/$os-$arch"
-        cp "$package/native-target.json" "$package/resources/"
-        mkdir -p "$package/resources/META-INF/terminal-engine"
-        cp "$package"/LICENSE-* "$package/resources/META-INF/terminal-engine/"
-        rm -rf "$package/resources/META-INF/terminal-engine/notices"
-        cp -R "$package/notices" "$package/resources/META-INF/terminal-engine/"
+        mkdir -p "$package/resources/$os-$arch" "$package/resources/META-INF/terminal-engine"
+        cp -R "$package"/LICENSE-* "$package/BUILD.json" "$package/notices" \
+            "$package/resources/META-INF/terminal-engine/"
         cp -L "$source/$library" "$package/resources/$os-$arch/$library"
         classes="$(mktemp -d "$generated/.kotlin-classes.XXXXXXXX")"
         trap 'rm -rf "$classes"' EXIT
-        kotlinc -jvm-target 1.8 -classpath "$JNA_JAR" "$source/uniffi/terminal_engine_bindings/terminal_engine_bindings.kt" -d "$classes" >&2
+        kotlinc -jvm-target 1.8 -classpath "$JNA_JAR" "$source/terminal_engine_bindings.kt" -d "$classes" >&2
         ;;
 esac
-"${PYTHON:-python3}" - "$package" "$language" "$source" "${classes:-}" <<'PYTHON'
+"${PYTHON:-python3}" - "$scripts" "$package" "$language" "$source" "${classes:-}" <<'PYTHON'
 import gzip
+import json
 import os
 from pathlib import Path
 import sys
 import tarfile
-import time
-import zipfile
 
-package, language, source, classes = sys.argv[1:]
+scripts, package, language, source, classes = sys.argv[1:]
+sys.dont_write_bytecode = True
+sys.path.insert(0, scripts)
+from native_package import write_checksum, write_zip
+
 package, source = Path(package), Path(source)
-epoch = int(os.environ["SOURCE_DATE_EPOCH"])
-if not 315532800 <= epoch <= 4354819198:
-    raise SystemExit("SOURCE_DATE_EPOCH must fit ZIP timestamps (1980 through 2107)")
-timestamp = time.gmtime(epoch)[:6]
 
 def jar(path, roots):
-    entries = {"META-INF/MANIFEST.MF": b"Manifest-Version: 1.0\r\n\r\n"}
+    version = json.loads((package / "BUILD.json").read_text())["version"]
+    entries = {"META-INF/MANIFEST.MF": (
+        "Manifest-Version: 1.0\r\nImplementation-Title: terminal-engine\r\n"
+        f"Implementation-Version: {version}\r\n\r\n").encode()}
     for root, prefix in roots:
-        for file in sorted(root.rglob("*")):
+        if root.is_file():
+            entries[prefix] = root.read_bytes()
+            continue
+        for file in root.rglob("*"):
             if file.is_file():
-                entries[prefix + file.relative_to(root).as_posix()] = file
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for name, file in sorted(entries.items()):
-            entry = zipfile.ZipInfo(name, timestamp)
-            entry.create_system = 3
-            entry.external_attr = 0o100644 << 16
-            entry.compress_type = zipfile.ZIP_DEFLATED
-            data = file if isinstance(file, bytes) else file.read_bytes()
-            archive.writestr(entry, data, compresslevel=9)
+                entries[prefix + file.relative_to(root).as_posix()] = file.read_bytes()
+    write_zip(path, entries)
+    write_checksum(path)
 
 if language == "kotlin":
     jar(package / "terminal-engine.jar", [(Path(classes), ""), (package / "resources", "")])
     jar(package / "terminal-engine-sources.jar", [
-        (source / "uniffi", "uniffi/"),
+        (source / "terminal_engine_bindings.kt", "terminal_engine_bindings.kt"),
         (package / "resources/META-INF/terminal-engine", "META-INF/terminal-engine/"),
     ])
 else:
+    epoch = int(os.environ["SOURCE_DATE_EPOCH"])
     # Source-only bundle: never preserve absolute loader paths or build caches.
     archive_path = package.parent / "swift-package.tar.gz"
     with archive_path.open("wb") as output:
@@ -164,5 +191,6 @@ else:
                     info.mtime = epoch
                     with file.open("rb") as content:
                         archive.addfile(info, content)
+    write_checksum(archive_path)
 PYTHON
 printf '%s\n' "$package"

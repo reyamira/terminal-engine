@@ -8,13 +8,9 @@ import struct
 import sys
 
 
-def _manifest():
-    root = Path(__file__).resolve().parent
-    return root, json.loads((root / "_build.json").read_text())
-
-
 def validate_library():
-    root, info = _manifest()
+    root = Path(__file__).resolve().parent
+    info = json.loads((root / "_build.json").read_text())
     target = info["target"]
     architecture = platform.machine().lower()
     architecture = {"amd64": "x86_64", "arm64": "aarch64"}.get(architecture, architecture)
@@ -34,10 +30,10 @@ def validate_library():
         raise ImportError("Terminal Engine native library is missing; reinstall the complete wheel") from error
     if digest != target["library_sha256"]:
         raise ImportError("Terminal Engine native library does not match this wheel; reinstall the complete wheel")
+    return info
 
 
-def validate_api(native_json):
-    _, info = _manifest()
+def validate_api(info, native_json):
     native = json.loads(native_json)
     if (native["engine_version"] != info["engine_version"]
             or native["features"] != info["features"]):

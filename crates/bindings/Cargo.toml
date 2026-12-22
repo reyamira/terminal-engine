@@ -7,7 +7,7 @@ description = "Shared Rust API for terminal-engine native SDKs"
 license = "MIT OR Apache-2.0"
 rust-version = "1.96"
 repository = "https://github.com/reyamira/terminal-engine"
-include = ["Cargo.toml", "src/**", "examples/**", "python/**", "swift/**", "kotlin/**", "typescript/**", "go/**", "csharp/**", "*.sh", "LICENSE-*"]
+include = ["Cargo.toml", "src/**", "examples/**", "python/**", "swift/**", "kotlin/**", "typescript/**", "go/**", "csharp/**", "licenses/**", "*.sh", "LICENSE-*"]
 
 [features]
 remote = ["dep:terminal-engine-remote", "dep:tokio"]
