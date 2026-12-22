@@ -130,9 +130,16 @@ def save(sdk, checks, output, languages):
             client = checks / language / "client"
             require_client(client)
             inspect(client, checks)
-            shutil.copytree(client, tree / "clients" / language, symlinks=True)
-            # The last check left its own library here. Replay installs another.
-            (tree / "clients" / language / SLOT).unlink()
+            # Replay replaces this library; do not copy it into every staged client.
+            library = client / SLOT
+            if not library.is_file() and not library.is_symlink():
+                raise SystemExit(f"Missing SDK client library: {library}")
+            shutil.copytree(
+                client, tree / "clients" / language, symlinks=True,
+                ignore=lambda directory, _names: (
+                    (SLOT.name,) if Path(directory) == library.parent else ()
+                ),
+            )
         (tree / "baseline.json").write_text(json.dumps({
             "format": FORMAT, "host": host(), "glibc": glibc(),
             "version": version, "languages": sorted(languages),
@@ -140,7 +147,7 @@ def save(sdk, checks, output, languages):
         (tree / "SHA256SUMS").write_text(checksums(tree))
         archive = stage / output.name
         with archive.open("wb") as raw:
-            with gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=raw, mtime=0) as packed:
+            with gzip.GzipFile(filename="", mode="wb", compresslevel=1, fileobj=raw, mtime=0) as packed:
                 with tarfile.open(fileobj=packed, mode="w|", format=tarfile.PAX_FORMAT) as tar:
                     for path in [tree, *sorted(tree.rglob("*"))]:
                         tar.add(path, path.relative_to(stage), recursive=False, filter=normalize)

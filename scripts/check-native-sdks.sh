@@ -38,7 +38,7 @@ export PYTHON=${PYTHON:-python3}
 PYTHON=$(command -v "$PYTHON")
 [[ $PYTHON == /* ]] || PYTHON=$root/$PYTHON
 "$PYTHON" -c 'import build, packaging, setuptools, tomllib, wheel'
-tools_required=(cc cargo go swift java kotlinc node npm tsc dotnet vim ldd)
+tools_required=(cc cargo go swift java kotlinc node npm dotnet vim ldd)
 if [[ -z ${TE_CI_VT:-} ]]; then tools_required+=(zig); fi
 for tool in "${tools_required[@]}"; do
     command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }

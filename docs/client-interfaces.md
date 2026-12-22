@@ -434,7 +434,8 @@ The engine package version and C ABI version are independent.
 Run `bash scripts/check-native-sdks.sh` on x86-64 Linux with glibc.
 Use the [offline native inputs](distribution.md#source-bundles-and-offline-consumers) and the [Python wheel tools](python.md#install-an-independent-package).
 Set `PYTHON` to that environment's interpreter if it is not under `target/python-tools`.
-Install a C compiler, `pkg-config`, GNU binutils and coreutils, Vim, Swift, Kotlin/JVM, a JDK, Node.js, npm, TypeScript, Go and the .NET 10 SDK.
+Install a C compiler, `pkg-config`, GNU binutils and coreutils, Vim, Swift, Kotlin/JVM, a JDK, Node.js, npm, Go and the .NET 10 SDK.
+The TypeScript package installs its pinned compiler locally.
 Set `JNA_JAR` to the JNA runtime jar.
 
 The check installs clients outside the checkout and exercises local PTYs, private remote hosts and approved device applications.

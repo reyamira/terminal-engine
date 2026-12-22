@@ -23,7 +23,13 @@ if [[ ${TE_SDK_COMPAT_BUILD:-0} == 1 ]]; then
 fi
 rustflags=()
 case $(uname -s) in
-    Linux) kind=staticlib; suffix=.a ;;
+    Linux)
+        kind=staticlib; suffix=.a
+        # Routine CI can opt in; published artifacts keep the default linker.
+        if [[ ${TE_CI_LLD:-0} == 1 ]] && command -v ld.lld >/dev/null 2>&1; then
+            link_flags+=('-fuse-ld=lld')
+        fi
+        ;;
     Darwin)
         kind=cdylib; suffix=.dylib
         rustflags=(-- -C "link-arg=-Wl,-install_name,@rpath/$(basename "$destination")")
