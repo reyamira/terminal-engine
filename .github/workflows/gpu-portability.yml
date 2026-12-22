@@ -52,12 +52,12 @@ jobs:
       pull-requests: read
     outputs:
       gpu: ${{ steps.paths.outputs.gpu }}
-      # Fork repositories and untrusted PR authors never use paid runners.
+      # A same-repository branch requires write access. Private members can appear as CONTRIBUTOR.
       metal_runner: >-
         ${{ !github.event.repository.fork &&
             (github.event_name != 'pull_request' ||
              (github.event.pull_request.head.repo.full_name == github.repository &&
-              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) &&
+              github.event.pull_request.user.type == 'User' && !endsWith(github.actor, '[bot]'))) &&
             inputs.apple_runner != 'github' &&
             'blacksmith-6vcpu-macos-15' || 'macos-15' }}
     steps:

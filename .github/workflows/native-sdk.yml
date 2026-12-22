@@ -211,11 +211,12 @@ jobs:
       pull-requests: read
     outputs:
       platform: ${{ steps.paths.outputs.platform }}
+      # A same-repository branch requires write access. Private members can appear as CONTRIBUTOR.
       trusted: >-
         ${{ !github.event.repository.fork &&
             (github.event_name != 'pull_request' ||
              (github.event.pull_request.head.repo.full_name == github.repository &&
-              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) }}
+              github.event.pull_request.user.type == 'User' && !endsWith(github.actor, '[bot]'))) }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'push'
