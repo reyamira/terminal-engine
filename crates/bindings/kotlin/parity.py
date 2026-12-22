@@ -36,17 +36,21 @@ def generate(schema):
     if schema["features"] != ["local", "remote", "device", "directory"]:
         raise ValueError("Kotlin acceptance requires all four SDK features")
     lines = ["@file:Suppress(\"UNUSED_VARIABLE\", \"UNUSED_PARAMETER\")",
-             "import uniffi.terminal_engine_bindings.*", "", "private fun methodSignatures() {"]
+             "import uniffi.terminal_engine_bindings.*", ""]
+    # Typed calls check the installed declarations without generating a callable-
+    # reference class for every method and constructor.
     for index, method in enumerate(methods):
         owner, name = method["owner"], camel(method["name"])
-        arguments = [public_type(a["type"], types) for a in method["args"]]
+        parameters = [f"arg{i}: {public_type(a['type'], types)}" for i, a in enumerate(method["args"])]
+        arguments = ", ".join(f"arg{i}" for i in range(len(method["args"])))
         if owner and not method["static"]:
-            arguments.insert(0, owner)
-        target = f"{owner}.Companion" if owner and method["static"] else owner
-        reference = f"{target}::`{name}`" if target else f"::`{name}`"
+            parameters.insert(0, f"receiver: {owner}")
+            target = "receiver."
+        else:
+            target = f"{owner}." if owner else ""
         result = public_type(method["return"], types)
-        lines.append(f"    val method{index}: ({', '.join(arguments)}) -> {result} = {reference}")
-    lines.extend(["    val callback: (EventListener, ULong, Event) -> Unit = EventListener::onEvent", "}", ""])
+        lines.append(f"private fun method{index}({', '.join(parameters)}): {result} = {target}`{name}`({arguments})")
+    lines.extend(["private fun callbackSignature(listener: EventListener, sequence: ULong, event: Event): Unit = listener.onEvent(sequence, event)", ""])
     checks = []
     for index, (name, spec) in enumerate(types.items()):
         public = public_type(name, types)
@@ -72,9 +76,9 @@ def generate(schema):
         for definition_index, (target, fields, constructor) in enumerate(definitions):
             identifier = f"type{index}_{definition_index}"
             if constructor:
-                parameters = ", ".join(public_type(f["type"], types) for f in fields)
-                lines.append(f"private val {identifier}: ({parameters}) -> {target} = ::{target.split('.')[-1]}" if "." not in target else
-                             f"private val {identifier}: ({parameters}) -> {target} = {target.rsplit('.', 1)[0]}::{target.rsplit('.', 1)[1]}")
+                parameters = ", ".join(f"arg{i}: {public_type(f['type'], types)}" for i, f in enumerate(fields))
+                arguments = ", ".join(f"arg{i}" for i in range(len(fields)))
+                lines.append(f"private fun {identifier}({parameters}): {target} = {target}({arguments})")
             else:
                 lines.append(f"private val {identifier}: {target} = {target}")
             if fields:

@@ -3,9 +3,9 @@ set -euo pipefail
 binding_root="$(cd -P "$(dirname "$0")" && pwd)"
 usage() {
     cat <<'HELP'
-Usage: package-native.sh swift|kotlin [GENERATOR_OPTIONS...]
+Usage: package-native.sh swift|kotlin [--skip-build] [GENERATOR_OPTIONS...]
 Generate a host-native Swift package or a Kotlin/JVM jar with its native library.
-Options pass unchanged to generate-bindings.sh. No dependencies are downloaded.
+Generator options pass unchanged to generate-bindings.sh. No dependencies are downloaded.
 Swift requires swift and Python 3.11+; Kotlin requires kotlinc, Python 3.11+, and JNA_JAR.
 Swift packaging also requires readelf on Linux or otool on macOS.
 Swift consumers add the emitted path as a local package dependency and use
@@ -22,6 +22,8 @@ Kotlin targets JVM 1.8 bytecode. JNA and Kotlin runtime requirements still apply
 SOURCE_DATE_EPOCH defaults to the ZIP epoch. Archives sort entries and normalize modes.
 Reproduction requires identical generated bindings, native library and toolchains.
 The Swift archive excludes build output. Rebuild after moving the package.
+Swift builds the package by default. --skip-build skips this producer validation;
+use it only when the consumer will build the extracted Swift archive.
 HELP
 }
 case "${1:-}" in
@@ -29,6 +31,11 @@ case "${1:-}" in
     swift|kotlin) language="$1"; shift ;;
     *) usage >&2; exit 2 ;;
 esac
+validate_swift=1
+if [[ $language == swift && ${1:-} == --skip-build ]]; then
+    validate_swift=0
+    shift
+fi
 require() { command -v "$1" >/dev/null || { echo "Missing required tool: $1" >&2; exit 2; }; }
 require "${PYTHON:-python3}"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
@@ -126,7 +133,9 @@ let package = Package(
     ]
 )
 SWIFT
-        swift build --package-path "$package" --configuration release >&2
+        if ((validate_swift)); then
+            swift build --package-path "$package" --configuration release >&2
+        fi
         ;;
     kotlin)
         mkdir -p "$package/resources/$os-$arch" "$package/resources/META-INF/terminal-engine"
