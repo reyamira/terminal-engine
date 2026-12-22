@@ -9,7 +9,7 @@ On Linux or macOS, install Rust 1.96 or newer and Zig 0.17.1.
 Run `cargo new first-terminal`. In `first-terminal/Cargo.toml`, add this line under `[dependencies]`:
 
 ```toml
-terminal-engine = { version = "=1.5.0", default-features = false, features = ["session"] }
+terminal-engine = { version = "=1.6.0-rc.1", default-features = false, features = ["session"] }
 ```
 
 Replace `first-terminal/src/main.rs` with:
@@ -47,37 +47,37 @@ Views share a terminal grid. Use separate sessions for shells with independent s
 The application owns windows, panes, clipboard policy and shortcuts.
 Use `Scheduler` to coordinate work across sessions. Wake on activity and service the next deadline, even for hidden sessions.
 
-For a window, start with the [WGPU terminal example](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/examples.md#graphical-gpu-terminal).
+For a window, start with the [WGPU terminal example](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/examples.md#graphical-gpu-terminal).
 For a screenshot without a device, choose `render-cpu`. For automation, no renderer is required.
 Ghostty interprets terminal bytes on all three paths. The renderer determines how cells appear.
 
-Try the [authenticated loopback example](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/operations.md#run-a-separate-remote-host-and-client) before deploying a remote host.
-Use [private infrastructure](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/device.md#optional-private-infrastructure) when direct routes cannot meet your needs.
+Try the [authenticated loopback example](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/operations.md#run-a-separate-remote-host-and-client) before deploying a remote host.
+Use [private infrastructure](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/device.md#optional-private-infrastructure) when direct routes cannot meet your needs.
 Relays carry traffic. They do not keep shells alive or grant access.
 
-See the [1.x compatibility contract](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/compatibility.md#contract-for-1x) for release guarantees.
-The [roadmap to 1.0](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/roadmap.md) preserves the original plan after 0.5.
+See the [1.x compatibility contract](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/compatibility.md#contract-for-1x) for release guarantees.
+The [roadmap to 1.0](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/roadmap.md) preserves the original plan after 0.5.
 
 ## Choose a start path
 
 | Capability | Start here | Main feature or package |
 | --- | --- | --- |
-| Embed sessions and views | [Embedded application guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/embedding.md) | `session`, or `pty` for owned processes |
-| Run commands without a window | [Headless automation guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/automation.md) | `automation` and `pty` |
-| Run CLI and MCP clients or a remote host/client pair | [Runnable integrations](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/operations.md) | `terminal-engine-operations`, `terminal-engine-remote` |
-| Use a persistent local socket | [Operations interfaces](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/automation.md#optional-interfaces) | `terminal-engine-operations` |
-| Connect to remote or container terminals | [Remote guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/remote.md) | `terminal-engine-remote`, or `remote` process adapters |
-| Share a device service between applications | [Device guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/device.md) | Remote crate's `device` feature |
-| Keep shells outside the application | [Supervisor guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/supervisor.md) | Remote crate's `device` feature |
-| Embed sessions in Python | [Python guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/python.md) | Generated module and matching native library |
-| Embed local PTYs in Node.js | [Node.js installation and examples](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/node.md) | JavaScript wrapper and matching native addon |
-| Replay a recording in a browser | [Browser replay](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/client-interfaces.md#browser-replay) | Optional WASM preview |
-| Capture screenshots or present views | [Rendering and accessibility](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/rendering.md) | `render-cpu`, `render-gpu`, `accessibility` |
-| Record, retain command results, or recover state | [Recording and recovery](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/recording-recovery.md) | `recording`, `document`, `persistence` |
-| Read explicit terminal activity reports | [Terminal intelligence](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/intelligence.md) | Pure Rust core, or automatic session tracking |
+| Embed sessions and views | [Embedded application guide](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/embedding.md) | `session`, or `pty` for owned processes |
+| Run commands without a window | [Headless automation guide](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/automation.md) | `automation` and `pty` |
+| Run CLI and MCP clients or a remote host/client pair | [Runnable integrations](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/operations.md) | `terminal-engine-operations`, `terminal-engine-remote` |
+| Use a persistent local socket | [Operations interfaces](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/automation.md#optional-interfaces) | `terminal-engine-operations` |
+| Connect to remote or container terminals | [Remote guide](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/remote.md) | `terminal-engine-remote`, or `remote` process adapters |
+| Share a device service between applications | [Device guide](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/device.md) | Remote crate's `device` feature |
+| Keep shells outside the application | [Supervisor guide](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/supervisor.md) | Remote crate's `device` feature |
+| Embed sessions in Python | [Python guide](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/python.md) | Generated module and matching native library |
+| Embed local PTYs in Node.js | [Node.js installation and examples](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/node.md) | JavaScript wrapper and matching native addon |
+| Replay a recording in a browser | [Browser replay](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/client-interfaces.md#browser-replay) | Optional WASM preview |
+| Capture screenshots or present views | [Rendering and accessibility](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/rendering.md) | `render-cpu`, `render-gpu`, `accessibility` |
+| Record, retain command results, or recover state | [Recording and recovery](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/recording-recovery.md) | `recording`, `document`, `persistence` |
+| Read explicit terminal activity reports | [Terminal intelligence](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/intelligence.md) | Pure Rust core, or automatic session tracking |
 
 These links target the matching release. For unreleased changes, read `docs/` in your checkout.
-See [runnable examples](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/examples.md) and the [client support tiers](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/compatibility.md#client-support-tiers).
+See [runnable examples](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/examples.md) and the [client support tiers](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/compatibility.md#client-support-tiers).
 Use path dependencies for unreleased features.
 Commands that use `scripts/`, `crates/`, or examples require a checkout or extracted source bundle.
 
@@ -89,14 +89,14 @@ The Node.js addon uses the Rust session owners directly through N-API.
 
 Start with the smallest capability that fits your application.
 
-- [Session mobility](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/session-mobility.md) reconnects to a live session. A reference identifies a session, not a credential.
-- [Workspaces](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/workspaces.md) group references across hosts. Keep pane layout in the application.
-- [Collaboration](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/collaboration.md) coordinates participants and control. Observing a session does not grant write access.
-- [Remote execution](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/execution.md) runs host-approved tasks through a separate, opt-in service.
-- [Documents](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/documents.md) support queries and updates across retained commands.
-- [Session interchange](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/interchange.md) transfers historical data, not a live process or its permissions.
-- [Observability](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/observability.md) exposes runtime metrics separately from terminal contents.
-- [Client interfaces](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/client-interfaces.md) describe Python and generated client support.
+- [Session mobility](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/session-mobility.md) reconnects to a live session. A reference identifies a session, not a credential.
+- [Workspaces](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/workspaces.md) group references across hosts. Keep pane layout in the application.
+- [Collaboration](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/collaboration.md) coordinates participants and control. Observing a session does not grant write access.
+- [Remote execution](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/execution.md) runs host-approved tasks through a separate, opt-in service.
+- [Documents](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/documents.md) support queries and updates across retained commands.
+- [Session interchange](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/interchange.md) transfers historical data, not a live process or its permissions.
+- [Observability](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/observability.md) exposes runtime metrics separately from terminal contents.
+- [Client interfaces](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/client-interfaces.md) describe Python and generated client support.
 
 ## Run a headless command
 
@@ -104,14 +104,14 @@ Keep all engine packages on the same version:
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=1.5.0", features = ["automation"] }
+terminal-engine = { version = "=1.6.0-rc.1", features = ["automation"] }
 ```
 
 Import `Session`, `View`, `Scheduler`, and their core options from `terminal_engine`.
 The default build enables `shared-io` (including `pty`), `png`, and `schema`.
 Native sessions target Linux and macOS.
 Builds require Rust 1.96 or newer and Zig 0.17.1 for Ghostty.
-See [build requirements and examples](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/development.md).
+See [build requirements and examples](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/development.md).
 
 From a source checkout, start with one bounded headless command:
 
@@ -119,8 +119,8 @@ From a source checkout, start with one bounded headless command:
 cargo run --release --locked --features automation --example execute
 ```
 
-The [execute example](https://github.com/reyamira/terminal-engine/blob/v1.5.0/examples/execute.rs) shows capture limits, execution status, and output handling.
-For an application-owned event loop, start with the [embedding guide](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/embedding.md).
+The [execute example](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/examples/execute.rs) shows capture limits, execution status, and output handling.
+For an application-owned event loop, start with the [embedding guide](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/embedding.md).
 
 ### Coordinate multiple sessions
 
@@ -128,8 +128,8 @@ From this checkout, run `cargo run --release --locked --features automation --ex
 Two PTYs run independently. Once both exit and drain, a third receives a guarded notification.
 All steps share one deadline. The example checks the receiver's exit status separately.
 
-See [workflows](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/workflows.md) for conditions, event subscriptions and cancellation.
-For offline verification, see [execution and replay](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/reproduction.md).
+See [workflows](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/workflows.md) for conditions, event subscriptions and cancellation.
+For offline verification, see [execution and replay](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/reproduction.md).
 
 ## Features
 
@@ -166,7 +166,7 @@ Use the `device` feature as well for broker connections.
 
 Match `terminal_engine::Error::kind()` for decisions. Use its display text for human diagnostics, not error classification.
 Automation, persistence, remote clients, and bindings retain their own errors for deadlines, cancellation, recovery, and uncertain delivery.
-See [diagnostics and error guidance](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/diagnostics.md) for each interface.
+See [diagnostics and error guidance](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/diagnostics.md) for each interface.
 
 A process exit can precede final output drain.
 An input receipt proves transport delivery, not application consumption or command success.
@@ -183,19 +183,19 @@ Minor and patch releases preserve the public API contract.
 Native checkpoints need compatible native builds and trusted input.
 A restored checkpoint does not restore a running process.
 Protocol support, operation grants, and writer ownership remain separate checks.
-See the [compatibility policy](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/compatibility.md) before upgrading or generating clients.
+See the [compatibility policy](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/compatibility.md) before upgrading or generating clients.
 
 ## Source distribution and releases
 
-All eight workspace packages target `1.5.0`. Source bundles support offline builds.
+All eight workspace packages target `1.6.0-rc.1`. Source bundles support offline builds.
 The native packages use `terminal-engine-vt` and `terminal-engine-vt-sys`.
 The patched renderer uses `terminal-engine-glyphon`; the optional Linux transport uses `terminal-engine-render-interop`.
 Exact sibling versions prevent accidental substitution. Rust import names stay unchanged.
 Consumers need no workspace `[patch]`.
 
-See [distribution and release preparation](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/distribution.md) for source archives, Python wheels, consumer checks, and registry releases.
-See [performance checks](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/performance.md) for scoped measurements and their limits.
-See the [rendering parity audit](https://github.com/reyamira/terminal-engine/blob/v1.5.0/docs/rendering-parity.md) before replacing a native renderer.
+See [distribution and release preparation](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/distribution.md) for source archives, Python wheels, consumer checks, and registry releases.
+See [performance checks](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/performance.md) for scoped measurements and their limits.
+See the [rendering parity audit](https://github.com/reyamira/terminal-engine/blob/v1.6.0-rc.1/docs/rendering-parity.md) before replacing a native renderer.
 
 ## License
 

@@ -15,15 +15,13 @@ cd "$root"
 for path in ${save:+"$save" "$save.sha256"}; do
     [[ ! -e $path ]] || { echo "Refusing to replace a saved baseline: $path" >&2; exit 2; }
 done
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target/graphics}
-[[ $CARGO_TARGET_DIR == /* ]] || CARGO_TARGET_DIR=$root/$CARGO_TARGET_DIR
-# Use local native inputs if they exist. Otherwise the build fetches the pinned ones.
-if [[ -z ${GHOSTTY_SOURCE_DIR:-} && -f $root/target/sources/ghostty.tar.gz ]]; then
-    export GHOSTTY_SOURCE_ARCHIVE=${GHOSTTY_SOURCE_ARCHIVE:-$root/target/sources/ghostty.tar.gz}
+source "$root/scripts/native-build-env.sh"
+te_native_build_env "$root"
+if [[ ! ${TE_BUILD_LOCK_FD:-} =~ ^[0-9]+$ ]] || [[ ! /dev/fd/${TE_BUILD_LOCK_FD:-} -ef $CARGO_TARGET_DIR/.terminal-engine-build.lock ]]; then
+    export TE_SDK_BASELINE=$baseline TE_SDK_SAVE_BASELINE=$save
+    exec "${PYTHON:-python3}" "$root/scripts/build_lock.py" bash "$root/scripts/check-native-sdks.sh" "$@"
 fi
-if [[ -d $root/target/sources/deps ]]; then
-    export GHOSTTY_ZIG_SYSTEM_DIR=${GHOSTTY_ZIG_SYSTEM_DIR:-$root/target/sources/deps}
-fi
+te_native_rustflags "$root"
 export PYTHONDONTWRITEBYTECODE=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 unset PYTHONOPTIMIZE LD_PRELOAD LD_LIBRARY_PATH
 tools=$root/target/native-language-toolchain
@@ -44,8 +42,9 @@ for tool in cc cargo zig go swift java kotlinc node npm tsc dotnet vim ldd; do
     command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
 dotnet --version
+started=$SECONDS
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+trap 'status=$?; rm -rf -- "$work"; printf "DURATION SDK gate: %ss (exit %s)\n" "$((SECONDS - started))" "$status" >&2' EXIT
 candidate=$work/candidate
 next=$work/next
 checks=$work/checks
@@ -54,23 +53,23 @@ mkdir "$candidate" "$next" "$checks"
 # Reject a bad baseline before the long builds.
 saved=''
 if [[ -n $baseline ]]; then
-    saved=$("$PYTHON" -I scripts/native-sdk-baseline.py open "$baseline" "$work/baseline")
+    saved=$(te_native_timed 'baseline validation' "$PYTHON" -I scripts/native-sdk-baseline.py open "$baseline" "$work/baseline")
 fi
 
 library=lib/libterminal_engine_interop.so.1
 unpack() {
-    tar -xzf "$1" --strip-components=1 -C "$2"
+    tar -xzf "$1" --strip-components=1 -C "$2" || return
     (cd "$2" && sha256sum --check --quiet SHA256SUMS)
 }
 # Simulate a later compatible SDK: other code generation, a newer ABI minor and
 # more declarations. Today's clients must accept it, or their baseline is useless.
-archive=$(TE_SDK_COMPAT_BUILD=0 bash crates/c/package.sh --directory)
-unpack "$archive" "$candidate"
+archive=$(te_native_timed 'SDK package' env TE_SDK_COMPAT_BUILD=0 bash crates/c/package.sh --directory)
+te_native_timed 'SDK archive validation' unpack "$archive" "$candidate"
 cp -a "$candidate/." "$next/"
-TE_SDK_COMPAT_BUILD=1 bash crates/c/build-library.sh release directory "$next/$library"
-"$PYTHON" -I crates/c/contract/next-sdk.py "$next/schema.json"
-"$PYTHON" -I crates/c/schema.py check "$next/$library" "$next/schema.json" --baseline "$candidate/schema.json"
-"$PYTHON" - "$candidate/schema.json" <<'PY'
+te_native_timed 'compatibility library' env TE_SDK_COMPAT_BUILD=1 bash crates/c/build-library.sh release directory "$next/$library"
+te_native_timed 'compatibility schema generation' "$PYTHON" -I crates/c/contract/next-sdk.py "$next/schema.json"
+te_native_timed 'compatibility schema validation' "$PYTHON" -I crates/c/schema.py check "$next/$library" "$next/schema.json" --baseline "$candidate/schema.json"
+te_native_timed 'SDK declarations' "$PYTHON" - "$candidate/schema.json" <<'PY'
 import json, sys
 from pathlib import Path
 contract = json.loads(Path('crates/c/schema.json').read_text())
@@ -82,11 +81,15 @@ if json.loads(Path(sys.argv[1]).read_text()) != contract:
     sys.exit('The packaged SDK does not have the full contract')
 print(f"Full SDK: {len(methods)} methods, {len(contract['types'])} types")
 PY
-"${CC:-cc}" -std=c11 -I"$candidate/include" -fsyntax-only crates/c/abi-contract.c
-bash crates/c/run-proof.sh --archive "$archive" ${saved:+--baseline "$saved/sdk"}
+te_native_timed 'C header validation' "${CC:-cc}" -std=c11 -I"$candidate/include" -fsyntax-only crates/c/abi-contract.c
+te_native_timed 'C ABI proof' bash crates/c/run-proof.sh --archive "$archive" ${saved:+--baseline "$saved/sdk"}
 
-cargo build --offline --locked --release -p terminal-engine-bindings --example remote_python --features remote
-cargo build --offline --locked --release -p terminal-engine-remote --bin terminal-engine-device --features directory
+# The clients need both fixtures. Build their shared directory-enabled graph once.
+# Separate feature-minimal checks remain in the release and feature gates.
+te_native_timed 'remote and device fixtures' cargo build --offline --locked --release \
+    "${TE_NATIVE_CARGO_FLAGS[@]}" -p terminal-engine-bindings -p terminal-engine-remote \
+    --example remote_python --bin terminal-engine-device \
+    --features terminal-engine-bindings/remote,terminal-engine-remote/directory
 export REMOTE_FIXTURE=$CARGO_TARGET_DIR/release/examples/remote_python
 export DEVICE_BIN=$CARGO_TARGET_DIR/release/terminal-engine-device
 
@@ -95,7 +98,7 @@ languages=(c python swift kotlin typescript go csharp)
 check() {
     local script=$root/crates/bindings/$1/check.sh
     if [[ $1 == c ]]; then script=$root/crates/c/check.sh; fi
-    mkdir "$checks/$1"
+    mkdir "$checks/$1" || return
     bounded "$script" "$candidate" "$checks/$1" "$next"
 }
 # Run a saved client with the candidate library. Nothing compiles here.
@@ -108,14 +111,19 @@ run_all() {
     names=("$@")
     ((${#names[@]})) || { echo "No clients to $job" >&2; return 1; }
     for i in "${!names[@]}"; do
-        "$job" "${names[i]}" >"$work/$job-${names[i]}.log" 2>&1 &
+        (
+            local started=$SECONDS status=0
+            "$job" "${names[i]}" >"$work/$job-${names[i]}.log" 2>&1 || status=$?
+            printf '%s\n' "$((SECONDS - started))" >"$work/$job-${names[i]}.seconds"
+            exit "$status"
+        ) &
         pids+=("$!")
     done
     for i in "${!names[@]}"; do
         if wait "${pids[i]}"; then
-            echo "PASS $job ${names[i]}"
+            echo "PASS $job ${names[i]} ($(<"$work/$job-${names[i]}.seconds")s)"
         else
-            echo "FAIL $job ${names[i]}" >&2
+            echo "FAIL $job ${names[i]} ($(<"$work/$job-${names[i]}.seconds")s)" >&2
             cat "$work/$job-${names[i]}.log" >&2
             failed=1
         fi
@@ -132,5 +140,5 @@ if [[ -n $saved ]]; then
 fi
 ((failed == 0)) || exit 1
 if [[ -n $save ]]; then
-    "$PYTHON" -I scripts/native-sdk-baseline.py save "$candidate" "$checks" "$save" "${languages[@]}"
+    te_native_timed 'baseline save' "$PYTHON" -I scripts/native-sdk-baseline.py save "$candidate" "$checks" "$save" "${languages[@]}"
 fi
