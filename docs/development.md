@@ -7,20 +7,68 @@ Keep hardware and network checks separate from compilation proof.
 
 ## Check CI changes locally
 
-From the repository root, run these checks without GitHub credentials or a runner:
+From the repository root, run the reusable local check:
 
 ```sh
-actionlint .github/workflows/*.yml
-python3 -B scripts/test-ci.py
+python3 -B scripts/ci-local.py
 ```
 
-To preview the checks for specific paths, pass them to the same planner CI uses:
+This runs `actionlint` and the planner tests without network access or credentials.
+Install `actionlint` and Python 3.9 or newer first.
+The command then previews the tracked worktree diff with the shared CI planner.
+It includes staged edits, unstaged edits, deletions, and both sides of renames.
+It excludes untracked files.
+The default base is the merge base with local `main`, or `HEAD` when local `main` is unavailable.
+It does not fetch branches.
+
+To use another local base or preview explicit repository-relative paths:
 
 ```sh
-PYTHONPATH=scripts python3 -B -c 'import ci, sys; print(*sorted(ci.affected(sys.argv[1:])))' src/graphics/mod.rs
+python3 -B scripts/ci-local.py --base origin/main
+python3 -B scripts/ci-local.py src/graphics/mod.rs
 ```
 
-For a rename, include both paths. This previews selection only. It does not run jobs or contact GitHub.
+For an explicit rename preview, pass both paths.
+Explicit paths select a preview only; they cannot be combined with `--act-plan`.
+
+### Run the Linux plan job with act
+
+Install [nektos/act](https://nektosact.com/installation/index.html) on `PATH` or in `target/ci-tools/bin/`.
+Use a local Docker engine.
+Run only the shared workflow's `plan` job:
+
+```sh
+python3 -B scripts/ci-local.py --act-plan --base HEAD
+```
+
+The command first runs the same offline checks and preview.
+It then creates a temporary snapshot of tracked worktree files and a simulated pull request.
+Stage new files before this check so the snapshot includes them.
+The snapshot has its own Git metadata and commit; the source checkout stays unchanged.
+The simulated pull request compares this snapshot with `--base`, including uncommitted tracked edits.
+The event marks the repository as a fork and selects only `plan`.
+It cannot select publication jobs, dispatch a remote workflow, or run dependent builds.
+
+The command ignores host `.actrc` files, credentials, and default dotenv files.
+It copies no untracked files or source Git configuration.
+It provides an empty GitHub token and does not mount the Docker socket into the job.
+Only local Unix Docker sockets are supported.
+Trust the checked-out workflow code before running it; a container is not a security sandbox.
+
+Downloaded actions persist under `${XDG_CACHE_HOME:-$HOME/.cache}/terminal-engine/ci-local/`.
+Use `--cache-dir` to select another local directory.
+The local plan skips GitHub's trusted VT cache lookup and starts no cache server.
+The default runner image is `ghcr.io/catthehacker/ubuntu:act-24.04`.
+For a fixed runner, use `--image` with a reviewed image digest.
+The image must provide Python, Git, Node.js, and the tools used by the selected plan steps.
+
+The command uses act's [`--action-offline-mode`](https://nektosact.com/usage/runners.html#using-local-runner-images) and `--pull=false`.
+Cached actions and images stay reusable without forced refreshes.
+Missing actions or images can still download, and plan steps can access public services.
+This option is not a network sandbox.
+The default command without `--act-plan` remains offline.
+See the official [event and job options](https://nektosact.com/usage/index.html) for act's simulation limits.
+Local success does not prove hosted permissions, attestations, cache trust, or publication behavior.
 
 ## Build and examples
 

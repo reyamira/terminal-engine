@@ -71,7 +71,7 @@ jobs:
           key=$(python3 -B scripts/ci-vt.py key)
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - name: Check for a trusted VT installation without downloading it
-        if: steps.plan.outputs.vt != '' && inputs.mode != 'prebuild-vt'
+        if: steps.plan.outputs.vt != '' && inputs.mode != 'prebuild-vt' && !env.ACT
         id: vt
         uses: actions/cache/restore@v4
         with:
