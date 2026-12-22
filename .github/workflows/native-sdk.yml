@@ -220,6 +220,7 @@ jobs:
         env:
           TE_SDK_STRESS: '1'
           TE_CI_LLD: ${{ inputs.scope == 'clients' && '1' || '0' }}
+          TE_CI_KOTLIN_SINGLE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
           TE_SDK_PROFILE: ${{ inputs.sdk_profile && '1' || '0' }}
         run: |
           mkdir -p target/native-sdk-ci

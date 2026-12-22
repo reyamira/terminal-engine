@@ -144,7 +144,11 @@ SWIFT
         cp -L "$source/$library" "$package/resources/$os-$arch/$library"
         classes="$(mktemp -d "$generated/.kotlin-classes.XXXXXXXX")"
         trap 'rm -rf "$classes"' EXIT
-        kotlinc -jvm-target 1.8 -classpath "$JNA_JAR" "$source/terminal_engine_bindings.kt" -d "$classes" >&2
+        kotlin_compiler=(kotlinc)
+        if [[ ${TE_CI_KOTLIN_SINGLE:-0} == 1 ]]; then
+            kotlin_compiler+=(-J-XX:ActiveProcessorCount=1)
+        fi
+        "${kotlin_compiler[@]}" -jvm-target 1.8 -classpath "$JNA_JAR" "$source/terminal_engine_bindings.kt" -d "$classes" >&2
         ;;
 esac
 "${PYTHON:-python3}" - "$scripts" "$package" "$language" "$source" "${classes:-}" <<'PYTHON'
