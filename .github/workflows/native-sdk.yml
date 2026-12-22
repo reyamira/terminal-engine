@@ -69,9 +69,14 @@ jobs:
       ${{ contains(fromJSON('["clients","full"]'), inputs.scope) &&
           contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) &&
           !inputs.release_sha }}
-    name: Seven installed SDKs / Linux x86_64 glibc
+    name: Seven installed SDKs / Linux x86_64 glibc${{ matrix.paired && format(' / pair {0} {1}', matrix.pair, matrix.order) || '' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.paired && 45 || 30 }}
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scope == 'clients' && inputs.sdk_profile && '[{"paired":true,"pair":1,"order":"AB"},{"paired":true,"pair":2,"order":"BA"},{"paired":true,"pair":3,"order":"AB"},{"paired":true,"pair":4,"order":"BA"},{"paired":true,"pair":5,"order":"AB"}]' || '[{"paired":false,"pair":0,"order":""}]') }}
     outputs:
       package_id: ${{ steps.release-upload.outputs.artifact-id }}
       package_name: ${{ steps.release-package.outputs.package_name }}
@@ -87,9 +92,13 @@ jobs:
       CARGO_TARGET_DIR: target/native-sdk-ci/cargo
       TE_SDK_SAVE_BASELINE: ${{ github.workspace }}/target/native-sdk-ci/baseline.tar.gz
     steps:
+      - name: Start shared paired setup clock
+        if: matrix.paired
+        run: date +%s.%N > "$RUNNER_TEMP/paired-setup-started"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: ${{ matrix.paired && '0' || '1' }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -211,12 +220,194 @@ jobs:
           unzip -q "$kotlin" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
+      - name: Run sequential control and candidate on this runner
+        if: matrix.paired
+        shell: bash
+        env:
+          PAIR: ${{ matrix.pair }}
+          ORDER: ${{ matrix.order }}
+          COMPILED_CACHE_KEY: ${{ steps.seven-cache.outputs.cache-matched-key }}
+          COMPILED_CACHE_HIT: ${{ steps.seven-cache.outputs.cache-hit }}
+          TOOL_CACHE_KEY: ${{ steps.tool-cache.outputs.cache-matched-key }}
+          TOOL_CACHE_HIT: ${{ steps.tool-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          export CONTROL=c4735f8380334365d641977df7d703a3795d2d15
+          export CANDIDATE=8c69b73e2377adf0e074680d07b23927df539152
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/native-sdk-ci/cargo"
+          export pairdir="$GITHUB_WORKSPACE/target/native-sdk-ci/paired/$PAIR"
+          export snapshot="$RUNNER_TEMP/sdk-pristine-$PAIR"
+          mkdir -p "$pairdir" "$CARGO_TARGET_DIR" .zig-cache "$snapshot"
+          # Keep one pristine copy, then replace the active copy at its original
+          # absolute path. Budget the copy plus both baselines and build growth.
+          initial=$(du -sb "$CARGO_TARGET_DIR" .zig-cache | awk '{n += $1} END {print n}')
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -1)
+          export initial available
+          ((available > initial + 8 * 1024 * 1024 * 1024)) || {
+            echo '::error::Insufficient disk for pristine cache and paired outputs.'
+            exit 1
+          }
+          cp -a --reflink=auto "$CARGO_TARGET_DIR" "$snapshot/cargo"
+          cp -a --reflink=auto .zig-cache "$snapshot/zig-cache"
+          (
+            cd "$snapshot"
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+          ) > "$pairdir/cache-snapshot.sha256"
+          cp target/native-sdk-ci/runner.jsonl "$pairdir/setup-runner.jsonl"
+          common_setup_started_s=$(cat "$RUNNER_TEMP/paired-setup-started")
+          common_setup_finished_s=$(date +%s.%N)
+          export common_setup_started_s common_setup_finished_s
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          keys = ("PAIR", "ORDER", "CONTROL", "CANDIDATE", "COMPILED_CACHE_KEY",
+                  "COMPILED_CACHE_HIT", "TOOL_CACHE_KEY", "TOOL_CACHE_HIT")
+          data = {key.lower(): os.environ[key] for key in keys}
+          data.update({key: os.environ.get(env) for key, env in {
+              "runner_name": "RUNNER_NAME", "runner_os": "RUNNER_OS",
+              "runner_arch": "RUNNER_ARCH", "image_os": "ImageOS",
+              "image_version": "ImageVersion", "run_id": "GITHUB_RUN_ID",
+              "run_attempt": "GITHUB_RUN_ATTEMPT",
+              "common_setup_started_s": "common_setup_started_s",
+              "common_setup_finished_s": "common_setup_finished_s"}.items()})
+          data["cache_snapshot_manifest"] = "cache-snapshot.sha256"
+          data["cache_snapshot_sha256"] = hashlib.sha256(pathlib.Path(os.environ["pairdir"], "cache-snapshot.sha256").read_bytes()).hexdigest()
+          data["disk"] = {"initial_cache_bytes": int(os.environ["initial"]),
+                          "available_bytes": int(os.environ["available"]),
+                          "reserved_growth_bytes": 8 * 1024 * 1024 * 1024}
+          data["timing"] = {
+              "member.time": "source checkout, pristine cache restore, metadata, runner snapshots and SDK gate",
+              "gate.time": "check-native-sdks.sh, including baseline save",
+              "decoder.time": "post-gate library extraction, runtime report and decoder properties"}
+          pathlib.Path(os.environ["pairdir"], "metadata.json").write_text(json.dumps(data, indent=2) + "\n")
+          PY
+          export TE_CI_LLD=1 TE_SDK_PROFILE=1 TE_SDK_STRESS=1
+          # The candidate adds only Kotlin compiler flag support and its CI opt-in.
+          expected_changes=$'.github/workflows/native-sdk.yml\ncrates/bindings/kotlin/check.sh\ncrates/bindings/package-native.sh'
+          test "$(git diff --name-only "$CONTROL" "$CANDIDATE")" = "$expected_changes"
+          arms=(control candidate)
+          if [[ $ORDER == BA ]]; then arms=(candidate control); fi
+          failed=0
+          for i in "${!arms[@]}"; do
+            export arm=${arms[i]} ordinal=$((i + 1))
+            export out="$pairdir/$arm"
+            export sha=$CONTROL TE_CI_KOTLIN_SINGLE=0
+            if [[ $arm == candidate ]]; then export sha=$CANDIDATE TE_CI_KOTLIN_SINGLE=1; fi
+            mkdir -p "$out"
+            # An independent shell preserves errexit even when its status is
+            # collected, so a failed first arm cannot suppress the second arm.
+            if /usr/bin/time --quiet -o "$out/member.time" \
+              -f 'PROFILE phase=member wall_s=%e user_s=%U sys_s=%S max_rss_kb=%M exit=%x' \
+              bash -euo pipefail <<'ARM'
+          git checkout --detach "$sha"
+          test "$(git rev-parse HEAD)" = "$sha"
+          rm -rf -- "$CARGO_TARGET_DIR" "$GITHUB_WORKSPACE/.zig-cache"
+          cp -a --reflink=auto "$snapshot/cargo" "$CARGO_TARGET_DIR"
+          cp -a --reflink=auto "$snapshot/zig-cache" "$GITHUB_WORKSPACE/.zig-cache"
+          # Every gate already creates empty external language build directories
+          # and isolated Swift/Go/.NET/Python caches. Isolate remaining temp/cache
+          # state as well; keep Kotlin and JNA downloads immutable and shared.
+          export TMPDIR="$RUNNER_TEMP/sdk-$PAIR-$arm/tmp"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/sdk-$PAIR-$arm/cache"
+          export npm_config_cache="$XDG_CACHE_HOME/npm"
+          mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
+          export TE_SDK_SAVE_BASELINE="$out/baseline.tar.gz"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          paths = ("scripts/check-native-sdks.sh", "scripts/native-build-env.sh",
+                   "crates/bindings/kotlin/check.sh", "crates/bindings/package-native.sh")
+          flags = ("TE_CI_LLD", "TE_CI_KOTLIN_SINGLE", "TE_SDK_STRESS", "TE_SDK_PROFILE",
+                   "RUSTUP_TOOLCHAIN", "CARGO_INCREMENTAL", "CARGO_PROFILE_RELEASE_OPT_LEVEL",
+                   "CARGO_TARGET_DIR", "TE_CI_VT", "TE_CI_VT_MANIFEST_SHA256",
+                   "LIBGHOSTTY_VT_SYS_OPTIMIZE")
+          commands = {"rust": ["rustc", "--version"], "python": ["python3", "--version"],
+                      "node": ["node", "--version"], "npm": ["npm", "--version"],
+                      "go": ["go", "version"], "swift": ["swift", "--version"],
+                      "java": ["java", "-version"], "dotnet": ["dotnet", "--version"],
+                      "lld": ["ld.lld", "--version"]}
+          data = {
+              "source_sha": os.environ["sha"], "arm": os.environ["arm"],
+              "ordinal": int(os.environ["ordinal"]), "pair": int(os.environ["PAIR"]),
+              "order": os.environ["ORDER"],
+              "boot_id": pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+              "source_hashes": {p: hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() for p in paths},
+              "flags": {key: os.environ.get(key) for key in flags},
+              "workers": {"logical_cpus": os.cpu_count(),
+                          "affinity_cpus": sorted(os.sched_getaffinity(0)),
+                          "kotlin_jvm_active_processor_count": 1 if os.environ["TE_CI_KOTLIN_SINGLE"] == "1" else "default",
+                          "kotlin_backend_threads": "default",
+                          "gate_clients": 7, "stress_rounds": 10000, "sanitized_stress_rounds": 32},
+              "tool_versions": {name: subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True).strip()
+                                for name, cmd in commands.items()}}
+          data["tool_versions"]["kotlin"] = "2.1.20 (verified compiler archive)"
+          data["tool_versions"]["jna"] = "5.18.1 (verified archive)"
+          pathlib.Path(os.environ["out"], "metadata.json").write_text(json.dumps(data, indent=2) + "\n")
+          PY
+          rm -f target/native-sdk-ci/runner.jsonl
+          python3 scripts/sdk-runner-metrics.py before-sdk-gate
+          set +e
+          /usr/bin/time --quiet -o "$out/gate.time" \
+            -f 'PROFILE phase=sdk-gate wall_s=%e user_s=%U sys_s=%S max_rss_kb=%M exit=%x' \
+            bash scripts/check-native-sdks.sh 2>&1 | tee "$out/gate.log"
+          statuses=("${PIPESTATUS[@]}")
+          status=${statuses[0]}
+          if ((status == 0)); then status=${statuses[1]}; fi
+          set -e
+          python3 scripts/sdk-runner-metrics.py after-sdk-gate
+          cp target/native-sdk-ci/runner.jsonl "$out/runner.jsonl"
+          exit "$status"
+          ARM
+            then
+              member_status=0
+            else
+              member_status=$?
+              failed=1
+            fi
+            printf '%s\n' "$member_status" > "$out/member-exit-status.txt"
+            if ((member_status == 0)); then
+              if /usr/bin/time --quiet -o "$out/decoder.time" \
+                -f 'PROFILE phase=decoder wall_s=%e user_s=%U sys_s=%S max_rss_kb=%M exit=%x' \
+                bash -euo pipefail <<'DECODER' 2>&1 | tee "$out/decoder.log"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
+          archive="$CARGO_TARGET_DIR/packages/terminal-engine-c-$version-preview-x86_64-unknown-linux-gnu-directory.tar.gz"
+          mkdir -p "$out/sdk"
+          tar -xzf "$archive" --strip-components=1 -C "$out/sdk"
+          python3 scripts/report-native-runtime.py "$out/sdk/lib/libterminal_engine_interop.so.1" "$out/runtime.json"
+          source scripts/native-build-env.sh
+          te_native_build_env "$PWD"
+          te_native_rustflags "$PWD"
+          te_native_timed 'decoder Rust properties' cargo test --manifest-path crates/c/Cargo.toml --lib --release --locked --offline --features directory "${TE_NATIVE_CARGO_FLAGS[@]}" sdk::properties
+          te_native_timed 'decoder C properties' bash crates/c/decoder/run.sh --library "$out/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$out/decoder-report.json"
+          te_native_timed 'decoder instrumented C properties' bash crates/c/decoder/run.sh --library "$out/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$out/decoder-sanitized-report.json"
+          DECODER
+              then
+                decoder_status=0
+              else
+                decoder_status=$?
+                failed=1
+              fi
+              printf '%s\n' "$decoder_status" > "$out/decoder-exit-status.txt"
+            fi
+            rm -rf -- "$RUNNER_TEMP/sdk-$PAIR-$arm" "$out/sdk"
+          done
+          rm -rf -- "$snapshot"
+          exit "$failed"
+      - name: Preserve same-runner paired evidence
+        if: always() && matrix.paired
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-sdk-paired-${{ matrix.pair }}-${{ matrix.order }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          path: target/native-sdk-ci/paired/${{ matrix.pair }}/
       - name: Record runner before SDK gate
+        if: ${{ !matrix.paired }}
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py before-sdk-gate
       - name: Install all seven SDKs and replace only the native library
         id: sdk-gate
         shell: bash
+        if: ${{ !matrix.paired }}
         env:
           TE_SDK_STRESS: '1'
           TE_CI_LLD: ${{ inputs.scope == 'clients' && '1' || '0' }}
@@ -226,11 +417,12 @@ jobs:
           mkdir -p target/native-sdk-ci
           bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
       - name: Record runner after SDK gate
-        if: always() && steps.sdk-gate.outcome != 'skipped'
+        if: always() && !matrix.paired && steps.sdk-gate.outcome != 'skipped'
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py after-sdk-gate
       - name: Extract tested library and record runtime requirements
         shell: bash
+        if: ${{ !matrix.paired }}
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
           archive="$CARGO_TARGET_DIR/packages/terminal-engine-c-$version-preview-x86_64-unknown-linux-gnu-directory.tar.gz"
@@ -239,6 +431,7 @@ jobs:
           python3 scripts/report-native-runtime.py target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1 target/native-sdk-ci/runtime.json
       - name: Decoder rejection properties and instrumented boundary
         shell: bash
+        if: ${{ !matrix.paired }}
         run: |
           source scripts/native-build-env.sh
           te_native_build_env "$PWD"
@@ -249,6 +442,7 @@ jobs:
       - name: Preserve the exact tested SDK for release signing
         id: release-package
         if: >-
+          !matrix.paired &&
           inputs.release_artifact && github.event_name == 'workflow_dispatch' &&
           github.ref == 'refs/heads/main' &&
           github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork &&
@@ -273,13 +467,13 @@ jobs:
           compression-level: 0
           path: target/native-sdk-ci/release/
       - name: Save verified tool downloads
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.tool-cache.outputs.cache-hit != 'true'
+        if: ${{ !matrix.paired && github.ref == 'refs/heads/main' && !github.event.pull_request && steps.tool-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: target/native-language-toolchain/downloads
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
       - name: Remove workspace outputs from compiled cache
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true'
+        if: ${{ !matrix.paired && github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true' }}
         run: &prune-compiled-cache |
           # A new checkout always rebuilds these. Keep dependencies and Zig's build cache.
           cd "$CARGO_TARGET_DIR"
@@ -287,12 +481,13 @@ jobs:
           rm -rf packages release/examples release/libterminal_engine* release/terminal-engine-* \
             release/build/terminal-engine-vt-sys-*/out/ghostty-vt-source
       - name: Save verified compiled cache
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true'
+        if: ${{ !matrix.paired && github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: *seven-cache-paths
           key: ${{ steps.seven-cache.outputs.cache-primary-key }}
       - name: Preserve verified upgrade baseline and checksums
+        if: ${{ !matrix.paired }}
         uses: actions/upload-artifact@v4
         with:
           name: native-sdk-baseline-linux-x86_64-glibc-${{ github.sha }}
@@ -304,7 +499,7 @@ jobs:
             target/native-sdk-ci/baseline.tar.gz.sha256
             target/native-sdk-ci/runtime.json
       - name: Preserve validation logs and runtime reports
-        if: always()
+        if: always() && !matrix.paired
         uses: actions/upload-artifact@v4
         with:
           name: native-sdk-seven-language-log
