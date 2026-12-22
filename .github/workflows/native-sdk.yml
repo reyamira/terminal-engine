@@ -17,10 +17,10 @@ on:
   workflow_dispatch:
     inputs:
       mac_pilot:
-        description: 'Compare a Namespace Mac with GitHub macos-15 (requires approved runner access; may incur charges)'
+        description: 'Compare one extra Mac with GitHub macos-15. Check provider access and spending limits first. Charges may apply.'
         type: choice
         default: 'off'
-        options: ['off', '6x14', '12x28']
+        options: ['off', 'namespace-6x14', 'namespace-12x28', 'blacksmith-6vcpu', 'blacksmith-12vcpu']
 
 permissions:
   contents: read
@@ -161,14 +161,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep all release checks. Add only one paid shape per manual comparison.
-        runner: ${{ fromJSON(inputs.mac_pilot == '6x14' && '["ubuntu-24.04-arm","macos-15-intel","macos-15","nscloud-macos-sequoia-arm64-6x14"]' || inputs.mac_pilot == '12x28' && '["ubuntu-24.04-arm","macos-15-intel","macos-15","nscloud-macos-sequoia-arm64-12x28"]' || '["ubuntu-24.04-arm","macos-15-intel","macos-15"]') }}
+        # Never route automatic builds to third-party runners.
+        runner: >-
+          ${{ fromJSON(format('["ubuntu-24.04-arm","macos-15-intel","macos-15"{0}]',
+            inputs.mac_pilot == 'namespace-6x14' && ',"nscloud-macos-sequoia-arm64-6x14"' ||
+            inputs.mac_pilot == 'namespace-12x28' && ',"nscloud-macos-sequoia-arm64-12x28"' ||
+            inputs.mac_pilot == 'blacksmith-6vcpu' && ',"blacksmith-6vcpu-macos-15"' ||
+            inputs.mac_pilot == 'blacksmith-12vcpu' && ',"blacksmith-12vcpu-macos-15"' ||
+            '')) }}
     defaults:
       run:
         shell: bash
     env:
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: ${{ endsWith(matrix.runner, '-12x28') && '12' || endsWith(matrix.runner, '-6x14') && '6' || '2' }}
+      CARGO_BUILD_JOBS: >-
+        ${{ (endsWith(matrix.runner, '-12x28') || startsWith(matrix.runner, 'blacksmith-12vcpu-')) && '12' ||
+            (endsWith(matrix.runner, '-6x14') || startsWith(matrix.runner, 'blacksmith-6vcpu-')) && '6' || '2' }}
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
       CARGO_TARGET_DIR: target/native-sdk-platform/cargo
     steps:
