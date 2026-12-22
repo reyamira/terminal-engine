@@ -7,6 +7,9 @@ on:
         description: Comma-separated core,remote,bindings,operations groups, or all
         required: true
         type: string
+      vt_artifact:
+        type: string
+        default: ''
   workflow_dispatch:
 
 permissions:
@@ -21,7 +24,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_DIR: target/behavior/cargo
-      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
     steps:
       - name: Select contract groups
         id: groups
@@ -50,12 +52,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
-      # Every group enables engine sessions and the vendored Ghostty Zig build.
-      - uses: mlugg/setup-zig@v2
+      - uses: ./.github/actions/ghostty-vt
         with:
-          version: 0.17.1
-          # The workflow cache owns Zig's shared object cache as well.
-          use-cache: false
+          artifact: ${{ inputs.vt_artifact }}
       # PRs restore successful main snapshots but never publish compiled caches.
       - uses: actions/cache/restore@v4
         id: cache
@@ -96,7 +95,6 @@ jobs:
           steps.cache.outputs.cache-hit != 'true'
         run: |
           # Cargo removes matching artifacts and fingerprints without touching native dependencies.
-          # Keep Ghostty's staged source and native outputs together for safe cache reuse.
           cargo clean --profile test \
             -p terminal-engine \
             -p terminal-engine-remote \

@@ -1,0 +1,59 @@
+name: Set up Linux Ghostty VT
+description: Use this run's VT installation or restore the exact trusted build for Ubuntu 24.04 x86_64.
+inputs:
+  artifact:
+    description: Name of the installation built in this run on a shared cache miss.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      if: inputs.artifact != ''
+      with:
+        name: ${{ inputs.artifact }}
+        path: target/ci-vt
+    - id: identity
+      if: inputs.artifact == ''
+      shell: bash
+      run: |
+        key=$(python3 -B scripts/ci-vt.py key)
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@v4
+      if: inputs.artifact == ''
+      id: vt
+      with:
+        key: ${{ steps.identity.outputs.key }}
+        path: target/ci-vt
+    - uses: mlugg/setup-zig@v2
+      if: inputs.artifact == '' && steps.vt.outputs.cache-hit != 'true'
+      with:
+        version: 0.17.1
+        use-cache: false
+    - name: Build pinned VT once
+      id: build
+      if: inputs.artifact == '' && steps.vt.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        CARGO_TARGET_DIR: target/ci-vt-build
+        LIBGHOSTTY_VT_SYS_OPTIMIZE: ReleaseFast
+      run: python3 -B scripts/ci-vt.py build
+    - name: Verify VT inputs, headers and static library before use
+      shell: bash
+      run: |
+        python3 -B scripts/ci-vt.py verify
+        echo "TE_CI_VT=$GITHUB_WORKSPACE/target/ci-vt" >> "$GITHUB_ENV"
+        echo 'LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast' >> "$GITHUB_ENV"
+    - name: Link and run the independent VT example
+      if: steps.build.outcome == 'success'
+      shell: bash
+      env:
+        CARGO_TARGET_DIR: target/ci-vt-build
+      run: cargo run --locked -p terminal-engine-vt --features osc-context --example vt
+    # A PR can pass files to its own jobs, never to a trusted cache writer.
+    - uses: actions/cache/save@v4
+      if: >-
+        steps.build.outcome == 'success' && github.ref == 'refs/heads/main' &&
+        github.event_name != 'pull_request' && !github.event.repository.fork
+      with:
+        key: ${{ steps.identity.outputs.key }}
+        path: target/ci-vt

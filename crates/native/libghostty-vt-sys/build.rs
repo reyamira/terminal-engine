@@ -83,6 +83,7 @@ fn main() {
         return;
     }
     for name in [
+        "TE_CI_VT",
         "GHOSTTY_SOURCE_DIR",
         "GHOSTTY_SOURCE_ARCHIVE",
         "GHOSTTY_ZIG_SYSTEM_DIR",
@@ -97,6 +98,12 @@ fn main() {
             || env::var_os("GHOSTTY_SOURCE_ARCHIVE").is_none(),
         "set only one of GHOSTTY_SOURCE_DIR and GHOSTTY_SOURCE_ARCHIVE"
     );
+
+    if let Some(prefix) = env::var_os("TE_CI_VT") {
+        track_vt_inputs();
+        import_ci_vt(PathBuf::from(prefix));
+        return;
+    }
 
     if env::var_os("CARGO_FEATURE_OFFSCREEN").is_some() {
         offscreen::build();
@@ -115,14 +122,7 @@ fn main() {
         "Wasm targets support static linking only; disable the link-dynamic feature"
     );
 
-    println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SYS_CPU");
-    println!("cargo:rerun-if-env-changed=TERMINAL_ENGINE_GLIBC");
-    println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SYS_OPTIMIZE");
-    println!("cargo:rerun-if-env-changed=TARGET");
-    println!("cargo:rerun-if-env-changed=HOST");
-    println!("cargo:rerun-if-env-changed=DEBUG");
-    println!("cargo:rerun-if-env-changed=OPT_LEVEL");
-    println!("cargo:rerun-if-changed=build.rs");
+    track_vt_inputs();
 
     // An explicit source override should stay authoritative even when the
     // pkg-config feature is enabled, so local Ghostty checkouts remain easy to
@@ -144,6 +144,73 @@ fn main() {
     build_vendored(link_mode, &target);
 }
 
+fn track_vt_inputs() {
+    for name in [
+        "LIBGHOSTTY_VT_SYS_CPU",
+        "TERMINAL_ENGINE_GLIBC",
+        "LIBGHOSTTY_VT_SYS_OPTIMIZE",
+        "TARGET",
+        "HOST",
+        "DEBUG",
+        "OPT_LEVEL",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+}
+
+fn import_ci_vt(install_prefix: PathBuf) {
+    let target = env::var("TARGET").expect("TARGET must be set");
+    let host = env::var("HOST").expect("HOST must be set");
+    assert!(
+        host == "x86_64-unknown-linux-gnu" && target == host,
+        "TE_CI_VT requires host == target == x86_64-unknown-linux-gnu"
+    );
+    let link_mode = LinkMode::current();
+    assert!(
+        matches!(link_mode, LinkMode::Static)
+            && cfg!(feature = "kitty-graphics")
+            && cfg!(feature = "osc-context")
+            && !cfg!(feature = "offscreen")
+            && !cfg!(feature = "pkg-config")
+            && !cfg!(feature = "bindgen-tool"),
+        "TE_CI_VT requires static linking, kitty-graphics and osc-context, \
+         without offscreen, pkg-config or bindgen-tool"
+    );
+    assert!(
+        env::var_os("LIBGHOSTTY_VT_SYS_CPU").is_none_or(|cpu| cpu == "baseline"),
+        "TE_CI_VT requires the baseline CPU"
+    );
+    for name in [
+        "TERMINAL_ENGINE_GLIBC",
+        "GHOSTTY_SOURCE_DIR",
+        "GHOSTTY_SOURCE_ARCHIVE",
+        "GHOSTTY_ZIG_SYSTEM_DIR",
+    ] {
+        assert!(
+            env::var_os(name).is_none(),
+            "TE_CI_VT does not support an explicit {name} override"
+        );
+    }
+    assert!(
+        zig_optimize_mode() == "fast",
+        "TE_CI_VT requires effective ReleaseFast optimization"
+    );
+    assert!(
+        install_prefix.is_absolute() && install_prefix.is_dir(),
+        "TE_CI_VT must name an absolute, verified install directory: {}",
+        install_prefix.display()
+    );
+    // Cargo tracks the full tree, including the verified inventory and headers.
+    println!("cargo:rerun-if-changed={}", install_prefix.display());
+    let include_dir = install_prefix.join("include");
+    emit_install(link_mode, &target, &install_prefix, include_dir);
+    println!(
+        "cargo:warning=reusing verified CI libghostty-vt installation at {}",
+        install_prefix.display()
+    );
+}
+
 /// Build libghostty-vt from source via zig. The zig build itself generates
 /// shared and static artifacts plus pkg-config files in `share/pkgconfig/`.
 fn build_vendored(link_mode: LinkMode, target: &str) {
@@ -163,14 +230,6 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
     } else {
         install_prefix.join("include")
     };
-    // Tell the gen-bindings tool, a binary of this crate, which headers
-    // belong to this exact build. Cargo keeps one build output per feature
-    // set and profile, and ones from before a pin bump still hold the old
-    // headers, so scanning the target directory can find stale ones.
-    println!(
-        "cargo:rustc-env=LIBGHOSTTY_VT_SYS_INCLUDE_DIR={}",
-        include_dir.display()
-    );
     let zig_cache_dir = out_dir.join("zig-cache");
     let zig_global_cache_dir = offscreen::global_cache_dir(&out_dir, "zig-global-cache");
 
@@ -279,11 +338,19 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
         extract_xcframework_lib(&install_prefix, platform);
     }
 
-    let lib_dir = install_prefix.join("lib");
-    let search_dirs = library_search_dirs(target, &install_prefix);
     if ios_platform.is_none() {
-        warn_unused_xcframework(&lib_dir);
+        warn_unused_xcframework(&install_prefix.join("lib"));
     }
+    emit_install(link_mode, target, &install_prefix, include_dir);
+}
+
+fn emit_install(link_mode: LinkMode, target: &str, install_prefix: &Path, include_dir: PathBuf) {
+    // Keep the binding tool on the headers for this exact installation.
+    println!(
+        "cargo:rustc-env=LIBGHOSTTY_VT_SYS_INCLUDE_DIR={}",
+        include_dir.display()
+    );
+    let search_dirs = library_search_dirs(target, install_prefix);
 
     let has_requested_library = search_dirs.iter().any(|dir| {
         std::fs::read_dir(dir)

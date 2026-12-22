@@ -42,6 +42,8 @@ jobs:
       clients: ${{ steps.plan.outputs.clients }}
       source: ${{ steps.plan.outputs.source }}
       gpu: ${{ steps.plan.outputs.gpu }}
+      vt: ${{ steps.plan.outputs.vt }}
+      vt_hit: ${{ steps.vt.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,30 +62,72 @@ jobs:
       - name: Check browser package metadata
         if: steps.plan.outputs.browser == 'true' && inputs.mode != 'release'
         run: python3 -B scripts/package-browser.py check
+      - name: Identify the shared Linux VT build
+        if: steps.plan.outputs.vt != ''
+        id: identity
+        run: |
+          key=$(python3 -B scripts/ci-vt.py key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Check for a trusted VT installation without downloading it
+        if: steps.plan.outputs.vt != ''
+        id: vt
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.identity.outputs.key }}
+          path: target/ci-vt
+          lookup-only: true
+
+  vt:
+    name: Build shared Linux Ghostty VT
+    needs: plan
+    if: needs.plan.outputs.vt != '' && needs.plan.outputs.vt_hit != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      artifact: ${{ steps.share.outputs.artifact-id && format('ghostty-vt-{0}', github.run_attempt) || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: ./.github/actions/ghostty-vt
+      - name: Share VT with this run only
+        if: needs.plan.outputs.vt == 'share'
+        id: share
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghostty-vt-${{ github.run_attempt }}
+          path: target/ci-vt
+          if-no-files-found: error
+          retention-days: 1
 
   contracts:
-    needs: plan
-    if: needs.plan.outputs.groups != ''
+    # A cache hit skips the producer. A failed producer must still stop its consumers.
+    needs: [plan, vt]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.groups != '' }}
     uses: ./.github/workflows/behavior.yml
     with:
       groups: ${{ needs.plan.outputs.groups }}
+      vt_artifact: ${{ needs.vt.outputs.artifact }}
 
   native:
-    needs: plan
-    if: needs.plan.outputs.clients == 'true'
+    needs: [plan, vt]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.clients == 'true' }}
     uses: ./.github/workflows/native-sdk.yml
     with:
       scope: ${{ github.event_name == 'workflow_dispatch' && 'full' || 'clients' }}
       apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
+      vt_artifact: ${{ needs.vt.outputs.artifact }}
 
   portable:
-    needs: plan
-    if: needs.plan.outputs.source == 'true' || needs.plan.outputs.gpu == 'true'
+    needs: [plan, vt]
+    if: ${{ !cancelled() && !failure() && (needs.plan.outputs.source == 'true' || needs.plan.outputs.gpu == 'true') }}
     uses: ./.github/workflows/gpu-portability.yml
     with:
       source: ${{ needs.plan.outputs.source == 'true' }}
       compile: ${{ needs.plan.outputs.gpu == 'true' }}
       apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
+      vt_artifact: ${{ needs.vt.outputs.artifact }}
 
   archives:
     needs: plan

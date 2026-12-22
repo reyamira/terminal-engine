@@ -51,11 +51,22 @@ def affected(paths):
         elif path == ".github/workflows/browser-artifacts.yml":
             checks.add("browser")
         elif not path.startswith(("examples/", "fuzz/", "crates/node/", "scripts/")) or path in (
-            "scripts/ci.py", "scripts/test-ci.py"
+            "scripts/ci.py", "scripts/test-ci.py", "scripts/ci-vt.py"
         ):
             # Shared manifests, VT, build configuration and unknown inputs: don't guess.
             return ROUTINE
     return checks
+
+
+def vt_consumers(checks):
+    # Every selected contract group runs in one job.
+    return bool(checks & CONTRACTS) + ("clients" in checks) + ("gpu" in checks)
+
+
+def vt_mode(checks):
+    if "seed-vt" in checks:
+        return "seed"
+    return "share" if vt_consumers(checks) > 1 else ""
 
 
 def api(path):
@@ -99,14 +110,13 @@ def git(*args):
 def plan(event, payload, repo):
     if event == "workflow_dispatch":
         return ROUTINE, "Full manual validation"
+    proof = None
     if event == "pull_request":
         base = payload["pull_request"]["base"]["sha"]
     elif event == "push":
         base = payload["before"]
         tree, *parents = git("show", "-s", "--format=%T %P", "HEAD").decode().split()
         proof = verified_merge(repo, base, parents, tree)
-        if proof:
-            return set(), f"Identical merge tree and parents: [successful PR validation]({proof})"
     else:
         raise ValueError(f"Unexpected CI event: {event}")
     try:
@@ -115,6 +125,10 @@ def plan(event, payload, repo):
     except subprocess.CalledProcessError:
         return ROUTINE, "Base unavailable: run all Linux checks"
     paths = os.fsdecode(diff).split("\0")[:-1]
+    if proof:
+        # Check for an evicted VT cache after a relevant merge. Never build for docs alone.
+        checks = {"seed-vt"} if vt_consumers(affected(paths)) else set()
+        return checks, f"Identical merge tree and parents: [successful PR validation]({proof})"
     return affected(paths), f"{len(paths)} changed paths"
 
 
@@ -124,6 +138,7 @@ def main():
                           env["GITHUB_REPOSITORY"])
     with open(env["GITHUB_OUTPUT"], "a") as output:
         print("groups=" + ",".join(sorted(checks & CONTRACTS)), file=output)
+        print(f"vt={vt_mode(checks)}", file=output)
         for name in sorted(ROUTINE - CONTRACTS):
             print(f"{name}={str(name in checks).lower()}", file=output)
     with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:

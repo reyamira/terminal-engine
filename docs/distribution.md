@@ -212,6 +212,10 @@ not every SDK installer. C and wrapper changes run all seven installed clients.
 For rendering changes, the portable job compiles and links the Linux Vulkan consumers.
 The run summary lists the selected checks.
 
+The Linux x86_64 contract, SDK and Vulkan jobs share one optimized static Ghostty VT build.
+CI checks the native inputs and file checksums before use. Only `main` can save this build for later runs.
+When native inputs change, `main` can build and check VT once after a merge without repeating the PR checks.
+
 On a merge, CI reuses successful same-repository PR validation only for the same source tree and both parents.
 Missing evidence, different parents or a changed tree require fresh checks.
 This does not authorize publication or replace release checks. A new PR revision cancels its superseded run.
