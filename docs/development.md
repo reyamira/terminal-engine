@@ -70,6 +70,142 @@ The default command without `--act-plan` remains offline.
 See the official [event and job options](https://nektosact.com/usage/index.html) for act's simulation limits.
 Local success does not prove hosted permissions, attestations, cache trust, or publication behavior.
 
+### Compare seven-SDK CI timings
+
+Use only `native-sdk.yml` with `scope=clients` on GitHub's `ubuntu-24.04` x86_64 runners.
+Do not use a release workflow, `scope=full`, or another runner provider for this comparison.
+Timing is diagnostic evidence, not an automatic performance gate.
+Keep all existing correctness checks enabled.
+
+Before scheduling runs, define A, B, the intended change, and the expected affected phase.
+Pin both revisions and use the same profiling code on each.
+Set `sdk_profile=true` for both revisions to enable `TE_SDK_PROFILE=1`.
+For an authorized comparison, dispatch each selected ref with:
+
+```sh
+gh workflow run native-sdk.yml --ref "$REF" \
+  -f scope=clients -f apple_runner=github -f sdk_profile=true
+```
+
+Run five matched pairs, alternating A/B and B/A order.
+Schedule one comparison job at a time, close together, without overlapping repository builds.
+Each job must use a fresh hosted runner; do not substitute repeated commands in one warm checkout.
+Record every run ID, attempt, source SHA, order, and exclusion reason.
+Do not discard slow successful runs after seeing their timings.
+
+Match the runner image version, CPU model, available CPU count, CPU quota, tool versions, features, and stress settings.
+Match the restored VT, compiled dependency, and language-tool cache keys, not only the requested cache key.
+Separate exact hits, fallback hits, and misses.
+Keep cold-cache measurements separate from warm-cache measurements.
+Do not delete shared caches to create a cold sample.
+If an image or cache changes during collection, start a separate group.
+If these conditions cannot be matched, report the comparison as inconclusive.
+Hosted runners can still differ in host load and CPU frequency under matched labels.
+
+Collect existing evidence without starting another run:
+
+```sh
+run=51181810507
+attempt=1
+mkdir -p "target/sdk-comparison/$run-$attempt"
+gh run view "$run" --attempt "$attempt" \
+  --json databaseId,attempt,headSha,event,createdAt,startedAt,conclusion,url,jobs \
+  > "target/sdk-comparison/$run-$attempt/run.json"
+gh run view "$run" --attempt "$attempt" --log \
+  > "target/sdk-comparison/$run-$attempt/run.log"
+gh run download "$run" \
+  --name native-sdk-seven-language-log \
+  --dir "target/sdk-comparison/$run-$attempt/artifact"
+```
+
+Artifact selection is run-scoped, not attempt-scoped; match record timestamps to the chosen attempt.
+If artifacts have expired, report missing evidence rather than treating it as a zero measurement.
+
+Use the named seven-SDK job, not the entire workflow duration.
+Record job wall time, the SDK step interval, and `DURATION SDK gate` separately.
+The gate duration starts after tool checks and excludes workflow setup, cache restore, decoder checks, and artifact uploads.
+The API step interval also includes shell startup and uses second-resolution timestamps.
+Record setup and cache durations separately so a faster gate cannot hide slower preparation.
+Creation-to-job-start time includes dependencies and scheduling; it is not pure runner queue time.
+Compare job time with the sum of non-skipped step intervals to locate unattributed overhead.
+Do not use skipped-job timestamps; GitHub can report their completion before their start.
+
+For each matched pair, report `B - A` seconds and `100 * (B / A - 1)` percent.
+Report each group's median, minimum, maximum, and median absolute deviation (MAD).
+MAD is the median absolute distance from that group's median.
+Report the median paired change; do not compare only the fastest runs.
+Choose a practical threshold before collecting results: by default, both 5 seconds and 5% of the baseline gate median.
+Treat that threshold as a review trigger, not a CI failure condition or a statistical confidence bound.
+For a candidate improvement, all five paired gate changes must favor B.
+The median saving must exceed both thresholds.
+The absolute median paired change must also exceed twice the larger group MAD.
+Require the affected phase to support the explanation and job wall time to show no material offsetting regression.
+Apply the same rules in reverse for a candidate regression.
+Call smaller, stable changes “no material change.”
+Call mixed directions, large spread, missing samples, or unmatched conditions “inconclusive.”
+Add matched pairs only under a stated collection limit; do not rerun until a preferred result appears.
+Keep correctness failures separate and investigate them before drawing performance conclusions.
+
+#### Read the profile and runner evidence
+
+The `native-sdk-seven-language-log` artifact contains `gate.log` and `runner.jsonl`.
+Profiling adds `PROFILE` records to `gate.log`; normal validation does not require profiling.
+Records identify package, compatibility-library, preparation, client-check, and replay phases.
+Each record includes `phase`, `started_s`, `wall_s`, `user_s`, `sys_s`, `max_rss_kb`, and `exit`.
+Client checks include packaging, compilation, and candidate/replacement checks; they are not pure compiler measurements.
+User and system CPU include waited-for descendants.
+Maximum RSS describes the largest process measurement, not total concurrent memory.
+Compare `[started_s, started_s + wall_s]` intervals to see overlap.
+Do not add overlapping wall times or infer completion order from log order.
+Buffered task output appears in task order.
+The existing `PASS` and `DURATION` values have integer-second resolution.
+
+Runner records bracket `before-cache-restore`, `after-cache-restore`, `before-sdk-gate`, and `after-sdk-gate`.
+Use each after-record's `interval` with its matching before-record.
+Compare CPU identity and capacity before comparing elapsed time.
+Inspect CPU busy, I/O wait, steal, pressure stalls, cgroup throttling, memory, and I/O deltas where available.
+High CPU time with high wall time can indicate more work or less parallel progress.
+Similar task CPU time with higher wall time can indicate waiting or contention.
+Neither pattern proves a cause without matching phase and runner evidence.
+Host counters cover all VM work; cgroup counters cover all work in their scope.
+Snapshots can miss bursts and CPU-frequency effects.
+Virtual machines can hide steal and pressure information.
+Treat unavailable or reset counters as unknown, not zero.
+Do not sum I/O counters across stacked disk devices.
+These records explain conditions; they do not turn shared runners into controlled hardware.
+
+#### Historical evidence and limits
+
+The following successful PR runs used image `ubuntu-24.04` version `20261129.29.1`:
+[51181810507](https://github.com/reyamira/terminal-engine/actions/runs/51181810507) and
+[51183159887](https://github.com/reyamira/terminal-engine/actions/runs/51183159887).
+Both restored the same VT key, compiled-cache fallback key, and language-tool key.
+
+| Measurement | 51181810507 | 51183159887 |
+| --- | ---: | ---: |
+| Seven-SDK job wall | 186 s | 229 s |
+| Creation to job start, including dependencies | 13 s | 18 s |
+| Job start after planner completion | 3 s | 2 s |
+| Rust/Python setup step | 18 s | 10 s |
+| Compiled-cache restore step | 16 s | 19 s |
+| SDK step interval | 121 s | 170 s |
+| `DURATION SDK gate` | 121 s | 169 s |
+| Initial Cargo compilation, Cargo's timer | 17.73 s | 25.22 s |
+| Fixture Cargo compilation, Cargo's timer | 20.44 s | 29.91 s |
+| Swift client check | 64 s | 91 s |
+| Kotlin client check | 63 s | 90 s |
+| Unattributed job time beyond step intervals | 5 s | 5 s |
+
+The gate increased by 48 seconds, or 39.7%; total job time increased by 43 seconds.
+The six non-C client checks increased by approximately 42–51%.
+This broad slowdown is consistent with a runner-wide effect, but does not establish its cause.
+The API intervals show no inter-step scheduling gap that explains the increase.
+Unattributed job overhead remained 5 seconds in both runs.
+Buffered parallel-task logs cannot establish internal idle gaps; use profile intervals for that question.
+The setup change and different revisions prevent a controlled A/B conclusion.
+Two unmatched samples show spread, not a reliable variance estimate or evidence that the change caused a regression.
+Neither run contains the new CPU-time and runner snapshots needed to distinguish extra work from slower execution.
+
 ## Build and examples
 
 Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.1, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.

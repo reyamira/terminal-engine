@@ -20,6 +20,7 @@ class Routing(unittest.TestCase):
             ("src/graphics/mod.rs", {"source", "gpu"}),
             ("src/observability/mod.rs", ci.CONTRACTS | {"gpu", "source"}),
             ("scripts/browser_package.py", {"source", "clients", "browser"}),
+            ("scripts/sdk-runner-metrics.py", {"source", "clients"}),
             ("Cargo.lock", ci.ROUTINE),
             ("crates/native/libghostty-vt-sys/native/inputs.rs", ci.ROUTINE),
             ("scripts/ci-vt.py", ci.ROUTINE),

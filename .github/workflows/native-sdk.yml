@@ -18,6 +18,10 @@ on:
         description: 'Expose the tested Linux SDK only for the trusted main release dispatch.'
         type: boolean
         default: false
+      sdk_profile:
+        description: 'Record SDK build and client CPU, wall time and maximum RSS.'
+        type: boolean
+        default: false
     outputs:
       package_id:
         value: ${{ jobs.seven-sdks.outputs.package_id }}
@@ -40,6 +44,10 @@ on:
       release_sha:
         description: 'Optional full commit SHA to check on Apple Silicon only.'
         type: string
+      sdk_profile:
+        description: 'Record SDK build and client CPU, wall time and maximum RSS.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -106,6 +114,10 @@ jobs:
         with:
           artifact: ${{ inputs.vt_artifact }}
       # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
+      - name: Record runner before dependency cache restores
+        id: before-cache
+        continue-on-error: true
+        run: python3 scripts/sdk-runner-metrics.py before-cache-restore
       - uses: actions/cache/restore@v4
         id: seven-cache
         with:
@@ -121,6 +133,10 @@ jobs:
         with:
           path: target/native-language-toolchain/downloads
           key: native-tools-v1-kotlin2.1.20-jna5.18.1
+      - name: Record runner after dependency cache restores
+        if: always() && steps.before-cache.outcome != 'skipped'
+        continue-on-error: true
+        run: python3 scripts/sdk-runner-metrics.py after-cache-restore
       - name: Select compatible installed SDKs
         id: installed-sdks
         shell: bash
@@ -195,14 +211,23 @@ jobs:
           unzip -q "$kotlin" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
+      - name: Record runner before SDK gate
+        continue-on-error: true
+        run: python3 scripts/sdk-runner-metrics.py before-sdk-gate
       - name: Install all seven SDKs and replace only the native library
+        id: sdk-gate
         shell: bash
         env:
           TE_SDK_STRESS: '1'
           TE_CI_LLD: ${{ inputs.scope == 'clients' && '1' || '0' }}
+          TE_SDK_PROFILE: ${{ inputs.sdk_profile && '1' || '0' }}
         run: |
           mkdir -p target/native-sdk-ci
           bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
+      - name: Record runner after SDK gate
+        if: always() && steps.sdk-gate.outcome != 'skipped'
+        continue-on-error: true
+        run: python3 scripts/sdk-runner-metrics.py after-sdk-gate
       - name: Extract tested library and record runtime requirements
         shell: bash
         run: |
@@ -285,6 +310,7 @@ jobs:
           if-no-files-found: warn
           path: |
             target/native-sdk-ci/gate.log
+            target/native-sdk-ci/runner.jsonl
             target/native-sdk-ci/runtime.json
             target/native-sdk-ci/decoder-report.json
             target/native-sdk-ci/decoder-sanitized-report.json
