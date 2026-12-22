@@ -15,12 +15,18 @@ on:
     branches: [main]
     paths: *paths
   workflow_dispatch:
+    inputs:
+      mac_pilot:
+        description: 'Compare a Namespace Mac with GitHub macos-15 (requires approved runner access; may incur charges)'
+        type: choice
+        default: 'off'
+        options: ['off', '6x14', '12x28']
 
 permissions:
   contents: read
 
 concurrency:
-  group: native-sdk-${{ github.ref }}
+  group: native-sdk-${{ github.ref }}-${{ inputs.mac_pilot || 'off' }}
   cancel-in-progress: true
 
 jobs:
@@ -155,13 +161,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04-arm, macos-15-intel, macos-15]
+        # Keep all release checks. Add only one paid shape per manual comparison.
+        runner: ${{ fromJSON(inputs.mac_pilot == '6x14' && '["ubuntu-24.04-arm","macos-15-intel","macos-15","nscloud-macos-sequoia-arm64-6x14"]' || inputs.mac_pilot == '12x28' && '["ubuntu-24.04-arm","macos-15-intel","macos-15","nscloud-macos-sequoia-arm64-12x28"]' || '["ubuntu-24.04-arm","macos-15-intel","macos-15"]') }}
     defaults:
       run:
         shell: bash
     env:
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: ${{ endsWith(matrix.runner, '-12x28') && '12' || endsWith(matrix.runner, '-6x14') && '6' || '2' }}
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
       CARGO_TARGET_DIR: target/native-sdk-platform/cargo
     steps:
@@ -173,8 +180,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Record Apple Silicon benchmark environment
+        if: runner.os == 'macOS' && runner.arch == 'ARM64' && inputs.mac_pilot && inputs.mac_pilot != 'off'
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+          echo "Cargo workers: $CARGO_BUILD_JOBS"
+          sysctl hw.ncpu hw.memsize
       - uses: actions/cache/restore@v4
         id: platform-cache
+        # Compare cold builds, not an established GitHub cache with a new runner.
+        if: runner.os != 'macOS' || runner.arch != 'ARM64' || !inputs.mac_pilot || inputs.mac_pilot == 'off'
         with:
           path: &platform-cache-paths |
             ~/.cargo/registry
@@ -192,7 +208,7 @@ jobs:
           mkdir -p target/native-sdk-platform/result
           bash scripts/check-native-platform.sh target/native-sdk-platform/result 2>&1 | tee target/native-sdk-platform/check.log
       - name: Save verified compiled cache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.platform-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *platform-cache-paths
