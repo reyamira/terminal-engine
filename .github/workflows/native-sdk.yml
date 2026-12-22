@@ -85,18 +85,48 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install Rust and Python tools while checking installed SDKs
+      - name: Start Swift detection and install Rust and Python tools
+        shell: bash
+        run: |
+          # A cold Swift launch can take 20s. Hold the lock through the probe
+          # so the reader after cache restore never sees a partial version.
+          exec 9>"$RUNNER_TEMP/swift-version"
+          flock 9
+          (version=$(swift --version) && printf '%s\n' "$version") </dev/null >&9 2>/dev/null &
+          exec 9>&-
+
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update &
+          rust=$!
+          status=0
+          python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1 || status=$?
+          wait "$rust" || status=$?
+          if ((status)); then exit "$status"; fi
+          rustc --version
+      - uses: ./.github/actions/ghostty-vt
+        with:
+          artifact: ${{ inputs.vt_artifact }}
+      # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
+      - uses: actions/cache/restore@v4
+        id: seven-cache
+        with:
+          path: &seven-cache-paths |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/native-sdk-ci/cargo
+            .zig-cache
+          key: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-sdks.sh') }}
+          restore-keys: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-
+      - uses: actions/cache/restore@v4
+        id: tool-cache
+        with:
+          path: target/native-language-toolchain/downloads
+          key: native-tools-v1-kotlin2.1.20-jna5.18.1
+      - name: Select compatible installed SDKs
         id: installed-sdks
         shell: bash
         env:
           FULL: ${{ inputs.scope == 'full' }}
         run: |
-          # Ubuntu provides rustup. Join both installs before any build uses them.
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update &
-          rust=$!
-          python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1 &
-          pip=$!
-
           if [[ $(node --version 2>/dev/null) =~ ^v22\.[0-9]+\.[0-9]+$ ]] && command -v npm >/dev/null; then
             echo 'node=true' >> "$GITHUB_OUTPUT"
           fi
@@ -110,7 +140,8 @@ jobs:
             echo 'dotnet=true' >> "$GITHUB_OUTPUT"
           fi
           # Routine checks reuse compatible Swift 6; manual full checks retain 6.2.
-          swift_version=$(swift --version 2>/dev/null || true)
+          probe=$RUNNER_TEMP/swift-version
+          swift_version=$(flock --shared "$probe" cat "$probe")
           if [[ $swift_version =~ ^Swift\ version\ 6\.([0-9]+)(\.[0-9]+)?[[:space:]] ]]; then
             swift_minor=${BASH_REMATCH[1]}
             if ((swift_minor >= 2)) && [[ $FULL != true || $swift_minor == 2 ]]; then
@@ -118,14 +149,6 @@ jobs:
               echo 'swift=true' >> "$GITHUB_OUTPUT"
             fi
           fi
-          status=0
-          wait "$rust" || status=$?
-          wait "$pip" || status=$?
-          if ((status)); then exit "$status"; fi
-          rustc --version
-      - uses: ./.github/actions/ghostty-vt
-        with:
-          artifact: ${{ inputs.vt_artifact }}
       - uses: actions/setup-node@v4
         if: steps.installed-sdks.outputs.node != 'true'
         with:
@@ -147,22 +170,6 @@ jobs:
         if: steps.installed-sdks.outputs.swift != 'true'
         with:
           swift-version: '6.2'
-      # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
-      - uses: actions/cache/restore@v4
-        id: seven-cache
-        with:
-          path: &seven-cache-paths |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target/native-sdk-ci/cargo
-            .zig-cache
-          key: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-sdks.sh') }}
-          restore-keys: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-
-      - uses: actions/cache/restore@v4
-        id: tool-cache
-        with:
-          path: target/native-language-toolchain/downloads
-          key: native-tools-v1-kotlin2.1.20-jna5.18.1
       - name: Prepare Kotlin, JNA and locked Cargo dependencies
         shell: bash
         run: |
