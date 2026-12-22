@@ -251,8 +251,9 @@ export function bindInput({ input, terminal, send, signal, canWrite, pasteContro
     wheelX += event.deltaX * scale;
     const vertical = Math.max(-24, Math.min(24, Math.trunc(wheelY)));
     const horizontal = Math.max(-24, Math.min(24, Math.trunc(wheelX)));
-    wheelY -= vertical;
-    wheelX -= horizontal;
+    // Carry sub-line motion only. Excess whole lines must not delay a reversal.
+    wheelY %= 1;
+    wheelX %= 1;
     event.preventDefault();
     if (reportsMouse() && !event.shiftKey) {
       if (!writable()) return;

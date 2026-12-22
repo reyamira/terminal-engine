@@ -81,6 +81,38 @@ function setup(limits = {}) {
   t.dispose();
 }
 
+for (const axis of ['deltaY', 'deltaX']) {
+  for (const direction of [1, -1]) {
+    const t = setup();
+    t.terminal.grid.getBoundingClientRect = () => ({ height: 24 * 21 });
+    const pixels = delta => t.fire(t.terminal, 'wheel', { deltaMode: 0, [axis]: delta * direction });
+    pixels(3200);
+    pixels(-160);
+    assert.deepEqual(t.sent.map(event => event.lines), [-24 * direction, 7 * direction],
+      `${axis}: oversized gestures reverse immediately`);
+    t.dispose();
+  }
+}
+
+{
+  const t = setup();
+  const wheel = (deltaY, deltaX) => t.fire(t.terminal, 'wheel', { deltaY, deltaX });
+  wheel(2, 0);
+  wheel(0, -3);
+  assert.deepEqual(t.sent.splice(0), [{ type: 'scroll', lines: -2 }, { type: 'scroll', lines: 3 }]);
+  t.terminal.dataset.mouseTracking = 'any';
+  wheel(-50.5, 60.25);
+  assert.deepEqual(t.sent.splice(0).map(event => event.button),
+    [...Array(24).fill('wheel_up'), ...Array(24).fill('wheel_right')], 'each axis bounds mouse reports');
+  wheel(-0.25, 0.5);
+  assert.equal(t.sent.length, 0);
+  wheel(-0.25, 0.25);
+  wheel(1, -1);
+  assert.deepEqual(t.sent.map(event => event.button), ['wheel_up', 'wheel_right', 'wheel_down', 'wheel_left'],
+    'fractional remainders accumulate independently and whole lines do not carry over');
+  t.dispose();
+}
+
 {
   const t = setup();
   t.fire(t.input, 'compositionstart');
