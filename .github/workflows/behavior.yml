@@ -22,6 +22,8 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_DIR: target/behavior/cargo
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+      # Cargo's unoptimized test profile still selects ReleaseFast in the VT build.
+      LIBGHOSTTY_VT_SYS_OPTIMIZE: ${{ github.event_name == 'workflow_dispatch' && 'ReleaseFast' || 'Debug' }}
     steps:
       - name: Select contract groups
         id: groups

@@ -53,6 +53,8 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+      # Apply the same VT mode to both the SDK and the remote fixtures.
+      LIBGHOSTTY_VT_SYS_OPTIMIZE: ${{ github.event_name == 'workflow_dispatch' && 'ReleaseFast' || 'Debug' }}
       CARGO_TARGET_DIR: target/native-sdk-ci/cargo
       TE_SDK_SAVE_BASELINE: ${{ github.workspace }}/target/native-sdk-ci/baseline.tar.gz
     steps:
