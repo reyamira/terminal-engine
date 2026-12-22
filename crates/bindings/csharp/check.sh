@@ -27,8 +27,24 @@ build=$out/build
 client=$build/client
 export DOTNET_CLI_HOME=$build/home NUGET_PACKAGES=$build/packages
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 MSBUILDDISABLENODEREUSE=1
-export UseSharedCompilation=false NuGetAudit=false
-mkdir -p "$DOTNET_CLI_HOME" "$build/consumer"
+if [[ ${TMPDIR+x} ]]; then previous_tmpdir=$TMPDIR; fi
+export UseSharedCompilation=true NuGetAudit=false TMPDIR=$build/tmp
+mkdir -p "$DOTNET_CLI_HOME" "$TMPDIR" "$build/consumer"
+# Reuse Roslyn only within this proof. Never connect to, or stop, a user's server.
+export SharedCompilationId=terminal-engine-csharp-$BASHPID-$RANDOM
+export TerminalEngineCompilerServerPathFile=$build/compiler-server
+stop_compiler() {
+    trap - EXIT
+    if [[ -s $TerminalEngineCompilerServerPathFile ]]; then
+        timeout --kill-after=1s 10s dotnet exec "$(<"$TerminalEngineCompilerServerPathFile")" \
+            "-pipename:$SharedCompilationId" -shutdown >&2
+        rm -- "$TerminalEngineCompilerServerPathFile"
+    fi
+    if [[ ${previous_tmpdir+x} ]]; then export TMPDIR=$previous_tmpdir; else unset TMPDIR; fi
+}
+trap stop_compiler EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 package=$(bash "$here/package.sh" "$sdk" "$build/feed")
 version=${package##*/TerminalEngine.}
 version=${version%.nupkg}
@@ -47,6 +63,7 @@ cp "$here"/proof/* "$build/consumer/"
 # Debug symbols would record the build directory.
 dotnet publish "$build/consumer/Proof.csproj" --configuration Release --output "$client" \
     -p:TerminalEngineVersion="$version" -p:RestoreConfigFile="$build/consumer/nuget.config" -p:DebugType=none
+stop_compiler
 # The package installs its own library. Later runs replace it through this link.
 installed=$client/runtimes/linux-x64/native/libterminal_engine_interop.so
 cmp "$sdk/lib/libterminal_engine_interop.so.1" "$installed"

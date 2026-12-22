@@ -23,8 +23,8 @@ export XDG_CACHE_HOME="$build/cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$build/module-cache" CLANG_MODULE_CACHE_PATH="$build/module-cache"
 "$PYTHON" -I "$bindings/swift/parity.py" "$sdk/schema.json" "$consumer/Sources/APIParity/schema.swift"
 
-# Package through the public producer, then consume only its extracted archive.
-bash "$bindings/package-native.sh" swift --directory --out-dir "$build/generated" --library "$sdk/$library"
+# The isolated consumer validates compilation after extraction; do not build twice.
+bash "$bindings/package-native.sh" swift --skip-build --directory --out-dir "$build/generated" --library "$sdk/$library"
 tar -xzf "$build/generated/swift-package.tar.gz" -C "$build/installed"
 cp "$bindings/swift/proof.swift" "$consumer/Sources/LocalProof/proof.swift"
 cp "$bindings/swift/remote-proof.swift" "$consumer/Sources/RemoteProof/proof.swift"

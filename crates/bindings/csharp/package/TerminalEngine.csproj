@@ -22,4 +22,9 @@
     <None Include="notices/**" Pack="true" PackagePath="notices/" />
     <None Include="BUILD.json" Pack="true" PackagePath="/" />
   </ItemGroup>
+  <Target Name="RecordCompilerServerPath" BeforeTargets="CoreCompile"
+          Condition="'$(TerminalEngineCompilerServerPathFile)' != ''">
+    <WriteLinesToFile File="$(TerminalEngineCompilerServerPathFile)"
+                      Lines="$(RoslynTargetsPath)/bincore/VBCSCompiler.dll" Overwrite="true" />
+  </Target>
 </Project>
