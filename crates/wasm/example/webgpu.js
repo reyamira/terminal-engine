@@ -62,6 +62,7 @@ class WebGpuSurface {
   #disposed = false;
   #recovery = null;
   #effectRequest = 0;
+  #animations = new Map();
   /** Called when a draw is needed for a reason other than terminal output. */
   onInvalidate = null;
 
@@ -108,6 +109,10 @@ class WebGpuSurface {
     if (this.#disposed) return;
     if (this.#options.onError) this.#options.onError(error);
     else console.error(error);
+  };
+
+  #visibilityChanged = () => {
+    if (!this.#canvas.ownerDocument.hidden) this.onInvalidate?.();
   };
 
   /**
@@ -237,6 +242,84 @@ class WebGpuSurface {
     this.onInvalidate?.();
   }
 
+  /** Animate printed ASCII cells without changing the terminal's text. */
+  animateCells({ column, row, columns, rows, intervalMs = 50, frame }) {
+    if (this.#disposed) throw new Error('The surface is disposed');
+    const fromCursor = row !== null && typeof row === 'object';
+    const requestedRow = fromCursor ? row.fromCursor : row;
+    for (const [name, value, minimum, maximum] of [
+      ['column', column, 0, 0xffffffff],
+      [fromCursor ? 'row.fromCursor' : 'row', requestedRow, -0x80000000, 0x7fffffff],
+      ['columns', columns, 1, 0xffffffff],
+      ['rows', rows, 1, 0xffffffff],
+    ]) {
+      if (!Number.isInteger(value) || value < minimum || value > maximum) {
+        throw new RangeError(`${name} must be an integer from ${minimum} to ${maximum}`);
+      }
+    }
+    if (!(intervalMs > 0 && intervalMs <= 0x7fffffff) || !Number.isFinite(intervalMs)) {
+      throw new RangeError('intervalMs must be positive and at most 2147483647');
+    }
+    if (typeof frame !== 'function') throw new TypeError('frame must be a function');
+    row = fromCursor ? this.#renderer.liveCursorRow(this.#terminal) + requestedRow : requestedRow;
+    if (row < -0x80000000 || row > 0x7fffffff) throw new RangeError('The resolved row must fit a signed 32-bit integer');
+    const id = this.#renderer.anchorCells(this.#terminal, column, row, columns, rows);
+    const started = performance.now();
+    if (!this.#animations.size) this.#canvas.ownerDocument.addEventListener('visibilitychange', this.#visibilityChanged);
+    this.#animations.set(id, { frame, rows, maxLineLength: 32 * columns + 16, intervalMs, started, nextFrame: started });
+    this.onInvalidate?.();
+    return { dispose: () => this.#removeAnimation(id) };
+  }
+
+  #removeAnimation(id, invalidate = true) {
+    if (!this.#animations.delete(id)) return;
+    if (!this.#animations.size) this.#canvas.ownerDocument.removeEventListener('visibilitychange', this.#visibilityChanged);
+    this.#renderer.removeCells(id);
+    if (invalidate) this.onInvalidate?.();
+  }
+
+  #animateCells() {
+    if (!this.#animations.size || this.#canvas.ownerDocument.hidden) return;
+    const now = performance.now();
+    const count = this.#animations.size;
+    let visited = 0;
+    for (const [id, animation] of this.#animations) {
+      // A frame callback can register more animations. Keep this pass bounded.
+      if (visited++ === count) break;
+      try {
+        const visibility = this.#renderer.cellVisibility(this.#terminal, id);
+        if (visibility === 0) {
+          this.#removeAnimation(id, false);
+          continue;
+        }
+        if (visibility === 1) {
+          animation.nextFrame = null;
+          continue;
+        }
+        if (animation.nextFrame !== null && now < animation.nextFrame) continue;
+        animation.nextFrame = now + animation.intervalMs;
+        const frame = animation.frame;
+        const lines = frame(now - animation.started);
+        if (this.#disposed || !this.#ready) return;
+        if (!this.#animations.has(id)) continue;
+        if (!Array.isArray(lines) || lines.length !== animation.rows) {
+          throw new TypeError(`frame must return an array of exactly ${animation.rows} strings`);
+        }
+        for (let row = 0; row < animation.rows; row++) {
+          if (typeof lines[row] !== 'string') throw new TypeError('Each frame row must be a string');
+          if (lines[row].length > animation.maxLineLength) {
+            throw new RangeError(`A frame row must not exceed ${animation.maxLineLength} characters including SGR sequences`);
+          }
+        }
+        this.#renderer.setCellFrame(id, lines);
+      } catch (error) {
+        this.#removeAnimation(id, false);
+        this.#report(error);
+        if (this.#disposed || !this.#ready) return;
+      }
+    }
+  }
+
   /** The cell under a pointer, clamped to the grid, or null before the first frame. */
   cellAt(clientX, clientY) {
     if (!this.#grid) return null;
@@ -256,12 +339,25 @@ class WebGpuSurface {
       width: width / ratio, height: height / ratio };
   }
 
-  /** Milliseconds until the cursor blinks, or null. */
-  get nextDeadline() { return this.#renderer.nextDeadline() ?? null; }
+  /** Milliseconds until a cursor blink or visible cell animation, or null. */
+  get nextDeadline() {
+    if (this.#disposed || !this.#ready) return null;
+    let deadline = this.#renderer.nextDeadline() ?? null;
+    if (!this.#animations.size || this.#canvas.ownerDocument.hidden) return deadline;
+    const now = performance.now();
+    for (const { nextFrame } of this.#animations.values()) {
+      if (nextFrame === null) continue;
+      const wait = Math.max(0, nextFrame - now);
+      deadline = deadline === null ? wait : Math.min(deadline, wait);
+    }
+    return deadline;
+  }
 
   /** Draw if anything changed. `time` is seconds on the application's clock. */
   render({ time = performance.now() / 1000 } = {}) {
     if (!this.#ready || this.#disposed || !this.#box) return false;
+    this.#animateCells();
+    if (!this.#ready || this.#disposed) return false;
     if (this.#fonts.deferred) this.#requestFonts();
     this.#grid = { columns: this.#terminal.columns, rows: this.#terminal.rows };
     if (this.#hosted) this.#drawGraphics(time);
@@ -315,6 +411,9 @@ class WebGpuSurface {
     if (this.#disposed) return;
     this.#disposed = true;
     this.onInvalidate = null;
+    this.#canvas.ownerDocument.removeEventListener('visibilitychange', this.#visibilityChanged);
+    for (const id of this.#animations.keys()) this.#renderer.removeCells(id);
+    this.#animations.clear();
     // A running recovery releases the replacement device when it finishes.
     if (this.#recovery) return;
     const { device } = this;

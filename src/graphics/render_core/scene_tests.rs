@@ -7,6 +7,46 @@ fn scene(options: RenderOptions) -> Scene {
     Scene::new(resources, options)
 }
 
+#[cfg(feature = "render-gpu")]
+#[test]
+fn cell_animation_updates_only_changed_rows_and_rejects_partial_frames() -> Result<()> {
+    let mut session = Session::replay(SessionOptions {
+        columns: 12,
+        rows: 4,
+        ..Default::default()
+    })?;
+    session.feed(b"before\r\nAAA label\r\nBBB state\r\n$ ")?;
+    let mut scene = scene(RenderOptions {
+        show_cursor: false,
+        ..Default::default()
+    });
+    scene.update(Source::Session(&mut session))?;
+    let id = scene.cell_regions.add(&mut session, 0, 1, 3, 2)?;
+    let first = ["\x1b[38;2;12;34;56m###\x1b[0m", "   "];
+    scene.cell_regions.set_frame(id, &first)?;
+    scene.update(Source::Session(&mut session))?;
+    assert_eq!(scene.dirty, [1, 2]);
+    assert_eq!(scene.rows[1].text[0].color, 0x0c2238);
+    scene.cell_regions.set_frame(id, &first)?;
+    for bad in [
+        "ab",
+        "abcd",
+        "a\nb",
+        "a界b",
+        "\x1b[38;2;0;0;256mabc",
+        "\x1b[2Jabc",
+    ] {
+        assert!(scene.cell_regions.set_frame(id, &["...", bad]).is_err());
+    }
+    scene.update(Source::Session(&mut session))?;
+    assert!(scene.dirty.is_empty());
+    scene.cell_regions.set_frame(id, &[first[0], "***"])?;
+    scene.update(Source::Session(&mut session))?;
+    assert_eq!(scene.dirty, [2]);
+    assert_eq!(session.screen_text()?, "before\nAAA label\nBBB state\n$");
+    Ok(())
+}
+
 #[test]
 fn captured_frames_apply_geometry_selection_and_cursor_options() {
     let options = RenderOptions {

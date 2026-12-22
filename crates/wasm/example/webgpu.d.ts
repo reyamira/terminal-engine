@@ -60,6 +60,30 @@ export interface HostScene {
   readonly time: number;
 }
 
+export interface CellAnimationOptions {
+  /** Zero-based column in the live primary grid. */
+  column: number;
+  /** Live primary-grid row (negative for history), or a signed offset from the live cursor at registration. */
+  row: number | { fromCursor: number };
+  columns: number;
+  rows: number;
+  /** Positive milliseconds between frames, at most 2147483647. Defaults to 50. */
+  intervalMs?: number;
+  /**
+   * Return exactly `rows` lines, each with exactly `columns` printable ASCII characters.
+   * Optional SGR sequences are `38;2;r;g;b`, `39`, and `0`.
+   * Each line, including SGR sequences, has a maximum length of `32 * columns + 16`.
+   * Elapsed milliseconds use a monotonic clock and include time spent hidden.
+   * Hidden cells do not call this function. Expired anchors discard it.
+   */
+  frame(elapsedMs: number): readonly string[];
+}
+
+export interface CellAnimation {
+  /** Stop the animation and restore the printed cells. Safe to call more than once. */
+  dispose(): void;
+}
+
 export interface WebGpuSurfaceOptions {
   canvas: HTMLCanvasElement;
   /** From `createWebGpuTerminal`. */
@@ -82,8 +106,8 @@ export interface WebGpuSurfaceOptions {
   /** Recovery starts by itself after this call. */
   onDeviceLost?(info: { reason: GPUDeviceLostReason; message: string }): void;
   /**
-   * A failed recovery (retry with `recover`) or a `FontLoadError` for a font after
-   * the first (retry with `retryFonts`). Defaults to `console.error`.
+   * A failed recovery (retry with `recover`), a cell animation error, or a
+   * `FontLoadError` after the first font (retry with `retryFonts`). Defaults to `console.error`.
    */
   onError?(error: Error): void;
 }
@@ -95,6 +119,8 @@ export interface WebGpuSurface extends TerminalSurface {
   readonly ready: boolean;
   readonly geometry: GridGeometry;
   readonly nextDeadline: number | null;
+  /** Anchor already printed ASCII cells. Animations change only drawn text and foreground color. */
+  animateCells(options: CellAnimationOptions): CellAnimation;
   /** Draw when something changed. `time` is seconds for effects and host graphics. */
   render(options?: { time?: number }): boolean;
   /** Host graphics changed. Call it for each animation frame. */

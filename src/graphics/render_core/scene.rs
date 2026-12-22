@@ -64,6 +64,8 @@ pub(crate) struct Scene {
     pub(crate) sync: SynchronizedOutput,
     pub(crate) hyperlink: HyperlinkHover,
     search: SearchHighlights,
+    #[cfg(feature = "render-gpu")]
+    pub(crate) cell_regions: super::cell_regions::CellRegions,
     pub layers_changed: bool,
     cursor: Option<CursorState>,
     delta: FrameDeltaCursor,
@@ -91,6 +93,8 @@ impl Scene {
             sync: Default::default(),
             hyperlink: Default::default(),
             search: Default::default(),
+            #[cfg(feature = "render-gpu")]
+            cell_regions: Default::default(),
             layers_changed: false,
             cursor: None,
             delta: FrameDeltaCursor::default(),
@@ -259,6 +263,8 @@ impl Scene {
         }
         self.hyperlink
             .update(source, &mut self.dirty_rows, &self.options, &mut budget)?;
+        #[cfg(feature = "render-gpu")]
+        self.cell_regions.update(source, &mut self.dirty_rows)?;
         if search_changed {
             self.search.mark_dirty(&mut self.dirty_rows);
         }
@@ -299,6 +305,10 @@ impl Scene {
                     &self.ime,
                     &self.search,
                     &self.hyperlink,
+                    #[cfg(feature = "render-gpu")]
+                    &self.cell_regions,
+                    #[cfg(feature = "render-gpu")]
+                    frame.foreground,
                     &mut resources,
                     &self.options,
                     &mut budget,
@@ -367,6 +377,8 @@ fn build_row(
     ime: &ImeState,
     search: &SearchHighlights,
     hyperlink: &HyperlinkHover,
+    #[cfg(feature = "render-gpu")] regions: &super::cell_regions::CellRegions,
+    #[cfg(feature = "render-gpu")] foreground: u32,
     resources: &mut TextResources,
     options: &RenderOptions,
     budget: &mut usize,
@@ -417,12 +429,34 @@ fn build_row(
         let x = column as f32 * cw;
         let span = u32::from(cell.width).min(columns - column as u32);
         let span = ime.clip_span(column as u32, span, y);
-        let highlight = if ime.covers(column as u32, y) {
+        let composing = ime.covers(column as u32, y);
+        let highlight = if composing {
             None
         } else {
             search.at(column as u32, y)
         };
         let (fg, bg, fg_alpha, bg_alpha) = options.cell_colors(cell, highlight, background);
+        let text = cell.text.as_str();
+        // Selection, search and preedit show the underlying text, not an animated substitute.
+        #[cfg(feature = "render-gpu")]
+        let ink = if cell.selected || highlight.is_some() || composing {
+            None
+        } else {
+            regions.at(column, y)
+        };
+        #[cfg(feature = "render-gpu")]
+        let (text, fg, fg_alpha) = if let Some(ink) = &ink {
+            let (color, alpha) = options.appearance.contrasted_color(
+                ink.foreground.unwrap_or(foreground),
+                fg_alpha,
+                bg,
+                bg_alpha,
+                background,
+            );
+            (ink.text(), color, alpha)
+        } else {
+            (text, fg, fg_alpha)
+        };
         let bg_luminance = options
             .appearance
             .background_luminance(bg, bg_alpha, background);
@@ -454,7 +488,7 @@ fn build_row(
         let mut geometry_error = None;
         let mut grid_metrics = resources.grid_metrics;
         grid_metrics.cell_width = span * options.cell_width;
-        let hovered = !ime.covers(column as u32, y) && hyperlink.contains(column as u32, y, span);
+        let hovered = !composing && hyperlink.contains(column as u32, y, span);
         let hover_underline = hovered
             && !matches!(
                 cell.underline,
@@ -462,7 +496,7 @@ fn build_row(
             );
         let grid = !skip
             && super::grid::rectangles(
-                &cell.text,
+                text,
                 if hover_underline {
                     "single"
                 } else {
@@ -574,11 +608,7 @@ fn build_row(
                 style = next_style;
             }
             anchors.push((run.len(), column - run_start));
-            run.push_str(if cell.text.is_empty() {
-                " "
-            } else {
-                &cell.text
-            });
+            run.push_str(if text.is_empty() { " " } else { text });
             run_end = column + span as usize;
         }
     }

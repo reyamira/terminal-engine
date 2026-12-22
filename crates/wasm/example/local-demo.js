@@ -43,15 +43,37 @@ async function mail({ write, readKey, columns }) {
   } finally { write('\x1b[?25h\x1b[?1049l'); }
 }
 
+// Only the meter moves. The labels, prompt and copyable reading are ordinary output.
+let meter;
+function signal({ write }) {
+  const labels = ['SIGNAL MONITOR', '', 'Channel    07', 'Source     local', 'State      online', '', '48 kHz   /   stereo'];
+  const columns = 24;
+  if (terminal.columns < columns + 22) return { stderr: 'Use at least 46 columns.\n' };
+  const frame = ms => labels.map((_, y) => {
+    let line = `\x1b[38;2;${234 - y * 31};${217 - y * 10};${105 + y * 21}m`;
+    for (let x = 0; x < columns; x++) {
+      const level = 3.5 + 2 * Math.sin(x * 0.5 + ms / 320) + 1.5 * Math.cos(x * 0.9 - ms / 190);
+      line += level > labels.length - y - 1 ? '#' : ' ';
+    }
+    return line + '\x1b[0m';
+  });
+  meter?.dispose();
+  write(frame(0).map((line, y) => `${line}   ${labels[y]}\r\n`).join(''));
+  if (surface.animateCells && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    meter = surface.animateCells({ column: 0, row: { fromCursor: -labels.length }, columns, rows: labels.length, frame });
+  }
+}
+
 // Replace this function with a call to a real browser shell.
 async function execute(line, context) {
   const [command, ...args] = line.trim().split(/\s+/);
   switch (command) {
     case 'echo': return { stdout: `${args.join(' ')}\n` };
     case 'seq': return { stdout: Array.from({ length: Math.min(Number(args[0]) || 0, 10000) }, (_, i) => `${i + 1}\n`).join('') };
+    case 'signal': return signal(context);
     case 'image': return { stdout: `\x1b_Ga=T,f=100,q=2;${await samplePng()}\x1b\\\n` };
     case 'mail': return mail(context);
-    case 'help': return { stdout: 'echo TEXT, seq COUNT, image, mail\n' };
+    case 'help': return { stdout: 'echo TEXT, seq COUNT, signal, image, mail\n' };
     default: return { stderr: `\x1b[31m${command}: not found\x1b[0m\n` };
   }
 }

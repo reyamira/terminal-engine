@@ -6,6 +6,7 @@
 
 mod batch;
 mod budget;
+mod cells;
 mod damage;
 mod drawing;
 mod effects;

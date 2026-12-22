@@ -270,6 +270,87 @@ async function checkSurface() {
   return { adapter: [vendor, architecture, isFallbackAdapter ? 'software' : 'hardware'].join(' '), samples: samples.length };
 }
 
+// Check actual glyph pixels and the independent, unmodified terminal state.
+async function checkCellAnimations() {
+  const assert = (ok, message) => { if (!ok) throw new Error(message); };
+  const { createWebGpuSurface, createWebGpuTerminal } = await import('/webgpu.js');
+  const terminal = await createWebGpuTerminal(20, 5, { scrollbackLines: 100 });
+  const canvas = document.createElement('canvas');
+  const errors = [];
+  const surface = await createWebGpuSurface({ canvas, terminal, fonts: ['/fonts/latin.ttf'], onError: e => errors.push(e) });
+  const write = text => terminal.feed(new TextEncoder().encode(text));
+  const draw = () => {
+    assert(surface.render(), 'a changed region or viewport should redraw');
+    const ctx = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d');
+    ctx.drawImage(canvas, 0, 0);
+    const { cellWidth: w, cellHeight: h } = surface.geometry;
+    return (x, y) => ctx.getImageData(x * w, y * h, w, h).data;
+  };
+  const red = pixels => pixels.some((v, i) => i % 4 === 0 && v > 100 && pixels[i + 1] < 40);
+  const green = pixels => pixels.some((v, i) => i % 4 === 1 && v > 100 && pixels[i - 1] < 40);
+  write('\x1b[2 qold\r\nold\r\nold\r\nold\r\n.abc  label\r\n.def  field\r\n.ghi  tail\r\n');
+  terminal.scrollToRow(0); // The cursor belongs to the live grid, not this viewport.
+  let calls = 0;
+  const options = { column: 1, row: { fromCursor: -3 }, columns: 3, rows: 3, intervalMs: 60000,
+    frame() {
+      calls++;
+      return ['\x1b[38;2;255;0;0m###\x1b[0m', '   ', '\x1b[38;2;0;255;0m###\x1b[39m'];
+    } };
+  const animation = surface.animateCells(options);
+  write('$ ');
+  terminal.scrollToBottom();
+  const original = terminal.frame();
+  let pixels = draw();
+  assert(calls === 1 && red(pixels(1, 1)) && green(pixels(1, 3)), 'colored animation follows the printed block');
+  assert(terminal.frame() === original && surface.nextDeadline > 0, 'prompt, cursor, text and animation deadline');
+  const label = pixels(6, 1).join();
+  const cursor = pixels(2, 4).join();
+  terminal.select(1, 4, 3, 6, true);
+  pixels = draw();
+  assert(!red(pixels(1, 1)) && terminal.selectionText() === 'abc\ndef\nghi', 'select and copy the static block');
+  terminal.clearSelection();
+  terminal.scrollToRow(0);
+  pixels = draw();
+  assert(red(pixels(1, 4)) && pixels(6, 4).join() === label, 'bottom clipping preserves the label');
+  terminal.scrollToBottom();
+  write('\r\nmore\r\nmore');
+  pixels = draw();
+  assert(green(pixels(1, 1)) && !red(pixels(1, 0)), 'top clipping preserves the frame row index');
+  write('\r\nmore\r\nmore');
+  draw();
+  assert(calls === 1 && surface.nextDeadline === null, 'no animation deadline outside the viewport');
+  terminal.scrollToRow(4);
+  const history = terminal.frame();
+  pixels = draw();
+  assert(calls === 2 && red(pixels(1, 0)) && green(pixels(1, 2)), 'returning to history resumes immediately');
+  assert(terminal.frame() === history && pixels(6, 0).join() === label, 'history stays put during animation');
+  write('\x1b[?1049h\x1b[?25lother');
+  draw();
+  assert(calls === 2 && surface.nextDeadline === null, 'alternate screen suspends animation');
+  write('\x1b[?1049l');
+  terminal.scrollToRow(4);
+  pixels = draw();
+  assert(calls === 3 && red(pixels(1, 0)), 'primary screen resumes');
+  animation.dispose();
+  animation.dispose();
+  pixels = draw();
+  assert(!red(pixels(1, 0)) && !green(pixels(1, 2)) && surface.nextDeadline === null, 'dispose restores static cells');
+  terminal.scrollToBottom();
+  write('\x1b[?25h\x1b[2 q\x1b[2J\x1b[H.abc  label\r\n.def  field\r\n.ghi  tail\r\n\r\n$ ');
+  surface.animateCells({ ...options, row: 0, frame: () => ['abc', '\x1b[2Jdef', 'ghi'] });
+  pixels = draw();
+  assert(errors.length === 1 && surface.nextDeadline === null && pixels(2, 4).join() === cursor, 'invalid frames cannot write controls or move the cursor');
+  const active = surface.animateCells({ ...options, row: 0 });
+  draw();
+  write('\x1b[2J');
+  draw();
+  assert(surface.nextDeadline === null && errors.length === 1, 'erasing the block retires it');
+  surface.dispose();
+  active.dispose();
+  terminal.free();
+  return 'colored cells, selection, clipping, history, alternate screen, disposal and clear';
+}
+
 // Failed downloads and recovery must report, keep the terminal usable, and accept a retry.
 async function checkFailures() {
   const assert = (value, message) => { if (!value) throw new Error(message); };
@@ -431,6 +512,7 @@ if (process.argv.includes('--firefox')) {
   try {
     await firefox.open('/blank.html');
     console.log(`Firefox ${firefox.version} surface`, await firefox.run(checkSurface.toString()));
+    console.log('Cell animation', await firefox.run(checkCellAnimations.toString()));
     console.log('Failures', await firefox.run(checkFailures.toString()));
   } finally { await firefox.close(); server.close(); }
   process.exit();
@@ -446,6 +528,7 @@ try {
   assert(!requested.some(path => path.includes('webgpu')), 'other clients never request the WebGPU module');
   console.log('Surface', await browser.run(checkSurface.toString()));
   assert.deepEqual(browser.errors, []);
+  console.log('Cell animation', await browser.run(checkCellAnimations.toString()));
   console.log('Failures', await browser.run(checkFailures.toString()));
   assert.deepEqual(browser.errors, []);
   if (!software) console.log('CPU milliseconds per frame', await browser.run(measure.toString()));

@@ -244,6 +244,48 @@ JIS X 0208 has the kana and 6,355 kanji of ordinary text. Rare names can need ch
 The renderer draws box, block, Braille and Powerline symbols itself, so fonts do not need them.
 No emoji font is included. Add one to `fonts` if your output needs emoji.
 
+#### Animate a block of terminal text
+
+On a WebGPU surface, print a static block first. Then register only the cells that should move.
+The renderer draws the animation with terminal glyphs. Selection, copy, search and the readable text still use the printed block.
+This example starts at column zero. Each line, including its label, must fit without wrapping.
+
+```js
+// write sends a string through the local backend's events.write(new TextEncoder().encode(text)).
+const lines = ['[---]  receiver', '[---]  sender'];
+write(lines.join('\r\n') + '\r\n');
+const meter = surface.animateCells({
+  column: 0, row: { fromCursor: -lines.length }, columns: 5, rows: lines.length,
+  intervalMs: 50,
+  frame(elapsedMs) {
+    const level = Math.floor(elapsedMs / 250) % 4;
+    const bar = n => `\x1b[38;2;45;215;192m[${'#'.repeat(n)}${'-'.repeat(3 - n)}]\x1b[0m`;
+    return [bar(level), bar(3 - level)];
+  },
+});
+write('Ready\r\n$ ');
+// Call meter.dispose() when the animation is no longer needed.
+```
+
+`mountLocalTerminal` feeds output synchronously. Register after the final CRLF, before printing the prompt. No paint or flush wait is necessary.
+For an asynchronous backend, register when the terminal has received the block.
+`fromCursor` counts physical rows from the live cursor, even when printing scrolled the grid or the user is reading history.
+A numeric `row` counts from the top of the live grid. Negative rows refer to retained history.
+
+Each frame must contain the exact number of rows and printable ASCII cells. Each row starts with the terminal foreground.
+Only truecolor foreground (`ESC[38;2;R;G;Bm`) and reset (`ESC[39m` or `ESC[0m`) are accepted.
+Each encoded row can contain at most `32 * columns + 16` characters, including escapes.
+One surface accepts up to 32 regions, 256 rows per region and 131,072 cells total. The newest frame registration wins at overlaps.
+
+The mount uses `surface.nextDeadline` to schedule frames. A custom render loop must also draw after scrolling or changing the terminal.
+The callback stops when the whole block leaves the viewport or the alternate screen opens.
+It resumes on return. `elapsedMs` includes hidden time. The renderer clips partially visible rows.
+The region expires if it loses a row, detects changed text or no longer forms a rectangle after reflow.
+Identical text written between draws can look unchanged. Dispose the handle before replacing a block.
+On a text-only surface, leave the static block in place.
+
+Try `signal` in `/example/local.html`. Run `seq 100` and scroll back to the meter. Run `mail` to switch screens.
+
 #### Add application graphics and effects
 
 `below` and `above` draw into transparent layers under and over the cells. Use the given encoder and view with `loadOp: 'load'`.

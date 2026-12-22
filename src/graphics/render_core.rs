@@ -3,6 +3,8 @@
 pub(crate) mod appearance;
 pub(crate) mod background;
 mod capture;
+#[cfg(feature = "render-gpu")]
+mod cell_regions;
 mod cursor;
 #[cfg(feature = "render-gpu")]
 pub(crate) mod fonts;

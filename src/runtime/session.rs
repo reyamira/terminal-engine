@@ -1,5 +1,7 @@
 #[cfg(feature = "recording")]
 mod capture;
+#[cfg(feature = "render-gpu")]
+pub(crate) mod cell_anchor;
 pub(crate) mod commands;
 mod continuation;
 pub use continuation::{CheckpointContinuation, CheckpointContinuationLimits};

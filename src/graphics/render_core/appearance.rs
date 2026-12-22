@@ -180,7 +180,7 @@ impl Appearance {
                 * (1.0 - alpha)
     }
 
-    fn contrasted_color(
+    pub(super) fn contrasted_color(
         &self,
         foreground: u32,
         foreground_alpha: u8,

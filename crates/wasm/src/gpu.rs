@@ -335,6 +335,55 @@ impl WebGpuRenderer {
         self.0.state.borrow_mut().renderer.host_layers_changed();
     }
 
+    #[wasm_bindgen(js_name = liveCursorRow)]
+    pub fn live_cursor_row(&self, terminal: &LiveTerminal) -> Result<u32, JsError> {
+        terminal.terminal.session.live_cursor_row().map_err(js)
+    }
+
+    #[wasm_bindgen(js_name = anchorCells)]
+    pub fn anchor_cells(
+        &self,
+        terminal: &mut LiveTerminal,
+        column: u32,
+        row: i32,
+        columns: u32,
+        rows: u32,
+    ) -> Result<u32, JsError> {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .anchor_cells(&mut terminal.terminal.session, column, row, columns, rows)
+            .map_err(js)
+    }
+
+    /// 0 expired, 1 hidden, 2 visible.
+    #[wasm_bindgen(js_name = cellVisibility)]
+    pub fn cell_visibility(&self, terminal: &mut LiveTerminal, id: u32) -> Result<u8, JsError> {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .cell_visibility(&mut terminal.terminal.session, id)
+            .map(|visible| visible.map_or(0, |v| 1 + u8::from(v)))
+            .map_err(js)
+    }
+
+    #[wasm_bindgen(js_name = setCellFrame)]
+    pub fn set_cell_frame(&self, id: u32, lines: Vec<String>) -> Result<(), JsError> {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .set_cell_frame(id, &lines)
+            .map_err(js)
+    }
+
+    #[wasm_bindgen(js_name = removeCells)]
+    pub fn remove_cells(&self, id: u32) {
+        self.0.state.borrow_mut().renderer.remove_cells(id);
+    }
+
     /// Draw and present changes in one submission. Returns false when the canvas is
     /// already current, or while the device is lost.
     pub fn render(&self, terminal: &mut LiveTerminal, time: f32) -> Result<bool, JsError> {
