@@ -146,9 +146,6 @@ jobs:
         shell: bash
         run: |
           python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
-          if [[ $(tsc --version 2>/dev/null || true) != 'Version 5.7.3' ]]; then
-            npm install --global typescript@5.7.3
-          fi
           # The SDK gate finds Kotlin and JNA in this directory.
           tools=target/native-language-toolchain
           mkdir -p "$tools/downloads"
@@ -175,6 +172,7 @@ jobs:
         shell: bash
         env:
           TE_SDK_STRESS: '1'
+          TE_CI_LLD: ${{ inputs.scope == 'clients' && '1' || '0' }}
         run: |
           mkdir -p target/native-sdk-ci
           bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
