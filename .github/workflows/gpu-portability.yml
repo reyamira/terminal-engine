@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       hardware:
-        description: 'Run the real Metal probe on a trusted macOS GPU runner'
+        description: 'Accept physical Apple Silicon Metal on the trusted dedicated Mac'
         type: boolean
         default: false
       windows:
@@ -128,37 +128,69 @@ jobs:
         run: echo 'Compilation job only. See its build result. No GPU hardware was verified.' >> "$GITHUB_STEP_SUMMARY"
 
   hardware:
-    name: metal / real hardware smoke
+    name: metal / physical Apple Silicon acceptance
     needs: source
-    # Never expose trusted runners to pull requests or automatic push jobs.
-    if: github.event_name == 'workflow_dispatch' && inputs.hardware
-    runs-on: [self-hosted, macOS, gpu]
+    # Only trusted default-branch code may execute on this dedicated physical Mac.
+    # Configure this environment with required reviewers and default-branch-only access.
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    environment: metal-hardware
+    runs-on: [self-hosted, macOS, ARM64, gpu]
     timeout-minutes: 20
     defaults:
       run:
         shell: bash
     env:
-      CARGO_TERM_COLOR: always
-      CARGO_TARGET_DIR: target/gpu-portability
+      CARGO_TERM_COLOR: never
+      # Do not consume compiled caches or Cargo configuration from untrusted jobs.
+      CARGO_HOME: ${{ github.workspace }}/target/metal-acceptance-${{ github.run_id }}-${{ github.run_attempt }}/cargo
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/metal-acceptance-${{ github.run_id }}-${{ github.run_attempt }}/target
+      METAL_EVIDENCE_DIR: ${{ github.workspace }}/target/metal-evidence-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record acceptance source and runner
+        run: |
+          mkdir -p "$METAL_EVIDENCE_DIR"
+          {
+            printf 'source_commit=%s\n' "$GITHUB_SHA"
+            printf 'run_url=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf 'run_attempt=%s\nrunner_os=%s\nrunner_arch=%s\n' "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" "$RUNNER_ARCH"
+            printf 'started_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            awk '/^\[package\]$/ { package = 1; next } /^\[/ { package = 0 } package && /^version[[:space:]]*=/ { print "engine_" $0; exit }' Cargo.toml
+          } | tee "$METAL_EVIDENCE_DIR/context.txt"
+          test "$RUNNER_OS" = macOS
+          test "$RUNNER_ARCH" = ARM64
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Restore compiled native dependencies
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/gpu-portability
-          key: gpu-native-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
-          restore-keys: |
-            gpu-native-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-
-      - name: Check real hardware backend
-        # The smoke rejects software adapters and checks readback and rebind.
-        run: bash scripts/check-gpu-portability.sh hardware --backend metal
-      - name: Report hardware coverage
+      - name: Accept physical Apple Silicon and real Metal rendering
+        id: smoke
+        # Preflight rejects VMs/Rosetta/non-Apple GPUs. The smoke checks real readback,
+        # CPU parity and fresh-device rebinding on the exact native Metal device.
+        run: |
+          bash scripts/check-gpu-portability.sh hardware --backend metal 2>&1 | tee "$METAL_EVIDENCE_DIR/hardware.log"
+      - name: Report hardware acceptance
         if: always()
-        run: echo 'Hardware smoke requested. Check the hardware step result and adapter output.' >> "$GITHUB_STEP_SUMMARY"
+        env:
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          mkdir -p "$METAL_EVIDENCE_DIR"
+          printf 'hardware_step=%s\n' "$SMOKE_OUTCOME" | tee "$METAL_EVIDENCE_DIR/outcome.txt"
+          {
+            echo '## Physical Apple Silicon / Metal acceptance'
+            printf 'Source: %s\n\n' "$GITHUB_SHA"
+            printf 'Hardware step: **%s**. Only success proves acceptance.\n\n' "$SMOKE_OUTCOME"
+            echo 'The evidence artifact contains the source/version context, physical-host checks, native Metal device and rendering pass JSON.'
+            echo 'Provisioning must independently confirm dedicated bare-metal rental. Host checks are not hardware attestation.'
+            echo 'This check does not cover a window, display presentation or long-run GPU resource stability.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve Metal acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metal-acceptance-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ env.METAL_EVIDENCE_DIR }}
+          if-no-files-found: error
+          retention-days: 14

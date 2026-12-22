@@ -12,7 +12,7 @@ Usage: scripts/check-gpu-portability.sh <prepare|check|build|hardware> [options]
 
 Options:
   --target TRIPLE   Windows GNU/MSVC or macOS x86_64/aarch64 (check/prepare only).
-  --backend NAME    metal or dx12 (hardware only; must match the host OS).
+  --backend NAME    metal (physical Apple Silicon) or dx12 (Windows hardware only).
   --offline        Require cached Cargo, source archive and Zig system packages.
 Native check builds use Debug to avoid release optimization; build/hardware use ReleaseFast.
 Override this with LIBGHOSTTY_VT_SYS_OPTIMIZE.
@@ -22,6 +22,10 @@ Uses GHOSTTY_SOURCE_ARCHIVE, GHOSTTY_SOURCE_DIR and GHOSTTY_ZIG_SYSTEM_DIR overr
 Cross checks do not link executables, run them, or prove GPU hardware support.
 These consumers cover replay/host transports and rendering, not owned PTYs.
 The Linux-only native-offscreen and vulkan-interop features are not portable checks.
+Metal acceptance requires native arm64 macOS, a physical Mac model, no detected VMM,
+and Xcode command-line tools with Swift and a macOS SDK. It selects the native Apple
+Metal device explicitly. VM indicators must be readable; missing evidence fails closed.
+Host checks are not hardware attestation. Confirm bare-metal rental independently.
 USAGE
 }
 
@@ -84,10 +88,63 @@ if [[ -n $target && ! -d $(rustc --print target-libdir --target "$target") ]]; t
     fail "target std is missing; run: scripts/check-gpu-portability.sh prepare --target $target"
   fi
 fi
+metal_adapter=
 case "$mode:$backend:$host" in
-  hardware:metal:*-apple-darwin|hardware:dx12:*-pc-windows-*) ;;
-  hardware:*) fail 'hardware requires --backend metal on macOS or --backend dx12 on Windows' ;;
+  hardware:metal:aarch64-apple-darwin) ;;
+  hardware:dx12:*-pc-windows-*) ;;
+  hardware:*) fail 'hardware requires --backend metal on native Apple Silicon macOS or --backend dx12 on Windows' ;;
 esac
+if [[ $mode == hardware && $backend == metal ]]; then
+  [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || fail 'Metal acceptance requires native arm64 macOS, not Rosetta'
+  [[ $(sysctl -n hw.optional.arm64) == 1 ]] || fail 'Apple Silicon capability is missing'
+  vmm=$(sysctl -n kern.hv_vmm_present) || fail 'cannot read the VMM indicator; physical hardware is unverified'
+  [[ $vmm == 0 ]] || fail 'virtual machines cannot pass physical Metal acceptance'
+  model=$(sysctl -n hw.model) || fail 'cannot read the Mac hardware model'
+  [[ $model =~ ^(Mac|MacBookAir|MacBookPro|Macmini|iMac|MacPro)[0-9]+,[0-9]+$ ]] || fail "not a recognized physical Mac model: $model"
+  printf 'Physical-host preflight: architecture=arm64 model=%s vmm_present=%s\n' "$model" "$vmm"
+  sw_vers
+  sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
+  printf 'Developer directory: %s\n' "$(xcode-select -p)"
+  xcrun --sdk macosx --show-sdk-version
+  xcrun swift --version
+  # Query Metal itself, not system_profiler text or a runner label. Do not record
+  # system serial numbers, hardware UUIDs or full system_profiler output.
+  metal_adapter=$(xcrun --sdk macosx swift - <<'SWIFT'
+import Foundation
+import Metal
+import Darwin
+
+func reject(_ reason: String) -> Never {
+    FileHandle.standardError.write(Data("error: \(reason)\n".utf8))
+    exit(1)
+}
+
+let devices = MTLCopyAllDevices()
+guard devices.count == 1, let device = devices.first else {
+    reject("expected one native Apple Silicon Metal device; found \(devices.count)")
+}
+guard device.name.range(of: "^Apple M[0-9]+( (Pro|Max|Ultra))?$", options: .regularExpression) != nil,
+      device.hasUnifiedMemory, !device.isRemovable, device.registryID != 0,
+      device.supportsFamily(.mac2) else {
+    reject("Metal device is not a built-in Apple Silicon hardware GPU: \(device.name)")
+}
+let evidence: [String: Any] = [
+    "native_metal_device": device.name,
+    "registry_id": String(device.registryID),
+    "unified_memory": device.hasUnifiedMemory,
+    "removable": device.isRemovable,
+    "low_power": device.isLowPower,
+    "metal_mac2": device.supportsFamily(.mac2),
+    "max_buffer_length": device.maxBufferLength,
+    "recommended_max_working_set_size": device.recommendedMaxWorkingSetSize
+]
+let data = try JSONSerialization.data(withJSONObject: evidence, options: [.sortedKeys])
+FileHandle.standardError.write(data)
+FileHandle.standardError.write(Data("\n".utf8))
+print(device.name)
+SWIFT
+  ) || fail 'native Apple Silicon Metal preflight failed'
+fi
 
 inputs=crates/native/libghostty-vt-sys/native/inputs.rs
 zig_version=$(sed -n 's/^pub const ZIG_VERSION: &str = "\([^"]*\)";.*/\1/p' "$inputs")
@@ -128,8 +185,15 @@ printf 'Compilation coverage: %s (%s). Hardware is not tested by compilation.\n'
 "${cargo_command[@]}" "$command" "${args[@]}" --features render-gpu
 "${cargo_command[@]}" "$command" "${args[@]}" --features render-cpu,render-gpu
 if [[ $mode == hardware ]]; then
+  printf 'Hardware acceptance toolchain:\n'
+  rustc -vV
+  cargo --version
+  "$zig" version
   printf 'Running real %s hardware checks on this host.\n' "$backend"
-  "${cargo_command[@]}" run "${args[@]}" --features render-cpu,render-gpu -- --backend "$backend"
+  smoke_args=(--backend "$backend")
+  [[ -z $metal_adapter ]] || smoke_args+=(--adapter "$metal_adapter")
+  "${cargo_command[@]}" run "${args[@]}" --features render-cpu,render-gpu -- "${smoke_args[@]}"
+  printf 'Hardware acceptance passed: backend=%s. See the adapter and rendering pass JSON above.\n' "$backend"
 else
   printf 'Compilation passed. No GPU hardware check ran.\n'
 fi
