@@ -84,14 +84,22 @@ if json.loads(Path(sys.argv[1]).read_text()) != contract:
 print(f"Full SDK: {len(methods)} methods, {len(contract['types'])} types")
 PY
 te_native_timed 'C header validation' "${CC:-cc}" -std=c11 -I"$candidate/include" -fsyntax-only crates/c/abi-contract.c
-te_native_timed 'C ABI proof' bash crates/c/run-proof.sh --archive "$archive" ${saved:+--baseline "$saved/sdk"}
 
-# The clients need both fixtures. Build their shared directory-enabled graph once.
-# Separate feature-minimal checks remain in the release and feature gates.
-te_native_timed 'remote and device fixtures' cargo build --offline --locked --release \
-    "${TE_NATIVE_CARGO_FLAGS[@]}" -p terminal-engine-bindings -p terminal-engine-remote \
-    --example remote_python --bin terminal-engine-device \
-    --features terminal-engine-bindings/remote,terminal-engine-remote/directory
+# The C checks read the sealed SDK, not the Cargo outputs used by the fixtures.
+prepare() {
+    case $1 in
+        abi) bash crates/c/run-proof.sh --archive "$archive" ${saved:+--baseline "$saved/sdk"} ;;
+        stress)
+            bash crates/c/stress.sh "$candidate" 10000 &&
+                TE_STRESS_SANITIZE=1 bash crates/c/stress.sh "$candidate" 32 ;;
+        fixtures)
+            cargo build --offline --locked --release \
+                "${TE_NATIVE_CARGO_FLAGS[@]}" -p terminal-engine-bindings -p terminal-engine-remote \
+                --example remote_python --bin terminal-engine-device \
+                --features terminal-engine-bindings/remote,terminal-engine-remote/directory ;;
+        *) return 2 ;;
+    esac
+}
 export REMOTE_FIXTURE=$CARGO_TARGET_DIR/release/examples/remote_python
 export DEVICE_BIN=$CARGO_TARGET_DIR/release/terminal-engine-device
 
@@ -123,6 +131,7 @@ run_all() {
     done
     for i in "${!names[@]}"; do
         if wait "${pids[i]}"; then
+            if [[ $job == prepare ]]; then cat "$work/$job-${names[i]}.log"; fi
             echo "PASS $job ${names[i]} ($(<"$work/$job-${names[i]}.seconds")s)"
         else
             echo "FAIL $job ${names[i]} ($(<"$work/$job-${names[i]}.seconds")s)" >&2
@@ -132,6 +141,10 @@ run_all() {
     done
     return "$failed"
 }
+tasks=(fixtures abi)
+if [[ ${TE_SDK_STRESS:-0} == 1 ]]; then tasks+=(stress); fi
+run_all prepare "${tasks[@]}"
+
 failed=0
 run_all check "${languages[@]}" || failed=1
 if [[ -n $saved ]]; then
