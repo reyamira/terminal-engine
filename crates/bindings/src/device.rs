@@ -17,21 +17,17 @@ type Result<T, E = RemoteError> = std::result::Result<T, E>;
 type Replicas = RefCell<HashMap<(EndpointId, SessionId), Rc<SharedReplica>>>;
 
 /// An application's private identity, not a device or owner credential.
-#[derive(uniffi::Object)]
 pub struct DeviceAppKey {
     native: SecretKey,
 }
 
-#[uniffi::export]
 impl DeviceAppKey {
-    #[uniffi::constructor]
     pub fn generate() -> Arc<Self> {
         Arc::new(Self {
             native: SecretKey::generate(),
         })
     }
 
-    #[uniffi::constructor]
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Arc<Self>> {
         let bytes: [u8; 32] = bytes
             .as_slice()
@@ -54,7 +50,7 @@ impl DeviceAppKey {
 
 /// The device's public local listener identity and one loopback socket address.
 /// The connection authenticates endpoint_id; relay and non-loopback routes are forbidden.
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
 pub struct DeviceEndpoint {
     pub endpoint_id: String,
     pub address: String,
@@ -72,7 +68,6 @@ impl DeviceEndpoint {
 }
 
 /// Read only the public control endpoint file, not the device state directory.
-#[uniffi::export]
 pub fn device_endpoint_from_file(path: String) -> Result<DeviceEndpoint> {
     let bytes = std::fs::read(path).map_err(invalid)?;
     let address: EndpointAddr = serde_json::from_slice(&bytes).map_err(invalid)?;
@@ -90,14 +85,13 @@ pub fn device_endpoint_from_file(path: String) -> Result<DeviceEndpoint> {
     })
 }
 
-#[derive(uniffi::Record)]
 pub struct DeviceHost {
     pub host_id: String,
     pub name: String,
 }
 
 /// A session is scoped to its host. Neither field grants permission.
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone)]
 pub struct DeviceSession {
     pub host_id: String,
     pub session_id: String,
@@ -114,7 +108,6 @@ impl DeviceSession {
 
 /// Fresh, authenticated discovery metadata. Contains no terminal content or paths.
 #[cfg(feature = "directory")]
-#[derive(uniffi::Record)]
 pub struct DeviceDirectoryEntry {
     pub host_id: String,
     pub sessions: Vec<DeviceSession>,
@@ -139,15 +132,12 @@ impl State {
 
 /// Blocking calls run on one owned async thread, never on a foreign runtime.
 /// No administrative methods or device credentials cross this application API.
-#[derive(uniffi::Object)]
 pub struct DeviceClient {
     id: String,
     owner: Arc<Owner<State>>,
 }
 
-#[uniffi::export]
 impl DeviceClient {
-    #[uniffi::constructor]
     pub fn connect(endpoint: DeviceEndpoint, app_key: Arc<DeviceAppKey>) -> Result<Arc<Self>> {
         let address = endpoint.native()?;
         let id = app_key.id();
@@ -362,7 +352,6 @@ impl DeviceClient {
 }
 
 #[cfg(feature = "directory")]
-#[uniffi::export]
 impl DeviceClient {
     pub fn directory(&self, host_id: String) -> Result<DeviceDirectoryEntry> {
         let host: EndpointId = host_id.parse().map_err(invalid)?;

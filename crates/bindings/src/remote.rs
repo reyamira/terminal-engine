@@ -18,7 +18,7 @@ pub use semantic::*;
 type Result<T, E = RemoteError> = std::result::Result<T, E>;
 type ReplicaOwner = Rc<SharedReplica>;
 
-#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum RemoteError {
     #[error("invalid remote request or configuration: {detail}")]
     Invalid { detail: String },
@@ -49,7 +49,7 @@ pub enum RemoteError {
     },
 }
 
-#[derive(Debug, uniffi::Enum)]
+#[derive(Debug)]
 pub enum PersistenceErrorCategory {
     InvalidEnvelope,
     UnsupportedVersion,
@@ -113,7 +113,6 @@ pub(crate) fn invalid(error: impl std::fmt::Display) -> RemoteError {
 
 /// The key is exactly 32 raw bytes. Store it privately; it identifies this client.
 /// No public relay, discovery service, or permission is enabled implicitly.
-#[derive(uniffi::Record)]
 pub struct RemoteOptions {
     pub secret_key: Vec<u8>,
     pub host_id: String,
@@ -121,28 +120,25 @@ pub struct RemoteOptions {
     pub relay_url: Option<String>,
 }
 
-#[derive(uniffi::Record)]
 pub struct RemoteCursor {
     pub session_id: String,
     pub sequence: u64,
 }
 
 /// A full checkpoint replaces the local session and invalidates derived handles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteSyncOutcome {
     Full,
     Delta,
     Unchanged,
 }
 
-#[derive(uniffi::Record)]
 pub struct RemoteObservation {
     pub cursor: RemoteCursor,
     pub outcome: RemoteSyncOutcome,
     pub observation: Observation,
 }
 
-#[derive(uniffi::Enum)]
 pub enum RemoteInputStatus {
     Unknown,
     Accepted {
@@ -151,27 +147,22 @@ pub enum RemoteInputStatus {
     },
 }
 
-#[uniffi::export]
 pub fn remote_generate_secret_key() -> Vec<u8> {
     SecretKey::generate().to_bytes().to_vec()
 }
 
-#[uniffi::export]
 pub fn remote_input_id() -> String {
     Uuid::new_v4().to_string()
 }
 
 /// Blocking foreign calls never enter or drop a Tokio runtime on the caller's thread.
 /// Shutdown cancels pending watches, closes the connection, and joins the owner.
-#[derive(uniffi::Object)]
 pub struct RemoteClient {
     id: String,
     owner: owner::Owner<(Arc<Client>, ReplicaOwner)>,
 }
 
-#[uniffi::export]
 impl RemoteClient {
-    #[uniffi::constructor]
     pub fn connect(options: RemoteOptions) -> Result<Arc<Self>> {
         let key: [u8; 32] = options
             .secret_key

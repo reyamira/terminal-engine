@@ -143,7 +143,6 @@ impl TargetState {
     }
 }
 
-#[derive(uniffi::Enum)]
 pub enum DeviceLeaseState {
     Unclaimed,
     Held,
@@ -153,7 +152,6 @@ pub enum DeviceLeaseState {
 /// Handles for one open host/session binding share lease evidence and a replica.
 /// A closed binding cannot resolve a new binding created for the same session.
 /// Do not mix raw DeviceClient lease calls with target lease control.
-#[derive(uniffi::Object)]
 pub struct DeviceTarget {
     owner: Arc<Owner<State>>,
     host: EndpointId,
@@ -161,7 +159,6 @@ pub struct DeviceTarget {
     identity: Arc<()>,
 }
 
-#[uniffi::export]
 impl DeviceClient {
     /// Bind locally without network work or acquiring a writer lease.
     /// After close completes, a fresh call creates a new binding and replica.
@@ -229,7 +226,6 @@ impl DeviceClient {
     }
 }
 
-#[uniffi::export]
 impl DeviceTarget {
     pub fn session(&self) -> DeviceSession {
         DeviceSession {

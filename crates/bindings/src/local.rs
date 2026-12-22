@@ -21,7 +21,6 @@ pub(crate) fn invalid(message: impl ToString) -> BindingError {
     }
 }
 
-#[derive(uniffi::Record)]
 pub struct CommandInfo {
     pub id: u64,
     pub prompt_id: Option<u64>,
@@ -32,11 +31,9 @@ pub struct CommandInfo {
     pub duration_ns: Option<u64>,
     pub active: bool,
     pub failed: bool,
-    #[uniffi(default = None)]
     pub parent_id: Option<u64>,
 }
 
-#[derive(uniffi::Enum)]
 pub enum CommandEnd {
     CommandEnd,
     PromptStart,
@@ -45,7 +42,6 @@ pub enum CommandEnd {
 }
 
 /// Capture is disabled until start_document is called. Screen capture is a separate opt-in.
-#[derive(uniffi::Record)]
 pub struct DocumentOptions {
     pub max_commands: u32,
     pub max_bytes: u64,
@@ -53,7 +49,6 @@ pub struct DocumentOptions {
     pub capture_screens: bool,
 }
 
-#[derive(uniffi::Record)]
 pub struct DocumentReference {
     pub document_id: String,
     pub sequence: u64,
@@ -68,7 +63,6 @@ impl DocumentReference {
     }
 }
 
-#[derive(uniffi::Record)]
 pub struct DocumentMatch {
     pub reference: DocumentReference,
     /// Half-open UTF-8 byte offsets, not Python character indexes.
@@ -76,12 +70,10 @@ pub struct DocumentMatch {
     pub end: u64,
 }
 
-#[derive(uniffi::Object)]
 pub struct PasteToken {
     native: native::PasteToken,
 }
 
-#[derive(uniffi::Enum)]
 pub enum InteractionEffect {
     None,
     InputSent,
@@ -118,42 +110,12 @@ pub enum InteractionEffect {
 }
 
 pub use native::{IgnoreReason, ScrollAxesEvent, ScrollEvent};
-#[uniffi::remote(Enum)]
-#[non_exhaustive]
-pub enum IgnoreReason {
-    ReadOnly,
-    Unfocused,
-    NoCapture,
-    NoLink,
-    NoSelection,
-    StalePaste,
-    NoDeadline,
-}
-#[uniffi::remote(Record)]
-pub struct ScrollEvent {
-    pub delta: i32,
-    pub column: u32,
-    pub row: u32,
-    pub modifiers: u32,
-    pub force_local: bool,
-}
-#[uniffi::remote(Record)]
-pub struct ScrollAxesEvent {
-    pub horizontal: f64,
-    pub vertical: f64,
-    pub column: u32,
-    pub row: u32,
-    pub modifiers: u32,
-    pub force_local: bool,
-}
 
-#[derive(uniffi::Enum)]
 pub enum PointerAction {
     Press,
     Move,
     Release,
 }
-#[derive(uniffi::Enum)]
 pub enum PointerButton {
     Left,
     Middle,
@@ -161,7 +123,6 @@ pub enum PointerButton {
     Eight,
     Nine,
 }
-#[derive(uniffi::Record)]
 pub struct PointerInput {
     pub action: PointerAction,
     pub button: PointerButton,
@@ -199,7 +160,6 @@ impl PointerInput {
     }
 }
 
-#[derive(uniffi::Record)]
 pub struct InteractionResult {
     pub effect: InteractionEffect,
     /// Host timer delay; None means no timer. Deliver deadline() once when due.
@@ -208,7 +168,6 @@ pub struct InteractionResult {
 
 /// A native controller. Input is read-only until explicitly granted and focused.
 /// Clipboard and link effects require host handling; no platform side effects occur.
-#[derive(uniffi::Object)]
 pub struct InteractiveController {
     session: Arc<Session>,
     id: u64,
@@ -217,12 +176,10 @@ pub struct InteractiveController {
 }
 
 /// An independent native observer. It cannot acquire input ownership.
-#[derive(uniffi::Object)]
 pub struct ObserverView {
     controller: Arc<InteractiveController>,
 }
 
-#[uniffi::export]
 impl Session {
     pub fn command_history(&self) -> Result<Vec<CommandInfo>> {
         self.local(Request::History)
@@ -285,7 +242,6 @@ impl Session {
     }
 }
 
-#[uniffi::export]
 impl InteractiveController {
     /// An explicit standalone host grant. Observers reject grants. Refocus after changes.
     pub fn set_input_owned(&self, owned: bool) -> Result<()> {
@@ -373,7 +329,6 @@ impl Drop for InteractiveController {
         self.session.owner.wake_handle().wake();
     }
 }
-#[uniffi::export]
 impl ObserverView {
     /// The same controller handles observer selection, scroll, search, and copy only.
     pub fn controller(&self) -> Arc<InteractiveController> {

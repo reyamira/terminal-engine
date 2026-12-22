@@ -5,43 +5,20 @@ use terminal_engine::{SessionOptions, automation::owner::OwnerConfig};
 
 pub use terminal_engine::{ReplyPolicy, SemanticCapture};
 
-#[uniffi::remote(Enum)]
-pub enum SemanticCapture {
-    Disabled,
-    Metadata,
-    Full,
-}
-
-#[uniffi::remote(Enum)]
-pub enum ReplyPolicy {
-    Native,
-    HostManaged,
-    Disabled,
-}
-
 /// Full semantic payloads require a separate host consent flag.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct TerminalSettings {
     pub semantic_capture: SemanticCapture,
     pub reply_policy: ReplyPolicy,
-    #[uniffi(default = true)]
     pub title_report_enabled: bool,
-    #[uniffi(default = false)]
     pub clipboard_read: bool,
-    #[uniffi(default = false)]
     pub clipboard_write: bool,
-    #[uniffi(default = 67108864)]
     pub clipboard_write_max_bytes: u64,
-    #[uniffi(default = false)]
     pub full_capture_consent: bool,
     /// None preserves the session's native default. Zero disables images.
-    #[uniffi(default = None)]
     pub image_storage_limit: Option<u64>,
-    #[uniffi(default = false)]
     pub image_file_access: bool,
-    #[uniffi(default = false)]
     pub image_temp_file_access: bool,
-    #[uniffi(default = false)]
     pub image_shared_memory_access: bool,
 }
 
@@ -97,15 +74,11 @@ impl Default for TerminalSettings {
 }
 
 /// Metadata retention capacities. Zero disables retained entries, not live evidence.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct RetentionSettings {
-    #[uniffi(default = 256)]
     pub command_capacity: u64,
-    #[uniffi(default = 256)]
     pub prompt_capacity: u64,
-    #[uniffi(default = 256)]
     pub signal_capacity: u64,
-    #[uniffi(default = 0)]
     pub timeline_capacity: u64,
 }
 
@@ -137,13 +110,10 @@ impl Default for RetentionSettings {
 }
 
 /// Mailbox admission and per-turn scheduling. Zero capacities are invalid.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct OwnerSettings {
-    #[uniffi(default = 256)]
     pub mailbox_capacity: u64,
-    #[uniffi(default = 64)]
     pub requests_per_turn: u64,
-    #[uniffi(default = 2)]
     pub request_time_budget_ms: u64,
 }
 
@@ -167,7 +137,7 @@ impl From<OwnerConfig> for OwnerSettings {
     }
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug)]
 pub struct EffectiveConfiguration {
     pub terminal: TerminalSettings,
     pub retention: RetentionSettings,

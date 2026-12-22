@@ -3,24 +3,19 @@ name = "terminal-engine-bindings"
 version = "1.5.0"
 edition = "2024"
 publish = false
-description = "UniFFI bindings for terminal-engine"
+description = "Shared Rust API for terminal-engine native SDKs"
 license = "MIT OR Apache-2.0"
 rust-version = "1.96"
 repository = "https://github.com/reyamira/terminal-engine"
-include = ["Cargo.toml", "src/**", "examples/**", "python/**", "swift/**", "kotlin/**", "*.sh", "LICENSE-*"]
-
-[lib]
-crate-type = ["cdylib", "rlib"]
+include = ["Cargo.toml", "src/**", "examples/**", "python/**", "swift/**", "kotlin/**", "typescript/**", "go/**", "csharp/**", "*.sh", "LICENSE-*"]
 
 [features]
-bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 remote = ["dep:terminal-engine-remote", "dep:tokio"]
 device = ["remote", "terminal-engine-remote/device"]
 directory = ["device", "terminal-engine-remote/directory"]
 
 [dependencies]
 terminal-engine = { path = "../..", version = "=1.5.0", features = ["automation", "document"] }
-uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
 thiserror = "2"
 serde_json = "1"
 terminal-engine-remote = { path = "../remote", version = "=1.5.0", optional = true }
@@ -28,11 +23,6 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"], opt
 
 [dev-dependencies]
 tempfile = "3.27"
-
-[[bin]]
-name = "terminal-engine-bindgen"
-path = "src/bin/bindgen.rs"
-required-features = ["bindgen"]
 
 [[example]]
 name = "remote_python"

@@ -1,7 +1,6 @@
 use super::*;
 use crate::{ArtifactKind, ArtifactManifest};
 
-#[uniffi::export]
 impl RemoteClient {
     /// Freeze an immutable native export under the existing history grant.
     /// Recording export seals capture. Native payloads require a trusted source.
