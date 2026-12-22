@@ -4,6 +4,8 @@ te_native_build_env() {
     local root=$1 source_dir=${TE_NATIVE_SOURCE_DIR:-$1/target/sources}
     export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target/graphics}
     [[ $CARGO_TARGET_DIR == /* ]] || export CARGO_TARGET_DIR=$PWD/$CARGO_TARGET_DIR
+    # The verified CI installation replaces local source discovery, not explicit overrides.
+    if [[ -n ${TE_CI_VT:-} ]]; then return; fi
     export ZIG_GLOBAL_CACHE_DIR=${ZIG_GLOBAL_CACHE_DIR:-$root/target/zig-global-cache}
     [[ $ZIG_GLOBAL_CACHE_DIR == /* ]] || export ZIG_GLOBAL_CACHE_DIR=$PWD/$ZIG_GLOBAL_CACHE_DIR
     if [[ -z ${GHOSTTY_SOURCE_DIR:-} && -f $source_dir/ghostty.tar.gz ]]; then

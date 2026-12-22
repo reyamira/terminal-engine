@@ -89,13 +89,18 @@ case "$mode:$backend:$host" in
   hardware:*) fail 'hardware requires --backend metal on macOS or --backend dx12 on Windows' ;;
 esac
 
-inputs=crates/native/libghostty-vt-sys/native/inputs.rs
-zig_version=$(sed -n 's/^pub const ZIG_VERSION: &str = "\([^"]*\)";.*/\1/p' "$inputs")
-[[ -n $zig_version ]] || fail 'cannot read the pinned Zig version'
-zig=${ZIG:-zig}
-[[ $("$zig" version) == "$zig_version" ]] || fail "portable VT builds require Zig $zig_version"
+if [[ -z ${TE_CI_VT:-} ]]; then
+  inputs=crates/native/libghostty-vt-sys/native/inputs.rs
+  zig_version=$(sed -n 's/^pub const ZIG_VERSION: &str = "\([^"]*\)";.*/\1/p' "$inputs")
+  [[ -n $zig_version ]] || fail 'cannot read the pinned Zig version'
+  zig=${ZIG:-zig}
+  [[ $("$zig" version) == "$zig_version" ]] || fail "portable VT builds require Zig $zig_version"
+  if [[ $offline == true ]]; then
+    [[ -n ${GHOSTTY_ZIG_SYSTEM_DIR:-} && -d $GHOSTTY_ZIG_SYSTEM_DIR ]] || fail '--offline requires GHOSTTY_ZIG_SYSTEM_DIR with cached Zig packages'
+  fi
+fi
 # Share the immutable archive between feature sets. The build script verifies its checksum.
-if [[ -z ${GHOSTTY_SOURCE_DIR:-} && -z ${GHOSTTY_SOURCE_ARCHIVE:-} ]]; then
+if [[ -z ${TE_CI_VT:-} && -z ${GHOSTTY_SOURCE_DIR:-} && -z ${GHOSTTY_SOURCE_ARCHIVE:-} ]]; then
   commit=$(sed -n 's/^pub const GHOSTTY_COMMIT: &str = "\([^"]*\)";.*/\1/p' "$inputs")
   [[ -n $commit ]] || fail 'cannot read the pinned Ghostty revision'
   mkdir -p "$cache"
@@ -112,7 +117,6 @@ if [[ -z ${GHOSTTY_SOURCE_DIR:-} && -z ${GHOSTTY_SOURCE_ARCHIVE:-} ]]; then
 fi
 args=(--release --locked --no-default-features --example gpu_portability)
 if [[ $offline == true ]]; then
-  [[ -n ${GHOSTTY_ZIG_SYSTEM_DIR:-} && -d $GHOSTTY_ZIG_SYSTEM_DIR ]] || fail '--offline requires GHOSTTY_ZIG_SYSTEM_DIR with cached Zig packages'
   args+=(--offline)
 fi
 if [[ $mode == check ]]; then

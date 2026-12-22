@@ -22,9 +22,26 @@ class Routing(unittest.TestCase):
             ("scripts/browser_package.py", {"source", "clients", "browser"}),
             ("Cargo.lock", ci.ROUTINE),
             ("crates/native/libghostty-vt-sys/native/inputs.rs", ci.ROUTINE),
+            ("scripts/ci-vt.py", ci.ROUTINE),
         ):
             with self.subTest(path=path):
                 self.assertEqual(ci.affected([path]), expected)
+
+    def test_vt_sharing_counts_jobs_not_contract_groups(self):
+        self.assertEqual(ci.vt_mode(ci.CONTRACTS | {"source"}), "")
+        self.assertEqual(ci.vt_mode({"clients", "source"}), "")
+        self.assertEqual(ci.vt_mode({"gpu", "core"}), "share")
+        self.assertEqual(ci.vt_mode({"gpu", "clients"}), "share")
+        self.assertEqual(ci.vt_mode(ci.ROUTINE), "share")
+
+    def test_identical_merge_can_seed_vt_without_repeating_checks(self):
+        for path, expected in (("crates/native/libghostty-vt-sys/native/inputs.rs", {"seed-vt"}),
+                               ("scripts/ci-vt.py", {"seed-vt"}), ("src/lib.rs", {"seed-vt"}),
+                               ("crates/wasm/package.json", set()), ("README.md", set())):
+            with self.subTest(path=path), patch.object(ci, "verified_merge", return_value="url"), \
+                    patch.object(ci, "git", side_effect=[b"tree base head", path.encode() + b"\0"]):
+                checks, _ = ci.plan("push", {"before": "base"}, "org/repo")
+                self.assertEqual(checks, expected)
 
     def test_large_pr_and_moved_file(self):
         paths = [f"docs/{i}.md" for i in range(350)] + ["crates/c/old.rs", "crates/remote/new.rs"]

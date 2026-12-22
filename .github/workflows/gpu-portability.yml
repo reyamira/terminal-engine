@@ -15,6 +15,9 @@ on:
         description: 'Metal compile provider: blacksmith or github'
         type: string
         default: blacksmith
+      vt_artifact:
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       apple_runner:
@@ -83,7 +86,7 @@ jobs:
     runs-on: >-
       ${{ matrix.backend == 'metal' &&
           (!github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'macos-15') ||
-          fromJSON('{"vulkan":"ubuntu-latest","dx12":"windows-2025"}')[matrix.backend] }}
+          fromJSON('{"vulkan":"ubuntu-24.04","dx12":"windows-2025"}')[matrix.backend] }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -99,14 +102,19 @@ jobs:
       CARGO_INCREMENTAL: '0'
       # This job proves code generation and linking, not optimized GPU execution.
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
-      LIBGHOSTTY_VT_SYS_OPTIMIZE: ${{ github.event_name == 'workflow_dispatch' && 'ReleaseFast' || 'Debug' }}
+      LIBGHOSTTY_VT_SYS_OPTIMIZE: ReleaseFast
       CARGO_TARGET_DIR: target/gpu-portability
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: ./.github/actions/ghostty-vt
+        if: matrix.backend == 'vulkan'
+        with:
+          artifact: ${{ inputs.vt_artifact }}
       - uses: mlugg/setup-zig@v2
+        if: matrix.backend != 'vulkan'
         with:
           version: 0.17.1
           # The verified main-only cache below owns Zig build artifacts.
@@ -133,7 +141,7 @@ jobs:
       - name: Report build environment
         run: |
           rustc --version
-          zig version
+          if [[ -z ${TE_CI_VT:-} ]]; then zig version; fi
       - name: Compile and link portable consumers
         run: bash scripts/check-gpu-portability.sh build
       - name: Save verified compilation cache
