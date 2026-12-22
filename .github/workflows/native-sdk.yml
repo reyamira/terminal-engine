@@ -173,6 +173,8 @@ jobs:
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
       - name: Install all seven SDKs and replace only the native library
         shell: bash
+        env:
+          TE_SDK_STRESS: '1'
         run: |
           mkdir -p target/native-sdk-ci
           bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
@@ -184,11 +186,6 @@ jobs:
           mkdir -p target/native-sdk-ci/sdk
           tar -xzf "$archive" --strip-components=1 -C target/native-sdk-ci/sdk
           python3 scripts/report-native-runtime.py target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1 target/native-sdk-ci/runtime.json
-      - name: Ownership stress and instrumented C consumer
-        shell: bash
-        run: |
-          bash crates/c/stress.sh "$PWD/target/native-sdk-ci/sdk" 10000
-          TE_STRESS_SANITIZE=1 bash crates/c/stress.sh "$PWD/target/native-sdk-ci/sdk" 32
       - name: Decoder rejection properties and instrumented boundary
         shell: bash
         run: |
