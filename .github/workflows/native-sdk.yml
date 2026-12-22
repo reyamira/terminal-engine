@@ -21,6 +21,9 @@ on:
         type: choice
         default: 'off'
         options: ['off', 'namespace-6x14', 'namespace-12x28', 'blacksmith-6vcpu', 'blacksmith-12vcpu']
+      blacksmith_release_sha:
+        description: 'Run only the Apple Silicon release check on Blacksmith for this full commit SHA. Charges may apply.'
+        type: string
 
 permissions:
   contents: read
@@ -31,6 +34,7 @@ concurrency:
 
 jobs:
   seven-sdks:
+    if: ${{ !inputs.blacksmith_release_sha }}
     name: Seven installed SDKs / Linux x86_64 glibc
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -163,7 +167,8 @@ jobs:
       matrix:
         # Never route automatic builds to third-party runners.
         runner: >-
-          ${{ fromJSON(format('["ubuntu-24.04-arm","macos-15-intel","macos-15"{0}]',
+          ${{ fromJSON(inputs.blacksmith_release_sha && '["blacksmith-6vcpu-macos-15"]' ||
+            format('["ubuntu-24.04-arm","macos-15-intel","macos-15"{0}]',
             inputs.mac_pilot == 'namespace-6x14' && ',"nscloud-macos-sequoia-arm64-6x14"' ||
             inputs.mac_pilot == 'namespace-12x28' && ',"nscloud-macos-sequoia-arm64-12x28"' ||
             inputs.mac_pilot == 'blacksmith-6vcpu' && ',"blacksmith-6vcpu-macos-15"' ||
@@ -181,6 +186,18 @@ jobs:
       CARGO_TARGET_DIR: target/native-sdk-platform/cargo
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.blacksmith_release_sha || github.sha }}
+          persist-credentials: false
+      - name: Verify release commit and Apple Silicon host
+        if: inputs.blacksmith_release_sha
+        env:
+          RELEASE_SHA: ${{ inputs.blacksmith_release_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+          echo "Validated source: $RELEASE_SHA" >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: mlugg/setup-zig@v2
         with:
@@ -198,7 +215,7 @@ jobs:
       - uses: actions/cache/restore@v4
         id: platform-cache
         # Compare cold builds, not an established GitHub cache with a new runner.
-        if: runner.os != 'macOS' || runner.arch != 'ARM64' || !inputs.mac_pilot || inputs.mac_pilot == 'off'
+        if: ${{ !inputs.blacksmith_release_sha && (runner.os != 'macOS' || runner.arch != 'ARM64' || !inputs.mac_pilot || inputs.mac_pilot == 'off') }}
         with:
           path: &platform-cache-paths |
             ~/.cargo/registry
@@ -238,6 +255,7 @@ jobs:
           echo 'Native C and installed Python local PTY checks only. See step results and runtime.json. No older OS, other language SDK, remote/device transport or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
 
   musl:
+    if: ${{ !inputs.blacksmith_release_sha }}
     name: Native C and Python / Alpine x86_64 musl
     runs-on: ubuntu-24.04
     timeout-minutes: 30
