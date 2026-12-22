@@ -1,7 +1,7 @@
 [package]
 name = "terminal-engine-browser-host"
 default-run = "terminal-engine-browser-host"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -20,9 +20,9 @@ path = "src/bin/terminal-engine-browser-iroh.rs"
 required-features = ["iroh"]
 
 [dependencies]
-terminal-engine = { path = "../../..", default-features = false, features = ["pty", "png"], version = "=1.4.0"}
+terminal-engine = { path = "../../..", default-features = false, features = ["pty", "png"], version = "=1.5.0"}
 subtle = "2.6"
-terminal-engine-remote = { path = "../../remote", default-features = false, optional = true, version = "=1.4.0"}
+terminal-engine-remote = { path = "../../remote", default-features = false, optional = true, version = "=1.5.0"}
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"], optional = true }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }

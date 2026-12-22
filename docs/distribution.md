@@ -60,7 +60,7 @@ PTY exercise. They test engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
-All eight workspace packages target `1.4.0`, with exact local dependency versions.
+All eight workspace packages target `1.5.0`, with exact local dependency versions.
 Seven packages support registry publication. The UniFFI host is not a registry crate.
 
 ## Linux binary baseline
@@ -174,7 +174,7 @@ Install `tomlkit` for `prepare`. Use a major version bump for incompatible chang
 For example, to verify the first stable release against the published `1.0.0-rc.4`:
 
 ```sh
-python3 scripts/release.py prepare 1.4.0
+python3 scripts/release.py prepare 1.5.0
 ```
 
 The driver accepts canonical `MAJOR.MINOR.PATCH` and `MAJOR.MINOR.PATCH-rc.N` versions, with a positive RC number.
@@ -226,11 +226,11 @@ Only the explicit `publish` command uploads crates. It requires registry
 credentials and the candidate and baseline versions, in that order:
 
 ```sh
-python3 scripts/release.py publish 1.4.0 1.0.0-rc.4
+python3 scripts/release.py publish 1.5.0 1.0.0-rc.4
 ```
 
 To check published archive checksums and source revision without uploading,
-run `python3 scripts/release.py verify 1.4.0` from the released revision.
+run `python3 scripts/release.py verify 1.5.0` from the released revision.
 After an interrupted upload, rerun `publish` to check which archives reached
 crates.io. If any are still missing, confirm their absence before adding
 `--resume`. The driver rejects any conflicting archive or source revision.
