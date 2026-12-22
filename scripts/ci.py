@@ -109,7 +109,11 @@ def git(*args):
 
 def plan(event, payload, repo):
     if event == "workflow_dispatch":
-        return ROUTINE, "Full manual validation"
+        if payload.get("inputs", {}).get("mode") == "prebuild-vt":
+            if payload["ref"] not in ("main", "refs/heads/main") or payload["repository"]["fork"]:
+                raise ValueError("Only the upstream main branch can publish VT prebuilts")
+            return {"seed-vt"}, "Prepare only the Linux CI dependency"
+        return ROUTINE, "Manual validation"
     proof = None
     if event == "pull_request":
         base = payload["pull_request"]["base"]["sha"]

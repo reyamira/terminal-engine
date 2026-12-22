@@ -5,6 +5,23 @@ Start with [distribution](distribution.md) for offline inputs, registry archives
 Run only checks for the changed behavior and its callers during development.
 Keep hardware and network checks separate from compilation proof.
 
+## Check CI changes locally
+
+From the repository root, run these checks without GitHub credentials or a runner:
+
+```sh
+actionlint .github/workflows/*.yml
+python3 -B scripts/test-ci.py
+```
+
+To preview the checks for specific paths, pass them to the same planner CI uses:
+
+```sh
+PYTHONPATH=scripts python3 -B -c 'import ci, sys; print(*sorted(ci.affected(sys.argv[1:])))' src/graphics/mod.rs
+```
+
+For a rename, include both paths. This previews selection only. It does not run jobs or contact GitHub.
+
 ## Build and examples
 
 Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.1, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.

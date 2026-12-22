@@ -213,12 +213,22 @@ For rendering changes, the portable job compiles and links the Linux Vulkan cons
 The run summary lists the selected checks.
 
 The Linux x86_64 contract, SDK and Vulkan jobs share one optimized static Ghostty VT build.
-CI checks the native inputs and file checksums before use. Only `main` can save this build for later runs.
-When native inputs change, `main` can build and check VT once after a merge without repeating the PR checks.
+On a cache miss, CI looks for the matching build in `ghcr.io/reyamira/terminal-engine-ci-vt`.
+It verifies the archive's GitHub attestation from `ci.yml` on `main` before extraction.
+It then checks the native inputs and file checksums. A failed verification stops the job.
+If CI cannot find or access the package, it builds from pinned sources.
+
+Only `main` can save VT for later runs. On a push, a new shared build also populates the registry.
+To seed the registry from an existing trusted cache, run `gh workflow run ci.yml --ref main -f mode=prebuild-vt`.
+This signs and stores a CI dependency, not a release or an SDK.
 
 On a merge, CI reuses successful same-repository PR validation only for the same source tree and both parents.
 Missing evidence, different parents or a changed tree require fresh checks.
 This does not authorize publication or replace release checks. A new PR revision cancels its superseded run.
+
+To populate the Linux Rust dependency caches without requesting macOS runners, use
+`gh workflow run ci.yml --ref main -f mode=linux`. This runs the Linux PR checks, not ARM or Alpine.
+Routine SDK checks can use installed Swift 6.2 or later in the 6.x series. Full and release checks use Swift 6.2.
 
 Before distribution, run **Terminal Engine CI** on the exact candidate:
 

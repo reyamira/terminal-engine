@@ -4,6 +4,10 @@ inputs:
   artifact:
     description: Name of the installation built in this run on a shared cache miss.
     default: ''
+outputs:
+  built:
+    description: Whether this job compiled VT from source.
+    value: ${{ steps.build.outcome == 'success' }}
 runs:
   using: composite
   steps:
@@ -24,14 +28,45 @@ runs:
       with:
         key: ${{ steps.identity.outputs.key }}
         path: target/ci-vt
+    - uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+      id: oras
+      if: inputs.artifact == '' && steps.vt.outputs.cache-hit != 'true' && !github.event.repository.fork
+      continue-on-error: true
+      with:
+        version: 1.5.0
+    - name: Restore a signed main build from GHCR
+      id: registry
+      if: steps.oras.outcome == 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KEY: ${{ steps.identity.outputs.key }}
+      run: |
+        store="ghcr.io/${GITHUB_REPOSITORY,,}-ci-vt"
+        auth=(--username "$GITHUB_ACTOR" --password-stdin)
+        # Fetch only the raw blob. Never unpack registry-controlled paths before verification.
+        if ! manifest=$(oras manifest fetch "${auth[@]}" "$store:$KEY" <<< "$GH_TOKEN"); then
+          echo '::notice::No accessible VT prebuild. Building from pinned sources.'
+          exit 0
+        fi
+        digest=$(jq -er '.layers | select(length == 1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$manifest")
+        archive="$RUNNER_TEMP/ghostty-vt.tar.gz"
+        oras blob fetch "${auth[@]}" "$store@$digest" -o "$archive" <<< "$GH_TOKEN"
+        gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY" \
+          --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+          --source-ref refs/heads/main --deny-self-hosted-runners
+        mkdir -p target
+        tar -xzf "$archive" -C target ci-vt
+        echo 'hit=true' >> "$GITHUB_OUTPUT"
     - uses: mlugg/setup-zig@v2
-      if: inputs.artifact == '' && steps.vt.outputs.cache-hit != 'true'
+      id: zig
+      if: inputs.artifact == '' && steps.vt.outputs.cache-hit != 'true' && steps.registry.outputs.hit != 'true'
       with:
         version: 0.17.1
         use-cache: false
     - name: Build pinned VT once
       id: build
-      if: inputs.artifact == '' && steps.vt.outputs.cache-hit != 'true'
+      if: steps.zig.outcome == 'success'
       shell: bash
       env:
         CARGO_TARGET_DIR: target/ci-vt-build
@@ -44,7 +79,7 @@ runs:
         echo "TE_CI_VT=$GITHUB_WORKSPACE/target/ci-vt" >> "$GITHUB_ENV"
         echo 'LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast' >> "$GITHUB_ENV"
     - name: Link and run the independent VT example
-      if: steps.build.outcome == 'success'
+      if: steps.build.outcome == 'success' || github.event.inputs.mode == 'prebuild-vt'
       shell: bash
       env:
         CARGO_TARGET_DIR: target/ci-vt-build
@@ -52,7 +87,7 @@ runs:
     # A PR can pass files to its own jobs, never to a trusted cache writer.
     - uses: actions/cache/save@v4
       if: >-
-        steps.build.outcome == 'success' && github.ref == 'refs/heads/main' &&
+        (steps.build.outcome == 'success' || steps.registry.outputs.hit == 'true') && github.ref == 'refs/heads/main' &&
         github.event_name != 'pull_request' && !github.event.repository.fork
       with:
         key: ${{ steps.identity.outputs.key }}

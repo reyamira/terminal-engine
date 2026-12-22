@@ -18,6 +18,10 @@ permissions:
 jobs:
   contracts:
     name: Selected engine, remote, binding and operation contracts
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -95,7 +99,7 @@ jobs:
           steps.cache.outputs.cache-hit != 'true'
         run: |
           # Cargo removes matching artifacts and fingerprints without touching native dependencies.
-          cargo clean --profile test \
+          cargo clean --profile test --locked --offline \
             -p terminal-engine \
             -p terminal-engine-remote \
             -p terminal-engine-bindings \
