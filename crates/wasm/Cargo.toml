@@ -1,6 +1,6 @@
 [package]
 name = "terminal-engine-wasm"
-version = "1.6.0-rc.1"
+version = "1.6.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -20,11 +20,11 @@ webgpu = ["dep:terminal-engine", "dep:uuid", "dep:wasm-bindgen-futures", "dep:we
 
 [dependencies]
 js-sys = { version = "0.3", default-features = false }
-libghostty-vt-sys = { package = "terminal-engine-vt-sys", path = "../native/libghostty-vt-sys", version = "=1.6.0-rc.1", features = ["kitty-graphics"] }
+libghostty-vt-sys = { package = "terminal-engine-vt-sys", path = "../native/libghostty-vt-sys", version = "=1.6.0", features = ["kitty-graphics"] }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-terminal-engine = { path = "../..", version = "=1.6.0-rc.1", default-features = false, features = ["render-gpu", "png"], optional = true }
+terminal-engine = { path = "../..", version = "=1.6.0", default-features = false, features = ["render-gpu", "png"], optional = true }
 # Session IDs use UUID v4, which needs an entropy source in the browser.
 uuid = { version = "1", features = ["js"], optional = true }
 wasm-bindgen = "=0.2.130"
