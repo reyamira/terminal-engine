@@ -3,8 +3,8 @@
 set -euo pipefail
 here=$(cd -P "$(dirname "$0")" && pwd)
 library=libterminal_engine_interop.so.1
-# Swift has no stable ABI on Linux, so the client keeps its own runtime.
-export LD_LIBRARY_PATH="$here/lib:$here/bin:$here/runtime"
+# Use the installed Swift runtime; do not redistribute toolchain libraries here.
+export LD_LIBRARY_PATH="$here/lib:$here/bin"
 export TERMINAL_ENGINE_CONFORMANCE_FIXTURE="$here/local-pty.tsv"
 for proof in LocalProof RemoteProof DeviceProof; do
     ldd "$here/bin/$proof" | grep -F "$library => $here/lib/$library (" >/dev/null \

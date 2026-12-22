@@ -37,18 +37,44 @@ NATIVE = ROOT / "crates/native/libghostty-vt-sys"
 GLIBC_LIMIT = "2.39"
 NOTICE_NAME = re.compile(r"(?:un)?licen[cs]es?|copying|copyright|notice|patents", re.I)
 
+LICENSES = BINDINGS / "licenses"
 # Components in the static VT library. native/NOTICE also describes renderer inputs
 # that this SDK never links, so their license texts do not belong in its packages.
 NATIVE_COMPONENTS = {
     "Ghostty": [NATIVE / "licenses/GHOSTTY-MIT"],
-    "Highway": [BINDINGS / "licenses/HIGHWAY-BSD3"],
+    "Highway": [LICENSES / "HIGHWAY-BSD3"],
     "simdutf": [NATIVE / "licenses/SIMDUTF-MIT"],
+    "simdutf CPU detection": [LICENSES / "SIMDUTF-ISADETECTION-BSD3"],
     "uucode": [NATIVE / "licenses" / name for name in ("UUCODE-MIT", "UUCODE-UTF8", "UNICODE-3.0")],
+    "UTF-8 decoder in Ghostty": [NATIVE / "licenses/UUCODE-UTF8"],
+    "X11 color names in Ghostty": [LICENSES / "X11-RGB"],
+    "foot key tables in Ghostty": [LICENSES / "FOOT-MIT"],
     "Wuffs": [NATIVE / "licenses/WUFFS-MIT"],
-    "Zig standard library and compiler runtime": [BINDINGS / "licenses/ZIG-MIT"],
+    "Zig standard library and compiler runtime": [LICENSES / "ZIG-MIT"],
+    "musl math in the Zig compiler runtime": [LICENSES / "MUSL-COPYRIGHT", LICENSES / "MUSL-MATH"],
+    "Go math in the Zig standard library": [LICENSES / "GO-BSD3"],
 }
 # These published crates declare only MIT and omit its text.
-CRATE_NOTICES = {("genawaiter", "0.99.1"): BINDINGS / "licenses/GENAWAITER-MIT"}
+CRATE_NOTICES = {
+    ("block2", "0.6.2"): LICENSES / "OBJC2-MIT",
+    ("genawaiter", "0.99.1"): LICENSES / "GENAWAITER-MIT",
+    ("objc2", "0.6.5"): LICENSES / "OBJC2-MIT",
+    ("objc2-encode", "4.1.0"): LICENSES / "OBJC2-MIT",
+}
+# These crates contain code from other projects that their license files do not name.
+# Relative paths are crate sources that carry the notice. A missing source stops
+# packaging, so review the entry when a crate changes.
+EMBEDDED_NOTICES = {
+    "derive_more": ["src/as_dyn_error.rs"],
+    "futures-channel": ["src/mpsc/queue.rs"],
+    "icu_provider": ["src/marker.rs"],
+    "polyval": [LICENSES / "BEARSSL-MIT"],
+    "redb": ["src/tree_store/page_store/xxh3.rs"],
+    "schemars": ["src/_private/regex_syntax.rs"],
+    "seize": ["src/raw/tls/mod.rs", "src/raw/tls/thread_id.rs"],
+    "sha1_smol": ["src/simd.rs"],
+    "spin": ["src/barrier.rs"],
+}
 # Caller settings that change the library without changing the source revision.
 BUILD_SETTINGS = re.compile(
     r"RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CFLAGS|CXXFLAGS|CARGO_PROFILE_RELEASE_\w+"
@@ -186,8 +212,10 @@ def crate_notices(package):
     """Return {packaged name: source file} and the selected license, if not all apply."""
     source = Path(package["manifest_path"]).parent
     if package["source"] is None:
-        return {path.name: path for path in source.iterdir()
-                if path.name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))}, None
+        texts = {path.name: path for path in source.iterdir()
+                 if path.name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))}
+        # The unpublished SDK crate uses the license files at the checkout root.
+        return texts or {name: ROOT / name for name in ("LICENSE-APACHE", "LICENSE-MIT")}, None
     files = {}
     for path in source.rglob("*"):
         relative = path.relative_to(source)
@@ -197,18 +225,27 @@ def crate_notices(package):
             files[relative.as_posix()] = path
     if package["license_file"]:
         files[Path(package["license_file"]).name] = source / package["license_file"]
+    name = package["name"]
+    if (name, package["version"]) in CRATE_NOTICES:
+        text = CRATE_NOTICES[name, package["version"]]
+        files[text.name] = text
     alternatives = re.split(r"\s+OR\s+|\s*/\s*", package["license"] or "")
-    if all(re.search(r"GPL|MPL", choice) for choice in alternatives):
+    permissive = [choice for choice in alternatives if not re.search(r"GPL|MPL", choice)]
+    if not permissive:
         raise ValueError(f"{package['id']}: {package['license']} needs corresponding source in the package")
-    if files:
-        return files, None
-    key = package["name"], package["version"]
-    if key in CRATE_NOTICES:
-        return {CRATE_NOTICES[key].name: CRATE_NOTICES[key]}, None
-    # Some dual-licensed crates publish only the expression. Distribute them under Apache-2.0.
-    if "Apache-2.0" in alternatives:
-        return {"LICENSE-APACHE": ROOT / "LICENSE-APACHE"}, "Apache-2.0"
-    raise ValueError(f"No license text found for {package['id']}; add it to CRATE_NOTICES")
+    selected = " OR ".join(permissive) if permissive != alternatives else None
+    # Some dual-licensed crates publish only the expression, or only the notice of
+    # code that they include. Distribute them under Apache-2.0.
+    if "Apache-2.0" in alternatives and not any(
+            re.search(r"Apache License|Permission is hereby granted", path.read_text(errors="replace"))
+            for path in files.values()):
+        files["LICENSE-APACHE"] = ROOT / "LICENSE-APACHE"
+        selected = "Apache-2.0"
+    if not files:
+        raise ValueError(f"No license text found for {package['id']}; add it to CRATE_NOTICES")
+    for notice in EMBEDDED_NOTICES.get(name, ()):
+        files[notice.name if isinstance(notice, Path) else notice] = source / notice
+    return files, selected
 
 
 def rust_notices():
@@ -243,7 +280,7 @@ def collect_notices(destination, version, features):
         files, selected = crate_notices(package)
         row = {"name": name, "version": number, "source": package["source"],
                "checksum": locked[name, number], "license": package["license"],
-               "repository": package["repository"],
+               "repository": package["repository"], "authors": package["authors"],
                "notices": [add(files[key], f"cargo/{name}-{number}/{key}") for key in sorted(files)]}
         if selected:
             row["selected_license"] = selected
@@ -264,7 +301,9 @@ def collect_notices(destination, version, features):
         f"license-inventory.json lists the components for {host}\n"
         f"with these features: {', '.join(features)}. It includes procedural macros.\n"
         "It does not include build tools or test dependencies.\n\n"
-        "cargo/      Notices from each locked Rust crate.\n"
+        "cargo/      Notices from each locked Rust crate. A source file in this directory\n"
+        "            carries the notice of code that the crate includes from another project.\n"
+        "            If that notice offers Apache-2.0, LICENSE-APACHE has its text.\n"
         "native/     Notices for the native terminal library and the Zig runtime.\n"
         "            native/NOTICE records source pins. It also describes optional renderer\n"
         "            inputs. This SDK does not link them.\n"

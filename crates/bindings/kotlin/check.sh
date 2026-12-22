@@ -21,6 +21,8 @@ done
 [[ -f ${JNA_JAR:-} ]] || { usage; exit 2; }
 JNA_JAR=$(realpath "$JNA_JAR")
 export JNA_JAR
+kotlin_home=$(cd "$(dirname "$(readlink -f "$(command -v kotlinc)")")/.." && pwd -P)
+[[ -d $kotlin_home/license ]] || { echo 'The Kotlin compiler distribution must include its license directory.' >&2; exit 2; }
 
 build=$out/build
 client=$build/client
@@ -28,14 +30,16 @@ mkdir -p "$build/consumer" "$client"
 package=$(bash "$bindings/package-native.sh" kotlin --directory \
     --library "$sdk/lib/libterminal_engine_interop.so.1" --out-dir "$build/generated")
 cp "$package/terminal-engine.jar" "$client/"
-cp "$JNA_JAR" "$client/jna.jar"
+# JNA includes native binaries with their own redistribution terms. Use the installed jar.
+mkdir -p "$client/notices"
+cp -R "$kotlin_home/license" "$client/notices/kotlin"
 cp "$bindings/conformance/local-pty.tsv" "$bindings/kotlin/replay.sh" "$sdk/schema.json" "$client/"
 cp "$bindings"/kotlin/{proof,remote-proof,device-proof}.kt "$build/consumer/"
 "$PYTHON" -I "$bindings/kotlin/parity.py" "$sdk/schema.json" "$build/consumer/api-parity.kt"
-kotlinc -jvm-target 1.8 -classpath "$client/terminal-engine.jar:$client/jna.jar" "$build/consumer/"*.kt \
+kotlinc -jvm-target 1.8 -classpath "$client/terminal-engine.jar:$JNA_JAR" "$build/consumer/"*.kt \
     -include-runtime -d "$client/proofs.jar"
 # The replay always replaces the library. First load the copy in the JAR.
-java -cp "$client/proofs.jar:$client/terminal-engine.jar:$client/jna.jar" ApiParity
+java -cp "$client/proofs.jar:$client/terminal-engine.jar:$JNA_JAR" ApiParity
 
 "$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out"
 bash "$root/scripts/replay-native-client.sh" "$out/client" "$sdk" "$replacement"

@@ -41,6 +41,12 @@ export CGO_CFLAGS="-I$sdk/include" CGO_LDFLAGS="-L$build/link"
     LD_LIBRARY_PATH="$sdk/lib" go test "$module"
     go install -trimpath ./cmd/native-proof
 )
+# The executable includes the Go runtime, even though the generated module does not.
+go_license=${GO_LICENSE_FILE:-$(go env GOROOT)/LICENSE}
+if [[ ! -f $go_license && -z ${GO_LICENSE_FILE:-} ]]; then go_license=/usr/share/licenses/go/LICENSE; fi
+[[ -f $go_license ]] || { echo 'Set GO_LICENSE_FILE to the Go toolchain license.' >&2; exit 2; }
+mkdir -p "$client/notices/go"
+cp "$go_license" "$client/notices/go/LICENSE"
 cp "$source_dir/replay.sh" "$sdk/schema.json" "$client/"
 
 "$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out"

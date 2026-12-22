@@ -447,6 +447,7 @@ TE_SDK_SAVE_BASELINE=/path/to/clients.tar.gz bash scripts/check-native-sdks.sh
 ```
 
 Keep the archive and its `.sha256` file together. Store them with the candidate's release evidence.
+For replay, keep the matching Swift runtime and JNA jar installed. Set `JNA_JAR` to its absolute path.
 Use only trusted baselines: the archive contains executable code. A checksum does not authenticate its source.
 For each later candidate on the same target, run:
 

@@ -1,10 +1,14 @@
 genawaiter 0.99.1
 Source: https://github.com/whatisaphone/genawaiter
 Author, from its Cargo manifest: John Simon <john@whatisaph.one>
-License, from its Cargo manifest: MIT
+Other contributors to src/ at the release commit: Devin R (Devin Ragotzy), Ophir LOJKINE
+Release commit: b7e93c2d444a5c63e94e14f6809c8dc27785c1c7
+License, from its Cargo manifest and crates.io: MIT
 
-The published crate and its repository do not contain a license file or a
-copyright line. The text below is the standard MIT license that the manifest names.
+The published crate and its repository history do not contain a license file or
+a copyright line. The names above are credits from the manifest and Git history,
+not a copyright statement by the authors. The text below is the standard MIT
+license that the manifest names.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -11,9 +11,11 @@ For each SDK, install only its shared library in CLIENT_DIR/lib. Then run
 Each SDK can add declarations to the client's schema, but not change any.
 Set REMOTE_FIXTURE and DEVICE_BIN to the absolute fixture executables.
 Requires Python 3.11+ (PYTHON) and the client's language runtime.
+For Kotlin, set JNA_JAR to the absolute path of the installed JNA jar.
+For Swift, use a host with the matching Swift runtime installed.
 
 Saved clients depend on this interface: the arguments above, lib/, PYTHON,
-REMOTE_FIXTURE, DEVICE_BIN, DEVICE_FIXTURE and the variables that both fixtures
+REMOTE_FIXTURE, DEVICE_BIN, DEVICE_FIXTURE, JNA_JAR and the variables that both fixtures
 pass to their child. You can add to it. If you change it, increase FORMAT in
 native-sdk-baseline.py.
 HELP

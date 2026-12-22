@@ -23,6 +23,7 @@ cp "$source_dir/package.json" "$source_dir/tsconfig.json" "$source_dir/generate.
 cp "$source_dir/src/runtime.ts" "$package/src/"
 cp "$source_dir/native/bridge.cc" "$package/native/"
 cp "$prefix/LICENSE-MIT" "$prefix/LICENSE-APACHE" "$prefix/BUILD.json" "$package/"
+cp -R "$prefix/notices" "$package/"
 node - "$version" "$package/package.json" <<'JS'
 const fs = require('node:fs');
 const [, , version, path] = process.argv;

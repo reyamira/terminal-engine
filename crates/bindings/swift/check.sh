@@ -2,7 +2,7 @@
 set -euo pipefail
 usage() {
     echo 'Usage: bash crates/bindings/swift/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX' >&2
-    echo 'All paths must be absolute. Requires PYTHON, REMOTE_FIXTURE, DEVICE_BIN, swift, tar and ldd.' >&2
+    echo 'All paths must be absolute. Requires PYTHON, REMOTE_FIXTURE, DEVICE_BIN, swift, tar and ldd; replay requires the installed Swift runtime.' >&2
 }
 [[ $# == 3 ]] || { usage; exit 2; }
 for path in "$@"; do
@@ -50,16 +50,10 @@ swift build "${options[@]}"
 binaries=$(swift build "${options[@]}" --show-bin-path)
 
 client=$build/client
-mkdir -p "$client"/{bin,lib,runtime}
+mkdir -p "$client"/{bin,lib}
 cp "$binaries"/{LocalProof,RemoteProof,DeviceProof} "$binaries"/*.so "$client/bin/"
 cp "$sdk/$library" "$client/lib/"
 cp "$bindings/conformance/local-pty.tsv" "$bindings/swift/replay.sh" "$sdk/schema.json" "$client/"
-# Swift has no stable ABI on Linux. Keep the runtime that compiled this client.
-LD_LIBRARY_PATH="$client/lib:$client/bin" ldd "$client"/bin/{LocalProof,RemoteProof,DeviceProof} |
-    awk '$1 ~ /^lib(swift|_?Foundation|_Internal|dispatch|BlocksRuntime)/ && $3 ~ /^\// { print $3 }' |
-    sort -u > "$build/runtime.txt"
-grep -F /libswiftCore.so "$build/runtime.txt" >/dev/null || { echo 'Cannot find the Swift runtime.' >&2; exit 1; }
-xargs -d '\n' cp -Lt "$client/runtime" < "$build/runtime.txt"
 
 "$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out"
 bash "$root/scripts/replay-native-client.sh" "$out/client" "$sdk" "$replacement"
