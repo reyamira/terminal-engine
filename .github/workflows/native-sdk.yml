@@ -312,7 +312,7 @@ jobs:
           mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
           export TE_SDK_SAVE_BASELINE="$out/baseline.tar.gz"
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, subprocess
+          import hashlib, json, os, pathlib, shutil, subprocess
           paths = ("scripts/check-native-sdks.sh", "scripts/native-build-env.sh",
                    "crates/bindings/kotlin/check.sh", "crates/bindings/package-native.sh")
           flags = ("TE_CI_LLD", "TE_CI_KOTLIN_SINGLE", "TE_SDK_STRESS", "TE_SDK_PROFILE",
@@ -322,8 +322,13 @@ jobs:
           commands = {"rust": ["rustc", "--version"], "python": ["python3", "--version"],
                       "node": ["node", "--version"], "npm": ["npm", "--version"],
                       "go": ["go", "version"], "swift": ["swift", "--version"],
-                      "java": ["java", "-version"], "dotnet": ["dotnet", "--version"],
-                      "lld": ["ld.lld", "--version"]}
+                      "java": ["java", "-version"], "dotnet": ["dotnet", "--version"]}
+          # Match build-library.sh: LLD is optional even when TE_CI_LLD=1.
+          cc = os.environ.get("CC") or "cc"
+          linker_flags = ["-fuse-ld=lld"] if os.environ.get("TE_CI_LLD") == "1" and shutil.which("ld.lld") else []
+          linker = subprocess.check_output(
+              [cc, "-print-prog-name=" + ("ld.lld" if linker_flags else "ld")], text=True).strip()
+          commands["native_linker"] = [linker, "--version"]
           data = {
               "source_sha": os.environ["sha"], "arm": os.environ["arm"],
               "ordinal": int(os.environ["ordinal"]), "pair": int(os.environ["PAIR"]),
@@ -331,6 +336,9 @@ jobs:
               "boot_id": pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
               "source_hashes": {p: hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() for p in paths},
               "flags": {key: os.environ.get(key) for key in flags},
+              "native_linker": {"driver": cc, "program": linker,
+                                "selection": "lld" if linker_flags else "compiler-default",
+                                "flags": linker_flags},
               "workers": {"logical_cpus": os.cpu_count(),
                           "affinity_cpus": sorted(os.sched_getaffinity(0)),
                           "kotlin_jvm_active_processor_count": 1 if os.environ["TE_CI_KOTLIN_SINGLE"] == "1" else "default",
