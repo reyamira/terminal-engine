@@ -18,6 +18,10 @@ on:
         description: 'Expose the tested Linux SDK only for the trusted main release dispatch.'
         type: boolean
         default: false
+      sdk_profile:
+        description: 'Record SDK build and client CPU, wall time and maximum RSS.'
+        type: boolean
+        default: false
     outputs:
       package_id:
         value: ${{ jobs.seven-sdks.outputs.package_id }}
@@ -40,6 +44,10 @@ on:
       release_sha:
         description: 'Optional full commit SHA to check on Apple Silicon only.'
         type: string
+      sdk_profile:
+        description: 'Record SDK build and client CPU, wall time and maximum RSS.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -73,6 +81,7 @@ jobs:
       packages: read
       attestations: read
     env:
+      RUSTUP_TOOLCHAIN: '1.96.0'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
       CARGO_TARGET_DIR: target/native-sdk-ci/cargo
@@ -81,52 +90,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: ./.github/actions/ghostty-vt
-        with:
-          artifact: ${{ inputs.vt_artifact }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24.0'
-          cache: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: Find preinstalled SDKs
-        id: installed-sdks
+      - name: Start Swift detection and install Rust and Python tools
         shell: bash
-        env:
-          PIN_SWIFT: ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'full' }}
         run: |
-          if command -v dotnet >/dev/null &&
-            dotnet --list-sdks | awk '$1 ~ /^10\.0\.[0-9]+$/ {found=1} END {exit !found}'; then
-            echo 'dotnet=true' >> "$GITHUB_OUTPUT"
-          fi
-          # Routine checks reuse compatible Swift 6; manual full checks retain 6.2.
-          swift_version=$(swift --version 2>/dev/null || true)
-          if [[ $swift_version =~ ^Swift\ version\ 6\.([0-9]+)(\.[0-9]+)?[[:space:]] ]]; then
-            swift_minor=${BASH_REMATCH[1]}
-            if ((swift_minor >= 2)) && [[ $PIN_SWIFT != true || $swift_minor == 2 ]]; then
-              printf '%s\n' "$swift_version"
-              echo 'swift=true' >> "$GITHUB_OUTPUT"
-            fi
-          fi
-      - uses: actions/setup-dotnet@v4
-        if: steps.installed-sdks.outputs.dotnet != 'true'
+          # A cold Swift launch can take 20s. Hold the lock through the probe
+          # so the reader after cache restore never sees a partial version.
+          exec 9>"$RUNNER_TEMP/swift-version"
+          flock 9
+          (version=$(swift --version) && printf '%s\n' "$version") </dev/null >&9 2>/dev/null &
+          exec 9>&-
+
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update &
+          rust=$!
+          status=0
+          python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1 || status=$?
+          wait "$rust" || status=$?
+          if ((status)); then exit "$status"; fi
+          rustc --version
+      - uses: ./.github/actions/ghostty-vt
         with:
-          dotnet-version: '10.0.x'
-      - uses: swift-actions/setup-swift@v2
-        if: steps.installed-sdks.outputs.swift != 'true'
-        with:
-          swift-version: '6.2'
+          artifact: ${{ inputs.vt_artifact }}
       # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
+      - name: Record runner before dependency cache restores
+        id: before-cache
+        continue-on-error: true
+        run: python3 scripts/sdk-runner-metrics.py before-cache-restore
       - uses: actions/cache/restore@v4
         id: seven-cache
         with:
@@ -142,10 +133,62 @@ jobs:
         with:
           path: target/native-language-toolchain/downloads
           key: native-tools-v1-kotlin2.1.20-jna5.18.1
-      - name: Install SDK packaging tools
+      - name: Record runner after dependency cache restores
+        if: always() && steps.before-cache.outcome != 'skipped'
+        continue-on-error: true
+        run: python3 scripts/sdk-runner-metrics.py after-cache-restore
+      - name: Select compatible installed SDKs
+        id: installed-sdks
+        shell: bash
+        env:
+          FULL: ${{ inputs.scope == 'full' }}
+        run: |
+          if [[ $(node --version 2>/dev/null) =~ ^v22\.[0-9]+\.[0-9]+$ ]] && command -v npm >/dev/null; then
+            echo 'node=true' >> "$GITHUB_OUTPUT"
+          fi
+          # The installed consumer requires Go 1.23+. Full checks still use 1.24.0.
+          if [[ $FULL != true && $(GOTOOLCHAIN=local go version 2>/dev/null) =~ ^go\ version\ go1\.([0-9]+)\.[0-9]+\ linux/amd64$ ]] &&
+            ((BASH_REMATCH[1] >= 23)); then
+            echo 'go=true' >> "$GITHUB_OUTPUT"
+          fi
+          if command -v dotnet >/dev/null &&
+            dotnet --list-sdks | awk '$1 ~ /^10\.0\.[0-9]+$/ {found=1} END {exit !found}'; then
+            echo 'dotnet=true' >> "$GITHUB_OUTPUT"
+          fi
+          # Routine checks reuse compatible Swift 6; manual full checks retain 6.2.
+          probe=$RUNNER_TEMP/swift-version
+          swift_version=$(flock --shared "$probe" cat "$probe")
+          if [[ $swift_version =~ ^Swift\ version\ 6\.([0-9]+)(\.[0-9]+)?[[:space:]] ]]; then
+            swift_minor=${BASH_REMATCH[1]}
+            if ((swift_minor >= 2)) && [[ $FULL != true || $swift_minor == 2 ]]; then
+              printf '%s\n' "$swift_version"
+              echo 'swift=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.installed-sdks.outputs.node != 'true'
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v5
+        if: steps.installed-sdks.outputs.go != 'true'
+        with:
+          go-version: '1.24.0'
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-dotnet@v4
+        if: steps.installed-sdks.outputs.dotnet != 'true'
+        with:
+          dotnet-version: '10.0.x'
+      - uses: swift-actions/setup-swift@v2
+        if: steps.installed-sdks.outputs.swift != 'true'
+        with:
+          swift-version: '6.2'
+      - name: Prepare Kotlin, JNA and locked Cargo dependencies
         shell: bash
         run: |
-          python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
           # The SDK gate finds Kotlin and JNA in this directory.
           tools=target/native-language-toolchain
           mkdir -p "$tools/downloads"
@@ -168,14 +211,24 @@ jobs:
           unzip -q "$kotlin" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
+      - name: Record runner before SDK gate
+        continue-on-error: true
+        run: python3 scripts/sdk-runner-metrics.py before-sdk-gate
       - name: Install all seven SDKs and replace only the native library
+        id: sdk-gate
         shell: bash
         env:
           TE_SDK_STRESS: '1'
           TE_CI_LLD: ${{ inputs.scope == 'clients' && '1' || '0' }}
+          TE_CI_KOTLIN_SINGLE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
+          TE_SDK_PROFILE: ${{ inputs.sdk_profile && '1' || '0' }}
         run: |
           mkdir -p target/native-sdk-ci
           bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
+      - name: Record runner after SDK gate
+        if: always() && steps.sdk-gate.outcome != 'skipped'
+        continue-on-error: true
+        run: python3 scripts/sdk-runner-metrics.py after-sdk-gate
       - name: Extract tested library and record runtime requirements
         shell: bash
         run: |
@@ -258,6 +311,7 @@ jobs:
           if-no-files-found: warn
           path: |
             target/native-sdk-ci/gate.log
+            target/native-sdk-ci/runner.jsonl
             target/native-sdk-ci/runtime.json
             target/native-sdk-ci/decoder-report.json
             target/native-sdk-ci/decoder-sanitized-report.json

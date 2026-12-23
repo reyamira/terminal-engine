@@ -5,6 +5,7 @@
 # TE_SDK_BASELINE=ARCHIVE       Replay this trusted baseline. ARCHIVE.sha256 must be next to it.
 # TE_SDK_SAVE_BASELINE=ARCHIVE  After all checks pass, save the SDK and its compiled clients to
 #                               ARCHIVE and ARCHIVE.sha256. Neither file can exist before.
+# TE_SDK_PROFILE=1             Record command CPU, wall time and maximum RSS with GNU time.
 set -euo pipefail
 baseline=${TE_SDK_BASELINE:-}
 [[ -z $baseline || $baseline == /* ]] || baseline=$PWD/$baseline
@@ -43,6 +44,19 @@ if [[ -z ${TE_CI_VT:-} ]]; then tools_required+=(zig); fi
 for tool in "${tools_required[@]}"; do
     command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
+if [[ ${TE_SDK_PROFILE:-0} == 1 ]]; then
+    [[ -x /usr/bin/time ]] || { echo 'TE_SDK_PROFILE requires GNU /usr/bin/time.' >&2; exit 2; }
+fi
+profiled() {
+    local phase=$1
+    shift
+    if [[ ${TE_SDK_PROFILE:-0} == 1 ]]; then
+        # CPU includes waited-for children. RSS is a process maximum, not a group sum.
+        /usr/bin/time --quiet --format "PROFILE phase=$phase started_s=$EPOCHREALTIME wall_s=%e user_s=%U sys_s=%S max_rss_kb=%M exit=%x" "$@"
+    else
+        "$@"
+    fi
+}
 dotnet --version
 started=$SECONDS
 work=$(mktemp -d)
@@ -65,10 +79,10 @@ unpack() {
 }
 # Simulate a later compatible SDK: other code generation, a newer ABI minor and
 # more declarations. Today's clients must accept it, or their baseline is useless.
-archive=$(te_native_timed 'SDK package' env TE_SDK_COMPAT_BUILD=0 bash crates/c/package.sh --directory)
+archive=$(te_native_timed 'SDK package' profiled sdk-package env TE_SDK_COMPAT_BUILD=0 bash crates/c/package.sh --directory)
 te_native_timed 'SDK archive validation' unpack "$archive" "$candidate"
 cp -a "$candidate/." "$next/"
-te_native_timed 'compatibility library' env TE_SDK_COMPAT_BUILD=1 bash crates/c/build-library.sh release directory "$next/$library"
+te_native_timed 'compatibility library' profiled compatibility-library env TE_SDK_COMPAT_BUILD=1 bash crates/c/build-library.sh release directory "$next/$library"
 te_native_timed 'compatibility schema generation' "$PYTHON" -I crates/c/contract/next-sdk.py "$next/schema.json"
 te_native_timed 'compatibility schema validation' "$PYTHON" -I crates/c/schema.py check "$next/$library" "$next/schema.json" --baseline "$candidate/schema.json"
 te_native_timed 'SDK declarations' "$PYTHON" - "$candidate/schema.json" <<'PY'
@@ -88,12 +102,12 @@ te_native_timed 'C header validation' "${CC:-cc}" -std=c11 -I"$candidate/include
 # The C checks read the sealed SDK, not the Cargo outputs used by the fixtures.
 prepare() {
     case $1 in
-        abi) bash crates/c/run-proof.sh --archive "$archive" ${saved:+--baseline "$saved/sdk"} ;;
+        abi) profiled prepare-abi bash crates/c/run-proof.sh --archive "$archive" ${saved:+--baseline "$saved/sdk"} ;;
         stress)
-            bash crates/c/stress.sh "$candidate" 10000 &&
-                TE_STRESS_SANITIZE=1 bash crates/c/stress.sh "$candidate" 32 ;;
+            profiled prepare-stress bash crates/c/stress.sh "$candidate" 10000 &&
+                TE_STRESS_SANITIZE=1 profiled prepare-stress-sanitized bash crates/c/stress.sh "$candidate" 32 ;;
         fixtures)
-            cargo build --offline --locked --release \
+            profiled prepare-fixtures cargo build --offline --locked --release \
                 "${TE_NATIVE_CARGO_FLAGS[@]}" -p terminal-engine-bindings -p terminal-engine-remote \
                 --example remote_python --bin terminal-engine-device \
                 --features terminal-engine-bindings/remote,terminal-engine-remote/directory ;;
@@ -109,12 +123,16 @@ check() {
     local script=$root/crates/bindings/$1/check.sh
     if [[ $1 == c ]]; then script=$root/crates/c/check.sh; fi
     mkdir "$checks/$1" || return
-    bounded "$script" "$candidate" "$checks/$1" "$next"
+    bounded "check-$1" "$script" "$candidate" "$checks/$1" "$next"
 }
 # Run a saved client with the candidate library. Nothing compiles here.
-replay() { bounded scripts/replay-native-client.sh "$saved/clients/$1" "$candidate"; }
+replay() { bounded "replay-$1" scripts/replay-native-client.sh "$saved/clients/$1" "$candidate"; }
 # Bound the entire run, including compiler and child processes.
-bounded() { timeout --kill-after=10s 300s bash "$@"; }
+bounded() {
+    local phase=$1
+    shift
+    profiled "$phase" timeout --kill-after=10s 300s bash "$@"
+}
 run_all() {
     local job=$1 failed=0 i names pids=()
     shift
@@ -133,6 +151,9 @@ run_all() {
         if wait "${pids[i]}"; then
             if [[ $job == prepare ]]; then cat "$work/$job-${names[i]}.log"; fi
             echo "PASS $job ${names[i]} ($(<"$work/$job-${names[i]}.seconds")s)"
+            if [[ ${TE_SDK_PROFILE:-0} == 1 && $job != prepare ]]; then
+                grep '^PROFILE ' "$work/$job-${names[i]}.log" || true
+            fi
         else
             echo "FAIL $job ${names[i]} ($(<"$work/$job-${names[i]}.seconds")s)" >&2
             cat "$work/$job-${names[i]}.log" >&2

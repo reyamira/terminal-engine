@@ -255,7 +255,8 @@ This does not authorize publication or replace release checks. A new PR revision
 
 To populate the Linux Rust dependency caches without requesting macOS runners, use
 `gh workflow run ci.yml --ref main -f mode=linux`. This runs the Linux PR checks, not ARM or Alpine.
-Routine SDK checks can use installed Swift 6.2 or later in the 6.x series. Full and release checks use Swift 6.2.
+Routine SDK checks can use installed Go 1.23 or later in the 1.x series and Swift 6.2 or later in the 6.x series.
+Full and release checks use Go 1.24.0 and Swift 6.2. All three use Node.js 22 and Rust 1.96.0.
 
 Before distribution, run **Terminal Engine CI** on the exact candidate:
 

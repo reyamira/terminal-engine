@@ -36,7 +36,11 @@ cp -R "$kotlin_home/license" "$client/notices/kotlin"
 cp "$bindings/conformance/local-pty.tsv" "$bindings/kotlin/replay.sh" "$sdk/schema.json" "$client/"
 cp "$bindings"/kotlin/{proof,remote-proof,device-proof}.kt "$build/consumer/"
 "$PYTHON" -I "$bindings/kotlin/parity.py" "$sdk/schema.json" "$build/consumer/api-parity.kt"
-kotlinc -jvm-target 1.8 -classpath "$client/terminal-engine.jar:$JNA_JAR" "$build/consumer/"*.kt \
+kotlin_compiler=(kotlinc)
+if [[ ${TE_CI_KOTLIN_SINGLE:-0} == 1 ]]; then
+    kotlin_compiler+=(-J-XX:ActiveProcessorCount=1)
+fi
+"${kotlin_compiler[@]}" -jvm-target 1.8 -classpath "$client/terminal-engine.jar:$JNA_JAR" "$build/consumer/"*.kt \
     -include-runtime -d "$client/proofs.jar"
 # The replay always replaces the library. First load the copy in the JAR.
 java -cp "$client/proofs.jar:$client/terminal-engine.jar:$JNA_JAR" ApiParity
