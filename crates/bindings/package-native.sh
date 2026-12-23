@@ -14,7 +14,8 @@ Kotlin consumers add terminal-engine.jar and JNA to their classpath, plus the
 Kotlin standard library. JNA loads the embedded host-native library automatically.
 The source jar contains the generated Kotlin API. No publishing occurs.
 Packages target only this host OS and architecture, not iOS, Android, or universal macOS.
-Keep the Swift package's lib directory with its sources when moving the package.
+Keep the Swift package's lib directory with its sources for compilation.
+On Linux, stage its native library beside the application binary or under ../lib.
 Packages include BUILD.json and the notices for the linked components.
 Each archive has a .sha256 file. Read notices/REDISTRIBUTION.txt before redistribution.
 With --library, only a library inside an extracted native SDK keeps its source record.
@@ -110,6 +111,8 @@ print(match[1] if match else sys.argv[1])
             link_name=${link_name%.dylib}
         fi
         cp -L "$source/$library" "$package/lib/$library_file"
+        runtime_path="\$ORIGIN:\$ORIGIN/../lib"
+        [[ "$os" != darwin ]] || runtime_path="$package/lib"
         swift_platforms=''
         if [[ "$os" == darwin ]]; then
             minimum_macos="$("${PYTHON:-python3}" -c 'import platform; print(".".join(platform.mac_ver()[0].split(".")[:2]))')"
@@ -128,7 +131,7 @@ let package = Package(
         .systemLibrary(name: "terminal_engine_bindingsFFI"),
         .target(name: "TerminalEngine", dependencies: ["terminal_engine_bindingsFFI"], linkerSettings: [
             .linkedLibrary("$link_name"),
-            .unsafeFlags(["-L", nativeLibrary, "-Xlinker", "-rpath", "-Xlinker", nativeLibrary]),
+            .unsafeFlags(["-L", nativeLibrary, "-Xlinker", "-rpath", "-Xlinker", "$runtime_path"]),
         ]),
     ]
 )
@@ -141,6 +144,7 @@ SWIFT
         mkdir -p "$package/resources/$os-$arch" "$package/resources/META-INF/terminal-engine"
         cp -R "$package"/LICENSE-* "$package/BUILD.json" "$package/notices" \
             "$package/resources/META-INF/terminal-engine/"
+        cp "$binding_root/kotlin/CONSUMING.txt" "$package/resources/META-INF/terminal-engine/"
         cp -L "$source/$library" "$package/resources/$os-$arch/$library"
         classes="$(mktemp -d "$generated/.kotlin-classes.XXXXXXXX")"
         trap 'rm -rf "$classes"' EXIT
@@ -190,7 +194,11 @@ if language == "kotlin":
 else:
     epoch = int(os.environ["SOURCE_DATE_EPOCH"])
     # Source-only bundle: never preserve absolute loader paths or build caches.
-    archive_path = package.parent / "swift-package.tar.gz"
+    record = json.loads((package / "BUILD.json").read_text())
+    target = record["target"]
+    triple = (f'{target["architecture"]}-unknown-linux-gnu' if target["os"] == "linux"
+              else f'{target["architecture"]}-apple-darwin')
+    archive_path = package.parent / f'terminal-engine-swift-{record["version"]}-{triple}.tar.gz'
     with archive_path.open("wb") as output:
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as compressed:
             with tarfile.open(fileobj=compressed, mode="w|", format=tarfile.PAX_FORMAT) as archive:

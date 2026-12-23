@@ -2,7 +2,7 @@
 set -euo pipefail
 usage() {
     echo 'Usage: bash crates/bindings/kotlin/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX' >&2
-    echo 'All paths must be absolute. Requires PYTHON, JNA_JAR, REMOTE_FIXTURE, DEVICE_BIN, kotlinc and java.' >&2
+    echo 'Linux x86_64 glibc only. Requires PYTHON, JNA_JAR, REMOTE_FIXTURE, DEVICE_BIN, kotlinc and java.' >&2
 }
 [[ $# == 3 ]] || { usage; exit 2; }
 for path in "$@"; do
@@ -14,6 +14,9 @@ sdk=$1 replacement=$3
 out=$(cd "$2" && pwd -P)
 [[ $out/ != "$root"/* ]] || { echo 'Output must be outside the checkout.' >&2; exit 2; }
 [[ -z $(ls -A "$out") ]] || { echo 'Output directory must be empty.' >&2; exit 2; }
+[[ $(uname -s):$(uname -m) == Linux:x86_64 ]] && getconf GNU_LIBC_VERSION >/dev/null || {
+    echo 'Kotlin distribution validation requires Linux x86_64 glibc.' >&2; exit 2;
+}
 export PYTHON=${PYTHON:-python3}
 for tool in "$PYTHON" kotlinc java; do
     command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 2; }
@@ -21,16 +24,26 @@ done
 [[ -f ${JNA_JAR:-} ]] || { usage; exit 2; }
 JNA_JAR=$(realpath "$JNA_JAR")
 export JNA_JAR
+PYTHON=$(command -v "$PYTHON")
+for name in REMOTE_FIXTURE DEVICE_BIN; do
+    [[ ${!name:-} == /* && -x ${!name} ]] || { echo "$name must be an absolute executable path." >&2; exit 2; }
+done
+export REMOTE_FIXTURE DEVICE_BIN DEVICE_FIXTURE="$root/scripts/native-device-fixture.py"
 kotlin_home=$(cd "$(dirname "$(readlink -f "$(command -v kotlinc)")")/.." && pwd -P)
 [[ -d $kotlin_home/license ]] || { echo 'The Kotlin compiler distribution must include its license directory.' >&2; exit 2; }
 
 build=$out/build
 client=$build/client
-mkdir -p "$build/consumer" "$client"
+mkdir -p "$build/consumer" "$client" "$out/packages"
 package=$(bash "$bindings/package-native.sh" kotlin --directory \
     --library "$sdk/lib/libterminal_engine_interop.so.1" --out-dir "$build/generated")
-cp "$package/terminal-engine.jar" "$client/"
-# JNA includes native binaries with their own redistribution terms. Use the installed jar.
+version=$("$PYTHON" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$package/BUILD.json")
+distribution="$out/packages/terminal-engine-kotlin-$version-x86_64-unknown-linux-gnu.jar"
+install -m644 "$package/terminal-engine.jar" "$distribution"
+cp "$distribution" "$client/terminal-engine.jar"
+# The consumer compiles against the preserved JAR, without generated SDK sources.
+rm -rf -- "$build/generated"
+# JNA is a separate runtime dependency; do not redistribute the installed JAR.
 mkdir -p "$client/notices"
 cp -R "$kotlin_home/license" "$client/notices/kotlin"
 cp "$bindings/conformance/local-pty.tsv" "$bindings/kotlin/replay.sh" "$sdk/schema.json" "$client/"
@@ -42,9 +55,19 @@ if [[ ${TE_CI_KOTLIN_SINGLE:-0} == 1 ]]; then
 fi
 "${kotlin_compiler[@]}" -jvm-target 1.8 -classpath "$client/terminal-engine.jar:$JNA_JAR" "$build/consumer/"*.kt \
     -include-runtime -d "$client/proofs.jar"
-# The replay always replaces the library. First load the copy in the JAR.
-java -cp "$client/proofs.jar:$client/terminal-engine.jar:$JNA_JAR" ApiParity
-
 "$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out"
+# Exercise the embedded library before testing unchanged-client native replacement.
+scratch=$(mktemp -d "$out/.embedded.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+(
+    unset LD_LIBRARY_PATH LD_PRELOAD PYTHONPATH PYTHONHOME
+    unset TERMINAL_ENGINE_LIBRARY TERMINAL_ENGINE_SDK_PREFIX
+    unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS CLASSPATH
+    cd "$scratch"
+    bash "$out/client/replay.sh" --embedded
+)
+rm -rf -- "$scratch"
+trap - EXIT
 bash "$root/scripts/replay-native-client.sh" "$out/client" "$sdk" "$replacement"
-echo 'Kotlin installed package, API parity, local, remote and device proofs, and unchanged-client replacement: passed'
+cmp "$distribution" "$out/client/terminal-engine.jar"
+echo 'Kotlin preserved JAR, independent API parity, embedded local/remote/device proofs, and unchanged-client replacement: passed'

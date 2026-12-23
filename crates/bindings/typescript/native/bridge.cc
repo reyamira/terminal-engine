@@ -496,8 +496,15 @@ napi_value init(napi_env env, napi_value exports) {
   if (file) path = file;
   else {
     const char* prefix = std::getenv("TERMINAL_ENGINE_SDK_PREFIX");
-    if (!prefix) return fail(env, "Set TERMINAL_ENGINE_SDK_PREFIX or TERMINAL_ENGINE_LIBRARY before importing the SDK");
-    path = std::string(prefix) + "/lib/libterminal_engine_interop.so.1";
+    if (prefix) path = std::string(prefix) + "/lib/libterminal_engine_interop.so.1";
+    else {
+      Dl_info module{};
+      if (!dladdr(reinterpret_cast<void*>(&init), &module) || !module.dli_fname)
+        return fail(env, "Cannot locate the bundled Terminal Engine library");
+      path = module.dli_fname;
+      path.resize(path.find_last_of('/') + 1);
+      path += "libterminal_engine_interop.so.1";
+    }
   }
   // Never unload: native calls and the release worker can outlast a Node environment.
   void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);

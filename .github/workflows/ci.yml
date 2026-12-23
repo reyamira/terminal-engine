@@ -209,7 +209,7 @@ jobs:
       NATIVE_BASELINE_LATEST_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'release' && github.ref == 'refs/heads/main' && github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork && inputs.native_baseline_latest_sha256 != '' && inputs.native_baseline_latest_id == '' && secrets.NATIVE_BASELINE_LATEST_URL || '' }}
 
   sign-sdk:
-    name: Sign the exact tested Linux C SDK and Python wheel
+    name: Sign the seven exact tested Linux SDK packages
     needs: native
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.mode == 'release' &&

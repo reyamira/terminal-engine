@@ -239,6 +239,16 @@ def save(sdk, checks, output, languages):
                 ),
             )
         wheel = tested_wheel(sdk, checks / "python/wheels")
+        from native_distributions import LANGUAGES as DISTRIBUTIONS, tested_package
+        from native_package import write_checksum
+        record = json.loads((sdk / "BUILD.json").read_text())
+        for language in DISTRIBUTIONS:
+            package = tested_package(checks / language / "packages", language, record)
+            packages = tree / "packages" / language
+            packages.mkdir(parents=True)
+            preserved = packages / package.name
+            shutil.copyfile(package, preserved)
+            write_checksum(preserved)
         wheels = tree / "wheels/python"
         wheels.mkdir(parents=True)
         for path in (wheel, sidecar(wheel)):
@@ -389,9 +399,25 @@ def export_sdk(archive, sdk, destination, commit, baseline):
                      or (not upgrades["bootstrap"] and set(upgrades["baselines"]) != {"first", "latest"}))):
             raise SystemExit("Stable SDK export requires preserved cross-release evidence")
         wheel = tested_wheel(sdk, saved / "wheels/python")
+        from native_distributions import LANGUAGES as DISTRIBUTIONS, package_name, validate_package
+        from native_package import write_checksum
+        packages = []
+        for language in DISTRIBUTIONS:
+            directory = saved / "packages" / language
+            package = directory / package_name(language, record["version"])
+            if {path.name for path in directory.iterdir()} != {package.name, sidecar(package).name}:
+                raise SystemExit(f"Unexpected saved {language} package contents")
+            validate_package(package, language, record)
+            if sidecar(package).read_text() != f"{sha256(package)}  {package.name}\n":
+                raise SystemExit(f"Saved {language} package checksum mismatch")
+            packages.append(package)
         destination.mkdir()
         for path in (archive, sidecar(archive), wheel, sidecar(wheel)):
             shutil.copyfile(path, destination / path.name)
+        for package in packages:
+            preserved = destination / package.name
+            shutil.copyfile(package, preserved)
+            write_checksum(preserved)
     print(destination / archive.name)
 
 

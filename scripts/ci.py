@@ -39,7 +39,7 @@ def affected(paths):
             checks.add("browser")
             if path == "scripts/browser_package.py":
                 checks.add("clients")  # Also used for native notices.
-        elif path == "scripts/sdk-runner-metrics.py":
+        elif path in ("scripts/sdk-runner-metrics.py", "scripts/release.py", "scripts/install-native-sdk.sh"):
             checks.add("clients")
         elif path.startswith(("scripts/native", "scripts/check-native-", "scripts/report-native-",
                               "scripts/replay-native-", "scripts/build_lock", "LICENSE")):
