@@ -5,12 +5,28 @@
 # TE_SDK_BASELINE=ARCHIVE       Replay this trusted baseline. ARCHIVE.sha256 must be next to it.
 # TE_SDK_SAVE_BASELINE=ARCHIVE  After all checks pass, save the SDK and its compiled clients to
 #                               ARCHIVE and ARCHIVE.sha256. Neither file can exist before.
+#
+# TE_SDK_BASELINE_FIRST/LATEST=ARCHIVE  Preserved first/latest stable SDK clients.
+# TE_SDK_REQUIRE_BASELINES=1            Require release upgrade evidence.
+# TE_SDK_BASELINE_BOOTSTRAP=1           Explicit first stable distribution only.
 # TE_SDK_PROFILE=1             Record command CPU, wall time and maximum RSS with GNU time.
 set -euo pipefail
 baseline=${TE_SDK_BASELINE:-}
 [[ -z $baseline || $baseline == /* ]] || baseline=$PWD/$baseline
 save=${TE_SDK_SAVE_BASELINE:-}
 [[ -z $save || $save == /* ]] || save=$PWD/$save
+first=${TE_SDK_BASELINE_FIRST:-}
+[[ -z $first || $first == /* ]] || first=$PWD/$first
+latest=${TE_SDK_BASELINE_LATEST:-}
+[[ -z $latest || $latest == /* ]] || latest=$PWD/$latest
+required=${TE_SDK_REQUIRE_BASELINES:-0}
+bootstrap=${TE_SDK_BASELINE_BOOTSTRAP:-0}
+[[ $required =~ ^[01]$ && $bootstrap =~ ^[01]$ ]] || {
+    echo 'Baseline policy flags must be 0 or 1.' >&2; exit 2;
+}
+[[ -n $first && -n $latest || -z $first && -z $latest ]] || {
+    echo 'Supply both TE_SDK_BASELINE_FIRST and TE_SDK_BASELINE_LATEST.' >&2; exit 2;
+}
 root=$(cd -P "$(dirname "$0")/.." && pwd)
 cd "$root"
 for path in ${save:+"$save" "$save.sha256"}; do
@@ -20,6 +36,7 @@ source "$root/scripts/native-build-env.sh"
 te_native_build_env "$root"
 if [[ ! ${TE_BUILD_LOCK_FD:-} =~ ^[0-9]+$ ]] || [[ ! /dev/fd/${TE_BUILD_LOCK_FD:-} -ef $CARGO_TARGET_DIR/.terminal-engine-build.lock ]]; then
     export TE_SDK_BASELINE=$baseline TE_SDK_SAVE_BASELINE=$save
+    export TE_SDK_BASELINE_FIRST=$first TE_SDK_BASELINE_LATEST=$latest
     exec "${PYTHON:-python3}" "$root/scripts/build_lock.py" bash "$root/scripts/check-native-sdks.sh" "$@"
 fi
 te_native_rustflags "$root"
@@ -67,10 +84,24 @@ checks=$work/checks
 mkdir "$candidate" "$next" "$checks"
 
 # Reject a bad baseline before the long builds.
-saved=''
-if [[ -n $baseline ]]; then
-    saved=$(te_native_timed 'baseline validation' "$PYTHON" -I scripts/native-sdk-baseline.py open "$baseline" "$work/baseline")
-fi
+saved=()
+roles=()
+policy=()
+[[ $required == 0 ]] || policy+=(--required)
+[[ $bootstrap == 0 ]] || policy+=(--bootstrap)
+for role in legacy first latest; do
+    case $role in
+        legacy) input=$baseline ;;
+        first) input=$first ;;
+        latest) input=$latest ;;
+    esac
+    if [[ -n $input ]]; then
+        tree=$(te_native_timed "$role baseline validation" "$PYTHON" -I scripts/native-sdk-baseline.py open "$input" "$work/baseline-$role")
+        saved+=("$tree")
+        roles+=("$role")
+        [[ $role == legacy ]] || policy+=("--$role" "$tree")
+    fi
+done
 
 library=lib/libterminal_engine_interop.so.1
 unpack() {
@@ -81,6 +112,8 @@ unpack() {
 # more declarations. Today's clients must accept it, or their baseline is useless.
 archive=$(te_native_timed 'SDK package' profiled sdk-package env TE_SDK_COMPAT_BUILD=0 bash crates/c/package.sh --directory)
 te_native_timed 'SDK archive validation' unpack "$archive" "$candidate"
+te_native_timed 'release baseline policy' "$PYTHON" -I scripts/native-sdk-baseline.py \
+    upgrade-policy "$candidate" "$checks/upgrade-baselines.json" "${policy[@]}"
 cp -a "$candidate/." "$next/"
 te_native_timed 'SDK declarations' "$PYTHON" - "$candidate/schema.json" <<'PY'
 import json, sys
@@ -99,7 +132,13 @@ te_native_timed 'C header validation' "${CC:-cc}" -std=c11 -I"$candidate/include
 # The C checks read the sealed SDK, not the Cargo outputs used by the fixtures.
 prepare() {
     case $1 in
-        abi) profiled prepare-abi bash crates/c/run-proof.sh --archive "$archive" ${saved:+--baseline "$saved/sdk"} ;;
+        abi)
+            profiled prepare-abi bash crates/c/run-proof.sh --archive "$archive" || return
+            local i
+            for i in "${!saved[@]}"; do
+                profiled "prepare-abi-${roles[i]}" bash crates/c/run-proof.sh \
+                    --archive "$archive" --baseline "${saved[i]}/sdk" || return
+            done ;;
         stress)
             profiled prepare-stress bash crates/c/stress.sh "$candidate" 10000 &&
                 TE_STRESS_SANITIZE=1 profiled prepare-stress-sanitized bash crates/c/stress.sh "$candidate" 32 ;;
@@ -112,12 +151,14 @@ prepare() {
                 -p terminal-engine-c -p terminal-engine-bindings -p terminal-engine-remote \
                 --example remote_python --bin terminal-engine-device --features directory || return
             run_all check "${languages[@]}" || return
-            if [[ -n $saved ]]; then
-                # A baseline has every language that its own gate required.
-                local clients=("$saved"/clients/*/)
+            local i
+            for i in "${!saved[@]}"; do
+                # Use exactly the language set preserved by that baseline's gate.
+                local clients=("${saved[i]}"/clients/*/)
                 clients=("${clients[@]%/}")
+                replay_tree=${saved[i]}
                 run_all replay "${clients[@]##*/}" || return
-            fi ;;
+            done ;;
         *) return 2 ;;
     esac
 }
@@ -133,7 +174,7 @@ check() {
     bounded "check-$1" "$script" "$candidate" "$checks/$1" "$next"
 }
 # Run a saved client with the candidate library. Nothing compiles here.
-replay() { bounded "replay-$1" scripts/replay-native-client.sh "$saved/clients/$1" "$candidate"; }
+replay() { bounded "replay-$1" scripts/replay-native-client.sh "$replay_tree/clients/$1" "$candidate"; }
 # Bound the entire run, including compiler and child processes.
 bounded() {
     local phase=$1

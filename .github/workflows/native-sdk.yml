@@ -22,6 +22,26 @@ on:
         description: 'Record SDK build and client CPU, wall time and maximum RSS.'
         type: boolean
         default: false
+      baseline_first_id:
+        type: string
+        default: ''
+      baseline_first_sha256:
+        type: string
+        default: ''
+      baseline_latest_id:
+        type: string
+        default: ''
+      baseline_latest_sha256:
+        type: string
+        default: ''
+      baseline_bootstrap:
+        type: boolean
+        default: false
+    secrets:
+      NATIVE_BASELINE_FIRST_URL:
+        required: false
+      NATIVE_BASELINE_LATEST_URL:
+        required: false
     outputs:
       package_id:
         value: ${{ jobs.seven-sdks.outputs.package_id }}
@@ -80,6 +100,7 @@ jobs:
       contents: read
       packages: read
       attestations: read
+      actions: read
     env:
       RUSTUP_TOOLCHAIN: '1.96.0'
       CARGO_INCREMENTAL: '0'
@@ -213,6 +234,21 @@ jobs:
       - name: Record runner before SDK gate
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py before-sdk-gate
+      - name: Require trusted stable-release baseline inputs
+        if: >-
+          inputs.release_artifact && github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' && github.repository == 'reyamira/terminal-engine' &&
+          !github.event.repository.fork && !inputs.release_sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE_BASELINE_FIRST_ID: ${{ inputs.baseline_first_id }}
+          NATIVE_BASELINE_FIRST_SHA256: ${{ inputs.baseline_first_sha256 }}
+          NATIVE_BASELINE_LATEST_ID: ${{ inputs.baseline_latest_id }}
+          NATIVE_BASELINE_LATEST_SHA256: ${{ inputs.baseline_latest_sha256 }}
+          NATIVE_BASELINE_FIRST_URL: ${{ secrets.NATIVE_BASELINE_FIRST_URL }}
+          NATIVE_BASELINE_LATEST_URL: ${{ secrets.NATIVE_BASELINE_LATEST_URL }}
+          TE_SDK_BASELINE_BOOTSTRAP: ${{ inputs.baseline_bootstrap && '1' || '0' }}
+        run: python3 -B scripts/release.py native-baselines --output target/native-sdk-ci/trusted
       - name: Install all seven SDKs and replace only the native library
         id: sdk-gate
         shell: bash
@@ -233,7 +269,8 @@ jobs:
         shell: bash
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
-          archive="$CARGO_TARGET_DIR/packages/terminal-engine-c-$version-preview-x86_64-unknown-linux-gnu-directory.tar.gz"
+          name=$(python3 -B -c 'import sys; sys.path.insert(0, "scripts"); from native_package import sdk_archive_name; print(sdk_archive_name(sys.argv[1]))' "$version")
+          archive="$CARGO_TARGET_DIR/packages/$name"
           mkdir -p target/native-sdk-ci/sdk
           tar -xzf "$archive" --strip-components=1 -C target/native-sdk-ci/sdk
           python3 scripts/report-native-runtime.py target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1 target/native-sdk-ci/runtime.json
@@ -246,7 +283,7 @@ jobs:
           te_native_timed 'decoder Rust properties' cargo test --manifest-path crates/c/Cargo.toml --lib --release --locked --offline --features directory "${TE_NATIVE_CARGO_FLAGS[@]}" sdk::properties
           te_native_timed 'decoder C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
           te_native_timed 'decoder instrumented C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
-      - name: Preserve the exact tested SDK for release signing
+      - name: Preserve the exact tested C SDK and Python wheel for release signing
         id: release-package
         if: >-
           inputs.release_artifact && github.event_name == 'workflow_dispatch' &&
@@ -258,11 +295,13 @@ jobs:
           SOURCE_COMMIT: ${{ github.sha }}
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
-          archive="$CARGO_TARGET_DIR/packages/terminal-engine-c-$version-preview-x86_64-unknown-linux-gnu-directory.tar.gz"
-          python3 -I scripts/native-sdk-baseline.py export-sdk "$archive" target/native-sdk-ci/sdk target/native-sdk-ci/release "$SOURCE_COMMIT"
+          name=$(python3 -B -c 'import sys; sys.path.insert(0, "scripts"); from native_package import sdk_archive_name; print(sdk_archive_name(sys.argv[1]))' "$version")
+          archive="$CARGO_TARGET_DIR/packages/$name"
+          python3 -I scripts/native-sdk-baseline.py export-sdk "$archive" target/native-sdk-ci/sdk target/native-sdk-ci/release "$SOURCE_COMMIT" --baseline "$TE_SDK_SAVE_BASELINE"
           cp target/native-sdk-ci/runtime.json target/native-sdk-ci/release/
+          python3 -B scripts/release.py seal-native target/native-sdk-ci/release
           echo "package_name=$(basename "$archive")" >> "$GITHUB_OUTPUT"
-      - name: Upload the tested Linux SDK separately from test clients
+      - name: Upload tested packages separately from private client baselines
         id: release-upload
         if: steps.release-package.outputs.package_name != ''
         uses: actions/upload-artifact@v4

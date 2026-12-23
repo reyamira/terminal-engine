@@ -12,7 +12,7 @@ import terminal_engine_bindings as te
 
 baseline = json.loads(Path(sys.argv[1]).read_text())
 installed = json.loads(Path(sys.argv[2]).read_text())
-assert baseline['features'] == ['local', 'remote', 'device', 'directory']
+assert set(baseline['features']).issubset(json.loads(te.native_build_info())['features'])
 assert Path(te.__file__).resolve().is_relative_to(Path(sys.argv[3]).resolve()), te.__file__
 buffer = te._Buffer()
 try:

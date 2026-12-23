@@ -15,9 +15,14 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Increase this when a saved replay.sh needs a different environment.
 FORMAT = 1
@@ -26,6 +31,7 @@ NAME = "terminal-engine-sdk-baseline"
 SLOT = Path("lib/libterminal_engine_interop.so.1")
 CLIENT_FILES = ("replay.sh", "schema.json")
 CHECKOUT = Path(__file__).resolve().parents[1]
+LANGUAGES = ("c", "csharp", "go", "kotlin", "python", "swift", "typescript")
 
 CACHES = {"__pycache__", ".build", ".cache", ".git", ".gradle", ".npm", ".nuget", ".swiftpm"}
 SECRET_NAMES = {".env", ".netrc", ".npmrc", ".pypirc"}
@@ -113,6 +119,98 @@ def normalize(info):
     return info
 
 
+def tested_wheel(sdk, directory):
+    """Validate the exact wheel that the installed Python client exercised."""
+    from native_package import sha256
+    from packaging.utils import parse_wheel_filename
+    from packaging.version import Version
+
+    wheels = list(directory.glob("*.whl"))
+    if len(wheels) != 1:
+        raise SystemExit(f"Expected one tested Python wheel in {directory}")
+    wheel = wheels[0]
+    if sidecar(wheel).read_text() != f"{sha256(wheel)}  {wheel.name}\n":
+        raise SystemExit("Tested Python wheel checksum mismatch")
+    record = json.loads((sdk / "BUILD.json").read_text())
+    name, version, _build, tags = parse_wheel_filename(wheel.name)
+    if (name != "terminal-engine-bindings"
+            or version != Version(record["version"] + "+directory")
+            or {str(tag) for tag in tags} != {"py3-none-linux_x86_64"}):
+        raise SystemExit("Tested Python wheel has a different package identity or target")
+    with zipfile.ZipFile(wheel) as archive:
+        build = json.loads(archive.read("terminal_engine_bindings/_build.json"))
+        expected = {"engine_version": record["version"], "features": record["features"],
+                    "target": record["target"], "source": record["source"],
+                    "variant": "directory", "version": str(version)}
+        if any(build.get(key) != value for key, value in expected.items()):
+            raise SystemExit("Tested Python wheel does not match the tested SDK")
+        library = archive.read("terminal_engine_bindings/libterminal_engine_bindings.so")
+        if hashlib.sha256(library).hexdigest() != record["target"]["library_sha256"]:
+            raise SystemExit("Tested Python wheel contains a different native library")
+    return wheel
+
+
+def upgrade_policy(sdk, output, first=None, latest=None, required=False, bootstrap=False):
+    """Record independently preserved release inputs only after their replay passes."""
+    from native_package import sdk_is_stable
+    from release_versions import parse_version
+
+    policy = json.loads((CHECKOUT / "crates/c/abi-policy.json").read_text())
+    candidate = json.loads((sdk / "BUILD.json").read_text())
+    version = parse_version(candidate["version"])
+    stable = sdk_is_stable(candidate["version"])
+    if bool(first) != bool(latest):
+        raise SystemExit("Supply both the first and latest stable SDK baselines")
+    if bootstrap and (not required or not stable or first):
+        raise SystemExit("Bootstrap requires the first stable release and no stable baselines")
+    if required and stable and not first and not bootstrap:
+        raise SystemExit("A stable release requires first/latest baselines or explicit initial bootstrap")
+    evidence = {"schema": 1, "required": required, "bootstrap": bootstrap, "baselines": {}}
+    versions = []
+    for role, tree in (("first", first), ("latest", latest)):
+        if tree is None:
+            continue
+        info = json.loads((tree / "baseline.json").read_text())
+        record = json.loads((tree / "sdk/BUILD.json").read_text())
+        previous = parse_version(record["version"])
+        source = record["source"]
+        if (not sdk_is_stable(record["version"])
+                or previous[:3] >= version[:3]
+                or record["features"] != policy["features"]
+                or record["target"]["os"] != "linux"
+                or record["target"]["architecture"] != "x86_64"
+                or info["languages"] != list(LANGUAGES)
+                or not (tree / "sdk/examples/abi-contract.c").is_file()
+                or not source or source["dirty"] is not False
+                or not re.fullmatch(r"[0-9a-f]{40}", source["commit"])
+                or source["commit"] == (candidate["source"] or {}).get("commit")):
+            raise SystemExit(f"The {role} baseline is not an independent earlier stable SDK")
+        versions.append(previous[:3])
+        evidence["baselines"][role] = {
+            "version": record["version"], "commit": source["commit"],
+            "files_sha256": hashlib.sha256((tree / "SHA256SUMS").read_bytes()).hexdigest(),
+        }
+    if versions and versions[0] > versions[1]:
+        raise SystemExit("The first stable SDK baseline is newer than the latest baseline")
+    output.write_text(json.dumps(evidence, indent=2) + "\n")
+
+
+def swift_runtime_requirements(client):
+    """Record the saved binaries' loader requirements, not this host's Swift version."""
+    requirements = {}
+    for path in files(client / "bin"):
+        with path.open("rb") as stream:
+            if stream.read(4) != b"\x7fELF":
+                continue
+        dynamic = subprocess.check_output(["readelf", "-d", str(path)], text=True)
+        requirements[path.relative_to(client).as_posix()] = {
+            "libraries": re.findall(r"\(NEEDED\).*Shared library: \[([^\]]+)\]", dynamic),
+            "search_paths": [entry for paths in re.findall(
+                r"\((?:RUNPATH|RPATH)\).*Library (?:runpath|rpath): \[([^\]]*)\]", dynamic)
+                for entry in paths.split(":")],
+        }
+    return requirements
+
 def save(sdk, checks, output, languages):
     output = Path(os.path.abspath(output))
     for path in (output, sidecar(output)):
@@ -140,9 +238,19 @@ def save(sdk, checks, output, languages):
                     (SLOT.name,) if Path(directory) == library.parent else ()
                 ),
             )
+        wheel = tested_wheel(sdk, checks / "python/wheels")
+        wheels = tree / "wheels/python"
+        wheels.mkdir(parents=True)
+        for path in (wheel, sidecar(wheel)):
+            shutil.copyfile(path, wheels / path.name)
+        shutil.copyfile(checks / "upgrade-baselines.json", tree / "upgrade-baselines.json")
         (tree / "baseline.json").write_text(json.dumps({
             "format": FORMAT, "host": host(), "glibc": glibc(),
             "version": version, "languages": sorted(languages),
+            "source": json.loads((sdk / "BUILD.json").read_text())["source"],
+            "runtime_requirements": {
+                "swift": swift_runtime_requirements(tree / "clients/swift"),
+            },
         }, indent=2) + "\n")
         (tree / "SHA256SUMS").write_text(checksums(tree))
         archive = stage / output.name
@@ -168,7 +276,7 @@ def open_baseline(archive, destination):
     fields = sidecar(archive).read_text().split()
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if fields[:1] != [digest]:
+    if fields != [digest, archive.name]:
         raise SystemExit(f"Baseline checksum mismatch: {archive}")
     destination.mkdir()
     with tarfile.open(archive, "r:gz") as tar:
@@ -193,21 +301,21 @@ def open_baseline(archive, destination):
         raise SystemExit(f"Baseline clients do not match its languages: {saved}")
     for language in saved:
         require_client(tree / "clients" / language)
-    print(tree)
+    return tree
 
 
-def export_sdk(archive, sdk, destination, commit):
+def export_sdk(archive, sdk, destination, commit, baseline):
     """Copy the unchanged tested SDK, never its compiled language clients."""
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(CHECKOUT / "scripts"))
-    from native_package import GLIBC_LIMIT, sdk_record, sha256
+    from native_package import GLIBC_LIMIT, sdk_archive_name, sdk_is_stable, sdk_record, sha256
     from release_versions import parse_version
 
     record = sdk_record(sdk)
     parse_version(record["version"])
-    name = f"terminal-engine-c-{record['version']}-preview-x86_64-unknown-linux-gnu-directory"
+    name = sdk_archive_name(record["version"]).removesuffix(".tar.gz")
     if archive.name != name + ".tar.gz":
-        raise SystemExit("The tested SDK must keep its original preview archive name")
+        raise SystemExit("The tested SDK must keep its canonical archive name")
     target, source = record["target"], record["source"]
     if (record["schema"] != 1 or record["name"] != "terminal-engine-c"
             or record["features"] != ["local", "remote", "device", "directory"]
@@ -265,9 +373,25 @@ def export_sdk(archive, sdk, destination, commit):
                     if hashlib.file_digest(stream, "sha256").hexdigest() == digests[path.relative_to(sdk).as_posix()]:
                         continue
             raise SystemExit(f"SDK archive differs from the tested SDK: {member.name}")
-    destination.mkdir()
-    shutil.copyfile(archive, destination / archive.name)
-    shutil.copyfile(sidecar(archive), destination / sidecar(archive).name)
+    with tempfile.TemporaryDirectory(prefix="sdk-release-baseline.") as temporary:
+        saved = open_baseline(baseline, Path(temporary) / "saved")
+        original = saved / "sdk"
+        if checksums(original) != checksums(sdk):
+            raise SystemExit("Release SDK differs from the preserved seven-client baseline")
+        # checksums() excludes links; compare their identities separately.
+        links = lambda tree: {p.relative_to(tree).as_posix(): os.readlink(p)
+                              for p in tree.rglob("*") if p.is_symlink()}
+        if links(original) != links(sdk):
+            raise SystemExit("Release SDK links differ from the preserved baseline")
+        upgrades = json.loads((saved / "upgrade-baselines.json").read_text())
+        if (sdk_is_stable(record["version"])
+                and (upgrades["required"] is not True
+                     or (not upgrades["bootstrap"] and set(upgrades["baselines"]) != {"first", "latest"}))):
+            raise SystemExit("Stable SDK export requires preserved cross-release evidence")
+        wheel = tested_wheel(sdk, saved / "wheels/python")
+        destination.mkdir()
+        for path in (archive, sidecar(archive), wheel, sidecar(wheel)):
+            shutil.copyfile(path, destination / path.name)
     print(destination / archive.name)
 
 
@@ -285,20 +409,30 @@ def main():
     command = commands.add_parser("open", help="verify and extract ARCHIVE")
     command.add_argument("archive", type=Path)
     command.add_argument("destination", type=Path)
+    command = commands.add_parser("upgrade-policy", help="validate preserved release baseline identities")
+    command.add_argument("sdk", type=Path)
+    command.add_argument("output", type=Path)
+    command.add_argument("--first", type=Path)
+    command.add_argument("--latest", type=Path)
+    command.add_argument("--required", action="store_true")
+    command.add_argument("--bootstrap", action="store_true")
     command = commands.add_parser("export-sdk", help="copy the exact tested Linux SDK for release signing")
     command.add_argument("archive", type=Path)
     command.add_argument("sdk", type=Path)
     command.add_argument("destination", type=Path)
     command.add_argument("commit")
+    command.add_argument("--baseline", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "seal":
         seal(args.output)
     elif args.command == "save":
         save(args.sdk.resolve(), args.checks.resolve(), args.archive, args.languages)
+    elif args.command == "upgrade-policy":
+        upgrade_policy(args.sdk, args.output, args.first, args.latest, args.required, args.bootstrap)
     elif args.command == "export-sdk":
-        export_sdk(args.archive, args.sdk.resolve(), args.destination, args.commit)
+        export_sdk(args.archive, args.sdk.resolve(), args.destination, args.commit, args.baseline)
     else:
-        open_baseline(args.archive, args.destination)
+        print(open_baseline(args.archive, args.destination))
 
 
 if __name__ == "__main__":

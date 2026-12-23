@@ -26,12 +26,15 @@ import json
 import hashlib
 from importlib.metadata import distribution
 from pathlib import Path
+import importlib.util
 import sys
 import terminal_engine_bindings as te
 from terminal_engine_bindings.example import features
 
 root = Path(te.__file__).resolve().parent
 assert root.is_relative_to(Path(sys.prefix).resolve()), root
+assert all(importlib.util.find_spec(name) is None
+           for name in ('build', 'setuptools', 'wheel')), 'Consumer environment contains build tools'
 info = features()
 assert distribution('terminal-engine-bindings').version == info['version']
 assert info['version'].endswith('+' + info['variant']), info
@@ -46,6 +49,7 @@ assert info['variant'] == expected[-1], info
 libraries = list(root.glob('*.so')) + list(root.glob('*.dylib'))
 assert len(libraries) == 1 and not libraries[0].is_symlink(), libraries
 assert hashlib.sha256(libraries[0].read_bytes()).hexdigest() == info['target']['library_sha256']
+assert hashlib.sha256((root / '_schema.json').read_bytes()).hexdigest() == info['schema_sha256']
 dist = distribution('terminal-engine-bindings')
 files = {str(file) for file in dist.files}
 for suffix in ('LICENSE-MIT', 'LICENSE-APACHE', 'notices/native/NOTICE',
@@ -78,6 +82,11 @@ with tempfile.TemporaryDirectory(prefix='terminal-engine-mismatch-') as temporar
     mismatched['features'] = ['not-a-native-feature']
     manifest.write_text(json.dumps(mismatched))
     rejected('native version or features do not match')
+    if sys.platform == 'linux':
+        mismatched = json.loads(original)
+        mismatched['target']['minimum_glibc'] = '999.0'
+        manifest.write_text(json.dumps(mismatched))
+        rejected('requires Linux with glibc 999.0 or newer')
     manifest.write_text(original)
     with (destination / libraries[0].name).open('ab') as library:
         library.write(b'mismatch')
@@ -132,6 +141,13 @@ def main():
         project = BytesParser().parsebytes(archive.read(dist_info + "/METADATA"))
         if project["Version"] != info["version"]:
             parser.error("Wheel metadata version does not match its generated API")
+        if project["Requires-Python"] != ">=3.10" or project.get_all("Requires-Dist"):
+            parser.error("Wheel must require Python 3.10+ without runtime dependencies")
+        schema_data = archive.read("terminal_engine_bindings/_schema.json")
+        if hashlib.sha256(schema_data).hexdigest() != info["schema_sha256"]:
+            parser.error("SDK schema does not match its build input digest")
+        if json.loads(schema_data)["features"] != info["features"]:
+            parser.error("SDK schema features do not match the wheel")
         library_name = {"linux": "libterminal_engine_bindings.so",
                         "darwin": "libterminal_engine_bindings.dylib"}[info["target"]["os"]]
         library_path = "terminal_engine_bindings/" + library_name
@@ -186,6 +202,12 @@ def main():
             environment.pop(variable, None)
         venv_path = directory / "venv"
         venv.EnvBuilder(with_pip=True).create(venv_path)
+        # Older Python venvs include setuptools. Remove build tools before the
+        # offline install to prove this is a binary consumer, not a source build.
+        subprocess.run([str(venv_path / "bin/python"), "-I", "-m", "pip",
+                        "uninstall", "--yes", "setuptools", "wheel", "build"],
+                       cwd=directory, env=environment, check=True, timeout=30,
+                       stdout=subprocess.DEVNULL)
         python = venv_path / "bin/python"
         environment["PATH"] = (
             str(python.parent) + os.pathsep + environment.get("PATH", "")
@@ -199,12 +221,35 @@ def main():
                 "install",
                 "--no-index",
                 "--no-deps",
+                "--only-binary=:all:",
                 str(wheel),
             ],
             directory,
             environment,
         )
         run([str(python), "-I", "-c", INSTALLED_CHECK], directory, environment)
+        schema = directory / "schema.json"
+        schema.write_bytes(schema_data)
+        parity = directory / "parity.py"
+        shutil.copyfile(Path(__file__).with_name("parity.py"), parity)
+        run(
+            [str(python), "-I", str(parity), str(schema), str(schema), str(venv_path)],
+            directory, environment,
+        )
+        conformance = directory / "conformance.py"
+        shutil.copyfile(Path(__file__).with_name("conformance.py"), conformance)
+        fixture_data = directory / "local-pty.tsv"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "conformance/local-pty.tsv",
+                        fixture_data)
+        environment["TERMINAL_ENGINE_CONFORMANCE_FIXTURE"] = str(fixture_data)
+        for name in ("proof.py", "contracts.py"):
+            proof = directory / name
+            shutil.copyfile(Path(__file__).with_name(name), proof)
+            run([str(python), "-I", "-c",
+                 "import runpy,sys; sys.path.insert(0,sys.argv[1]); "
+                 "path=sys.argv[2]; sys.argv=[path]; "
+                 "runpy.run_path(path,run_name='__main__')",
+                 str(directory), str(proof)], directory, environment)
         bulk_proof = directory / "bulk-buffer-proof.py"
         shutil.copyfile(Path(__file__).with_name("bulk-buffer-proof.py"), bulk_proof)
         run(

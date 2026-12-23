@@ -1,10 +1,12 @@
 """Terminal Engine Python bindings
 
 Install a wheel with: python -m pip install /path/to/terminal_engine_bindings-*.whl
-Python 3.10 or later and Linux or macOS are required. No Python runtime dependencies
-are needed. Each wheel contains the generated Python API and its native C library.
-The platform tag describes the build host; it does not promise manylinux or
-universal macOS compatibility. Build on a compatible target system.
+Distributed wheels require Python 3.10 or later on Linux x86_64 with glibc. No Python runtime
+dependencies or build tools are needed to install the wheel. Each wheel contains
+the generated Python API and its native C library. The linux_x86_64 platform tag
+is host-specific; it does not promise manylinux or musllinux compatibility.
+The bundled _build.json records the minimum glibc version and preview/stable status.
+Source verification wheels on other native hosts do not extend distributed support.
 
 Run the local PTY reference: python -m terminal_engine_bindings.example local
 Show installed features: python -m terminal_engine_bindings.example features
@@ -22,7 +24,7 @@ Build from the checkout with crates/bindings/package-python.sh --out-dir target/
 Add --remote, --device, or --directory and use a separate output directory for each
 variant. The script needs build, setuptools>=77, and wheel>=0.45 in the selected
 PYTHON environment. It uses the locked Cargo sources and publishes nothing.
-It installs the wheel into a temporary verification environment.
+It installs the wheel offline into a temporary environment without Python build tools.
 Run python crates/bindings/python/verify-wheel.py WHEEL to check an installed wheel
 in a temporary environment outside the source tree. Add --remote-proof EXECUTABLE
 to run the real direct-host remote_python fixture with the installed remote API.

@@ -3,6 +3,7 @@
 import ast
 import argparse
 import json
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ from packaging.version import Version
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
-from native_package import add_origin, prepare
+from native_package import add_origin, prepare, sdk_is_stable
 
 
 def main():
@@ -21,6 +22,10 @@ def main():
     parser.add_argument("destination", type=Path)
     add_origin(parser)
     args = parser.parse_args()
+    sdk = args.origin.resolve().parent.parent if args.origin else None
+    if sdk and (sdk / "BUILD.json").is_file():
+        subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"],
+                       cwd=sdk, check=True)
     library_name = {
         "linux": "libterminal_engine_bindings.so",
         "darwin": "libterminal_engine_bindings.dylib",
@@ -65,6 +70,13 @@ def main():
     lines = source.splitlines(keepends=True)
     if native["features"] != features:
         parser.error("Native library features do not match the generated API")
+    schema_tool = Path(__file__).resolve().parents[2] / "c/schema.py"
+    if sdk and (sdk / "BUILD.json").is_file():
+        subprocess.run([sys.executable, "-I", str(schema_tool), "check",
+                        str(library), str(sdk / "schema.json")], check=True,
+                       stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, "-I", str(schema_tool), "dump",
+                    str(library), str(package / "_schema.json")], check=True)
     (package / "__init__.py").write_text(
         "".join(lines[:prologue])
         + "\nfrom ._runtime import validate_library as _validate_library\n"
@@ -89,6 +101,8 @@ def main():
         "features": features,
         "target": native["target"],
         "source": native["source"],
+        "schema_sha256": hashlib.sha256((package / "_schema.json").read_bytes()).hexdigest(),
+        "distribution_status": "stable" if sdk_is_stable(version) else "preview",
     }
     (package / "_build.json").write_text(json.dumps(build_info, indent=2) + "\n")
     reference = Path(__file__).with_name("reference.py")
@@ -104,7 +118,8 @@ def main():
         'license-files = ["LICENSE-MIT", "LICENSE-APACHE", "notices/**/*", "notices/*"]\n'
         'keywords = ["terminal", "pty", "ctypes", "remote"]\n'
         'classifiers = ["Programming Language :: Python :: 3", '
-        '"Operating System :: POSIX :: Linux", "Operating System :: MacOS"]\n\n'
+        + json.dumps("Operating System :: POSIX :: Linux" if sys.platform == "linux"
+                     else "Operating System :: MacOS") + "]\n\n"
         "[project.urls]\n"
         'Repository = "https://github.com/reyamira/terminal-engine"\n'
         'Issues = "https://github.com/reyamira/terminal-engine/issues"\n\n'
@@ -112,7 +127,7 @@ def main():
         '[tool.setuptools]\npackages = ["terminal_engine_bindings"]\n'
         "include-package-data = false\n\n"
         "[tool.setuptools.package-data]\n"
-        'terminal_engine_bindings = ["*.so", "*.dylib", "_build.json"]\n'
+        'terminal_engine_bindings = ["*.so", "*.dylib", "_build.json", "_schema.json"]\n'
     )
     # The SDK uses ctypes, not a CPython extension. The wheel is platform-specific,
     # but independent of the CPython minor version and ABI.
@@ -123,7 +138,6 @@ def main():
         "    def has_ext_modules(self):\n        return True\n"
         "class CtypesWheel(bdist_wheel):\n"
         "    def get_tag(self):\n"
-        "        _, _, platform = super().get_tag()\n"
         f"        platform = {native['target']['platform'].replace('-', '_').replace('.', '_')!r}\n"
         '        return "py3", "none", platform\n'
         'setup(distclass=BinaryDistribution, cmdclass={"bdist_wheel": CtypesWheel})\n'

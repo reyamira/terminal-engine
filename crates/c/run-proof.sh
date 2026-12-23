@@ -47,6 +47,12 @@ lib=$sdk/lib/$soname
 sed -n 's/^ *\(te_[a-z_]*\);$/\1/p' "$here/exports.map" > "$work/expected"
 nm -D --defined-only --format=posix "$lib" | cut -d' ' -f1 | sort > "$work/actual"
 diff -u "$work/expected" "$work/actual"
+if [[ -f $sdk/examples/abi-contract.c ]]; then
+    sed -n 's/^SIGNATURE(\(te_[a-z_]*\),.*/\1/p' "$sdk/examples/abi-contract.c" |
+        sort > "$work/asserted"
+    diff -u "$work/actual" "$work/asserted"
+    "${CC:-cc}" -std=c11 -I"$sdk/include" -fsyntax-only "$sdk/examples/abi-contract.c"
+fi
 for client in c-proof sdk-proof; do
     readelf -d "$sdk/bin/$client" | grep -F "Shared library: [$soname]" >/dev/null
 done
@@ -71,6 +77,11 @@ if [[ -n $baseline ]]; then
         sdk_sources=$baseline/examples
         sdk_headers=("${headers[@]}")
         compatibility=(--baseline "$baseline/schema.json")
+    fi
+    if [[ -f $baseline/examples/abi-contract.c ]]; then
+        # Keep the old declaration assertions unchanged, even after this
+        # checkout adds functions or changes its own contract checker.
+        "${CC:-cc}" -std=c11 -I"$sdk/include" -fsyntax-only "$baseline/examples/abi-contract.c"
     fi
     nm -D --defined-only --format=posix "$baseline/lib/libterminal_engine_interop.so" |
         cut -d' ' -f1 | grep '^te_' | sort > "$work/saved"

@@ -1,7 +1,9 @@
-/* Terminal Engine native SDK preview: x86_64 Linux, glibc, System V C ABI.
+/* Terminal Engine native SDK: x86_64 Linux, glibc, System V C ABI.
+ * Forward stability starts with the first final SDK distributed after 1.6.0.
+ * Earlier SDKs and prereleases remain previews. See docs/compatibility.md.
  * The library exports the functions below. Only SDK spawn takes a listener.
- * Use default C packing. ABI 1.x additions cannot change existing layouts,
- * function signatures, ownership rules or numeric status values.
+ * In stable ABI family 1, additions preserve existing layouts, function
+ * signatures, ownership rules and numeric status values. Use default C packing.
  */
 #ifndef TERMINAL_ENGINE_INTEROP_H
 #define TERMINAL_ENGINE_INTEROP_H

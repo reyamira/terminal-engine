@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import struct
@@ -17,6 +18,14 @@ def validate_library():
     if (target["os"] != sys.platform or target["architecture"] != architecture
             or struct.calcsize("P") != 8):
         raise ImportError("Terminal Engine wheel does not match this operating system and architecture")
+    if sys.platform == "linux" and (minimum := target["minimum_glibc"]):
+        try:
+            libc = os.confstr("CS_GNU_LIBC_VERSION")
+        except (OSError, ValueError):
+            libc = None
+        if (not libc or tuple(map(int, libc.split()[1].split(".")))
+                < tuple(map(int, minimum.split(".")))):
+            raise ImportError(f"Terminal Engine wheel requires Linux with glibc {minimum} or newer")
     name = {"linux": "libterminal_engine_bindings.so", "darwin": "libterminal_engine_bindings.dylib"}[sys.platform]
     try:
         with (root / name).open("rb") as library:
