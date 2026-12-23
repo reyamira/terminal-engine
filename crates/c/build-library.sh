@@ -86,6 +86,8 @@ case $target in
                 flags+=(--config 'build.rustflags=["-C","target-feature=-crt-static"]')
             fi
         fi
+        # GCC adds its unwinder for Rust panics. Zig has a static one that must be requested.
+        if [[ ${compiler[1]:-} == cc ]]; then link_flags+=(-lunwind); fi
         # Routine CI can opt in; published artifacts keep the default linker.
         if [[ ${TE_CI_LLD:-0} == 1 && -z $baseline ]]; then
             sysroot=$(rustc --print sysroot)

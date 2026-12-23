@@ -25,6 +25,7 @@ Linux bridges built with the host compiler use the system `libstdc++.so.6`.
 Check `PLATFORM.json` field `bridge.minimumGlibcxx` for the required GLIBCXX version.
 The producer rejects requirements above `GLIBCXX_3.4.32`; a package can have a lower recorded minimum.
 Zig-built bridges, including builds with `TERMINAL_ENGINE_GLIBC`, include their C++ runtime.
+Packages built with GCC on Alpine need the `libstdc++` and `libgcc` packages at run time.
 
 For a Linux x86-64 glibc source build, configure the [native build inputs](development.md).
 The producer needs Rust, Zig, Python, Node headers, a C++17 compiler, npm and cached build dependencies.
@@ -314,6 +315,16 @@ These local results do not establish execution on another native target.
 The default compiler comes from `out/package/node_modules/.bin/tsc`; a global `tsc` is not required.
 Use `--tsc /absolute/path/to/typescript/bin/tsc` to select another compiler.
 If Vim is installed, the application check also verifies resize, quit and drained exit.
+
+To build and check one target on its own machine, use an empty output directory outside the checkout:
+
+```sh
+bash scripts/check-node-platform.sh aarch64-unknown-linux-gnu "$(mktemp -d)"
+```
+
+The target must match the machine. GNU Linux and macOS use the installed Rust, Node.js, Python and C++ tools.
+The musl targets need Docker and the official Zig build. One Alpine container builds the packages.
+A second Alpine container without build tools or network access runs the installed consumers.
 
 For the additional native lifecycle, remote, device and replacement checks, use a trusted full SDK and compatible replacement SDK.
 These checks target Linux x86-64 glibc.
