@@ -28,6 +28,9 @@ TMPDIR=$build/tmp PIP_CACHE_DIR=$build/pip-cache PYTHONDONTWRITEBYTECODE=1 \
     --remote-proof "$REMOTE_FIXTURE" --device-proof "$DEVICE_BIN"
 wheels=("$build/generated/wheels/"*.whl)
 [[ ${#wheels[@]} == 1 && -f ${wheels[0]} ]] || { echo 'Expected exactly one wheel.' >&2; exit 1; }
+# Keep the exact installed and tested wheel; sealing removes the build tree.
+mkdir "$out/wheels"
+cp "${wheels[0]}" "${wheels[0]}.sha256" "$out/wheels/"
 
 # A wheel accepts only its own library digest. The generated module in the wheel
 # has no such limit, so use it to replace the native library.

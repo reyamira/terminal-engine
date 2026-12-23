@@ -32,7 +32,7 @@ Version 1.0.0 is the stable baseline. Release candidates are for testing.
 | Service IPC | Upgrade the local broker and its applications together. This is not the remote compatibility window. |
 | Recordings and journals | A newer 1.x reader must read supported 1.x output or provide a documented lossless migration. Older readers need not understand newer formats. Native payload restrictions still apply. |
 | Persistent stores | Back up before upgrading. New readers must open supported 1.x stores or provide an explicit migration. Never initialize an empty replacement on validation failure. Downgrade by restoring the backup with the old binary. |
-| Native state | Checkpoints, parser internals, raw FFI layouts and GPU handles require compatible builds. No promise of portable process, memory or device state. |
+| Native state | Checkpoints, parser internals, private FFI layouts and GPU handles require compatible builds. The public C ABI has a separate forward contract below. |
 
 Patch releases fix defects without changing required inputs. Minor releases may add opt-in features and new operations.
 Deprecate a stable API with its replacement and migration instructions. Keep it available until the next major release.
@@ -71,12 +71,53 @@ Only extend the reviewed boundary when consumers need the foreign type. Do not a
 | Tier | Interfaces | Upgrade rule |
 | --- | --- | --- |
 | Stable from 1.0 | Published Rust APIs, documented CLI, MCP and Opcon operations | Use the 1.x contracts above. This does not stabilize generated machine code or a Rust dynamic ABI. |
-| Supported source integrations | Python and Node.js | Install the wrapper and native binary as one matching build. Rebuild for each target and test the application before upgrading. |
+| Source and generated integrations | Python and Node.js | Generated language APIs remain preview. Check the application before regenerating a wrapper. N-API uses its matching native package. |
 | Preview | WASM recording replay | Use the matching JavaScript glue and WASM binary. No browser PTY or remote host guarantee. |
-| Preview | [Native C SDK](client-interfaces.md#native-c-sdk) | Linux x86-64 with glibc. Check the direct ABI version and discover extension methods from the library. No cross-release guarantee. |
-| Outside the 1.0 commitments | Swift and Kotlin examples | Host-specific generation only. No mobile SDK or binary compatibility promise. |
+| Forward stable distribution | [Native C SDK](client-interfaces.md#native-c-sdk) | The first final SDK distributed after 1.6.0 starts the family 1 contract on Linux x86-64 with glibc. Earlier builds remain preview. |
+| Generated integrations | Swift, Kotlin, JavaScript/TypeScript, Go and C# | Their generated APIs remain preview. Unchanged clients use the stable C ABI only on the supported native target. No mobile SDK promise. |
 
 Support does not imply publication to PyPI or npm. See [client interfaces](client-interfaces.md) and [packaging](distribution.md).
+
+### Forward native C ABI contract
+
+Version 1.6.0 introduced preview SDK checks. It did not promise cross-release binary compatibility.
+The first final native SDK distributed after 1.6.0 starts this contract.
+Prerelease SDKs remain preview. This policy does not declare any previous archive stable.
+The version boundary and supported target are recorded in `crates/c/abi-policy.json`.
+
+The initial target is Linux x86-64, glibc, LP64, System V C calling conventions and default C packing.
+Distributed libraries require glibc 2.39 or newer. Check `BUILD.json` for other system dependencies.
+This contract does not cover musl, ARM, macOS, Windows or hardware behavior.
+
+Within stable ABI family 1, a newer library must accept unchanged clients built against an earlier stable SDK.
+This includes saved C headers and generated clients that use the earlier SDK's schema.
+Preserve exported signatures, C layouts, numeric status values, ownership, callbacks, cancellation and documented error behavior.
+Preserve the `libterminal_engine_interop.so.1` library identity.
+The full distribution keeps `local`, `remote`, `device` and `directory` features.
+New optional features do not change existing behavior.
+
+For schema methods, preserve argument order, record field order, result types and variant tags.
+Add methods and named types instead of changing positional records.
+Do not remove or reuse symbols, method names, status values or variant tags.
+Keep deprecated calls until a new incompatible ABI family uses a different library identity.
+Older libraries need not implement new calls. Check the ABI minimum and validate the expected schema before use.
+Neither an ABI match nor a method grants permission.
+
+Generated language source APIs and package-manager versions are not the C ABI.
+Regeneration can require application changes while an unchanged earlier client remains compatible.
+Keep the client's expected schema when replacing its library.
+Language runtimes and external system dependencies must still meet the saved client's requirements.
+
+Before distribution, replay the first and latest stable client baselines against the candidate.
+The release check must retain all seven compiled clients, old headers, schemas, source identity and checksums.
+Do not regenerate or relink those clients.
+The saved C declaration checker must also compile against the candidate header.
+The first stable distribution requires an explicit bootstrap decision because no stable baseline exists yet.
+Keep its baseline as the permanent first baseline. Each later release also retains its own baseline.
+Keep trusted copies and their recorded digests outside expiring CI artifact storage.
+Never substitute a newly built candidate for a missing released baseline.
+Checksums detect changes; they do not establish provenance.
+These checks provide release evidence, not proof of every application behavior.
 
 ## Rust contracts and errors
 
@@ -160,20 +201,20 @@ Python, Swift, Kotlin, Go, C# and `@terminal-engine/native` use the same C ABI.
 The separate `@terminal-engine/node` package uses Rust session owners directly through N-API.
 The direct C functions retain their ABI 1.1 layouts. The `te_sdk_*` extension requires ABI 1.2 or newer within family 1.
 These numbers describe the library contract, not the engine package version.
-Before passing any handles, compare the runtime with the minimum for the interface you use.
-Check the installed schema separately for optional capabilities. A compatible version does not grant remote permissions.
-Within this ABI family, compatible updates must preserve exported signatures, status codes, ownership rules and C layouts.
-For each enabled feature, they must also preserve method signatures, record field order and variant tags in the installed schema.
-Add new methods or named types instead of extending positional records. Check a saved SDK with `crates/c/run-proof.sh --baseline` before replacing its library.
-Do not remove or reuse a published symbol, method name, status number or variant tag within an ABI family.
-Deprecation changes the recommendation, not the contract. Keep deprecated operations callable until the next incompatible ABI family.
-An incompatible change requires a new ABI family and a different library identity. Existing binaries must not load that library as a compatible replacement.
-When migrating from UniFFI, replace both the generated code and its library. Kotlin retains the `uniffi.terminal_engine_bindings` namespace.
+Before passing handles, compare the runtime with the minimum for the interface.
+Validate the client's expected schema separately. Optional capabilities still require permission.
+The [forward native contract](#forward-native-c-abi-contract) applies only from the first supported stable native distribution.
+It does not turn the 1.6.0 preview or generated language APIs into stable APIs.
 
-Generate the language module and native library from the same source revision and selected features.
-Keep those files together when installing or distributing them.
-A locally built wheel's platform tag describes the build host. It does not certify binary portability.
-Review system libraries, fonts, native notices, and redistribution terms before sharing a binary.
+Generate a new language module with its native library from the same revision and selected features.
+Distribute the module with that library and its expected schema.
+For an unchanged stable client, a compatible newer family 1 library can replace the original library.
+Run the preserved client checks before replacement.
+When migrating from UniFFI, replace both the generated code and library.
+Kotlin retains the `uniffi.terminal_engine_bindings` namespace.
+
+A wheel's platform tag does not certify binary portability.
+Review `BUILD.json`, system libraries, fonts, native notices and redistribution terms before sharing a binary.
 See [Python](python.md) and [distribution](distribution.md#python-wheels).
 
 ## Platform and hardware evidence

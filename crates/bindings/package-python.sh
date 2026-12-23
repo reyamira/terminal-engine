@@ -4,8 +4,8 @@ binding_root="$(cd -P "$(dirname "$0")" && pwd)"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     cat <<'HELP'
 Usage: package-python.sh [VERIFICATION_OPTIONS] [GENERATOR_OPTIONS...]
-Generate bindings, build a platform wheel, and verify its installed local PTY API
-in a temporary environment outside the checkout. No publishing occurs.
+Generate bindings, build a platform wheel, and verify its installed native API
+in a temporary environment without build tools outside the checkout. No publishing occurs.
 Generator options include --remote, --device, --directory, --features, --profile,
 --out-dir, and --library. Requires Python 3.11+, build, setuptools>=77, wheel>=0.45,
 venv with ensurepip, and packaging. Use PYTHON to select a build environment.
@@ -20,12 +20,14 @@ Wheel versions include +local, +remote, +device, or +directory, derived from the
 actual generated API. Variants replace each other; Python extras cannot enable
 native features. Use separate --out-dir directories for distinct variants.
 SOURCE_DATE_EPOCH defaults to the ZIP epoch for stable archive timestamps.
-The platform tag is local, not a claim of manylinux or universal macOS support.
+Distributed wheels support Linux x86_64 glibc only. Other native hosts can build
+source verification wheels. Host tags do not claim manylinux or musllinux compatibility.
 Reproducibility requires the same Rust/Python toolchains, native dependencies,
 build profile, features, and shared library. Set SOURCE_DATE_EPOCH as needed.
-The wheel includes the notices for the linked components. It has a .sha256 file.
+The wheel includes native notices and SDK schema. It has a .sha256 file.
 Read notices/REDISTRIBUTION.txt in its license directory before redistribution.
 With --library, only a library inside an extracted native SDK keeps its source record.
+SDK input SHA256SUMS, schema, native identity and library digest must match.
 Host tags do not certify system-library compatibility or a complete license review.
 HELP
     exit 0

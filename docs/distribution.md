@@ -125,21 +125,59 @@ This selects the static VT library with `kitty-graphics` and `osc-context`. It d
 If the package is unavailable, omit the exports to build from pinned sources with Zig.
 Do not bypass a failed signature or integrity check.
 
-For applications using the native C interface, download the Linux `directory` preview archive from a release that includes it.
-Set `commit` to the trusted release commit, `archive` to the downloaded path and `sdk` to a new directory.
-This installation needs GitHub CLI, `jq` and GNU tools, not Cargo or Zig.
+## Precompiled full Linux C SDK
+
+Use a release that includes the native SDK archive. Installation needs no source checkout, Rust, Cargo, Zig or Python.
+The supported binary target is Linux x86_64 with glibc, tested on Ubuntu 24.04.
+The archive includes local, remote, device and directory features, headers, a shared library, pkg-config metadata, examples and license notices.
+Other architectures, musl, macOS and Windows are not supported by this archive.
+The glibc symbol floor in `BUILD.json` is necessary, but does not certify all newer Linux systems.
+Read the signed `runtime.json` for the tested host and other shared-library requirements.
+
+Install GitHub CLI, `curl`, `jq` and GNU tools. Authenticate GitHub CLI for attestation verification.
+Set `version` to the release version and `commit` to its trusted full source commit.
+Use a new download directory and installation directory:
 
 ```sh
-bash scripts/install-native-sdk.sh "$commit" "$archive" "$sdk"
-export PKG_CONFIG_PATH="$sdk/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-pkg-config --cflags --libs terminal-engine
+mkdir native-downloads
+gh release download "v$version" --repo reyamira/terminal-engine \
+  --pattern 'terminal-engine-c-*-directory.tar.gz*' --dir native-downloads
+curl --fail --location --proto '=https' --tlsv1.2 \
+  "https://raw.githubusercontent.com/reyamira/terminal-engine/$commit/scripts/install-native-sdk.sh" \
+  --output native-downloads/install-native-sdk.sh
+archive=$(printf '%s\n' native-downloads/*.tar.gz)
+sdk="$PWD/terminal-engine-sdk"
+bash native-downloads/install-native-sdk.sh "$commit" "$archive" "$sdk"
+"$sdk/bin/c-proof"
 ```
+
+The installer verifies the `ci.yml` attestation, exact source commit, archive contents, full features, library digest and host glibc.
+It refuses to replace an existing installation. Do not bypass a failed verification.
+The bundled proof starts local PTYs under your account. It requires `/bin/sh` and `stty`.
+
+For application builds, install a C compiler and `pkg-config`, then compile the bundled example:
+
+```sh
+export PKG_CONFIG_PATH="$sdk/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cc -std=c11 -pthread "$sdk/examples/c-proof.c" "$sdk/examples/scenario.c" \
+  $(pkg-config --cflags --libs terminal-engine) -Wl,-rpath,"$sdk/lib" -o native-client
+./native-client
+```
+
+The SDK uses a relocatable library path for bundled executables. Rebuild your application's runtime path after moving its SDK.
+Keep the notices with redistributed libraries.
+
+Version `1.6.0` and earlier SDK archives remain previews. Release candidates also retain preview archive names.
+The first later final native release starts the stable C contract and removes `-preview` from its archive name.
+No previous preview receives a retroactive stability guarantee. See the [compatibility policy](compatibility.md).
 
 ## Native SDK release checks
 
 Before distributing a native SDK, run the [seven installed client checks](client-interfaces.md#check-all-seven-sdks).
-Save the first accepted baseline for each target. For upgrades, use the original baseline and the most recent release baseline separately.
-Keep their digests in a trusted release record. Never replace a failing baseline with the current candidate.
+Keep the first accepted stable baseline and the latest stable baseline for each supported target.
+For upgrades, replay both unchanged against the candidate. The first stable release requires an explicit bootstrap.
+Keep the baseline archives and trusted digests in private offline storage outside expiring GitHub Actions artifacts.
+Never replace a failing baseline with the current candidate. Never attach client baselines to a public release.
 
 For the Linux x86-64 archive, glibc 2.39 is the maximum permitted build requirement.
 Read `BUILD.json` for the actual library requirement, enabled features, toolchains, input hashes and source information.
@@ -175,6 +213,27 @@ Do not use a provider change to dismiss a failed test.
 Inspect `runtime.json` for the linked dependencies and macOS deployment target. These jobs do not certify all seven SDKs on those hosts.
 
 ## Python wheels
+
+The native release export includes the exact tested full-directory Python wheel from the same C library.
+It does not rebuild the wheel during release handoff. See the [Python guide](python.md) for installation and usage.
+Download the matching full-directory wheel from the same release. Verify its attestation against the trusted release commit before installation:
+
+```sh
+gh release download "v$version" --repo reyamira/terminal-engine \
+  --pattern 'terminal_engine_bindings-*+directory-py3-none-linux_x86_64.whl' --dir native-downloads
+wheel=$(printf '%s\n' native-downloads/*+directory-py3-none-linux_x86_64.whl)
+gh attestation verify "$wheel" --repo reyamira/terminal-engine --source-digest "$commit" \
+  --source-ref refs/heads/main --signer-workflow reyamira/terminal-engine/.github/workflows/ci.yml \
+  --deny-self-hosted-runners
+python3 -m venv terminal-engine-python
+terminal-engine-python/bin/python -m pip install --no-index "$wheel"
+terminal-engine-python/bin/python -m terminal_engine_bindings.example features
+```
+
+Use a matching Linux x86_64 glibc host. The wheel needs no C SDK installation, compiler, Rust or Zig.
+Wheel filenames retain their PEP 440 version and feature suffix. Their embedded build record identifies preview or stable distribution status.
+
+To build a wheel from source:
 
 For a Python wheel, install `packaging`, `build`, `setuptools>=77` and `wheel>=0.45`
 in a Python 3.11+ virtual environment. Run `bash crates/bindings/package-python.sh --directory` for local, remote, device and directory clients.
@@ -260,11 +319,35 @@ Full and release checks use Go 1.24.0 and Swift 6.2. All three use Node.js 22 an
 Routine installed Swift checks disable Swift optimization without reducing consumer, API parity or replay coverage.
 Local, full and release checks retain optimized Swift builds.
 
-Before distribution, run **Terminal Engine CI** on the exact candidate:
+Before distribution, run **Terminal Engine CI** on the exact committed candidate.
+For a preview candidate, use:
 
 ```sh
 gh workflow run ci.yml --ref main -f mode=release
 ```
+
+For the first final native release after `1.6.0`, explicitly add `-f native_bootstrap=true`.
+The workflow rejects bootstrap when GitHub already contains a stable native release archive.
+For every later stable native release, supply the trusted first and latest private artifact IDs and archive digests:
+
+```sh
+gh workflow run ci.yml --ref main -f mode=release \
+  -f native_baseline_first_id="$first_id" -f native_baseline_first_sha256="$first_sha256" \
+  -f native_baseline_latest_id="$latest_id" -f native_baseline_latest_sha256="$latest_sha256"
+```
+
+Read these digests from the private release record, not from freshly downloaded candidates.
+Retain the first baseline permanently. Update the latest baseline only after accepting a successful stable release.
+Actions artifacts expire. Keep offline copies and their digests before expiration.
+When Actions copies expire, restore the retained archives to private HTTPS storage.
+Set repository secrets `NATIVE_BASELINE_FIRST_URL` and `NATIVE_BASELINE_LATEST_URL` to their direct download URLs.
+Signed URLs can grant temporary read access. Do not put signed URLs in workflow inputs or release files.
+Omit the corresponding artifact ID inputs, but keep the explicit trusted SHA256 inputs.
+The trusted main release job downloads each archive and checks its digest before extraction.
+It does not create storage, upload baselines or expose these secrets to PRs or nonrelease jobs.
+These optional secrets are not needed for the first stable release or unexpired Actions artifacts.
+For local release checks, use `TE_SDK_BASELINE_FIRST` and `TE_SDK_BASELINE_LATEST` with the retained archives and their `.sha256` files.
+Set `TE_SDK_REQUIRE_BASELINES=1` when running `bash scripts/check-native-sdks.sh`.
 
 `release` runs all contract groups, the independent source consumer, all native SDK platforms,
 Vulkan and Metal compilation, and the browser package build. It does not publish.
@@ -275,9 +358,19 @@ Compilation alone does not verify hardware.
 Use the browser artifact from the successful release run instead of rebuilding it.
 Check its `SHA256SUMS`, the source commit in `BUILD.json` and the target platform before distribution.
 Keep the native SDK validation baselines separate from public packages.
-For a successful `release` run on `main`, download `native-sdk-package-linux-x86_64-glibc-<attempt>`.
-Attach its signed preview archive, checksum and runtime report unchanged to the matching release.
-Do not publish the separate client baseline. The workflow signs the archive but does not create a release.
+For a successful `release` run on `main`, fetch its exact tested native packages from the matching source checkout:
+
+```sh
+python3 scripts/release.py native-artifacts "$run_id" --output target/native-release
+```
+
+The driver requires a successful exact-source release run and verifies signed manifest, payload digests and attestations.
+It checks that the full-directory wheel and C archive contain the same library and source record.
+It does not build, publish, dispatch CI or create a release.
+The output includes the original attestation bundle as `attestation.jsonl`.
+After approval, attach the unchanged exported files to the matching release.
+Keep a separate copy of the attestation bundle and private client baseline in the release records.
+Do not publish the client baseline. Preserve its archive and trusted digest in private offline storage.
 
 Before release, review package names, licenses and native source notices.
 Install `tomlkit` for `prepare`. Use a major version bump for incompatible changes.

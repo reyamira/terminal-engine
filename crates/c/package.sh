@@ -5,10 +5,11 @@ root=$(cd "$here/../.." && pwd)
 usage() {
     cat <<'HELP'
 Usage: bash crates/c/package.sh [--remote|--device|--directory]
-Build a Linux x86-64 SDK preview and print its archive path.
+Build a Linux x86-64 SDK and print its archive path.
 The default SDK contains local sessions. --remote adds direct remote clients.
 --device adds approved application clients. --directory adds directory lookup.
 Each option includes the ones before it and adds a suffix to the archive name.
+Versions through 1.6.0 and release candidates keep the preview archive name.
 BUILD.json records the source, features and minimum glibc. SHA256SUMS covers all files.
 The notices directory covers the linked components. ARCHIVE.sha256 covers the archive.
 The command rejects a build that needs glibc newer than 2.39.
@@ -32,7 +33,8 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/graphics}"
 [[ $CARGO_TARGET_DIR == /* ]] || export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
 python=${PYTHON:-python3}
 version=$("$python" -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$here/Cargo.toml")
-name=terminal-engine-c-$version-preview-$host${feature:+-$feature}
+archive_name=$("$python" -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from native_package import sdk_archive_name; print(sdk_archive_name(sys.argv[2], sys.argv[3]))' "$root/scripts" "$version" "$feature")
+name=${archive_name%.tar.gz}
 mkdir -p "$CARGO_TARGET_DIR/packages"
 stage=$(mktemp -d "$CARGO_TARGET_DIR/packages/.sdk.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -44,7 +46,7 @@ bash "$here/build-library.sh" release "$feature" "$sdk/lib/$lib.1" >&2
 ln -s "$lib.1" "$sdk/lib/$lib"
 "$python" -I "$here/schema.py" dump "$sdk/lib/$lib.1" "$sdk/schema.json" --features "$feature"
 install -m644 "$here/terminal-engine-interop.h" "$sdk/include/"
-install -m644 "$here"/{c-proof.c,scenario.c,scenario.h,sdk-proof.c,python-proof.py} "$sdk/examples/"
+install -m644 "$here"/{abi-contract.c,c-proof.c,scenario.c,scenario.h,sdk-proof.c,python-proof.py} "$sdk/examples/"
 "$python" "$root/scripts/native_package.py" prepare "$sdk/lib/$lib.1" "$sdk" >&2
 cat > "$sdk/lib/pkgconfig/terminal-engine.pc" <<PC
 prefix=\${pcfiledir}/../..
@@ -52,7 +54,7 @@ libdir=\${prefix}/lib
 includedir=\${prefix}/include
 
 Name: Terminal Engine
-Description: Native terminal SDK preview (${feature:-local})
+Description: Native terminal SDK (${feature:-local})
 Version: $version
 Libs: -L\${libdir} -lterminal_engine_interop
 Cflags: -I\${includedir}

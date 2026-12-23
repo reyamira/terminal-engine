@@ -22,6 +22,8 @@ import tempfile
 import tomllib
 import urllib.error
 import urllib.request
+import urllib.parse
+import zipfile
 
 sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
 from release_versions import parse_version, prepare, workspace
@@ -32,6 +34,8 @@ ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "target/release-driver"
 STAGES = ("fmt", "licenses", "api", "features", "registry")
 DIGEST_CACHE = {}
+REPOSITORY = "reyamira/terminal-engine"
+NATIVE_FEATURES = ["local", "remote", "device", "directory"]
 
 
 class ReleaseError(Exception):
@@ -410,6 +414,193 @@ def verify(version):
         print(f"Verified {name} {version}: {checksum}, commit {commit}")
 
 
+def github_json(endpoint, *options):
+    return json.loads(run("gh", "api", endpoint, *options, capture=True))
+
+
+def download_private_baseline(url, destination):
+    class HTTPSOnly(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, response, code, message, headers, newurl):
+            if urllib.parse.urlsplit(newurl).scheme != "https":
+                raise ReleaseError("Private baseline redirects must use HTTPS")
+            return super().redirect_request(request, response, code, message, headers, newurl)
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "terminal-engine-release-driver/1"})
+        with urllib.request.build_opener(HTTPSOnly()).open(request, timeout=30) as source, destination.open("wb") as target:
+            shutil.copyfileobj(source, target)
+    except (OSError, ValueError):
+        raise ReleaseError("Cannot download private baseline; check its configured secret URL") from None
+
+
+def native_baselines(output):
+    """Fetch private, digest-pinned clients. No publication or workflow dispatch occurs."""
+    from native_package import sdk_archive_name, sdk_is_stable
+    version, _ = packages()
+    bootstrap = os.environ.get("TE_SDK_BASELINE_BOOTSTRAP") == "1"
+    selected = {}
+    for label in ("FIRST", "LATEST"):
+        artifact = os.environ.get(f"NATIVE_BASELINE_{label}_ID", "")
+        url = os.environ.get(f"NATIVE_BASELINE_{label}_URL", "")
+        checksum = os.environ.get(f"NATIVE_BASELINE_{label}_SHA256", "")
+        if artifact or url or checksum:
+            if bool(artifact) == bool(url) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                raise ReleaseError(f"{label}: supply one private artifact ID or secret HTTPS URL and trusted baseline SHA256")
+            if artifact and not re.fullmatch(r"[1-9][0-9]*", artifact):
+                raise ReleaseError(f"{label}: invalid private artifact ID")
+            parsed = urllib.parse.urlsplit(url)
+            if url and (parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password or parsed.fragment):
+                raise ReleaseError(f"{label}: private baseline URL must use HTTPS without credentials or a fragment")
+            selected[label] = (artifact, url, checksum)
+    if bootstrap:
+        if not sdk_is_stable(version) or selected:
+            raise ReleaseError("Bootstrap requires the first stable SDK and no previous baseline inputs")
+        pages = github_json(f"repos/{REPOSITORY}/releases?per_page=100", "--paginate", "--slurp")
+        for release in (release for page in pages for release in page):
+            try:
+                previous = release["tag_name"].removeprefix("v")
+                stable = sdk_is_stable(previous)
+            except ValueError:
+                continue
+            if stable and any(asset["name"] == sdk_archive_name(previous) for asset in release["assets"]):
+                raise ReleaseError("A stable native SDK already exists; first and latest baselines are mandatory")
+    elif sdk_is_stable(version) and set(selected) != {"FIRST", "LATEST"}:
+        raise ReleaseError("Stable SDK checks require first and latest trusted baselines, or explicit initial bootstrap")
+    if output.exists():
+        raise ReleaseError(f"Refusing to replace baseline inputs: {output}")
+    output.mkdir(parents=True)
+    environment = {"TE_SDK_REQUIRE_BASELINES": "1", "TE_SDK_BASELINE_BOOTSTRAP": "1" if bootstrap else "0"}
+    for label, (artifact, url, checksum) in selected.items():
+        destination = output / label.lower()
+        destination.mkdir()
+        archive = destination / "baseline.tar.gz"
+        if url:
+            download_private_baseline(url, archive)
+        else:
+            metadata = github_json(f"repos/{REPOSITORY}/actions/artifacts/{artifact}")
+            if metadata["expired"] or not metadata["name"].startswith("native-sdk-baseline-linux-x86_64-glibc-"):
+                raise ReleaseError(f"{label}: artifact is expired or is not a private Linux client baseline")
+            with tempfile.TemporaryFile() as stream:
+                subprocess.run(["gh", "api", f"repos/{REPOSITORY}/actions/artifacts/{artifact}/zip"],
+                               cwd=ROOT, stdout=stream, check=True)
+                stream.seek(0)
+                with zipfile.ZipFile(stream) as bundle, bundle.open("baseline.tar.gz") as source, archive.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+        if digest_file(archive) != checksum:
+            raise ReleaseError(f"{label}: baseline differs from its trusted SHA256")
+        archive.with_name(archive.name + ".sha256").write_text(f"{checksum}  {archive.name}\n")
+        environment[f"TE_SDK_BASELINE_{label}"] = str(archive)
+    with Path(os.environ["GITHUB_ENV"]).open("a") as stream:
+        for name, value in environment.items():
+            stream.write(f"{name}={value}\n")
+    print("Prepared digest-pinned private baseline inputs; no client archive is a public release asset")
+
+
+def native_payload(directory, version, commit):
+    """Check the two full-feature packages without loading or rebuilding their library."""
+    from native_package import sdk_archive_name, sdk_is_stable
+    archive = directory / sdk_archive_name(version)
+    wheels = list(directory.glob("terminal_engine_bindings-*-py3-none-linux_x86_64.whl"))
+    if len(wheels) != 1:
+        raise ReleaseError("Expected exactly one tested Linux Python wheel")
+    wheel = wheels[0]
+    expected = {archive.name, archive.name + ".sha256", wheel.name, wheel.name + ".sha256", "runtime.json"}
+    actual = {path.name for path in directory.iterdir()} - {"release-manifest.json"}
+    if actual != expected or any(not path.is_file() or path.is_symlink() for path in directory.iterdir()):
+        raise ReleaseError("Native release payload contains missing or unexpected files")
+    for path in (archive, wheel):
+        if (directory / (path.name + ".sha256")).read_text() != f"{digest_file(path)}  {path.name}\n":
+            raise ReleaseError(f"Native release checksum mismatch: {path.name}")
+    with tarfile.open(archive, "r:gz") as bundle:
+        prefix = archive.name.removesuffix(".tar.gz")
+        record = json.load(bundle.extractfile(f"{prefix}/BUILD.json"))
+        with bundle.extractfile(f"{prefix}/lib/libterminal_engine_interop.so.1") as library:
+            library_digest = hashlib.file_digest(library, "sha256").hexdigest()
+    if (record["version"] != version or record["features"] != NATIVE_FEATURES
+            or record["target"]["os"] != "linux" or record["target"]["architecture"] != "x86_64"
+            or record["target"]["library_sha256"] != library_digest
+            or record["source"]["commit"] != commit or record["source"]["dirty"] is not False):
+        raise ReleaseError("C SDK does not match the full-feature release source and target")
+    with zipfile.ZipFile(wheel) as bundle:
+        info = json.loads(bundle.read("terminal_engine_bindings/_build.json"))
+        with bundle.open("terminal_engine_bindings/libterminal_engine_bindings.so") as library:
+            wheel_library_digest = hashlib.file_digest(library, "sha256").hexdigest()
+    if (info["engine_version"] != version or info["features"] != NATIVE_FEATURES
+            or info["variant"] != "directory" or info["source"] != record["source"]
+            or info["target"] != record["target"] or wheel_library_digest != library_digest):
+        raise ReleaseError("Tested wheel and tested C SDK do not contain the same full-feature library")
+    runtime = load(directory / "runtime.json")
+    if (runtime["system"] != "Linux" or runtime["machine"] != "x86_64"
+            or runtime["glibc_symbol_floor"] != record["target"]["minimum_glibc"]):
+        raise ReleaseError("Runtime report does not match the packaged Linux library")
+    return {
+        "schema": 1, "repository": REPOSITORY, "commit": commit, "version": version,
+        "distribution_status": "stable" if sdk_is_stable(version) else "preview",
+        "features": NATIVE_FEATURES, "target": record["target"],
+        "files": {name: digest_file(directory / name) for name in sorted(expected)},
+    }
+
+
+def seal_native(directory):
+    version, _ = packages()
+    commit = git("rev-parse", "HEAD").decode().strip()
+    if git("status", "--porcelain", "--untracked-files=all"):
+        raise ReleaseError("Native release export requires a clean source checkout")
+    record = native_payload(directory, version, commit)
+    record["compatibility"] = {
+        "initial_stable_bootstrap": os.environ.get("TE_SDK_BASELINE_BOOTSTRAP") == "1",
+        "baseline_sha256": {
+            label.lower(): digest_file(Path(os.environ[f"TE_SDK_BASELINE_{label}"]))
+            for label in ("FIRST", "LATEST") if os.environ.get(f"TE_SDK_BASELINE_{label}")
+        },
+    }
+    save(directory / "release-manifest.json", record)
+    print(f"Sealed tested C SDK and Python wheel: {directory}")
+
+
+def native_artifacts(run_id, output):
+    """Download a successful exact-source release run, verify attestations, never upload."""
+    version, _ = packages()
+    commit = git("rev-parse", "HEAD").decode().strip()
+    workflow = github_json(f"repos/{REPOSITORY}/actions/runs/{run_id}")
+    if (workflow["path"] != ".github/workflows/ci.yml" or workflow["event"] != "workflow_dispatch"
+            or workflow["head_sha"] != commit or workflow["head_branch"] != "main"
+            or workflow["head_repository"]["full_name"] != REPOSITORY
+            or workflow["display_title"] != f"release / {commit}"
+            or workflow["status"] != "completed" or workflow["conclusion"] != "success"):
+        raise ReleaseError("Require a successful ci.yml release dispatch on main at this exact commit")
+    if output.exists():
+        raise ReleaseError(f"Refusing to replace release output: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    artifact = f"native-sdk-package-linux-x86_64-glibc-{workflow['run_attempt']}"
+    with tempfile.TemporaryDirectory(prefix=".native-release-", dir=output.parent) as temporary:
+        stage = Path(temporary) / "payload"
+        run("gh", "run", "download", str(run_id), "--repo", REPOSITORY, "--name", artifact, "--dir", stage)
+        attestations = Path(temporary) / "attestations"
+        run("gh", "run", "download", str(run_id), "--repo", REPOSITORY,
+            "--name", f"native-sdk-attestations-linux-x86_64-glibc-{workflow['run_attempt']}",
+            "--dir", attestations)
+        bundles = list(attestations.iterdir())
+        if len(bundles) != 1 or not bundles[0].is_file() or bundles[0].is_symlink():
+            raise ReleaseError("Expected one unchanged native release attestation bundle")
+        bundle = bundles[0]
+        manifest = stage / "release-manifest.json"
+        run("gh", "attestation", "verify", manifest, "--bundle", bundle, "--repo", REPOSITORY,
+            "--source-digest", commit, "--source-ref", "refs/heads/main",
+            "--signer-workflow", f"{REPOSITORY}/.github/workflows/ci.yml", "--deny-self-hosted-runners")
+        recorded = load(manifest)
+        expected = native_payload(stage, version, commit)
+        if any(recorded.get(key) != value for key, value in expected.items()):
+            raise ReleaseError("Signed release manifest does not match the downloaded packages")
+        for name in expected["files"]:
+            run("gh", "attestation", "verify", stage / name, "--bundle", bundle, "--repo", REPOSITORY,
+                "--source-digest", commit, "--source-ref", "refs/heads/main",
+                "--signer-workflow", f"{REPOSITORY}/.github/workflows/ci.yml", "--deny-self-hosted-runners")
+        shutil.copyfile(bundle, stage / "attestation.jsonl")
+        stage.rename(output)
+    print(f"Verified exact tested native release assets: {output}")
+    print("Attach these files unchanged only after publication approval; keep client baselines private")
+
+
 def version_argument(value):
     try:
         parse_version(value)
@@ -430,6 +621,11 @@ def main():
     commands.add_parser("verify", help="read crates.io archives and validate checksums and embedded HEAD").add_argument("version", type=version_argument)
     artifacts = commands.add_parser("artifacts", help="build local browser host, Iroh and npm archives; never upload")
     artifacts.add_argument("--output", type=Path, default=ROOT / "target/packages")
+    commands.add_parser("native-baselines", help="prepare private digest-pinned CI baseline inputs; never upload").add_argument("--output", type=Path, required=True)
+    commands.add_parser("seal-native", help="seal the exact tested native CI export; never upload").add_argument("directory", type=Path)
+    native = commands.add_parser("native-artifacts", help="download and verify exact tested native release artifacts; never upload")
+    native.add_argument("run", type=int)
+    native.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
         with locked():
@@ -438,6 +634,12 @@ def main():
                 packages(args.version)
             elif args.command == "check":
                 check(args.baseline)
+            elif args.command == "native-baselines":
+                native_baselines(args.output.resolve())
+            elif args.command == "seal-native":
+                seal_native(args.directory.resolve())
+            elif args.command == "native-artifacts":
+                native_artifacts(args.run, args.output.resolve())
             elif args.command == "artifacts":
                 version, _ = packages()
                 # The WASM modules and native host otherwise each start a cold Zig cache.
@@ -448,7 +650,7 @@ def main():
                 publish(args.version, args.baseline, args.resume)
             else:
                 verify(args.version)
-    except (ReleaseError, OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (ReleaseError, OSError, ValueError, KeyError, tarfile.TarError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         print(f"Release failed: {error}", file=sys.stderr)
         return 1
     return 0

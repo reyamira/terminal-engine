@@ -54,7 +54,12 @@ export async function checkInteractive(token) {
   let rendered;
   const firstRender = new Promise(accept => { rendered = accept; });
   const session = new BrowserSession({
-    state() { uiCallbacks++; }, notice() { uiCallbacks++; }, receipt() { uiCallbacks++; },
+    state(mode) {
+      uiCallbacks++;
+      // An embedder may reconnect from a state callback, but never during disposal.
+      if (mode === 'disconnected') session.connect(token);
+    },
+    notice() { uiCallbacks++; }, receipt() { uiCallbacks++; },
     render() { uiCallbacks++; rendered(); },
   });
   window.WebSocket = class extends WebSocketClass {
@@ -63,7 +68,6 @@ export async function checkInteractive(token) {
   let deadline;
   try {
     session.connect(token);
-    window.WebSocket = WebSocketClass;
     await Promise.race([firstRender, new Promise((_, reject) => {
       deadline = setTimeout(() => reject(new Error('BrowserSession did not render')), 6000);
     })]);
@@ -77,6 +81,7 @@ export async function checkInteractive(token) {
   } finally {
     clearTimeout(deadline);
     session.dispose();
+    for (const socket of captured) socket.close();
     window.WebSocket = WebSocketClass;
   }
 
@@ -104,6 +109,91 @@ export async function checkInteractive(token) {
     clearTimeout(deadline);
     for (const client of clients) client.dispose();
     for (const root of roots) root.remove();
+  }
+
+  // Lose receipts after real PTY delivery, then recover identifiers without input replay.
+  const recoveryEvents = new EventTarget();
+  const recoveryFrames = [];
+  const recoveryReceipts = new Map();
+  const recoverySockets = [];
+  const wire = [];
+  let loseReceipts = true;
+  const update = () => recoveryEvents.dispatchEvent(new Event('update'));
+  const waitFor = predicate => new Promise((accept, reject) => {
+    const deadline = setTimeout(() => {
+      recoveryEvents.removeEventListener('update', check);
+      reject(new Error('BrowserSession recovery deadline'));
+    }, 6000);
+    const check = () => {
+      if (!predicate()) return;
+      clearTimeout(deadline);
+      recoveryEvents.removeEventListener('update', check);
+      accept();
+    };
+    recoveryEvents.addEventListener('update', check);
+    check();
+  });
+  const recovery = new BrowserSession({
+    state: update,
+    notice: update,
+    render(frame) { recoveryFrames.push(frame); update(); },
+    receipt(status, pending, id) {
+      if (id) recoveryReceipts.set(id, status);
+      update();
+    },
+  });
+  window.WebSocket = class extends WebSocketClass {
+    constructor(...args) {
+      super(...args);
+      recoverySockets.push(this);
+      this.addEventListener('message', event => {
+        if (loseReceipts && JSON.parse(event.data).type === 'receipt') event.stopImmediatePropagation();
+      });
+      this.addEventListener('close', update);
+    }
+    send(payload) { wire.push(JSON.parse(payload)); super.send(payload); }
+  };
+  try {
+    recovery.connect(token);
+    await waitFor(() => recoveryFrames.length > 0);
+    assert(recovery.send({ type: 'claim' }), 'Recovery client could not claim writer');
+    await waitFor(() => recovery.canWrite);
+    const marker = `recovery-${crypto.randomUUID()}`;
+    assert(recovery.send({ type: 'input', kind: 'text', text: marker }), 'Recovery text was not sent');
+    assert(recovery.send({ type: 'input', kind: 'key', code: 'Enter', key: 'Enter',
+      action: 'press', modifiers: 0, text: '' }), 'Recovery Enter was not sent');
+    await waitFor(() => recoveryFrames.at(-1).ansi.includes(marker));
+    const inputs = wire.filter(message => message.type === 'input');
+    assert(inputs.length === 2 && inputs.every(message => recoveryReceipts.get(message.id) === 'sent'),
+      'Receipt loss did not leave both delivered input identifiers unresolved');
+    recovery.disconnect();
+    await waitFor(() => recoverySockets[0].readyState === WebSocketClass.CLOSED);
+    loseReceipts = false;
+    const framesBeforeReconnect = recoveryFrames.length;
+    recovery.connect(token);
+    await waitFor(() => recoveryFrames.length > framesBeforeReconnect
+      && inputs.every(message => recoveryReceipts.get(message.id) === 'written'));
+    assert(!recovery.canWrite && !recovery.send({ type: 'input', kind: 'text', text: 'forbidden' })
+      && !recovery.send({ type: 'resize', columns: 40, rows: 10 }),
+    'Reconnect restored input or resize authority');
+    assert(wire.filter(message => message.type === 'input').length === inputs.length
+      && inputs.every(input => wire.some(message => message.type === 'receipt' && message.id === input.id)),
+    'Reconnect replayed input instead of querying receipts');
+    assert(recoveryFrames.at(-1).ansi.split(marker).length === 2, 'Reconnect duplicated a PTY effect');
+    assert(recovery.send({ type: 'claim' }), 'Reconnect could not request a fresh writer claim');
+    await waitFor(() => recovery.canWrite);
+    const resumedMarker = `resumed-${crypto.randomUUID()}`;
+    assert(recovery.send({ type: 'input', kind: 'text', text: resumedMarker }), 'New writer input was not sent');
+    const resumed = wire.findLast(message => message.type === 'input');
+    await waitFor(() => recoveryReceipts.get(resumed.id) === 'written');
+    assert(resumed.seq === 1, 'New connection did not restart input sequencing');
+    assert(recovery.send({ type: 'input', kind: 'key', code: 'Enter', key: 'Enter',
+      action: 'press', modifiers: 0, text: '' }), 'New writer Enter was not sent');
+    await waitFor(() => recoveryFrames.at(-1).ansi.includes(resumedMarker));
+  } finally {
+    window.WebSocket = WebSocketClass;
+    recovery.dispose();
+    await waitFor(() => recoverySockets.every(socket => socket.readyState === WebSocketClass.CLOSED));
   }
 
   const endpoint = new URL('/attach', location.href);
@@ -184,6 +274,7 @@ export async function checkInteractive(token) {
     assert(recovered.status === 'written', `Reconnect lost committed input receipt: ${recovered.status}`);
     return { viewCycles: 40, releasedViewWasmBytes: memory, disposedCallbacks: 0,
       protocol: 'attach, writer exclusion, input, duplicate receipt, backpressure, resize, reconnect passed',
+      receiptRecovery: 'lost receipts resolved read-only without replay; fresh writer input passed',
       graphics: { count: initial.images.length, pixel, deletion: 'canvas cleared' }, frameModes: {
         mouseTracking: initial.mouseTracking, mouseSgr: initial.mouseSgr, bracketedPaste: initial.bracketedPaste,
       } };

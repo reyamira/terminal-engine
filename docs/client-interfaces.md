@@ -104,6 +104,7 @@ connectButton.onclick = () => {
 Serve the application and `/attach` from the same trusted origin. The bundled host is a loopback example, not a public file server.
 Each mount owns its viewport, input and paste dialog unless the application supplies those controls.
 Use `disconnect()` for a temporary interruption and `dispose()` when removing the pane.
+Disposal is final, including when a state callback tries to reconnect.
 The host releases disconnected views even when the ordinary command queue is full.
 On SIGINT or SIGTERM, the host shuts down the session before it finishes draining HTTP connections.
 The client retains unresolved input IDs until disposal. It never persists them across page reloads.
@@ -424,9 +425,13 @@ The checks compare UTF-8 input, accepted byte ranges, delivery, resize, errors a
 
 ## Native C SDK
 
-The SDK archive targets x86-64 Linux with glibc. It is a preview, not a published binary release.
-The [C header](../crates/c/terminal-engine-interop.h) preserves the direct ABI 1.1 functions and layouts for local PTYs.
+The SDK targets Linux x86-64 with glibc 2.39 or newer.
+The first final SDK distributed after 1.6.0 starts the [forward C ABI contract](compatibility.md#forward-native-c-abi-contract).
+Version 1.6.0 and prereleases remain preview. No earlier binary guarantee is implied.
+The stable distribution uses `libterminal_engine_interop.so.1` and includes local, remote, device and directory clients.
+The [C header](../crates/c/terminal-engine-interop.h) preserves direct ABI 1.1 functions and layouts for local PTYs.
 Python, Swift, Kotlin, JavaScript/TypeScript, Go and C# use the `te_sdk_*` extension in the same library.
+Generated language APIs remain preview. Their unchanged clients can use compatible stable family 1 libraries.
 The engine package version and C ABI version are independent.
 
 ### Check all seven SDKs
@@ -447,8 +452,14 @@ To preserve a known-good client set, choose a new path outside the checkout:
 TE_SDK_SAVE_BASELINE=/path/to/clients.tar.gz bash scripts/check-native-sdks.sh
 ```
 
-Keep the archive and its `.sha256` file together. Store them with the candidate's release evidence.
+Keep the archive and its `.sha256` file together in durable release storage outside expiring CI artifacts.
+The archive preserves all seven clients, the SDK, C header checks, upgrade evidence and the exact tested Python wheel.
 For replay, keep the matching Swift runtime and JNA jar installed. Set `JNA_JAR` to its absolute path.
+New baselines record Swift shared-library names and embedded loader paths in `baseline.json` under `runtime_requirements.swift`.
+Keep the matching Swift runtime available at those paths. The baseline does not redistribute that runtime.
+A newer Swift installation can lack symbols that an older compiled client requires.
+For example, the 1.6.0 CI clients require the Swift 6.2.1 runtime, not this host's latest Swift version.
+For older baselines without this metadata, inspect the saved binaries' `DT_NEEDED` and `DT_RUNPATH` entries before replay.
 Use only trusted baselines: the archive contains executable code. A checksum does not authenticate its source.
 For each later candidate on the same target, run:
 
@@ -459,6 +470,32 @@ TE_SDK_BASELINE=/path/to/clients.tar.gz bash scripts/check-native-sdks.sh
 This checks the current clients and replays the saved clients without regenerating or relinking them.
 An ordinary `--directory` SDK archive contains only the C clients. Use `crates/c/run-proof.sh --baseline` with its extracted prefix instead.
 Neither check publishes packages or certifies other platforms.
+
+For stable release validation, select the preserved first and latest stable baselines:
+
+```sh
+TE_SDK_REQUIRE_BASELINES=1 \
+TE_SDK_BASELINE_FIRST=/trusted/first/baseline.tar.gz \
+TE_SDK_BASELINE_LATEST=/trusted/latest/baseline.tar.gz \
+TE_SDK_SAVE_BASELINE=/new/release/baseline.tar.gz \
+bash scripts/check-native-sdks.sh
+```
+
+Both baselines must identify earlier stable releases and clean source commits distinct from the candidate.
+The first baseline cannot change after the first stable distribution.
+If only one stable release exists, use its baseline for both roles.
+Record each trusted archive digest with its release identity before selecting it.
+Use the release workflow's explicit bootstrap option only for the first stable distribution.
+`TE_SDK_BASELINE_BOOTSTRAP=1` implements that decision in the gate; it does not authorize repeating bootstrap.
+Later releases must not replace missing baselines with current clients.
+
+For preview-to-candidate checks, an independent 1.6.0 baseline exists in successful main run
+[`51136584684`](https://github.com/reyamira/terminal-engine/actions/runs/51136584684).
+Its source commit is `0f5c8c2a418885750811494fde91b2e767eb807c`.
+Artifact `17581575969` contains all seven clients and the full SDK.
+Its `baseline.tar.gz` SHA-256 is `e136bc4bba188a097916a68214021186766a0c59d866a942ac5b630106eb4ab5`.
+This is preview evidence, not a stable release baseline. CI artifact retention can expire.
+Retain a verified offline copy before relying on it.
 
 ### Build JavaScript/TypeScript, Go and C# packages
 
@@ -508,8 +545,10 @@ To compare against a previous build, keep its entire extracted SDK directory:
 bash crates/c/run-proof.sh --archive "$archive" --baseline /path/to/old-sdk
 ```
 
-The baseline check runs the saved executable without relinking, then builds its source against the saved header and the new library.
-This tests the selected builds on this host, not compatibility across releases or platforms.
+The baseline check runs saved executables without relinking and compiles saved sources against the old header and new library.
+It also checks those sources against the new header.
+For new baselines, it compiles the saved declaration assertions against the candidate header.
+This provides evidence for the selected builds on this host, not for other platforms or every application.
 Use trusted archives only. Review `notices/REDISTRIBUTION.txt` before distribution.
 Verify the archive's `.sha256` file. Inspect `BUILD.json` for the library hash and glibc requirement before installation.
 The archive build rejects glibc requirements above 2.39.
@@ -526,7 +565,8 @@ bash crates/bindings/generate-bindings.sh \
 ```
 
 Generation uses the Python 3.11+ standard library. The generator loads the library to discover its features.
-Use a trusted library built for this host. Keep each generated module with its copy of the library.
+Use a trusted library built for this host. Keep each new module with its library and expected schema.
+An unchanged stable client can use a newer compatible family 1 library after schema validation and preserved-client checks.
 Without `--library`, the generator builds the library first. For example, use `bash crates/bindings/generate-bindings.sh --remote python swift kotlin`.
 
 ### Direct local PTY interface

@@ -1,41 +1,37 @@
 # Python sessions and clients
 
 Use Python to embed local terminal sessions or connect to an approved remote host.
-The supported Python runtime is Python 3.10 or later on 64-bit Linux and macOS.
-Generation uses the Python 3.11+ standard library.
-To build the native library, install Rust, Zig and the native prerequisites in [development](development.md).
+Distributed wheels support Python 3.10 or later on Linux x86_64 with glibc.
+They include the full local, remote, device, and directory APIs.
 Python has no runtime package dependencies.
 The wheel includes a generated ctypes module and its matching [native C library](client-interfaces.md#native-c-sdk).
+Installing a wheel does not require Rust, Zig, a C compiler, or Python build tools.
 
 ## Install an independent package
 
-Build and verify a wheel from the matching source checkout.
-Use an empty output directory so the install command selects only the new wheel.
+Use the tested wheel and its `.whl.sha256` file from the [distribution bundle](distribution.md#python-wheels).
+Keep both files in one directory and verify the checksum before installation.
+The checksum detects changed bytes; use the distribution's provenance to authenticate the source.
+Version 1.6.0 distributions remain previews.
+The embedded `_build.json` reports `distribution_status` for each wheel.
+The first later non-prerelease distribution can start the documented stable contract.
+This status describes the native SDK distribution, not a new stability guarantee for Python source APIs.
 
 ```sh
-python3 -m venv target/python-tools
-target/python-tools/bin/python -m pip install packaging build 'setuptools>=77' 'wheel>=0.45'
-PYTHON="$PWD/target/python-tools/bin/python" \
-  bash crates/bindings/package-python.sh --out-dir target/python-local
-```
-
-The script uses a locked release build and verifies installation outside the checkout.
-It does not publish a package.
-It requires `venv` with `ensurepip` and local POSIX PTYs.
-If Vim is installed, verification also starts Vim, resizes its terminal, and exits it through terminal input.
-No display server or GPU is required.
-
-Install the resulting wheel in an application environment:
-
-```sh
+cd /path/to/tested-wheels
+sha256sum --check terminal_engine_bindings-*.whl.sha256
 python3 -m venv /tmp/terminal-engine-app
 /tmp/terminal-engine-app/bin/python -m pip install --no-index --no-deps \
-  target/python-local/wheels/terminal_engine_bindings-*+local-py3-none-*.whl
+  --only-binary=:all: terminal_engine_bindings-*+directory-py3-none-linux_x86_64.whl
 cd /tmp
 /tmp/terminal-engine-app/bin/terminal-engine-example features
 /tmp/terminal-engine-app/bin/terminal-engine-example local
 /tmp/terminal-engine-app/bin/terminal-engine-example run /usr/bin/printf 'hello\n'
 ```
+
+The `features` command reports the compiled features and minimum glibc version.
+All APIs are present; remote access still requires an approved host and its connection credentials.
+No display server or GPU is required.
 
 `run` executes a literal program with separate arguments.
 It prints the final terminal screen and returns the child's exit code.
@@ -82,34 +78,66 @@ Use the same options when replacing one feature variant with another.
 Restart Python processes after replacement.
 Do not replace only the shared library or generated module.
 The builder rejects native versions or features that do not match the source and generated API.
-On import, packaged clients check the native digest, operating system, architecture, compiled version, and feature set.
+On import, packaged clients check the native digest, operating system, architecture, minimum glibc, compiled version, and feature set.
 The generated module requires the shared C ABI and its SDK extension.
 These checks detect accidental mismatches; they do not authenticate an untrusted wheel.
 `native_build_info()` returns the compiled engine version and feature list as JSON.
 
 ### Platform boundaries
 
-Supported package hosts are Linux and macOS on x86-64 or ARM64.
-Build each wheel on a compatible native host.
-The platform tag describes that host; it does not certify manylinux, musllinux, universal2, or older macOS compatibility.
-Linux libc and linked system libraries must satisfy the built library's requirements.
-Cross-target libraries, 32-bit hosts, and Windows packages are not supported by this builder.
+Distributed wheels support Linux x86_64 with glibc only.
+The `linux_x86_64` tag identifies the native operating system and architecture.
+It does not certify manylinux, musllinux, or compatibility with every Linux distribution.
+The wheel records its required glibc version in `_build.json` and rejects an older or different libc.
+Linked system libraries must also satisfy the built library's requirements.
+macOS, ARM64, musl, 32-bit hosts, cross-target libraries, and Windows wheels are outside this distribution contract.
 The wheel uses ctypes, so its native code does not depend on a CPython minor-version ABI.
-Linux verification does not prove macOS, ARM64, or another libc works.
 Review the wheel's redistribution notices before distributing it.
+The source builder also supports host-native verification wheels for existing platform checks.
+Those checks do not extend the distributed binary support contract.
+
+### Build from a tested native SDK
+
+Wheel producers need Python 3.11+, `venv` with `ensurepip`, and the following packaging tools.
+Consumers need only Python and pip.
+Use a verified, extracted full-directory SDK from the same source revision.
+The builder checks its `SHA256SUMS`, native identity, schema, and library digest.
+It copies the SDK library and notices without rebuilding the native code.
+
+```sh
+python3 -m venv target/python-tools
+target/python-tools/bin/python -m pip install packaging build 'setuptools>=77' 'wheel>=0.45'
+PYTHON="$PWD/target/python-tools/bin/python" \
+  bash crates/bindings/package-python.sh --directory \
+  --library /path/to/tested-sdk/lib/libterminal_engine_interop.so.1 \
+  --out-dir /tmp/python-directory
+```
+
+The wheel and its checksum appear in `/tmp/python-directory/wheels`.
+Use an empty output directory.
+The package includes `_schema.json` and its digest alongside the native library and build record.
+The script installs the wheel offline outside the checkout, without Python build tools.
+It checks the complete installed API, real local PTYs, terminal contracts, and shared conformance vectors.
+If Vim is installed, it also starts Vim, resizes its terminal, and exits through terminal input.
+No package is published.
 
 ### Verify optional native clients
 
-Build a direct-host fixture and verify a directory-enabled wheel:
+For a full independent remote and device proof, build matching fixture executables.
+Building these fixtures requires the native prerequisites in [development](development.md).
+Pass the tested SDK library to avoid rebuilding the wheel's native code:
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/graphics"
-cargo build --release --locked --manifest-path crates/bindings/Cargo.toml \
-  --features directory --example remote_python
+cargo build --release --locked --manifest-path crates/c/Cargo.toml \
+  -p terminal-engine-bindings -p terminal-engine-remote \
+  --features directory --example remote_python --bin terminal-engine-device
 PYTHON="$PWD/target/python-tools/bin/python" \
   bash crates/bindings/package-python.sh --directory \
   --out-dir target/python-directory \
-  --remote-proof "$PWD/target/graphics/release/examples/remote_python"
+  --library /path/to/tested-sdk/lib/libterminal_engine_interop.so.1 \
+  --remote-proof "$PWD/target/graphics/release/examples/remote_python" \
+  --device-proof "$PWD/target/graphics/release/terminal-engine-device"
 ```
 
 These commands use the default `CARGO_TARGET_DIR` of `target/graphics`.
@@ -118,9 +146,10 @@ The fixture creates private host credentials and runs a real terminal on the sam
 It does not use an external network peer or relay.
 The installed wheel exercises authenticated input, observations, semantic subscriptions, cancellation, and permission checks.
 Its feature manifest must contain `local`, `remote`, `device`, and `directory`, in that order.
-For device and directory operations, also pass `--device-proof PATH_TO_TERMINAL_ENGINE_DEVICE`.
-Build that CLI with the matching `device` or `directory` feature.
-Its proof starts temporary local device services and closes them after verification.
+The seven-client SDK gate requires both fixtures.
+It retains the exact installed wheel and checksum for distribution.
+It also replays the unchanged generated Python client against the compatible replacement SDK.
+The wheel itself rejects a library-only replacement; upgrade the complete wheel instead.
 
 ## Start with a local session
 

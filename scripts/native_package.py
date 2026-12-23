@@ -94,6 +94,23 @@ def sdk_version():
     return tomllib.loads((SDK / "Cargo.toml").read_text())["package"]["version"]
 
 
+def sdk_is_stable(version):
+    """The first final version after the preview cutoff starts the stable contract."""
+    from release_versions import parse_version
+    release = parse_version(version)
+    policy = json.loads((SDK / "abi-policy.json").read_text())
+    return release[3] is None and release[:3] > parse_version(policy["stable_after"])[:3]
+
+
+def sdk_archive_name(version, feature="directory"):
+    from release_versions import parse_version
+    parse_version(version)
+    if feature not in ("", "remote", "device", "directory"):
+        raise ValueError(f"Unknown native SDK feature set: {feature}")
+    status = "" if sdk_is_stable(version) else "-preview"
+    return f"terminal-engine-c-{version}{status}-x86_64-unknown-linux-gnu{('-' + feature) if feature else ''}.tar.gz"
+
+
 def rust_host():
     return re.search(r"^host: (.+)$", output("rustc", "-vV"), re.M)[1]
 

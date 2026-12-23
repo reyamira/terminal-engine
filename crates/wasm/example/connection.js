@@ -145,8 +145,9 @@ export class BrowserSession {
   }
 
   dispose() {
-    this.disconnect();
+    // Make disposal final before notifying application callbacks.
     this.#disposed = true;
+    this.disconnect();
     this.#pending.clear();
   }
 }
