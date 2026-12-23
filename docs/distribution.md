@@ -276,6 +276,76 @@ dotnet run --project consumer/consumer.csproj --no-restore
 
 The package includes its native library. It does not need a separate C SDK or native search-path setting.
 
+### Reuse local Swift and Go packages with Gihon
+
+This path is optional and local. The normal producers, CI and releases do not use Gihon.
+Use it to repeat Swift and Go packaging without rebuilding unchanged packages. It runs the normal producers and creates the same archives.
+
+Gihon is a private tool. This repository supports revision `9c648da25eb0decd1df0637a8d018ec29775f0c2`.
+Build that revision yourself with `cargo build --locked --release`, then record the SHA-256 of the program.
+Set `gihon` to its path and `gihon_sha256` to your recorded digest. The command refuses any other program and downloads nothing.
+Set `sdk` to an installed native SDK for Linux x86_64 glibc with all features, at the same version as this source.
+Use an SDK that you trust. The command checks its library, schema and notices against its own records, but not its origin.
+Packaging also requires Python 3.11+, Bash, Swift, `gofmt` and `readelf`.
+
+```sh
+python3 scripts/gihon_packages.py build --sdk "$sdk" \
+  --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/packages-1
+```
+
+A successful build prints a `manifest` pin. Save the pin outside the package store, for example in your build record.
+The command never selects a pin for you. To reuse unchanged packages, supply the pin of a trusted build:
+
+```sh
+python3 scripts/gihon_packages.py build --sdk "$sdk" --base "$pin" \
+  --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/packages-2
+```
+
+Use `plan` with the same options, but without `--output`, to see the reasons without building.
+A package is built again when its sources, producer command, SDK files or tools change.
+Tool identities include the program digest and its version output. A new SDK commit changes `BUILD.json`, so both packages are built again.
+Each producer sees only the inputs that `PACKAGES` in `scripts/products.py` declares. If a producer needs a new file, add the file there.
+Producers do not receive your other environment settings, such as `SOURCE_DATE_EPOCH`.
+Every build checks the exported packages again, including reused packages.
+The commands also work from an extracted source archive without Git.
+
+If a later step fails, recover the exact packages by their pin. Recovery needs no SDK, Swift or Go tools:
+
+```sh
+python3 scripts/gihon_packages.py recover --manifest "$pin" \
+  --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/recovered
+```
+
+Add `--product swift` or `--product go` to recover one package.
+A failed build prints no manifest pin, even if one package was complete. Run the build again, or use a checkpoint as described below.
+The store is `target/gihon`. Use `--store` to select another directory. Nothing removes old packages automatically.
+If a stored file is damaged, the command stops and does not replace it.
+To repair a damaged package, delete its file from `objects/` in the store, then build with the same `--base`.
+If the manifest is damaged, build without `--base` into a new store.
+A pin identifies exact bytes. It does not approve a release or replace the [release checks](#native-sdk-release-checks).
+
+#### Continue a stopped build
+
+Three optional `build` settings need Gihon revision `31babbc52c5b96d7414ddd72042854bfef37c8b6` or newer.
+That revision is currently a local commit and might not be available from the Gihon remote. All other commands work with the revision above.
+
+- `--jobs 2` lets the Swift and Go producers run at the same time.
+- `--checkpoint-log FILE` writes a pin to a new file after each producer finishes.
+- `--resume CHECKPOINT` continues a stopped build and runs only the unfinished producers.
+
+```sh
+python3 scripts/gihon_packages.py build --sdk "$sdk" --jobs 2 --checkpoint-log target/checkpoints.jsonl \
+  --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/packages-3
+```
+
+If the build stops, read the log and choose the `digest` of its last line. The command never reads this log or chooses a checkpoint.
+Use only a log that your own build wrote. Run the same command with `--resume "$checkpoint"`, a new log file and the same store.
+
+A checkpoint pin is not a manifest pin. Its packages are complete, but this repository's package checks did not run on them.
+`--base` and `recover` refuse a checkpoint pin. You cannot use `--resume` together with `--base`.
+A resumed build stops if an input or tool of a finished package changed, or if a stored file is damaged.
+When it succeeds, it checks all packages and prints a normal `manifest` pin.
+
 ## Precompiled full Linux C SDK
 
 Use a release that includes the native SDK archive. Installation needs no source checkout, Rust, Cargo, Zig or Python.
@@ -463,6 +533,11 @@ Native input and checksum checks still apply. Forks, `main` and release runs do 
 To seed the registry from an existing trusted cache, run `gh workflow run ci.yml --ref main -f mode=prebuild-vt`.
 This signs and stores a CI dependency, not a release or an SDK.
 GitHub creates new container packages as private. Review the notices and access settings before enabling public downloads.
+
+Only upstream `main` saves browser compiler caches, with a separate key for each selected scope.
+The browser job also restores pinned tools from the trusted release cache.
+To prepare only the browser checks and caches, run `gh workflow run ci.yml --ref main -f mode=prebuild-browser`.
+This runs both WASM modules and the host contracts. It does not create release archives or publish packages.
 
 On a merge, CI reuses successful same-repository PR validation only for the same source tree and both parents.
 Each affected check also needs an executed, successful job from that run or an earlier PR run with no relevant difference.

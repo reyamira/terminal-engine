@@ -4,7 +4,7 @@
 set -euo pipefail
 root=$(cd -P "$(dirname "$0")/.." && pwd)
 cd "$root"
-# Both are multi-platform indexes. The second image has no compiler, Rust or Zig.
+# Both are multi-platform indexes. The consumer image has no compiler, Rust or Zig.
 build_image=rust:1.96-alpine3.23@sha256:14b9b5f47dcc6644d0f0c1b35a2c2c5d0124f67159aaee28a348627523459b55
 consumer_image=node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 usage() {
@@ -47,9 +47,16 @@ if [[ $target == *-linux-musl && $inside == false ]]; then
             # The build runs as the checkout owner, so its files stay writable and Git trusts the source.
             exec su-exec "$OWNER" bash scripts/check-node-platform.sh --inside "$@"
         ' sh "$target" /output
+    # Only this image build uses the network. It adds Vim for the application check.
+    consumer=$(printf 'FROM %s\nRUN apk add --no-cache vim\n' "$consumer_image" | docker build -q -)
     exec docker run --rm --init --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
-        -v "$root:/work:ro" -v "$output:/output:ro" -w /work \
-        "$consumer_image" node crates/bindings/typescript/check-package.mjs /output/node
+        -v "$root:/work:ro" -v "$output:/output:ro" -w /work "$consumer" sh -ec '
+            command -v vim
+            for tool in cc c++ gcc g++ clang make cargo rustc zig; do
+                if command -v "$tool"; then echo "The consumer image must not contain $tool." >&2; exit 1; fi
+            done
+            exec node crates/bindings/typescript/check-package.mjs /output/node
+        '
 fi
 if [[ $inside == true ]]; then
     export HOME=$state/home CARGO_HOME=$state/cargo-home npm_config_cache=$state/npm

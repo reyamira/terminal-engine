@@ -324,7 +324,7 @@ bash scripts/check-node-platform.sh aarch64-unknown-linux-gnu "$(mktemp -d)"
 
 The target must match the machine. GNU Linux and macOS use the installed Rust, Node.js, Python and C++ tools.
 The musl targets need Docker and the official Zig build. One Alpine container builds the packages.
-A second Alpine container without build tools or network access runs the installed consumers.
+A second Alpine container has Vim but no build tools or network access. It runs the installed consumers.
 
 For the additional native lifecycle, remote, device and replacement checks, use a trusted full SDK and compatible replacement SDK.
 These checks target Linux x86-64 glibc.

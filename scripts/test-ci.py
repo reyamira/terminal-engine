@@ -121,7 +121,8 @@ class Routing(unittest.TestCase):
 
     def test_privileged_modes_only_on_upstream_main(self):
         # The platform companion must never repeat a Linux x64 build.
-        for mode, expected in (("prebuild-vt", {"seed-vt"}), ("platform", {"platforms", "privacy", "release"})):
+        for mode, expected in (("prebuild-vt", {"seed-vt"}), ("platform", {"platforms", "privacy", "release"}),
+                               ("prebuild-browser", {"browser", "host", "wasm"})):
             for ref, fork in (("refs/heads/main", False), ("refs/heads/main", True), ("refs/heads/topic", False)):
                 event = {"inputs": {"mode": mode}, "ref": ref, "repository": {"fork": fork}}
                 with self.subTest(mode=mode, ref=ref, fork=fork):

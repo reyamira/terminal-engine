@@ -13,10 +13,10 @@ on:
       mode:
         description: >-
           Linux checks, full validation, release validation, the platform checks a local release cannot run
-          (main only), or publish only the CI VT package from main.
+          (main only), or prepare only the CI VT or browser caches from main.
         type: choice
         default: full
-        options: [linux, full, release, platform, prebuild-vt]
+        options: [linux, full, release, platform, prebuild-vt, prebuild-browser]
       apple_runner:
         description: Apple Silicon provider. Third-party charges may apply.
         type: choice
@@ -375,8 +375,20 @@ jobs:
             target/zig-global-cache
             .zig-cache
             target/wasm-bindgen-0.2.130/bin/wasm-bindgen
-          key: browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ hashFiles('Cargo.lock', 'crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**') }}
-          restore-keys: browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-
+          key: browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ env.BROWSER_SCOPE }}-${{ hashFiles('Cargo.lock', 'crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**') }}
+          restore-keys: |
+            browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ env.BROWSER_SCOPE }}-
+            browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-
+      # Reuse the trusted release tool cache before compiling the same pinned CLI.
+      # Match its complete path list: Actions includes the paths in the cache version.
+      - name: Restore pinned browser release tools
+        if: env.WASM == 'true' && steps.browser-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            target/wasm-bindgen-0.2.130/bin/wasm-bindgen
+            target/browser-tools/bin/cargo-zigbuild
+          key: browser-tools-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-wasm0.2.130-zigbuild0.25.0
       - name: Install the pinned wasm-bindgen tool
         if: env.WASM == 'true'
         env:
@@ -386,11 +398,11 @@ jobs:
             cargo install wasm-bindgen-cli --bin wasm-bindgen --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
       - name: 'Run the selected browser checks: ${{ needs.plan.outputs.browser_scope }}'
         run: bash scripts/check-browser.sh "$BROWSER_SCOPE"
-      # A main push can select one scope. Only a run of both scopes fills this cache key.
+      # Partial main runs can warm their own scope; a manual browser run warms both.
       - name: Save verified browser dependencies
         if: >-
           github.ref == 'refs/heads/main' && !github.event.pull_request && !github.event.repository.fork &&
-          contains(env.BROWSER_SCOPE, 'host') && env.WASM == 'true' && steps.browser-cache.outputs.cache-hit != 'true'
+          steps.browser-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *browser-cache-paths
