@@ -2,7 +2,7 @@
 """Resumable release preparation, checks, explicit publication and registry verification.
 
 Requires Python 3.11+, Unix flock, and the tools used by the existing release gates.
-No command commits or pushes. Only `publish` can upload crates.
+No command commits or pushes. Publication and signing handoff require explicit commands.
 """
 import argparse
 import contextlib
@@ -243,10 +243,12 @@ def checked_archives(output, version, manifests, commit, clean):
     return records
 
 
-def check(baseline):
+def check(baseline, *, expected=None):
     version, manifests = packages()
     tools = tool_identity()
     identity, commit = fingerprint(baseline, tools)
+    if expected is not None and identity != expected:
+        raise ReleaseError("Local release verification inputs changed; use a new output directory")
     directory = STATE / "checks" / identity
     receipt_path = directory / "receipt.json"
     receipt = load(receipt_path) if receipt_path.exists() else {
@@ -644,6 +646,16 @@ def main():
     native = commands.add_parser("native-artifacts", help="download and verify exact tested native release artifacts; never upload")
     native.add_argument("run", type=int)
     native.add_argument("--output", type=Path, required=True)
+    local_command = commands.add_parser("local", help="resume a clean exact-source local release; never upload or dispatch")
+    local_command.add_argument("baseline", type=version_argument)
+    local_command.add_argument("--output", type=Path)
+    local_command.add_argument("--commit", help="require this exact full candidate commit at HEAD")
+    receipt = commands.add_parser("receipt", help="revalidate a completed local release without building")
+    receipt.add_argument("directory", type=Path)
+    receipt.add_argument("--commit", help="require this exact full candidate commit at HEAD")
+    handoff = commands.add_parser("handoff", add_help=False, help="explicit separate signing handoff commands")
+    handoff.add_argument("arguments", nargs=argparse.REMAINDER)
+    handoff.add_argument("-h", "--help", action="store_true", dest="handoff_help")
     args = parser.parse_args()
     try:
         with locked():
@@ -652,6 +664,16 @@ def main():
                 packages(args.version)
             elif args.command == "check":
                 check(args.baseline)
+            elif args.command in ("local", "receipt"):
+                import local_release
+                if args.command == "local":
+                    local_release.local(args.baseline, args.output, args.commit)
+                else:
+                    record = local_release.validate_receipt(args.directory, args.commit)
+                    print(f"Validated local release: {record['version']}, {record['commit']}")
+            elif args.command == "handoff":
+                import local_handoff
+                return local_handoff.main(["--help"] if args.handoff_help else args.arguments)
             elif args.command == "native-baselines":
                 native_baselines(args.output.resolve())
             elif args.command == "seal-native":
@@ -675,4 +697,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["release"] = sys.modules[__name__]
     sys.exit(main())

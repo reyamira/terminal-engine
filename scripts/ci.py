@@ -35,13 +35,18 @@ def affected(paths):
             checks.add("clients")
             if path.startswith("crates/bindings/src/") or path == "crates/bindings/Cargo.toml":
                 checks.add("bindings")
-        elif path.startswith(("crates/wasm/", "scripts/package-browser", "scripts/browser_package")):
+        elif path in ("scripts/release.py", "scripts/local_release.py", "scripts/local_handoff.py",
+                      "scripts/verify_local_release.py", ".github/workflows/sign-local.yml"):
+            checks.update(("source", "clients", "browser"))
+        elif path.startswith(("crates/wasm/", "scripts/package-browser", "scripts/browser_package",
+                              "scripts/local-browser", "scripts/local_browser")):
             checks.add("browser")
             if path == "scripts/browser_package.py":
                 checks.add("clients")  # Also used for native notices.
-        elif path in ("scripts/sdk-runner-metrics.py", "scripts/release.py", "scripts/install-native-sdk.sh"):
+        elif path in ("scripts/sdk-runner-metrics.py", "scripts/install-native-sdk.sh"):
             checks.add("clients")
-        elif path.startswith(("scripts/native", "scripts/check-native-", "scripts/report-native-",
+        elif path.startswith(("scripts/native", "scripts/local-native", "scripts/local_native",
+                              "scripts/check-native-", "scripts/report-native-",
                               "scripts/replay-native-", "scripts/build_lock", "LICENSE")):
             checks.add("clients")
         elif path in ("scripts/check-gpu-portability.sh", ".github/workflows/gpu-portability.yml"):

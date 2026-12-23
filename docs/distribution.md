@@ -437,7 +437,140 @@ Full and release checks use Go 1.24.0 and Swift 6.2. All three use Node.js 22 an
 Routine installed Swift checks disable Swift optimization without reducing consumer, API parity or replay coverage.
 Local, full and release checks retain optimized Swift builds.
 
-Before distribution, run **Terminal Engine CI** on the exact committed candidate.
+### Local-first build and resume
+
+Use the local path to build once, keep private validation records, and request hosted signing without a hosted rebuild.
+It requires a clean, committed Linux x86_64 checkout. Local builds can use any branch.
+Install Python 3.11+, `packaging`, Docker with a local engine, `rustup`, `curl`, GNU tar, gzip and binutils.
+Before starting, configure the pinned native Zig and source inputs for the host Rust release checks.
+Those checks also require the API tools listed below and access to the previous registry version.
+The browser launcher downloads missing pinned Zig 0.17.1 and Ghostty source inputs.
+
+The native launcher provisions its Ubuntu 24.04 tool image and download cache automatically.
+To provision them before the release build, run:
+
+```sh
+bash scripts/local-native-container.sh --prepare
+```
+
+The native gate uses an isolated container and a 16 GiB memory limit by default.
+During a local release, `TE_LOCAL_JOBS` defaults to half the detected CPUs, with a minimum of one and maximum of eight.
+Set `TE_LOCAL_JOBS` to control both build stages.
+Set `TE_LOCAL_NATIVE_CPUS` and `TE_LOCAL_NATIVE_MEMORY` to change the native limits separately.
+Standalone provisioning uses two CPUs when neither CPU setting exists.
+The browser build provisions Rust 1.96.0, Node.js 24.12.0, wasm-bindgen 0.2.130 and cargo-zigbuild 0.25.0 when needed.
+It does not change the default Rust toolchain.
+Native and browser builds keep separate persistent compilation caches.
+Browser host binaries target glibc 2.28. Native SDK binaries retain the Ubuntu 24.04 gate and their recorded glibc requirements.
+
+Keep the accepted first and latest private baselines outside the checkout.
+The default trusted index is `~/.local/state/terminal-engine/release-records/stable-baselines.json`.
+Set `TE_STABLE_BASELINE_INDEX` to use another accepted index.
+For `targets.linux-x86_64-glibc`, its `first` and `latest` records identify each archive, sidecar, SHA256, version and source commit.
+Resolve relative archive and sidecar paths from the index directory.
+Read the trusted hashes from accepted release records, not from the candidate or its sidecars.
+The local path requires these baselines. It does not bootstrap a new stable baseline or replace the accepted index.
+
+Set `baseline` to the previous published Rust version, then run:
+
+```sh
+commit=$(git rev-parse HEAD)
+candidate="$PWD/target/local-release/$commit"
+python3 scripts/release.py local "$baseline" --commit "$commit" --output "$candidate"
+python3 scripts/release.py receipt "$candidate" --commit "$commit"
+```
+
+The output path defaults to `target/local-release/<HEAD>`.
+The local command runs the registry release checks, the full Linux seven-client gate, lifecycle and decoder checks, and browser packaging.
+It keeps the exact tested native and browser packages. It does not publish, upload or dispatch a workflow.
+Unlike hosted `mode=release`, it does not validate macOS, Linux ARM64, Alpine or physical GPU hardware.
+
+Rerun the same command after an interruption.
+The driver validates completed stages and their files before reuse, then runs only incomplete stages.
+Changed or damaged completed output fails validation. Do not edit a receipt to make it pass.
+The `receipt` command revalidates source and artifact identities without rebuilding.
+Keep `private/`, retained baselines and receipts out of public release files.
+
+### Manual local-origin signing
+
+Create the public-only handoff bundle locally:
+
+```sh
+python3 scripts/release.py handoff bundle "$candidate"
+```
+
+This command includes only validated native and browser release files and their public manifest.
+It excludes private baselines, compiled test clients and local receipts.
+Keep the local build and bundle when signing is not yet approved.
+
+For signing, the exact candidate commit must be on `main`.
+Use an authenticated GitHub CLI session with access to draft releases and workflow dispatch.
+The repository owner must set `LOCAL_RELEASE_APPROVER` to the approved GitHub login before signing.
+The signing workflow refuses an unset or different approver.
+After reviewing the candidate and public bundle, explicitly stage the bundle:
+
+```sh
+python3 scripts/release.py handoff stage "$candidate"
+```
+
+This uploads to the separate draft `local-signing/<full commit>`, visible to repository collaborators.
+It does not publish a versioned release. Never publish this transit draft.
+Use the printed asset ID and independently reviewed bundle SHA256 for the manual dispatch:
+
+```sh
+gh workflow run sign-local.yml --ref main \
+  -f commit="$commit" -f asset_id="$asset_id" -f bundle_sha256="$bundle_sha256" -f approve=true
+```
+
+The workflow requires its source commit to match the candidate.
+It performs static hosted checks and signs the approved local bytes. It does not rebuild or repeat the native gate.
+Its predicate, `https://terminal-engine.dev/attestations/local-release/v1`, states that the artifacts came from a local build.
+This approval does not establish that GitHub built or independently tested the binaries.
+Existing `ci.yml` attestations retain their hosted-build meaning.
+
+After the exact-source signing run succeeds, download and verify its unchanged output:
+
+```sh
+python3 scripts/release.py handoff fetch "$candidate" --run "$run_id" --output target/signed-local-release
+```
+
+The fetch checks the run, provenance, signatures and exact bundle bytes without rebuilding.
+Keep the complete signed output and its offline verification evidence.
+Repeated bundle, stage and fetch commands validate existing output instead of replacing conflicting files.
+Signing and staging do not authorize later publication.
+
+The signed output keeps packages under `native/` and `browser/`, with the attestation bundle and verification records at its root.
+These local-origin packages need explicit trust approval. The hosted `ci.yml` verification examples above do not accept them.
+For the C SDK, use the installer opt-in only after the signed fetch succeeds:
+
+```sh
+archive=$(printf '%s\n' target/signed-local-release/native/terminal-engine-c-*-directory.tar.gz)
+bash scripts/install-native-sdk.sh --allow-local-origin "$commit" "$archive" \
+  target/signed-local-release/attestation.jsonl "$PWD/terminal-engine-sdk"
+```
+
+### Local cleanup
+
+After a verified fetch, explicitly delete only the signing transit draft:
+
+```sh
+python3 scripts/release.py handoff cleanup "$candidate"
+```
+
+Cleanup revalidates the signed output before deleting the matching draft. It leaves public releases and tags unchanged.
+Keep private baselines, trusted hashes and accepted release records in offline storage.
+The native cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/terminal-engine/local-native/<tool-file-sha256>`.
+Its matching image is `terminal-engine-local-native:<tool-file-sha256>`.
+Set `TE_LOCAL_NATIVE_CACHE_ROOT` to change the cache parent. The provision command prints the exact cache path and image tag.
+To recover disk space, remove only the selected cache version and matching image after preserving release records.
+When no browser build runs, its separate caches can also be removed:
+`target/local-browser-tools`, `target/local-browser-tool-build`, `target/local-browser-rust1.96.0-glibc2.28` and `target/local-browser-zig-cache`.
+The pinned wasm-bindgen installation is `target/wasm-bindgen-0.2.130`. Keep it for reuse, or remove it to force reinstallation.
+There is no automatic cleanup of local candidate output.
+
+### Hosted release validation and export
+
+For a hosted build, run **Terminal Engine CI** on the exact committed candidate.
 For `1.7.0`, the first stable native release, use:
 
 ```sh
