@@ -262,7 +262,8 @@ def validate_c_archive(path, record):
 
 
 def _validate_c_archive(path, record):
-    from native_package import GLIBC_LIMIT, ROOT, numeric
+    from native_package import GLIBC_LIMIT, numeric
+    from package_files import ROOT
     if path.is_symlink() or not path.is_file() or path.name != c_archive_name(record):
         raise ValueError("C archive has a different package identity")
     target = record["target"]

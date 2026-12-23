@@ -29,7 +29,7 @@ import zipfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from browser_package import ROOT, checksums
+from package_files import ROOT, checksums
 
 SDK = ROOT / "crates/c"
 BINDINGS = ROOT / "crates/bindings"
