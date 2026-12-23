@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Install a release attachment without a Rust or Zig toolchain.
 set -euo pipefail
-if [[ $# != 3 || ! $1 =~ ^[a-f0-9]{40}$ ]]; then
-    echo 'Usage: bash scripts/install-native-sdk.sh TRUSTED_COMMIT ARCHIVE.tar.gz NEW_DIRECTORY' >&2
+if [[ $# != 4 || ! $1 =~ ^[a-f0-9]{40}$ ]]; then
+    echo 'Usage: bash scripts/install-native-sdk.sh TRUSTED_COMMIT ARCHIVE.tar.gz ATTESTATION.jsonl NEW_DIRECTORY' >&2
     exit 2
 fi
-commit=$1 archive=$2 destination=$3
+commit=$1 archive=$2 bundle=$3 destination=$4
 repo=reyamira/terminal-engine
 [[ $(uname -sm) == 'Linux x86_64' ]] || { echo 'Requires Linux x86-64 with glibc' >&2; exit 1; }
 host=$(getconf GNU_LIBC_VERSION)
@@ -14,7 +14,8 @@ host=$(getconf GNU_LIBC_VERSION)
 stage=$(mktemp -d -- "${destination}.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 cp -- "$archive" "$stage/sdk.tar.gz"
-gh attestation verify "$stage/sdk.tar.gz" --repo "$repo" --source-digest "$commit" \
+cp -- "$bundle" "$stage/attestation.jsonl"
+gh attestation verify "$stage/sdk.tar.gz" --bundle "$stage/attestation.jsonl" --repo "$repo" --source-digest "$commit" \
     --source-ref refs/heads/main --signer-workflow "$repo/.github/workflows/ci.yml" --deny-self-hosted-runners
 mkdir "$stage/sdk"
 tar -xzf "$stage/sdk.tar.gz" --strip-components=1 --no-same-owner --no-same-permissions -C "$stage/sdk"

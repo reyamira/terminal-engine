@@ -4,6 +4,7 @@ usage() {
     cat <<'HELP'
 Usage: bash crates/bindings/csharp/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX
 Pack and install the C# SDK, then run one consumer against both native libraries.
+Keep the exact tested NuGet package in EMPTY_OUTPUT_DIR/packages.
 All arguments are absolute existing directories.
 The output directory must be empty and outside the checkout.
 Requires the .NET 10 SDK, REMOTE_FIXTURE and DEVICE_BIN. PYTHON defaults to python3.
@@ -48,6 +49,9 @@ trap 'exit 143' TERM
 package=$(bash "$here/package.sh" "$sdk" "$build/feed")
 version=${package##*/TerminalEngine.}
 version=${version%.nupkg}
+mkdir -p "$out/packages"
+cp "$package" "$out/packages/"
+package=$out/packages/${package##*/}
 
 # The consumer can restore only from the new package. It has no path to the SDK sources.
 cat > "$build/consumer/nuget.config" <<XML
@@ -55,7 +59,7 @@ cat > "$build/consumer/nuget.config" <<XML
 <configuration>
   <packageSources>
     <clear />
-    <add key="terminal-engine" value="$build/feed" />
+    <add key="terminal-engine" value="$out/packages" />
   </packageSources>
 </configuration>
 XML
@@ -63,6 +67,10 @@ cp "$here"/proof/* "$build/consumer/"
 # Debug symbols would record the build directory.
 dotnet publish "$build/consumer/Proof.csproj" --configuration Release --output "$client" \
     -p:TerminalEngineVersion="$version" -p:RestoreConfigFile="$build/consumer/nuget.config" -p:DebugType=none
+# NuGet must restore the retained distributable, not another package with the same version.
+restored=("$NUGET_PACKAGES/terminalengine"/*/*.nupkg)
+[[ ${#restored[@]} == 1 ]] || { echo 'Expected exactly one restored TerminalEngine package.' >&2; exit 1; }
+cmp "$package" "${restored[0]}"
 stop_compiler
 # The package installs its own library. Later runs replace it through this link.
 installed=$client/runtimes/linux-x64/native/libterminal_engine_interop.so

@@ -62,7 +62,7 @@ Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
 All eight workspace packages target `1.6.0`, with exact local dependency versions.
 Seven packages support registry publication. `terminal-engine-bindings` is not a registry crate.
-See the [native C SDK preview](client-interfaces.md#native-c-sdk) to package the shared library or generate Python, Swift and Kotlin clients from it.
+See the [native SDK guide](client-interfaces.md#native-c-sdk) for all seven language clients.
 
 ## Linux binary baseline
 
@@ -125,6 +125,123 @@ This selects the static VT library with `kitty-graphics` and `osc-context`. It d
 If the package is unavailable, omit the exports to build from pinned sources with Zig.
 Do not bypass a failed signature or integrity check.
 
+## Seven native SDK packages
+
+The native release export contains the exact tested C archive, Python wheel, Swift tarball,
+Kotlin JAR, TypeScript npm tarball, Go module tarball and C# NuGet package.
+It also includes their checksum sidecars, `runtime.json`, `release-manifest.json` and the attestation bundle.
+These packages target Linux x86_64 with glibc only. They do not establish support for other targets.
+Consult the signed `runtime.json` and each package's build record for host requirements.
+The glibc symbol floor does not certify every newer Linux system.
+
+Set `version` to the release version and `commit` to the full source commit from a trusted release record.
+Do not obtain that commit from the downloaded files. Download the release bundle and metadata:
+
+```sh
+mkdir native-downloads
+gh release download "v$version" --repo reyamira/terminal-engine --dir native-downloads \
+  --pattern 'attestation.jsonl' --pattern 'runtime.json' --pattern 'release-manifest.json'
+```
+
+Download the packages you need from the same release, including their `.sha256` sidecars.
+Before using any package, verify its GitHub attestation against that commit and the trusted `ci.yml` workflow:
+
+```sh
+gh attestation verify "$artifact" --bundle native-downloads/attestation.jsonl \
+  --repo reyamira/terminal-engine --source-digest "$commit" --source-ref refs/heads/main \
+  --signer-workflow reyamira/terminal-engine/.github/workflows/ci.yml --deny-self-hosted-runners
+```
+
+Set `artifact` to each downloaded package in turn. Verify `runtime.json` and `release-manifest.json` the same way.
+From `native-downloads`, run `sha256sum -c "$name.sha256"` for each downloaded package name.
+A checksum alone does not authenticate a package.
+Do not install or extract a package if verification fails.
+The [client guide](client-interfaces.md#native-c-sdk) describes the language interfaces.
+These native packages are distributed as release files, not published to language registries.
+
+### Swift
+
+Download `terminal-engine-swift-VERSION-x86_64-unknown-linux-gnu.tar.gz` and verify it before extraction.
+The local validation package is named `swift-package.tar.gz`; the export preserves the versioned release name.
+Set `archive` to the downloaded tarball and `destination` to the directory for the extracted package.
+Extract it into a directory that your Swift package can reference:
+
+```sh
+mkdir -p "$destination"
+tar -xzf "$archive" -C "$destination"
+```
+
+In the consumer's `Package.swift`, add `.package(path: "<destination>/swift-package")` to the dependencies.
+Add `.product(name: "TerminalEngine", package: "swift-package")` to the target dependencies.
+Replace `<destination>` with the actual path. Build and stage the native library beside the executable:
+
+```sh
+swift build --configuration release
+bin=$(swift build --configuration release --show-bin-path)
+cp "$destination/swift-package/lib/libterminal_engine_interop.so.1" "$bin/"
+"$bin/<executable>"
+```
+
+SwiftPM supplies the built `libTerminalEngine.so`. Replace `<executable>` with your executable name.
+
+### Kotlin/JVM
+
+Download `terminal-engine-kotlin-VERSION-x86_64-unknown-linux-gnu.jar` and verify it.
+The local validation package is `terminal-engine.jar`; the export preserves the versioned release name.
+Set `TE_JAR` to its absolute path and `JNA_JAR` to the absolute path of JNA 5.18.1.
+For an application in `app.kt`, compile and run:
+
+```sh
+kotlinc -jvm-target 1.8 -classpath "$TE_JAR:$JNA_JAR" -include-runtime app.kt -d app.jar
+java -cp "app.jar:$TE_JAR:$JNA_JAR" AppKt
+```
+
+Import `uniffi.terminal_engine_bindings.*`. The JAR embeds the native library.
+JNA and the Kotlin standard library are separate requirements; `-include-runtime` supplies the latter here.
+
+### JavaScript and TypeScript
+
+Download and verify `terminal-engine-native-VERSION.tgz`. Set `archive` to its absolute path.
+From the application directory, install the package without network access or install scripts:
+
+```sh
+npm install --offline --ignore-scripts "$archive"
+```
+
+Import `@terminal-engine/native`. Node.js 20 or newer and the system C++ runtime are required.
+The package embeds its native library and loads it without environment overrides.
+
+### Go
+
+Download and verify `terminal-engine-go-VERSION-x86_64-unknown-linux-gnu.tar.gz`.
+From an independent consumer directory, set `archive` to its absolute path:
+
+```sh
+mkdir -p sdk
+tar -xzf "$archive" -C sdk
+go mod init example.com/consumer
+go mod edit -require=github.com/reyamira/terminal-engine/sdk/go@v0.0.0
+go mod edit -replace=github.com/reyamira/terminal-engine/sdk/go="$PWD/sdk/terminal-engine-go"
+CGO_ENABLED=1 go build -o app .
+LD_LIBRARY_PATH="$PWD/sdk/terminal-engine-go/lib" ./app
+```
+
+Use an existing module instead of `go mod init` if the application already has one.
+Import `github.com/reyamira/terminal-engine/sdk/go`. Go 1.23 or newer and a C compiler are required.
+
+### C# on .NET 10
+
+Download and verify `TerminalEngine.VERSION.nupkg`. Put it in an absolute local feed directory.
+Set `PACKAGES_DIR` to that directory and `SDK_VERSION` to the package version:
+
+```sh
+dotnet new console --framework net10.0 --output consumer
+dotnet add consumer/consumer.csproj package TerminalEngine --version "$SDK_VERSION" --source "$PACKAGES_DIR"
+dotnet run --project consumer/consumer.csproj --no-restore
+```
+
+The package includes its native library. It does not need a separate C SDK or native search-path setting.
+
 ## Precompiled full Linux C SDK
 
 Use a release that includes the native SDK archive. Installation needs no source checkout, Rust, Cargo, Zig or Python.
@@ -136,18 +253,17 @@ Read the signed `runtime.json` for the tested host and other shared-library requ
 
 Install GitHub CLI, `curl`, `jq` and GNU tools. Authenticate GitHub CLI for attestation verification.
 Set `version` to the release version and `commit` to its trusted full source commit.
-Use a new download directory and installation directory:
+Use the existing download directory and a new installation directory:
 
 ```sh
-mkdir native-downloads
 gh release download "v$version" --repo reyamira/terminal-engine \
   --pattern 'terminal-engine-c-*-directory.tar.gz*' --dir native-downloads
 curl --fail --location --proto '=https' --tlsv1.2 \
   "https://raw.githubusercontent.com/reyamira/terminal-engine/$commit/scripts/install-native-sdk.sh" \
   --output native-downloads/install-native-sdk.sh
-archive=$(printf '%s\n' native-downloads/*.tar.gz)
+archive=$(printf '%s\n' native-downloads/terminal-engine-c-*-directory.tar.gz)
 sdk="$PWD/terminal-engine-sdk"
-bash native-downloads/install-native-sdk.sh "$commit" "$archive" "$sdk"
+bash native-downloads/install-native-sdk.sh "$commit" "$archive" native-downloads/attestation.jsonl "$sdk"
 "$sdk/bin/c-proof"
 ```
 
@@ -220,11 +336,11 @@ Download the matching full-directory wheel from the same release. Verify its att
 
 ```sh
 gh release download "v$version" --repo reyamira/terminal-engine \
-  --pattern 'terminal_engine_bindings-*+directory-py3-none-linux_x86_64.whl' --dir native-downloads
+  --pattern 'terminal_engine_bindings-*+directory-py3-none-linux_x86_64.whl*' --dir native-downloads
 wheel=$(printf '%s\n' native-downloads/*+directory-py3-none-linux_x86_64.whl)
-gh attestation verify "$wheel" --repo reyamira/terminal-engine --source-digest "$commit" \
-  --source-ref refs/heads/main --signer-workflow reyamira/terminal-engine/.github/workflows/ci.yml \
-  --deny-self-hosted-runners
+gh attestation verify "$wheel" --bundle native-downloads/attestation.jsonl \
+  --repo reyamira/terminal-engine --source-digest "$commit" --source-ref refs/heads/main \
+  --signer-workflow reyamira/terminal-engine/.github/workflows/ci.yml --deny-self-hosted-runners
 python3 -m venv terminal-engine-python
 terminal-engine-python/bin/python -m pip install --no-index "$wheel"
 terminal-engine-python/bin/python -m terminal_engine_bindings.example features
@@ -358,19 +474,21 @@ Compilation alone does not verify hardware.
 Use the browser artifact from the successful release run instead of rebuilding it.
 Check its `SHA256SUMS`, the source commit in `BUILD.json` and the target platform before distribution.
 Keep the native SDK validation baselines separate from public packages.
+Install Python 3.11 or newer and the Python `packaging` package for the export driver.
 For a successful `release` run on `main`, fetch its exact tested native packages from the matching source checkout:
 
 ```sh
 python3 scripts/release.py native-artifacts "$run_id" --output target/native-release
 ```
 
-The driver requires a successful exact-source release run and verifies signed manifest, payload digests and attestations.
-It checks that the full-directory wheel and C archive contain the same library and source record.
-It does not build, publish, dispatch CI or create a release.
+The driver requires a successful exact-source release run and verifies the signed manifest, payload digests and attestations.
+It exports the seven exact tested SDK artifacts, their sidecars, `runtime.json` and `release-manifest.json`.
+It preserves the source, target and build provenance and does not rebuild packages during export.
 The output includes the original attestation bundle as `attestation.jsonl`.
+The driver does not build, publish, dispatch CI or create a release.
 After approval, attach the unchanged exported files to the matching release.
 Keep a separate copy of the attestation bundle and private client baseline in the release records.
-Do not publish the client baseline. Preserve its archive and trusted digest in private offline storage.
+Never publish the client baseline or compiled test clients. Preserve the baseline archive and trusted digest in private offline storage.
 
 Before release, review package names, licenses and native source notices.
 Install `tomlkit` for `prepare`. Use a major version bump for incompatible changes.

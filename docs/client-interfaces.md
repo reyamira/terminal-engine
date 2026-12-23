@@ -405,7 +405,7 @@ Keep the generated `lib` directory with the package.
 For Kotlin/JVM, set `JNA_JAR` and run `bash crates/bindings/package-native.sh kotlin --remote`.
 Include the generated jar, JNA and Kotlin standard library on the classpath.
 Kotlin keeps the `uniffi.terminal_engine_bindings` package name for source compatibility.
-These packages target the build host, not iOS or Android.
+These local builds target the build host, not iOS or Android. For verified release packages, see [native distribution](distribution.md#seven-native-sdk-packages).
 
 ## Native Node.js
 
@@ -425,14 +425,14 @@ The checks compare UTF-8 input, accepted byte ranges, delivery, resize, errors a
 
 ## Native C SDK
 
-The SDK targets Linux x86-64 with glibc 2.39 or newer.
+The seven prebuilt SDKs target Linux x86-64 with glibc. Read the signed `runtime.json` and package build records for host requirements.
 The first final SDK distributed after 1.6.0 starts the [forward C ABI contract](compatibility.md#forward-native-c-abi-contract).
 Version 1.6.0 and prereleases remain preview. No earlier binary guarantee is implied.
 The stable distribution uses `libterminal_engine_interop.so.1` and includes local, remote, device and directory clients.
 The [C header](../crates/c/terminal-engine-interop.h) preserves direct ABI 1.1 functions and layouts for local PTYs.
 Python, Swift, Kotlin, JavaScript/TypeScript, Go and C# use the `te_sdk_*` extension in the same library.
 Generated language APIs remain preview. Their unchanged clients can use compatible stable family 1 libraries.
-The engine package version and C ABI version are independent.
+The engine package version and C ABI version are independent. See [native distribution](distribution.md#seven-native-sdk-packages) for verification and installation.
 
 ### Check all seven SDKs
 
@@ -453,7 +453,8 @@ TE_SDK_SAVE_BASELINE=/path/to/clients.tar.gz bash scripts/check-native-sdks.sh
 ```
 
 Keep the archive and its `.sha256` file together in durable release storage outside expiring CI artifacts.
-The archive preserves all seven clients, the SDK, C header checks, upgrade evidence and the exact tested Python wheel.
+The private archive preserves all seven clients, the SDK, C header checks, upgrade evidence and the exact tested packages.
+Never attach this baseline or its compiled test clients to a public release.
 For replay, keep the matching Swift runtime and JNA jar installed. Set `JNA_JAR` to its absolute path.
 New baselines record Swift shared-library names and embedded loader paths in `baseline.json` under `runtime_requirements.swift`.
 Keep the matching Swift runtime available at those paths. The baseline does not redistribute that runtime.
@@ -505,7 +506,7 @@ If JavaScript falls behind, `EventListener.on_overflow` reports the missing sequ
 Without that handler, Node emits `TERMINAL_ENGINE_EVENT_OVERFLOW`. Exit and drain notifications remain available.
 In Go, `Close` prevents new work without waiting for active calls. You can still cancel or shut down an active operation.
 In Swift, call `try validateNativeSDK()` before nonthrowing operations to handle a mismatched library.
-Use a trusted full SDK on x86-64 Linux with glibc. Run these commands from the checkout:
+For a source build, use a trusted full SDK on x86-64 Linux with glibc. Run these commands from the checkout:
 
 ```sh
 archive=$(bash crates/c/package.sh --directory)

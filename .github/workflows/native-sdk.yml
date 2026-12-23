@@ -15,7 +15,7 @@ on:
         type: string
         default: ''
       release_artifact:
-        description: 'Expose the tested Linux SDK only for the trusted main release dispatch.'
+        description: 'Expose the seven exact tested Linux SDK packages only for the trusted main release dispatch.'
         type: boolean
         default: false
       sdk_profile:
@@ -283,7 +283,7 @@ jobs:
           te_native_timed 'decoder Rust properties' cargo test --manifest-path crates/c/Cargo.toml --lib --release --locked --offline --features directory "${TE_NATIVE_CARGO_FLAGS[@]}" sdk::properties
           te_native_timed 'decoder C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
           te_native_timed 'decoder instrumented C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
-      - name: Preserve the exact tested C SDK and Python wheel for release signing
+      - name: Preserve the seven exact tested SDK packages for release signing
         id: release-package
         if: >-
           inputs.release_artifact && github.event_name == 'workflow_dispatch' &&
@@ -301,7 +301,7 @@ jobs:
           cp target/native-sdk-ci/runtime.json target/native-sdk-ci/release/
           python3 -B scripts/release.py seal-native target/native-sdk-ci/release
           echo "package_name=$(basename "$archive")" >> "$GITHUB_OUTPUT"
-      - name: Upload tested packages separately from private client baselines
+      - name: Upload public packages separately from the private upgrade baseline
         id: release-upload
         if: steps.release-package.outputs.package_name != ''
         uses: actions/upload-artifact@v4

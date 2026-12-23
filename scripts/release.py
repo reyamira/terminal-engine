@@ -496,18 +496,21 @@ def native_baselines(output):
 
 
 def native_payload(directory, version, commit):
-    """Check the two full-feature packages without loading or rebuilding their library."""
-    from native_package import sdk_archive_name, sdk_is_stable
+    """Check all seven exact tested packages without loading or rebuilding native code."""
+    from native_package import GLIBC_LIMIT, sdk_archive_name, sdk_is_stable
+    from native_distributions import LANGUAGES as DISTRIBUTIONS, package_name, validate_package
     archive = directory / sdk_archive_name(version)
     wheels = list(directory.glob("terminal_engine_bindings-*-py3-none-linux_x86_64.whl"))
     if len(wheels) != 1:
         raise ReleaseError("Expected exactly one tested Linux Python wheel")
     wheel = wheels[0]
-    expected = {archive.name, archive.name + ".sha256", wheel.name, wheel.name + ".sha256", "runtime.json"}
+    distributions = {language: directory / package_name(language, version) for language in DISTRIBUTIONS}
+    expected = {"runtime.json", *(name for path in (archive, wheel, *distributions.values())
+                                for name in (path.name, path.name + ".sha256"))}
     actual = {path.name for path in directory.iterdir()} - {"release-manifest.json"}
     if actual != expected or any(not path.is_file() or path.is_symlink() for path in directory.iterdir()):
         raise ReleaseError("Native release payload contains missing or unexpected files")
-    for path in (archive, wheel):
+    for path in (archive, wheel, *distributions.values()):
         if (directory / (path.name + ".sha256")).read_text() != f"{digest_file(path)}  {path.name}\n":
             raise ReleaseError(f"Native release checksum mismatch: {path.name}")
     with tarfile.open(archive, "r:gz") as bundle:
@@ -515,10 +518,16 @@ def native_payload(directory, version, commit):
         record = json.load(bundle.extractfile(f"{prefix}/BUILD.json"))
         with bundle.extractfile(f"{prefix}/lib/libterminal_engine_interop.so.1") as library:
             library_digest = hashlib.file_digest(library, "sha256").hexdigest()
-    if (record["version"] != version or record["features"] != NATIVE_FEATURES
+    if (record["schema"] != 1 or record["name"] != "terminal-engine-c"
+            or record["version"] != version or record["features"] != NATIVE_FEATURES
             or record["target"]["os"] != "linux" or record["target"]["architecture"] != "x86_64"
+            or not record["target"]["minimum_glibc"]
+            or tuple(map(int, record["target"]["minimum_glibc"].split("."))) > tuple(map(int, GLIBC_LIMIT.split(".")))
             or record["target"]["library_sha256"] != library_digest
-            or record["source"]["commit"] != commit or record["source"]["dirty"] is not False):
+            or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or record["source"]["commit"] != commit or record["source"]["dirty"] is not False
+            or record["source"]["profile"] != "release"
+            or record["source"]["settings"].get("TE_SDK_COMPAT_BUILD", "0") != "0"):
         raise ReleaseError("C SDK does not match the full-feature release source and target")
     with zipfile.ZipFile(wheel) as bundle:
         info = json.loads(bundle.read("terminal_engine_bindings/_build.json"))
@@ -528,6 +537,15 @@ def native_payload(directory, version, commit):
             or info["variant"] != "directory" or info["source"] != record["source"]
             or info["target"] != record["target"] or wheel_library_digest != library_digest):
         raise ReleaseError("Tested wheel and tested C SDK do not contain the same full-feature library")
+    from packaging.utils import parse_wheel_filename
+    from packaging.version import Version
+    name, wheel_version, _build, tags = parse_wheel_filename(wheel.name)
+    if (name != "terminal-engine-bindings" or wheel_version != Version(version + "+directory")
+            or {str(tag) for tag in tags} != {"py3-none-linux_x86_64"}
+            or info["version"] != str(wheel_version)):
+        raise ReleaseError("Tested Python wheel has a different package identity or target")
+    for language, path in distributions.items():
+        validate_package(path, language, record)
     runtime = load(directory / "runtime.json")
     if (runtime["system"] != "Linux" or runtime["machine"] != "x86_64"
             or runtime["glibc_symbol_floor"] != record["target"]["minimum_glibc"]):
@@ -554,7 +572,7 @@ def seal_native(directory):
         },
     }
     save(directory / "release-manifest.json", record)
-    print(f"Sealed tested C SDK and Python wheel: {directory}")
+    print(f"Sealed all seven exact tested native SDK packages: {directory}")
 
 
 def native_artifacts(run_id, output):

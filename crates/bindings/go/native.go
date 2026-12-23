@@ -1,7 +1,8 @@
 package terminalengine
 
 /*
-#cgo LDFLAGS: -lterminal_engine_interop
+#cgo CFLAGS: -I${SRCDIR}/include
+#cgo LDFLAGS: -L${SRCDIR}/lib -lterminal_engine_interop
 #include <stdlib.h>
 #include "bridge.h"
 */
