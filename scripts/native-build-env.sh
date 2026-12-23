@@ -20,6 +20,7 @@ te_native_rustflags() {
     local root=$1 separator=$'\x1f' encoded remap quoted config='build.rustflags=['
     local caller_flags=() remaps=(
         "--remap-path-prefix=$root=/terminal-engine"
+        "--remap-path-prefix=$CARGO_TARGET_DIR=/target"
         "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
         "--remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
     )
