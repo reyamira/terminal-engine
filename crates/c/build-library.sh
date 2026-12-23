@@ -26,8 +26,16 @@ case $(uname -s) in
     Linux)
         kind=staticlib; suffix=.a
         # Routine CI can opt in; published artifacts keep the default linker.
-        if [[ ${TE_CI_LLD:-0} == 1 ]] && command -v ld.lld >/dev/null 2>&1; then
-            link_flags+=('-fuse-ld=lld')
+        if [[ ${TE_CI_LLD:-0} == 1 ]]; then
+            sysroot=$(rustc --print sysroot)
+            host=$(rustc -vV | sed -n 's/^host: //p')
+            dir=$sysroot/lib/rustlib/$host/bin/gcc-ld
+            if [[ ! -x $dir/ld.lld ]]; then
+                lld=$(command -v ld.lld) || { echo 'TE_CI_LLD=1 requires ld.lld.' >&2; exit 1; }
+                dir=$(dirname "$lld")
+            fi
+            echo "Native SDK linker: $dir/ld.lld" >&2
+            link_flags+=("-B$dir/" '-fuse-ld=lld')
         fi
         ;;
     Darwin)
