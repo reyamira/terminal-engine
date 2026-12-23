@@ -33,6 +33,8 @@ for tool in node npm bash dirname mktemp rm find sort xargs sha256sum install mv
 done
 archive=$(bash "$source_dir/package.sh" "$sdk" "$build/package")
 package=$build/package/package
+# Install and exercise both deliveries before sealing deletes the producer output.
+node "$source_dir/check-package.mjs" "$build/package"
 printf '{"name":"terminal-engine-installed-consumer","private":true}\n' > "$client/package.json"
 (
   export PATH=$runtime
@@ -52,7 +54,7 @@ compile_proof() {
 # shellcheck source=scripts/native-client-cache.sh
 source "$root/scripts/native-client-cache.sh"
 te_client_cached --label typescript/proof --base "$client" --output dist \
-  --input "$client/proof.ts" --input "$client/node_modules/@terminal-engine/native" \
+  --input "$client/proof.ts" --input "$client/node_modules/@terminal-engine/node" \
   --input "$package/node_modules" --input "$source_dir/check.sh" --tool 'node --version' \
   -- compile_proof
 rm "$client/proof.ts"
@@ -71,4 +73,4 @@ export PATH=$runtime
   bash "$out/client/replay.sh" --bundled
 )
 bash "$root/scripts/replay-native-client.sh" "$out/client" "$sdk" "$replacement"
-echo 'TypeScript native npm archive, isolated installed API parity, local, remote and device proofs, and unchanged-client replacement: passed'
+echo 'Node.js self-contained and platform npm archives, isolated installed API parity, local, remote and device proofs, and unchanged-client replacement: passed'

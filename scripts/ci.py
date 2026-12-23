@@ -6,108 +6,16 @@ from pathlib import Path
 import re
 import subprocess
 
-from ci_evidence import LOOKUP_ERRORS, SDK_JOB, WORKFLOW, api, git, pr_runs
+from ci_evidence import LOOKUP_ERRORS, WORKFLOW, api, git, pr_runs
+from products import BROWSER_SCOPES, CHECKS, CONTRACTS, PR_VT_STEP, REUSABLE, ROUTINE, owner
 
 
-CONTRACTS = {"core", "remote", "bindings", "operations"}
-ROUTINE = CONTRACTS | {"source", "gpu", "clients", "browser", "privacy", "release"}
-
-# The jobs whose success a later run of the same PR can reuse. Plan-job checks always run.
-CONTRACT_JOB = "contracts / Selected engine, remote, binding and operation contracts"
-CONTRACT_STEP = "Run the selected contracts: "
-REUSABLE_JOBS = {"source": "portable / Independent source consumer",
-                 "gpu": "gpu / vulkan / native compile and link", "clients": SDK_JOB}
-REUSABLE = CONTRACTS | REUSABLE_JOBS.keys()
-# Each of these steps runs only if its job used a cache that only the PR wrote.
 VT_JOB = "Build shared Linux Ghostty VT"
-PR_VT_STEP = "Note a VT build cached only by this PR"
-PR_SDK_STEP = "Restore PR SDK compiler cache"
-# The SDK job neither compiles, packages nor runs these paths.
-SDK_UNRELATED = (
-    "docs/", "website/", "README.md", ".gitignore", "tests/", "fuzz/", "examples/",
-    "crates/operations/src/", "crates/wasm/", "crates/node/",
-    "scripts/check-behavior.sh", "scripts/check-gpu-portability.sh", ".github/workflows/behavior.yml",
-    ".github/workflows/gpu-portability.yml", ".github/workflows/browser-artifacts.yml",
-)
-
-# Scripts with exactly known consumers. They never reach the directory rules below.
-# "release" means the plan job runs scripts/test-release-tools.py. No PR build executes
-# the release driver, its trust checks or the local producers.
-OWNERS = dict.fromkeys((
-    ".github/workflows/sign-local.yml",
-    "scripts/release.py", "scripts/local_release.py", "scripts/ci-local.py",
-    "scripts/local_handoff.py", "scripts/verify_local_release.py",
-    "scripts/local_browser.py", "scripts/local-browser.sh",
-    "scripts/local_native_inputs.py", "scripts/local_native_source.py", "scripts/local-native.sh",
-    "scripts/local-native-container.sh", "scripts/local-native.Dockerfile",
-    "scripts/check-release.sh", "scripts/check-api.py", "scripts/check-api-test.py",
-    "scripts/api_surface.py", "scripts/prepare-registry.sh", "scripts/check-path-reproducibility.py",
-    "scripts/package-tools.sh", "scripts/install-native-sdk.sh",
-    "scripts/test-release-tools.py",
-), {"release"}) | {
-    # The hosted source job and the local release run the same package and consumer check.
-    **dict.fromkeys(("scripts/check-source-consumer.sh", "scripts/package-source.sh",
-                     "scripts/source_inventory.py"), {"source"}),
-    # Release helpers that builds also execute.
-    "scripts/browser_package.py": {"browser", "clients", "release"},
-    "scripts/build_lock.py": {"clients", "release"},
-    "scripts/native-build-env.sh": CONTRACTS | {"browser", "clients", "release"},
-    "scripts/release_versions.py": {"browser", "clients", "release", "source"},
-    "scripts/native_distributions.py": {"clients", "release"},
-    "scripts/native_package.py": {"clients", "privacy", "release"},
-    "scripts/artifact_privacy.py": {"privacy"},
-    "scripts/artifact_sensitive.py": {"privacy"},
-    "scripts/test-artifact-privacy.py": {"privacy"},
-    "scripts/test-artifact-sensitive.py": {"privacy"},
-}
 
 
 def affected(paths):
     """Use the union of both sides of every change, including moves and deletions."""
-    checks = set()
-    for path in paths:
-        if path.startswith(("docs/", "website/")) or path in (".gitignore", "README.md"):
-            continue
-        if path in OWNERS:
-            checks.update(OWNERS[path])
-            continue
-        if path.startswith(("crates/", "src/", "resources/", "scripts/", "examples/", "tests/", "fuzz/", "LICENSE")):
-            checks.add("source")
-        if path.startswith(("src/graphics/", "crates/vendor/glyphon/", "examples/gpu_portability/")) or path == "src/graphics.rs":
-            checks.add("gpu")
-        elif path.startswith(("src/", "resources/")):
-            checks.update(CONTRACTS)
-            if not path.startswith(("src/automation/", "src/document/", "src/transport/pty/", "resources/")):
-                checks.add("gpu")
-        elif path.startswith("tests/"):
-            checks.add("core")
-        elif path.startswith("crates/operations/"):
-            checks.add("operations")
-        elif path.startswith("crates/remote/"):
-            checks.update(("remote", "bindings"))
-        elif path.startswith(("crates/c/", "crates/bindings/")):
-            checks.add("clients")
-            if path.startswith("crates/bindings/src/") or path == "crates/bindings/Cargo.toml":
-                checks.add("bindings")
-        elif path.startswith(("crates/wasm/", "scripts/package-browser")):
-            checks.add("browser")
-        elif path.startswith(("scripts/native", "scripts/check-native-", "scripts/report-native-",
-                              "scripts/replay-native-", "scripts/sdk-", "LICENSE")):
-            checks.add("clients")
-        elif path in ("scripts/check-gpu-portability.sh", ".github/workflows/gpu-portability.yml"):
-            checks.update(("source", "gpu"))
-        elif path in (".github/workflows/behavior.yml", "scripts/check-behavior.sh"):
-            checks.update(CONTRACTS)
-        elif path == ".github/workflows/native-sdk.yml":
-            checks.add("clients")
-        elif path == ".github/workflows/browser-artifacts.yml":
-            checks.add("browser")
-        elif not path.startswith(("examples/", "fuzz/", "crates/node/", "scripts/")) or path in (
-            "scripts/ci.py", "scripts/ci_evidence.py", "scripts/test-ci.py", "scripts/ci-vt.py", "scripts/install-vt.sh"
-        ):
-            # Shared manifests, VT, build configuration and unknown inputs: don't guess.
-            return ROUTINE
-    return checks
+    return set().union(*(owner(path).checks for path in paths))
 
 
 def outdated(paths):
@@ -116,21 +24,12 @@ def outdated(paths):
     Selection skips some checks although their job compiles the changed path, such as the SDKs for src/.
     Reuse is stricter, so an old result never stands in for a job that would compile newer sources.
     """
-    checks = set(affected(paths))
-    for path in paths:
-        if path.startswith(("src/", "resources/", "crates/vendor/")):
-            return REUSABLE
-        if path.startswith("crates/remote/"):
-            checks.add("operations")
-        # An unknown path outdates the SDK result.
-        if not path.startswith(SDK_UNRELATED) and not OWNERS.get(path, {"clients"}) <= {"release", "source"}:
-            checks.add("clients")
-    return checks
+    return affected(paths).union(*(owner(path).outdates for path in paths))
 
 
 def vt_consumers(checks):
     # Every selected contract group runs in one job.
-    return bool(checks & CONTRACTS) + ("clients" in checks) + ("gpu" in checks)
+    return len({CHECKS[name].job for name in checks & ROUTINE if CHECKS[name].uses_vt})
 
 
 def vt_mode(checks):
@@ -170,27 +69,28 @@ def verified_merge(repo, before, parents, tree):
 
 def executed(run):
     """Map each reusable check to its conclusion in this run. A skipped job proves nothing."""
-    results = {check: run.jobs[name]["conclusion"] for check, name in REUSABLE_JOBS.items() if name in run.jobs}
-    contracts = run.jobs.get(CONTRACT_JOB)
-    if contracts:
-        # One job runs only the groups that its plan selected. Its step records them.
-        for step in contracts["steps"]:
-            if step["name"].startswith(CONTRACT_STEP):
-                groups = step["name"].removeprefix(CONTRACT_STEP).split(",")
-                results.update(dict.fromkeys(CONTRACTS.intersection(groups), contracts["conclusion"]))
-    return {check: result for check, result in results.items() if result not in ("skipped", "cancelled")}
+    results = {}
+    for name, check in CHECKS.items():
+        job = run.jobs.get(check.job)
+        if not job or job["conclusion"] in ("skipped", "cancelled"):
+            continue
+        # A job with scopes runs only the checks that its plan selected. Its step records them.
+        if check.scopes and not any(step["name"].startswith(check.scopes)
+                                    and name in step["name"].removeprefix(check.scopes).split(",")
+                                    for step in job["steps"]):
+            continue
+        results[name] = job["conclusion"]
+    return results
 
 
 def used_main_inputs(run, check):
     """Whether the job shows that it used no cache that only the PR wrote. A missing step shows nothing."""
-    if check == "source":
-        return True  # This job restores only caches that main saved.
-    markers = {PR_VT_STEP, PR_SDK_STEP} if check == "clients" else {PR_VT_STEP}
-    jobs = [(run.jobs[REUSABLE_JOBS.get(check, CONTRACT_JOB)], markers)]
+    declared = CHECKS[check]
+    jobs = [(run.jobs[declared.job], declared.pr_caches)]
     producer = run.jobs.get(VT_JOB)
-    if producer and producer["conclusion"] != "skipped":
-        jobs.append((producer, {PR_VT_STEP}))
-    return all(required <= {step["name"] for step in job["steps"] if step["conclusion"] == "skipped"}
+    if declared.uses_vt and producer and producer["conclusion"] != "skipped":
+        jobs.append((producer, (PR_VT_STEP,)))
+    return all(set(required) <= {step["name"] for step in job["steps"] if step["conclusion"] == "skipped"}
                for job, required in jobs)
 
 
@@ -201,7 +101,7 @@ def reusable(checks, repo, number, branch, current_run=None, merged=False):
     The rest of that run can have failed. A change to CI itself selects every check, so it reuses nothing.
     A merge also refuses results that depend on a cache only the PR wrote.
     """
-    pending = checks & REUSABLE
+    pending = set(checks & REUSABLE)
     proven = {}
     try:
         for run in pr_runs(repo, number, branch) if pending else ():
@@ -216,7 +116,8 @@ def reusable(checks, repo, number, branch, current_run=None, merged=False):
                 if results[check] != "success" or merged and not used_main_inputs(run, check):
                     continue
                 # Independent consumers use the client baseline, so it must remain available.
-                if check == "clients" and not run.artifact(f"native-sdk-baseline-linux-x86_64-glibc-{run.commit}"):
+                artifact = CHECKS[check].artifact
+                if artifact and not run.artifact(artifact + run.commit):
                     continue
                 proven[check] = run
             if not pending:
@@ -285,8 +186,9 @@ def main():
         checks = checks - proven.keys()
     with open(env["GITHUB_OUTPUT"], "a") as output:
         print("groups=" + ",".join(sorted(checks & CONTRACTS)), file=output)
+        print("browser_scope=" + ",".join(sorted(checks & BROWSER_SCOPES)), file=output)
         print(f"vt={vt_mode(checks)}", file=output)
-        for name in sorted(ROUTINE - CONTRACTS | {"platforms"}):
+        for name in sorted(ROUTINE - CONTRACTS - BROWSER_SCOPES | {"platforms"}):
             print(f"{name}={str(name in checks).lower()}", file=output)
     with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
         print(reason, file=summary)

@@ -14,26 +14,16 @@ import tarfile
 import zipfile
 
 sys.dont_write_bytecode = True
+from hosted_release import (CI_WORKFLOW, PLATFORM_JOBS, REPOSITORY, listed, require, require_source,
+                            require_success, successful_job)
 from release import LOCAL_STAGES, ReleaseError
 
-REPOSITORY = "reyamira/terminal-engine"
 WORKFLOW = f"{REPOSITORY}/.github/workflows/sign-local.yml"
 PREDICATE_TYPE = "https://terminal-engine.dev/attestations/local-release/v1"
 MAX_FILE = 512 * 1024 * 1024
 MAX_TOTAL = 4 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
-CI_WORKFLOW = ".github/workflows/ci.yml"
 PLATFORM_MODES = ("platform", "full", "release")
-NATIVE_PLATFORM = "platforms / Native C and installed Python / "
-# Exact Actions job names. Each entry needs one successful job; the Apple provider is a dispatch choice.
-PLATFORM_JOBS = (
-    ("Select checks and validate inputs",),
-    (NATIVE_PLATFORM + "ubuntu-24.04-arm",),
-    (NATIVE_PLATFORM + "macos-15-intel",),
-    (NATIVE_PLATFORM + "blacksmith-6vcpu-macos-15", NATIVE_PLATFORM + "macos-15"),
-    (NATIVE_PLATFORM + "Alpine x86_64 musl",),
-    ("portable / metal / native compile and link",),
-)
 
 
 def sha256(path):
@@ -64,11 +54,6 @@ def verification_record(predicate):
         record["checks"].append(f"hosted platform jobs: run {hosted['run_id']}, attempt {hosted['run_attempt']}")
         record["local_linux_checks"] = evidence["local_linux"]
     return record
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def safe_name(name):
@@ -139,31 +124,13 @@ def platform_evidence(run, pages, commit):
 
     A run can succeed with skipped jobs, so its conclusion alone proves no coverage.
     """
-    require(re.fullmatch(r"[0-9a-f]{40}", commit), "Expected exact source commit")
-    mode, _, tested = run["display_title"].partition(" / ")
-    require(run["path"] == CI_WORKFLOW and run["event"] == "workflow_dispatch"
-            and run["head_branch"] == "main" and run["head_sha"] == commit and tested == commit
-            and run["repository"]["full_name"] == REPOSITORY
-            and (run["head_repository"] or {}).get("full_name") == REPOSITORY and mode in PLATFORM_MODES,
-            "Hosted platform evidence must be a ci.yml dispatch on main at this exact commit")
-    require(run["status"] == "completed" and run["conclusion"] == "success",
-            "The hosted platform run did not complete successfully")
-    jobs = [job for page in pages for job in page["jobs"]]
-    require(jobs and len(jobs) == pages[0]["total_count"], "Incomplete hosted platform job list")
+    mode = require_source(run, commit, PLATFORM_MODES)
+    require_success(run)
+    jobs = listed(pages, "jobs")
     selected = {}
     for choices in PLATFORM_JOBS:
-        label = " or ".join(choices)
-        attempts = [job for job in jobs if job["name"] in choices]
-        require(attempts, f"Missing hosted platform job: {label}")
-        # A rerun can repeat only failed jobs. Judge the latest attempt of each job.
-        latest = max(job["run_attempt"] for job in attempts)
-        current = [job for job in attempts if job["run_attempt"] == latest]
-        require(len(current) == 1, f"Ambiguous hosted platform job: {label}")
-        job = current[0]
-        require(job["run_id"] == run["id"] and job["head_sha"] == commit and latest <= run["run_attempt"],
-                f"Hosted platform job belongs to another run or commit: {label}")
-        require(job["status"] == "completed" and job["conclusion"] == "success",
-                f"Hosted platform job did not succeed: {label}")
+        # A rerun can repeat only failed jobs. This judges the latest attempt of each job.
+        job = successful_job(jobs, choices, run)
         selected[job["name"]] = job["id"]
     platform_coverage(selected)
     return {"repository": REPOSITORY, "workflow": CI_WORKFLOW, "commit": commit, "mode": mode,

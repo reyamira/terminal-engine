@@ -25,6 +25,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from artifact_privacy import Scanner
 from native_client_cache import neutralize
+from products import CLIENTS
 
 # Increase this when a saved replay.sh needs a different environment.
 FORMAT = 1
@@ -33,7 +34,6 @@ NAME = "terminal-engine-sdk-baseline"
 SLOT = Path("lib/libterminal_engine_interop.so.1")
 CLIENT_FILES = ("replay.sh", "schema.json")
 CHECKOUT = Path(__file__).resolve().parents[1]
-LANGUAGES = ("c", "csharp", "go", "kotlin", "python", "swift", "typescript")
 SWIFT_PROOFS = {f"bin/{name}" for name in ("LocalProof", "RemoteProof", "DeviceProof")}
 SWIFT_RUNTIME = re.compile(
     rb"(?:/usr/lib/swift/linux|/usr/lib/swift/usr/lib/swift/linux|/usr/share/swift/usr/lib/swift/linux"
@@ -210,7 +210,7 @@ def upgrade_policy(sdk, output, first=None, latest=None, required=False, bootstr
                 or record["features"] != policy["features"]
                 or record["target"]["os"] != "linux"
                 or record["target"]["architecture"] != "x86_64"
-                or info["languages"] != list(LANGUAGES)
+                or info["languages"] != list(CLIENTS)
                 or not (tree / "sdk/examples/abi-contract.c").is_file()
                 or not source or source["dirty"] is not False
                 or not re.fullmatch(r"[0-9a-f]{40}", source["commit"])
@@ -466,7 +466,7 @@ def main():
     command.add_argument("local_paths", nargs="*", type=Path)
     command = commands.add_parser("seal", help="make OUTPUT/build/client independent of its build")
     command.add_argument("output", type=Path)
-    command.add_argument("--language", choices=LANGUAGES, help="private replay client language")
+    command.add_argument("--language", choices=CLIENTS, help="private replay client language")
     command = commands.add_parser("save", help="write ARCHIVE from checked clients")
     command.add_argument("sdk", type=Path)
     command.add_argument("checks", type=Path, help="directory with LANGUAGE/client directories")

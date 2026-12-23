@@ -145,6 +145,73 @@ def glibc_requirement(path):
     return max(versions, key=numeric, default=None)
 
 
+def cross_target(library, triple):
+    """Inspect a foreign library without loading or executing target code."""
+    targets = {
+        f"{arch}-{suffix}": (system, arch, libc)
+        for arch in ("x86_64", "aarch64")
+        for suffix, system, libc in (
+            ("unknown-linux-gnu", "linux", "gnu"),
+            ("unknown-linux-musl", "linux", "musl"),
+            ("apple-darwin", "darwin", None))
+    }
+    if triple not in targets:
+        raise ValueError(f"Unsupported native SDK target: {triple}")
+    system, arch, libc = targets[triple]
+    target = {"os": system, "architecture": arch, "platform": triple,
+              "library_sha256": sha256(library)}
+    with library.open("rb") as stream:
+        header = stream.read(32)
+        if system == "linux":
+            if len(header) != 32 or header[:6] != b"\x7fELF\x02\x01":
+                raise ValueError("Expected a little-endian ELF64 shared library")
+            kind, cpu = struct.unpack_from("<HH", header, 16)
+            if kind != 3 or cpu != {"x86_64": 62, "aarch64": 183}[arch]:
+                raise ValueError(f"Native library does not match {triple}")
+            dynamic = output("readelf", "-dW", library.resolve())
+            needed = re.findall(r"\(NEEDED\).*\[([^\]]+)\]", dynamic)
+            required = glibc_requirement(library)
+            if (libc == "gnu" and (not required or "libc.so.6" not in needed)
+                    or libc == "musl" and (required or not any("musl" in name for name in needed))):
+                raise ValueError(f"Native library libc does not match {triple}")
+            if re.search(r"\((?:RPATH|RUNPATH)\)", dynamic):
+                raise ValueError("Native library must not use a runtime search path")
+            symbols = output("readelf", "--dyn-syms", "--wide", library.resolve())
+            exports = {line.split()[-1].split("@")[0] for line in symbols.splitlines()
+                       if len(line.split()) >= 8 and line.split()[6] != "UND"}
+            required_exports = set(re.findall(r"^\s+(te_\w+);", (SDK / "exports.map").read_text(), re.M))
+            if not required_exports.issubset(exports):
+                raise ValueError(f"Native library is missing C exports: {sorted(required_exports - exports)}")
+            target["minimum_glibc"] = required
+        else:
+            if len(header) != 32 or header[:4] != b"\xcf\xfa\xed\xfe":
+                raise ValueError("Expected a thin little-endian Mach-O 64-bit library")
+            cpu, _, kind, count = struct.unpack_from("<IIII", header, 4)
+            if kind != 6 or cpu != {"x86_64": 0x01000007, "aarch64": 0x0100000C}[arch]:
+                raise ValueError(f"Native library does not match {triple}")
+            minimums = []
+            for _ in range(count):
+                command = stream.read(8)
+                if len(command) != 8:
+                    raise ValueError("Truncated Mach-O load command")
+                kind, size = struct.unpack("<II", command)
+                if size < 8 or size > library.stat().st_size - stream.tell() + 8:
+                    raise ValueError("Invalid Mach-O load command size")
+                data = stream.read(size - 8)
+                if kind == 0x32 and len(data) >= 16:
+                    platform_id, minimum = struct.unpack_from("<II", data)
+                    if platform_id != 1:
+                        raise ValueError("Expected a macOS deployment target")
+                    minimums.append(minimum)
+                elif kind == 0x24 and len(data) >= 8:
+                    minimums.append(struct.unpack_from("<I", data)[0])
+            if not minimums:
+                raise ValueError("Native library does not declare a macOS deployment target")
+            minimum = max(minimums)
+            target["minimum_macos"] = f"{minimum >> 16}.{minimum >> 8 & 255}.{minimum & 255}"
+    return target
+
+
 def native_target(library):
     """Reject cross-target or unloadable libraries before assigning host package tags."""
     machine = platform.machine().lower()
@@ -309,8 +376,8 @@ def rust_notices():
                        if path.stem in text)]
 
 
-def collect_notices(destination, version, features):
-    host = rust_host()
+def collect_notices(destination, version, features, target=None):
+    host = target or rust_host()
     notices = destination / "notices"
     if notices.exists():
         shutil.rmtree(notices)
@@ -364,7 +431,7 @@ def collect_notices(destination, version, features):
         "System libraries are not included. This record is not legal advice.\n")
 
 
-def prepare(library, destination, origin=None, profile="release"):
+def prepare(library, destination, origin=None, profile="release", target=None, features=None):
     """Write project licenses, notices and BUILD.json. Return the build record.
 
     Without an origin, this checkout just built the library. An origin inside an
@@ -382,16 +449,29 @@ def prepare(library, destination, origin=None, profile="release"):
             shutil.rmtree(destination / "notices")
         shutil.copytree(sdk / "notices", destination / "notices")
         return record
-    identity = identify(library)
+    if target and target != rust_host():
+        if origin or features is None:
+            raise ValueError("Foreign library preparation requires explicit features and a new source build")
+        sys.path.insert(0, str(SDK))
+        from schema import select
+        identity = {"engine_version": version, "features": select(features)["features"]}
+        target_record = cross_target(library, target)
+    else:
+        identity = identify(library)
+        target_record = native_target(library)
+        if target and target_record["os"] == "darwin":
+            target_record["minimum_macos"] = cross_target(library, target)["minimum_macos"]
+        if features is not None and identity["features"] != features:
+            raise ValueError("Native library features differ from the requested features")
     if identity["engine_version"] != version:
         raise ValueError(f"Native library version {identity['engine_version']} "
                          f"does not match source version {version}")
     record = {"schema": 1, "name": "terminal-engine-c", "version": version,
-              "features": identity["features"], "target": native_target(library),
+              "features": identity["features"], "target": target_record,
               "source": None if origin else source_record(profile)}
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copyfile(ROOT / name, destination / name)
-    collect_notices(destination, version, identity["features"])
+    collect_notices(destination, version, identity["features"], target)
     (destination / "BUILD.json").write_text(json.dumps(record, indent=2) + "\n")
     return record
 
@@ -402,7 +482,10 @@ def sdk_record(prefix, library=None):
     if not path.is_file():
         raise ValueError(f"{prefix} has no BUILD.json; build it with crates/c/package.sh")
     record = json.loads(path.read_text())
-    if sha256(library or prefix / "lib/libterminal_engine_interop.so.1") != record["target"]["library_sha256"]:
+    if library is None:
+        name = "libterminal_engine_interop.dylib" if record["target"]["os"] == "darwin" else "libterminal_engine_interop.so.1"
+        library = prefix / "lib" / name
+    if sha256(library) != record["target"]["library_sha256"]:
         raise ValueError(f"The native library does not match {path}")
     installed = re.search(r"^Version: (.+)$",
                           (prefix / "lib/pkgconfig/terminal-engine.pc").read_text(), re.M)[1]
@@ -449,6 +532,8 @@ def main():
     command.add_argument("library", type=Path)
     command.add_argument("destination", type=Path)
     add_origin(command)
+    command.add_argument("--target", help="newly built library's Rust target; foreign libraries are not executed")
+    command.add_argument("--features", help="comma-separated full feature list for a new target build")
     for name in ("version", "finish"):
         commands.add_parser(name).add_argument("prefix", type=Path)
     commands.add_parser("checksum").add_argument("files", nargs="+", type=Path)
@@ -456,7 +541,8 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "prepare":
-            prepare(args.library, args.destination, args.origin, args.profile)
+            features = args.features.split(",") if args.features is not None else None
+            prepare(args.library, args.destination, args.origin, args.profile, args.target, features)
         elif args.command == "version":
             print(sdk_record(args.prefix)["version"])
         elif args.command == "finish":

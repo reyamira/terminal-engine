@@ -15,11 +15,14 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import zipfile
 
 sys.dont_write_bytecode = True
-import ci
+import hosted_release as hosted
 import local_handoff as handoff
 import local_release
+from native_distributions import find_package
+import products
 import release
 import verify_local_release as verifier
 
@@ -133,6 +136,162 @@ class HostedEvidence(unittest.TestCase):
                 list(verifier.members([item], public=True))
 
 
+class HostedRecovery(unittest.TestCase):
+    """A partial rerun copies kept jobs into the new attempt; artifacts keep the attempt that uploaded them."""
+
+    def setUp(self):
+        quiet(self)
+        self.directory = temporary(self)
+        self.record = hosted_run(run_attempt=1, display_title=f"release / {COMMIT}")
+        self.jobs, self.artifacts = [], []
+        for choices in hosted.RELEASE_JOBS:
+            self.execute(choices[0], 1)
+        self.upload(hosted.PACKAGE, 1)
+        patched(self, release, "git", return_value=COMMIT.encode())
+        patched(self, release, "github_json", self.github)
+
+    def github(self, endpoint, *_options):
+        if "/jobs?" in endpoint:
+            return pages(self.jobs)
+        if "/artifacts?" in endpoint:
+            return [{"total_count": len(self.artifacts), "artifacts": self.artifacts}]
+        return self.record
+
+    def execute(self, name, attempt, conclusion="success"):
+        self.jobs.append(job(name, len(self.jobs) + 1, run_attempt=attempt, conclusion=conclusion,
+                             started_at=f"start {attempt}", completed_at=f"end {attempt}"))
+
+    def rerun(self, *names):
+        """Repeat these jobs in a new attempt and copy the others, as GitHub does."""
+        self.record["run_attempt"] += 1
+        attempt = self.record["run_attempt"]
+        for kept in [item for item in self.jobs if item["run_attempt"] == attempt - 1 and item["name"] not in names]:
+            self.jobs.append(kept | {"id": len(self.jobs) + 1, "run_attempt": attempt})
+        for name in names:
+            self.execute(name, attempt)
+
+    def upload(self, producer, attempt, content=b"", **changes):
+        artifact = {"id": 100 + len(self.artifacts), "name": f"{producer[1]}{attempt}", "expired": False,
+                    "digest": "sha256:" + hashlib.sha256(content).hexdigest(), "size_in_bytes": len(content) or 1,
+                    "workflow_run": {"id": 7, "head_sha": COMMIT}} | changes
+        self.artifacts.append(artifact)
+        return artifact
+
+    def select(self, producer):
+        return hosted.job_artifact(self.record, self.jobs, self.artifacts, producer)["name"]
+
+    def evidence(self, package=100):
+        output = self.directory / "output"
+        output.unlink(missing_ok=True)
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+            release.release_evidence(7, package)
+        return output.read_text()
+
+    def test_signing_retry_keeps_the_package_of_the_first_attempt(self):
+        self.execute(hosted.ATTESTATION[0], 1, conclusion="failure")
+        self.rerun(hosted.ATTESTATION[0])
+        self.upload(hosted.ATTESTATION, 2)
+        self.assertEqual(self.select(hosted.PACKAGE), hosted.PACKAGE[1] + "1")
+        self.assertEqual(self.select(hosted.ATTESTATION), hosted.ATTESTATION[1] + "2")
+        # A later attempt that repeats neither job copies both again.
+        self.rerun("archives")
+        self.assertEqual(self.select(hosted.ATTESTATION), hosted.ATTESTATION[1] + "2")
+
+    def test_repeated_build_never_selects_an_older_package(self):
+        self.rerun(hosted.PACKAGE[0])
+        with self.assertRaises(ValueError):
+            self.select(hosted.PACKAGE)
+        self.upload(hosted.PACKAGE, 2)
+        self.assertEqual(self.select(hosted.PACKAGE), hosted.PACKAGE[1] + "2")
+        self.rerun()
+        self.execute(hosted.PACKAGE[0], 4, conclusion="failure")
+        self.record["run_attempt"] = 4
+        with self.assertRaises(ValueError):
+            self.select(hosted.PACKAGE)
+
+    def test_rejects_untrusted_artifact_records(self):
+        for changes in (dict(expired=True), dict(digest=None), dict(size_in_bytes=0),
+                        dict(size_in_bytes=hosted.PACKAGE[2] + 1), dict(workflow_run={"id": 8, "head_sha": COMMIT}),
+                        dict(workflow_run={"id": 7, "head_sha": "d" * 40}), dict(name="another")):
+            self.artifacts = []
+            self.upload(hosted.PACKAGE, 1, **changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.select(hosted.PACKAGE)
+        self.artifacts = []
+        self.upload(hosted.PACKAGE, 1)
+        self.upload(hosted.PACKAGE, 1)
+        with self.assertRaises(ValueError):
+            self.select(hosted.PACKAGE)
+
+    def test_evidence_recovers_from_a_failed_platform_but_needs_every_job(self):
+        # The run that signs is still in progress.
+        self.record |= {"status": "in_progress", "conclusion": None}
+        self.assertEqual(self.evidence(), "package_id=100\n")
+        for item in self.jobs:
+            for conclusion in ("failure", "skipped", "cancelled"):
+                with self.subTest(item["name"], conclusion=conclusion), patch.dict(item, conclusion=conclusion), \
+                        self.assertRaises(ValueError):
+                    self.evidence()
+            self.assertFalse((self.directory / "output").exists())
+        self.jobs[1]["conclusion"] = "failure"
+        self.rerun(self.jobs[1]["name"])
+        self.assertEqual(self.evidence(), "package_id=100\n")
+        with self.assertRaises(release.ReleaseError):
+            self.evidence(package=101)
+
+    def test_export_requires_a_successful_release_run_before_any_download(self):
+        patched(self, release, "packages", return_value=("1.0.0", {}))
+        download = patched(self, hosted, "download")
+        for producer in (hosted.ATTESTATION, hosted.BROWSER):
+            self.execute(producer[0], 1)
+            self.upload(producer, 1)
+        for changes in (dict(conclusion="failure"), dict(status="in_progress"), dict(head_sha="d" * 40),
+                        dict(display_title=f"full / {COMMIT}")):
+            for export in (release.native_artifacts, release.browser_artifacts):
+                with self.subTest(changes=changes), patch.dict(self.record, changes), self.assertRaises(ValueError):
+                    export(7, self.directory / "out")
+        download.assert_not_called()
+
+    def archive(self, *members):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as bundle:
+            for name, mode in members:
+                item = zipfile.ZipInfo(name)
+                item.external_attr = mode << 16
+                bundle.writestr(item, b"data")
+        return stream.getvalue()
+
+    def test_download_checks_bytes_before_extraction(self):
+        served = b""
+        patched(self, hosted.subprocess, "run", lambda *_arguments, stdout, **_options: os.write(stdout.fileno(), served))
+        good = served = self.archive(("file", 0o100644))
+        destination = self.directory / "payload"
+        producer = ("job", "artifact-", 1024)
+        artifact = self.upload(producer, 1, good)
+        hosted.download(artifact, destination, producer)
+        self.assertEqual((destination / "file").read_bytes(), b"data")
+        cases = {"truncated": (good, good[:-1]), "changed": (good, good.replace(b"data", b"evil")),
+                 "parent": (self.archive(("../file", 0o100644)),) * 2,
+                 "nested": (self.archive(("a/file", 0o100644)),) * 2,
+                 "link": (self.archive(("link", 0o120777)),) * 2,
+                 "too many": (self.archive(*((str(number), 0) for number in range(hosted.MAX_FILES + 1))),) * 2}
+        for name, (recorded, served) in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                hosted.download(self.upload(producer, 1, recorded), self.directory / "bad", producer)
+            self.assertFalse((self.directory / "bad").exists())
+
+    def test_only_the_released_version_accepts_the_historical_package(self):
+        old = self.directory / "terminal-engine-native-1.7.0.tgz"
+        old.touch()
+        self.assertEqual(find_package(self.directory, "typescript", "1.7.0"), old)
+        (self.directory / "terminal-engine-native-1.8.0.tgz").touch()
+        with self.assertRaises(ValueError):
+            find_package(self.directory, "typescript", "1.8.0")
+        (self.directory / products.package_name("typescript", "1.7.0")).touch()
+        with self.assertRaises(ValueError):
+            find_package(self.directory, "typescript", "1.7.0")
+
+
 class Handoff(unittest.TestCase):
     def setUp(self):
         quiet(self)
@@ -192,6 +351,60 @@ class Handoff(unittest.TestCase):
         self.github([self.draft()], [asset])
         with self.assertRaises(release.ReleaseError):
             handoff.stage(self.directory, self.receipt, self.bundle)
+
+    def interrupted(self, state="starter", uploader="maintainer", recorded=True):
+        """Leave the asset of an interrupted upload in the draft. Return the live assets and the mutations."""
+        assets = [{"id": 4, "name": self.bundle.name, "state": "starter", "size": 0, "uploader": {"login": uploader}}]
+        mutations = []
+        uploaded = {"id": 5, "name": self.bundle.name, "state": "uploaded", "size": self.bundle.stat().st_size,
+                    "digest": "sha256:" + handoff.digest(self.bundle)}
+
+        def gh(*arguments, output=None):
+            if arguments[:2] == ("release", "upload"):
+                mutations.append("upload")
+                assets.append(uploaded)
+                return b""
+            path = arguments[1]
+            if "DELETE" in arguments:
+                mutations.append(path.rsplit("/", 1)[-1])
+                assets.clear()
+                return b""
+            if path == "user":
+                return b'{"login": "maintainer"}'
+            if path.endswith("releases/assets/4"):
+                # The upload can finish between listing the assets and this check.
+                if state == "uploaded":
+                    assets[:] = [uploaded | {"id": 4}]
+                return json.dumps(assets[0]).encode()
+            reply = [] if "matching-refs" in path else assets if "/assets" in path else [[self.draft()]]
+            return json.dumps(reply).encode()
+
+        patched(self, handoff, "gh", gh)
+        intent = self.directory / "handoff/upload.json"
+        intent.unlink(missing_ok=True)
+        if recorded:
+            release.save(intent, {"schema": 1, "commit": COMMIT, "release_id": 3, "asset_name": self.bundle.name,
+                                  "bundle_sha256": handoff.digest(self.bundle), "uploader": "maintainer"})
+        return mutations
+
+    def test_stage_replaces_only_its_own_interrupted_upload(self):
+        mutations = self.interrupted()
+        handoff.stage(self.directory, self.receipt, self.bundle)
+        self.assertEqual(mutations, ["4", "upload"])
+        self.assertEqual(release.load(self.directory / "handoff/stage.json")["asset_id"], 5)
+        (self.directory / "handoff/stage.json").unlink()
+        for foreign in (dict(uploader="someone"), dict(recorded=False)):
+            with self.subTest(foreign=foreign):
+                mutations = self.interrupted(**foreign)
+                with self.assertRaises(release.ReleaseError):
+                    handoff.stage(self.directory, self.receipt, self.bundle)
+                self.assertEqual(mutations, [])
+
+    def test_stage_keeps_an_upload_that_finished_late(self):
+        mutations = self.interrupted(state="uploaded")
+        handoff.stage(self.directory, self.receipt, self.bundle)
+        self.assertEqual(mutations, [])
+        self.assertEqual(release.load(self.directory / "handoff/stage.json")["asset_id"], 4)
 
     def test_cleanup_requires_a_verified_fetch(self):
         release.save(self.directory / "handoff/stage.json",
@@ -262,6 +475,39 @@ class Transactions(unittest.TestCase):
                   "baseline": "0.9.0", "completed": list(release.STAGES)}
         with self.assertRaisesRegex(release.ReleaseError, "Incomplete"):
             local_release.check_receipt(record, "1.0.0", "0.9.0", COMMIT)
+
+    def test_accepting_this_release_as_latest_baseline_still_allows_a_verified_handoff(self):
+        patched(self, release, "packages", return_value=("1.0.0", {}))
+        patched(self, local_release, "check_receipt")
+        patched(self, local_release, "source", return_value=COMMIT)
+        built = {role: {"version": version, "commit": "a" * 40, "sha256": digest * 64}
+                 for role, version, digest in (("first", "0.8.0", "1"), ("latest", "0.9.0", "2"))}
+        for name in ("native", "private", "browser"):
+            (self.directory / name).mkdir()
+            (self.directory / name / "file").write_bytes(name.encode())
+        baseline = self.directory / "private/baseline.tar.gz"
+        baseline.write_bytes(b"candidate")
+        self.receipt |= {"native_inputs": built, "completed": list(local_release.STAGES), "artifacts": {
+            name: local_release.inventory(self.directory / name) for name in ("native", "private", "browser")}}
+        release.save(self.directory / "receipt.json", self.receipt)
+        candidate = {"version": "1.0.0", "commit": COMMIT, "sha256": hashlib.sha256(b"candidate").hexdigest()}
+        index = patched(self, local_release, "native_inputs", return_value=built | {"latest": candidate})
+
+        def read(accepted=True):
+            return local_release.read_receipt(self.directory, complete=True, accepted=accepted)
+
+        self.assertEqual(read(), self.receipt)
+        with self.assertRaises(release.ReleaseError):
+            read(accepted=False)
+        for changes in (dict(latest=candidate | {"sha256": "0" * 64}), dict(latest=candidate | {"commit": "d" * 40}),
+                        dict(latest=candidate, first=built["latest"])):
+            index.return_value = built | changes
+            with self.subTest(changes=changes), self.assertRaises(release.ReleaseError):
+                read()
+        index.return_value = built | {"latest": candidate}
+        baseline.write_bytes(b"different")
+        with self.assertRaises(release.ReleaseError):
+            read()
 
 
 class ProcessGroups(unittest.TestCase):
@@ -518,8 +764,8 @@ class Syntax(unittest.TestCase):
     def test_release_only_scripts_parse(self):
         """No CI job executes the local producers, so their syntax must hold at least."""
         root = Path(__file__).resolve().parent.parent
-        for name, owners in ci.OWNERS.items():
-            if owners != {"release"} or not name.startswith("scripts/"):
+        for name in (path for area in products.AREAS if area.checks == {"release"} for path in area.paths):
+            if not name.startswith("scripts/"):
                 continue
             with self.subTest(name):
                 if name.endswith(".py"):

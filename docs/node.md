@@ -1,48 +1,65 @@
 # Node.js integration
 
-Use `@terminal-engine/node` for local PTY sessions from Node.js applications.
-The package includes CommonJS, ESM, and TypeScript entry points.
+Use `@terminal-engine/node` for JavaScript and TypeScript clients of the shared [C SDK](client-interfaces.md#native-c-sdk).
+CommonJS and ESM use one generated runtime with included TypeScript declarations.
+The full SDK profile includes local sessions, observers, documents, remote clients, approved device applications and directory lookup.
+Node.js 18 or later is required. The bridge uses Node-API 8.
 Native waits and shutdown joins run outside the JavaScript event loop.
-Node.js 18 or later is required.
-The addon uses Node-API 6, not a Node.js minor-version ABI.
+
+This guide describes the unreleased checkout migration.
+Published 1.7.0 archives retain their original APIs, package names and signed records.
+For those archives, use the documentation from the matching release source.
 
 ## Build and install
 
-Build the packages from the matching source checkout:
+The package has two deliveries of the same runtime:
+
+- The seven-SDK export contains one self-contained Linux x86-64 glibc tarball.
+- Multi-platform npm installation uses the JavaScript package and one matching optional native package.
+
+The installed application needs no Rust, Zig, C++ compiler or source checkout.
+Native packages include the bridge, C library, schema, build metadata and redistribution notices.
+Keep the packaged native files together.
+Self-contained packaging includes the engine and bridge, not every system library.
+Linux bridges built with the host compiler use the system `libstdc++.so.6`.
+Check `PLATFORM.json` field `bridge.minimumGlibcxx` for the required GLIBCXX version.
+The producer rejects requirements above `GLIBCXX_3.4.32`; a package can have a lower recorded minimum.
+Zig-built bridges, including builds with `TERMINAL_ENGINE_GLIBC`, include their C++ runtime.
+
+For a Linux x86-64 glibc source build, configure the [native build inputs](development.md).
+The producer needs Rust, Zig, Python, Node headers, a C++17 compiler, npm and cached build dependencies.
+Run these commands from the checkout:
 
 ```sh
-node crates/node/scripts/build.mjs
-```
-
-The script uses a locked release Cargo build.
-It requires Rust, Zig, npm, and the engine's native build prerequisites.
-It writes two tarballs under `crates/node/dist`: the JavaScript package and one platform-native package.
-It does not publish either package.
-`--reuse` uses an existing release artifact and checks its native version and features on the build host.
-For cross-builds, use `--target RUST_TARGET` and verify installation on that target.
-
-For Linux x86-64 with glibc, install both local tarballs into an independent application:
-
-```sh
-SDK="$PWD/crates/node/dist"
-mkdir -p /tmp/terminal-engine-node-app
-cd /tmp/terminal-engine-node-app
-npm install --ignore-scripts --offline --omit=optional --no-audit --no-fund \
-  "$SDK/terminal-engine-node-1.7.0.tgz" \
-  "$SDK/terminal-engine-node-linux-x64-gnu-1.7.0.tgz"
+archive=$(bash crates/c/package.sh --directory)
+sdk=$(mktemp -d)
+tar -xzf "$archive" --strip-components=1 -C "$sdk"
+out=$(mktemp -d)
+js=$(bash crates/bindings/typescript/package.sh "$sdk" "$out")
+app=$(mktemp -d)
+cd "$app"
+printf '{"private":true}\n' > package.json
+npm install --offline --ignore-scripts --omit=optional --no-audit --no-fund "$js"
 ./node_modules/.bin/terminal-engine-node local
 ./node_modules/.bin/terminal-engine-node run /usr/bin/printf 'hello\n'
 ```
 
-Use the native tarball for the application host, not the build host.
-Offline installation lists both packages explicitly because npm cannot download optional dependencies.
-For a registry installation, keep optional dependencies enabled and pin the JavaScript package version.
-These source-build commands do not require registry publication.
+`package.sh` requires absolute paths to the SDK prefix and an empty output directory outside the checkout.
+It prints the self-contained archive path and writes both deliveries under `out/bundled` and `out/npm`.
+The bundled archive is named `terminal-engine-node-VERSION-x86_64-unknown-linux-gnu.tgz`.
+It includes its Linux native payload; runtime SDK path settings are not required.
+These commands build local packages. They do not publish packages.
+
+For a multi-platform registry installation, pin the JavaScript package version and keep optional dependencies enabled.
+For offline npm-layout installation, explicitly install the JavaScript tarball and the host's native tarball from `out/npm`.
+Use the native package for the application host, not the build host.
+The optional dependency version must match the JavaScript package exactly.
+See [platform boundaries](#platform-and-verification-boundaries) before distributing another target.
 
 The packaged `local` example exchanges input with a real shell.
 The `run` command executes a literal program with separate arguments.
 It prints the final terminal screen and returns the child's exit code.
-It has a 30-second deadline and always shuts down the terminal.
+It has a 30-second deadline and performs shutdown and disposal on every path.
 It does not forward host keyboard input or provide a graphical terminal.
 
 ## Embed a real application
@@ -50,167 +67,289 @@ It does not forward host keyboard input or provide a graphical terminal.
 Save this as `vim.cjs` in the installed application directory:
 
 ```javascript
-const { Session } = require('@terminal-engine/node');
+const te = require('@terminal-engine/node');
 
 async function main() {
-  const session = await Session.spawn({
+  const session = await te.Session.spawn_with_options(new te.SpawnOptions({
     program: 'vim',
     arguments: ['-Nu', 'NONE', '-n', '-i', 'NONE', '-c', "echo 'vim-ready'"],
-  });
+    columns: 80,
+    rows: 24,
+    working_directory: null,
+    environment: {},
+    inherit_environment: true,
+  }), null);
   try {
-    await session.waitText('vim-ready', 3000);
+    const ready = await session.wait_text('vim-ready', 3000);
+    try { await ready.result(); } finally { await ready.dispose(); }
     await session.resize(100, 30);
-    await session.send(Buffer.from(':q!\r'));
-    const final = await session.waitExit(3000);
-    if (final.exitCode !== 0 || !final.outputDrained) throw new Error('Vim failed');
-    console.log('Vim exited with drained output');
+    const receipt = await session.send(Buffer.from(':q!\r'), null);
+    try {
+      console.log('Admitted bytes:', await receipt.end() - await receipt.start());
+    } finally {
+      await receipt.dispose();
+    }
+    const exit = await session.wait_exit(3000);
+    try {
+      const final = await exit.result();
+      if (final.exit_code !== 0 || !final.output_drained) throw new Error('Vim failed');
+      console.log('Vim exited with drained output');
+    } finally {
+      await exit.dispose();
+    }
   } finally {
-    await session.shutdown();
+    try { await session.shutdown(); } finally { await session.dispose(); }
   }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
 ```
 
 Run it with `node vim.cjs` after installing Vim.
-For ESM, use `import { Session } from '@terminal-engine/node'`.
+For ESM, use `import * as te from '@terminal-engine/node'`.
 TypeScript uses the included declarations without a separate types package.
+Generated methods and fields follow the schema's snake-case names.
+Records use constructors such as `new SpawnOptions({...})`.
+Enums use exported variants such as `SemanticCapture.Metadata` and `ReplyPolicy.HostManaged`.
 
-## Session contracts
+## Ownership, waits and cancellation
 
-`Session.spawn` starts a real PTY and one native session owner.
-Always await `shutdown()` in `finally`.
+`Session.spawn_with_options` starts a real PTY and one native session owner.
+`Session.spawn(program, arguments, columns, rows, listener)` provides the simpler generated constructor.
+Pass `null` as the listener when raw events are not needed.
+Always shut down the session, then dispose its handle in `finally`.
+Shutdown stops and joins the owner. Disposal releases a handle; it does not replace shutdown.
 Do not depend on garbage collection for child cleanup.
+
+Wait methods return owned `WaitOperation` objects, not observations.
+Await `result()` once, then dispose the operation.
+Dispose every returned native object, including receipts, views, controllers and handles nested in result records.
+Plain observations and byte arrays need no native disposal.
 Await dependent calls; concurrent calls can finish in another order.
+
 The default permits one pending wait per session.
-Use `pendingOperationLimit` to set a larger finite capacity.
-An `AbortSignal` cancels a wait without closing the session.
-`waitExit` includes final output ingestion and PTY EOF.
-`waitText` alone does not prove process exit or final output drainage.
-
-`send` returns admission evidence, not proof that the child processed input.
-Use `inputDelivery` to inspect operating-system delivery.
-Do not resend admitted bytes because a later wait timed out.
-Revision values are `bigint`; do not convert them to JavaScript `number`.
-Match `EngineError.code`, not its diagnostic message.
-
-Raw output retention is opt-in through `outputLimit`.
-`takeEvents()` can return sensitive output and echoed input.
-An overflow raises `OUTPUT_OVERFLOW`; snapshots remain available.
-The default disables raw output retention.
-
-## Launch policies
-
-Optional policy groups preserve native defaults for omitted fields:
+Set `SpawnOptions.pending_operation_limit` to a larger finite `bigint` capacity when needed.
+Use `waitResult` to connect an `AbortSignal` to native cancellation:
 
 ```javascript
-const session = await Session.spawn({
-  program: '/bin/sh',
-  terminal: {
-    semanticCapture: 'metadata',
-    replyPolicy: 'host_managed',
-    titleReportEnabled: false,
-  },
-  retention: { commandCapacity: 512n, timelineCapacity: 8192n },
-  owner: { mailboxCapacity: 512n, requestsPerTurn: 128n, requestTimeBudgetMs: 2n },
-  pendingOperationLimit: 4n,
-});
+const controller = new AbortController();
+const operation = await session.wait_text('ready', 3000);
 try {
-  const configuration = await session.effectiveConfiguration();
-  console.log(configuration);
-  // After validating a child request, submit the host's terminal reply:
-  await session.submitHostReply(Buffer.from('\x1b[0n'));
+  const observation = await te.waitResult(operation, { signal: controller.signal });
+  console.log(observation.text);
 } finally {
-  await session.shutdown();
+  await operation.dispose();
 }
 ```
 
-Policy counters use unsigned 64-bit `bigint` values.
+Call `controller.abort()` when the application cancels its request.
+`waitResult` calls the operation's native `cancel()` and removes its abort listener after completion.
+It handles an already-aborted signal. It never disposes the operation.
+Do not cancel by abandoning a pending promise.
+Cancellation does not close the session or retract input.
+If completion wins the race, the completed result stands.
+
+`wait_exit` includes final output ingestion and PTY EOF.
+`wait_text` alone does not prove process exit or final output drainage.
+`send(bytes, guard)` returns an owned `InputReceipt`, not proof of child processing.
+Use `input_delivery(receipt)` to inspect operating-system delivery.
+Do not resend admitted bytes because a later wait timed out.
+Revision values and unsigned 64-bit counters are `bigint`; do not convert them to JavaScript `number`.
+Match generated errors by class and `.tag`, such as `BindingError` with `Cancelled` or `TimedOut`.
+Use diagnostic messages for people, not error classification.
+`InternalError` reports bridge and compatibility failures; it does not establish that input failed.
+
+Use explicit `finally` cleanup on Node 18.
+Where `Symbol.asyncDispose` exists, async disposal also performs shutdown or cancellation before handle disposal.
+
+## Bounded event capture
+
+Raw event retention is opt-in. The default listener is `null`.
+For bounded retention, pass `new te.EventCollector(outputLimit)` as the spawn listener.
+`outputLimit` is a byte limit from 1 through 64 MiB. The collector retains at most 4,096 events.
+Call `await collector.take()` to obtain events emitted before that call.
+Each entry has a `bigint` `sequence` and an owned `event`.
+An `Output` event's `bytes` can contain secrets and echoed input.
+
+Collector overflow is permanent.
+`take()` rejects with `EventOverflowError`, with code `TERMINAL_ENGINE_EVENT_OVERFLOW`, after data loss.
+Draining the collector does not clear that error.
+Session snapshots remain available through `observe()`.
+A snapshot does not reconstruct missing raw output.
+
+For direct listeners, implement `on_event(sequence, event)` and optionally `on_overflow(overflow)`.
+The bridge queues at most 4,096 events or 8 MiB per session before reporting a gap.
+Gap reports include the inclusive sequence range, event count and output byte count.
+Without `on_overflow`, Node emits `TERMINAL_ENGINE_EVENT_OVERFLOW`.
+Exit and drain events remain available.
+Events own their data; do not block the JavaScript event loop inside a listener.
+Listener exceptions produce process warnings, not native operation failures.
+
+Events emitted before a native call returns reach JavaScript before that call's promise settles.
+This also applies to shutdown, so final capture does not need a timer or event-loop delay.
+Keep the listener alive until shutdown completes.
+
+## Launch policies
+
+Omit the optional `terminal`, `retention`, `owner` and `pending_operation_limit` fields to keep native defaults.
+To override policies, use generated records:
+
+```javascript
+const options = new te.SpawnOptions({
+  program: '/bin/sh', arguments: [], columns: 80, rows: 24,
+  working_directory: null, environment: {}, inherit_environment: true,
+  terminal: new te.TerminalSettings({
+    semantic_capture: te.SemanticCapture.Metadata,
+    reply_policy: te.ReplyPolicy.HostManaged,
+    title_report_enabled: false,
+  }),
+  retention: new te.RetentionSettings({ command_capacity: 512n, timeline_capacity: 8192n }),
+  owner: new te.OwnerSettings({ mailbox_capacity: 512n, requests_per_turn: 128n }),
+  pending_operation_limit: 4n,
+});
+```
+
+`effective_configuration()` reports effective terminal, retention, owner and pending-operation settings.
+Owner defaults are 256 queued requests, 64 requests per turn and a 2-millisecond time budget.
+The default pending-operation capacity is one.
+Mailbox, requests-per-turn and pending-operation capacities must be positive.
+The owner checks its time budget between indivisible requests.
 Platform address limits still apply to capacities.
-Mailbox capacity, requests per turn, and pending operation capacity must be positive.
-The owner checks its time budget between requests.
-An active request is indivisible.
 
-`effectiveConfiguration()` reports terminal, retention, owner, and pending operation settings.
-It includes effective values for omitted fields.
-Owner defaults are 256 queued requests, 64 requests per turn, and a 2-millisecond time budget.
-The default pending operation capacity is one.
-Increasing these limits does not grant access or enable capture.
+Semantic capture defaults to `SemanticCapture.Metadata`.
+`SemanticCapture.Full` also requires `full_capture_consent: true` and can retain sensitive terminal content.
+Reply policy defaults to `ReplyPolicy.Native`.
+Only `ReplyPolicy.HostManaged` permits `submit_host_reply()`.
+Validate child requests before submitting host replies.
+Replies do not provide input receipts or prove child processing.
 
-`terminal.semanticCapture` accepts `disabled`, `metadata`, or `full`.
-The default is `metadata`.
-Full capture also requires `terminal.fullCaptureConsent: true`.
-Full capture can retain sensitive terminal content.
-
-`terminal.replyPolicy` accepts `native`, `host_managed`, or `disabled`.
-The default is `native`.
-Only `host_managed` permits `submitHostReply()`.
-Host replies do not provide input receipts or prove child processing.
-Validate child requests before you submit a reply.
-
-`terminal.titleReportEnabled` controls title reports and defaults to `true`.
-`terminal.clipboardRead` and `terminal.clipboardWrite` default to `false`.
-`terminal.clipboardWriteMaxBytes` defaults to 64 MiB.
-The byte limit does not grant clipboard access.
-
-`terminal.imageStorageLimit` sets the decoded image byte budget per screen.
-Omit it to keep the native default.
+Title reports default to enabled.
+`clipboard_read` and `clipboard_write` default to false.
+`clipboard_write_max_bytes` defaults to 64 MiB; a byte budget does not grant clipboard access.
+`image_storage_limit` is a `bigint` byte budget, or `null` for the native default.
 Set it to `0n` to disable image commands.
-`effectiveConfiguration()` reports the budget as `bigint`, or `null` when no limit is reported.
+`image_file_access`, `image_temp_file_access` and `image_shared_memory_access` each default to false.
+These settings grant host resource access; an image budget does not enable them.
+Temporary-file access permits validated reads and deletion. Shared-memory access permits reads and unlinking.
 
-`terminal.imageFileAccess`, `terminal.imageTempFileAccess`, and `terminal.imageSharedMemoryAccess` each default to `false`.
-These settings grant host resource access for image commands.
-Temporary-file access permits reads and deletion of validated temporary image files.
-Shared-memory access permits reads and unlinking of named shared-memory objects.
-An image budget does not enable these grants.
-
-`retention` controls `commandCapacity`, `promptCapacity`, `signalCapacity`, and `timelineCapacity`.
-Commands, prompts, and signals each default to 256 entries.
-Timeline retention defaults to zero.
+Commands, prompts and signals each retain 256 entries by default. Timeline retention defaults to zero.
+Use `RetentionSettings` fields `command_capacity`, `prompt_capacity`, `signal_capacity` and `timeline_capacity`.
 Zero disables retained entries, not live evidence.
-These settings do not change raw output retention through `outputLimit`.
+These settings do not enable raw event capture or grant remote access.
 
-## Versions and upgrades
+## Versions and library replacement
 
-Install the JavaScript package and native package from the same release.
-To upgrade an offline application, repeat installation with both new tarballs.
+Install the JavaScript package and any optional native package from the same release.
+For an offline upgrade, replace the complete bundled tarball or both npm-layout tarballs.
 Restart Node.js processes after replacement.
-Do not copy only a `.node` file into an older installation.
+Do not copy only a `.node` file or only a C library into an older bundled installation.
 
-The loader rejects native libraries with another compiled engine version or feature set.
-The package builder checks host-loadable artifacts before packing them.
-A missing optional dependency produces an installation error with the selected platform name.
+The bundled loader validates package identity, engine version, features, target metadata, C ABI and expected schema.
+A missing optional dependency reports the selected platform.
 These checks detect accidental mismatches; they do not authenticate an untrusted package.
+Review signed package provenance and notices before installation.
 
-A checkout-local `terminal-engine.PLATFORM.node` takes priority over optional packages.
-This supports source development; the JavaScript tarball excludes these local artifacts.
-Rebuild the checkout addon after changing native code.
+For an explicit compatible-library check, set `TERMINAL_ENGINE_LIBRARY` to the replacement library's absolute path.
+Alternatively, set `TERMINAL_ENGINE_SDK_PREFIX` to a replacement SDK prefix.
+The runtime requires ABI family 1, minor 2 or newer, required symbols and a compatible expected schema.
+The replacement need not have the same engine version.
+Keep its features sufficient for the saved client, and run preserved-client checks before deployment.
+Only the supported stable native target has the [forward ABI guarantee](compatibility.md#forward-native-c-abi-contract).
+Keep the original generated client and schema when testing an unchanged client.
 
-## Platform and API boundaries
+## Platform and verification boundaries
 
-The package targets Linux x86-64 and ARM64 with glibc or musl, plus macOS x86-64 and ARM64.
-Each native tarball contains one target, linked dependencies, and `PLATFORM.json` build metadata.
-Linux packages record their required glibc symbol version where applicable.
-A normal host build does not promise compatibility with older distributions.
-Use `TERMINAL_ENGINE_GLIBC=2.MINOR` with cargo-zigbuild for an explicit GNU Linux baseline.
-The builder rejects an artifact that exceeds that baseline.
-macOS builds record load commands; they do not certify an older deployment target.
-Review linked libraries and redistribution notices before distribution.
+| Native package | Rust target |
+| --- | --- |
+| `@terminal-engine/node-linux-x64-gnu` | `x86_64-unknown-linux-gnu` |
+| `@terminal-engine/node-linux-arm64-gnu` | `aarch64-unknown-linux-gnu` |
+| `@terminal-engine/node-linux-x64-musl` | `x86_64-unknown-linux-musl` |
+| `@terminal-engine/node-linux-arm64-musl` | `aarch64-unknown-linux-musl` |
+| `@terminal-engine/node-darwin-x64` | `x86_64-apple-darwin` |
+| `@terminal-engine/node-darwin-arm64` | `aarch64-apple-darwin` |
 
-Linux verification does not prove ARM64, musl, or macOS execution.
-Windows, browsers, Electron-specific packaging, GPU rendering, remote clients, and document APIs are outside this Node package's supported surface.
-The Python package offers additional generated client APIs.
-The N-API addon uses Rust session owners directly. It does not use the [C ABI](client-interfaces.md#native-c-sdk) shared by Python, Swift and Kotlin.
+For a target-specific source build, create a full SDK prefix first:
+
+```sh
+target=x86_64-unknown-linux-gnu
+sdk=$(mktemp -d)
+bash crates/c/build-target.sh "$target" "$sdk"
+js=$(bash crates/bindings/typescript/package.sh "$sdk" "$(mktemp -d)")
+```
+
+Choose `target` from the table. The prefix determines the package target; `package.sh` has no target flag.
+For an explicit GNU Linux baseline, set `TERMINAL_ENGINE_GLIBC=2.28` when building the prefix.
+That path requires cargo-zigbuild and Zig for both Rust and C linking.
+Foreign Linux builds use Zig cross-compilation by default.
+macOS cross-builds require a configured Cargo linker and macOS SDK.
+The producer records actual deployment metadata; it does not certify a release by compilation alone.
+
+Each native tarball contains one target with `BUILD.json`, `PLATFORM.json` and notices.
+Inspect both the bridge and C library's linked dependencies and runtime requirements.
+The seven-SDK tarball targets Linux x86-64 glibc only.
+Its C SDK build rejects glibc requirements above 2.39; inspect the effective requirement in the packaged metadata.
+macOS load commands and deployment metadata do not prove execution on an older macOS release.
+No package target implies Windows, browser, mobile, Electron-specific packaging or GPU-rendering support.
+
+A cross-build establishes build evidence, not native execution.
+Linux x86-64 glibc checks do not prove ARM64, musl or macOS execution.
+Node 18 support needs installed-consumer execution on Node 18; Node-API version alone is not that evidence.
+Do not expand a platform claim without its installed-package checks.
 
 ## Verify packaged consumers
 
-From the source checkout, run:
+After building the packages, run the focused consumer check from the checkout:
 
 ```sh
-node crates/node/scripts/check-package.mjs
+node crates/bindings/typescript/check-package.mjs "$out"
 ```
 
-This installs both host tarballs offline into a temporary directory outside the checkout.
-It runs the packaged CLI, CommonJS and ESM imports, TypeScript checking, local PTY contracts, and shared conformance cases.
-If Vim is installed, it also starts Vim, resizes its terminal, sends its quit command, and verifies drained exit.
-The TypeScript check requires `tsc` on `PATH`.
+Pass the same output directory used by `package.sh`.
+The check installs both the bundled archive and npm package pair outside the checkout.
+It covers CJS, ESM, CLI, TypeScript, PTY contracts, cancellation, bounded events and shared conformance.
+Add `--node /absolute/path/to/node` to select the consumer runtime, including Node 18.
+The native SDK CI job selects Node.js 22; its result does not establish Node 18 execution.
+Local Linux x86-64 glibc installed-consumer checks passed on Node 18.0.0, 18.20.8 and 26.15.1.
+They covered both package deliveries, native lifecycle, remote and device APIs, and unchanged-client library replacement.
+These local results do not establish execution on another native target.
+The default compiler comes from `out/package/node_modules/.bin/tsc`; a global `tsc` is not required.
+Use `--tsc /absolute/path/to/typescript/bin/tsc` to select another compiler.
+If Vim is installed, the application check also verifies resize, quit and drained exit.
+
+For the additional native lifecycle, remote, device and replacement checks, use a trusted full SDK and compatible replacement SDK.
+These checks target Linux x86-64 glibc.
+Set `PYTHON`, `REMOTE_FIXTURE` and `DEVICE_BIN` to the fixture tools described in [native SDK checks](client-interfaces.md#check-all-seven-sdks).
+Run:
+
+```sh
+bash crates/bindings/typescript/check.sh "$sdk" "$(mktemp -d)" "$replacement_sdk"
+```
+
+All three paths must be absolute. The output directory must be empty and outside the checkout.
+The check installs an archive outside the checkout with consumer build tools unavailable.
+It covers generated API parity, native event overflow, saturated finalizers, worker teardown and unchanged-client library replacement.
 No display server or GPU is required.
+See [all-seven-SDK checks](client-interfaces.md#check-all-seven-sdks) for preserved release baselines.
+
+## Migrate existing Node applications
+
+For the former generated package, change imports from `@terminal-engine/native` to `@terminal-engine/node`.
+The shared generated API keeps its schema-driven shape.
+Replace the package as a unit; do not retain a second runtime or copy its native bridge between packages.
+
+For the former direct Rust Node addon, apply these source changes:
+
+| Former `@terminal-engine/node` API | Unified C-backed API |
+| --- | --- |
+| `Session.spawn(options)` | `Session.spawn_with_options(new SpawnOptions({...}), listener)` |
+| Camel-case option and observation fields | Schema names such as `pending_operation_limit`, `exit_code` and `output_drained` |
+| `waitText()` / `waitExit()` return observations | `wait_text()` / `wait_exit()` return owned operations; await `result()`, then `dispose()` |
+| Wait option `{ signal }` | `waitResult(operation, { signal })`, followed by operation disposal |
+| `send(bytes)` and receipt fields | `send(bytes, guard)` returns an owned receipt with async `start()`, `end()` and `session_id()` |
+| `EngineError.code` | Generated error classes and `.tag`, such as `BindingError` and `TimedOut` |
+| `outputLimit` / `takeEvents()` | Optional `EventCollector(limit)` listener and async `take()` |
+| `effectiveConfiguration()` / `submitHostReply()` | `effective_configuration()` / `submit_host_reply()` |
+| Session-only shutdown | Await shutdown, then dispose every owned handle |
+
+No old runtime aliases or camel-case facade remain.
+Generated language source APIs remain preview.
+This migration does not change the historical 1.7.0 payload or widen the stable C ABI target contract.

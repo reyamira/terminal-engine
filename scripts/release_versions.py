@@ -6,6 +6,8 @@ import re
 import subprocess
 import tomllib
 
+from products import CONSUMERS, TARGET, VERSIONED_CONSUMERS
+
 ROOT = Path(__file__).resolve().parents[1]
 VERSION_PATTERN = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?"
 
@@ -16,12 +18,6 @@ def parse_version(value):
         raise ValueError("Expected MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rc.N (N >= 1)")
     release, separator, candidate = value.partition("-rc.")
     return (*map(int, release.split(".")), int(candidate) if separator else None)
-
-# Independently locked consumers of workspace crates, not frozen release fixtures.
-CONSUMERS = (
-    "scripts/iroh-lab", "scripts/patchbay", "crates/wasm", "crates/wasm/host",
-    "crates/c", "crates/node", "fuzz", "examples/gpu-terminal",
-)
 
 
 def workspace():
@@ -41,11 +37,8 @@ def prepare(version):
 
     manifests = workspace()
     names = {data["package"]["name"] for data in manifests.values()}
-    node = ROOT / "crates/node"
-    browser = ROOT / "crates/wasm"
     edits = {}
-    for path in (*manifests, ROOT / "crates/c/Cargo.toml", node / "Cargo.toml", browser / "Cargo.toml",
-                 browser / "host/Cargo.toml"):
+    for path in (*manifests, *(ROOT / directory / "Cargo.toml" for directory in VERSIONED_CONSUMERS)):
         data = tomlkit.parse(path.read_text())
         data["package"]["version"] = version
         for table in [data, *data.get("target", {}).values()]:
@@ -57,20 +50,8 @@ def prepare(version):
                         dep["version"] = "=" + version
         edits[path] = tomlkit.dumps(data)
 
-    npm = node / "package.json"
-    sdk = json.loads(npm.read_text())
-    sdk["version"] = version
-    for name in sdk["optionalDependencies"]:
-        if name.startswith(sdk["name"] + "-"):
-            sdk["optionalDependencies"][name] = version
-    edits[npm] = json.dumps(sdk, indent=2) + "\n"
-    npm_lock = node / "package-lock.json"
-    lock = json.loads(npm_lock.read_text())
-    lock["version"] = lock["packages"][""]["version"] = version
-    lock["packages"][""]["optionalDependencies"] = dict(sorted(sdk["optionalDependencies"].items()))
-    edits[npm_lock] = json.dumps(lock, indent=2) + "\n"
-
-    browser_npm = browser / "package.json"
+    # The Node package has no version in source. Its producer writes the C SDK version.
+    browser_npm = ROOT / "crates/wasm/package.json"
     browser_sdk = json.loads(browser_npm.read_text())
     browser_sdk["version"] = version
     edits[browser_npm] = json.dumps(browser_sdk, indent=2) + "\n"
@@ -89,7 +70,8 @@ def prepare(version):
                       lambda match: match[1] + version, text)
         text = re.sub(r'(?m)^(.*terminal-engine.*?"=)' + VERSION_PATTERN + '"',
                       lambda match: match[1] + version + '"', text)
-        text = re.sub(r'(terminal-engine-node(?:-[a-z0-9]+)*-)' + VERSION_PATTERN + r'(?=\.tgz)',
+        text = re.sub(r'(terminal-engine-node(?:-[a-z0-9]+)*-)' + VERSION_PATTERN
+                      + rf'(?=(?:-{re.escape(TARGET)})?\.tgz)',
                       lambda match: match[1] + version, text)
         # Release examples name the candidate first. Keep historical baselines intact.
         edits[path] = re.sub(

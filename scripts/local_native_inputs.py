@@ -13,11 +13,12 @@ import tarfile
 import tomllib
 
 sys.dont_write_bytecode = True
+from products import CLIENTS, DISTRIBUTIONS, package_name
 from release_versions import parse_version
 
 REPOSITORY = "reyamira/terminal-engine"
 TARGET = "linux-x86_64-glibc"
-LANGUAGES = ["c", "csharp", "go", "kotlin", "python", "swift", "typescript"]
+LANGUAGES = list(CLIENTS)
 DEFAULT_INDEX = Path.home() / ".local/state/terminal-engine/release-records/stable-baselines.json"
 
 
@@ -211,7 +212,6 @@ def validate_output(root, commit, version):
         if evidence.get("files_sha256") != files_digest:
             raise ValueError(f"Private upgrade evidence does not identify the staged {role} clients")
     from native_package import sdk_archive_name
-    from native_distributions import LANGUAGES as DISTRIBUTIONS, package_name
     sdk_name = sdk_archive_name(version)
     sdk_prefix = sdk_name.removesuffix(".tar.gz")
     public_sdk_files = set()

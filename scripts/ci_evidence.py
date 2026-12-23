@@ -14,13 +14,14 @@ import subprocess
 import time
 from urllib.parse import quote
 
+from products import CHECKS
+
 
 WORKFLOW = ".github/workflows/ci.yml"
-SDK_JOB = "native / Seven installed SDKs / Linux x86_64 glibc"
 SDK_UPLOAD_STEP = "Preserve resumable SDK evidence"
 # These produce or select the SDK artifact. A change to one of them refuses it.
-SDK_PRODUCERS = {"scripts/ci_evidence.py", "scripts/check-native-sdks.sh", "scripts/native-client-cache.sh",
-                 "scripts/native_client_cache.py", "scripts/sdk-pr-artifacts.py"}
+SDK_PRODUCERS = {"scripts/ci_evidence.py", "scripts/products.py", "scripts/check-native-sdks.sh",
+                 "scripts/native-client-cache.sh", "scripts/native_client_cache.py", "scripts/sdk-pr-artifacts.py"}
 LOOKUP_ERRORS = (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError)
 # The plan job has three minutes. A slow API must cost reuse, not the job.
 LOOKUP_SECONDS = 45
@@ -119,7 +120,7 @@ def sdk_artifact(repo, number, branch, run_id, attempt):
         latest = attempt - 1 if run.id == run_id else run.attempt
         for earlier in range(latest, 0, -1):
             source = replace(run, attempt=earlier)
-            steps = source.jobs.get(SDK_JOB, {}).get("steps", ())
+            steps = source.jobs.get(CHECKS["clients"].job, {}).get("steps", ())
             if not any(step["name"] == SDK_UPLOAD_STEP and step["conclusion"] == "success" for step in steps):
                 continue
             # A partial rerun keeps the job of an older attempt. Its artifact keeps the older name.

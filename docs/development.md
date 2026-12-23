@@ -29,7 +29,43 @@ python3 -B scripts/ci-local.py src/graphics/mod.rs
 ```
 
 For an explicit rename preview, pass both paths.
-Explicit paths select a preview only; they cannot be combined with `--act-plan`.
+Explicit paths select a preview only; they cannot be combined with `--act-plan` or `--browser`.
+
+### Run affected WASM and browser host checks
+
+Use `--browser` to run the browser scopes selected from the tracked worktree diff:
+
+```sh
+python3 -B scripts/ci-local.py --browser --base origin/main
+```
+
+This uses the same scoped command as routine CI:
+
+```sh
+bash scripts/check-browser.sh wasm
+bash scripts/check-browser.sh host
+bash scripts/check-browser.sh host,wasm
+```
+
+The WASM scope builds development-profile base and WebGPU modules, then runs the existing Node checks.
+The host scope runs the existing Rust library and binary checks, including loopback WebSocket, PTY, and Iroh checks.
+These checks create no release archives and do not run the release producer.
+They need no browser, Bashkit installation, generated fonts, or GPU.
+They do not prove browser rendering or GPU behavior.
+
+Install Rust 1.96.0, Zig 0.17.1, and Node 24 first.
+For WASM checks, install the `wasm32-unknown-unknown` Rust target and the pinned local binding tool:
+
+```sh
+cargo install wasm-bindgen-cli --bin wasm-bindgen --version 0.2.130 --locked \
+  --root target/wasm-bindgen-0.2.130
+```
+
+The command does not install tools or change their defaults.
+Cargo and pinned native-source discovery can download missing inputs.
+Existing inputs and compiler results remain reusable under `target/browser-check/cargo` and the native build caches.
+Set `CARGO_TARGET_DIR` to use another compiler cache.
+Without `--browser`, the local command does not start these builds.
 
 ### Run the Linux plan job with act
 

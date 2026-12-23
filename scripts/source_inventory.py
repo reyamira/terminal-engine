@@ -18,7 +18,8 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from release_versions import CONSUMERS, ROOT, workspace
+from products import CONSUMERS
+from release_versions import ROOT, workspace
 
 # scripts/package-source.sh adds this list to each archive.
 MANIFEST = "SOURCE-FILES"
@@ -59,14 +60,17 @@ def tracked_inventory():
     def owned(path):
         return path in root or inside(path, (*packages, *SUPPORT))
 
-    tracked = {path for path in git_files("--cached") if not inside(path, EXCLUDED)}
+    # Before a commit, Git still lists the deleted files of a retired product. Skip only those:
+    # a missing file that a product owns makes this tree incomplete.
+    retired = {path for path in git_files("--deleted") if not owned(path)}
+    tracked = {path for path in git_files("--cached") - retired if not inside(path, EXCLUDED)}
     if unowned := sorted(path for path in tracked if not owned(path)):
         raise ValueError("No product owns these tracked files. Add their Cargo package to the workspace or to "
-                         f"release_versions.CONSUMERS, or their path to SUPPORT: {unowned}")
+                         f"products.CONSUMERS, or their path to SUPPORT: {unowned}")
     locked = {Path(path).parent.as_posix() for path in tracked
               if Path(path).name == "Cargo.lock" and not inside(path, (FIXTURES,))}
     if locked != {".", *CONSUMERS}:
-        raise ValueError("Independent lockfiles differ from release_versions.CONSUMERS: "
+        raise ValueError("Independent lockfiles differ from products.CONSUMERS: "
                          f"{sorted(locked ^ {'.', *CONSUMERS})}")
     # Only some packages ignore their Cargo target directory.
     targets = [f"--exclude=/{package}/target/" for package in packages]

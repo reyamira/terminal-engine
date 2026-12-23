@@ -62,6 +62,7 @@ jobs:
       groups: ${{ steps.plan.outputs.groups }}
       clients: ${{ steps.plan.outputs.clients }}
       source: ${{ steps.plan.outputs.source }}
+      browser_scope: ${{ steps.plan.outputs.browser_scope }}
       gpu: ${{ steps.plan.outputs.gpu }}
       platforms: ${{ steps.plan.outputs.platforms }}
       vt: ${{ steps.plan.outputs.vt }}
@@ -237,10 +238,13 @@ jobs:
       scope: platforms
       apple_runner: ${{ inputs.apple_runner }}
 
-  sign-sdk:
-    name: Sign the seven exact tested Linux SDK packages
+  # A partial rerun keeps successful jobs from earlier attempts. Read the results that GitHub recorded for
+  # every required job, and select the package by the ID that its successful execution uploaded.
+  release-evidence:
+    name: Require every release check and select the tested package
     needs: [contracts, native, platforms, gpu, portable]
-    if: >-
+    # A cached VT producer is skipped. Do not inherit its implicit success() gate.
+    if: &release-dispatch >-
       !cancelled() && github.event_name == 'workflow_dispatch' && inputs.mode == 'release' &&
       github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main' &&
       !github.event.repository.fork
@@ -248,26 +252,18 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      id-token: write
-      attestations: write
+      actions: read
+    outputs:
+      package_id: ${{ steps.select.outputs.package_id }}
     steps:
-      # A cached VT producer is skipped. Do not inherit its implicit success() gate.
-      - name: Require every successful check and the exact tested package
+      - name: Require success from every called workflow
         env:
-          # A call can succeed with skipped jobs, so also require what each platform job set when it completed.
           CHECKS: >-
             contracts=${{ needs.contracts.result }}
             native=${{ needs.native.result }}
             platforms=${{ needs.platforms.result }}
-            linux-arm64=${{ needs.platforms.outputs.linux_arm64 }}
-            macos-x86_64=${{ needs.platforms.outputs.macos_x86_64 }}
-            macos-arm64=${{ needs.platforms.outputs.macos_arm64 }}
-            alpine-x86_64=${{ needs.platforms.outputs.alpine_x86_64 }}
             gpu=${{ needs.gpu.result }}
-            vulkan=${{ needs.gpu.outputs.vulkan }}
             portable=${{ needs.portable.result }}
-            metal=${{ needs.portable.outputs.metal }}
-          PACKAGE_ID: ${{ needs.native.outputs.package_id }}
         run: |
           status=0
           for check in $CHECKS; do
@@ -276,17 +272,53 @@ jobs:
               status=1
             fi
           done
-          if [[ -z "$PACKAGE_ID" ]]; then
-            echo '::error::Release signing requires the exact tested package artifact.'
-            status=1
-          fi
           exit "$status"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      # A call can succeed with skipped jobs, so this also requires each job by its exact name.
+      - name: Select the exact tested package
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_ID: ${{ needs.native.outputs.package_id }}
+        run: python3 -B scripts/release.py release-evidence "$GITHUB_RUN_ID" "$PACKAGE_ID"
+
+  # If only this job fails, rerunning the failed jobs signs the same package again without a build.
+  sign-sdk:
+    name: Sign the seven exact tested Linux SDK packages
+    needs: release-evidence
+    if: *release-dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # No checkout, build or candidate execution here.
+      - name: Require the selected package
+        env:
+          EVIDENCE: ${{ needs.release-evidence.result }}
+          PACKAGE_ID: ${{ needs.release-evidence.outputs.package_id }}
+        run: |
+          if [[ "$EVIDENCE" != success || ! "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::Release signing requires complete evidence and the exact tested package artifact.'
+            exit 1
+          fi
       # The successful native job seals privacy-checked files before this immutable upload.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          artifact-ids: ${{ needs.native.outputs.package_id }}
+          artifact-ids: ${{ needs.release-evidence.outputs.package_id }}
           merge-multiple: true
           path: native-release
+      - name: Recheck the sealed source and every file before signing
+        working-directory: native-release
+        run: |
+          set -euo pipefail
+          jq -e --arg commit "$GITHUB_SHA" '.commit == $commit and (.files | length > 0)' release-manifest.json >/dev/null
+          jq -r '.files | to_entries[] | "\(.value)  \(.key)"' release-manifest.json | sha256sum --check --strict
+          [[ $(find . -mindepth 1 | wc -l) == "$(jq '.files | length + 1' release-manifest.json)" ]]
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: attest-native
         with:
@@ -299,6 +331,70 @@ jobs:
           path: ${{ steps.attest-native.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30
+
+  browser:
+    name: Selected WASM and browser host checks
+    needs: plan
+    # A release dispatch builds and checks the browser archives instead.
+    if: needs.plan.outputs.browser_scope != '' && inputs.mode != 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      BROWSER_SCOPE: ${{ needs.plan.outputs.browser_scope }}
+      WASM: ${{ contains(needs.plan.outputs.browser_scope, 'wasm') }}
+      CARGO_TARGET_DIR: target/browser-check/cargo
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: ${{ env.WASM == 'true' && 'wasm32-unknown-unknown' || '' }}
+      - uses: actions/setup-node@v4
+        if: env.WASM == 'true'
+        with:
+          node-version: '24'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: false # The cache below owns the Zig build caches.
+      # PRs only restore. A cache that a PR wrote could not prove a later merge.
+      - uses: actions/cache/restore@v4
+        id: browser-cache
+        with:
+          path: &browser-cache-paths |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target/browser-check/cargo
+            target/zig-global-cache
+            .zig-cache
+            target/wasm-bindgen-0.2.130/bin/wasm-bindgen
+          key: browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ hashFiles('Cargo.lock', 'crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**') }}
+          restore-keys: browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-
+      - name: Install the pinned wasm-bindgen tool
+        if: env.WASM == 'true'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/browser-tool-build
+        run: |
+          [[ -x target/wasm-bindgen-0.2.130/bin/wasm-bindgen ]] ||
+            cargo install wasm-bindgen-cli --bin wasm-bindgen --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
+      - name: 'Run the selected browser checks: ${{ needs.plan.outputs.browser_scope }}'
+        run: bash scripts/check-browser.sh "$BROWSER_SCOPE"
+      # A main push can select one scope. Only a run of both scopes fills this cache key.
+      - name: Save verified browser dependencies
+        if: >-
+          github.ref == 'refs/heads/main' && !github.event.pull_request && !github.event.repository.fork &&
+          contains(env.BROWSER_SCOPE, 'host') && env.WASM == 'true' && steps.browser-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *browser-cache-paths
+          key: ${{ steps.browser-cache.outputs.cache-primary-key }}
 
   gpu:
     needs: [plan, vt]

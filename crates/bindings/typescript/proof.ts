@@ -3,19 +3,19 @@ import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
-import * as te from '@terminal-engine/native';
+import * as te from '@terminal-engine/node';
 
 // The public API hides handles. The raw bridge shows which handles the process registry still holds.
 interface RawBridge {
   call(method: string, bytes: Buffer): Promise<{ status: number; data: Buffer }>;
   release(handle: bigint): Promise<{ status: number; data: Buffer }>;
 }
-const raw: RawBridge = require('@terminal-engine/native/native/bridge.node');
+const raw: RawBridge = require(join(dirname(require.resolve('@terminal-engine/node/package.json')), 'native/bridge.node'));
 
 const resources: te.NativeObject[] = [];
 function own<T extends te.NativeObject>(value: T): T { resources.push(value); return value; }
@@ -76,8 +76,7 @@ async function local(): Promise<void> {
     assert.equal(final.exit_code, 7);
     assert.equal(final.output_drained, true);
   } finally { await session.shutdown(); }
-  // The output callback must deliver owned bytes, including callbacks queued during shutdown.
-  await new Promise<void>(resolve => setImmediate(resolve));
+  // Native call completion follows all earlier listener events in the same FIFO.
   assert(events.some(({ event }) => event.tag === 'Output' && Buffer.from(event.bytes).includes(Buffer.from('ready'))));
   assert(events.every((event, index) => !index || event.sequence > events[index - 1].sequence));
   await assert.rejects(() => te.Session.spawn('/terminal-engine-not-a-program', [], 80, 24, {

@@ -200,7 +200,8 @@ prepare() {
 export REMOTE_FIXTURE=$CARGO_TARGET_DIR/release/examples/remote_python
 export DEVICE_BIN=$CARGO_TARGET_DIR/release/terminal-engine-device
 
-languages=(c python swift kotlin typescript go csharp)
+clients=$("$PYTHON" -I scripts/products.py clients)
+mapfile -t languages <<<"$clients"
 # Compile a client against the candidate. Run it with the candidate and the next library.
 check() {
     local script=$root/crates/bindings/$1/check.sh

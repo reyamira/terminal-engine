@@ -1,15 +1,22 @@
 {
-  "name": "@terminal-engine/native",
-  "private": false,
-  "description": "Linux x86_64 glibc native Terminal Engine SDK over the shared C ABI",
-  "main": "dist/api.js",
-  "types": "dist/api.d.ts",
-  "files": ["dist", "native/bridge.node", "native/libterminal_engine_interop.so.1", "BUILD.json", "LICENSE-MIT", "LICENSE-APACHE", "notices"],
-  "os": ["linux"],
-  "cpu": ["x64"],
-  "libc": ["glibc"],
-  "engines": { "node": ">=20" },
-  "scripts": { "build": "tsc -p tsconfig.json && node build-native.mjs" },
-  "devDependencies": { "@types/node": "22.10.5", "typescript": "5.7.3" },
-  "license": "MIT OR Apache-2.0"
+  "name": "@terminal-engine/node",
+  "description": "Terminal Engine for Node.js: local, remote and device terminal sessions over the shared native SDK",
+  "license": "MIT OR Apache-2.0",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": { "terminal-engine-node": "cli.cjs" },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["dist", "cli.cjs", "LICENSE-MIT", "LICENSE-APACHE"],
+  "os": ["linux", "darwin"],
+  "cpu": ["x64", "arm64"],
+  "engines": { "node": ">=18" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/reyamira/terminal-engine.git",
+    "directory": "crates/bindings/typescript"
+  },
+  "devDependencies": { "@types/node": "22.10.5", "typescript": "5.7.3" }
 }

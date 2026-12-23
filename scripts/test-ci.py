@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import ci
 import ci_evidence
+import products
 
 
 class Routing(unittest.TestCase):
@@ -13,13 +14,27 @@ class Routing(unittest.TestCase):
         for path, expected in (
             ("docs/distribution.md", set()),
             ("crates/operations/src/main.rs", {"source", "operations"}),
-            ("crates/remote/src/lib.rs", {"source", "remote", "bindings"}),
+            ("crates/remote/src/lib.rs", {"source", "remote", "bindings", "host"}),
             ("crates/bindings/python/runtime.py", {"source", "clients"}),
             ("crates/bindings/src/lib.rs", {"source", "clients", "bindings"}),
             ("crates/c/ffi.rs", {"source", "clients"}),
+            # The Node package, its CLI and its consumers run only in the seven-SDK job.
+            ("crates/bindings/typescript/cli.cjs", {"source", "clients"}),
+            ("crates/bindings/typescript/targets.json", {"source", "clients"}),
+            ("crates/bindings/typescript/tests/consumer.cjs", {"source", "clients"}),
+            # Browser metadata, documentation pages and packaging never compile a module.
             ("crates/wasm/package.json", {"source", "browser"}),
-            ("src/graphics/mod.rs", {"source", "gpu"}),
-            ("src/observability/mod.rs", ci.CONTRACTS | {"gpu", "source"}),
+            ("crates/wasm/example/bashkit/main.js", {"source", "browser"}),
+            ("crates/wasm/example/live.html", {"source", "browser"}),
+            ("scripts/package-browser.py", {"source", "browser"}),
+            (".github/workflows/browser-artifacts.yml", {"browser"}),
+            ("crates/wasm/src/input.rs", {"source", "browser", "wasm"}),
+            ("crates/wasm/example/input.js", {"source", "browser", "wasm"}),
+            ("crates/wasm/host/src/lib.rs", {"source", "browser", "host"}),
+            ("scripts/check-browser.sh", {"wasm", "host"}),
+            ("src/transport/pty/mod.rs", ci.CONTRACTS | {"source", "host"}),
+            ("src/graphics/mod.rs", {"source", "gpu", "wasm"}),
+            ("src/observability/mod.rs", ci.CONTRACTS | ci.BROWSER_SCOPES | {"gpu", "source"}),
             ("scripts/sdk-runner-metrics.py", {"source", "clients"}),
             ("scripts/sdk-pr-artifacts.py", {"source", "clients"}),
             ("scripts/release.py", {"release"}),
@@ -36,7 +51,8 @@ class Routing(unittest.TestCase):
             ("crates/wasm/subset-fonts.py", {"source", "browser"}),
             ("scripts/check-behavior.sh", ci.CONTRACTS | {"source"}),
             ("scripts/browser_package.py", {"clients", "browser", "release"}),
-            ("scripts/native-build-env.sh", ci.CONTRACTS | {"clients", "browser", "release"}),
+            ("scripts/native-build-env.sh",
+             ci.CONTRACTS | ci.BROWSER_SCOPES | {"clients", "browser", "release"}),
             ("scripts/release_versions.py", {"clients", "browser", "release", "source"}),
             ("scripts/native_package.py", {"clients", "privacy", "release"}),
             ("scripts/artifact_privacy.py", {"privacy"}),
@@ -49,13 +65,14 @@ class Routing(unittest.TestCase):
             ("crates/native/libghostty-vt-sys/native/inputs.rs", ci.ROUTINE),
             ("scripts/ci-vt.py", ci.ROUTINE),
             ("scripts/ci_evidence.py", ci.ROUTINE),
+            ("scripts/products.py", ci.ROUTINE),
         ):
             with self.subTest(path=path):
                 self.assertEqual(ci.affected([path]), expected)
 
     def test_release_tooling_keeps_the_union_of_a_mixed_change(self):
         self.assertEqual(ci.affected(["scripts/release.py", "crates/remote/src/lib.rs"]),
-                         {"release", "source", "remote", "bindings"})
+                         {"release", "source", "remote", "bindings", "host"})
 
     def test_vt_sharing_counts_jobs_not_contract_groups(self):
         self.assertEqual(ci.vt_mode(ci.CONTRACTS | {"source"}), "")
@@ -74,6 +91,7 @@ class Routing(unittest.TestCase):
     def test_merge_repeats_checks_that_no_executed_pr_job_proves(self):
         for path, proven, expected in (("src/lib.rs", ci.REUSABLE - {"gpu"}, {"gpu"}),
                                        ("src/lib.rs", ci.REUSABLE - {"source"}, {"source", "seed-vt"}),
+                                       ("crates/wasm/src/input.rs", ci.REUSABLE - {"wasm"}, {"wasm"}),
                                        ("crates/c/ffi.rs", set(), {"source", "clients"})):
             with self.subTest(path=path, proven=proven):
                 self.assertEqual(self.merge(path, proven), expected)
@@ -86,7 +104,7 @@ class Routing(unittest.TestCase):
 
     def test_large_pr_and_moved_file(self):
         paths = [f"docs/{i}.md" for i in range(350)] + ["crates/c/old.rs", "crates/remote/new.rs"]
-        self.assertEqual(ci.affected(paths), {"source", "clients", "remote", "bindings"})
+        self.assertEqual(ci.affected(paths), {"source", "clients", "remote", "bindings", "host"})
 
     def test_missing_diff_base_runs_all_linux_checks(self):
         with patch.object(ci, "git", side_effect=subprocess.CalledProcessError(128, "git diff")):
@@ -197,17 +215,23 @@ class GitHub:
 
 
 def steps(pr_only=()):
-    markers = {name: "success" if name in pr_only else "skipped" for name in (ci.PR_VT_STEP, ci.PR_SDK_STEP)}
+    markers = {name: "success" if name in pr_only else "skipped"
+               for name in (products.PR_VT_STEP, products.PR_SDK_STEP)}
     return [{"name": name, "conclusion": conclusion} for name, conclusion in markers.items()]
 
 
+def scoped(result, scopes, **options):
+    check = products.CHECKS[scopes.split(",")[0]]
+    ran = {"name": check.scopes + scopes, "conclusion": result}
+    return {check.job: (result, [ran, *steps(**options)])}
+
+
 def contracts(result, groups="bindings,core,operations,remote", **options):
-    ran = {"name": ci.CONTRACT_STEP + groups, "conclusion": result}
-    return {ci.CONTRACT_JOB: (result, [ran, *steps(**options)])}
+    return scoped(result, groups, **options)
 
 
 def job(check, result, **options):
-    return {ci.REUSABLE_JOBS[check]: (result, steps(**options))}
+    return {products.CHECKS[check].job: (result, steps(**options))}
 
 
 class PriorResults(unittest.TestCase):
@@ -237,8 +261,16 @@ class PriorResults(unittest.TestCase):
     def test_only_the_executed_contract_groups_are_proven(self):
         self.assertEqual(self.reused(dict(tree=self.TREE, jobs=contracts("success", "bindings,remote"))),
                          {"bindings": 1, "remote": 1})
-        unnamed = {ci.CONTRACT_JOB: ("success", [{"name": "Run the selected contracts", "conclusion": "success"}])}
+        unnamed = {products.CHECKS["core"].job:
+                   ("success", [{"name": "Run the selected contracts", "conclusion": "success"}])}
         self.assertEqual(self.reused(dict(tree=self.TREE, jobs=unnamed)), {})
+
+    def test_browser_scopes_are_proven_separately(self):
+        checks = {"browser", "wasm", "host"}
+        self.assertEqual(self.reused(dict(tree=self.TREE, jobs=scoped("success", "wasm")), checks=checks), {"wasm": 1})
+        changed = self.TREE | {"crates/wasm/host/src/lib.rs": ("100644", "0")}
+        self.assertEqual(self.reused(dict(tree=changed, jobs=scoped("success", "host,wasm")), checks=checks),
+                         {"wasm": 1})
 
     def test_newer_failure_on_equivalent_content_blocks_an_older_success(self):
         success = dict(tree=self.TREE, jobs=job("gpu", "success"))
@@ -250,7 +282,8 @@ class PriorResults(unittest.TestCase):
         self.assertEqual(self.reused(other, success), {"gpu": 1})
 
     def test_changed_ci_rules_reuse_nothing(self):
-        for path in ("scripts/ci.py", ".github/workflows/ci.yml", ".github/actions/ghostty-vt/action.yml"):
+        for path in ("scripts/ci.py", "scripts/products.py", ".github/workflows/ci.yml",
+                     ".github/actions/ghostty-vt/action.yml"):
             with self.subTest(path=path):
                 run = dict(tree=self.TREE | {path: ("100644", "0")}, jobs=contracts("success") | job("gpu", "success"))
                 self.assertEqual(self.reused(run), {})
@@ -260,6 +293,7 @@ class PriorResults(unittest.TestCase):
                            ("crates/remote/src/lib.rs", {"core", "gpu"}),
                            ("crates/bindings/src/lib.rs", {"core", "remote", "operations", "gpu"}),
                            ("crates/c/terminal_engine.h", ci.CONTRACTS | {"gpu"}),
+                           ("crates/bindings/typescript/package.mjs", ci.CONTRACTS | {"gpu"}),
                            ("scripts/artifact_privacy.py", self.CHECKS - {"clients"}),
                            ("scripts/new-helper.sh", ci.CONTRACTS | {"gpu"}),
                            ("scripts/release.py", self.CHECKS), ("docs/distribution.md", self.CHECKS),
@@ -302,9 +336,9 @@ class PriorResults(unittest.TestCase):
 
         everything = ci.CONTRACTS | {"clients", "source"}
         unmarked = {name: (result, []) for name, (result, _) in job("clients", "success").items()}
-        for case, expected in ((run(), everything), (run(vt=[ci.PR_VT_STEP]), {"source"}),
-                               (run(pr_only=[ci.PR_VT_STEP]), {"source"}),
-                               (run(pr_only=[ci.PR_SDK_STEP]), everything - {"clients"}),
+        for case, expected in ((run(), everything), (run(vt=[products.PR_VT_STEP]), {"source"}),
+                               (run(pr_only=[products.PR_VT_STEP]), {"source"}),
+                               (run(pr_only=[products.PR_SDK_STEP]), everything - {"clients"}),
                                (run(jobs=unmarked), set())):
             with self.subTest(expected=expected):
                 self.assertEqual(self.reused(case, merged=True).keys(), expected)
@@ -313,8 +347,9 @@ class PriorResults(unittest.TestCase):
 
 class SDKArtifact(unittest.TestCase):
     TREE = {"src/lib.rs": ("100644", "1")}
-    UPLOADED = {ci_evidence.SDK_JOB: ("failure", [{"name": ci_evidence.SDK_UPLOAD_STEP, "conclusion": "success"}])}
-    NOT_UPLOADED = {ci_evidence.SDK_JOB: ("failure", [{"name": ci_evidence.SDK_UPLOAD_STEP, "conclusion": "skipped"}])}
+    SDK_JOB = products.CHECKS["clients"].job
+    UPLOADED = {SDK_JOB: ("failure", [{"name": ci_evidence.SDK_UPLOAD_STEP, "conclusion": "success"}])}
+    NOT_UPLOADED = {SDK_JOB: ("failure", [{"name": ci_evidence.SDK_UPLOAD_STEP, "conclusion": "skipped"}])}
 
     def found(self, *runs, run_id=99, attempt=1):
         with patch.object(ci_evidence, "api", side_effect=GitHub(*runs)), \

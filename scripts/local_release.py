@@ -123,7 +123,20 @@ def stage_artifacts(root, stage, receipt):
     return artifacts
 
 
-def read_receipt(directory, commit=None, complete=False):
+def accepted_candidate(receipt, current):
+    """Return True if the trusted index changed only to accept this exact release as its latest baseline.
+
+    The index then vouches for the saved candidate baseline, and that archive records the upgrade evidence of
+    both older baselines. Artifact validation checks all of them, so the receipt alone proves nothing here.
+    """
+    built, private = receipt.get("native_inputs"), receipt["artifacts"].get("private")
+    return (isinstance(built, dict) and isinstance(private, dict) and "baseline.tar.gz" in private
+            and current["first"] == built.get("first")
+            and current["latest"] == {"version": receipt["version"], "commit": receipt["commit"],
+                                      "sha256": private["baseline.tar.gz"]})
+
+
+def read_receipt(directory, commit=None, complete=False, accepted=False):
     directory = Path(directory).absolute()
     if directory.is_symlink() or directory.resolve() != directory or not directory.is_dir():
         raise driver.ReleaseError(f"Missing or unsafe local release directory: {directory}")
@@ -147,12 +160,13 @@ def read_receipt(directory, commit=None, complete=False):
             or (complete and completed != list(STAGES))):
         raise driver.ReleaseError("Invalid, incomplete, or mismatched local release receipt")
     driver.parse_version(receipt["baseline"])
-    if receipt.get("native_inputs") != native_inputs():
-        raise driver.ReleaseError("Trusted native baseline inputs changed")
     artifacts = receipt.get("artifacts")
     expected = {name for stage in completed if stage in DIRECTORIES for name in DIRECTORIES[stage]}
     if not isinstance(artifacts, dict) or artifacts.keys() != expected:
         raise driver.ReleaseError("Local release artifact stage coverage differs from its receipt")
+    inputs = native_inputs()
+    if receipt.get("native_inputs") != inputs and not (accepted and complete and accepted_candidate(receipt, inputs)):
+        raise driver.ReleaseError("Trusted native baseline inputs changed")
     if "check" in completed:
         check_receipt(receipt.get("check"), version, receipt["baseline"], head)
     for stage in (stage for stage in completed if stage in DIRECTORIES):
@@ -161,10 +175,13 @@ def read_receipt(directory, commit=None, complete=False):
     return receipt
 
 
-def validate_receipt(directory, commit=None):
-    """Validate all recorded output bytes and source identity without building or networking."""
+def validate_receipt(directory, commit=None, accepted=False):
+    """Validate all recorded output bytes and source identity without building or networking.
+
+    With accepted, the trusted baseline index can already name this release as its latest baseline.
+    """
     driver.native_python_prerequisites()
-    receipt = read_receipt(directory, commit, complete=True)
+    receipt = read_receipt(directory, commit, complete=True, accepted=accepted)
     driver.private_artifacts([Path(directory) / area for area in ("native", "browser")])
     return receipt
 

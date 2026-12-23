@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Compare real generated native clients and the built Node addon on one PTY fixture.
+"""Compare real generated native clients and the installed Node SDK on one PTY fixture.
 
 Example (reuse a release library and the repository-local Kotlin toolchain):
   python3 crates/bindings/conformance/run.py --languages python swift kotlin \
       --library target/bindings/python/libterminal_engine_bindings.so
 
-Add node to --languages after building crates/node. No packages are downloaded.
+Add node to --languages with --node-package pointing to an installed @terminal-engine/node.
 """
 import argparse
 import json
@@ -60,8 +60,9 @@ def main():
     parser.add_argument("--fixture", type=Path, default=Path(__file__).with_name("local-pty.tsv"))
     parser.add_argument("--library", type=Path, help="reuse an existing native SDK library")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "target/conformance")
-    parser.add_argument("--node-command", default="node crates/node/tests/conformance.cjs",
-                        help="command for the already-built Node adapter; no shell evaluation")
+    parser.add_argument("--node-command", default="node crates/bindings/typescript/tests/conformance.cjs",
+                        help="command for the installed generated Node adapter; no shell evaluation")
+    parser.add_argument("--node-package", type=Path, help="installed @terminal-engine/node package directory")
     parser.add_argument("--receipt", type=Path, help="write the compared per-language results as JSON")
     parser.add_argument("--timeout", type=float, default=180, help="per-command deadline in seconds")
     args = parser.parse_args()
@@ -69,6 +70,8 @@ def main():
     expected = fixture_expectations(fixture)
     environment = os.environ.copy()
     environment["TERMINAL_ENGINE_CONFORMANCE_FIXTURE"] = str(fixture)
+    if args.node_package:
+        environment["TERMINAL_ENGINE_NODE_PACKAGE"] = str(args.node_package.resolve())
     environment.setdefault("PYTHON", sys.executable)
     environment.setdefault("CARGO_TARGET_DIR", str(ROOT / "target/graphics"))
     archive = ROOT / "target/sources/ghostty.tar.gz"

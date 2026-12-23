@@ -428,13 +428,19 @@ These local builds target the build host, not iOS or Android. For verified relea
 
 ## Native Node.js
 
-Run `npm --prefix crates/node run build` with the native inputs configured.
-This builds a napi-rs addon, the JavaScript package and a host-specific binary package under `crates/node/dist`.
-Run `npm --prefix crates/node run test:package` to test an installed package pair.
-The N-API addon uses Rust session owners directly, not the C ABI. Only use it from trusted code.
-See the [Node.js guide](node.md) for offline installation, runnable examples and lifecycle rules.
+Use `@terminal-engine/node` for the generated JavaScript and TypeScript API over the [shared C SDK](#native-c-sdk).
+Node.js 18 or later is required. CommonJS and ESM use the same runtime.
+The package includes local sessions, observers and documents, plus remote, device and directory APIs from its full SDK profile.
+Available APIs do not grant remote access, writer ownership or device approval.
+Only load trusted native packages.
+See the [Node.js guide](node.md) for build commands, offline installation, migration and lifecycle rules.
 
-After building the addon, compare the same PTY scenarios across the four native clients:
+The seven-SDK export contains one self-contained Linux x86-64 glibc npm tarball.
+Multi-platform npm installation uses the same runtime with a matching optional native package.
+The six Node package targets do not expand the stable C ABI's supported-target contract.
+Verify installed consumers on each target before claiming execution support.
+
+After building the packages, compare the same PTY scenarios across the four native clients:
 
 ```sh
 python3 crates/bindings/conformance/run.py --languages python swift kotlin node
@@ -519,10 +525,11 @@ Retain a verified offline copy before relying on it.
 
 ### Build JavaScript/TypeScript, Go and C# packages
 
-
-The Node.js client queues up to 4,096 events or 8 MiB per session.
+The Node bridge queues up to 4,096 events or 8 MiB per session.
 If JavaScript falls behind, `EventListener.on_overflow` reports the missing sequence range, event count and output bytes.
 Without that handler, Node emits `TERMINAL_ENGINE_EVENT_OVERFLOW`. Exit and drain notifications remain available.
+Events emitted before a native call returns reach JavaScript before that call's promise settles, including shutdown.
+See [bounded event capture](node.md#bounded-event-capture) before retaining raw output.
 In Go, `Close` prevents new work without waiting for active calls. You can still cancel or shut down an active operation.
 In Swift, call `try validateNativeSDK()` before nonthrowing operations to handle a mismatched library.
 For a source build, use a trusted full SDK on x86-64 Linux with glibc. Run these commands from the checkout:
@@ -538,9 +545,10 @@ feed=$(mktemp -d)
 bash crates/bindings/csharp/package.sh "$sdk" "$feed"
 ```
 
-- **Node.js 20+:** Install the tarball with `npm install "$js"` in the application. Import `@terminal-engine/native` for the asynchronous API and TypeScript declarations.
-  Keep `TERMINAL_ENGINE_SDK_PREFIX` set at runtime. The build needs Node headers, a C++ compiler and npm access or cached development dependencies.
-  Await `shutdown()` before `dispose()`. The separate `@terminal-engine/node` package uses the Rust API directly.
+- **Node.js 18+:** Install the self-contained tarball with `npm install --ignore-scripts --offline --omit=optional "$js"`.
+  Import `@terminal-engine/node` for the asynchronous API and included TypeScript declarations.
+  The tarball includes the bridge, C library, schema, metadata and notices. No SDK path override is required.
+  Await `shutdown()` before `dispose()`. See the [Node.js guide](node.md) for ownership and library replacement.
 - **Go 1.23+:** Use a local `replace` directive for `github.com/reyamira/terminal-engine/sdk/go` pointing to `$sdk/go`.
   Enable cgo. Set `CGO_CFLAGS="-I$sdk/include"` and `CGO_LDFLAGS="-L$sdk/lib"` when building.
   Set `LD_LIBRARY_PATH="$sdk/lib"` when running. Close owned handles after use.

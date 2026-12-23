@@ -14,7 +14,7 @@ export const descriptions = {
   reproduction: 'Capture command inputs and execution evidence for reproducible analysis and offline replay.',
   'client-interfaces': 'Choose browser, native, and generated client interfaces for interactive sessions and replay.',
   python: 'Embed local terminal sessions or connect to approved remote hosts from Python.',
-  node: 'Integrate local PTY sessions into Node.js applications with native bindings and TypeScript interfaces.',
+  node: 'Use one C-backed Node.js and TypeScript SDK for local sessions, remote clients, and approved device access.',
   remote: 'Connect SSH and container adapters or use authenticated native remote sessions with reconnection.',
   supervisor: 'Keep live PTYs outside the application so shells survive UI exits and device-service restarts.',
   device: 'Share a local session broker across approved applications and remote hosts with separate identities.',
