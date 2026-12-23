@@ -46,6 +46,10 @@ let package = Package(
 SWIFT
 options=(--package-path "$consumer" --scratch-path "$build/products"
     --cache-path "$build/cache/swiftpm" --configuration release)
+# Routine CI checks keep the installed consumer and replay, without optimization.
+if [[ ${TE_CI_SWIFT_ONONE:-0} == 1 ]]; then
+    options+=(-Xswiftc -Onone)
+fi
 swift build "${options[@]}"
 binaries=$(swift build "${options[@]}" --show-bin-path)
 
