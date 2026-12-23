@@ -19,6 +19,14 @@ The guides on `main` describe the current checkout and can include unreleased ad
 Use the matching release source for registry consumers.
 Use path dependencies when you need unreleased features.
 
+## 2.0.0 candidate
+
+This checkout prepares 2.0.0. It does not declare a published release.
+The [Node.js migration](#changes-after-170-for-the-200-candidate) requires application changes.
+The historical 1.x contract below does not promise source compatibility across the major boundary.
+The stable native C ABI remains family 1, with the existing supported target and forward contract.
+Package version 2.0.0 does not authorize an incompatible C ABI change.
+
 ## Contract for 1.x
 
 Version 1.0.0 is the stable baseline. Release candidates are for testing.
@@ -240,7 +248,7 @@ A live process needs a live owner. Recovery files cannot replace the [supervisor
 
 ## Upgrade notes
 
-### Unreleased Node.js/TypeScript migration
+### Changes after `1.7.0` for the `2.0.0` candidate
 
 This checkout consolidates the generated API and CLI in `@terminal-engine/node`.
 The generated source API remains preview; the stable C ABI contract remains unchanged.

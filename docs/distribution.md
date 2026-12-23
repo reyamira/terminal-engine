@@ -147,7 +147,7 @@ PTY exercise. They test engine contracts, not the applications themselves.
 The checks require `/bin/sh` and `stty`. By default they need no display.
 Use `--acceptance gizmo --gpu required` to require GPU coverage.
 
-All eight workspace packages target `1.7.0`, with exact local dependency versions.
+All eight workspace packages target `2.0.0`, with exact local dependency versions.
 Seven packages support registry publication. `terminal-engine-bindings` is not a registry crate.
 See the [native SDK guide](client-interfaces.md#native-c-sdk) for all seven language clients.
 
@@ -1162,24 +1162,26 @@ Never publish the client baseline or compiled test clients. Preserve the baselin
 
 Before release, review package names, licenses and native source notices.
 Install `tomlkit` for `prepare`. Use a major version bump for incompatible changes.
-Prepare `1.7.0`, then verify it against the published `1.6.0`:
+Prepare the next major candidate against the published `1.7.0` baseline:
 
 ```sh
-python3 scripts/release.py prepare 1.7.0
+python3 scripts/release.py prepare 2.0.0
 ```
 
 The driver accepts canonical `MAJOR.MINOR.PATCH` and `MAJOR.MINOR.PATCH-rc.N` versions, with a positive RC number.
 It rejects leading zeroes, other prerelease names, build metadata and whitespace.
 For a release candidate, use `prepare 1.0.0-rc.1`, then `prepare 1.0.0-rc.2` for the next candidate.
 Use `prepare 1.0.0` for the stable release.
-Each command updates exact sibling pins, Node package versions, lockfiles and current documentation references.
-Historical API baselines stay unchanged.
+Each command updates exact sibling pins, the browser npm version, lockfiles and current documentation references.
+The Node package producer reads its version from the matching C SDK.
+Historical API baselines, signed 1.7.0 artifacts and accepted release records stay unchanged.
+Preparation does not publish a release or change the stable C ABI family.
 
 Review the version changes, exact sibling pins, lockfiles and license inventory.
 Commit the candidate before running the release checks:
 
 ```sh
-python3 scripts/release.py check 1.6.0
+python3 scripts/release.py check 1.7.0
 ```
 
 The argument to `check` is the **previous** registry version. The command
@@ -1189,7 +1191,7 @@ command to resume after a failure. Neither `prepare` nor `check` uploads crates.
 Use a Linux native-offscreen build host with the pinned native inputs above.
 
 For just the compatibility and feature checks, run
-`bash scripts/check-release.sh 1.6.0`. Append `--api-only` or `--features-only`
+`bash scripts/check-release.sh 1.7.0`. Append `--api-only` or `--features-only`
 to select one stage. Do not set `DOCS_RS` in your shell.
 Published RC versions can also serve as API baselines, for example `check 1.0.0-rc.1`.
 Use the full version, including the RC suffix, for `publish` and `verify`.
@@ -1201,7 +1203,7 @@ for remote protocols, generated bindings, native checkpoints, and upgrade notes.
 The gate uses `cargo-hack`, `cargo-semver-checks` and `cargo-public-api`
 with a nightly Rust toolchain. Compare against a published version, not a Git ref.
 Review each package's additions, removals and signature changes under
-`$CARGO_TARGET_DIR/api-diff/1.6.0/` (default `target/graphics/api-diff/1.6.0/`).
+`$CARGO_TARGET_DIR/api-diff/1.7.0/` (default `target/graphics/api-diff/1.7.0/`).
 The reports include full, default and no-default-feature surfaces for each published library.
 Version-aware semver checks enforce release policy. Breaking releases also retain a compatible-release diagnostic.
 Review the [Rust API gate](development.md#rust-api-review-and-release-checks) for report formats, experimental boundaries and limits.
@@ -1217,11 +1219,11 @@ Only the explicit `publish` command uploads crates. It requires registry
 credentials and the candidate and baseline versions, in that order:
 
 ```sh
-python3 scripts/release.py publish 1.7.0 1.6.0
+python3 scripts/release.py publish 2.0.0 1.7.0
 ```
 
 To check published archive checksums and source revision without uploading,
-run `python3 scripts/release.py verify 1.7.0` from the released revision.
+run `python3 scripts/release.py verify 2.0.0` from the released revision.
 After an interrupted upload, rerun `publish` to check which archives reached
 crates.io. If any are still missing, confirm their absence before adding
 `--resume`. The driver rejects any conflicting archive or source revision.

@@ -6,9 +6,10 @@ The full SDK profile includes local sessions, observers, documents, remote clien
 Node.js 18 or later is required. The bridge uses Node-API 8.
 Native waits and shutdown joins run outside the JavaScript event loop.
 
-This guide describes the unreleased checkout migration.
+This guide describes the unreleased 2.0.0 migration.
 Published 1.7.0 archives retain their original APIs, package names and signed records.
 For those archives, use the documentation from the matching release source.
+For a 1.7.0 application, start with [migration guidance](#migrate-existing-node-applications).
 
 ## Build and install
 
@@ -345,24 +346,198 @@ See [all-seven-SDK checks](client-interfaces.md#check-all-seven-sdks) for preser
 
 ## Migrate existing Node applications
 
-For the former generated package, change imports from `@terminal-engine/native` to `@terminal-engine/node`.
-The shared generated API keeps its schema-driven shape.
-Replace the package as a unit; do not retain a second runtime or copy its native bridge between packages.
+### Choose the correct upgrade path
 
-For the former direct Rust Node addon, apply these source changes:
+Version 1.7.0 had two different Node packages:
 
-| Former `@terminal-engine/node` API | Unified C-backed API |
+- `@terminal-engine/node` used the direct Rust addon and camel-case methods.
+- `@terminal-engine/native` used the generated C SDK and snake-case methods.
+
+Version 2.0.0 replaces both with the C-backed `@terminal-engine/node`.
+The name stays the same for direct-addon users, but its source API changes.
+This is not a library-only upgrade. Update application code and its package lock together.
+No old runtime aliases or camel-case facade remain.
+
+Install the complete 2.0.0 bundled archive, or the JavaScript archive and matching host-native archive.
+Use the [build and install commands](#build-and-install) while 2.0.0 remains unreleased.
+After registry publication, pin `@terminal-engine/node` to `2.0.0` and keep optional dependencies enabled.
+Remove a direct dependency on `@terminal-engine/native` or an old native package from the application.
+Replace any explicitly pinned native dependency with its exact 2.0.0 counterpart.
+Do not copy a 1.7.0 `.node` file into the new package.
+Restart the application after installation.
+
+For former `@terminal-engine/native` clients, change every import to `@terminal-engine/node`.
+The shared generated API keeps its schema-driven shape and explicit handle disposal.
+The bundled installation no longer needs `TERMINAL_ENGINE_SDK_PREFIX` at runtime.
+Remove that setting unless you deliberately test a [replacement library](#versions-and-library-replacement).
+Check the selected SDK's features before using remote, device or directory APIs.
+
+### Port the direct addon
+
+| 1.7.0 direct `@terminal-engine/node` API | Unified 2.0.0 API |
 | --- | --- |
-| `Session.spawn(options)` | `Session.spawn_with_options(new SpawnOptions({...}), listener)` |
-| Camel-case option and observation fields | Schema names such as `pending_operation_limit`, `exit_code` and `output_drained` |
+| `Session.spawn(options)` | `Session.spawn_with_options(new SpawnOptions({...}), listener)`, or `Session.spawn(program, arguments, columns, rows, listener)` |
+| Omitted launch fields | Supply `arguments`, dimensions, `working_directory`, `environment` and `inherit_environment` when constructing `SpawnOptions` |
+| Plain policy objects and string enums | Generated records and variants, such as `new TerminalSettings({...})` and `ReplyPolicy.HostManaged` |
+| Camel-case fields | Snake-case fields, such as `pending_operation_limit`, `exit_code` and `output_drained` |
+| Optional fields absent or `undefined` | Nullable generated fields use `null`; omit constructor fields only when their declaration supplies a default |
 | `waitText()` / `waitExit()` return observations | `wait_text()` / `wait_exit()` return owned operations; await `result()`, then `dispose()` |
+| `wait(conditionJson, timeout)` | Create an owned `Condition` with `Condition.from_json(conditionJson)`, then call `wait(condition, timeout)` |
 | Wait option `{ signal }` | `waitResult(operation, { signal })`, followed by operation disposal |
-| `send(bytes)` and receipt fields | `send(bytes, guard)` returns an owned receipt with async `start()`, `end()` and `session_id()` |
-| `EngineError.code` | Generated error classes and `.tag`, such as `BindingError` and `TimedOut` |
+| `send(bytes)` and receipt fields | `send(bytes, null)` returns an owned receipt with async `start()`, `end()` and `session_id()` |
+| Optional revision guard `{ frame }` | `new RevisionGuard({ frame, output: null, signal: null })`; pass `null` for no guard |
+| `key(text, enter, guard)` | `key(new KeyInput({...}), guard)` with explicit physical key, action, modifiers and text |
+| `paste(bytes)` / `read()` | `paste(bytes, null)` / `read('viewport', 'plain')` |
+| `inputDelivery(receipt).state` string | `(await input_delivery(receipt)).state.tag`, such as `Delivered` |
+| `EngineError.code === 'TIMED_OUT'` | `error instanceof BindingError && error.tag === 'TimedOut'` |
 | `outputLimit` / `takeEvents()` | Optional `EventCollector(limit)` listener and async `take()` |
+| Flat events with `kind: 'output'` or `exitCode` | `{ sequence, event }`, with `event.tag === 'Output'` or `event.tag === 'Exit'` and `event.code` |
 | `effectiveConfiguration()` / `submitHostReply()` | `effective_configuration()` / `submit_host_reply()` |
 | Session-only shutdown | Await shutdown, then dispose every owned handle |
 
-No old runtime aliases or camel-case facade remain.
+For `key()`, committed text excludes control characters.
+Use `PhysicalKey.Enter` with empty text for Enter, not a newline in `KeyInput.text`.
+Use `PhysicalKey.Unidentified` for committed text without a known physical key.
+Keep receipt disposal for `key()` as well as `send()`.
+`paste()` still returns no receipt.
+
+`BindingError.Engine` carries an engine `category` and `detail`; it is not the old `EngineError`.
+Handle `EventOverflowError` separately from native errors.
+Use generated error tags and enum variants, not automatic uppercase-to-camel-case conversion.
+Revisions remain `bigint`. Do not serialize them through ordinary `JSON.stringify`.
+
+Custom condition waits also change ownership.
+Replace `await session.wait(conditionJson, 3000, { signal })` with this form:
+
+```javascript
+const condition = await te.Condition.from_json(conditionJson);
+try {
+  const operation = await session.wait(condition, 3000);
+  try {
+    const observation = await te.waitResult(operation, { signal });
+    console.log(observation.text);
+  } catch (error) {
+    if (!(error instanceof te.BindingError && error.tag === 'Cancelled')) throw error;
+  } finally {
+    await operation.dispose();
+  }
+} finally {
+  await condition.dispose();
+}
+```
+
+Here, `conditionJson` is the existing condition JSON and `signal` is the application's `AbortSignal`.
+Cancellation leaves the session open. It does not retract admitted input.
+
+Replace `await session.key('', true)` with an explicit Enter event:
+
+```javascript
+const receipt = await session.key(new te.KeyInput({
+  action: te.KeyAction.Press,
+  physical_key: te.PhysicalKey.Enter,
+  modifiers: 0, consumed_modifiers: 0, unshifted_codepoint: null,
+  text: '', composing: false,
+}), null);
+try {
+  console.log('Admitted bytes:', await receipt.end() - await receipt.start());
+} finally {
+  await receipt.dispose();
+}
+```
+
+### Before: direct addon 1.7.0
+
+This complete example waits for a shell, sends one line, and checks the drained exit.
+Run it only with the original 1.7.0 direct-addon package.
+
+```javascript
+const { Session } = require('@terminal-engine/node');
+
+async function main() {
+  const session = await Session.spawn({
+    program: '/bin/sh',
+    arguments: ['-c', 'printf "ready\\n"; read answer; printf "answer=%s\\n" "$answer"'],
+    outputLimit: 4096,
+  });
+  try {
+    await session.waitText('ready', 3000);
+    const receipt = await session.send(Buffer.from('hello\n'));
+    console.log('Admitted bytes:', receipt.end - receipt.start);
+    const final = await session.waitExit(3000);
+    if (final.exitCode !== 0 || !final.outputDrained || !final.text.includes('answer=hello')) {
+      throw new Error('Shell exchange failed');
+    }
+    const output = (await session.takeEvents()).filter(event => event.kind === 'output');
+    console.log('Output events:', output.length);
+  } finally {
+    await session.shutdown();
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
+```
+
+### After: unified 2.0.0
+
+Save this as `migrate-2.cjs` in an application with the new package installed.
+It performs the same exchange and releases each native handle.
+The helper consumes one wait result and releases its operation, including on failure.
+
+```javascript
+const te = require('@terminal-engine/node');
+
+/** @param {import('@terminal-engine/node').WaitOperation} operation */
+async function complete(operation) {
+  try { return await operation.result(); } finally { await operation.dispose(); }
+}
+
+async function main() {
+  const events = new te.EventCollector(4096);
+  const session = await te.Session.spawn_with_options(new te.SpawnOptions({
+    program: '/bin/sh',
+    arguments: ['-c', 'printf "ready\\n"; read answer; printf "answer=%s\\n" "$answer"'],
+    columns: 80, rows: 24,
+    working_directory: null, environment: {}, inherit_environment: true,
+  }), events);
+  try {
+    await complete(await session.wait_text('ready', 3000));
+    const receipt = await session.send(Buffer.from('hello\n'), null);
+    try {
+      console.log('Admitted bytes:', await receipt.end() - await receipt.start());
+    } finally {
+      await receipt.dispose();
+    }
+    const final = await complete(await session.wait_exit(3000));
+    if (final.exit_code !== 0 || !final.output_drained || !final.text.includes('answer=hello')) {
+      throw new Error('Shell exchange failed');
+    }
+    const output = (await events.take()).filter(({ event }) => event.tag === 'Output');
+    console.log('Output events:', output.length);
+  } finally {
+    try { await session.shutdown(); } finally { await session.dispose(); }
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
+```
+
+Run `node migrate-2.cjs`. It must report `Admitted bytes: 6n` and complete without an error.
+The output event count can vary. Do not use that count as a success condition.
+For ESM, replace the `require` line with `import * as te from '@terminal-engine/node'` and use `.mjs`.
+For TypeScript, use the same import and type the helper parameter as `te.WaitOperation`.
+
+After a source package build, check the example against its included generated declarations:
+
+```sh
+"$out/package/node_modules/.bin/tsc" --allowJs --checkJs --noEmit --strict \
+  --skipLibCheck --target es2022 --module node16 --moduleResolution node16 \
+  --typeRoots "$out/package/node_modules/@types" migrate-2.cjs
+```
+
+Use the absolute `out` path from [build and install](#build-and-install).
+This checks application calls without rebuilding the native SDK.
+Run the packaged-consumer check before deployment, and test on the application's actual Node version and native target.
+Exercise cancellation, overflow handling and application-specific permissions as well as a successful shell exchange.
+The [cancellation example](#ownership-waits-and-cancellation) shows the new `AbortSignal` contract.
+An application that never requests raw output should pass `null` instead of creating an `EventCollector`.
+
 Generated language source APIs remain preview.
 This migration does not change the historical 1.7.0 payload or widen the stable C ABI target contract.
