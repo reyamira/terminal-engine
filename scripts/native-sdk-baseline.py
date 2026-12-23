@@ -35,7 +35,7 @@ CHECKOUT = Path(__file__).resolve().parents[1]
 LANGUAGES = ("c", "csharp", "go", "kotlin", "python", "swift", "typescript")
 SWIFT_PROOFS = {f"bin/{name}" for name in ("LocalProof", "RemoteProof", "DeviceProof")}
 SWIFT_RUNTIME = re.compile(
-    rb"(?:/usr/lib/swift/linux|/usr/share/swift/usr/lib/swift/linux"
+    rb"(?:/usr/lib/swift/linux|/usr/lib/swift/usr/lib/swift/linux|/usr/share/swift/usr/lib/swift/linux"
     rb"|/opt/hostedtoolcache/swift-Ubuntu/[0-9]+\.[0-9]+(?:\.[0-9]+)?/x64/usr/lib/swift/linux)")
 
 

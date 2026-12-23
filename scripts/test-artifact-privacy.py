@@ -146,7 +146,7 @@ class ArtifactPrivacyTests(unittest.TestCase):
         self.assertIn("local-or-hosted-path", self.categories(elf(b"/home/builder/src/private.c", section_name=b".debug_info")))
 
     def test_private_swift_runtime_allowance_stays_file_scoped(self):
-        runtimes = (b"/usr/lib/swift/linux", b"/usr/share/swift/usr/lib/swift/linux",
+        runtimes = (b"/usr/lib/swift/linux", b"/usr/lib/swift/usr/lib/swift/linux", b"/usr/share/swift/usr/lib/swift/linux",
                     b"/opt/hostedtoolcache/swift-Ubuntu/6.2.1/x64/usr/lib/swift/linux")
         for runtime in runtimes:
             with self.subTest(runtime=runtime):
