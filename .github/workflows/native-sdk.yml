@@ -7,12 +7,18 @@ on:
         description: >-
           clients runs the routine seven-SDK gate; full-clients runs it with release toolchains and settings;
           platforms runs only the native hosts and Alpine; full runs full-clients and platforms.
+          node-macos and node-macos-arm64 run installed Node packages on Apple Silicon; node-macos-intel runs only Intel;
+          node-linux runs ARM64 glibc and both musl hosts; node-platforms runs Apple Silicon and those three Linux hosts.
         type: string
         required: true
       apple_runner:
         description: 'Apple Silicon provider.'
         type: string
         default: blacksmith
+      intel_macos:
+        description: 'Also validate native C and installed Python on Intel macOS.'
+        type: boolean
+        default: false
       vt_artifact:
         type: string
         default: ''
@@ -50,15 +56,19 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: 'Validation scope. platforms omits the seven-SDK gate. A pinned release SHA runs Apple Silicon only with platforms or full.'
+        description: 'Node scopes: node-macos and node-macos-arm64 use Apple Silicon; node-macos-intel uses Intel only; node-linux uses three Linux hosts; node-platforms excludes Intel.'
         type: choice
         default: full
-        options: [clients, platforms, full]
+        options: [clients, platforms, full, node-macos, node-macos-arm64, node-macos-intel, node-linux, node-platforms]
       apple_runner:
-        description: 'Apple Silicon provider. Use GitHub if Blacksmith is unavailable. Third-party charges may apply.'
+        description: 'Apple Silicon provider. Node scopes accept github or blacksmith. Any Intel Mac uses GitHub. Third-party charges may apply.'
         type: choice
         default: blacksmith
         options: [blacksmith, github, namespace-6x14, namespace-12x28, blacksmith-12vcpu]
+      intel_macos:
+        description: 'Also validate native C and installed Python on Intel macOS. Not used by Node scopes or pinned Apple Silicon checks.'
+        type: boolean
+        default: false
       release_sha:
         description: 'Optional full commit SHA to check on Apple Silicon only.'
         type: string
@@ -73,13 +83,14 @@ permissions:
 jobs:
   invalid-request:
     if: >-
-      ${{ !contains(fromJSON('["clients","full-clients","platforms","full"]'), inputs.scope) ||
+      ${{ !contains(fromJSON('["clients","full-clients","platforms","full","node-macos","node-macos-arm64","node-macos-intel","node-linux","node-platforms"]'), inputs.scope) ||
           !contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) ||
+          (startsWith(inputs.scope, 'node-') && !contains(fromJSON('["blacksmith","github"]'), inputs.apple_runner)) ||
           (inputs.release_sha && !contains(fromJSON('["platforms","full"]'), inputs.scope)) }}
     runs-on: ubuntu-24.04
     steps:
       - run: |
-          echo '::error::Choose a supported runner and scope. A pinned Apple SHA requires platforms or full scope.'
+          echo '::error::Choose a supported runner and scope. Node scopes require github or blacksmith. A pinned Apple SHA requires platforms or full.'
           exit 2
 
   seven-sdks:
@@ -412,6 +423,126 @@ jobs:
         run: |
           echo 'The seven-language upgrade gate runs on Ubuntu 24.04 x86_64 glibc. Saved binaries require the capture host libc or newer. See the gate result; artifacts do not prove older Linux or other SDK platforms.' >> "$GITHUB_STEP_SUMMARY"
 
+  node-platform:
+    # A direct manual scope never allocates release, seven-language or other platform jobs.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' &&
+          contains(fromJSON('["node-macos","node-macos-arm64","node-macos-intel","node-linux","node-platforms"]'), inputs.scope) &&
+          contains(fromJSON('["blacksmith","github"]'), inputs.apple_runner) && !inputs.release_sha }}
+    name: Installed Node package / ${{ matrix.target }}
+    runs-on: >-
+      ${{ matrix.target == 'x86_64-apple-darwin' && 'macos-15-intel' ||
+          matrix.target == 'aarch64-apple-darwin' &&
+            ((github.event.repository.fork || inputs.apple_runner == 'github') && 'macos-15' || 'blacksmith-6vcpu-macos-15') ||
+          startsWith(matrix.target, 'aarch64-') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: >-
+          ${{ fromJSON(inputs.scope == 'node-macos-intel' && '["x86_64-apple-darwin"]' ||
+            contains(fromJSON('["node-macos","node-macos-arm64"]'), inputs.scope) && '["aarch64-apple-darwin"]' ||
+            inputs.scope == 'node-linux' && '["aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]' ||
+            '["aarch64-apple-darwin","aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify native host
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          case "$TARGET" in
+            x86_64-*) test "$(uname -m)" = x86_64 ;;
+            aarch64-*) test "$(uname -m)" = arm64 || test "$(uname -m)" = aarch64 ;;
+          esac
+          case "$TARGET" in
+            *-apple-darwin)
+              test "$(uname -s)" = Darwin
+              test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+              ;;
+            *-linux-*) test "$(uname -s)" = Linux ;;
+          esac
+          echo "NODE_PLATFORM_OUTPUT=$RUNNER_TEMP/node-platform-$TARGET" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@1.96.0
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+      - uses: actions/setup-python@v5
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        with:
+          node-version: '22'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: false
+      - name: Ensure the GNU Linux application fixture
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          if ! command -v vim >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends vim
+          fi
+      - name: Verify native package prerequisites
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+          for tool in cc c++ git npm stty dd vim; do command -v "$tool"; done
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { accessSync } from "node:fs";
+            import { dirname, resolve } from "node:path";
+            const expected = process.env.TARGET.startsWith("aarch64-") ? "arm64" : "x64";
+            assert.equal(process.arch, expected);
+            accessSync(resolve(dirname(process.execPath), "../include/node/node_api.h"));
+          '
+      - uses: actions/cache/restore@v4
+        id: node-cache
+        with:
+          path: &node-cache-paths |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/node-platform/${{ matrix.target }}
+            .zig-cache
+          key: node-platform-v1-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-node22-release0-${{ hashFiles('crates/c/Cargo.lock', 'crates/**/Cargo.toml', 'Cargo.toml', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-node-platform.sh') }}
+          restore-keys: node-platform-v1-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-node22-release0-
+      - name: Build and validate both installed Node deliveries
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p "$NODE_PLATFORM_OUTPUT"
+          bash scripts/check-node-platform.sh "$TARGET" "$NODE_PLATFORM_OUTPUT"
+      - name: Save verified dependency cache
+        if: github.ref == 'refs/heads/main' && steps.node-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *node-cache-paths
+          key: ${{ steps.node-cache.outputs.cache-primary-key }}
+      - name: Preserve exact tested Node archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-node-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          path: |
+            ${{ env.NODE_PLATFORM_OUTPUT }}/node/bundled/*.tgz
+            ${{ env.NODE_PLATFORM_OUTPUT }}/node/npm/*.tgz
+      - name: Report Node coverage limits
+        if: always()
+        run: |
+          echo 'See the check result for bundled and npm-installed CJS, ESM, TypeScript, CLI, local PTY, cancellation and application conformance on Node 22. No older OS, other Node major, remote/device transport or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
+
   native-platform:
     # Reusable workflows inherit the caller's event. PRs must never allocate native hosts.
     if: >-
@@ -423,11 +554,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # These are ARM Linux and both Macs; pinned releases use only Apple Silicon.
+        # ARM Linux and Apple Silicon are standard; Intel requires explicit opt-in.
         # Forks use GitHub capacity. A manual provider choice never masks a test failure.
         runner: >-
-          ${{ fromJSON(format('[{0}"{1}"]',
-            inputs.release_sha && ' ' || '"ubuntu-24.04-arm","macos-15-intel",',
+          ${{ fromJSON(format('[{0}{1}"{2}"]',
+            inputs.release_sha && ' ' || '"ubuntu-24.04-arm",',
+            !inputs.release_sha && inputs.intel_macos && '"macos-15-intel",' || '',
             (github.event.repository.fork || inputs.apple_runner == 'github') && 'macos-15' ||
             inputs.apple_runner == 'namespace-6x14' && 'nscloud-macos-sequoia-arm64-6x14' ||
             inputs.apple_runner == 'namespace-12x28' && 'nscloud-macos-sequoia-arm64-12x28' ||

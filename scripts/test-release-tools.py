@@ -77,12 +77,30 @@ class HostedEvidence(unittest.TestCase):
         self.assertEqual(record["jobs"][jobs[1]["name"]], 99)
         self.assertEqual((record["commit"], record["run_id"]), (COMMIT, 7))
 
+    def test_intel_is_optional_but_historical_claims_require_real_success(self):
+        intel, = hosted.OPTIONAL_PLATFORM_JOBS[0]
+        jobs = hosted_jobs()
+        record = verifier.platform_evidence(hosted_run(), pages(jobs), COMMIT)
+        self.assertNotIn(intel, record["jobs"])
+        jobs.append(job(intel, 99))
+        record = verifier.platform_evidence(hosted_run(), pages(jobs), COMMIT)
+        self.assertEqual(record["jobs"][intel], 99)
+        for changes in (dict(conclusion="skipped"), dict(conclusion="failure"),
+                        dict(run_id=8), dict(head_sha="d" * 40), dict(run_attempt=3),
+                        dict(run_attempt=0), dict(id=0)):
+            with self.subTest(changes), self.assertRaises(ValueError):
+                verifier.platform_evidence(hosted_run(), pages([*jobs[:-1], jobs[-1] | changes]), COMMIT)
+        apple = next(choices for choices in verifier.PLATFORM_JOBS if len(choices) > 1)
+        with self.assertRaises(ValueError):
+            verifier.platform_evidence(hosted_run(), pages([item for item in jobs if item["name"] not in apple]), COMMIT)
+
     def test_rejects_untrusted_runs(self):
         for changes in (dict(head_sha="d" * 40), dict(head_branch="topic"), dict(event="push"),
                         dict(path=".github/workflows/other.yml"), dict(display_title=f"linux / {COMMIT}"),
                         dict(display_title="platform / " + "d" * 40), dict(head_repository=None),
                         dict(repository={"full_name": "fork/repo"}), dict(status="in_progress"),
-                        dict(conclusion="failure")):
+                        dict(conclusion="failure"), dict(id=0), dict(id=True),
+                        dict(run_attempt=0), dict(run_attempt=True)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 verifier.platform_evidence(hosted_run(**changes), pages(hosted_jobs()), COMMIT)
 
@@ -114,6 +132,14 @@ class HostedEvidence(unittest.TestCase):
         ):
             with self.subTest(manifest=manifest, commit=commit), self.assertRaises(ValueError):
                 verifier.check_evidence(bad, manifest, commit)
+        for changes in ({"run_id": 0}, {"run_attempt": 0},
+                        {"jobs": hosted["jobs"] | {"invented platform": 99}},
+                        {"jobs": hosted["jobs"] | {next(iter(hosted["jobs"])): 0}},
+                        {"jobs": dict.fromkeys(hosted["jobs"], 99)}):
+            with self.subTest(changes), self.assertRaises(ValueError):
+                verifier.check_evidence(evidence | {"hosted_platforms": hosted | changes},
+                                        {"local_checks": claims}, COMMIT)
+
 
     def test_import_rejects_bytes_or_evidence_before_writing_output(self):
         root = temporary(self)
@@ -222,6 +248,15 @@ class HostedRecovery(unittest.TestCase):
         self.upload(hosted.PACKAGE, 1)
         with self.assertRaises(ValueError):
             self.select(hosted.PACKAGE)
+
+    def test_release_signing_requires_optional_intel_only_when_selected(self):
+        intel, = hosted.OPTIONAL_PLATFORM_JOBS[0]
+        self.assertEqual(self.evidence(), "package_id=100\n")
+        self.execute(intel, 1, conclusion="failure")
+        with self.assertRaises(ValueError):
+            self.evidence()
+        self.rerun(intel)
+        self.assertEqual(self.evidence(), "package_id=100\n")
 
     def test_evidence_recovers_from_a_failed_platform_but_needs_every_job(self):
         # The run that signs is still in progress.

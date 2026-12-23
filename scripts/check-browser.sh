@@ -45,14 +45,14 @@ if [[ $wasm == true ]]; then
                 output=pkg-webgpu
                 name=terminal_engine_webgpu
             fi
-            "${module[@]}" "${features[@]}"
-            "$bindgen" --target web --remove-name-section --out-dir "$root/crates/wasm/example/$output" --out-name "$name" \
+            te_native_timed "browser $variant build" "${module[@]}" "${features[@]}"
+            te_native_timed "browser $variant bindings" "$bindgen" --target web --remove-name-section --out-dir "$root/crates/wasm/example/$output" --out-name "$name" \
                 "$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug/terminal_engine_wasm.wasm"
         done
     )
-    npm --prefix crates/wasm run check
+    te_native_timed 'browser JavaScript contracts' npm --prefix crates/wasm run check
 fi
 if [[ $host == true ]]; then
     te_native_rustflags "$root"
-    cargo test --locked --manifest-path crates/wasm/host/Cargo.toml --features iroh --lib --bins "${TE_NATIVE_CARGO_FLAGS[@]}"
+    te_native_timed 'browser host contracts' cargo test --locked --manifest-path crates/wasm/host/Cargo.toml --features iroh --lib --bins "${TE_NATIVE_CARGO_FLAGS[@]}"
 fi

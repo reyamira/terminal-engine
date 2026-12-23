@@ -35,11 +35,10 @@ kotlin_home=$(cd "$(dirname "$(readlink -f "$(command -v kotlinc)")")/.." && pwd
 build=$out/build
 client=$build/client
 mkdir -p "$build/consumer" "$client" "$out/packages"
-package=$(bash "$bindings/package-native.sh" kotlin --directory \
-    --library "$sdk/lib/libterminal_engine_interop.so.1" --out-dir "$build/generated")
-version=$("$PYTHON" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$package/BUILD.json")
-distribution="$out/packages/terminal-engine-kotlin-$version-x86_64-unknown-linux-gnu.jar"
-install -m644 "$package/terminal-engine.jar" "$distribution"
+bash "$bindings/package-native.sh" kotlin --directory \
+    --library "$sdk/lib/libterminal_engine_interop.so.1" --out-dir "$build/generated"
+install -m644 "$build/generated/"terminal-engine-kotlin-*-x86_64-unknown-linux-gnu.jar "$out/packages/"
+distribution=$(echo "$out/packages/"*.jar)
 cp "$distribution" "$client/terminal-engine.jar"
 # The consumer compiles against the preserved JAR, without generated SDK sources.
 rm -rf -- "$build/generated"

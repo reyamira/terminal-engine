@@ -13,6 +13,7 @@ Swift consumers add the emitted path as a local package dependency and use
 Kotlin consumers add terminal-engine.jar and JNA to their classpath, plus the
 Kotlin standard library. JNA loads the embedded host-native library automatically.
 The source jar contains the generated Kotlin API. No publishing occurs.
+The output directory also has the distribution archive of each language, with its version and target.
 Packages target only this host OS and architecture, not iOS, Android, or universal macOS.
 Keep the Swift package's lib directory with its sources for compilation.
 On Linux, stage its native library beside the application binary or under ../lib.
@@ -193,8 +194,17 @@ def jar(path, roots):
     write_zip(path, entries)
     write_checksum(path)
 
+record = json.loads((package / "BUILD.json").read_text())
+target = record["target"]
+triple = (f'{target["architecture"]}-unknown-linux-gnu' if target["os"] == "linux"
+          else f'{target["architecture"]}-apple-darwin')
+distribution = f'terminal-engine-{language}-{record["version"]}-{triple}'
 if language == "kotlin":
-    jar(package / "terminal-engine.jar", [(Path(classes), ""), (package / "resources", "")])
+    archive_path = package.parent / f"{distribution}.jar"
+    jar(archive_path, [(Path(classes), ""), (package / "resources", "")])
+    # The package directory was emptied above, so this name is free.
+    os.link(archive_path, package / "terminal-engine.jar")
+    write_checksum(package / "terminal-engine.jar")
     jar(package / "terminal-engine-sources.jar", [
         (source / "terminal_engine_bindings.kt", "terminal_engine_bindings.kt"),
         (package / "resources/META-INF/terminal-engine", "META-INF/terminal-engine/"),
@@ -202,11 +212,7 @@ if language == "kotlin":
 else:
     epoch = int(os.environ["SOURCE_DATE_EPOCH"])
     # Source-only bundle: never preserve absolute loader paths or build caches.
-    record = json.loads((package / "BUILD.json").read_text())
-    target = record["target"]
-    triple = (f'{target["architecture"]}-unknown-linux-gnu' if target["os"] == "linux"
-              else f'{target["architecture"]}-apple-darwin')
-    archive_path = package.parent / f'terminal-engine-swift-{record["version"]}-{triple}.tar.gz'
+    archive_path = package.parent / f"{distribution}.tar.gz"
     with archive_path.open("wb") as output:
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as compressed:
             with tarfile.open(fileobj=compressed, mode="w|", format=tarfile.PAX_FORMAT) as archive:

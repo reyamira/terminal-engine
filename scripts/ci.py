@@ -131,12 +131,14 @@ def plan(event, payload, repo):
     if event == "workflow_dispatch":
         # A dispatch without inputs uses the declared default, full.
         mode = payload.get("inputs", {}).get("mode") or "full"
-        if mode in ("prebuild-vt", "platform"):
+        if mode in ("prebuild-vt", "prebuild-browser", "platform"):
             if payload["ref"] not in ("main", "refs/heads/main") or payload["repository"]["fork"]:
                 raise ValueError(f"Mode {mode} requires the upstream main branch")
             if mode == "platform":
                 # privacy and release add only plan-job tests, never a build.
                 return {"platforms", "privacy", "release"}, "Platform-only companion to a local release"
+            if mode == "prebuild-browser":
+                return BROWSER_SCOPES | {"browser"}, "Prepare only the browser compiler and tool caches"
             return {"seed-vt"}, "Prepare only the Linux CI dependency"
         if mode == "linux":
             return ROUTINE, "Manual validation"

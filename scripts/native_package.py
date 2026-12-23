@@ -172,7 +172,9 @@ def cross_target(library, triple):
             needed = re.findall(r"\(NEEDED\).*\[([^\]]+)\]", dynamic)
             required = glibc_requirement(library)
             if (libc == "gnu" and (not required or "libc.so.6" not in needed)
-                    or libc == "musl" and (required or not any("musl" in name for name in needed))):
+                    or libc == "musl" and (
+                        # GCC records the musl loader and Zig records libc.so. The loader satisfies both.
+                        required or not any("musl" in name or name == "libc.so" for name in needed))):
                 raise ValueError(f"Native library libc does not match {triple}")
             if re.search(r"\((?:RPATH|RUNPATH)\)", dynamic):
                 raise ValueError("Native library must not use a runtime search path")
@@ -426,8 +428,9 @@ def collect_notices(destination, version, features, target=None):
         "resources/  Notices for the embedded shell and terminal resources.\n"
         "rust/       Notices for the Rust standard library.\n\n"
         "A row with selected_license uses that alternative of its license expression.\n"
-        "The native code also contains LLVM libc++ header code. The LLVM exception to its\n"
-        "Apache-2.0 license removes the notice requirement for compiled code.\n"
+        "The native code also contains LLVM libc++ header code. Libraries linked with Zig also\n"
+        "contain LLVM libunwind. The LLVM exception to their Apache-2.0 license removes the\n"
+        "notice requirement for compiled code.\n"
         "System libraries are not included. This record is not legal advice.\n")
 
 

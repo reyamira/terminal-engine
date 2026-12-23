@@ -66,6 +66,108 @@ def package_name(language, version):
     return DISTRIBUTIONS[language].archive.format(version=version, target=TARGET)
 
 
+@dataclass(frozen=True)
+class Package:
+    """Every input of one SDK package producer, for optional reuse with scripts/gihon_packages.py."""
+
+    sources: tuple[str, ...]  # Exact files of this repository.
+    sdk: tuple[str, ...]  # Files and directories of the installed native SDK, under sdk/ for the producer.
+    tools: tuple[tuple[str, ...], ...]  # Commands that print a version. A bare name has no such command.
+    command: tuple[str, ...]  # The normal producer. A new output directory follows.
+    external: tuple[tuple[str, str], ...] = ()  # (Caller's variable with a path, name for the producer).
+
+
+# The private Gihon revision whose command line and store format this repository supports.
+GIHON_REVISION = "31babbc52c5b96d7414ddd72042854bfef37c8b6"
+_SDK_FILES = ("BUILD.json", "LICENSE-APACHE", "LICENSE-MIT", "notices", "lib/libterminal_engine_interop.so.1")
+# The gzip bytes also depend on Python's zlib.
+_PYTHON = ("python3", "-I", "-c", "import sys, zlib; print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION)")
+PACKAGES = {
+    "c": Package(
+        (*(f"crates/c/{name}" for name in (
+            "Cargo.toml", "abi-contract.c", "abi-policy.json", "c-proof.c", "exports.map", "package.sh",
+            "python-proof.py", "scenario.c", "scenario.h", "schema.json", "schema.py", "sdk-proof.c",
+            "terminal-engine-interop.h")),
+         "scripts/browser_package.py", "scripts/gihon-produce.sh", "scripts/native_package.py",
+         "scripts/release_versions.py"),
+        (*_SDK_FILES, "include/terminal-engine-interop.h", "lib/pkgconfig/terminal-engine.pc", "schema.json"),
+        (("as", "--version"), ("bash", "--version"), ("cc", "-v"), ("gzip", "--version"), ("ld", "--version"),
+         _PYTHON, ("readelf", "--version"), ("tar", "--version")),
+        ("bash", "crates/c/package.sh", "--directory", "--prefix", "sdk", "--out-dir")),
+    "csharp": Package(
+        ("crates/bindings/csharp/generate.py", "crates/bindings/csharp/package.sh",
+         *(f"crates/bindings/csharp/package/{name}" for name in (
+             "Errors.cs", "IEventListener.cs", "Native.cs", "SdkObject.cs", "TerminalEngine.csproj",
+             "WireReader.cs", "WireWriter.cs")),
+         "crates/c/Cargo.toml", "crates/c/schema.json", "crates/c/schema.py",
+         "scripts/browser_package.py", "scripts/gihon-produce.sh", "scripts/native_package.py"),
+        (*_SDK_FILES, "lib/pkgconfig/terminal-engine.pc"),
+        (("bash", "--version"), _PYTHON, ("dotnet", "--version")),
+        ("bash", "crates/bindings/csharp/package.sh", "sdk")),
+    "go": Package(
+        ("crates/bindings/LICENSE-APACHE", "crates/bindings/LICENSE-MIT",
+         *(f"crates/bindings/go/{name}" for name in (
+             "bridge.c", "bridge.h", "generate.py", "native.go", "native_test.go", "package.py", "wire.go")),
+         "scripts/gihon-produce.sh"),
+        (*_SDK_FILES, "include", "schema.json"),
+        (("bash", "--version"), _PYTHON, ("gofmt",)),
+        ("python3", "-I", "crates/bindings/go/package.py", "sdk")),
+    "kotlin": Package(
+        ("crates/bindings/generate-bindings.sh", "crates/bindings/package-native.sh",
+         *(f"crates/bindings/kotlin/{name}" for name in ("CONSUMING.txt", "generate.py", "runtime.kt")),
+         "crates/c/Cargo.toml", "crates/c/schema.json", "crates/c/schema.py", "crates/c/terminal-engine-interop.h",
+         "scripts/browser_package.py", "scripts/gihon-produce.sh", "scripts/native-client-cache.sh",
+         "scripts/native_package.py"),
+        (*_SDK_FILES, "lib/pkgconfig/terminal-engine.pc"),
+        (("bash", "--version"), _PYTHON, ("java", "-version"), ("kotlinc", "-version")),
+        ("env", "JNA_JAR=external/jna.jar", "bash", "crates/bindings/package-native.sh", "kotlin", "--directory",
+         "--library", "sdk/lib/libterminal_engine_interop.so.1", "--out-dir"),
+        (("JNA_JAR", "external/jna.jar"),)),
+    "python": Package(
+        ("crates/bindings/conformance/local-pty.tsv", "crates/bindings/generate-bindings.sh",
+         "crates/bindings/package-python.sh",
+         *(f"crates/bindings/python/{name}.py" for name in (
+             "applications", "bulk-buffer-proof", "conformance", "contracts", "generate", "native", "parity",
+             "prepare-package", "proof", "reference", "runtime", "verify-wheel")),
+         "crates/c/Cargo.toml", "crates/c/abi-policy.json", "crates/c/schema.json", "crates/c/schema.py",
+         "scripts/browser_package.py", "scripts/gihon-produce.sh", "scripts/native_package.py",
+         "scripts/release_versions.py"),
+        # The producer checks SHA256SUMS, which covers the complete SDK.
+        ("BUILD.json", "LICENSE-APACHE", "LICENSE-MIT", "SHA256SUMS", "bin", "examples", "include", "lib",
+         "notices", "schema.json"),
+        (("bash", "--version"),
+         ("python3", "-I", "-c",
+          "import sys, zlib; from importlib.metadata import version; "
+          "print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION, *(f'{name}=={version(name)}' for name in "
+          "('build', 'packaging', 'pyproject_hooks', 'setuptools', 'wheel')))")),
+        ("bash", "crates/bindings/package-python.sh", "--directory",
+         "--library", "sdk/lib/libterminal_engine_interop.so.1", "--wheel-dir")),
+    "swift": Package(
+        ("crates/bindings/generate-bindings.sh", "crates/bindings/package-native.sh",
+         "crates/bindings/swift/generate.py", "crates/bindings/swift/runtime.swift",
+         "crates/c/Cargo.toml", "crates/c/schema.json", "crates/c/schema.py", "crates/c/terminal-engine-interop.h",
+         "scripts/browser_package.py", "scripts/gihon-produce.sh", "scripts/native_package.py"),
+        (*_SDK_FILES, "lib/pkgconfig/terminal-engine.pc"),
+        (("bash", "--version"), _PYTHON, ("readelf", "--version"), ("swift", "--version")),
+        ("bash", "crates/bindings/package-native.sh", "swift", "--directory",
+         "--library", "sdk/lib/libterminal_engine_interop.so.1", "--out-dir")),
+    "typescript": Package(
+        (*(f"crates/bindings/typescript/{name}" for name in (
+             "build-native.mjs", "cli.cjs", "generate.mjs", "native-linkage.mjs", "native-target.mjs",
+             "native/bridge.cc", "native/exports.map", "package.json", "package.mjs", "package.sh",
+             "src/index.ts", "src/lifecycle.ts", "src/platform.ts", "src/runtime.ts", "targets.json", "tsconfig.json")),
+         "crates/c/Cargo.toml", "crates/native/libghostty-vt-sys/native/compiler-paths.sh",
+         "scripts/browser_package.py", "scripts/gihon-produce.sh", "scripts/native-build-env.sh",
+         "scripts/native-client-cache.sh", "scripts/native_package.py"),
+        (*_SDK_FILES, "include", "lib/pkgconfig/terminal-engine.pc", "schema.json"),
+        # The compiled bridge also depends on the linker and the system C library.
+        (("bash", "--version"), _PYTHON, ("c++", "--version"), ("ld", "--version"), ("ldd", "--version"),
+         ("node", "-p", "JSON.stringify(process.versions)"), ("npm", "--version"), ("readelf", "--version")),
+        ("env", "TE_NODE_DEPENDENCIES=external/npm", "bash", "crates/bindings/typescript/package.sh", "--bundle", "sdk"),
+        (("TE_NODE_DEPENDENCIES", "external/npm"),)),
+}
+
+
 # Actions artifact names. A commit or a run attempt follows each prefix.
 BASELINE_ARTIFACT = "native-sdk-baseline-linux-x86_64-glibc-"
 SDK_ARTIFACT = "native-sdk-package-linux-x86_64-glibc-"
@@ -153,7 +255,8 @@ AREAS = (
           "scripts/local-native-container.sh", "scripts/local-native.Dockerfile",
           "scripts/check-release.sh", "scripts/check-api.py", "scripts/check-api-test.py",
           "scripts/api_surface.py", "scripts/prepare-registry.sh", "scripts/check-path-reproducibility.py",
-          "scripts/package-tools.sh", "scripts/install-native-sdk.sh", "scripts/test-release-tools.py"),
+          "scripts/package-tools.sh", "scripts/install-native-sdk.sh", "scripts/test-release-tools.py",
+          "scripts/gihon_packages.py", "scripts/gihon-produce.sh"),
     # The hosted source job and the local release run the same package and consumer check.
     _area({"source"}, "scripts/check-source-consumer.sh", "scripts/package-source.sh",
           "scripts/source_inventory.py"),

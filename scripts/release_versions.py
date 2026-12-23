@@ -6,8 +6,6 @@ import re
 import subprocess
 import tomllib
 
-from products import CONSUMERS, TARGET, VERSIONED_CONSUMERS
-
 ROOT = Path(__file__).resolve().parents[1]
 VERSION_PATTERN = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?"
 
@@ -28,6 +26,9 @@ def workspace():
 
 
 def prepare(version):
+    # Package producers import only parse_version. Product declarations are not their input.
+    from products import CONSUMERS, TARGET, VERSIONED_CONSUMERS
+
     parse_version(version)
     # Use a preserving TOML editor, not substitutions across unrelated pins.
     try:

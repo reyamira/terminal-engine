@@ -25,6 +25,7 @@ Linux bridges built with the host compiler use the system `libstdc++.so.6`.
 Check `PLATFORM.json` field `bridge.minimumGlibcxx` for the required GLIBCXX version.
 The producer rejects requirements above `GLIBCXX_3.4.32`; a package can have a lower recorded minimum.
 Zig-built bridges, including builds with `TERMINAL_ENGINE_GLIBC`, include their C++ runtime.
+Packages built with GCC on Alpine need the `libstdc++` and `libgcc` packages at run time.
 
 For a Linux x86-64 glibc source build, configure the [native build inputs](development.md).
 The producer needs Rust, Zig, Python, Node headers, a C++17 compiler, npm and cached build dependencies.
@@ -44,10 +45,12 @@ npm install --offline --ignore-scripts --omit=optional --no-audit --no-fund "$js
 ./node_modules/.bin/terminal-engine-node run /usr/bin/printf 'hello\n'
 ```
 
-`package.sh` requires absolute paths to the SDK prefix and an empty output directory outside the checkout.
+`package.sh` requires an SDK prefix and an empty output directory outside the checkout.
 It prints the self-contained archive path and writes both deliveries under `out/bundled` and `out/npm`.
 The bundled archive is named `terminal-engine-node-VERSION-x86_64-unknown-linux-gnu.tgz`.
 It includes its Linux native payload; runtime SDK path settings are not required.
+Use `--bundle` before the SDK prefix to build only this archive and write it directly to the output directory.
+For a build without network access or an npm cache, set `TE_NODE_DEPENDENCIES` to a directory with the npm archives of the build dependencies.
 These commands build local packages. They do not publish packages.
 
 For a multi-platform registry installation, pin the JavaScript package version and keep optional dependencies enabled.
@@ -314,6 +317,16 @@ These local results do not establish execution on another native target.
 The default compiler comes from `out/package/node_modules/.bin/tsc`; a global `tsc` is not required.
 Use `--tsc /absolute/path/to/typescript/bin/tsc` to select another compiler.
 If Vim is installed, the application check also verifies resize, quit and drained exit.
+
+To build and check one target on its own machine, use an empty output directory outside the checkout:
+
+```sh
+bash scripts/check-node-platform.sh aarch64-unknown-linux-gnu "$(mktemp -d)"
+```
+
+The target must match the machine. GNU Linux and macOS use the installed Rust, Node.js, Python and C++ tools.
+The musl targets need Docker and the official Zig build. One Alpine container builds the packages.
+A second Alpine container has Vim but no build tools or network access. It runs the installed consumers.
 
 For the additional native lifecycle, remote, device and replacement checks, use a trusted full SDK and compatible replacement SDK.
 These checks target Linux x86-64 glibc.

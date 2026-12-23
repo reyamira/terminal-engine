@@ -14,8 +14,8 @@ import tarfile
 import zipfile
 
 sys.dont_write_bytecode = True
-from hosted_release import (CI_WORKFLOW, PLATFORM_JOBS, REPOSITORY, listed, require, require_source,
-                            require_success, successful_job)
+from hosted_release import (CI_WORKFLOW, OPTIONAL_PLATFORM_JOBS, PLATFORM_JOBS, REPOSITORY, listed,
+                            optional_platform_jobs, require, require_source, require_success, successful_job)
 from release import LOCAL_STAGES, ReleaseError
 
 WORKFLOW = f"{REPOSITORY}/.github/workflows/sign-local.yml"
@@ -113,10 +113,14 @@ def preflight(path):
 
 
 def platform_coverage(names):
-    """Require exactly one job for each platform that a local release cannot check."""
+    """Require mandatory coverage; optional and historical Intel claims must remain authentic."""
+    allowed = {name for choices in (*PLATFORM_JOBS, *OPTIONAL_PLATFORM_JOBS) for name in choices}
+    require(set(names) <= allowed, "Unexpected hosted platform evidence")
     for choices in PLATFORM_JOBS:
         require(sum(name in names for name in choices) == 1,
                 f"Expected one hosted platform job: {' or '.join(choices)}")
+    require(all(type(number) is int and number > 0 for number in names.values())
+            and len(set(names.values())) == len(names), "Invalid hosted platform job IDs")
 
 
 def platform_evidence(run, pages, commit):
@@ -128,7 +132,7 @@ def platform_evidence(run, pages, commit):
     require_success(run)
     jobs = listed(pages, "jobs")
     selected = {}
-    for choices in PLATFORM_JOBS:
+    for choices in (*PLATFORM_JOBS, *optional_platform_jobs({job["name"] for job in jobs})):
         # A rerun can repeat only failed jobs. This judges the latest attempt of each job.
         job = successful_job(jobs, choices, run)
         selected[job["name"]] = job["id"]
@@ -146,6 +150,9 @@ def check_evidence(evidence, manifest, commit):
             and hosted["commit"] == commit and hosted["mode"] in PLATFORM_MODES,
             "Hosted platform evidence has a different source")
     platform_coverage(hosted["jobs"])
+    require(type(hosted["run_id"]) is int and hosted["run_id"] > 0
+            and type(hosted["run_attempt"]) is int and hosted["run_attempt"] > 0,
+            "Invalid hosted platform run identity")
 
 
 def public_payload(directory, commit):

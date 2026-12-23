@@ -19,7 +19,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import zipfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -152,9 +151,8 @@ def normalize(info):
 
 def tested_wheel(sdk, directory):
     """Validate the exact wheel that the installed Python client exercised."""
+    from native_distributions import validate_wheel
     from native_package import sha256
-    from packaging.utils import parse_wheel_filename
-    from packaging.version import Version
 
     wheels = list(directory.glob("*.whl"))
     if len(wheels) != 1:
@@ -162,23 +160,7 @@ def tested_wheel(sdk, directory):
     wheel = wheels[0]
     if sidecar(wheel).read_text() != f"{sha256(wheel)}  {wheel.name}\n":
         raise SystemExit("Tested Python wheel checksum mismatch")
-    record = json.loads((sdk / "BUILD.json").read_text())
-    name, version, _build, tags = parse_wheel_filename(wheel.name)
-    if (name != "terminal-engine-bindings"
-            or version != Version(record["version"] + "+directory")
-            or {str(tag) for tag in tags} != {"py3-none-linux_x86_64"}):
-        raise SystemExit("Tested Python wheel has a different package identity or target")
-    with zipfile.ZipFile(wheel) as archive:
-        build = json.loads(archive.read("terminal_engine_bindings/_build.json"))
-        expected = {"engine_version": record["version"], "features": record["features"],
-                    "target": record["target"], "source": record["source"],
-                    "variant": "directory", "version": str(version)}
-        if any(build.get(key) != value for key, value in expected.items()):
-            raise SystemExit("Tested Python wheel does not match the tested SDK")
-        library = archive.read("terminal_engine_bindings/libterminal_engine_bindings.so")
-        if hashlib.sha256(library).hexdigest() != record["target"]["library_sha256"]:
-            raise SystemExit("Tested Python wheel contains a different native library")
-    return wheel
+    return validate_wheel(wheel, json.loads((sdk / "BUILD.json").read_text()))
 
 
 def upgrade_policy(sdk, output, first=None, latest=None, required=False, bootstrap=False):
