@@ -728,6 +728,82 @@ Changed or damaged completed output fails validation. Do not edit a receipt to m
 The `receipt` command revalidates source and artifact identities without rebuilding.
 Keep `private/`, retained baselines and receipts out of public release files.
 
+#### Optional portable native package recovery
+
+The public local release path does not require Gihon.
+For private package recovery, explicitly provide a trusted Gihon binary.
+The adapter supports Gihon revision `cbcb27cf46088ef958f292f9e04c96358fc3f9e5`.
+Build a Linux x86_64 binary that runs in the Ubuntu 24.04 native image.
+Read its SHA-256 from your own trusted build record.
+The launcher does not download or install Gihon.
+
+For a first private build, set these variables before the normal local release command:
+
+```sh
+export TE_SDK_GIHON=/absolute/path/to/trusted/gihon
+export TE_SDK_GIHON_SHA256=the_sha256_from_your_trusted_build_record
+python3 scripts/release.py local "$baseline" --commit "$commit" --output "$candidate"
+```
+
+The launcher snapshots the verified binary under `private/gihon/`.
+Inside the isolated container, it verifies the copied bytes again and checks that the binary runs.
+It prepares Node build dependency archives offline from the existing warmed npm cache.
+This includes transitive dependencies. Missing cached dependencies stop recovery; no network fallback applies.
+The existing native preparation command warms that cache.
+Private recovery does not change the native tool-image or download-cache keys.
+
+After package validation, the gate writes `private/gihon/packages.gihon`.
+It prints an export record with `manifest`, `transfer` and package hashes in `private/gate.log`.
+The export contains the six wrapper packages, not the C SDK or compiled compatibility clients.
+It can exist even if a later client check fails. It is not release approval.
+After the gate succeeds, the launcher removes its working store.
+The private export, binary, request and checkpoint log remain under the receipt's normal file checks.
+
+For recovery, obtain the `transfer` pin from your trusted producer record through a separate trusted channel.
+Do not use the archive's SHA-256 or a pin supplied only with an untrusted archive.
+Copy the private transfer outside the candidate output before retrying a failed native stage.
+The local driver removes incomplete stage output on retry.
+Then provide both the transfer and its trusted pin:
+
+```sh
+export TE_SDK_GIHON_TRANSFER=/absolute/path/to/private/packages.gihon
+export TE_SDK_GIHON_TRANSFER_PIN=the_transfer_pin_from_your_trusted_producer_record
+python3 scripts/release.py local "$baseline" --commit "$commit" --output "$candidate"
+```
+
+The launcher copies the transfer into the private mount and imports it into a new isolated store.
+It does not mount the host store or pass host paths into the container.
+The gate then plans a normal build against the current SDK, source inputs and exact tool identities.
+It rebuilds changed products and reports them as `built`; it never silently accepts mismatched packages.
+Every recovered package must pass validation against the current SDK build record.
+A different host or tool image can therefore require fresh packaging.
+A corrupt transfer or wrong pin stops the gate instead of falling back.
+
+The normal ABI, compatibility-library, installed-client, stress and first/latest baseline checks still run.
+Decoder checks, exact package export, receipt validation, approval and signing requirements remain unchanged.
+Transfers contain private build evidence. Never add them to public release files or accepted baseline records.
+The local path accepts only the binary, binary hash, transfer and transfer pin settings above.
+It owns its store, checkpoint log and export paths; standalone gate settings are not forwarded.
+Unset the four variables to return to the public default.
+
+For standalone SDK gates, also set `TE_SDK_GIHON_STORE` and `TE_NODE_DEPENDENCIES`.
+Use `TE_SDK_GIHON_TRANSFER` and `TE_SDK_GIHON_TRANSFER_PIN` for the same receive-then-build path.
+They cannot be combined with `TE_SDK_GIHON_BASE` or `TE_SDK_GIHON_RESUME`.
+Set `TE_SDK_GIHON_EXPORT` to a new private file to retain a portable six-wrapper transfer.
+To export an existing trusted gate manifest without rebuilding:
+
+```sh
+python3 scripts/gihon_packages.py export \
+  --gihon "$TE_SDK_GIHON" --gihon-sha256 "$TE_SDK_GIHON_SHA256" \
+  --store "$TE_SDK_GIHON_STORE" --manifest "$manifest_pin" \
+  --wrappers --output /absolute/path/to/new-private-transfer.gihon
+```
+
+Record the printed `transfer` pin separately.
+For a selected subset, that pin can differ from the original manifest pin.
+Use `--product NAME` instead of `--wrappers` to select individual packages.
+An immutable transfer is not a checkpoint; receive it, then use its pin with `build --base`, never `--resume`.
+
 ### Artifact privacy
 
 New release builds reject private build paths, sensitive metadata and credentials before public handoff.

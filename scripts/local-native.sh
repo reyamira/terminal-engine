@@ -15,6 +15,7 @@ if [[ ${1:-} != --container ]]; then
     [[ -z $(git status --porcelain --untracked-files=all) ]] || { echo 'Native release requires a clean source checkout.' >&2; exit 2; }
     mkdir "$output/native" "$output/private"
     python3 -B scripts/local_native_inputs.py "$output/private"
+    python3 -B scripts/local_native_gihon.py prepare "$output/private"
     exec bash scripts/local-native-container.sh "$output"
 fi
 
@@ -63,7 +64,7 @@ PY
 )
 export TE_SDK_SWIFT_RUNTIME_PATH
 
-bash scripts/check-native-sdks.sh 2>&1 | tee "$output/private/gate.log"
+"$PYTHON" -B scripts/local_native_gihon.py run "$output/private" 2>&1 | tee "$output/private/gate.log"
 
 work=$(mktemp -d /tmp/terminal-engine-native.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
