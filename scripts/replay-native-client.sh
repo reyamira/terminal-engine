@@ -13,6 +13,7 @@ Set REMOTE_FIXTURE and DEVICE_BIN to the absolute fixture executables.
 Requires Python 3.11+ (PYTHON) and the client's language runtime.
 For Kotlin, set JNA_JAR to the absolute path of the installed JNA jar.
 For Swift, use a host with the matching Swift runtime installed.
+For archived Swift at another installation path, set TE_SDK_SWIFT_RUNTIME_PATH to its runtime library directories.
 
 Saved clients depend on this interface: the arguments above, lib/, PYTHON,
 REMOTE_FIXTURE, DEVICE_BIN, DEVICE_FIXTURE, JNA_JAR and the variables that both fixtures
@@ -51,7 +52,15 @@ for prefix in "$@"; do
     install -m755 "$sdk/$library" "$client/$library.new"
     mv -f "$client/$library.new" "$client/$library"
     scratch=$(mktemp -d "$work/run.XXXXXXXX")
-    (cd "$scratch" && bash "$client/replay.sh" "$sdk" "$scratch")
+    if [[ -n ${TE_SDK_SWIFT_RUNTIME_PATH:-} && -f $client/bin/LocalProof ]] &&
+        LC_ALL=C ldd "$client/bin/LocalProof" | grep -E 'libswift[^[:space:]]* => not found' >/dev/null; then
+        # Keep archived binaries and scripts unchanged; adapt only runtime discovery.
+        echo 'SDK client: using the installed Swift runtime for archived binaries'
+        (cd "$scratch" && bash "$root/crates/bindings/swift/replay.sh" \
+            --client "$client" --runtime-path "$TE_SDK_SWIFT_RUNTIME_PATH")
+    else
+        (cd "$scratch" && bash "$client/replay.sh" "$sdk" "$scratch")
+    fi
     cmp "$sdk/$library" "$client/$library"
 done
 manifest | diff -u "$work/client.sha256" - || fail 'the client changed during its run'

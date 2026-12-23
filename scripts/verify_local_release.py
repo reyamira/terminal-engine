@@ -34,7 +34,7 @@ def subject_checksums(files):
 
 
 def verification_record(predicate):
-    return {
+    record = {
         "bundle_sha256": predicate["approval"]["bundle_sha256"],
         "public_manifest_sha256": predicate["public_manifest_sha256"],
         "source_commit": predicate["source"]["commit"], "asset_id": predicate["approval"]["asset_id"],
@@ -42,6 +42,11 @@ def verification_record(predicate):
                    "native package identities and shared library", "browser archive metadata and static ELF target"],
         "local_validation_claims": "Not independently repeated by the hosted verifier",
     }
+    if "artifact_privacy" in predicate:
+        from artifact_privacy import POLICY_ID
+        require(predicate["artifact_privacy"] == {"policy": POLICY_ID}, "Unknown artifact privacy policy")
+        record["checks"].append("public artifact privacy: " + POLICY_ID)
+    return record
 
 
 def require(condition, message):
@@ -160,6 +165,9 @@ def import_bundle(archive, digest, commit, output, asset_id, approver):
                 shutil.copyfileobj(source, target)
     manifest = public_payload(output, commit)
     validate_bundle(archive, manifest)
+    from artifact_privacy import POLICY_ID
+    from release import private_artifacts
+    private_artifacts([output / "native", output / "browser"])
     name = f"local-public-{commit}.tar.gz"
     shutil.copyfile(archive, output / name)
     subjects = {path.relative_to(output).as_posix(): sha256(path)
@@ -172,6 +180,7 @@ def import_bundle(archive, digest, commit, output, asset_id, approver):
         "public_manifest_sha256": subjects["public-manifest.json"],
         "native_manifest_sha256": subjects["native/release-manifest.json"],
         "files": subjects,
+        "artifact_privacy": {"policy": POLICY_ID},
         "limitations": ["Local build host and maintainer are trusted; source-to-binary correspondence is not independently proven.",
                         "Hosted verification does not execute payloads or repeat local runtime, compatibility, or hardware checks."],
     }
@@ -241,6 +250,10 @@ def verify_signed(directory, commit, bundle_sha256):
             "Signed manifest digest fields differ from signed files")
     manifest = public_payload(directory, commit)
     validate_bundle(archive, manifest)
+    # Older signatures did not claim the current privacy policy. Keep their original meaning.
+    if "artifact_privacy" in predicate:
+        from release import private_artifacts
+        private_artifacts([directory / "native", directory / "browser"])
 
 
 def main():

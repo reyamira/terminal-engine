@@ -23,6 +23,7 @@ import zipfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from artifact_privacy import Scanner
 
 # Increase this when a saved replay.sh needs a different environment.
 FORMAT = 1
@@ -33,10 +34,6 @@ CLIENT_FILES = ("replay.sh", "schema.json")
 CHECKOUT = Path(__file__).resolve().parents[1]
 LANGUAGES = ("c", "csharp", "go", "kotlin", "python", "swift", "typescript")
 
-CACHES = {"__pycache__", ".build", ".cache", ".git", ".gradle", ".npm", ".nuget", ".swiftpm"}
-SECRET_NAMES = {".env", ".netrc", ".npmrc", ".pypirc"}
-SECRET_SUFFIXES = {".key", ".p12", ".pem", ".pfx"}
-PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
 def files(tree):
@@ -55,12 +52,11 @@ def _check_elf_loader_paths(library):
 
 
 def inspect(tree, *local_paths, verified_library_sha256=""):
-    """Check private content; skip duplicate path scans only for verified SDK bytes."""
+    """Check private content with the shared public-artifact policy."""
     if verified_library_sha256 and not re.fullmatch(r"[0-9a-f]{64}", verified_library_sha256):
         raise SystemExit("Invalid verified SDK library digest")
     library, canonical_data, canonical_digest = tree / SLOT, None, ""
     check_canonical = False
-    paths = [CHECKOUT, *local_paths]
     if (tree / "BUILD.json").is_file() and library.is_file():
         if library.is_symlink():
             raise SystemExit(f"The canonical SDK library must be a regular file: {library}")
@@ -73,40 +69,20 @@ def inspect(tree, *local_paths, verified_library_sha256=""):
         if check_canonical and sys.platform == "linux":
             _check_elf_loader_paths(library)
         verified_library_sha256 = canonical_digest
-        # These are build locations, not the public virtual source paths.
-        for name in ("CARGO_HOME", "CARGO_TARGET_DIR", "ZIG_GLOBAL_CACHE_DIR",
-                     "GHOSTTY_SOURCE_DIR", "GHOSTTY_ZIG_SYSTEM_DIR", "RUSTUP_HOME"):
-            value = os.environ.get(name)
-            if value and value not in ("/cargo", "/terminal-engine", "/rustc"):
-                paths.append(Path(value))
-    forbidden = []
-    for path in paths:
-        local = os.fsencode(path)
-        # A short checkout such as /work is not the directory /workspace or worker.rs.
-        pattern = re.compile(re.escape(local) + rb"(?=$|[/\\\x00\s\"'`:=,;<>(){}\[\]])")
-        forbidden.append((local, pattern))
+    verified = (bytes.fromhex(verified_library_sha256),) if verified_library_sha256 and not check_canonical else ()
+    scanner = Scanner(forbidden_prefixes=[Path(path).absolute() for path in (CHECKOUT, *local_paths)],
+                      verified_digests=verified)
     for path in sorted(tree.rglob("*")):
-        name = path.relative_to(tree)
-        if CACHES.intersection(name.parts):
-            raise SystemExit(f"Cache in SDK files: {path}")
+        name = path.relative_to(tree).as_posix()
+        scanner.name(name, name)
         if path.is_symlink():
-            target = os.readlink(path)
-            resolved = Path(os.path.normpath(path.parent / target))
-            if os.path.isabs(target) or not resolved.is_relative_to(tree):
-                raise SystemExit(f"Link leaves the SDK files: {path} -> {target}")
+            scanner.link(name, os.readlink(path), name)
         elif path.is_file():
-            if path.name in SECRET_NAMES or path.suffix in SECRET_SUFFIXES:
-                raise SystemExit(f"Possible secret in SDK files: {path}")
             data = canonical_data if path == library and canonical_data is not None else path.read_bytes()
-            if PRIVATE_KEY.search(data):
-                raise SystemExit(f"Private key in SDK files: {path}")
-            if verified_library_sha256 and data.startswith(b"\x7fELF"):
-                digest = canonical_digest if path == library and canonical_data is not None else hashlib.sha256(data).hexdigest()
-                if digest == verified_library_sha256 and not (path == library and check_canonical):
-                    continue
-            for local, pattern in forbidden:
-                if pattern.search(data):
-                    raise SystemExit(f"{path} contains the local path {os.fsdecode(local)}")
+            scanner.payload(data, name, name)
+    if scanner.result.findings:
+        finding = scanner.result.findings[0]
+        raise SystemExit(f"SDK artifact privacy check failed: {finding.artifact}: {finding.category}")
     return verified_library_sha256
 
 

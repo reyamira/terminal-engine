@@ -491,6 +491,44 @@ Changed or damaged completed output fails validation. Do not edit a receipt to m
 The `receipt` command revalidates source and artifact identities without rebuilding.
 Keep `private/`, retained baselines and receipts out of public release files.
 
+### Artifact privacy
+
+New release builds reject private build paths, sensitive metadata and credentials before public handoff.
+The gate checks the final package bytes, not only build flags or source files.
+It covers native SDK packages, Python wheels, browser host archives, npm archives and prepared registry crates.
+Hosted native sealing and local-origin import must pass before their separate signing jobs can run.
+The browser workflow uses the same package gate before uploading its npm and host archives.
+Any finding or inspection error stops the release path. The gate never executes candidate programs or loads candidate libraries.
+The scanner uses only Python's standard library. It does not run `ldd`, package scripts or payload code.
+It scans nested tar, gzip, ZIP and ar containers, including wheels, JARs and NuGet packages.
+It checks ELF loader paths and compressed debug sections, WASM bytes, and raw PE and Mach-O strings.
+It also checks UTF-16 strings, known credential forms and context-specific private path prefixes.
+Path checks respect boundaries. A private `/work` prefix does not reject `/worker`.
+Generic path inference applies to binaries and generated metadata.
+Authored source and documentation can contain illustrative paths, but exact private prefixes and sensitive content still fail.
+Inspection limits are 512 MiB per file, 4 GiB expanded data, 50,000 archive members and eight container levels.
+Repeated identical library bytes receive one scan per package set.
+
+Compiler remapping uses stable virtual source paths. Explicit compiler flags remain intact.
+External target-specific Cargo flags can override the default remapping.
+If those flags expose private paths, the final package gate rejects the result.
+Correct the build inputs and rebuild the affected package. Do not remove findings from receipts or change signed packages.
+
+The gate does not prove source-to-binary correspondence, reproducibility, platform support or the absence of every possible secret.
+Review dependency notices, public metadata and the exact files before publication.
+Private compatibility baselines and local validation records remain outside the public payload.
+Existing signed releases retain their original verification meaning. They do not gain a retroactive privacy guarantee.
+New local-origin attestations bind the privacy policy identifier in their signed predicate.
+Verification preserves older predicates that did not claim that policy.
+
+To inspect final files before a separate manual publication, run:
+
+```sh
+python3 -I scripts/artifact_privacy.py "$archive" --forbid-prefix "$PWD" --json
+```
+
+Use the unchanged inspected archives for publication. Inspection does not authorize publication.
+
 ### Manual local-origin signing
 
 Create the public-only handoff bundle locally:

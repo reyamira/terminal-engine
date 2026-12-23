@@ -154,7 +154,9 @@ def read_receipt(directory, commit=None, complete=False):
 
 def validate_receipt(directory, commit=None):
     """Validate all recorded output bytes and source identity without building or networking."""
-    return read_receipt(directory, commit, complete=True)
+    receipt = read_receipt(directory, commit, complete=True)
+    driver.private_artifacts([Path(directory) / area for area in ("native", "browser")])
+    return receipt
 
 
 def identity(receipt):

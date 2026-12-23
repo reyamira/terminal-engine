@@ -137,8 +137,12 @@ async fn authenticated_terminal_reconnects_after_live_relay_reconfiguration_with
         let certificate = network_health(address).await;
 
         // A valid TLS rotation preserves both the QUIC connection and its lease.
-        std::fs::write(dir.path().join("relay.crt"), OTHER_CERTIFICATE).unwrap();
-        std::fs::write(dir.path().join("relay.key"), OTHER_KEY).unwrap();
+        std::fs::write(
+            dir.path().join("relay.crt"),
+            &test_identities()[1].certificate,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("relay.key"), &test_identities()[1].key).unwrap();
         let rotated = relay.reload().await.unwrap();
         assert_eq!(rotated.generation, 2);
         assert!(!rotated.reconnect_required);

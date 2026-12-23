@@ -92,48 +92,39 @@ async fn private_keys_require_private_permissions() {
     );
 }
 
-// Public test-only credentials. Never deploy them.
-const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
-MIIBbzCCARSgAwIBAgIULlqm+bJCEq7ClU66JSynWsg6mAMwCgYIKoZIzj0EAwIw
-FTETMBEGA1UEAwwKcmVsYXkudGVzdDAgFw0yNjEyMTcxODM2NDZaGA8yMTI2MTEy
-MzE4MzY0NlowFTETMBEGA1UEAwwKcmVsYXkudGVzdDBZMBMGByqGSM49AgEGCCqG
-SM49AwEHA0IABAmC18IlEp+eHFYSh4qTsbJkxpix4eMC765ngrOFaWqp9p8haUZT
-L63PATbKLbOqPPX2JaYnLgsu88DfXUnyiyKjQDA+MB0GA1UdDgQWBBSkmde/EIYy
-lHrhvXxPZSIlNqPNejAPBgNVHREECDAGhwR/AAABMAwGA1UdEwEB/wQCMAAwCgYI
-KoZIzj0EAwIDSQAwRgIhALLMnL5RuL6uP4L68xFyPo82B5zLSW2TzNUdXls8mGfp
-AiEApfixE8PQ0A9vud+9rP55Usc6pGdhLl7ZZhAnHKJYudQ=
------END CERTIFICATE-----
-";
-const PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgDfoGr9O64hO+U2Yk
-AZ8KSlWu2XWgU2UXudvsZCuD2wmhRANCAAQJgtfCJRKfnhxWEoeKk7GyZMaYseHj
-Au+uZ4KzhWlqqfafIWlGUy+tzwE2yi2zqjz19iWmJy4LLvPA311J8osi
------END PRIVATE KEY-----
-";
-const OTHER_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHWHZrO+DEBb8SM3z
-pCzJAwmcMdgJrsG+PhBh+REWuq+hRANCAAR5TvF4towMAX/jts9DJN58y5ft4e1b
-1IpYhLUsp9giFOgD+BsGpBPv8qCuBg8pD8vq6kAKslRyVhP03lpW8Hnw
------END PRIVATE KEY-----
-";
+struct TestIdentity {
+    certificate: String,
+    key: String,
+}
 
-const OTHER_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
-MIIBbzCCARSgAwIBAgIUHPBbkx9Ok9jOfJpjnjxS5Lgom0wwCgYIKoZIzj0EAwIw
-FTETMBEGA1UEAwwKcmVsYXkudGVzdDAgFw0yNjEyMTcxODM2NDZaGA8yMTI2MTEy
-MzE4MzY0NlowFTETMBEGA1UEAwwKcmVsYXkudGVzdDBZMBMGByqGSM49AgEGCCqG
-SM49AwEHA0IABHlO8Xi2jAwBf+O2z0Mk3nzLl+3h7VvUiliEtSyn2CIU6AP4Gwak
-E+/yoK4GDykPy+rqQAqyVHJWE/TeWlbwefCjQDA+MB0GA1UdDgQWBBS7ZcJzVq/a
-aCOwHo4wvSzwIR7bbzAPBgNVHREECDAGhwR/AAABMAwGA1UdEwEB/wQCMAAwCgYI
-KoZIzj0EAwIDSQAwRgIhANa0Bp+7AeKuuy7C+iVlGhJX1xpsu0QaGRItojeeHHkX
-AiEAm7SNbA0VowIfrUugJ9ECXz199DoRFW5DNlo5BlQTIwg=
------END CERTIFICATE-----
-";
+fn test_identities() -> &'static [TestIdentity; 2] {
+    static IDENTITIES: std::sync::LazyLock<[TestIdentity; 2]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|_| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+            let now = time::OffsetDateTime::now_utc();
+            params.not_before = now - time::Duration::minutes(1);
+            params.not_after = now + time::Duration::hours(1);
+            params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            TestIdentity {
+                certificate: params.self_signed(&key).unwrap().pem(),
+                key: key.serialize_pem(),
+            }
+        })
+    });
+    &IDENTITIES
+}
 
 fn preflight_fixture() -> (tempfile::TempDir, PathBuf, serde_json::Value) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("relay.crt"), CERTIFICATE).unwrap();
+    std::fs::write(
+        dir.path().join("relay.crt"),
+        &test_identities()[0].certificate,
+    )
+    .unwrap();
     let key = dir.path().join("relay.key");
-    std::fs::write(&key, PRIVATE_KEY).unwrap();
+    std::fs::write(&key, &test_identities()[0].key).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -216,8 +207,12 @@ async fn preflight_rejects_missing_malformed_and_mismatched_tls_files() {
             .to_string()
             .contains("certificate is missing")
     );
-    std::fs::write(dir.path().join("relay.crt"), CERTIFICATE).unwrap();
-    std::fs::write(dir.path().join("relay.key"), OTHER_KEY).unwrap();
+    std::fs::write(
+        dir.path().join("relay.crt"),
+        &test_identities()[0].certificate,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("relay.key"), &test_identities()[1].key).unwrap();
     assert!(
         preflight(&path)
             .await
@@ -244,8 +239,9 @@ async fn preflight_rejects_missing_malformed_and_mismatched_tls_files() {
 }
 
 fn test_roots() -> Vec<CertificateDer<'static>> {
-    let pem = format!("{CERTIFICATE}{OTHER_CERTIFICATE}");
-    CertificateDer::pem_slice_iter(pem.as_bytes())
+    test_identities()
+        .iter()
+        .flat_map(|identity| CertificateDer::pem_slice_iter(identity.certificate.as_bytes()))
         .collect::<std::result::Result<_, _>>()
         .unwrap()
 }
@@ -411,13 +407,17 @@ async fn live_relay_reload_rotates_tls_revokes_admission_and_preserves_invalid_c
             assert_eq!(network_health(address).await, certificate);
         }
         save(&config);
-        std::fs::write(dir.path().join("relay.crt"), OTHER_CERTIFICATE).unwrap();
+        std::fs::write(
+            dir.path().join("relay.crt"),
+            &test_identities()[1].certificate,
+        )
+        .unwrap();
         assert!(relay.reload().await.is_err()); // certificate/key mismatch
         ping(&mut first).await;
         assert_eq!(network_health(address).await, certificate);
 
         // Rotate both TLS files and add admission without reconnecting existing peers.
-        std::fs::write(dir.path().join("relay.key"), OTHER_KEY).unwrap();
+        std::fs::write(dir.path().join("relay.key"), &test_identities()[1].key).unwrap();
         config["approved"] = serde_json::json!([endpoint(1), endpoint(2)]);
         save(&config);
         assert!(!relay.reload().await.unwrap().reconnect_required);

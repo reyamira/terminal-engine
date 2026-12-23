@@ -90,6 +90,8 @@ fn main() {
         "GHOSTTY_ZIG_SYSTEM_DIR",
         "ZIG",
         "ZIG_GLOBAL_CACHE_DIR",
+        "TE_PRIVATE_BUILD",
+        "TE_NATIVE_CFLAGS",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -323,6 +325,14 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
         .current_dir(&ghostty_dir);
     // The immutable source archive has no Git metadata for Zig's version probe.
     build.args(["-Dversion-string=1.4.1-dev", "-Dlib-version-string=1.1.0"]);
+    // Published libraries must not retain Zig's absolute-path debug metadata.
+    // Keep the upstream debug/development defaults for ordinary Cargo builds.
+    if env::var_os("TE_PRIVATE_BUILD").is_some() {
+        build.arg("-Dstrip=true").arg(format!(
+            "-Dterminal-engine-cflags={}",
+            env::var("TE_NATIVE_CFLAGS").expect("private native builds require TE_NATIVE_CFLAGS")
+        ));
+    }
 
     // Keep the sandbox-safe OUT_DIR default, but allow Zig's standard global
     // cache override to share package downloads and compiler artifacts between

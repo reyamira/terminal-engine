@@ -71,7 +71,7 @@ jobs:
           ' "$RUNNER_TEMP/asset.json" >/dev/null
           gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "$RUNNER_TEMP/public-bundle.tar.gz"
           printf '%s  %s\n' "$BUNDLE_SHA256" "$RUNNER_TEMP/public-bundle.tar.gz" | sha256sum --check --strict
-      - name: Validate public packages without executing them
+      - name: Validate package privacy and structure without executing payloads
         id: verify
         env:
           COMMIT: ${{ inputs.commit }}

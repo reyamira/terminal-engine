@@ -36,7 +36,8 @@ node "$package/generate.mjs" "$prefix/schema.json" "$package/src"
 (
   cd "$package"
   npm install --ignore-scripts --no-audit --no-fund --prefer-offline >&2
-  TERMINAL_ENGINE_SDK_PREFIX=$prefix npm run build >&2
+  TERMINAL_ENGINE_SDK_PREFIX=$prefix TE_NATIVE_BUILD_ROOT=$root \
+    TE_NATIVE_BUILD_ENV=$root/scripts/native-build-env.sh npm run build >&2
   node - <<'JS'
 const fs = require('node:fs');
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));

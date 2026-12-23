@@ -8,7 +8,7 @@ import subprocess
 
 
 CONTRACTS = {"core", "remote", "bindings", "operations"}
-ROUTINE = CONTRACTS | {"source", "gpu", "clients", "browser"}
+ROUTINE = CONTRACTS | {"source", "gpu", "clients", "browser", "privacy"}
 
 
 def affected(paths):
@@ -16,6 +16,10 @@ def affected(paths):
     checks = set()
     for path in paths:
         if path.startswith(("docs/", "website/")) or path in (".gitignore", "README.md"):
+            continue
+        if path in ("scripts/artifact_privacy.py", "scripts/artifact_sensitive.py",
+                    "scripts/test-artifact-privacy.py", "scripts/test-artifact-sensitive.py"):
+            checks.add("privacy")
             continue
         if path.startswith(("crates/", "src/", "resources/", "scripts/", "examples/", "tests/", "fuzz/", "LICENSE")):
             checks.add("source")
@@ -37,7 +41,7 @@ def affected(paths):
                 checks.add("bindings")
         elif path in ("scripts/release.py", "scripts/local_release.py", "scripts/local_handoff.py",
                       "scripts/verify_local_release.py", ".github/workflows/sign-local.yml"):
-            checks.update(("source", "clients", "browser"))
+            checks.update(("source", "clients", "browser", "privacy"))
         elif path.startswith(("crates/wasm/", "scripts/package-browser", "scripts/browser_package",
                               "scripts/local-browser", "scripts/local_browser")):
             checks.add("browser")

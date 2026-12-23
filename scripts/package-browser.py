@@ -22,6 +22,7 @@ import tarfile
 
 sys.dont_write_bytecode = True
 from browser_package import BROWSER, MODULES, ROOT, checksums, notices, validate, validate_archive
+from artifact_privacy import require_private
 
 
 def run(*args, cwd=ROOT, capture=False, env=None):
@@ -87,7 +88,8 @@ def artifacts(output, release_version):
         bundle = stage / name
         binaries = bundle / "bin"
         binaries.mkdir(parents=True)
-        command = [*build, "--release", "--locked", "--manifest-path", str(manifest),
+        command = ["bash", str(ROOT / "scripts/native-build-env.sh"), "--cargo", str(ROOT),
+                   *build, "--release", "--locked", "--manifest-path", str(manifest),
                    "--features", "bundled-assets,iroh", "--bins", "--message-format=json-render-diagnostics"]
         print("+ " + shlex.join(command), file=sys.stderr, flush=True)
         expected = {"terminal-engine-browser-host", "terminal-engine-browser-iroh"}
@@ -126,6 +128,7 @@ def artifacts(output, release_version):
                 tar.stdout.close()
                 if tar.wait():
                     raise subprocess.CalledProcessError(tar.returncode, command)
+        require_private([sdk, archive])
         sums = []
         for path in (sdk, archive):
             with path.open("rb") as stream:

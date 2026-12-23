@@ -243,6 +243,15 @@ def checked_archives(output, version, manifests, commit, clean):
     return records
 
 
+def private_artifacts(paths):
+    """Reject non-public bytes without loading or executing candidate payloads."""
+    from artifact_privacy import require_private
+    prefixes = [str(ROOT), str(Path.home())]
+    if os.environ.get("RUNNER_TEMP"):
+        prefixes.append(os.environ["RUNNER_TEMP"])
+    return require_private(paths, forbidden_prefixes=prefixes)
+
+
 def check(baseline, *, expected=None):
     version, manifests = packages()
     tools = tool_identity()
@@ -284,6 +293,7 @@ def check(baseline, *, expected=None):
                                 clean=not git("status", "--porcelain", "--untracked-files=all"))
     if archives != receipt.get("archives"):
         raise ReleaseError("Checked artifacts changed; remove this check receipt and run check again")
+    private_artifacts([Path(record["path"]) for record in archives.values()])
     if fingerprint(baseline, tools)[0] != identity:
         raise ReleaseError("Release inputs changed during check")
     save(STATE / "verified.json", receipt)
@@ -368,6 +378,7 @@ def publish(version, baseline, resume):
     archives = checked_archives(output, version, manifests, commit, clean=True)
     if archives != receipt.get("archives"):
         raise ReleaseError("Verified archives changed; publication is blocked")
+    private_artifacts([Path(record["path"]) for record in archives.values()])
     path = STATE / "publications" / f"{version}.json"
     publication = load(path) if path.exists() else {"fingerprint": identity, "commit": commit, "packages": {}}
     if publication.get("fingerprint") != identity or publication.get("commit") != commit:
@@ -566,6 +577,7 @@ def seal_native(directory):
     if git("status", "--porcelain", "--untracked-files=all"):
         raise ReleaseError("Native release export requires a clean source checkout")
     record = native_payload(directory, version, commit)
+    private_artifacts([directory])
     record["compatibility"] = {
         "initial_stable_bootstrap": os.environ.get("TE_SDK_BASELINE_BOOTSTRAP") == "1",
         "baseline_sha256": {

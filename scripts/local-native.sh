@@ -46,6 +46,19 @@ unset TE_SDK_BASELINE TE_CI_KOTLIN_SINGLE TE_CI_SWIFT_ONONE TE_SDK_COMPAT_BUILD 
 source scripts/native-build-env.sh
 te_native_build_env "$root"
 te_native_rustflags "$root"
+# Archived Swift clients can name a different installation of the same runtime.
+# Keep discovery separate from loader overrides used only by archived replay.
+TE_SDK_SWIFT_RUNTIME_PATH=$("$PYTHON" - <<'PY'
+import json
+from pathlib import Path
+import subprocess
+paths = json.loads(subprocess.check_output(["swift", "-print-target-info"]))["paths"]["runtimeLibraryPaths"]
+if not any((Path(path) / "libswiftCore.so").is_file() for path in paths):
+    raise SystemExit("The installed Swift runtime has no libswiftCore.so")
+print(":".join(paths))
+PY
+)
+export TE_SDK_SWIFT_RUNTIME_PATH
 
 bash scripts/check-native-sdks.sh 2>&1 | tee "$output/private/gate.log"
 
