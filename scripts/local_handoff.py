@@ -72,7 +72,8 @@ def public_files(directory, receipt):
 
 def public_manifest(receipt, files):
     return {"schema": 1, "repository": REPOSITORY, "commit": receipt["commit"],
-            "version": receipt["version"], "files": files}
+            "version": receipt["version"], "files": files,
+            "local_checks": receipt["check"]["completed"]}
 
 
 def validate_bundle(path, manifest):
@@ -241,8 +242,18 @@ def stage(directory, receipt, path):
         record = old
     save(state, record)
     print(json.dumps(record, indent=2, sort_keys=True))
-    print("Dispatch sign-local.yml manually with the asset ID and bundle SHA256 above.")
+    print("Dispatch sign-local.yml manually with the asset ID and bundle SHA256 above. "
+          "Set platform_run to the ID of the successful hosted platform run.")
     print("Never publish the transit draft. Delete it after a verified signed fetch.")
+
+
+def platform(commit, run_id):
+    """Check hosted evidence before dispatch. The signing workflow repeats this check."""
+    from verify_local_release import platform_evidence
+    run = api(endpoint(f"actions/runs/{run_id}"))
+    pages = api(endpoint(f"actions/runs/{run_id}/jobs?filter=all&per_page=100"), "--paginate", "--slurp")
+    print(json.dumps(platform_evidence(run, pages, commit), indent=2, sort_keys=True))
+    print("The hosted platform evidence matches this exact commit.")
 
 
 def fetch(directory, receipt, path, run_id, output):
@@ -259,15 +270,21 @@ def fetch(directory, receipt, path, run_id, output):
             or workflow["status"] != "completed" or workflow["conclusion"] != "success"):
         raise ReleaseError("Require a successful exact-source sign-local.yml dispatch on main")
     from verify_local_release import verify_signed
+
+    def verify(path):
+        # The signing workflow at this commit always records the combined evidence.
+        if "release_evidence" not in verify_signed(path, receipt["commit"], checksum):
+            raise ReleaseError("Signed release has no combined local and hosted evidence")
+
     if output.exists():
-        verify_signed(output, receipt["commit"], checksum)
+        verify(output)
     else:
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".signed-local-", dir=output.parent) as temporary:
             signed = Path(temporary) / "payload"
             gh("run", "download", run_id, "--repo", REPOSITORY, "--name",
                f"signed-local-release-{receipt['commit']}", "--dir", signed)
-            verify_signed(signed, receipt["commit"], checksum)
+            verify(signed)
             signed.rename(output)
     if record is not None:
         record["verified_run"] = run_id
@@ -303,20 +320,25 @@ def cleanup(directory, receipt, path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, help_text in (("bundle", "prepare deterministic public-only bundle; never upload"),
+    for name, help_text in (("platform", "check hosted platform evidence for this commit; read-only"),
+                            ("bundle", "prepare deterministic public-only bundle; never upload"),
                             ("stage", "UPLOAD public bundle to a separate signing transit draft"),
                             ("fetch", "download and verify a signed offline bundle; never rebuild"),
                             ("cleanup", "DELETE only the verified signing transit draft")):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("directory", type=Path)
-        if name == "fetch":
+        if name in ("platform", "fetch"):
             command.add_argument("--run", type=int, required=True)
+        if name == "fetch":
             command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         from local_release import validate_receipt
         directory = args.directory.resolve()
         receipt = validate_receipt(directory)
+        if args.command == "platform":
+            platform(receipt["commit"], args.run)
+            return 0
         with handoff_lock(directory / "handoff"):
             path = bundle(directory, receipt)
             if args.command == "bundle":

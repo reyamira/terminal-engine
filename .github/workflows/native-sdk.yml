@@ -4,7 +4,9 @@ on:
   workflow_call:
     inputs:
       scope:
-        description: 'clients runs the seven-SDK gate; full also runs native platform checks.'
+        description: >-
+          clients runs the routine seven-SDK gate; full-clients runs it with release toolchains and settings;
+          platforms runs only the native hosts and Alpine; full runs full-clients and platforms.
         type: string
         required: true
       apple_runner:
@@ -49,13 +51,22 @@ on:
         value: ${{ jobs.seven-sdks.outputs.package_name }}
       package_artifact:
         value: ${{ jobs.seven-sdks.outputs.package_artifact }}
+      # A call can succeed with skipped jobs. Only the last step of each successful host sets its own output.
+      linux_arm64:
+        value: ${{ jobs.native-platform.outputs.linux_arm64 }}
+      macos_x86_64:
+        value: ${{ jobs.native-platform.outputs.macos_x86_64 }}
+      macos_arm64:
+        value: ${{ jobs.native-platform.outputs.macos_arm64 }}
+      alpine_x86_64:
+        value: ${{ jobs.musl.outputs.alpine_x86_64 }}
   workflow_dispatch:
     inputs:
       scope:
-        description: 'Validation scope. A pinned release SHA runs Apple Silicon only with full scope.'
+        description: 'Validation scope. platforms omits the seven-SDK gate. A pinned release SHA runs Apple Silicon only with platforms or full.'
         type: choice
         default: full
-        options: [clients, full]
+        options: [clients, platforms, full]
       apple_runner:
         description: 'Apple Silicon provider. Use GitHub if Blacksmith is unavailable. Third-party charges may apply.'
         type: choice
@@ -75,18 +86,18 @@ permissions:
 jobs:
   invalid-request:
     if: >-
-      ${{ !contains(fromJSON('["clients","full"]'), inputs.scope) ||
+      ${{ !contains(fromJSON('["clients","full-clients","platforms","full"]'), inputs.scope) ||
           !contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) ||
-          (inputs.release_sha && inputs.scope != 'full') }}
+          (inputs.release_sha && !contains(fromJSON('["platforms","full"]'), inputs.scope)) }}
     runs-on: ubuntu-24.04
     steps:
       - run: |
-          echo '::error::Choose a supported runner and scope. A pinned Apple SHA requires full scope.'
+          echo '::error::Choose a supported runner and scope. A pinned Apple SHA requires platforms or full scope.'
           exit 2
 
   seven-sdks:
     if: >-
-      ${{ contains(fromJSON('["clients","full"]'), inputs.scope) &&
+      ${{ contains(fromJSON('["clients","full-clients","full"]'), inputs.scope) &&
           contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) &&
           !inputs.release_sha }}
     name: Seven installed SDKs / Linux x86_64 glibc
@@ -162,7 +173,7 @@ jobs:
         id: installed-sdks
         shell: bash
         env:
-          FULL: ${{ inputs.scope == 'full' }}
+          FULL: ${{ inputs.scope != 'clients' }}
         run: |
           if [[ $(node --version 2>/dev/null) =~ ^v22\.[0-9]+\.[0-9]+$ ]] && command -v npm >/dev/null; then
             echo 'node=true' >> "$GITHUB_OUTPUT"
@@ -362,15 +373,20 @@ jobs:
   native-platform:
     # Reusable workflows inherit the caller's event. PRs must never allocate native hosts.
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'full' &&
+      ${{ github.event_name == 'workflow_dispatch' && contains(fromJSON('["platforms","full"]'), inputs.scope) &&
           contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) }}
     name: Native C and installed Python / ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    # Matrix jobs combine outputs with different names. An empty output is not set, so it replaces nothing.
+    outputs:
+      linux_arm64: ${{ steps.completed.outputs.Linux-aarch64 }}
+      macos_x86_64: ${{ steps.completed.outputs.Darwin-x86_64 }}
+      macos_arm64: ${{ steps.completed.outputs.Darwin-arm64 }}
     strategy:
       fail-fast: false
       matrix:
-        # Full validation adds ARM Linux and both Macs; pinned releases use only Apple Silicon.
+        # These are ARM Linux and both Macs; pinned releases use only Apple Silicon.
         # Forks use GitHub capacity. A manual provider choice never masks a test failure.
         runner: >-
           ${{ fromJSON(format('[{0}"{1}"]',
@@ -461,15 +477,20 @@ jobs:
         if: always()
         run: |
           echo 'Native C and installed Python local PTY checks only. See step results and runtime.json. No older OS, other language SDK, remote/device transport or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Record completed validation under the actual host
+        id: completed
+        run: echo "$(uname -s)-$(uname -m)=success" >> "$GITHUB_OUTPUT"
 
   musl:
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' && inputs.scope == 'full' &&
+      ${{ github.event_name == 'workflow_dispatch' && contains(fromJSON('["platforms","full"]'), inputs.scope) &&
           contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) &&
           !inputs.release_sha }}
     name: Native C and installed Python / Alpine x86_64 musl
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      alpine_x86_64: ${{ steps.completed.outputs.alpine }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -527,3 +548,6 @@ jobs:
         if: always()
         run: |
           echo 'Alpine 3.23 x86_64 native C and installed Python local PTY checks only. No musllinux certification, older musl, arm64 musl, other language SDK or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Record completed validation
+        id: completed
+        run: echo 'alpine=success' >> "$GITHUB_OUTPUT"

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 SYS = Path(__file__).resolve().parents[1]
 ROOT = SYS.parent.parent.parent
@@ -19,10 +20,14 @@ ARCHIVE = Path("lib/libghostty-vt.a")
 PACKAGE = Path("crates/native/libghostty-vt-sys")
 
 
-def digest(path):
+def regular(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Expected a regular VT file: {path}")
-    with path.open("rb") as source:
+    return path
+
+
+def digest(path):
+    with regular(path).open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
@@ -37,7 +42,11 @@ def key():
     # Cargo.toml.orig, so published crates and this checkout share one identity.
     original = SYS / "Cargo.toml.orig"
     cargo = original if original.exists() else SYS / "Cargo.toml"
-    inputs = {str(PACKAGE / "Cargo.toml"): digest(cargo)}
+    # The crate version does not reach the native build, so a version-only
+    # release keeps its prebuild. Every other manifest setting stays an input.
+    settings = tomllib.loads(regular(cargo).read_text(encoding="utf-8"))
+    settings["package"].pop("version", None)
+    inputs = {str(PACKAGE / "Cargo.toml"): hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()}
     for path in [SYS / "build.rs", *files(SYS / "native")]:
         inputs[str(PACKAGE / path.relative_to(SYS))] = digest(path)
     return "te-vt-ubuntu24.04-x64-v2-" + hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()

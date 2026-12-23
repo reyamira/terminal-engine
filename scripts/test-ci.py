@@ -19,31 +19,36 @@ class Routing(unittest.TestCase):
             ("crates/wasm/package.json", {"source", "browser"}),
             ("src/graphics/mod.rs", {"source", "gpu"}),
             ("src/observability/mod.rs", ci.CONTRACTS | {"gpu", "source"}),
-            ("scripts/browser_package.py", {"source", "clients", "browser"}),
             ("scripts/sdk-runner-metrics.py", {"source", "clients"}),
-            ("scripts/release.py", {"source", "clients", "browser", "privacy"}),
-            ("scripts/local_release.py", {"source", "clients", "browser", "privacy"}),
-            ("scripts/local_handoff.py", {"source", "clients", "browser", "privacy"}),
-            ("scripts/verify_local_release.py", {"source", "clients", "browser", "privacy"}),
-            (".github/workflows/sign-local.yml", {"source", "clients", "browser", "privacy"}),
+            ("scripts/release.py", {"release"}),
+            ("scripts/local_release.py", {"release"}),
+            ("scripts/local_handoff.py", {"release"}),
+            ("scripts/verify_local_release.py", {"release"}),
+            (".github/workflows/sign-local.yml", {"release"}),
+            ("scripts/local-native.sh", {"release"}),
+            ("scripts/local-browser.sh", {"release"}),
+            ("scripts/check-source-consumer.sh", {"source"}),
+            ("scripts/check-behavior.sh", ci.CONTRACTS | {"source"}),
+            ("scripts/browser_package.py", {"clients", "browser", "release"}),
+            ("scripts/native-build-env.sh", ci.CONTRACTS | {"clients", "browser", "release"}),
+            ("scripts/release_versions.py", {"clients", "browser", "release", "source"}),
+            ("scripts/native_package.py", {"clients", "privacy", "release"}),
             ("scripts/artifact_privacy.py", {"privacy"}),
             ("scripts/artifact_sensitive.py", {"privacy"}),
             ("scripts/test-artifact-privacy.py", {"privacy"}),
             ("scripts/test-artifact-sensitive.py", {"privacy"}),
-            ("scripts/local-native.sh", {"source", "clients"}),
-            ("scripts/local-native-container.sh", {"source", "clients"}),
-            ("scripts/local-native.Dockerfile", {"source", "clients"}),
-            ("scripts/local_native_inputs.py", {"source", "clients"}),
-            ("scripts/local-browser.sh", {"source", "browser"}),
-            ("scripts/local_browser.py", {"source", "browser"}),
-            ("scripts/native_distributions.py", {"source", "clients"}),
-            ("scripts/install-native-sdk.sh", {"source", "clients"}),
+            ("scripts/check-native-sdks.sh", {"source", "clients"}),
+            ("scripts/install-native-sdk.sh", {"release"}),
             ("Cargo.lock", ci.ROUTINE),
             ("crates/native/libghostty-vt-sys/native/inputs.rs", ci.ROUTINE),
             ("scripts/ci-vt.py", ci.ROUTINE),
         ):
             with self.subTest(path=path):
                 self.assertEqual(ci.affected([path]), expected)
+
+    def test_release_tooling_keeps_the_union_of_a_mixed_change(self):
+        self.assertEqual(ci.affected(["scripts/release.py", "crates/remote/src/lib.rs"]),
+                         {"release", "source", "remote", "bindings"})
 
     def test_vt_sharing_counts_jobs_not_contract_groups(self):
         self.assertEqual(ci.vt_mode(ci.CONTRACTS | {"source"}), "")
@@ -71,16 +76,24 @@ class Routing(unittest.TestCase):
         self.assertEqual(checks, ci.ROUTINE)
 
     def test_manual_validation_never_consults_pr_results(self):
-        self.assertEqual(ci.plan("workflow_dispatch", {}, "org/repo")[0], ci.ROUTINE)
+        for payload, platforms in (({}, True), ({"inputs": {"mode": "full"}}, True),
+                                   ({"inputs": {"mode": "release"}}, True), ({"inputs": {"mode": "linux"}}, False)):
+            with self.subTest(payload=payload), patch.object(ci, "api") as api:
+                checks, _ = ci.plan("workflow_dispatch", payload, "org/repo")
+                self.assertEqual(checks, ci.ROUTINE | ({"platforms"} if platforms else set()))
+                api.assert_not_called()
 
-    def test_prebuild_only_on_upstream_main(self):
-        for ref, fork in (("refs/heads/main", False), ("refs/heads/main", True), ("refs/heads/topic", False)):
-            event = {"inputs": {"mode": "prebuild-vt"}, "ref": ref, "repository": {"fork": fork}}
-            if fork or ref != "refs/heads/main":
-                with self.assertRaises(ValueError):
-                    ci.plan("workflow_dispatch", event, "org/repo")
-            else:
-                self.assertEqual(ci.plan("workflow_dispatch", event, "org/repo")[0], {"seed-vt"})
+    def test_privileged_modes_only_on_upstream_main(self):
+        # The platform companion must never repeat a Linux x64 build.
+        for mode, expected in (("prebuild-vt", {"seed-vt"}), ("platform", {"platforms", "privacy", "release"})):
+            for ref, fork in (("refs/heads/main", False), ("refs/heads/main", True), ("refs/heads/topic", False)):
+                event = {"inputs": {"mode": mode}, "ref": ref, "repository": {"fork": fork}}
+                with self.subTest(mode=mode, ref=ref, fork=fork):
+                    if fork or ref != "refs/heads/main":
+                        with self.assertRaises(ValueError):
+                            ci.plan("workflow_dispatch", event, "org/repo")
+                    else:
+                        self.assertEqual(ci.plan("workflow_dispatch", event, "org/repo")[0], expected)
 
 
 class MergeProof(unittest.TestCase):

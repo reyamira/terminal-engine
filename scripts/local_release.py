@@ -6,11 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import signal
 import subprocess
-import time
 
 import release as driver
 
@@ -85,16 +83,16 @@ def native_inputs():
 
 def check_receipt(record, version, baseline, commit):
     if not isinstance(record, dict):
-        raise driver.ReleaseError("Missing registry check receipt")
+        raise driver.ReleaseError("Missing release check receipt")
     fingerprint = record.get("fingerprint", "")
     if (record.get("schema") != 1 or not isinstance(fingerprint, str)
             or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
             or record.get("commit") != commit or record.get("version") != version
-            or record.get("baseline") != baseline or record.get("completed") != list(driver.STAGES)):
-        raise driver.ReleaseError("Incomplete or mismatched registry check receipt")
+            or record.get("baseline") != baseline or record.get("completed") != list(driver.LOCAL_STAGES)):
+        raise driver.ReleaseError("Incomplete or mismatched release check receipt")
     directory = driver.STATE / "checks" / fingerprint
     if driver.load(directory / "receipt.json") != record:
-        raise driver.ReleaseError("Registry check receipt changed")
+        raise driver.ReleaseError("Release check receipt changed")
     _, manifests = driver.packages(version)
     archives = driver.checked_archives(directory / "registry", version, manifests, commit, clean=True)
     if archives != record.get("archives"):
@@ -334,9 +332,9 @@ def recover(directory, receipt, building):
 
 
 def verify(directory, receipt, jobs):
-    """Run or reuse the registry checks and record them before any artifact stage."""
+    """Run or reuse the registry and Linux checks and record them before any artifact stage."""
     completed = "check" in receipt["completed"]
-    driver.check(receipt["baseline"], jobs=jobs,
+    driver.check(receipt["baseline"], jobs=jobs, linux=True,
                  expected=receipt["check"]["fingerprint"] if completed else None)
     checked = driver.load(driver.STATE / "verified.json")
     check_receipt(checked, receipt["version"], receipt["baseline"], receipt["commit"])
@@ -370,18 +368,9 @@ def interruptible():
 
 
 def stop_producers(running):
-    """Stop whole process groups. A launcher can exit before its children do."""
     active = [item for item in running if item[1].poll() is None]
-    for _stage, process, _alive, _temporary in active:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
-    deadline = time.monotonic() + 10
-    for stage, process, alive, temporary in active:
-        # The pipe closes only when the last process that inherited it exits.
-        if not select.select([alive], [], [], max(0, deadline - time.monotonic()))[0]:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+    driver.stop_groups([(process, alive) for _stage, process, alive, _temporary in active])
+    for stage, _process, _alive, temporary in active:
         if stage == "native":
             remove_container(temporary)
 
@@ -396,14 +385,7 @@ def producers(directory, receipt, env):
         source(receipt["commit"])
         temporary = directory / ".partial" / stage
         temporary.mkdir(parents=True)
-        command = ["bash", f"scripts/local-{stage}.sh", str(temporary)]
-        print("+ " + " ".join(command), flush=True)
-        alive, inherited = os.pipe()
-        try:
-            process = subprocess.Popen(command, cwd=driver.ROOT, env=env, start_new_session=True,
-                                       pass_fds=(inherited,))
-        finally:
-            os.close(inherited)
+        process, alive = driver.start_group(["bash", f"scripts/local-{stage}.sh", temporary], env)
         running.append((stage, process, alive, temporary))
         futures[pool.submit(wait_producer, process, temporary, stage, receipt)] = stage
 
@@ -451,6 +433,7 @@ def local(baseline, output=None, commit=None):
     building = discard_incomplete(directory, receipt)
     failures = []
     # The native producer uses its own source snapshot and container, so it overlaps all host work.
+    # The host checks split one job budget between checks with separate Cargo targets.
     # The browser producer shares the checkout and host toolchains, so it follows the checks.
     # This keeps at most two job budgets active. No artifact stage is recorded before the checks.
     with interruptible(), producers(directory, receipt, env) as (start, futures):

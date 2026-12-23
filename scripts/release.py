@@ -5,6 +5,7 @@ Requires Python 3.11+, Unix flock, and the tools used by the existing release ga
 No command commits or pushes. Publication and signing handoff require explicit commands.
 """
 import argparse
+import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
@@ -12,13 +13,16 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -33,6 +37,21 @@ from build_lock import build_lock
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "target/release-driver"
 STAGES = ("fmt", "licenses", "api", "features", "registry")
+# A hosted release also runs these Linux x86_64 jobs. Local releases run the same commands
+# with the hosted compiler and profile: stage -> command, environment.
+LINUX_RUST = "1.96.0"
+LINUX_STAGES = {
+    "contracts": (("bash", "scripts/check-behavior.sh", "all"),
+                  {"CARGO_TARGET_DIR": "target/behavior/cargo"}),
+    "source": (("bash", "scripts/check-source-consumer.sh"),
+               {"CARGO_TARGET_DIR": "target/external-consumer"}),
+    "vulkan": (("bash", "scripts/check-gpu-portability.sh", "build"),
+               {"CARGO_TARGET_DIR": "target/gpu-portability", "CARGO_INCREMENTAL": "0",
+                "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0", "LIBGHOSTTY_VT_SYS_OPTIMIZE": "ReleaseFast"}),
+}
+LOCAL_STAGES = (*STAGES, *LINUX_STAGES)
+# These stages use separate Cargo targets, so the lanes can overlap. Each lane runs in order.
+LINUX_LANES = (("contracts",), ("source", "vulkan"))
 DIGEST_CACHE = {}
 REPOSITORY = "reyamira/terminal-engine"
 NATIVE_FEATURES = ["local", "remote", "device", "directory"]
@@ -52,6 +71,34 @@ def run(*args, capture=False, env=None, build=False):
                                 stdout=subprocess.PIPE if capture else None,
                                 pass_fds=() if descriptor is None else (descriptor,))
     return result.stdout if capture else None
+
+
+def start_group(args, env):
+    """Start a command in its own process group. The pipe closes when its last process exits."""
+    print("+ " + shlex.join(map(str, args)), flush=True)
+    alive, inherited = os.pipe()
+    try:
+        return subprocess.Popen(list(map(str, args)), cwd=ROOT, env=env, start_new_session=True,
+                                pass_fds=(inherited,)), alive
+    except BaseException:
+        os.close(alive)
+        raise
+    finally:
+        os.close(inherited)
+
+
+def stop_groups(groups):
+    """Stop whole process groups. A launcher can exit before its children do."""
+    active = [(process, alive) for process, alive in groups if process.poll() is None]
+    for process, _alive in active:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + 10
+    for process, alive in active:
+        if not select.select([alive], [], [], max(0, deadline - time.monotonic()))[0]:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
 
 
 def git(*args):
@@ -267,8 +314,54 @@ def private_artifacts(paths):
     return require_private(paths, forbidden_prefixes=prefixes)
 
 
-def check(baseline, *, expected=None, jobs=None):
-    """Run or resume checks. A jobs limit reaches the stages, not the input identity."""
+def linux_environment(stage, env):
+    """Use the hosted settings and pinned sources, not the caller's target or a prebuilt VT."""
+    result = {key: value for key, value in env.items() if key not in ("TE_CI_VT", "TE_CI_VT_MANIFEST_SHA256")}
+    return result | {"RUSTUP_TOOLCHAIN": LINUX_RUST} | LINUX_STAGES[stage][1]
+
+
+def run_linux(pending, env, jobs, record):
+    """Overlap independent checks within one job budget. Record each success; stop the rest on failure."""
+    lanes = [lane for lane in ([stage for stage in lane if stage in pending] for lane in LINUX_LANES) if lane]
+    if jobs is None or int(jobs) < len(lanes):
+        lanes = [list(pending)]
+    else:
+        env = dict(env, CARGO_BUILD_JOBS=str(int(jobs) // len(lanes)))
+    groups, futures = [], {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(lanes))
+
+    def start(lane):
+        process, alive = start_group(LINUX_STAGES[lane[0]][0], linux_environment(lane[0], env))
+        groups.append((process, alive))
+        futures[pool.submit(process.wait)] = lane
+
+    try:
+        for lane in lanes:
+            start(lane)
+        while futures:
+            done = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED).done
+            # Keep a success that finished together with a failure.
+            for future in sorted(done, key=lambda item: item.result() != 0):
+                stage, *rest = futures.pop(future)
+                if future.result():
+                    raise subprocess.CalledProcessError(future.result(), LINUX_STAGES[stage][0])
+                record(stage)
+                if rest:
+                    start(rest)
+    finally:
+        try:
+            stop_groups(groups)
+        finally:
+            pool.shutdown(wait=True)
+            for _process, alive in groups:
+                os.close(alive)
+
+
+def check(baseline, *, expected=None, jobs=None, linux=False):
+    """Run or resume checks. A jobs limit reaches the stages, not the input identity.
+
+    Publication needs only STAGES. A local release sets linux to add LINUX_STAGES.
+    """
     version, manifests = packages()
     tools = tool_identity()
     identity, commit = fingerprint(baseline, tools)
@@ -283,7 +376,8 @@ def check(baseline, *, expected=None, jobs=None):
     if (receipt.get("schema") != 1 or receipt.get("fingerprint") != identity
             or receipt.get("commit") != commit or receipt.get("version") != version
             or receipt.get("baseline") != baseline or not isinstance(completed, list)
-            or completed != list(STAGES[:len(completed)])):
+            or completed != [stage for stage in LOCAL_STAGES if stage in completed]
+            or completed[:len(STAGES)] != list(STAGES[:len(completed)])):
         raise ReleaseError("Invalid or incompatible check receipt; no cached stage can be reused")
     output = directory / "registry"
     commands = {
@@ -293,19 +387,31 @@ def check(baseline, *, expected=None, jobs=None):
         "features": ("bash", "scripts/check-release.sh", baseline, "--features-only"),
         "registry": ("bash", "scripts/prepare-registry.sh", "--dry-run", str(output)),
     }
-    env = None if jobs is None else dict(os.environ, CARGO_BUILD_JOBS=str(jobs))
-    for stage in STAGES:
+
+    def record(stage):
+        if fingerprint(baseline, tools)[0] != identity:
+            raise ReleaseError("Release inputs changed during check; no successful stage was recorded")
+        if stage == "registry":
+            receipt["archives"] = checked_archives(output, version, manifests, commit,
+                                                   clean=not git("status", "--porcelain", "--untracked-files=all"))
+        receipt["completed"] = [name for name in LOCAL_STAGES if name in (*receipt["completed"], stage)]
+        save(receipt_path, receipt)
+
+    env = dict(os.environ) if jobs is None else dict(os.environ, CARGO_BUILD_JOBS=str(jobs))
+    required = LOCAL_STAGES if linux else STAGES
+    for stage in required:
         if stage in receipt["completed"]:
             print(f"Reusing successful stage: {stage}")
-        else:
+    pending = [stage for stage in required if stage not in receipt["completed"]]
+    for stage in pending:
+        if stage in STAGES:
             run(*commands[stage], env=env, build=stage in ("api", "features", "registry"))
-            if fingerprint(baseline, tools)[0] != identity:
-                raise ReleaseError("Release inputs changed during check; no successful stage was recorded")
-            if stage == "registry":
-                receipt["archives"] = checked_archives(output, version, manifests, commit,
-                                                       clean=not git("status", "--porcelain", "--untracked-files=all"))
-            receipt["completed"].append(stage)
-            save(receipt_path, receipt)
+            record(stage)
+    if pending := [stage for stage in pending if stage in LINUX_STAGES]:
+        if subprocess.run(["rustup", "run", LINUX_RUST, "cargo", "--version"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            run("rustup", "toolchain", "install", LINUX_RUST, "--profile", "minimal", "--no-self-update")
+        run_linux(pending, env, jobs, record)
     archives = checked_archives(output, version, manifests, commit,
                                 clean=not git("status", "--porcelain", "--untracked-files=all"))
     if archives != receipt.get("archives"):
@@ -389,7 +495,7 @@ def publish(version, baseline, resume):
     receipt = load(STATE / "verified.json")
     if (receipt.get("fingerprint") != identity or receipt.get("commit") != commit
             or receipt.get("version") != version or receipt.get("baseline") != baseline
-            or receipt.get("completed") != list(STAGES)):
+            or (receipt.get("completed") or [])[:len(STAGES)] != list(STAGES)):
         raise ReleaseError("No completed verification for these exact release inputs; run check BASELINE")
     output = STATE / "checks" / identity / "registry"
     archives = checked_archives(output, version, manifests, commit, clean=True)

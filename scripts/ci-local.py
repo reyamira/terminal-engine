@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run offline CI checks, preview routing, and optionally run only act's plan job."""
+"""Run offline CI and selected build-free checks, preview routing, and optionally run only act's plan job."""
 
 import argparse
 import json
@@ -145,7 +145,16 @@ def main():
     print("Changed paths (both sides of renames):")
     for path in paths:
         print("  " + repr(path))
-    print("Selected checks: " + (", ".join(sorted(ci.affected(paths))) or "none"), flush=True)
+    selected = ci.affected(paths)
+    print("Selected checks: " + (", ".join(sorted(selected)) or "none"), flush=True)
+    # The same build-free checks the CI plan job runs for this selection.
+    tests = []
+    if "privacy" in selected:
+        tests += ["scripts/test-artifact-sensitive.py", "scripts/test-artifact-privacy.py"]
+    if "release" in selected:
+        tests.append("scripts/test-release-tools.py")
+    for test in tests:
+        run(sys.executable, "-B", test)
     if args.act_plan:
         act_plan(base, args.image, args.cache_dir.expanduser().resolve())
 

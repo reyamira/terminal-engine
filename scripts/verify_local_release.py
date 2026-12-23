@@ -14,7 +14,7 @@ import tarfile
 import zipfile
 
 sys.dont_write_bytecode = True
-from release import ReleaseError
+from release import LOCAL_STAGES, ReleaseError
 
 REPOSITORY = "reyamira/terminal-engine"
 WORKFLOW = f"{REPOSITORY}/.github/workflows/sign-local.yml"
@@ -22,6 +22,18 @@ PREDICATE_TYPE = "https://terminal-engine.dev/attestations/local-release/v1"
 MAX_FILE = 512 * 1024 * 1024
 MAX_TOTAL = 4 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
+CI_WORKFLOW = ".github/workflows/ci.yml"
+PLATFORM_MODES = ("platform", "full", "release")
+NATIVE_PLATFORM = "platforms / Native C and installed Python / "
+# Exact Actions job names. Each entry needs one successful job; the Apple provider is a dispatch choice.
+PLATFORM_JOBS = (
+    ("Select checks and validate inputs",),
+    (NATIVE_PLATFORM + "ubuntu-24.04-arm",),
+    (NATIVE_PLATFORM + "macos-15-intel",),
+    (NATIVE_PLATFORM + "blacksmith-6vcpu-macos-15", NATIVE_PLATFORM + "macos-15"),
+    (NATIVE_PLATFORM + "Alpine x86_64 musl",),
+    ("portable / metal / native compile and link",),
+)
 
 
 def sha256(path):
@@ -46,6 +58,11 @@ def verification_record(predicate):
         from artifact_privacy import POLICY_ID
         require(predicate["artifact_privacy"] == {"policy": POLICY_ID}, "Unknown artifact privacy policy")
         record["checks"].append("public artifact privacy: " + POLICY_ID)
+    if "release_evidence" in predicate:
+        evidence = predicate["release_evidence"]
+        hosted = evidence["hosted_platforms"]
+        record["checks"].append(f"hosted platform jobs: run {hosted['run_id']}, attempt {hosted['run_attempt']}")
+        record["local_linux_checks"] = evidence["local_linux"]
     return record
 
 
@@ -110,6 +127,60 @@ def preflight(path):
                         "ZIP exceeds import resource limits")
 
 
+def platform_coverage(names):
+    """Require exactly one job for each platform that a local release cannot check."""
+    for choices in PLATFORM_JOBS:
+        require(sum(name in names for name in choices) == 1,
+                f"Expected one hosted platform job: {' or '.join(choices)}")
+
+
+def platform_evidence(run, pages, commit):
+    """Accept only successful exact-commit platform jobs from a trusted main dispatch.
+
+    A run can succeed with skipped jobs, so its conclusion alone proves no coverage.
+    """
+    require(re.fullmatch(r"[0-9a-f]{40}", commit), "Expected exact source commit")
+    mode, _, tested = run["display_title"].partition(" / ")
+    require(run["path"] == CI_WORKFLOW and run["event"] == "workflow_dispatch"
+            and run["head_branch"] == "main" and run["head_sha"] == commit and tested == commit
+            and run["repository"]["full_name"] == REPOSITORY
+            and (run["head_repository"] or {}).get("full_name") == REPOSITORY and mode in PLATFORM_MODES,
+            "Hosted platform evidence must be a ci.yml dispatch on main at this exact commit")
+    require(run["status"] == "completed" and run["conclusion"] == "success",
+            "The hosted platform run did not complete successfully")
+    jobs = [job for page in pages for job in page["jobs"]]
+    require(jobs and len(jobs) == pages[0]["total_count"], "Incomplete hosted platform job list")
+    selected = {}
+    for choices in PLATFORM_JOBS:
+        label = " or ".join(choices)
+        attempts = [job for job in jobs if job["name"] in choices]
+        require(attempts, f"Missing hosted platform job: {label}")
+        # A rerun can repeat only failed jobs. Judge the latest attempt of each job.
+        latest = max(job["run_attempt"] for job in attempts)
+        current = [job for job in attempts if job["run_attempt"] == latest]
+        require(len(current) == 1, f"Ambiguous hosted platform job: {label}")
+        job = current[0]
+        require(job["run_id"] == run["id"] and job["head_sha"] == commit and latest <= run["run_attempt"],
+                f"Hosted platform job belongs to another run or commit: {label}")
+        require(job["status"] == "completed" and job["conclusion"] == "success",
+                f"Hosted platform job did not succeed: {label}")
+        selected[job["name"]] = job["id"]
+    platform_coverage(selected)
+    return {"repository": REPOSITORY, "workflow": CI_WORKFLOW, "commit": commit, "mode": mode,
+            "run_id": run["id"], "run_attempt": run["run_attempt"], "jobs": selected}
+
+
+def check_evidence(evidence, manifest, commit):
+    """Bind the local claims to the public manifest and the hosted record to this source."""
+    require(evidence["local_linux"] == manifest.get("local_checks") == list(LOCAL_STAGES),
+            "Missing or incomplete local Linux check claims")
+    hosted = evidence["hosted_platforms"]
+    require(hosted["repository"] == REPOSITORY and hosted["workflow"] == CI_WORKFLOW
+            and hosted["commit"] == commit and hosted["mode"] in PLATFORM_MODES,
+            "Hosted platform evidence has a different source")
+    platform_coverage(hosted["jobs"])
+
+
 def public_payload(directory, commit):
     from release import native_payload, packages
     from local_browser import validate_output
@@ -146,7 +217,7 @@ def public_payload(directory, commit):
     return manifest
 
 
-def import_bundle(archive, digest, commit, output, asset_id, approver):
+def import_bundle(archive, digest, commit, output, asset_id, approver, platform_run, platform_jobs):
     from local_handoff import validate_bundle
 
     require(re.fullmatch(r"[0-9a-f]{40}", commit), "Expected exact source commit")
@@ -156,6 +227,7 @@ def import_bundle(archive, digest, commit, output, asset_id, approver):
     require(re.fullmatch(r"[1-9][0-9]*", asset_id), "Expected immutable release asset ID")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", approver), "Expected trusted approving actor")
     require(not output.exists(), "Refusing to replace verifier output")
+    hosted = platform_evidence(platform_run, platform_jobs, commit)
     output.mkdir(parents=True)
     with tarfile.open(archive, "r:gz") as bundle:
         for item in members(bundle, public=True):
@@ -165,6 +237,8 @@ def import_bundle(archive, digest, commit, output, asset_id, approver):
                 shutil.copyfileobj(source, target)
     manifest = public_payload(output, commit)
     validate_bundle(archive, manifest)
+    evidence = {"local_linux": manifest.get("local_checks"), "hosted_platforms": hosted}
+    check_evidence(evidence, manifest, commit)
     from artifact_privacy import POLICY_ID
     from release import private_artifacts
     private_artifacts([output / "native", output / "browser"])
@@ -181,7 +255,10 @@ def import_bundle(archive, digest, commit, output, asset_id, approver):
         "native_manifest_sha256": subjects["native/release-manifest.json"],
         "files": subjects,
         "artifact_privacy": {"policy": POLICY_ID},
+        "release_evidence": evidence,
         "limitations": ["Local build host and maintainer are trusted; source-to-binary correspondence is not independently proven.",
+                        "Local Linux checks are maintainer claims from the local host, not hosted results.",
+                        "Hosted platform jobs tested the same source commit, not these package bytes.",
                         "Hosted verification does not execute payloads or repeat local runtime, compatibility, or hardware checks."],
     }
     (output / "local-origin.json").write_text(json.dumps(predicate, indent=2, sort_keys=True) + "\n")
@@ -250,10 +327,13 @@ def verify_signed(directory, commit, bundle_sha256):
             "Signed manifest digest fields differ from signed files")
     manifest = public_payload(directory, commit)
     validate_bundle(archive, manifest)
-    # Older signatures did not claim the current privacy policy. Keep their original meaning.
+    # Older signatures did not claim the current privacy policy or combined evidence. Keep their original meaning.
     if "artifact_privacy" in predicate:
         from release import private_artifacts
         private_artifacts([directory / "native", directory / "browser"])
+    if "release_evidence" in predicate:
+        check_evidence(predicate["release_evidence"], manifest, commit)
+    return predicate
 
 
 def main():
@@ -264,9 +344,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--asset-id", required=True)
     parser.add_argument("--approver", required=True)
+    parser.add_argument("--platform-run", type=Path, required=True, help="Actions run JSON for the hosted platform checks")
+    parser.add_argument("--platform-jobs", type=Path, required=True, help="slurped Actions job pages for every attempt of that run")
     args = parser.parse_args()
     try:
-        predicate = import_bundle(args.archive, args.sha256, args.commit, args.output, args.asset_id, args.approver)
+        predicate = import_bundle(args.archive, args.sha256, args.commit, args.output, args.asset_id, args.approver,
+                                  json.loads(args.platform_run.read_text()), json.loads(args.platform_jobs.read_text()))
         print(json.dumps({"bundle_sha256": args.sha256, "public_manifest_sha256": predicate["public_manifest_sha256"]}))
     except (ReleaseError, OSError, ValueError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Local release verification failed: {error}\n")

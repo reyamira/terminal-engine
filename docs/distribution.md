@@ -443,7 +443,15 @@ Local, full and release checks retain optimized Swift builds.
 ### Local-first build and resume
 
 Use the local path to build once, keep private validation records, and request hosted signing without a hosted rebuild.
-It requires a clean, committed Linux x86_64 checkout. Local builds can use any branch.
+One release needs two sets of evidence for the same commit:
+
+- The local command runs the Linux x86_64 glibc checks and builds the packages.
+- A hosted platform run checks ARM Linux, Alpine, Intel and Apple Silicon macOS, and Metal compilation.
+
+The signing workflow refuses a release when either set is missing or incomplete.
+The hosted `mode=release` path remains available and covers both sets in one run.
+
+The local path requires a clean, committed Linux x86_64 checkout. Local builds can use any branch.
 Install Python 3.11+, `packaging`, Docker with a local engine, `rustup`, `curl`, GNU tar, gzip and binutils.
 Use the same Python interpreter for the driver and `packaging`.
 The driver checks this dependency before local release checks, builds, or receipt validation.
@@ -468,9 +476,10 @@ bash scripts/local-native-container.sh --prepare
 
 The native gate uses an isolated container and a 16 GiB memory limit by default.
 During a local release, `TE_LOCAL_JOBS` defaults to half the detected CPUs, with a minimum of one and maximum of eight.
-Set `TE_LOCAL_JOBS` to control the Rust release checks and both build stages.
-The native build runs at the same time as the Rust checks. The browser build starts after those checks pass.
-Thus, at most two of these job limits are active together.
+Set `TE_LOCAL_JOBS` to control the host checks and both build stages.
+The native build runs at the same time as the host checks. The browser build starts after those checks pass.
+After the registry checks, the contract checks overlap the source and Vulkan checks. Each side gets half of the host job limit.
+Thus, at most two full job limits are active together. Zig compilation does not follow this Cargo limit.
 Set `TE_LOCAL_NATIVE_CPUS` and `TE_LOCAL_NATIVE_MEMORY` to change the native limits separately.
 Standalone provisioning uses two CPUs when neither CPU setting exists.
 The browser build provisions Rust 1.96.0, Node.js 24.12.0, wasm-bindgen 0.2.130 and cargo-zigbuild 0.25.0 when needed.
@@ -502,14 +511,25 @@ python3 scripts/release.py receipt "$candidate" --commit "$commit"
 ```
 
 The output path defaults to `target/local-release/<HEAD>`.
-The local command runs the registry release checks, the full Linux seven-client gate, lifecycle and decoder checks, and browser packaging.
-It keeps the exact tested native and browser packages. It does not publish, upload or dispatch a workflow.
-Unlike hosted `mode=release`, it does not validate macOS, Linux ARM64, Alpine or physical GPU hardware.
+The local command runs these checks and builds:
+
+- the registry release checks;
+- all behavior contract groups, with `scripts/check-behavior.sh`;
+- the independent source consumer, with `scripts/check-source-consumer.sh`;
+- the Vulkan compile and link check, with `scripts/check-gpu-portability.sh`;
+- the full Linux seven-client gate, with lifecycle and decoder checks;
+- the browser packages.
+
+The contract, source and Vulkan checks use the hosted commands with Rust 1.96.0. The driver installs that toolchain if it is missing.
+These three checks run on your host, not in an Ubuntu 24.04 image. They build Ghostty VT from the pinned source.
+The command keeps the exact tested native and browser packages. It does not publish, upload or dispatch a workflow.
+It does not check ARM Linux, Alpine, macOS or physical GPU hardware.
 
 Rerun the same command after an interruption.
-An interruption or a failed Rust check stops the unfinished builds, including the native container.
+An interruption or a failed host check stops the unfinished builds, including the native container.
 If the interruption occurs while Docker creates the container, a container that never started can remain. The next run with the same output removes it.
-A build that finished before the interruption keeps its checkpoint. The driver does not record it as complete until the Rust checks pass.
+A build that finished before the interruption keeps its checkpoint. The driver does not record it as complete until the host checks pass.
+Each host check that passed is also kept for the same commit, tools and inputs.
 The driver validates completed stages and their files before reuse, then runs only incomplete producers.
 After a producer succeeds, the driver records its exact output digests before host validation.
 If host validation fails, the same command retries validation without rebuilding that producer.
@@ -557,6 +577,31 @@ python3 -I scripts/artifact_privacy.py "$archive" --forbid-prefix "$PWD" --json
 
 Use the unchanged inspected archives for publication. Inspection does not authorize publication.
 
+### Hosted platform checks for a local release
+
+Push the exact candidate commit to `main`. Then start the platform checks:
+
+```sh
+gh workflow run ci.yml --ref main -f mode=platform
+```
+
+Third-party runner charges may apply. No local command starts this run for you.
+You can start it while the local build runs.
+It runs the ARM Linux, Alpine, Intel macOS, Apple Silicon macOS and Metal compile jobs, and the release tool tests.
+It does not repeat the Linux x86_64 glibc jobs or build release packages.
+To use GitHub's Apple Silicon runner, add `-f apple_runner=github`.
+
+After the run succeeds and the local candidate is complete, check the evidence without changing anything:
+
+```sh
+python3 scripts/release.py handoff platform "$candidate" --run "$platform_run"
+```
+
+The check requires a successful manual run of `ci.yml` on `main` at the candidate commit.
+It also requires a successful result from each platform job. A skipped or missing job fails the check, even when the run succeeded.
+If a job fails, you can rerun the failed jobs in the same run. The latest attempt of each job counts.
+A successful `full` or `release` run at the same commit is also accepted, so do not repeat it.
+
 ### Manual local-origin signing
 
 Create the public-only handoff bundle locally:
@@ -566,7 +611,7 @@ python3 scripts/release.py handoff bundle "$candidate"
 ```
 
 This command includes only validated native and browser release files and their public manifest.
-It excludes private baselines, compiled test clients and local receipts.
+The manifest lists the local checks that passed. It excludes private baselines, compiled test clients and local receipts.
 Keep the local build and bundle when signing is not yet approved.
 
 For signing, the exact candidate commit must be on `main`.
@@ -581,18 +626,29 @@ python3 scripts/release.py handoff stage "$candidate"
 
 This uploads to the separate draft `local-signing/<full commit>`, visible to repository collaborators.
 It does not publish a versioned release. Never publish this transit draft.
-Use the printed asset ID and independently reviewed bundle SHA256 for the manual dispatch:
+Use the printed asset ID, the independently reviewed bundle SHA256 and the platform run ID for the manual dispatch:
 
 ```sh
 gh workflow run sign-local.yml --ref main \
-  -f commit="$commit" -f asset_id="$asset_id" -f bundle_sha256="$bundle_sha256" -f approve=true
+  -f commit="$commit" -f asset_id="$asset_id" -f bundle_sha256="$bundle_sha256" \
+  -f platform_run="$platform_run" -f approve=true
 ```
 
 The workflow requires its source commit to match the candidate.
-It performs static hosted checks and signs the approved local bytes. It does not rebuild or repeat the native gate.
+Its first job reads the draft and checks the approved SHA256. GitHub shows drafts only to a token with write access.
+Thus, only this job has `contents: write`. It does not check out the repository or run repository or package code.
+The verification and signing jobs receive the bytes as an Actions artifact and cannot write repository contents.
+The verification job reads the platform results from GitHub again and requires the full list of local checks in the public manifest.
+The workflow performs static hosted checks and signs the approved local bytes. It does not rebuild or repeat the native gate.
 Its predicate, `https://terminal-engine.dev/attestations/local-release/v1`, states that the artifacts came from a local build.
+The predicate's `release_evidence` records the local check claims and the hosted run, attempt and job IDs.
+The Linux x86_64 results are claims from the approved maintainer. GitHub did not repeat them.
+The hosted platform jobs tested the same source commit, not the signed package bytes.
 This approval does not establish that GitHub built or independently tested the binaries.
 Existing `ci.yml` attestations retain their hosted-build meaning.
+
+If an attempt fails before it uploads the signed output, use **Re-run all jobs**. Signing requires verification in the same attempt.
+Do not rerun a successful signing run. The workflow refuses to sign again in a run that already has a signed output.
 
 After the exact-source signing run succeeds, download and verify its unchanged output:
 

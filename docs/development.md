@@ -206,6 +206,17 @@ The setup change and different revisions prevent a controlled A/B conclusion.
 Two unmatched samples show spread, not a reliable variance estimate or evidence that the change caused a regression.
 Neither run contains the new CPU-time and runner snapshots needed to distinguish extra work from slower execution.
 
+## Run the behavior contracts locally
+
+```sh
+bash scripts/check-behavior.sh all
+```
+
+This runs the same Linux contract groups, filters, features and Rust 1.96.0 compiler as hosted CI.
+For a focused change, name the groups, for example `bash scripts/check-behavior.sh remote,bindings`.
+The groups are `core`, `remote`, `bindings` and `operations`. Each group keeps its own feature set.
+Compiled files stay in `target/behavior/cargo`. The command prints build and test durations.
+
 ## Build and examples
 
 Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.1, `curl` and `tar`. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
