@@ -2,20 +2,25 @@
 set -euo pipefail
 usage() {
     cat <<'HELP'
-Usage: bash crates/bindings/csharp/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX
-Pack and install the C# SDK, then run one consumer against both native libraries.
+Usage: bash crates/bindings/csharp/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX [NUPKG]
+Pack or retain and install the C# SDK, then run one consumer against both native libraries.
 Keep the exact tested NuGet package in EMPTY_OUTPUT_DIR/packages.
-All arguments are absolute existing directories.
+The first three arguments are absolute existing directories.
+NUPKG must be an absolute regular file, not a symlink. No package build runs when supplied.
 The output directory must be empty and outside the checkout.
 Requires the .NET 10 SDK, REMOTE_FIXTURE and DEVICE_BIN. PYTHON defaults to python3.
 Nothing is downloaded. All build output, caches and packages stay in EMPTY_OUTPUT_DIR.
 HELP
 }
 [[ $# != 1 || ( $1 != --help && $1 != -h ) ]] || { usage; exit 0; }
-[[ $# == 3 ]] || { usage >&2; exit 2; }
-for path in "$@"; do
+[[ $# == 3 || $# == 4 ]] || { usage >&2; exit 2; }
+for path in "${@:1:3}"; do
     [[ $path == /* && -d $path ]] || { echo "Expected an absolute existing directory: $path" >&2; exit 2; }
 done
+prebuilt=${4-}
+if (($# == 4)); then
+    [[ $prebuilt == /* && -f $prebuilt && ! -L $prebuilt ]] || { usage >&2; exit 2; }
+fi
 here=$(cd -P "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 sdk=$1 replacement=$3
@@ -33,6 +38,9 @@ export UseSharedCompilation=true NuGetAudit=false TMPDIR=$build/tmp
 mkdir -p "$DOTNET_CLI_HOME" "$TMPDIR" "$build/consumer"
 # Reuse Roslyn only within this proof. Never connect to, or stop, a user's server.
 export SharedCompilationId=terminal-engine-csharp-$BASHPID-$RANDOM
+# A supplied package leaves one compilation, so a server only costs a shutdown.
+# The package build also records the server path; without it, stop_compiler finds nothing.
+if [[ -n $prebuilt ]]; then export UseSharedCompilation=false; fi
 export TerminalEngineCompilerServerPathFile=$build/compiler-server
 stop_compiler() {
     trap - EXIT
@@ -49,12 +57,18 @@ trap 'exit 143' TERM
 # The consumer can restore only from the new package. It has no path to the SDK sources.
 build_client() {
     local package version restored
-    package=$(bash "$here/package.sh" "$sdk" "$build/feed")
+    if [[ -n $prebuilt ]]; then
+        package=$("$PYTHON" -I "$root/scripts/native_distributions.py" retain csharp "$prebuilt" "$sdk" "$out/packages")
+    else
+        package=$(bash "$here/package.sh" "$sdk" "$build/feed")
+    fi
     version=${package##*/TerminalEngine.}
     version=${version%.nupkg}
-    mkdir -p "$out/packages"
-    cp "$package" "$out/packages/"
-    package=$out/packages/${package##*/}
+    if [[ -z $prebuilt ]]; then
+        mkdir -p "$out/packages"
+        cp "$package" "$out/packages/"
+        package=$out/packages/${package##*/}
+    fi
     cat > "$build/consumer/nuget.config" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
@@ -73,12 +87,17 @@ XML
     [[ ${#restored[@]} == 1 ]] || { echo 'Expected exactly one restored TerminalEngine package.' >&2; exit 1; }
     cmp "$package" "${restored[0]}"
 }
-# The published client records the digest of its package, so both belong to one commit.
-# shellcheck source=scripts/native-client-cache.sh
-source "$root/scripts/native-client-cache.sh"
-te_client_cached --exact --label csharp/client --base "$out" --neutral "$build" \
-    --output packages --output build/client --input "$sdk" --tool 'dotnet --version' \
-    -- build_client
+if [[ -n $prebuilt ]]; then
+    # Never replace a supplied package or its consumer with a cached build.
+    build_client
+else
+    # The published client records the digest of its package, so both belong to one commit.
+    # shellcheck source=scripts/native-client-cache.sh
+    source "$root/scripts/native-client-cache.sh"
+    te_client_cached --exact --label csharp/client --base "$out" --neutral "$build" \
+        --output packages --output build/client --input "$sdk" --tool 'dotnet --version' \
+        -- build_client
+fi
 stop_compiler
 # The package installs its own library. Later runs replace it through this link.
 installed=$client/runtimes/linux-x64/native/libterminal_engine_interop.so

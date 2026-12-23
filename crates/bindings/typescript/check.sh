@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 usage() {
-  echo 'Usage: bash crates/bindings/typescript/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX' >&2
+  echo 'Usage: bash crates/bindings/typescript/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX [PACKAGE_ARCHIVE]' >&2
   echo 'All paths must be absolute. Requires PYTHON, REMOTE_FIXTURE, DEVICE_BIN, node and npm.' >&2
 }
-[[ $# == 3 ]] || { usage; exit 2; }
-for path in "$@"; do
+[[ $# == 3 || $# == 4 ]] || { usage; exit 2; }
+for path in "${@:1:3}"; do
   [[ $path == /* && -d $path ]] || { usage; exit 2; }
 done
 source_dir=$(cd -P "$(dirname "$0")" && pwd)
@@ -31,8 +31,35 @@ trap 'rm -rf -- "$runtime"' EXIT
 for tool in node npm bash dirname mktemp rm find sort xargs sha256sum install mv cmp diff mkdir stty mkfifo cat head tr yes; do
   ln -s "$(type -P "$tool")" "$runtime/$tool"
 done
-archive=$(bash "$source_dir/package.sh" "$sdk" "$build/package")
 package=$build/package/package
+if [[ $# == 4 ]]; then
+  archive=$("$PYTHON" -I "$root/scripts/native_distributions.py" retain typescript "$4" "$sdk" "$out/packages")
+  tar -xzf "$archive" -C "$build/package"
+  # Repack the same native bytes as the split npm delivery, without a native build.
+  cp "$source_dir/package.json" "$package/"
+  dependencies=()
+  if [[ -n ${TE_NODE_DEPENDENCIES:-} ]]; then
+    dependencies=("$(cd "$TE_NODE_DEPENDENCIES" && pwd)"/*.tgz)
+    [[ -f ${dependencies[0]} ]] || { echo "No npm archives in $TE_NODE_DEPENDENCIES" >&2; exit 2; }
+  fi
+  (
+    cd "$package"
+    install_options=(--ignore-scripts --no-audit --no-fund --package-lock=false)
+    if ((${#dependencies[@]})); then
+      npm install --offline --no-save "${install_options[@]}" "${dependencies[@]}" >&2
+      npm ls --all >&2
+    else
+      npm install --prefer-offline "${install_options[@]}" >&2
+    fi
+  )
+  repacked=$(node "$source_dir/package.mjs" "$sdk" "$package" "$build/package")
+  if ! cmp -s "$archive" "$repacked"; then
+    echo 'Keeping the supplied bundled archive instead of the npm repack.' >&2
+    cp "$archive" "$repacked"
+  fi
+else
+  archive=$(bash "$source_dir/package.sh" "$sdk" "$build/package")
+fi
 # Install and exercise both deliveries before sealing deletes the producer output.
 node "$source_dir/check-package.mjs" "$build/package"
 printf '{"name":"terminal-engine-installed-consumer","private":true}\n' > "$client/package.json"
@@ -58,7 +85,7 @@ te_client_cached --label typescript/proof --base "$client" --output dist \
   --input "$package/node_modules" --input "$source_dir/check.sh" --tool 'node --version' \
   -- compile_proof
 rm "$client/proof.ts"
-cp "$archive" "$out/packages/"
+if [[ $# == 3 ]]; then cp "$archive" "$out/packages/"; fi
 
 "$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out"
 unset NODE_PATH NODE_OPTIONS

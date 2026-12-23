@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 usage() {
-    echo 'Usage: bash crates/bindings/go/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX' >&2
+    echo 'Usage: bash crates/bindings/go/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX [PACKAGE_ARCHIVE]' >&2
     echo 'All paths must be absolute. Requires PYTHON, REMOTE_FIXTURE, DEVICE_BIN, go and a C compiler.' >&2
 }
-[[ $# == 3 ]] || { usage; exit 2; }
-for path in "$@"; do
+[[ $# == 3 || $# == 4 ]] || { usage; exit 2; }
+for path in "${@:1:3}"; do
     [[ $path == /* && -d $path ]] || { usage; exit 2; }
 done
 source_dir=$(cd -P "$(dirname "$0")" && pwd)
@@ -22,7 +22,11 @@ client=$build/client
 module=github.com/reyamira/terminal-engine/sdk/go
 mkdir -p "$build"/{installed,cache,modules,gopath,tmp} "$build/consumer/cmd/native-proof" "$client/bin" "$out/packages"
 # Preserve the exact distributable before consuming it in a different directory.
-archive=$("$PYTHON" -I "$source_dir/package.py" "$sdk" "$out/packages")
+if [[ $# == 4 ]]; then
+    archive=$("$PYTHON" -I "$root/scripts/native_distributions.py" retain go "$4" "$sdk" "$out/packages")
+else
+    archive=$("$PYTHON" -I "$source_dir/package.py" "$sdk" "$out/packages")
+fi
 tar -xzf "$archive" -C "$build/installed"
 module_dir=$build/installed/terminal-engine-go
 cp "$source_dir/proof.go" "$build/consumer/cmd/native-proof/main.go"

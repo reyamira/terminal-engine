@@ -78,7 +78,7 @@ class Package:
 
 
 # The private Gihon revision whose command line and store format this repository supports.
-GIHON_REVISION = "31babbc52c5b96d7414ddd72042854bfef37c8b6"
+GIHON_REVISION = "cbcb27cf46088ef958f292f9e04c96358fc3f9e5"
 _SDK_FILES = ("BUILD.json", "LICENSE-APACHE", "LICENSE-MIT", "notices", "lib/libterminal_engine_interop.so.1")
 # The gzip bytes also depend on Python's zlib.
 _PYTHON = ("python3", "-I", "-c", "import sys, zlib; print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION)")

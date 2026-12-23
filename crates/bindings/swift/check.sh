@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 usage() {
-    echo 'Usage: bash crates/bindings/swift/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX' >&2
+    echo 'Usage: bash crates/bindings/swift/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX [PACKAGE_ARCHIVE]' >&2
     echo 'All paths must be absolute. Requires PYTHON, REMOTE_FIXTURE, DEVICE_BIN, Swift, tar and ldd; consumers need no Rust or Zig.' >&2
 }
-[[ $# == 3 ]] || { usage; exit 2; }
-for path in "$@"; do
+[[ $# == 3 || $# == 4 ]] || { usage; exit 2; }
+for path in "${@:1:3}"; do
     [[ $path == /* && -d $path ]] || { usage; exit 2; }
 done
+if [[ $# == 4 ]]; then
+    [[ $4 == /* && -f $4 && ! -L $4 ]] || { echo 'PACKAGE_ARCHIVE must be an absolute regular file.' >&2; exit 2; }
+fi
 bindings=$(cd -P "$(dirname "$0")/.." && pwd)
 root=$(cd "$bindings/../.." && pwd)
 sdk=$1 replacement=$3
@@ -28,13 +31,17 @@ export SWIFTPM_MODULECACHE_OVERRIDE="$build/module-cache" CLANG_MODULE_CACHE_PAT
 "$PYTHON" -I "$bindings/swift/parity.py" "$sdk/schema.json" "$consumer/Sources/APIParity/schema.swift"
 
 # Retain and install the same distributable that the consumer exercises.
-bash "$bindings/package-native.sh" swift --skip-build --directory --out-dir "$build/generated" --library "$sdk/$library"
-archives=("$build/generated"/terminal-engine-swift-*.tar.gz)
-[[ ${#archives[@]} == 1 && -f ${archives[0]} ]] || {
-    echo 'Expected one Swift package archive.' >&2; exit 1;
-}
-archive=$out/packages/$(basename "${archives[0]}")
-cp "${archives[0]}" "$archive"
+if [[ $# == 4 ]]; then
+    archive=$("$PYTHON" -I "$root/scripts/native_distributions.py" retain swift "$4" "$sdk" "$out/packages")
+else
+    bash "$bindings/package-native.sh" swift --skip-build --directory --out-dir "$build/generated" --library "$sdk/$library"
+    archives=("$build/generated"/terminal-engine-swift-*.tar.gz)
+    [[ ${#archives[@]} == 1 && -f ${archives[0]} ]] || {
+        echo 'Expected one Swift package archive.' >&2; exit 1;
+    }
+    archive=$out/packages/$(basename "${archives[0]}")
+    cp "${archives[0]}" "$archive"
+fi
 tar -xzf "$archive" -C "$build/installed"
 installed=$build/installed/swift-package
 cmp "$sdk/$library" "$installed/$library"

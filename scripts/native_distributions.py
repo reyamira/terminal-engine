@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
-"""Validate the five installed Linux SDK distributions without executing them."""
+"""Validate the installed Linux SDK distributions without executing them.
 
+`retain` copies one supplied package for a client check and validates the copy against
+the installed SDK. It prints the path of the copy. A wheel also gets its checksum file.
+"""
+
+import argparse
 from email.parser import BytesParser
 import hashlib
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
+import shutil
+import sys
 import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from products import DISTRIBUTIONS, HISTORICAL_DISTRIBUTIONS, TARGET, package_name
 
 LANGUAGES = tuple(DISTRIBUTIONS)
@@ -334,3 +344,49 @@ def _validate_c_archive(path, record):
     if payload["SHA256SUMS"].decode() != sums:
         raise ValueError("C archive files do not match SHA256SUMS")
     return path
+
+
+def retain_package(language, package, sdk, directory):
+    """Keep an exact copy of a package that another producer run made from this SDK."""
+    from native_package import sdk_record, write_checksum
+    if not package.is_absolute() or package.is_symlink() or not package.is_file():
+        raise ValueError(f"Expected an absolute path of one regular package file: {package}")
+    record = sdk_record(sdk)
+    expected = wheel_name(record) if language == "python" else package_name(language, record["version"])
+    if package.name != expected:
+        raise ValueError(f"Expected the {language} package {expected}, found {package.name}")
+    directory.mkdir(parents=True, exist_ok=True)
+    retained = directory / expected
+    if retained.exists():
+        raise ValueError(f"The package already exists: {retained}")
+    shutil.copyfile(package, retained)
+    # Check the copy that the client uses, not a path that can change after the check.
+    if language == "python":
+        validate_wheel(retained, record)
+        schema = package_entries(retained, "python")["terminal_engine_bindings/_schema.json"]
+        if json.loads(schema) != json.loads((sdk / "schema.json").read_bytes()):
+            raise ValueError("The wheel contains a different schema than the SDK")
+        write_checksum(retained)
+    else:
+        validate_package(retained, language, record)
+    return retained
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("retain")
+    command.add_argument("language", choices=("python", *LANGUAGES))
+    command.add_argument("package", type=Path)
+    command.add_argument("sdk", type=Path)
+    command.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    try:
+        print(retain_package(args.language, args.package, args.sdk, args.directory))
+    except (OSError, ValueError, KeyError, TypeError, EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error,
+            ET.ParseError) as error:
+        parser.exit(1, f"Invalid {args.language} package: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

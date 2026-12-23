@@ -4,12 +4,15 @@
 `plan` explains which packages would be built, without running a producer.
 `build` builds or reuses the packages, checks them and prints the manifest pin.
 `recover` extracts packages that an earlier build made. It needs no SDK or producer tool.
+`export` writes selected packages of one manifest to a portable file and prints its transfer pin.
+`receive` checks such a file against the transfer pin and adds its packages to another store.
 
-Without --product, each command handles all seven packages. A selected package needs only its own tools.
+Without --product or --wrappers, each command handles all seven packages. A selected package needs only its own tools.
 The normal producers do the packaging from an installed SDK. products.PACKAGES declares their inputs.
 Each producer runs in a private tree that contains only those inputs, so an undeclared input fails.
 Supply your own trusted Gihon program with its SHA-256. Nothing is downloaded.
-Keep each manifest pin outside the store. A pin selects exact bytes; it does not approve a release.
+Keep each pin outside the store, and send a transfer pin separately from its file.
+A pin selects exact bytes; it does not approve a release.
 """
 
 import argparse
@@ -24,8 +27,13 @@ import tempfile
 
 sys.dont_write_bytecode = True
 import native_distributions as distributions
+from artifact_privacy import require_private
 from native_package import ROOT, sdk_record, sha256, write_checksum
 from products import DISTRIBUTIONS, GIHON_REVISION, PACKAGES, TARGET, package_name
+
+PROJECT = "terminal-engine-sdk-packages"
+# The packages that the seven-SDK check makes with Gihon. It builds the C SDK itself.
+WRAPPERS = tuple(language for language in PACKAGES if language != "c")
 
 LIBRARY = "lib/libterminal_engine_interop.so.1"
 # The SDK checks read these files, whichever packages are selected.
@@ -51,7 +59,7 @@ class Gihon:
 
     def declare(self, products):
         """Write the product graph. PRODUCTS maps each language to its input files and toolchain."""
-        lines = ['project = "terminal-engine-sdk-packages"']
+        lines = [f"project = {json.dumps(PROJECT)}"]
         for language, (files, toolchain) in products.items():
             command = ["bash", f"{language}/scripts/gihon-produce.sh", *PACKAGES[language].command]
             lines.append(f"[products.{language}]")
@@ -132,7 +140,7 @@ def package_format(language):
             lambda path, record: distributions.validate_package(path, language, record))
 
 
-def export(gihon, pin, languages, output, record=None):
+def extract(gihon, pin, languages, output, record=None):
     """Extract packages by their pin, check them and publish the complete directory in one step.
 
     Without RECORD, a package must agree with its own build record. The pin already authenticates it.
@@ -144,7 +152,8 @@ def export(gihon, pin, languages, output, record=None):
         directory.mkdir()
         for language in languages:
             recovered = Path(temporary, language)
-            gihon.run("recover", "--manifest", pin, "--product", language, "--output", recovered)
+            gihon.run("recover", "--project", PROJECT, "--manifest", pin, "--product", language,
+                      "--output", recovered)
             name, own_record, validate = package_format(language)
             expected = record or own_record(recovered)
             package = recovered.rename(directory / name(expected))
@@ -156,46 +165,85 @@ def export(gihon, pin, languages, output, record=None):
     return packages
 
 
+def selection(languages):
+    return [part for language in languages for part in ("--product", language)]
+
+
+def send(gihon, pin, languages, output, record=None):
+    """Check the selected packages, then write them to one new portable file. Return its own pin and the packages.
+
+    The file also discloses the tool versions in the manifest, so the privacy check covers them.
+    """
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{output.name}.", dir=output.parent) as temporary:
+        directory, bundle, metadata = (Path(temporary, name) for name in ("packages", "bundle", "manifest.txt"))
+        packages = extract(gihon, pin, languages, directory, record)
+        transfer = gihon.run("export", "--project", PROJECT, "--manifest", pin, *selection(languages),
+                             "--output", bundle)
+        # Tool versions are JSON inside JSON. Decode them, because escapes can hide a path from the check.
+        tools = [tool for artifact in transfer["manifest"]["artifacts"].values()
+                 for tool in json.loads(artifact["fingerprint"]["toolchain"]).values()]
+        metadata.write_text("\n".join([json.dumps(transfer["manifest"]), *(tool.get("version", "") for tool in tools)]))
+        require_private([metadata, directory])
+        # Unlike a rename, a link never replaces a file. Gihon already synced the content.
+        os.link(bundle, output)
+        parent = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    return transfer["digest"], packages
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "build", "recover"):
+    for name in ("plan", "build", "recover", "export", "receive"):
         command = commands.add_parser(name)
         command.add_argument("--gihon", type=Path, required=True,
                              help=f"trusted program built from private Gihon revision {GIHON_REVISION}")
         command.add_argument("--gihon-sha256", required=True, help="its SHA-256 from your own record")
         command.add_argument("--store", type=Path, default=ROOT / "target/gihon", help="local package store")
-        command.add_argument("--product", action="append", choices=PACKAGES,
-                             help="select one package; repeat for more (default: all seven)")
-        if name == "recover":
-            command.add_argument("--manifest", required=True, help="pin that a trusted build printed")
-        else:
+        selected = command.add_mutually_exclusive_group()
+        selected.add_argument("--product", action="append", choices=PACKAGES,
+                              help="select one package; repeat for more (default: all seven)")
+        selected.add_argument("--wrappers", action="store_const", const=WRAPPERS, dest="product",
+                              help="select the six packages other than C, as the seven-SDK check does")
+        if name in ("plan", "build"):
             command.add_argument("--sdk", type=Path, required=True, help="installed native SDK prefix")
             reuse = command.add_mutually_exclusive_group()
             reuse.add_argument("--base", help="pin of a trusted earlier build; without it, build everything")
+        else:
+            command.add_argument("--sdk", type=Path,
+                                 help="require packages of this installed SDK (default: check their own build records)")
+        if name in ("recover", "export"):
+            command.add_argument("--manifest", required=True, help="pin that a trusted build printed")
+        if name == "receive":
+            command.add_argument("--transfer", required=True,
+                                 help="pin that the trusted export printed, not the pin of the original build")
+            command.add_argument("--input", type=Path, required=True, help="portable file with exactly these packages")
         if name == "build":
             command.add_argument("--jobs", help="number of producers that can run together")
             command.add_argument("--checkpoint-log", type=Path,
                                  help="new file for the pins of finished, unvalidated packages")
             reuse.add_argument("--resume", metavar="CHECKPOINT",
                                help="checkpoint pin of your own stopped build, not a manifest pin")
-        if name != "plan":
-            command.add_argument("--output", type=Path, required=True, help="new directory for the packages")
+        if name == "export":
+            command.add_argument("--output", type=Path, required=True, help="new portable file")
+        elif name != "plan":
+            command.add_argument("--output", type=Path, required=name != "receive",
+                                 help="new directory for the packages")
     args = parser.parse_args()
     # Selection keeps the declared order and changes no package identity.
     languages = [language for language in PACKAGES if not args.product or language in args.product]
+    output = getattr(args, "output", None)
     try:
-        if args.command != "plan" and os.path.lexists(args.output):
-            raise ValueError(f"The output already exists: {args.output}")
+        if output and os.path.lexists(output):
+            raise ValueError(f"The output already exists: {output}")
         with tempfile.TemporaryDirectory(prefix="terminal-engine-gihon-") as temporary:
             work = Path(temporary).resolve()
             gihon = Gihon(args.gihon, args.gihon_sha256, args.store, work)
-            if args.command == "recover":
-                # Gihon reads only the product names here. It requires the other fields.
-                gihon.declare({language: (["unused"], "unused") for language in languages})
-                result = {"manifest": args.manifest,
-                          "packages": export(gihon, args.manifest, languages, args.output.absolute())}
-            else:
+            if args.command in ("plan", "build"):
                 record = stage(args.sdk, work, gihon, languages)
                 options = [part for name in ("base", "resume", "jobs", "checkpoint_log")
                            if (value := getattr(args, name, None)) is not None
@@ -206,8 +254,21 @@ def main():
                               for language, decision in plan.items()}
                 else:
                     build = gihon.run("build", *options)
-                    packages = export(gihon, build["digest"], languages, args.output.absolute(), record)
+                    packages = extract(gihon, build["digest"], languages, output.absolute(), record)
                     result = {"manifest": build["digest"], "built": build["built"], "packages": packages}
+            else:
+                record = sdk_record(args.sdk, args.sdk / LIBRARY) if args.sdk else None
+                if args.command == "export":
+                    transfer, packages = send(gihon, args.manifest, languages, output.absolute(), record)
+                    result = {"manifest": args.manifest, "transfer": transfer, "packages": packages}
+                else:
+                    pin = args.manifest if args.command == "recover" else args.transfer
+                    if args.command == "receive":
+                        gihon.run("receive", "--project", PROJECT, "--manifest", pin, *selection(languages),
+                                  "--input", args.input.absolute())
+                    # Without an output, check the received packages in the private directory.
+                    directory = output.absolute() if output else work / "packages"
+                    result = {"manifest": pin, "packages": extract(gihon, pin, languages, directory, record)}
         print(json.dumps(result, indent=2))
     except (OSError, ValueError, KeyError, shutil.Error, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Gihon packaging failed: {error}\n")
