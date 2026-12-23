@@ -445,6 +445,16 @@ Local, full and release checks retain optimized Swift builds.
 Use the local path to build once, keep private validation records, and request hosted signing without a hosted rebuild.
 It requires a clean, committed Linux x86_64 checkout. Local builds can use any branch.
 Install Python 3.11+, `packaging`, Docker with a local engine, `rustup`, `curl`, GNU tar, gzip and binutils.
+Use the same Python interpreter for the driver and `packaging`.
+The driver checks this dependency before local release checks, builds, or receipt validation.
+If `packaging` is missing, install it in a release virtual environment:
+
+```sh
+python3 -m venv "$HOME/.local/share/terminal-engine/release-tools"
+. "$HOME/.local/share/terminal-engine/release-tools/bin/activate"
+python -m pip install packaging
+```
+
 Before starting, configure the pinned native Zig and source inputs for the host Rust release checks.
 Those checks also require the API tools listed below and access to the previous registry version.
 The browser launcher downloads missing pinned Zig 0.17.1 and Ghostty source inputs.
@@ -489,7 +499,11 @@ It keeps the exact tested native and browser packages. It does not publish, uplo
 Unlike hosted `mode=release`, it does not validate macOS, Linux ARM64, Alpine or physical GPU hardware.
 
 Rerun the same command after an interruption.
-The driver validates completed stages and their files before reuse, then runs only incomplete stages.
+The driver validates completed stages and their files before reuse, then runs only incomplete producers.
+After a producer succeeds, the driver records its exact output digests before host validation.
+If host validation fails, the same command retries validation without rebuilding that producer.
+This checkpoint does not approve the output. Reuse still requires full source, baseline and artifact validation.
+Missing, stale or damaged checkpoints cannot establish producer success.
 Changed or damaged completed output fails validation. Do not edit a receipt to make it pass.
 The `receipt` command revalidates source and artifact identities without rebuilding.
 Keep `private/`, retained baselines and receipts out of public release files.

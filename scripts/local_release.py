@@ -154,6 +154,7 @@ def read_receipt(directory, commit=None, complete=False):
 
 def validate_receipt(directory, commit=None):
     """Validate all recorded output bytes and source identity without building or networking."""
+    driver.native_python_prerequisites()
     receipt = read_receipt(directory, commit, complete=True)
     driver.private_artifacts([Path(directory) / area for area in ("native", "browser")])
     return receipt
@@ -161,6 +162,55 @@ def validate_receipt(directory, commit=None):
 
 def identity(receipt):
     return {key: receipt[key] for key in ("schema", "kind", "commit", "version", "baseline", "native_inputs")}
+
+
+def record_producer(temporary, stage, receipt):
+    """Checkpoint successful producer bytes, not validation or release approval."""
+    if {path.name for path in temporary.iterdir()} != set(DIRECTORIES[stage]):
+        raise driver.ReleaseError(f"Unexpected successful {stage} producer output")
+    artifacts = {name: inventory(temporary / name) for name in DIRECTORIES[stage]}
+    for name in DIRECTORIES[stage]:
+        for path in (temporary / name).rglob("*"):
+            if path.is_file():
+                with path.open("rb") as stream:
+                    os.fsync(stream.fileno())
+        for path in sorted((temporary / name).rglob("*"), reverse=True):
+            if path.is_dir():
+                sync_directory(path)
+        sync_directory(temporary / name)
+    atomic_json(temporary / "producer.json", {"identity": identity(receipt), "artifacts": artifacts})
+    sync_directory(temporary.parent)
+
+
+def wait_producer(process, temporary, stage, receipt):
+    result = process.wait()
+    if result == 0:
+        record_producer(temporary, stage, receipt)
+    return result
+
+
+def finish_producer(directory, stage, receipt):
+    temporary = directory / ".partial" / stage
+    marker = temporary / "producer.json"
+    if marker.is_symlink():
+        raise driver.ReleaseError(f"Unsafe successful {stage} producer checkpoint")
+    intent = driver.load(marker)
+    if (not isinstance(intent, dict) or intent.get("identity") != identity(receipt)
+            or not isinstance(intent.get("artifacts"), dict)
+            or set(intent["artifacts"]) != set(DIRECTORIES[stage])
+            or any(path.name not in {*DIRECTORIES[stage], "producer.json", ".stage.json.partial"}
+                   or path.is_symlink() for path in temporary.iterdir())):
+        raise driver.ReleaseError(f"Incompatible successful {stage} producer checkpoint")
+    artifacts = {name: inventory(temporary / name) for name in DIRECTORIES[stage]}
+    if artifacts != intent["artifacts"]:
+        raise driver.ReleaseError(f"Successful {stage} producer artifacts changed")
+    source(receipt["commit"])
+    if native_inputs() != receipt["native_inputs"]:
+        raise driver.ReleaseError("Trusted baseline inputs changed during local build")
+    if stage_artifacts(temporary, stage, receipt) != artifacts:
+        raise driver.ReleaseError(f"Validated {stage} producer artifacts changed")
+    atomic_json(temporary / "stage.json", intent)
+    promote(directory, stage, receipt)
 
 
 def promote(directory, stage, receipt):
@@ -172,9 +222,11 @@ def promote(directory, stage, receipt):
     if (not isinstance(intent, dict) or intent.get("identity") != identity(receipt)
             or not isinstance(intent.get("artifacts"), dict)
             or set(intent["artifacts"]) != set(DIRECTORIES[stage])
-            or any(path.name not in {*DIRECTORIES[stage], "stage.json"} or path.is_symlink()
+            or any(path.name not in {*DIRECTORIES[stage], "stage.json", "producer.json"} or path.is_symlink()
                    for path in temporary.iterdir())):
         raise driver.ReleaseError(f"Incompatible pending {stage} release transaction")
+    if (temporary / "producer.json").exists() and driver.load(temporary / "producer.json") != intent:
+        raise driver.ReleaseError(f"Successful {stage} producer checkpoint changed")
     for name in DIRECTORIES[stage]:
         staged, final = temporary / name, directory / name
         if staged.exists() and final.exists():
@@ -215,11 +267,17 @@ def recover(directory, receipt):
                 intent = driver.load(marker)
                 if (not isinstance(intent, dict) or intent.get("identity") != identity(receipt)
                         or intent.get("artifacts") != {name: receipt["artifacts"][name] for name in names}
-                        or {path.name for path in temporary.iterdir()} != {"stage.json"}):
+                        or {path.name for path in temporary.iterdir()} not in (
+                            {"stage.json"}, {"stage.json", "producer.json"})
+                        or any(path.is_symlink() for path in temporary.iterdir())
+                        or ((temporary / "producer.json").exists()
+                            and driver.load(temporary / "producer.json") != intent)):
                     raise driver.ReleaseError(f"Unexpected completed {stage} transaction state")
                 shutil.rmtree(temporary)
-        elif (temporary / "stage.json").exists():
+        elif (temporary / "stage.json").exists() or (temporary / "stage.json").is_symlink():
             promote(directory, stage, receipt)
+        elif (temporary / "producer.json").exists() or (temporary / "producer.json").is_symlink():
+            finish_producer(directory, stage, receipt)
         else:
             if any((directory / name).exists() for name in names):
                 raise driver.ReleaseError(f"Unrecorded {stage} output has no recovery transaction")
@@ -229,6 +287,7 @@ def recover(directory, receipt):
 
 def local(baseline, output=None, commit=None):
     head = source(commit)
+    driver.native_python_prerequisites()
     version, _ = driver.packages()
     directory = Path(output or driver.ROOT / "target/local-release" / head).absolute()
     if directory.is_symlink() or directory.resolve() != directory:
@@ -280,31 +339,14 @@ def local(baseline, output=None, commit=None):
             print("+ " + " ".join(command), flush=True)
             process = subprocess.Popen(command, cwd=driver.ROOT, env=env, start_new_session=True)
             processes[stage] = process
-            futures[pool.submit(process.wait)] = stage
+            futures[pool.submit(wait_producer, process, temporary, stage, receipt)] = stage
         for future in concurrent.futures.as_completed(futures):
             stage = futures[future]
-            if future.result():
-                failures.append(f"{stage} build failed")
-                continue
             try:
-                source(head)
-                if native_inputs() != receipt["native_inputs"]:
-                    raise driver.ReleaseError("Trusted baseline inputs changed during local build")
-                temporary = directory / ".partial" / stage
-                artifacts = stage_artifacts(temporary, stage, receipt)
-                # Persist the exact bytes before any output directory becomes final.
-                for name in DIRECTORIES[stage]:
-                    for path in (temporary / name).rglob("*"):
-                        if path.is_file():
-                            with path.open("rb") as stream:
-                                os.fsync(stream.fileno())
-                    for path in sorted((temporary / name).rglob("*"), reverse=True):
-                        if path.is_dir():
-                            sync_directory(path)
-                    sync_directory(temporary / name)
-                atomic_json(temporary / "stage.json", {"identity": identity(receipt), "artifacts": artifacts})
-                sync_directory(temporary.parent)
-                promote(directory, stage, receipt)
+                if future.result():
+                    failures.append(f"{stage} build failed")
+                    continue
+                finish_producer(directory, stage, receipt)
             except (driver.ReleaseError, OSError, ValueError, KeyError) as error:
                 failures.append(str(error))
     finally:

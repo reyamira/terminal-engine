@@ -136,6 +136,21 @@ def digest_file(path):
     return checksum
 
 
+def native_python_prerequisites():
+    """Load the wheel validation API before expensive release work."""
+    try:
+        from packaging.utils import parse_wheel_filename
+        from packaging.version import Version
+    except ImportError as error:
+        command = shlex.join([sys.executable, "-m", "pip", "install", "--upgrade", "packaging"])
+        raise ReleaseError(
+            f"Native release validation requires packaging for {sys.executable}. "
+            f"Install it in the release Python environment: {command}. "
+            "If this Python is system-managed, use a virtual environment."
+        ) from error
+    return parse_wheel_filename, Version
+
+
 def hash_path(digest, path, active=None):
     active = set() if active is None else active
     info = path.lstat()
@@ -510,6 +525,7 @@ def native_baselines(output):
 
 def native_payload(directory, version, commit):
     """Check all seven exact tested packages without loading or rebuilding native code."""
+    parse_wheel_filename, Version = native_python_prerequisites()
     from native_package import GLIBC_LIMIT, sdk_archive_name, sdk_is_stable
     from native_distributions import LANGUAGES as DISTRIBUTIONS, package_name, validate_package
     archive = directory / sdk_archive_name(version)
@@ -550,8 +566,6 @@ def native_payload(directory, version, commit):
             or info["variant"] != "directory" or info["source"] != record["source"]
             or info["target"] != record["target"] or wheel_library_digest != library_digest):
         raise ReleaseError("Tested wheel and tested C SDK do not contain the same full-feature library")
-    from packaging.utils import parse_wheel_filename
-    from packaging.version import Version
     name, wheel_version, _build, tags = parse_wheel_filename(wheel.name)
     if (name != "terminal-engine-bindings" or wheel_version != Version(version + "+directory")
             or {str(tag) for tag in tags} != {"py3-none-linux_x86_64"}
