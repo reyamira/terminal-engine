@@ -24,6 +24,7 @@ import zipfile
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from artifact_privacy import Scanner
+from native_client_cache import neutralize
 
 # Increase this when a saved replay.sh needs a different environment.
 FORMAT = 1
@@ -111,12 +112,11 @@ def seal(output, language=None):
     shutil.rmtree(build)
     # Linkers and Go record the build directory. Keep the length, so that no
     # offset changes. A runtime search path then stays inside the client.
-    local = os.fsencode(build)
-    neutral = b"$ORIGIN".ljust(len(local), b"/")
     for path in files(client):
         data = path.read_bytes()
-        if data.startswith(b"\x7fELF") and local in data:
-            path.write_bytes(data.replace(local, neutral))
+        sealed = neutralize(data, build)
+        if sealed is not data:
+            path.write_bytes(sealed)
     inspect(client, output, verified_library_sha256=os.environ.get("TE_SDK_VERIFIED_LIBRARY_SHA256", ""),
             private_language=language)
 

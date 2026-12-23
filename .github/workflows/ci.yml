@@ -71,10 +71,14 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Resolve changes and check for identical PR validation
+      - name: Resolve changes and reuse earlier validation of the same content
         id: plan
         env:
-          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+          # Forks get no token here, so they always run every selected check.
+          GH_TOKEN: >-
+            ${{ (github.event_name == 'push' ||
+                 github.event_name == 'pull_request' &&
+                 github.event.pull_request.head.repo.full_name == github.repository) && github.token || '' }}
         run: python3 -B scripts/ci.py
       - name: Check planning rules
         run: python3 -B scripts/test-ci.py
@@ -124,6 +128,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: ./.github/actions/ghostty-vt
         id: setup
+      # scripts/ci.py repeats the VT consumers on main unless this step was skipped.
+      - name: Note a VT build cached only by this PR
+        if: steps.setup.outputs.pr_cached == 'true'
+        run: echo 'This run used a VT build that only this PR wrote. A merge repeats its consumers on main.' >> "$GITHUB_STEP_SUMMARY"
       - name: Share VT with this run only
         if: needs.plan.outputs.vt == 'share'
         id: share

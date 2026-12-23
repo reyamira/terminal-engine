@@ -45,8 +45,16 @@ printf '{"name":"terminal-engine-installed-consumer","private":true}\n' > "$clie
   npm install --prefix "$client" --offline --ignore-scripts --no-audit --no-fund --no-save --package-lock=false "$archive"
 )
 cp "$source_dir/proof.ts" "$source_dir/replay.sh" "$sdk/schema.json" "$client/"
-"$package/node_modules/.bin/tsc" --strict --target ES2022 --module CommonJS --moduleResolution Node \
-  --esModuleInterop --skipLibCheck --typeRoots "$package/node_modules/@types" --outDir "$client/dist" "$client/proof.ts"
+compile_proof() {
+  "$package/node_modules/.bin/tsc" --strict --target ES2022 --module CommonJS --moduleResolution Node \
+    --esModuleInterop --skipLibCheck --typeRoots "$package/node_modules/@types" --outDir "$client/dist" "$client/proof.ts"
+}
+# shellcheck source=scripts/native-client-cache.sh
+source "$root/scripts/native-client-cache.sh"
+te_client_cached --label typescript/proof --base "$client" --output dist \
+  --input "$client/proof.ts" --input "$client/node_modules/@terminal-engine/native" \
+  --input "$package/node_modules" --input "$source_dir/check.sh" --tool 'node --version' \
+  -- compile_proof
 rm "$client/proof.ts"
 cp "$archive" "$out/packages/"
 

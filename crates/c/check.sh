@@ -38,9 +38,16 @@ compile() {
         -I"$sdk/include" "$@" "$sdk/lib/libterminal_engine_interop.so.1" \
         "-Wl,-rpath,\$ORIGIN/../lib" -o "$client/bin/$output")
 }
-compile c-proof c-proof.c scenario.c
-compile sdk-proof sdk-proof.c
-compile contract main.c wire.c sdk-schema.c remote-values.c local.c remote.c device.c
+compile_client() {
+    compile c-proof c-proof.c scenario.c
+    compile sdk-proof sdk-proof.c
+    compile contract main.c wire.c sdk-schema.c remote-values.c local.c remote.c device.c
+}
+# shellcheck source=scripts/native-client-cache.sh
+source "$root/scripts/native-client-cache.sh"
+te_client_cached --exact --label c/client --base "$client" --neutral "$out/build" --output bin \
+    --input "$sdk" --input "$source" --tool "${CC:-cc} --version" \
+    -- compile_client
 cp "$here/replay.sh" "$sdk/schema.json" "$client/"
 
 "$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out"

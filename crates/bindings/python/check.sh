@@ -21,16 +21,31 @@ unset PYTHONPATH PYTHONHOME LD_LIBRARY_PATH LD_PRELOAD
 
 # Build the wheel, install it in a new environment and check it there.
 build=$out/build
-mkdir -p "$build/tmp"
-TMPDIR=$build/tmp PIP_CACHE_DIR=$build/pip-cache PYTHONDONTWRITEBYTECODE=1 \
-    "$bindings/package-python.sh" --directory \
-    --library "$sdk/lib/libterminal_engine_interop.so.1" --out-dir "$build/generated" \
-    --remote-proof "$REMOTE_FIXTURE" --device-proof "$DEVICE_BIN"
-wheels=("$build/generated/wheels/"*.whl)
-[[ ${#wheels[@]} == 1 && -f ${wheels[0]} ]] || { echo 'Expected exactly one wheel.' >&2; exit 1; }
-# Keep the exact installed and tested wheel; sealing removes the build tree.
-mkdir "$out/wheels"
-cp "${wheels[0]}" "${wheels[0]}.sha256" "$out/wheels/"
+mkdir -p "$build/tmp" "$out/wheels"
+proofs=(--remote-proof "$REMOTE_FIXTURE" --device-proof "$DEVICE_BIN")
+build_wheel() {
+    local wheels
+    TMPDIR=$build/tmp PIP_CACHE_DIR=$build/pip-cache PYTHONDONTWRITEBYTECODE=1 \
+        "$bindings/package-python.sh" --directory \
+        --library "$sdk/lib/libterminal_engine_interop.so.1" --out-dir "$build/generated" "${proofs[@]}"
+    wheels=("$build/generated/wheels/"*.whl)
+    [[ ${#wheels[@]} == 1 && -f ${wheels[0]} ]] || { echo 'Expected exactly one wheel.' >&2; exit 1; }
+    # Keep the exact installed and tested wheel; sealing removes the build tree.
+    cp "${wheels[0]}" "${wheels[0]}.sha256" "$out/wheels/"
+}
+# The wheel records its commit, so only the same commit can reuse it.
+# shellcheck source=scripts/native-client-cache.sh
+source "$root/scripts/native-client-cache.sh"
+te_client_cached --exact --label python/wheel --base "$out" --neutral "$build" \
+    --output wheels --output build/generated/python/terminal_engine_bindings.py --input "$sdk" \
+    --tool "$PYTHON --version" --tool "$PYTHON -m pip freeze --all" \
+    -- build_wheel
+if ((TE_CLIENT_CACHE_HIT)); then
+    # Reuse skips the package build, never the proofs of the installed wheel.
+    wheel=("$out/wheels/"*.whl)
+    LC_ALL=C TZ=UTC PYTHONHASHSEED=0 TMPDIR=$build/tmp PIP_CACHE_DIR=$build/pip-cache PYTHONDONTWRITEBYTECODE=1 \
+        "$PYTHON" "$bindings/python/verify-wheel.py" "${wheel[0]}" "${proofs[@]}"
+fi
 
 # A wheel accepts only its own library digest. The generated module in the wheel
 # has no such limit, so use it to replace the native library.

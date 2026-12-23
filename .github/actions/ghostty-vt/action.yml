@@ -1,5 +1,5 @@
 name: Set up Linux Ghostty VT
-description: Use this run's VT installation or restore the exact trusted build for Ubuntu 24.04 x86_64.
+description: Use this run's VT installation, or restore the matching build for Ubuntu 24.04 x86_64.
 inputs:
   artifact:
     description: Name of the installation built in this run on a shared cache miss.
@@ -8,6 +8,9 @@ outputs:
   built:
     description: Whether this job compiled VT from source.
     value: ${{ steps.build.outcome == 'success' }}
+  pr_cached:
+    description: Whether this job restored VT that only an earlier run of this PR built.
+    value: ${{ steps.pr.outputs.cache-hit == 'true' }}
 runs:
   using: composite
   steps:
@@ -19,9 +22,15 @@ runs:
     - id: identity
       if: inputs.artifact == ''
       shell: bash
+      env:
+        SAME_REPOSITORY_PR: >-
+          ${{ github.event_name == 'pull_request' && !github.event.repository.fork &&
+              github.event.pull_request.head.repo.full_name == github.repository }}
       run: |
         key=$(python3 -B scripts/ci-vt.py key)
         echo "key=$key" >> "$GITHUB_OUTPUT"
+        # GitHub limits a PR's caches to that PR. The prefix keeps them apart from trusted builds.
+        if [[ $SAME_REPOSITORY_PR == true ]]; then echo "pr_key=pr-$key" >> "$GITHUB_OUTPUT"; fi
     - uses: actions/cache/restore@v4
       if: inputs.artifact == ''
       id: vt
@@ -41,9 +50,18 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: bash scripts/install-vt.sh --ci
+    # An earlier run of this PR built these inputs. Trusted sources above take priority.
+    - uses: actions/cache/restore@v4
+      if: steps.identity.outputs.pr_key != '' && steps.vt.outputs.cache-hit != 'true' && steps.registry.outputs.hit != 'true'
+      id: pr
+      with:
+        key: ${{ steps.identity.outputs.pr_key }}
+        path: target/ci-vt
     - uses: mlugg/setup-zig@v2
       id: zig
-      if: inputs.artifact == '' && steps.vt.outputs.cache-hit != 'true' && steps.registry.outputs.hit != 'true'
+      if: >-
+        inputs.artifact == '' && steps.vt.outputs.cache-hit != 'true' && steps.registry.outputs.hit != 'true' &&
+        steps.pr.outputs.cache-hit != 'true'
       with:
         version: 0.17.1
         use-cache: false
@@ -69,6 +87,11 @@ runs:
       env:
         CARGO_TARGET_DIR: target/ci-vt-build
       run: cargo run --locked -p terminal-engine-vt --features osc-context --example vt
+    - uses: actions/cache/save@v4
+      if: steps.build.outcome == 'success' && steps.identity.outputs.pr_key != ''
+      with:
+        key: ${{ steps.identity.outputs.pr_key }}
+        path: target/ci-vt
     # A PR can pass files to its own jobs, never to a trusted cache writer.
     - uses: actions/cache/save@v4
       if: >-

@@ -143,8 +143,13 @@ jobs:
           if ((status)); then exit "$status"; fi
           rustc --version
       - uses: ./.github/actions/ghostty-vt
+        id: vt
         with:
           artifact: ${{ inputs.vt_artifact }}
+      # scripts/ci.py repeats this check on main unless this step was skipped.
+      - name: Note a VT build cached only by this PR
+        if: steps.vt.outputs.pr_cached == 'true'
+        run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
       - name: Record runner before dependency cache restores
         id: before-cache
@@ -242,6 +247,35 @@ jobs:
           SUMS
           unzip -q "$kotlin" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
+      - name: Find resumable SDK evidence from this PR
+        id: resume
+        if: >-
+          github.event_name == 'pull_request' && inputs.scope == 'clients' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          !github.event.pull_request.head.repo.fork && !github.event.repository.fork &&
+          !inputs.release_artifact
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci_evidence.py
+      - name: Restore PR SDK compiler cache
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          !github.event.pull_request.head.repo.fork && !github.event.repository.fork &&
+          inputs.scope == 'clients' && !inputs.release_artifact &&
+          steps.resume.outputs.run_id != '' &&
+          steps.resume.outputs.artifact_id != '' && steps.resume.outputs.digest != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_RUN_ID: ${{ steps.resume.outputs.run_id }}
+          RESUME_ARTIFACT_ID: ${{ steps.resume.outputs.artifact_id }}
+          RESUME_DIGEST: ${{ steps.resume.outputs.digest }}
+        run: >-
+          python3 scripts/sdk-pr-artifacts.py --run "$RESUME_RUN_ID"
+          --artifact "$RESUME_ARTIFACT_ID" --digest "$RESUME_DIGEST"
+          --destination target/native-sdk-ci/resume
       - name: Record runner before SDK gate
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py before-sdk-gate
@@ -269,6 +303,8 @@ jobs:
           TE_CI_KOTLIN_SINGLE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
           TE_CI_SWIFT_ONONE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
           TE_SDK_PROFILE: ${{ inputs.sdk_profile && '1' || '0' }}
+          TE_SDK_CHECKPOINT_RESUME: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork && !github.event.repository.fork && inputs.scope == 'clients' && !inputs.release_artifact && format('{0}/target/native-sdk-ci/resume', github.workspace) || '' }}
+          TE_SDK_CHECKPOINT_SAVE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork && !github.event.repository.fork && inputs.scope == 'clients' && !inputs.release_artifact && format('{0}/target/native-sdk-ci/resume-export', github.workspace) || '' }}
         run: |
           mkdir -p target/native-sdk-ci
           bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
@@ -276,6 +312,27 @@ jobs:
         if: always() && steps.sdk-gate.outcome != 'skipped'
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py after-sdk-gate
+      # This successful upload step binds the immutable artifact to this attempt,
+      # even when another language made the SDK gate fail.
+      - name: Preserve resumable SDK evidence
+        if: >-
+          failure() && steps.sdk-gate.outcome == 'failure' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          !github.event.pull_request.head.repo.fork && !github.event.repository.fork &&
+          inputs.scope == 'clients' && !inputs.release_artifact &&
+          hashFiles('target/native-sdk-ci/resume-export/checkpoint.json') != '' &&
+          hashFiles('target/native-sdk-ci/resume-export/checkpoint.tar.gz') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-pr-resume-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+          path: |
+            target/native-sdk-ci/resume-export/checkpoint.json
+            target/native-sdk-ci/resume-export/checkpoint.tar.gz
       - name: Extract tested library and record runtime requirements
         shell: bash
         run: |

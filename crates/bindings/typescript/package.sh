@@ -36,8 +36,18 @@ node "$package/generate.mjs" "$prefix/schema.json" "$package/src"
 (
   cd "$package"
   npm install --ignore-scripts --no-audit --no-fund --prefer-offline >&2
-  TERMINAL_ENGINE_SDK_PREFIX=$prefix TE_NATIVE_BUILD_ROOT=$root \
-    TE_NATIVE_BUILD_ENV=$root/scripts/native-build-env.sh npm run build >&2
+  compile_package() {
+    TERMINAL_ENGINE_SDK_PREFIX=$prefix TE_NATIVE_BUILD_ROOT=$root \
+      TE_NATIVE_BUILD_ENV=$root/scripts/native-build-env.sh npm run build >&2
+  }
+  # shellcheck source=scripts/native-client-cache.sh
+  source "$root/scripts/native-client-cache.sh"
+  te_client_cached --label typescript/package --base "$package" --output dist --output native/bridge.node \
+    --input "$package" --input "$prefix/include" --input "$source_dir/package.sh" \
+    --input "$root/scripts/native-build-env.sh" \
+    --input "$root/crates/native/libghostty-vt-sys/native/compiler-paths.sh" \
+    --tool 'node --version' --tool "${CXX:-c++} --version" \
+    -- compile_package
   node - <<'JS'
 const fs = require('node:fs');
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));

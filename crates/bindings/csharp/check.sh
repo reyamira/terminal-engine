@@ -46,15 +46,16 @@ stop_compiler() {
 trap stop_compiler EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-package=$(bash "$here/package.sh" "$sdk" "$build/feed")
-version=${package##*/TerminalEngine.}
-version=${version%.nupkg}
-mkdir -p "$out/packages"
-cp "$package" "$out/packages/"
-package=$out/packages/${package##*/}
-
 # The consumer can restore only from the new package. It has no path to the SDK sources.
-cat > "$build/consumer/nuget.config" <<XML
+build_client() {
+    local package version restored
+    package=$(bash "$here/package.sh" "$sdk" "$build/feed")
+    version=${package##*/TerminalEngine.}
+    version=${version%.nupkg}
+    mkdir -p "$out/packages"
+    cp "$package" "$out/packages/"
+    package=$out/packages/${package##*/}
+    cat > "$build/consumer/nuget.config" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
   <packageSources>
@@ -63,14 +64,21 @@ cat > "$build/consumer/nuget.config" <<XML
   </packageSources>
 </configuration>
 XML
-cp "$here"/proof/* "$build/consumer/"
-# Debug symbols would record the build directory.
-dotnet publish "$build/consumer/Proof.csproj" --configuration Release --output "$client" \
-    -p:TerminalEngineVersion="$version" -p:RestoreConfigFile="$build/consumer/nuget.config" -p:DebugType=none
-# NuGet must restore the retained distributable, not another package with the same version.
-restored=("$NUGET_PACKAGES/terminalengine"/*/*.nupkg)
-[[ ${#restored[@]} == 1 ]] || { echo 'Expected exactly one restored TerminalEngine package.' >&2; exit 1; }
-cmp "$package" "${restored[0]}"
+    cp "$here"/proof/* "$build/consumer/"
+    # Debug symbols would record the build directory.
+    dotnet publish "$build/consumer/Proof.csproj" --configuration Release --output "$client" \
+        -p:TerminalEngineVersion="$version" -p:RestoreConfigFile="$build/consumer/nuget.config" -p:DebugType=none
+    # NuGet must restore the retained distributable, not another package with the same version.
+    restored=("$NUGET_PACKAGES/terminalengine"/*/*.nupkg)
+    [[ ${#restored[@]} == 1 ]] || { echo 'Expected exactly one restored TerminalEngine package.' >&2; exit 1; }
+    cmp "$package" "${restored[0]}"
+}
+# The published client records the digest of its package, so both belong to one commit.
+# shellcheck source=scripts/native-client-cache.sh
+source "$root/scripts/native-client-cache.sh"
+te_client_cached --exact --label csharp/client --base "$out" --neutral "$build" \
+    --output packages --output build/client --input "$sdk" --tool 'dotnet --version' \
+    -- build_client
 stop_compiler
 # The package installs its own library. Later runs replace it through this link.
 installed=$client/runtimes/linux-x64/native/libterminal_engine_interop.so

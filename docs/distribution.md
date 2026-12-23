@@ -424,14 +424,31 @@ It verifies the archive's GitHub attestation from `ci.yml` on `main` before extr
 It then checks the native inputs and file checksums. A failed verification stops the job.
 If CI cannot find or access the package, it builds from pinned sources.
 
-Only `main` can save VT for later runs. On a push, a new shared build also populates the registry.
+Only `main` saves the trusted VT cache and registry package.
+Same-repository, nonfork PRs can also save source-built VT under a separate PR-only cache key.
+Later runs of that PR try the trusted cache, signed registry package, PR cache, then pinned sources.
+Native input and checksum checks still apply. Forks, `main` and release runs do not read the PR cache.
 To seed the registry from an existing trusted cache, run `gh workflow run ci.yml --ref main -f mode=prebuild-vt`.
 This signs and stores a CI dependency, not a release or an SDK.
 GitHub creates new container packages as private. Review the notices and access settings before enabling public downloads.
 
 On a merge, CI reuses successful same-repository PR validation only for the same source tree and both parents.
+Each affected check also needs an executed, successful job from that run or an earlier PR run with no relevant difference.
+A skipped job is not enough.
+CI repeats a check on `main` if its PR job used a cache that only the PR wrote.
 Missing evidence, different parents or a changed tree require fresh checks.
 This does not authorize publication or replace release checks. A new PR revision cancels its superseded run.
+
+A new PR revision can also reuse single checks that passed in an earlier run of the same PR, even if that run failed elsewhere.
+This covers each contract group, the source consumer, the Vulkan build and the complete SDK job.
+CI compares the exact merge that the earlier job tested with the new merge, including changes from the base branch.
+It reuses a check only if no difference can affect that check.
+For reuse, any change to the engine sources or resources affects every check, including the SDKs.
+A change to the CI rules reuses nothing.
+Skipped or cancelled jobs prove nothing, and a newer failure on equivalent content blocks an older success.
+CI considers the ten newest runs of the branch. The run summary links each reused result.
+Forks and manual runs never reuse checks. A push reuses them only under the merge rule above.
+To force fresh check results, use **Re-run all jobs**.
 
 To populate the Linux Rust dependency caches without requesting macOS runners, use
 `gh workflow run ci.yml --ref main -f mode=linux`. This runs the Linux PR checks, not ARM or Alpine.
@@ -439,6 +456,19 @@ Routine SDK checks can use installed Go 1.23 or later in the 1.x series and Swif
 Full and release checks use Go 1.24.0 and Swift 6.2. All three use Node.js 22 and Rust 1.96.0.
 Routine installed Swift checks disable Swift optimization without reducing consumer, API parity or replay coverage.
 Local, full and release checks retain optimized Swift builds.
+
+Failed routine SDK gates can preserve successful clients' compiler outputs for three days.
+Later runs or attempts of the same nonfork PR can restore them from an immutable Actions artifact.
+CI validates the source workflow, PR identity, upload step, artifact identity and digest before extraction.
+Content keys include the client sources, native inputs, toolchains and compiler settings.
+Swift, Kotlin, Go and TypeScript can reuse compiler output across commits.
+C, Python and C# reuse build output only when the same run and commit retries.
+A new commit rebuilds those three clients because their build output records package provenance.
+Each run builds fresh packages with the current source record and runs every proof and replay again.
+A Swift-only fix can therefore reuse unchanged Go, Kotlin and TypeScript compiler outputs without accepting old check results.
+Missing, expired, oversized, corrupt or mismatched data requires fresh compilation.
+Green gates upload no additional compiler-cache artifact. Their existing independent-consumer baseline remains available.
+Main, manual and release checks do not use this PR compiler cache.
 
 ### Local-first build and resume
 

@@ -144,9 +144,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: ./.github/actions/ghostty-vt
+        id: vt
         if: matrix.backend == 'vulkan'
         with:
           artifact: ${{ inputs.vt_artifact }}
+      # scripts/ci.py repeats this check on main unless this step was skipped.
+      - name: Note a VT build cached only by this PR
+        if: steps.vt.outputs.pr_cached == 'true'
+        run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       - uses: mlugg/setup-zig@v2
         if: matrix.backend != 'vulkan'
         with:

@@ -53,8 +53,16 @@ kotlin_compiler=(kotlinc)
 if [[ ${TE_CI_KOTLIN_SINGLE:-0} == 1 ]]; then
     kotlin_compiler+=(-J-XX:ActiveProcessorCount=1)
 fi
-"${kotlin_compiler[@]}" -jvm-target 1.8 -classpath "$client/terminal-engine.jar:$JNA_JAR" "$build/consumer/"*.kt \
-    -include-runtime -d "$client/proofs.jar"
+compile_proofs() {
+    "${kotlin_compiler[@]}" -jvm-target 1.8 -classpath "$client/terminal-engine.jar:$JNA_JAR" "$build/consumer/"*.kt \
+        -include-runtime -d "$client/proofs.jar"
+}
+# shellcheck source=scripts/native-client-cache.sh
+source "$root/scripts/native-client-cache.sh"
+te_client_cached --label kotlin/proofs --base "$client" --output proofs.jar \
+    --input "$client/terminal-engine.jar" --input "$build/consumer" --input "$JNA_JAR" \
+    --input "$bindings/kotlin/check.sh" --tool 'kotlinc -version' --tool 'java -version' \
+    -- compile_proofs
 "$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out"
 # Exercise the embedded library before testing unchanged-client native replacement.
 scratch=$(mktemp -d "$out/.embedded.XXXXXXXX")
