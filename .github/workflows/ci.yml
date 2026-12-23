@@ -212,9 +212,9 @@ jobs:
     name: Sign the seven exact tested Linux SDK packages
     needs: native
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.mode == 'release' &&
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.mode == 'release' &&
       github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main' &&
-      needs.native.outputs.package_id != ''
+      !github.event.repository.fork
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -222,6 +222,16 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # A cached VT producer is skipped. Do not inherit its implicit success() gate.
+      - name: Require successful native validation and its exact tested package
+        env:
+          NATIVE_RESULT: ${{ needs.native.result }}
+          PACKAGE_ID: ${{ needs.native.outputs.package_id }}
+        run: |
+          if [[ "$NATIVE_RESULT" != success || -z "$PACKAGE_ID" ]]; then
+            echo '::error::Release signing requires successful native validation and its exact tested package artifact.'
+            exit 1
+          fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ needs.native.outputs.package_id }}
