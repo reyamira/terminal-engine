@@ -35,8 +35,13 @@ if [[ -n $output && $variant == all ]]; then
   exit 2
 fi
 # Install with: cargo install wasm-bindgen-cli --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
+bindgen=$repo/target/wasm-bindgen-0.2.130/bin/wasm-bindgen
+# Only staged producers select a tool from their isolated Gihon environment.
+if [[ -n $output ]]; then
+  bindgen=${WASM_BINDGEN:-$bindgen}
+fi
 bind() {
-  "${WASM_BINDGEN:-$repo/target/wasm-bindgen-0.2.130/bin/wasm-bindgen}" --target web --remove-name-section --out-dir "${output:-$here/example/$1}" --out-name "$2" \
+  "$bindgen" --target web --remove-name-section --out-dir "${output:-$here/example/$1}" --out-name "$2" \
     "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/terminal_engine_wasm.wasm"
 }
 (
