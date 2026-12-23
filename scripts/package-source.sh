@@ -26,40 +26,10 @@ trap 'rm -rf -- "$stage"' EXIT
 bundle=$stage/terminal-engine
 mkdir -p "$bundle"
 cd "$root"
-packages=$(cargo metadata --locked --offline --no-deps --format-version 1 | python3 -c '
-import json, sys
-from pathlib import Path
-workspace = json.load(sys.stdin)
-for package in workspace["packages"]:
-    print(Path(package["manifest_path"]).parent.relative_to(workspace["workspace_root"]))
-')
-while IFS= read -r package; do
-  files=$(cargo package --manifest-path "$package/Cargo.toml" --list --allow-dirty --offline --locked)
-  while IFS= read -r file; do
-    # Cargo lists generated registry metadata too. Keep the original workspace manifests.
-    [[ -f $package/$file ]] || continue
-    mkdir -p -- "$bundle/$package/$(dirname -- "$file")"
-    cp -- "$package/$file" "$bundle/$package/$file"
-  done <<< "$files"
-done <<< "$packages"
-cp Cargo.lock "$bundle/Cargo.lock"
-# A local tool build can leave binaries and absolute host paths under scripts/.
-tar --exclude=target --exclude=__pycache__ --exclude='*.pyc' -cf - scripts docs | tar -xf - -C "$bundle"
-# The browser library and the native PTY host have independent lockfiles.
-mkdir -p "$bundle/crates/wasm/"{example,host}
-cp -R crates/wasm/{Cargo.toml,Cargo.lock,package.json,build.sh,src,checks,licenses} "$bundle/crates/wasm/"
-cp crates/wasm/example/*.{html,js,css,d.ts} "$bundle/crates/wasm/example/"
-cp -R crates/wasm/host/{Cargo.toml,Cargo.lock,src} "$bundle/crates/wasm/host/"
-# Cargo omits nested workspaces from their parent's package list.
-mkdir -p "$bundle/examples/gpu-terminal"
-cp -R examples/gpu-terminal/{Cargo.toml,Cargo.lock,src} "$bundle/examples/gpu-terminal/"
-mkdir -p "$bundle/crates/node" "$bundle/crates/c"
-cp -R crates/node/{Cargo.toml,Cargo.lock,build.rs,package.json,package-lock.json,index.cjs,index.d.ts,example.cjs,src,scripts,tests,licenses} "$bundle/crates/node/"
-cp crates/node/LICENSE-* "$bundle/crates/node/"
-cp -R crates/c/{Cargo.toml,Cargo.lock,*.rs,*.c,*.h,*.sh,*.py,*.map,schema.json,sdk,contract,decoder} "$bundle/crates/c/"
-cp -R crates/bindings/conformance "$bundle/crates/bindings/"
-mkdir -p "$bundle/fuzz"
-cp -R fuzz/{Cargo.toml,Cargo.lock,src,fuzz_targets,corpus,*.sh,*.mjs,*.dict} "$bundle/fuzz/"
+# One inventory selects every product's inputs and refuses an incomplete tree.
+# The archive keeps the list, so that packaging it again cannot add other files.
+python3 -B scripts/source_inventory.py list > "$bundle/SOURCE-FILES"
+tar --no-recursion --verbatim-files-from -T "$bundle/SOURCE-FILES" -cf - | tar -xf - -C "$bundle"
 if [[ $native == true ]]; then
   : "${GHOSTTY_SOURCE_ARCHIVE:?Set GHOSTTY_SOURCE_ARCHIVE to the pinned source archive}"
   : "${GHOSTTY_ZIG_SYSTEM_DIR:?Set GHOSTTY_ZIG_SYSTEM_DIR to the Zig package store}"

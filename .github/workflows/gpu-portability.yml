@@ -81,7 +81,7 @@ jobs:
           key: gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-
-      - name: Check licenses and build a packaged pure Rust consumer
+      - name: Verify the complete source archive and build a packaged pure Rust consumer
         run: bash scripts/check-source-consumer.sh
       - name: Remove workspace outputs before caching source dependencies
         if: &save-source-cache >-

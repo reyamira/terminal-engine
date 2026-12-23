@@ -29,10 +29,14 @@ Before publishing `@reyamira/terminal-engine`, confirm that the npm account has 
 
 ## Source bundles and offline consumers
 
-Run these commands from the repository root. Source packaging requires Cargo, Bash, Python 3.11+, GNU tar and gzip.
+Run these commands from the repository root. Source packaging requires Cargo, Git, Bash, Python 3.11+, GNU tar and gzip.
 
 Create a complete source workspace with `bash scripts/package-source.sh`.
 The archive includes all local dependencies, licenses and the Cargo lockfile.
+It contains only files that Git tracks. Packaging names untracked files in a warning and leaves them out.
+Use `git add` for new source files before you package them. Packaging stops if a tracked source file is missing.
+`SOURCE-FILES` lists the contents. When you package an extracted archive again, only the listed files are included.
+Add a new file to that list to include it. Files in `native-inputs` need `--native-inputs` again.
 To include native source inputs, set `GHOSTTY_SOURCE_ARCHIVE` and
 `GHOSTTY_ZIG_SYSTEM_DIR`, then add `--native-inputs`.
 The archive preserves the Zig package sources and their license notices.

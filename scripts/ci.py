@@ -45,8 +45,9 @@ OWNERS = dict.fromkeys((
     "scripts/package-tools.sh", "scripts/install-native-sdk.sh",
     "scripts/test-release-tools.py",
 ), {"release"}) | {
-    # The hosted source job and the local release run the same consumer check.
-    "scripts/check-source-consumer.sh": {"source"},
+    # The hosted source job and the local release run the same package and consumer check.
+    **dict.fromkeys(("scripts/check-source-consumer.sh", "scripts/package-source.sh",
+                     "scripts/source_inventory.py"), {"source"}),
     # Release helpers that builds also execute.
     "scripts/browser_package.py": {"browser", "clients", "release"},
     "scripts/build_lock.py": {"clients", "release"},

@@ -148,13 +148,16 @@ def main():
     selected = ci.affected(paths)
     print("Selected checks: " + (", ".join(sorted(selected)) or "none"), flush=True)
     # The same build-free checks the CI plan job runs for this selection.
-    tests = []
+    checks = []
     if "privacy" in selected:
-        tests += ["scripts/test-artifact-sensitive.py", "scripts/test-artifact-privacy.py"]
+        checks += [["scripts/test-artifact-sensitive.py"], ["scripts/test-artifact-privacy.py"]]
     if "release" in selected:
-        tests.append("scripts/test-release-tools.py")
-    for test in tests:
-        run(sys.executable, "-B", test)
+        checks.append(["scripts/test-release-tools.py"])
+    # The hosted source job runs this inventory before it packages and builds.
+    if "source" in selected:
+        checks.append(["scripts/source_inventory.py", "check"])
+    for check in checks:
+        run(sys.executable, "-B", *check)
     if args.act_plan:
         act_plan(base, args.image, args.cache_dir.expanduser().resolve())
 
