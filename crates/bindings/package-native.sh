@@ -126,7 +126,7 @@ let nativeLibrary = URL(fileURLWithPath: #filePath).deletingLastPathComponent().
 let package = Package(
     name: "TerminalEngine",
     $swift_platforms
-    products: [.library(name: "TerminalEngine", type: .dynamic, targets: ["TerminalEngine"])],
+    products: [.library(name: "TerminalEngine", targets: ["TerminalEngine"])],
     targets: [
         .systemLibrary(name: "terminal_engine_bindingsFFI"),
         .target(name: "TerminalEngine", dependencies: ["terminal_engine_bindingsFFI"], linkerSettings: [

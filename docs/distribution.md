@@ -162,7 +162,7 @@ These native packages are distributed as release files, not published to languag
 ### Swift
 
 Download `terminal-engine-swift-VERSION-x86_64-unknown-linux-gnu.tar.gz` and verify it before extraction.
-The local validation package is named `swift-package.tar.gz`; the export preserves the versioned release name.
+Local validation retains the same versioned archive name used for release exports.
 Set `archive` to the downloaded tarball and `destination` to the directory for the extracted package.
 Extract it into a directory that your Swift package can reference:
 
@@ -182,7 +182,9 @@ cp "$destination/swift-package/lib/libterminal_engine_interop.so.1" "$bin/"
 "$bin/<executable>"
 ```
 
-SwiftPM supplies the built `libTerminalEngine.so`. Replace `<executable>` with your executable name.
+SwiftPM links the Swift adapter into your executable. The native engine remains a replaceable shared library.
+Replace `<executable>` with your executable name. The host must provide the matching Swift runtime.
+For deployment, copy the executable and native library together, or put the library in `../lib` relative to the executable.
 
 ### Kotlin/JVM
 

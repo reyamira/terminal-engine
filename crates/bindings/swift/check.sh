@@ -58,13 +58,18 @@ let package = Package(
 SWIFT
 options=(--package-path "$consumer" --scratch-path "$build/products"
     --cache-path "$build/cache/swiftpm" --configuration release)
+# GNU ld must resolve the native dependency without a build-directory runtime path.
+if [[ $(uname -s) == Linux ]]; then
+    command -v ld.bfd >/dev/null || { echo 'Linux Swift proofs require GNU ld.bfd.' >&2; exit 2; }
+    options+=(-Xswiftc -use-ld=bfd)
+fi
 # Routine CI checks keep the installed consumer and replay, without optimization.
 if [[ ${TE_CI_SWIFT_ONONE:-0} == 1 ]]; then
     options+=(-Xswiftc -Onone)
 fi
 # The consumer has only its Swift/C toolchain, private caches and the extracted package.
 # No Cargo, rustc or Zig command is available on its PATH.
-for tool in swift swiftc clang clang++ cc c++ gcc g++ ld ld.lld lld ar ranlib \
+for tool in swift swiftc clang clang++ cc c++ gcc g++ ld ld.bfd ld.lld lld ar ranlib \
     pkg-config sh bash env uname getconf; do
     if executable=$(command -v "$tool"); then
         ln -s "$executable" "$build/tools/$tool"
@@ -82,7 +87,7 @@ binaries=$(consume --show-bin-path)
 
 client=$build/client
 mkdir -p "$client"/{bin,lib}
-cp "$binaries"/{LocalProof,RemoteProof,DeviceProof} "$binaries"/*.so "$client/bin/"
+cp "$binaries"/{LocalProof,RemoteProof,DeviceProof} "$client/bin/"
 cp "$installed/$library" "$client/lib/"
 cp "$bindings/conformance/local-pty.tsv" "$bindings/swift/replay.sh" "$sdk/schema.json" "$client/"
 
