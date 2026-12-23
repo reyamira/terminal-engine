@@ -25,13 +25,19 @@ NATIVE_PLATFORM = "platforms / Native C and installed Python / "
 PLATFORM_JOBS = (
     ("Select checks and validate inputs",),
     (NATIVE_PLATFORM + "ubuntu-24.04-arm",),
-    (NATIVE_PLATFORM + "macos-15-intel",),
     (NATIVE_PLATFORM + "blacksmith-6vcpu-macos-15", NATIVE_PLATFORM + "macos-15"),
     (NATIVE_PLATFORM + "Alpine x86_64 musl",),
     ("portable / metal / native compile and link",),
 )
+OPTIONAL_PLATFORM_JOBS = ((NATIVE_PLATFORM + "macos-15-intel",),)
 # Signing also requires the Linux x86_64 jobs. The browser archives are a separate, unsigned output.
 RELEASE_JOBS = (*PLATFORM_JOBS, *((CHECKS[name].job,) for name in ("core", "clients", "source", "gpu")))
+
+
+def optional_platform_jobs(names):
+    """Judge Intel only when the run actually selected it, including historical runs."""
+    return tuple(choices for choices in OPTIONAL_PLATFORM_JOBS if any(name in names for name in choices))
+
 
 MIB = 1024 * 1024
 # Producer job, artifact name before the attempt number, and the largest accepted download or contents.
@@ -50,6 +56,9 @@ def require(condition, message):
 def require_source(run, commit, modes):
     """Accept only an upstream main dispatch of ci.yml at this exact commit. Return its mode."""
     require(re.fullmatch(r"[0-9a-f]{40}", commit), "Expected exact source commit")
+    require(type(run["id"]) is int and run["id"] > 0
+            and type(run["run_attempt"]) is int and run["run_attempt"] > 0,
+            "Expected a positive hosted run ID and attempt")
     mode, _, tested = run["display_title"].partition(" / ")
     require(run["path"] == CI_WORKFLOW and run["event"] == "workflow_dispatch"
             and run["head_branch"] == "main" and run["head_sha"] == commit and tested == commit
@@ -75,11 +84,15 @@ def successful_job(jobs, choices, run):
     label = " or ".join(choices)
     attempts = [job for job in jobs if job["name"] in choices]
     require(attempts, f"Missing hosted job: {label}")
+    require(all(type(job["run_attempt"]) is int and job["run_attempt"] > 0 for job in attempts),
+            f"Invalid hosted job attempt: {label}")
     latest = max(job["run_attempt"] for job in attempts)
     current = [job for job in attempts if job["run_attempt"] == latest]
     require(len(current) == 1, f"Ambiguous hosted job: {label}")
     job, = current
-    require(job["run_id"] == run["id"] and job["head_sha"] == run["head_sha"] and latest <= run["run_attempt"],
+    require(type(job["id"]) is int and job["id"] > 0
+            and type(job["run_id"]) is int and job["run_id"] == run["id"]
+            and job["head_sha"] == run["head_sha"] and latest <= run["run_attempt"],
             f"Hosted job belongs to another run, attempt or commit: {label}")
     require(job["status"] == "completed" and job["conclusion"] == "success",
             f"Hosted job did not succeed: {label}")

@@ -17,7 +17,7 @@ on:
         required: true
         type: string
       platform_run:
-        description: Run ID of the successful Terminal Engine CI platform, full or release dispatch for this commit
+        description: Successful exact-commit CI platform, full or release run; ARM macOS is required, Intel is optional
         required: true
         type: string
       approve:
@@ -149,7 +149,7 @@ jobs:
             echo '### Explicit local-origin approval'
             printf 'Source: %s\n\nAsset ID: %s\n\nApproved bundle SHA256: %s\n\n' "$COMMIT" "$ASSET_ID" "$BUNDLE_SHA256"
             printf 'Approving dispatch actor: %s\n\n' "$APPROVER"
-            echo 'Hosted jobs checked the other platforms from the same source commit. Linux x86_64 results are local claims.'
+            echo 'Hosted jobs checked ARM Linux, Alpine, Apple Silicon macOS and Metal compilation from the same source commit. Intel is recorded only when checked. Linux x86_64 results are local claims.'
             echo 'Hosted static verification does not prove local source-to-binary correspondence or repeat runtime and hardware checks.'
             echo 'No release is published or replaced by this workflow.'
             echo '```json'

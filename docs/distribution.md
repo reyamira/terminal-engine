@@ -424,7 +424,8 @@ Run the resource checks without sanitizer overhead. Keep the results with the pl
 Do not infer support for another architecture, C library or operating system from a successful Linux run.
 
 Run `bash scripts/check-native-platform.sh target/native-sdk-platform/result` on each native validation host.
-The CI matrix runs C and installed Python checks on Linux ARM64 and both Mac architectures.
+The standard CI matrix runs C and installed Python checks on Linux ARM64 and Apple Silicon macOS.
+Intel macOS is opt-in only. Set `intel_macos: true` for an additional native C and Python check.
 Use `bash scripts/check-native-musl.sh` on x86-64 Linux with Docker and network access for the Alpine check.
 The Linux seven-client job checks the C ABI, wrappers, upgrades, ownership and decoder behavior.
 Automatic runs do not allocate Macs, Linux ARM64 or Alpine hosts.
@@ -434,6 +435,8 @@ If Blacksmith has no capacity, select `apple_runner: github` before starting the
 For an Apple Silicon SDK check alone, set `release_sha` to the full release commit.
 Do not use a provider change to dismiss a failed test.
 Inspect `runtime.json` for the linked dependencies and macOS deployment target. These jobs do not certify all seven SDKs on those hosts.
+For Node packages, `scope: node-macos` checks Apple Silicon; `scope: node-macos-intel` checks Intel only.
+The `node-platforms` scope checks Apple Silicon and three Linux hosts. It does not select Intel.
 
 ## Python wheels
 
@@ -583,7 +586,7 @@ Use the local path to build once, keep private validation records, and request h
 One release needs two sets of evidence for the same commit:
 
 - The local command runs the Linux x86_64 glibc checks and builds the packages.
-- A hosted platform run checks ARM Linux, Alpine, Intel and Apple Silicon macOS, and Metal compilation.
+- A hosted platform run checks ARM Linux, Alpine, Apple Silicon macOS, and Metal compilation.
 
 The signing workflow refuses a release when either set is missing or incomplete.
 The hosted `mode=release` path remains available and covers both sets in one run.
@@ -724,9 +727,10 @@ gh workflow run ci.yml --ref main -f mode=platform
 
 Third-party runner charges may apply. No local command starts this run for you.
 You can start it while the local build runs.
-It runs the ARM Linux, Alpine, Intel macOS, Apple Silicon macOS and Metal compile jobs, and the release tool tests.
+It runs ARM Linux, Alpine, Apple Silicon macOS, Metal compilation, and the release tool tests.
 It does not repeat the Linux x86_64 glibc jobs or build release packages.
 To use GitHub's Apple Silicon runner, add `-f apple_runner=github`.
+Intel macOS is not selected or required by default. Add `-f intel_macos=true` to include its native C and Python check.
 
 After the run succeeds and the local candidate is complete, check the evidence without changing anything:
 
@@ -735,7 +739,11 @@ python3 scripts/release.py handoff platform "$candidate" --run "$platform_run"
 ```
 
 The check requires a successful manual run of `ci.yml` on `main` at the candidate commit.
-It also requires a successful result from each platform job. A skipped or missing job fails the check, even when the run succeeded.
+It requires a successful result from every mandatory platform job, including Apple Silicon macOS.
+A skipped or missing mandatory job fails the check, even when the run succeeded.
+When a run includes Intel, the check requires its successful result and records that coverage.
+Historical runs still require the same upstream workflow, exact commit, successful jobs, and valid run identity.
+Intel results cannot replace Apple Silicon results.
 If a job fails, you can rerun the failed jobs in the same run. The latest attempt of each job counts.
 A successful `full` or `release` run at the same commit is also accepted, so do not repeat it.
 

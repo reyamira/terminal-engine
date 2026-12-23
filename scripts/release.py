@@ -756,7 +756,8 @@ def release_evidence(run_id, package):
     A partial rerun keeps successful jobs, so this reads job results instead of the outputs of each attempt.
     """
     record, jobs, artifacts = hosted_run(run_id, completed=False)
-    for choices in hosted_release.RELEASE_JOBS:
+    for choices in (*hosted_release.RELEASE_JOBS,
+                    *hosted_release.optional_platform_jobs({job["name"] for job in jobs})):
         hosted_release.successful_job(jobs, choices, record)
     artifact = hosted_release.job_artifact(record, jobs, artifacts, hosted_release.PACKAGE)
     if artifact["id"] != package:

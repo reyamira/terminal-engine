@@ -22,6 +22,10 @@ on:
         type: choice
         default: blacksmith
         options: [blacksmith, github]
+      intel_macos:
+        description: Also validate native C and installed Python on Intel macOS.
+        type: boolean
+        default: false
       native_baseline_first_id:
         description: Private artifact ID for the first stable seven-client baseline.
         type: string
@@ -237,6 +241,7 @@ jobs:
     with:
       scope: platforms
       apple_runner: ${{ inputs.apple_runner }}
+      intel_macos: ${{ inputs.intel_macos || false }}
 
   # A partial rerun keeps successful jobs from earlier attempts. Read the results that GitHub recorded for
   # every required job, and select the package by the ID that its successful execution uploaded.
@@ -343,6 +348,7 @@ jobs:
       contents: read
     env:
       BROWSER_SCOPE: ${{ needs.plan.outputs.browser_scope }}
+      BROWSER_CACHE_SCOPE: ${{ contains(needs.plan.outputs.browser_scope, 'host') && contains(needs.plan.outputs.browser_scope, 'wasm') && 'host-wasm' || needs.plan.outputs.browser_scope }}
       WASM: ${{ contains(needs.plan.outputs.browser_scope, 'wasm') }}
       CARGO_TARGET_DIR: target/browser-check/cargo
       CARGO_INCREMENTAL: '0'
@@ -375,9 +381,9 @@ jobs:
             target/zig-global-cache
             .zig-cache
             target/wasm-bindgen-0.2.130/bin/wasm-bindgen
-          key: browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ env.BROWSER_SCOPE }}-${{ hashFiles('Cargo.lock', 'crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**') }}
+          key: browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ env.BROWSER_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock', 'crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**') }}
           restore-keys: |
-            browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ env.BROWSER_SCOPE }}-
+            browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ env.BROWSER_CACHE_SCOPE }}-
             browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-
       # Reuse the trusted release tool cache before compiling the same pinned CLI.
       # Match its complete path list: Actions includes the paths in the cache version.

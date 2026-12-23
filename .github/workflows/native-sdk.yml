@@ -7,14 +7,18 @@ on:
         description: >-
           clients runs the routine seven-SDK gate; full-clients runs it with release toolchains and settings;
           platforms runs only the native hosts and Alpine; full runs full-clients and platforms.
-          node-macos runs installed Node packages on both Macs; node-macos-arm64 runs only Apple Silicon;
-          node-linux runs ARM64 glibc and both musl hosts; node-platforms runs those five Node hosts without other SDK jobs.
+          node-macos and node-macos-arm64 run installed Node packages on Apple Silicon; node-macos-intel runs only Intel;
+          node-linux runs ARM64 glibc and both musl hosts; node-platforms runs Apple Silicon and those three Linux hosts.
         type: string
         required: true
       apple_runner:
         description: 'Apple Silicon provider.'
         type: string
         default: blacksmith
+      intel_macos:
+        description: 'Also validate native C and installed Python on Intel macOS.'
+        type: boolean
+        default: false
       vt_artifact:
         type: string
         default: ''
@@ -52,15 +56,19 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: 'Node package scopes: node-macos uses both Macs; node-macos-arm64 uses Apple Silicon only; node-linux uses three Linux hosts; node-platforms uses all five.'
+        description: 'Node scopes: node-macos and node-macos-arm64 use Apple Silicon; node-macos-intel uses Intel only; node-linux uses three Linux hosts; node-platforms excludes Intel.'
         type: choice
         default: full
-        options: [clients, platforms, full, node-macos, node-macos-arm64, node-linux, node-platforms]
+        options: [clients, platforms, full, node-macos, node-macos-arm64, node-macos-intel, node-linux, node-platforms]
       apple_runner:
         description: 'Apple Silicon provider. Node scopes accept github or blacksmith. Any Intel Mac uses GitHub. Third-party charges may apply.'
         type: choice
         default: blacksmith
         options: [blacksmith, github, namespace-6x14, namespace-12x28, blacksmith-12vcpu]
+      intel_macos:
+        description: 'Also validate native C and installed Python on Intel macOS. Not used by Node scopes or pinned Apple Silicon checks.'
+        type: boolean
+        default: false
       release_sha:
         description: 'Optional full commit SHA to check on Apple Silicon only.'
         type: string
@@ -75,7 +83,7 @@ permissions:
 jobs:
   invalid-request:
     if: >-
-      ${{ !contains(fromJSON('["clients","full-clients","platforms","full","node-macos","node-macos-arm64","node-linux","node-platforms"]'), inputs.scope) ||
+      ${{ !contains(fromJSON('["clients","full-clients","platforms","full","node-macos","node-macos-arm64","node-macos-intel","node-linux","node-platforms"]'), inputs.scope) ||
           !contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) ||
           (startsWith(inputs.scope, 'node-') && !contains(fromJSON('["blacksmith","github"]'), inputs.apple_runner)) ||
           (inputs.release_sha && !contains(fromJSON('["platforms","full"]'), inputs.scope)) }}
@@ -419,7 +427,7 @@ jobs:
     # A direct manual scope never allocates release, seven-language or other platform jobs.
     if: >-
       ${{ github.event_name == 'workflow_dispatch' &&
-          contains(fromJSON('["node-macos","node-macos-arm64","node-linux","node-platforms"]'), inputs.scope) &&
+          contains(fromJSON('["node-macos","node-macos-arm64","node-macos-intel","node-linux","node-platforms"]'), inputs.scope) &&
           contains(fromJSON('["blacksmith","github"]'), inputs.apple_runner) && !inputs.release_sha }}
     name: Installed Node package / ${{ matrix.target }}
     runs-on: >-
@@ -432,10 +440,10 @@ jobs:
       fail-fast: false
       matrix:
         target: >-
-          ${{ fromJSON(inputs.scope == 'node-macos-arm64' && '["aarch64-apple-darwin"]' ||
-            inputs.scope == 'node-macos' && '["x86_64-apple-darwin","aarch64-apple-darwin"]' ||
+          ${{ fromJSON(inputs.scope == 'node-macos-intel' && '["x86_64-apple-darwin"]' ||
+            contains(fromJSON('["node-macos","node-macos-arm64"]'), inputs.scope) && '["aarch64-apple-darwin"]' ||
             inputs.scope == 'node-linux' && '["aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]' ||
-            '["x86_64-apple-darwin","aarch64-apple-darwin","aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]') }}
+            '["aarch64-apple-darwin","aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]') }}
     defaults:
       run:
         shell: bash
@@ -546,11 +554,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # These are ARM Linux and both Macs; pinned releases use only Apple Silicon.
+        # ARM Linux and Apple Silicon are standard; Intel requires explicit opt-in.
         # Forks use GitHub capacity. A manual provider choice never masks a test failure.
         runner: >-
-          ${{ fromJSON(format('[{0}"{1}"]',
-            inputs.release_sha && ' ' || '"ubuntu-24.04-arm","macos-15-intel",',
+          ${{ fromJSON(format('[{0}{1}"{2}"]',
+            inputs.release_sha && ' ' || '"ubuntu-24.04-arm",',
+            !inputs.release_sha && inputs.intel_macos && '"macos-15-intel",' || '',
             (github.event.repository.fork || inputs.apple_runner == 'github') && 'macos-15' ||
             inputs.apple_runner == 'namespace-6x14' && 'nscloud-macos-sequoia-arm64-6x14' ||
             inputs.apple_runner == 'namespace-12x28' && 'nscloud-macos-sequoia-arm64-12x28' ||
