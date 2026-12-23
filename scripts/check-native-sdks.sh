@@ -112,6 +112,11 @@ unpack() {
 # more declarations. Today's clients must accept it, or their baseline is useless.
 archive=$(te_native_timed 'SDK package' profiled sdk-package env TE_SDK_COMPAT_BUILD=0 bash crates/c/package.sh --directory)
 te_native_timed 'SDK archive validation' unpack "$archive" "$candidate"
+# Certify the canonical library before parallel clients copy it into their packages.
+# Child seal/save checks can skip only byte-identical copies of this checked ELF.
+TE_SDK_VERIFIED_LIBRARY_SHA256=$(te_native_timed 'SDK library privacy' "$PYTHON" -I \
+    scripts/native-sdk-baseline.py inspect-sdk "$candidate" "$work")
+export TE_SDK_VERIFIED_LIBRARY_SHA256
 te_native_timed 'release baseline policy' "$PYTHON" -I scripts/native-sdk-baseline.py \
     upgrade-policy "$candidate" "$checks/upgrade-baselines.json" "${policy[@]}"
 cp -a "$candidate/." "$next/"
