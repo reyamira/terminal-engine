@@ -354,6 +354,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      VT_SOURCE: crates/native/libghostty-vt-sys
     steps:
       - uses: actions/checkout@v4
         with:
@@ -369,7 +370,16 @@ jobs:
         with:
           version: 0.17.1
           use-cache: false # The cache below owns the Zig build caches.
+          use-tool-cache: true # Zig reuses its output only when its own path is stable.
+      # A Git tree covers names, modes and symlinks. hashFiles covers only file contents.
+      - name: Identify the VT source
+        id: vt-source
+        run: |
+          tree=$(git rev-parse --verify "HEAD:$VT_SOURCE")
+          [[ $(git cat-file -t "$tree") == tree ]]
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
       # PRs only restore. A cache that a PR wrote could not prove a later merge.
+      # Every key names the VT tree, so output from another VT source is never restored.
       - uses: actions/cache/restore@v4
         id: browser-cache
         with:
@@ -381,10 +391,27 @@ jobs:
             target/zig-global-cache
             .zig-cache
             target/wasm-bindgen-0.2.130/bin/wasm-bindgen
-          key: browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ env.BROWSER_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock', 'crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**') }}
+          key: browser-check-v2-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-vt${{ steps.vt-source.outputs.tree }}-${{ env.BROWSER_CACHE_SCOPE }}-${{ hashFiles('Cargo.lock', 'crates/wasm/**/Cargo.lock', '.cargo/**') }}
           restore-keys: |
-            browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ env.BROWSER_CACHE_SCOPE }}-
-            browser-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-
+            browser-check-v2-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-vt${{ steps.vt-source.outputs.tree }}-${{ env.BROWSER_CACHE_SCOPE }}-
+            browser-check-v2-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-vt${{ steps.vt-source.outputs.tree }}-
+      # Checkout gives every file a new time, so Cargo would run the VT build script again.
+      # Zig then rebuilds almost everything if this runner has another CPU model.
+      # The exact key names this tree. Give its unchanged files an old time so Cargo reuses the build.
+      - name: Keep the restored VT build fresh
+        if: steps.browser-cache.outputs.cache-hit == 'true'
+        env:
+          VT_TREE: ${{ steps.vt-source.outputs.tree }}
+        run: |
+          skip() { echo "VT freshness: normal Cargo checks ($1)"; exit 0; }
+          tree=$(git rev-parse --verify "HEAD:$VT_SOURCE") || skip 'no Git tree'
+          [[ $tree == "$VT_TREE" ]] || skip 'different Git tree'
+          changes=$(git status --porcelain --untracked-files=all --ignored -- "$VT_SOURCE") || skip 'Git status failed'
+          [[ -z $changes ]] || skip 'changed or extra files'
+          links=$(find -P "$VT_SOURCE" -type l) || skip 'cannot list files'
+          [[ -z $links && $(realpath -- "$VT_SOURCE") == "$(pwd -P)/$VT_SOURCE" ]] || skip 'symbolic link'
+          find -P "$VT_SOURCE" \( -type f -o -type d \) -exec touch --no-dereference --date=@1 {} +
+          echo "VT freshness: old times set for unchanged tree $tree"
       # Reuse the trusted release tool cache before compiling the same pinned CLI.
       # Match its complete path list: Actions includes the paths in the cache version.
       - name: Restore pinned browser release tools

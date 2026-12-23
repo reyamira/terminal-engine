@@ -91,8 +91,8 @@ if [[ -n $gihon ]]; then
     [[ -z $gihon_log || ! -e $gihon_log ]] || {
         echo "Refusing to replace a Gihon checkpoint log: $gihon_log" >&2; exit 2;
     }
-    # Reject a wrong program before the long builds. The adapter checks the bytes that it runs.
-    echo "$TE_SDK_GIHON_SHA256  $gihon" | sha256sum --check --quiet || exit 2
+    # Reject a wrong or unsupported program before the long builds. The adapter checks the bytes that it runs.
+    "${PYTHON:-python3}" "$(dirname "$0")/gihon.py" --gihon "$gihon" --gihon-sha256 "$TE_SDK_GIHON_SHA256" || exit 2
 elif [[ -n ${TE_SDK_GIHON_SHA256:-}$gihon_store${TE_SDK_GIHON_BASE:-}$gihon_log${TE_SDK_GIHON_RESUME:-}$gihon_transfer${TE_SDK_GIHON_TRANSFER_PIN:-}$gihon_export ]]; then
     echo 'The TE_SDK_GIHON_* options require TE_SDK_GIHON.' >&2; exit 2
 fi

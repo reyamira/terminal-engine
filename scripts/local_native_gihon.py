@@ -69,10 +69,9 @@ def run(private):
     if not directory.exists():
         return subprocess.call(["bash", "scripts/check-native-sdks.sh"], cwd=ROOT, env=environment)
     request = json.loads((directory / "request.json").read_text())
-    if digest(directory / "program") != request["program_sha256"]:
-        raise ValueError("The isolated Gihon program does not match the trusted SHA-256")
-    # Check the real image loader before package compilation, not on the host.
-    subprocess.run([directory / "program", "--version"], env=environment, check=True)
+    # Check the digest, the revision and the real image loader before package compilation, not on the host.
+    subprocess.run([sys.executable, ROOT / "scripts/gihon.py", "--gihon", directory / "program",
+                    "--gihon-sha256", request["program_sha256"]], env=environment, check=True)
     environment.update(TE_SDK_GIHON=str(directory / "program"), TE_SDK_GIHON_SHA256=request["program_sha256"],
                        TE_SDK_GIHON_STORE=str(directory / "store"), TE_SDK_GIHON_EXPORT=str(directory / "packages.gihon"),
                        TE_SDK_GIHON_CHECKPOINT_LOG=str(directory / "checkpoints.jsonl"))

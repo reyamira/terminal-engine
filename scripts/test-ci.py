@@ -31,6 +31,7 @@ class Routing(unittest.TestCase):
             ("crates/wasm/src/input.rs", {"source", "browser", "wasm"}),
             ("crates/wasm/example/input.js", {"source", "browser", "wasm"}),
             ("crates/wasm/host/src/lib.rs", {"source", "browser", "host"}),
+            ("crates/wasm/host/build.rs", {"source", "browser", "host"}),
             ("scripts/check-browser.sh", {"wasm", "host"}),
             ("src/transport/pty/mod.rs", ci.CONTRACTS | {"source", "host"}),
             ("src/graphics/mod.rs", {"source", "gpu", "wasm"}),
@@ -44,13 +45,21 @@ class Routing(unittest.TestCase):
             (".github/workflows/sign-local.yml", {"release"}),
             ("scripts/local-native.sh", {"release"}),
             ("scripts/local-browser.sh", {"release"}),
+            ("scripts/browser_gihon.py", {"release"}),
+            ("scripts/browser_inputs.py", {"release"}),
+            ("scripts/browser_stages.py", {"browser", "release"}),
+            ("scripts/gihon.py", {"release"}),
+            ("scripts/gihon_native_inputs.py", {"release"}),
+            ("scripts/gihon_packages.py", {"release"}),
+            ("scripts/local_native_gihon.py", {"release"}),
             ("scripts/check-source-consumer.sh", {"source"}),
             ("scripts/package-source.sh", {"source"}),
             ("scripts/source_inventory.py", {"source"}),
             ("crates/c/abi-policy.json", {"source", "clients"}),
             ("crates/wasm/subset-fonts.py", {"source", "browser"}),
             ("scripts/check-behavior.sh", ci.CONTRACTS | {"source"}),
-            ("scripts/browser_package.py", {"clients", "browser", "release"}),
+            ("scripts/package_files.py", {"clients", "browser", "release"}),
+            ("scripts/browser_package.py", {"browser", "release"}),
             ("scripts/native-build-env.sh",
              ci.CONTRACTS | ci.BROWSER_SCOPES | {"clients", "browser", "release"}),
             ("scripts/release_versions.py", {"clients", "browser", "release", "source"}),
@@ -73,6 +82,14 @@ class Routing(unittest.TestCase):
     def test_release_tooling_keeps_the_union_of_a_mixed_change(self):
         self.assertEqual(ci.affected(["scripts/release.py", "crates/remote/src/lib.rs"]),
                          {"release", "source", "remote", "bindings", "host"})
+
+    def test_private_packaging_change_does_not_build_browser_products(self):
+        paths = ["scripts/gihon.py", "scripts/gihon_native_inputs.py", "scripts/gihon_packages.py",
+                 "scripts/local_native_gihon.py", "scripts/local-native.sh"]
+        with patch.object(ci, "git", return_value=b"\0".join(path.encode() for path in paths) + b"\0"):
+            checks, _ = ci.plan("pull_request", {"pull_request": {"base": {"sha": "base"}}}, "org/repo")
+        self.assertEqual(checks, {"release"})
+        self.assertEqual(ci.outdated(paths), {"release"})
 
     def test_vt_sharing_counts_jobs_not_contract_groups(self):
         self.assertEqual(ci.vt_mode(ci.CONTRACTS | {"source"}), "")

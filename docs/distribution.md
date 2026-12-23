@@ -27,6 +27,83 @@ For a release, prepare the workspace version first. Add `--release-version VERSI
 This checks the browser package versions before building. Packaging does not publish to npm or GitHub Releases.
 Before publishing `@reyamira/terminal-engine`, confirm that the npm account has publish access to the `@reyamira` scope.
 
+### Reuse browser packages with Gihon
+
+This path is optional and local. By default, packaging does not use Gihon, and the hosted workflows never do.
+Use it to repeat browser packaging without compiling unchanged parts again. It makes the same two archives and checksum file.
+Compiled bytes depend on the source directory, so they can differ from the bytes of a default build. The checks are the same.
+
+Prepare the trusted private program and its digest as for the [SDK packages](#reuse-local-sdk-packages-with-gihon). Then add both to the normal command:
+
+```sh
+python3 scripts/package-browser.py artifacts --output target/browser-1 \
+  --gihon "$gihon" --gihon-sha256 "$gihon_sha256"
+```
+
+The build prints a JSON report with a `manifest` pin. Save the pin outside the store, for example in your build record.
+To reuse unchanged outputs, supply the pin of a trusted build:
+
+```sh
+python3 scripts/package-browser.py artifacts --output target/browser-2 --gihon-base "$pin" \
+  --gihon "$gihon" --gihon-sha256 "$gihon_sha256"
+```
+
+The build has five outputs. Each one is built again only when its own inputs change:
+
+| Output | Contents | Uses |
+|---|---|---|
+| `wasm_base` | Default WASM module | Sources and `crates/wasm/Cargo.lock` |
+| `wasm_webgpu` | WebGPU WASM module | Sources and `crates/wasm/Cargo.lock` |
+| `sdk` | npm package | Both modules, JavaScript files, notices |
+| `host_binaries` | Host and Iroh programs | `wasm_base`, page files, sources, `crates/wasm/host/Cargo.lock` |
+| `host` | Host archive | `host_binaries`, notices, source commit |
+
+Only `host` records the source commit. A new commit without other changes repeats that archive, but compiles nothing.
+The key of each output also includes its tools, the glibc baseline, Cargo configuration, and native dependency files.
+The npm package and host archive also include the license files that they copy from the Cargo registry.
+Compiled registry sources have the same trust as in a normal Cargo build. If you do not trust the Cargo cache, do not reuse a pin.
+Cargo configuration that replaces sources with local files, such as `paths` or a path patch, stops the command.
+
+With `--gihon`, the output directory must be new or empty. All files appear there in one step.
+Relative paths in environment variables, such as `CARGO_HOME`, start at the repository root.
+
+Producers run in a private source tree, `target/gihon-browser/source`, which contains only declared files.
+If a producer needs a new file, declare it in `scripts/browser_inputs.py`. New files must be in the Git index.
+The tree has its own Cargo cache, `target/gihon-browser/build`, so the first build compiles everything once.
+Producers do not receive your other environment settings, such as `RUSTFLAGS` or `CARGO_PROFILE_*`.
+Only one build uses the tree at a time. After a killed command, the next build waits until the old producers stop.
+When no build runs, you can delete `target/gihon-browser/build` to save space.
+
+Every request ends with the normal archive, privacy and checksum steps, even if nothing was built.
+
+| Option | Use |
+|---|---|
+| `--gihon-plan` | Explain which outputs would be built and why. Combine it with `--gihon-base`. |
+| `--gihon-inventory FILE` | Save the input records of a build. Later, `--gihon-prior-inventory FILE` names the changed files in a plan. |
+| `--gihon-checkpoint-log FILE` | Write a pin to a new file after each output. |
+| `--gihon-resume CHECKPOINT` | Continue your own stopped build from the last pin in that log. Changed inputs stop it. |
+| `--gihon-recover PIN` | Extract the archives of a trusted build without building. |
+| `--gihon-store DIR` | Select another store. The default is `target/gihon-browser/store`. |
+
+Recovery accepts only a host archive that records the current commit, version, target and glibc baseline.
+With `--release-version`, the archive must also record a clean source, and the checkout must be clean.
+Recovery does not compare tools or files outside Git. To compare them, use `--gihon-base` instead.
+
+For the [local release build](#local-first-build-and-resume), set these variables before you run `scripts/local-browser.sh`.
+The clean source, toolchain, glibc 2.28 and archive checks do not change:
+
+| Variable | Option |
+|---|---|
+| `TE_BROWSER_GIHON` | `--gihon` |
+| `TE_BROWSER_GIHON_SHA256` | `--gihon-sha256` |
+| `TE_BROWSER_GIHON_STORE` | `--gihon-store` |
+| `TE_BROWSER_GIHON_BASE` | `--gihon-base` |
+| `TE_BROWSER_GIHON_RESUME` | `--gihon-resume` |
+| `TE_BROWSER_GIHON_RECOVER` | `--gihon-recover` |
+| `TE_BROWSER_GIHON_CHECKPOINT_LOG` | `--gihon-checkpoint-log` |
+
+A pin identifies exact bytes. It does not approve a release.
+
 ## Source bundles and offline consumers
 
 Run these commands from the repository root. Source packaging requires Cargo, Git, Bash, Python 3.11+, GNU tar and gzip.
@@ -282,9 +359,11 @@ This path is optional and local. By default, the normal producers, CI and releas
 Use it to repeat packaging without rebuilding unchanged packages. It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages.
 It runs the normal producers with an installed native SDK. It never compiles the engine.
 
-Gihon is a private tool. This repository supports revision `cbcb27cf46088ef958f292f9e04c96358fc3f9e5`.
+Gihon is a private tool. This repository supports revision `536b7e483066c9151abf696d7ee34277b5ae0afe`.
 Build that revision yourself with `cargo build --locked --release`, then record the SHA-256 of the program.
 Set `gihon` to its path and `gihon_sha256` to your recorded digest. The command refuses any other program and does not download it.
+`plan` and `build` also refuse a program that cannot track tools, before a producer runs.
+To check a program without an SDK, run `python3 scripts/gihon.py --gihon "$gihon" --gihon-sha256 "$gihon_sha256"`.
 Set `sdk` to an installed native SDK for Linux x86_64 glibc with all features, at the same version as this source.
 Use an SDK that you trust. The command checks its library, schema and notices against its own records, but not its origin.
 
@@ -328,10 +407,24 @@ python3 scripts/gihon_packages.py build --sdk "$sdk" --base "$pin" \
   --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/packages-2
 ```
 
-Use `plan` with the same options, but without `--output`, to see the reasons without building.
+The build also prints `diagnostics`: the action and reasons for each package, and the elapsed time of its producer in nanoseconds.
+`producer_ns` is `null` for a reused package. Producers can run at the same time, so do not add their times.
+
+Use `plan` with the same options, but without `--output`, to see the reasons and guidance without building.
+To also name the changed files, save the input records of the original build with `--inventory FILE`. Then compare them:
+
+```sh
+python3 scripts/gihon_packages.py plan --sdk "$sdk" --base "$pin" --prior-inventory "$inventory" \
+  --gihon "$gihon" --gihon-sha256 "$gihon_sha256"
+```
+
 A package is built again when its sources, producer command, SDK files or tools change.
-Tool identities include the program digest and its version output. A new SDK commit changes `BUILD.json`, so all packages are built again.
-Each producer sees only the inputs that `PACKAGES` in `scripts/products.py` declares. If a producer needs a new file, add the file there.
+Gihon identifies each tool by its program bytes and by the output of its version command. It checks the tools again after each producer.
+A manifest contains only one digest of all tools for each package. Thus, `toolchain_changed` does not name the changed tool.
+Tools that a declared program starts, and shared libraries, are not checked separately.
+A new SDK commit changes `BUILD.json`, so all packages are built again.
+Each producer sees only the inputs that `PACKAGES` in `scripts/gihon_native_inputs.py` declares.
+If a producer needs a new file or tool, declare it there. An undeclared file is missing in the private tree, but an undeclared tool is not detected.
 Producers do not receive your other environment settings, such as `SOURCE_DATE_EPOCH`.
 Every build checks the exported packages again, including reused packages.
 The commands also work from an extracted source archive without Git.
@@ -344,6 +437,8 @@ python3 scripts/gihon_packages.py recover --manifest "$pin" \
 ```
 
 Add `--product` to recover only some packages of the manifest. If the manifest contains fewer than seven packages, select them.
+Pins and transfer files from revision `cbcb27cf46088ef958f292f9e04c96358fc3f9e5` remain valid for recovery.
+As a `--base`, such a pin builds each package again once, because its tool identities have another format.
 The store is `target/gihon`. Use `--store` to select another directory. Nothing removes old packages automatically.
 If a stored file is damaged, the command stops and does not replace it.
 To repair a damaged package, delete its file from `objects/` in the store, then build with the same `--base`.
@@ -732,7 +827,7 @@ Keep `private/`, retained baselines and receipts out of public release files.
 
 The public local release path does not require Gihon.
 For private package recovery, explicitly provide a trusted Gihon binary.
-The adapter supports Gihon revision `cbcb27cf46088ef958f292f9e04c96358fc3f9e5`.
+Use the Gihon revision that the [SDK package section](#reuse-local-sdk-packages-with-gihon) supports.
 Build a Linux x86_64 binary that runs in the Ubuntu 24.04 native image.
 Read its SHA-256 from your own trusted build record.
 The launcher does not download or install Gihon.
@@ -746,7 +841,7 @@ python3 scripts/release.py local "$baseline" --commit "$commit" --output "$candi
 ```
 
 The launcher snapshots the verified binary under `private/gihon/`.
-Inside the isolated container, it verifies the copied bytes again and checks that the binary runs.
+Inside the isolated container, it verifies the copied bytes again and checks that the binary runs and can track tools.
 It prepares Node build dependency archives offline from the existing warmed npm cache.
 This includes transitive dependencies. Missing cached dependencies stop recovery; no network fallback applies.
 The existing native preparation command warms that cache.

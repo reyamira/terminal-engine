@@ -9,7 +9,8 @@ import subprocess
 import tarfile
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
+from package_files import ROOT
+
 BROWSER = ROOT / "crates/wasm"
 REQUIRED = {
     "package.json", "example/client.js", "example/client.d.ts", "example/connection.js",
@@ -68,16 +69,6 @@ def validate(version=None):
         if not target.startswith("./") or target[2:] not in REQUIRED:
             raise ValueError(f"Browser SDK export is not a packaged entry point: {target}")
     return package
-
-
-def checksums(directory):
-    entries = []
-    for path in sorted(directory.rglob("*")):
-        if path.is_file() and path != directory / "SHA256SUMS":
-            with path.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            entries.append(f"{digest}  {path.relative_to(directory).as_posix()}\n")
-    (directory / "SHA256SUMS").write_text("".join(entries))
 
 
 def notices(destination, manifests):
