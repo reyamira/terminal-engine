@@ -50,6 +50,7 @@ LINUX_STAGES = {
                 "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0", "LIBGHOSTTY_VT_SYS_OPTIMIZE": "ReleaseFast"}),
 }
 LOCAL_STAGES = (*STAGES, *LINUX_STAGES)
+STOP_GRACE = 10  # Seconds between SIGTERM and SIGKILL.
 # These stages use separate Cargo targets, so the lanes can overlap. Each lane runs in order.
 LINUX_LANES = (("contracts",), ("source", "vulkan"))
 DIGEST_CACHE = {}
@@ -74,7 +75,10 @@ def run(*args, capture=False, env=None, build=False):
 
 
 def start_group(args, env):
-    """Start a command in its own process group. The pipe closes when its last process exits."""
+    """Start a command in its own process group. The pipe closes when its last process exits.
+
+    Use wait_group for the result, then stop_groups to end and reap the group.
+    """
     print("+ " + shlex.join(map(str, args)), flush=True)
     alive, inherited = os.pipe()
     try:
@@ -87,18 +91,37 @@ def start_group(args, env):
         os.close(inherited)
 
 
+def wait_group(process):
+    """Return the launcher's exit code without reaping it, so the group ID stays reserved."""
+    try:
+        result = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+    except ChildProcessError:  # stop_groups reaped it first.
+        return process.wait()
+    return result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
+
+
 def stop_groups(groups):
-    """Stop whole process groups. A launcher can exit before its children do."""
-    active = [(process, alive) for process, alive in groups if process.poll() is None]
-    for process, _alive in active:
+    """End and reap every group. Return the processes whose groups still ran.
+
+    A launcher can exit before its children do, so its own exit proves nothing about the group.
+    """
+    def ended(alive, timeout):
+        return bool(select.select([alive], [], [], timeout)[0])
+
+    active = [process for process, alive in groups if not ended(alive, 0)]
+    for process, _alive in groups:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGTERM)
-    deadline = time.monotonic() + 10
-    for process, alive in active:
-        if not select.select([alive], [], [], max(0, deadline - time.monotonic()))[0]:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+    deadline = time.monotonic() + STOP_GRACE
+    for process, alive in groups:
+        stopped = ended(alive, max(0, deadline - time.monotonic()))
+        # A child can close the pipe and ignore SIGTERM. Always finish with SIGKILL.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
         process.wait()
+        if not stopped and not ended(alive, 1):
+            print(f"Warning: a process that left group {process.pid} still runs", file=sys.stderr)
+    return active
 
 
 def git(*args):
@@ -333,7 +356,7 @@ def run_linux(pending, env, jobs, record):
     def start(lane):
         process, alive = start_group(LINUX_STAGES[lane[0]][0], linux_environment(lane[0], env))
         groups.append((process, alive))
-        futures[pool.submit(process.wait)] = lane
+        futures[pool.submit(wait_group, process)] = lane
 
     try:
         for lane in lanes:

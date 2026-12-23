@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tarfile
@@ -263,6 +264,63 @@ class Transactions(unittest.TestCase):
             local_release.check_receipt(record, "1.0.0", "0.9.0", COMMIT)
 
 
+class ProcessGroups(unittest.TestCase):
+    def setUp(self):
+        quiet(self)
+        patched(self, release, "STOP_GRACE", 0.2)
+        self.removed = patched(self, local_release, "remove_container")
+        self.directory = temporary(self)
+
+    def start(self, script, exited=False):
+        """Start a group whose child reports its PID through a pipe. Return it and the child's pidfd."""
+        ready = self.directory / "ready"
+        ready.unlink(missing_ok=True)
+        os.mkfifo(ready)
+        process, alive = release.start_group(["bash", "-c", script.replace("READY", str(ready))], dict(os.environ))
+        self.addCleanup(os.close, alive)
+        child = os.pidfd_open(int(ready.read_text()))
+        self.addCleanup(os.close, child)
+        if exited:
+            self.assertEqual(release.wait_group(process), 0)
+        return process, alive, child
+
+    def assertStopped(self, child):
+        self.assertTrue(select.select([child], [], [], 5)[0], "The child still runs")
+
+    def test_stubborn_child_is_killed_with_or_without_its_launcher(self):
+        child = "(trap '' TERM; CLOSE echo $BASHPID > READY; while :; do sleep 60; done) &"
+        # Python subprocess children do not inherit the pipe. Close it to match them.
+        close = 'for fd in /proc/$BASHPID/fd/*; do fd=${fd##*/}; ((fd < 3)) || eval "exec $fd>&-"; done;'
+        for script, exited in ((child.replace("CLOSE", ""), True), (child.replace("CLOSE", "") + " wait", False),
+                               (child.replace("CLOSE", close), True)):
+            with self.subTest(script=script):
+                process, alive, running = self.start(script, exited)
+                local_release.stop_producers([("native", process, alive, self.directory)])
+                self.assertStopped(running)
+                self.assertIsNotNone(process.returncode)
+
+    def test_only_an_unfinished_native_group_removes_its_container(self):
+        process, alive = release.start_group(["true"], dict(os.environ))
+        self.addCleanup(os.close, alive)
+        self.assertEqual(release.wait_group(process), 0)
+        local_release.stop_producers([("native", process, alive, self.directory)])
+        self.assertEqual(process.returncode, 0)
+        self.removed.assert_not_called()
+        # The launcher has exited, but its child still runs.
+        process, alive, child = self.start("(echo $BASHPID > READY; exec sleep 60) &", exited=True)
+        local_release.stop_producers([("native", process, alive, self.directory)])
+        self.assertStopped(child)
+        self.removed.assert_called_once_with(self.directory)
+
+    def test_wait_reports_failures_and_signals(self):
+        for script, expected in (("exit 3", 3), ("kill -KILL $$", -9)):
+            process, alive = release.start_group(["bash", "-c", script], dict(os.environ))
+            self.addCleanup(os.close, alive)
+            self.assertEqual(release.wait_group(process), expected)
+            release.stop_groups([(process, alive)])
+            self.assertEqual(release.wait_group(process), expected)
+
+
 class Driver(unittest.TestCase):
     def setUp(self):
         quiet(self)
@@ -345,9 +403,10 @@ class Driver(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             release.check("0.9.0", jobs="2", linux=True)
         self.assertEqual(self.completed(), [*release.STAGES, "source"])
-        # The child can stay a zombie until init reaps it, but it must not run.
-        stat = Path(f"/proc/{pid.read_text().strip()}/stat")
-        self.assertTrue(not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+        with contextlib.suppress(ProcessLookupError):  # It is already gone.
+            child = os.pidfd_open(int(pid.read_text()))
+            self.addCleanup(os.close, child)
+            self.assertTrue(select.select([child], [], [], 5)[0], "The child still runs")
 
         self.commands = []
         started = patched(self, release, "start_group", wraps=release.start_group)

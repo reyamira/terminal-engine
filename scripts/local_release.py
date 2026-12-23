@@ -192,7 +192,7 @@ def record_producer(temporary, stage, receipt):
 
 
 def wait_producer(process, temporary, stage, receipt):
-    result = process.wait()
+    result = driver.wait_group(process)
     if result == 0:
         record_producer(temporary, stage, receipt)
     return result
@@ -368,10 +368,9 @@ def interruptible():
 
 
 def stop_producers(running):
-    active = [item for item in running if item[1].poll() is None]
-    driver.stop_groups([(process, alive) for _stage, process, alive, _temporary in active])
-    for stage, _process, _alive, temporary in active:
-        if stage == "native":
+    active = driver.stop_groups([(process, alive) for _stage, process, alive, _temporary in running])
+    for stage, process, _alive, temporary in running:
+        if stage == "native" and process in active:
             remove_container(temporary)
 
 
