@@ -1,6 +1,7 @@
 // Pack one staged tree as both deliveries of the same runtime:
 //   OUTPUT/bundled  one self-contained archive for the target of SDK_PREFIX
 //   OUTPUT/npm      the JavaScript package and the platform package that it selects
+// With --bundle, pack only the self-contained archive, directly in OUTPUT.
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -9,8 +10,10 @@ import { nativeTarget, npmTargets } from './native-target.mjs';
 
 // GCC 13. Systems with the SDK's glibc limit, 2.39, have this libstdc++ or a newer one.
 const GLIBCXX_LIMIT = '3.4.32';
-const [prefix, stage, output] = process.argv.slice(2);
-if (!output) throw new Error('Usage: node package.mjs SDK_PREFIX STAGED_PACKAGE OUTPUT_DIRECTORY');
+const [prefix, stage, output, mode] = process.argv.slice(2);
+if (!output || (mode && mode !== '--bundle')) {
+  throw new Error('Usage: node package.mjs SDK_PREFIX STAGED_PACKAGE OUTPUT_DIRECTORY [--bundle]');
+}
 const target = nativeTarget(prefix);
 const { version } = target.record;
 const { devDependencies, ...source } = JSON.parse(readFileSync(join(stage, 'package.json'), 'utf8'));
@@ -49,15 +52,17 @@ function pack(manifest, directory, file) {
   if (file) renameSync(join(destination, packed), join(destination, file));
   return join(destination, file ?? packed);
 }
-pack({
-  ...source, version,
-  optionalDependencies: Object.fromEntries(npmTargets.map(item => [`${name}-${item}`, version])),
-}, 'npm');
-pack({
-  name: `${name}-${target.npm}`, version, description: `Native ${target.npm} files for ${name}`,
-  license, repository, engines, ...platform, main: 'native/bridge.node',
-  files: [...files.filter(file => file.startsWith('LICENSE-')), ...nativeFiles],
-}, 'npm');
+if (!mode) {
+  pack({
+    ...source, version,
+    optionalDependencies: Object.fromEntries(npmTargets.map(item => [`${name}-${item}`, version])),
+  }, 'npm');
+  pack({
+    name: `${name}-${target.npm}`, version, description: `Native ${target.npm} files for ${name}`,
+    license, repository, engines, ...platform, main: 'native/bridge.node',
+    files: [...files.filter(file => file.startsWith('LICENSE-')), ...nativeFiles],
+  }, 'npm');
+}
 // Packed last, so that the staged directory stays loadable as the self-contained package.
-console.log(pack({ ...source, version, ...platform, files: [...files, ...nativeFiles] }, 'bundled',
+console.log(pack({ ...source, version, ...platform, files: [...files, ...nativeFiles] }, mode ? '.' : 'bundled',
   `terminal-engine-node-${version}-${target.triple}.tgz`));

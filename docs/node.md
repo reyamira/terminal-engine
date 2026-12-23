@@ -45,10 +45,12 @@ npm install --offline --ignore-scripts --omit=optional --no-audit --no-fund "$js
 ./node_modules/.bin/terminal-engine-node run /usr/bin/printf 'hello\n'
 ```
 
-`package.sh` requires absolute paths to the SDK prefix and an empty output directory outside the checkout.
+`package.sh` requires an SDK prefix and an empty output directory outside the checkout.
 It prints the self-contained archive path and writes both deliveries under `out/bundled` and `out/npm`.
 The bundled archive is named `terminal-engine-node-VERSION-x86_64-unknown-linux-gnu.tgz`.
 It includes its Linux native payload; runtime SDK path settings are not required.
+Use `--bundle` before the SDK prefix to build only this archive and write it directly to the output directory.
+For a build without network access or an npm cache, set `TE_NODE_DEPENDENCIES` to a directory with the npm archives of the build dependencies.
 These commands build local packages. They do not publish packages.
 
 For a multi-platform registry installation, pin the JavaScript package version and keep optional dependencies enabled.

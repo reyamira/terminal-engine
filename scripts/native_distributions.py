@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate the five installed Linux SDK distributions without executing them."""
 
+from email.parser import BytesParser
 import hashlib
 import json
 from pathlib import PurePosixPath
@@ -71,6 +72,24 @@ def package_entries(path, language):
     return entries
 
 
+def validate_notices(entries, root, language, record):
+    """Require the project licenses and every component notice of the tested SDK below ROOT."""
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        if not entries[root + name].strip():
+            raise ValueError(f"Missing {language} project license: {name}")
+    inventory = json.loads(entries[root + "notices/license-inventory.json"])
+    if (inventory["schema"] != 2 or inventory["version"] != record["version"]
+            or inventory["features"] != record["features"] or inventory["target"] != TARGET
+            or not all(inventory[key] for key in ("cargo", "native", "rust"))
+            or not entries[root + "notices/REDISTRIBUTION.txt"].strip()):
+        raise ValueError(f"{language} notices do not match the tested SDK")
+    notices = [*inventory["rust"], *(name for group in ("cargo", "native")
+               for component in inventory[group] for name in component["notices"])]
+    for name in notices:
+        if ".." in PurePosixPath(name).parts or not entries[root + "notices/" + name].strip():
+            raise ValueError(f"Missing {language} component notice: {name}")
+
+
 def validate_package(path, language, record):
     """Require package identity, notices, provenance and the exact tested native bytes."""
     version = record["version"]
@@ -90,20 +109,7 @@ def validate_package(path, language, record):
         raise ValueError(f"{language} build metadata differs from the tested C SDK")
     if hashlib.sha256(entries[declared.library]).hexdigest() != record["target"]["library_sha256"]:
         raise ValueError(f"{language} distribution contains a different native library")
-    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-        if not entries[metadata + name].strip():
-            raise ValueError(f"Missing {language} project license: {name}")
-    inventory = json.loads(entries[metadata + "notices/license-inventory.json"])
-    if (inventory["schema"] != 2 or inventory["version"] != record["version"]
-            or inventory["features"] != record["features"] or inventory["target"] != TARGET
-            or not all(inventory[key] for key in ("cargo", "native", "rust"))
-            or not entries[metadata + "notices/REDISTRIBUTION.txt"].strip()):
-        raise ValueError(f"{language} notices do not match the tested SDK")
-    notices = [*inventory["rust"], *(name for group in ("cargo", "native")
-               for component in inventory[group] for name in component["notices"])]
-    for name in notices:
-        if ".." in PurePosixPath(name).parts or not entries[metadata + "notices/" + name].strip():
-            raise ValueError(f"Missing {language} component notice: {name}")
+    validate_notices(entries, metadata, language, record)
     if language == "swift":
         manifest = entries[metadata + "Package.swift"].decode()
         if (f'name: "{declared.identity}"' not in manifest
@@ -161,6 +167,50 @@ def validate_bundled_node(entries, root, manifest, record):
         raise ValueError("The bundled Node package has a different native target")
 
 
+def wheel_version(record):
+    """Return the PEP 440 version of the full-feature wheel. Engine versions are X.Y.Z or X.Y.Z-rc.N."""
+    return record["version"].replace("-rc.", "rc") + "+directory"
+
+
+def wheel_name(record):
+    return f"terminal_engine_bindings-{wheel_version(record)}-py3-none-linux_x86_64.whl"
+
+
+def wheel_record(path):
+    """Return the SDK build record that a wheel keeps in its own build metadata."""
+    build = json.loads(package_entries(path, "python")["terminal_engine_bindings/_build.json"])
+    return {"schema": 1, "name": "terminal-engine-c", "version": build["engine_version"],
+            **{key: build[key] for key in ("features", "target", "source")}}
+
+
+def validate_wheel(path, record):
+    """Require the full-feature wheel identity, its notices and the exact tested native bytes."""
+    version = wheel_version(record)
+    if path.name != wheel_name(record):
+        raise ValueError(f"Unexpected Python distribution identity: {path}")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Python distribution is not a regular file: {path}")
+    entries = package_entries(path, "python")
+    module, metadata = "terminal_engine_bindings/", f"terminal_engine_bindings-{version}.dist-info/"
+    build = json.loads(entries[module + "_build.json"])
+    expected = {"engine_version": record["version"], "version": version, "variant": "directory",
+                **{key: record[key] for key in ("features", "target", "source")}}
+    if any(build[key] != value for key, value in expected.items()):
+        raise ValueError("Python build metadata differs from the tested C SDK")
+    library = entries[module + "libterminal_engine_bindings.so"]
+    if hashlib.sha256(library).hexdigest() != record["target"]["library_sha256"]:
+        raise ValueError("Python distribution contains a different native library")
+    if hashlib.sha256(entries[module + "_schema.json"]).hexdigest() != build["schema_sha256"]:
+        raise ValueError("Python distribution contains a different SDK schema")
+    project = BytesParser().parsebytes(entries[metadata + "METADATA"])
+    wheel = BytesParser().parsebytes(entries[metadata + "WHEEL"])
+    if (project["Name"] != "terminal-engine-bindings" or project["Version"] != version
+            or project.get_all("Requires-Dist") or wheel.get_all("Tag") != ["py3-none-linux_x86_64"]):
+        raise ValueError("Python wheel has a different package identity or target")
+    validate_notices(entries, metadata + "licenses/", "Python", record)
+    return path
+
+
 def tested_package(directory, language, record):
     paths = list(directory.iterdir())
     if len(paths) != 1:
@@ -169,3 +219,118 @@ def tested_package(directory, language, record):
     if paths[0].name != package_name(language, record["version"]):
         raise ValueError(f"Unexpected tested {language} package name: {paths[0].name}")
     return validate_package(paths[0], language, record)
+
+
+def c_archive_name(record):
+    from native_package import sdk_archive_name
+    features = record["features"]
+    if features not in (["local"], ["local", "remote"], ["local", "remote", "device"],
+                        ["local", "remote", "device", "directory"]):
+        raise ValueError("C archive has an invalid feature set")
+    return sdk_archive_name(record["version"], features[-1] if len(features) > 1 else "")
+
+
+def c_archive_record(path):
+    """Read the archived build record without extracting or executing its payload."""
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            records = [item for item in archive if len(PurePosixPath(item.name).parts) == 2
+                       and PurePosixPath(item.name).name == "BUILD.json"]
+            if len(records) != 1 or not records[0].isfile():
+                raise ValueError("C archive must contain one regular BUILD.json")
+            return json.load(archive.extractfile(records[0]))
+    except (OSError, tarfile.TarError, KeyError, TypeError) as error:
+        raise ValueError(f"Invalid C SDK archive: {error}") from error
+
+
+def validate_c_archive(path, record):
+    """Check the complete C SDK payload, including checksums and its one library link."""
+    try:
+        return _validate_c_archive(path, record)
+    except (OSError, tarfile.TarError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"Invalid C SDK archive: {error}") from error
+
+
+def _validate_c_archive(path, record):
+    from native_package import GLIBC_LIMIT, ROOT, numeric
+    if path.is_symlink() or not path.is_file() or path.name != c_archive_name(record):
+        raise ValueError("C archive has a different package identity")
+    target = record["target"]
+    if (record["schema"] != 1 or record["name"] != "terminal-engine-c"
+            or target["os"] != "linux" or target["architecture"] != "x86_64"
+            or not target["minimum_glibc"]
+            or numeric(target["minimum_glibc"]) > numeric(GLIBC_LIMIT)):
+        raise ValueError("C archive has a different native target")
+    root = path.name.removesuffix(".tar.gz")
+    payload, directories, links, seen = {}, set(), {}, set()
+    executable = set()
+    with tarfile.open(path, "r:gz") as archive:
+        for item in archive:
+            name = PurePosixPath(item.name)
+            if (not item.name or name.is_absolute() or ".." in name.parts
+                    or "\\" in item.name or item.name.rstrip("/") != name.as_posix()
+                    or name.parts[0] != root or name.as_posix() in seen
+                    or (not item.isdir() and item.name != name.as_posix())):
+                raise ValueError(f"Invalid or duplicate C archive member: {item.name}")
+            seen.add(name.as_posix())
+            relative = name.relative_to(root).as_posix()
+            if item.isdir():
+                directories.add(relative)
+            elif item.issym():
+                links[relative] = item.linkname
+            elif item.isfile():
+                payload[relative] = archive.extractfile(item).read()
+                if item.mode & 0o111:
+                    executable.add(relative)
+            else:
+                raise ValueError(f"Non-package C archive member: {item.name}")
+    if links != {"lib/libterminal_engine_interop.so": "libterminal_engine_interop.so.1"}:
+        raise ValueError("C archive has different library links")
+    required = {
+        "BUILD.json", "schema.json", "SHA256SUMS", "LICENSE-MIT", "LICENSE-APACHE",
+        "include/terminal-engine-interop.h", "lib/libterminal_engine_interop.so.1",
+        "lib/pkgconfig/terminal-engine.pc", "bin/c-proof", "bin/sdk-proof",
+        *(f"examples/{name}" for name in
+          ("abi-contract.c", "c-proof.c", "scenario.c", "scenario.h", "sdk-proof.c", "python-proof.py")),
+        "notices/license-inventory.json", "notices/REDISTRIBUTION.txt", "notices/NOTICE.txt",
+        "notices/native/NOTICE",
+    }
+    if not required.issubset(payload):
+        raise ValueError(f"C archive is missing files: {sorted(required - payload.keys())}")
+    if json.loads(payload["BUILD.json"]) != record:
+        raise ValueError("C archive build metadata differs from the tested SDK")
+    if hashlib.sha256(payload["lib/libterminal_engine_interop.so.1"]).hexdigest() != target["library_sha256"]:
+        raise ValueError("C archive contains a different native library")
+    if (not {"bin/c-proof", "bin/sdk-proof"}.issubset(executable)
+            or any(not payload[name].startswith(b"\x7fELF\x02\x01") for name in ("bin/c-proof", "bin/sdk-proof"))):
+        raise ValueError("C archive is missing its compiled proof programs")
+    if json.loads(payload["schema.json"])["features"] != record["features"]:
+        raise ValueError("C archive schema has different features")
+    if re.search(rb"^Version: (.+)$", payload["lib/pkgconfig/terminal-engine.pc"], re.M)[1].decode() != record["version"]:
+        raise ValueError("C archive pkg-config version differs")
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        if payload[name] != (ROOT / name).read_bytes():
+            raise ValueError(f"C archive project license differs: {name}")
+    validate_notices(payload, "", "C", record)
+    inventory = json.loads(payload["notices/license-inventory.json"])
+    notice_names = [*inventory["rust"], *(name for group in ("cargo", "native")
+                    for component in inventory[group] for name in component["notices"])]
+    for name in notice_names:
+        relative = PurePosixPath(name)
+        if relative.is_absolute() or ".." in relative.parts or relative.as_posix() != name:
+            raise ValueError(f"Invalid C component notice: {name}")
+        required.add("notices/" + name)
+    required.update("notices/resources/" + item.name for item in (ROOT / "resources/ghostty/licenses").iterdir())
+    if set(payload) != required or any(not data.strip() for name, data in payload.items() if name.startswith("notices/")):
+        raise ValueError("C archive has missing or unexpected payload files")
+    expected_directories = {"."}
+    for name in (*payload, *links):
+        expected_directories.update(parent.as_posix() for parent in PurePosixPath(name).parents)
+    if directories != expected_directories:
+        raise ValueError("C archive has missing or unexpected directories")
+    digests = {name: hashlib.sha256(data).hexdigest() for name, data in payload.items() if name != "SHA256SUMS"}
+    digests["lib/libterminal_engine_interop.so"] = target["library_sha256"]
+    sums = "".join(f"{digest}  {name}\n" for name, digest in sorted(digests.items()))
+    if payload["SHA256SUMS"].decode() != sums:
+        raise ValueError("C archive files do not match SHA256SUMS")
+    return path

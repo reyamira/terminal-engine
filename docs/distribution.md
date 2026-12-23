@@ -198,7 +198,7 @@ For deployment, copy the executable and native library together, or put the libr
 ### Kotlin/JVM
 
 Download `terminal-engine-kotlin-VERSION-x86_64-unknown-linux-gnu.jar` and verify it.
-The local validation package is `terminal-engine.jar`; the export preserves the versioned release name.
+The local producer writes the same bytes as `terminal-engine.jar` and under the versioned release name.
 Set `TE_JAR` to its absolute path and `JNA_JAR` to the absolute path of JNA 5.18.1.
 For an application in `app.kt`, compile and run:
 
@@ -276,22 +276,49 @@ dotnet run --project consumer/consumer.csproj --no-restore
 
 The package includes its native library. It does not need a separate C SDK or native search-path setting.
 
-### Reuse local Swift and Go packages with Gihon
+### Reuse local SDK packages with Gihon
 
 This path is optional and local. The normal producers, CI and releases do not use Gihon.
-Use it to repeat Swift and Go packaging without rebuilding unchanged packages. It runs the normal producers and creates the same archives.
+Use it to repeat packaging without rebuilding unchanged packages. It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages.
+It runs the normal producers with an installed native SDK. It never compiles the engine.
 
-Gihon is a private tool. This repository supports revision `9c648da25eb0decd1df0637a8d018ec29775f0c2`.
+Gihon is a private tool. This repository supports revision `31babbc52c5b96d7414ddd72042854bfef37c8b6`.
 Build that revision yourself with `cargo build --locked --release`, then record the SHA-256 of the program.
-Set `gihon` to its path and `gihon_sha256` to your recorded digest. The command refuses any other program and downloads nothing.
+Set `gihon` to its path and `gihon_sha256` to your recorded digest. The command refuses any other program and does not download it.
 Set `sdk` to an installed native SDK for Linux x86_64 glibc with all features, at the same version as this source.
 Use an SDK that you trust. The command checks its library, schema and notices against its own records, but not its origin.
-Packaging also requires Python 3.11+, Bash, Swift, `gofmt` and `readelf`.
+
+Use a complete SDK, such as an extracted C SDK archive. The Python package requires its `SHA256SUMS`.
+
+Programs come from your `PATH`. All packages need Bash and Python 3.11+. Each package also needs its own tools:
+
+| Package | Tools |
+|---|---|
+| `c` | C compiler, GNU binutils, tar, gzip |
+| `csharp` | .NET 10 SDK |
+| `go` | `gofmt` |
+| `kotlin` | JDK, `kotlinc`, and `JNA_JAR` set to the path of JNA 5.18.1 |
+| `python` | `python3` with `build`, `setuptools`, `wheel` and `packaging` |
+| `swift` | Swift, `readelf` |
+| `typescript` | Node.js with its development headers, npm, C++ compiler, GNU binutils, and `TE_NODE_DEPENDENCIES` |
+
+`TE_NODE_DEPENDENCIES` is a directory with the npm archives of the build dependencies. Create it once, with network access or an npm cache:
+
+```sh
+npm pack --prefer-offline --pack-destination "$TE_NODE_DEPENDENCIES" \
+  typescript@5.7.3 @types/node@22.10.5 undici-types@6.20.0
+```
+
+After this step, packaging does not use the network.
 
 ```sh
 python3 scripts/gihon_packages.py build --sdk "$sdk" \
   --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/packages-1
 ```
+
+Without `--product`, each command handles all seven packages.
+Use `--product NAME` to select one package, and repeat the option for more. The names are `c`, `csharp`, `go`, `kotlin`, `python`, `swift` and `typescript`.
+A selected package needs only its own tools. The new manifest contains only the selected packages.
 
 A successful build prints a `manifest` pin. Save the pin outside the package store, for example in your build record.
 The command never selects a pin for you. To reuse unchanged packages, supply the pin of a trusted build:
@@ -303,21 +330,20 @@ python3 scripts/gihon_packages.py build --sdk "$sdk" --base "$pin" \
 
 Use `plan` with the same options, but without `--output`, to see the reasons without building.
 A package is built again when its sources, producer command, SDK files or tools change.
-Tool identities include the program digest and its version output. A new SDK commit changes `BUILD.json`, so both packages are built again.
+Tool identities include the program digest and its version output. A new SDK commit changes `BUILD.json`, so all packages are built again.
 Each producer sees only the inputs that `PACKAGES` in `scripts/products.py` declares. If a producer needs a new file, add the file there.
 Producers do not receive your other environment settings, such as `SOURCE_DATE_EPOCH`.
 Every build checks the exported packages again, including reused packages.
 The commands also work from an extracted source archive without Git.
 
-If a later step fails, recover the exact packages by their pin. Recovery needs no SDK, Swift or Go tools:
+If a later step fails, recover the exact packages by their pin. Recovery needs no SDK or packaging tools:
 
 ```sh
 python3 scripts/gihon_packages.py recover --manifest "$pin" \
   --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/recovered
 ```
 
-Add `--product swift` or `--product go` to recover one package.
-A failed build prints no manifest pin, even if one package was complete. Run the build again, or use a checkpoint as described below.
+Add `--product` to recover only some packages of the manifest. If the manifest contains fewer than seven packages, select them.
 The store is `target/gihon`. Use `--store` to select another directory. Nothing removes old packages automatically.
 If a stored file is damaged, the command stops and does not replace it.
 To repair a damaged package, delete its file from `objects/` in the store, then build with the same `--base`.
@@ -326,20 +352,19 @@ A pin identifies exact bytes. It does not approve a release or replace the [rele
 
 #### Continue a stopped build
 
-Three optional `build` settings need Gihon revision `31babbc52c5b96d7414ddd72042854bfef37c8b6` or newer.
-That revision is currently a local commit and might not be available from the Gihon remote. All other commands work with the revision above.
+A failed build prints no manifest pin, even if some packages were complete. Use checkpoints to keep the complete packages:
 
-- `--jobs 2` lets the Swift and Go producers run at the same time.
+- `--jobs 4` lets four producers run at the same time.
 - `--checkpoint-log FILE` writes a pin to a new file after each producer finishes.
 - `--resume CHECKPOINT` continues a stopped build and runs only the unfinished producers.
 
 ```sh
-python3 scripts/gihon_packages.py build --sdk "$sdk" --jobs 2 --checkpoint-log target/checkpoints.jsonl \
+python3 scripts/gihon_packages.py build --sdk "$sdk" --jobs 4 --checkpoint-log target/checkpoints.jsonl \
   --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/packages-3
 ```
 
 If the build stops, read the log and choose the `digest` of its last line. The command never reads this log or chooses a checkpoint.
-Use only a log that your own build wrote. Run the same command with `--resume "$checkpoint"`, a new log file and the same store.
+Use only a log that your own build wrote. Run the same command with `--resume "$checkpoint"`, a new log file, the same store and the same `--product` options.
 
 A checkpoint pin is not a manifest pin. Its packages are complete, but this repository's package checks did not run on them.
 `--base` and `recover` refuse a checkpoint pin. You cannot use `--resume` together with `--base`.

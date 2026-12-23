@@ -31,6 +31,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
             exec "$@" "${TE_NATIVE_CARGO_FLAGS[@]}"
             ;;
         --cc)
+            # C and C++ read no Rust files. Keep the shared policy without requiring a Rust toolchain.
+            rustc() { echo /no-rust-toolchain; }
             te_native_cflags "$root"
             # The compiler can be several words, such as zig c++, so its options come last.
             exec "$@" "${TE_NATIVE_C_FLAGS[@]}"

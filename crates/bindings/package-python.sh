@@ -19,6 +19,7 @@ Wheels embed the library, not a checkout-relative symlink.
 Wheel versions include +local, +remote, +device, or +directory, derived from the
 actual generated API. Variants replace each other; Python extras cannot enable
 native features. Use separate --out-dir directories for distinct variants.
+--wheel-dir selects another directory for the wheel (default: OUT_DIR/wheels).
 SOURCE_DATE_EPOCH defaults to the ZIP epoch for stable archive timestamps.
 Distributed wheels support Linux x86_64 glibc only. Other native hosts can build
 source verification wheels. Host tags do not claim manylinux or musllinux compatibility.
@@ -42,6 +43,7 @@ command -v "$python" >/dev/null || { echo 'Missing Python interpreter.' >&2; exi
 generator_options=()
 verification_options=()
 package_options=()
+wheel_dir=''
 while (($#)); do
     if [[ "$1" == --remote-proof || "$1" == --device-proof ]]; then
         (($# >= 2)) || { echo "Missing $1 executable." >&2; exit 2; }
@@ -54,6 +56,9 @@ while (($#)); do
         if [[ "$1" == --library ]]; then package_options+=(--from "$2"); else package_options+=(--profile "$2"); fi
         generator_options+=("$1" "$2")
         shift 2
+    elif [[ "$1" == --wheel-dir ]]; then
+        wheel_dir="${2:?missing wheel directory}"
+        shift 2
     else
         generator_options+=("$1")
         shift
@@ -63,17 +68,17 @@ output="$("$binding_root/generate-bindings.sh" python ${generator_options[@]+"${
 package="$output/python-package"
 "$python" "$binding_root/python/prepare-package.py" "$output/python" "$package" \
     ${package_options[@]+"${package_options[@]}"} >&2
-"$python" -m build --wheel --no-isolation --outdir "$output/wheels" "$package" >&2
+wheels="${wheel_dir:-$output/wheels}"
+"$python" -m build --wheel --no-isolation --outdir "$wheels" "$package" >&2
 wheel="$("$python" -c '
 import json, pathlib, sys
-output = pathlib.Path(sys.argv[1])
-info = json.loads((output / "python-package/terminal_engine_bindings/_build.json").read_text())
-version = info["version"]
-wheels = list((output / "wheels").glob(f"terminal_engine_bindings-{version}-py3-none-*.whl"))
-if len(wheels) != 1:
-    raise SystemExit("Expected one wheel for this version and feature set; use a clean --out-dir")
-print(wheels[0])
-' "$output")"
+package, wheels = map(pathlib.Path, sys.argv[1:])
+version = json.loads((package / "terminal_engine_bindings/_build.json").read_text())["version"]
+found = list(wheels.glob(f"terminal_engine_bindings-{version}-py3-none-*.whl"))
+if len(found) != 1:
+    raise SystemExit("Expected one wheel for this version and feature set; use a clean output directory")
+print(found[0])
+' "$package" "$wheels")"
 "$python" "$binding_root/python/verify-wheel.py" "$wheel" ${verification_options[@]+"${verification_options[@]}"} >&2
 "$python" "$binding_root/../../scripts/native_package.py" checksum "$wheel"
-printf '%s\n' "$output/wheels"
+printf '%s\n' "$wheels"
