@@ -35,19 +35,35 @@ VIRTUAL_ROOTS = ("/terminal-engine", "/target", "/cargo", "/rustc", "/rust-toolc
 SYSTEM_ROOTS = ("/usr/include", "/usr/lib", "/lib", "/System/Library", "/Library/Developer/CommandLineTools/SDKs")
 DEBUG_STRING_SECTIONS = frozenset((b".debug_str", b".debug_line_str", b".zdebug_str", b".zdebug_line_str",
                                    b".gnu_debuglink", b".gnu_debugaltlink"))
-LOCAL_ROOT = re.compile(
-    rb"(?<![A-Za-z0-9_./\\:-])(?:"
-    rb"/(?:home|Users|builds|workspace|work|__w|private/tmp|var/tmp|var/folders)/(?=[^\x00\s\"'/\\])"
-    rb"|/tmp/(?:rustc|cargo|build|te-|terminal|runner|tmp)[A-Za-z0-9_.-]*"
-    rb"|/opt/(?:hostedtoolcache|runner|actions-runner)(?=[/\\\x00\s\"']|$)"
-    rb"|/root/(?=[^\x00\s\"'/\\])"
-    rb"|[A-Za-z]:[\\/](?:Users|agent|a|hostedtoolcache|workspace|build|work|tmp|temp)[\\/])",
-    re.IGNORECASE,
+# A boundary lookbehind after a literal lets the regex engine skip to that literal
+# instead of evaluating the boundary at every byte. Drive rules start at the colon.
+_NOT_IN_PATH = rb"[A-Za-z0-9_./\\:-]"
+_ROOTED = rb"/(?<!" + _NOT_IN_PATH + rb"/)"
+_DRIVE = rb":(?<=[A-Za-z]:)(?<!" + _NOT_IN_PATH + rb"[A-Za-z]:)[\\/]"
+LOCAL_ROOTS = (
+    re.compile(
+        _ROOTED + rb"(?:"
+        rb"(?:home|Users|builds|workspace|work|__w|private/tmp|var/tmp|var/folders)/(?=[^\x00\s\"'/\\])"
+        rb"|tmp/(?:rustc|cargo|build|te-|terminal|runner|tmp)[A-Za-z0-9_.-]*"
+        rb"|opt/(?:hostedtoolcache|runner|actions-runner)(?=[/\\\x00\s\"']|$)"
+        rb"|root/(?=[^\x00\s\"'/\\]))",
+        re.IGNORECASE,
+    ),
+    re.compile(_DRIVE + rb"(?:Users|agent|a|hostedtoolcache|workspace|build|work|tmp|temp)[\\/]", re.IGNORECASE),
 )
-ABSOLUTE_SOURCE = re.compile(
-    rb"(?<![A-Za-z0-9_./\\:-])(?:[A-Za-z]:[\\/]|/)[A-Za-z0-9_.$@+~%()/\\-]{1,1024}"
-    rb"\.(?:rs|c|cc|cpp|cxx|h|hh|hpp|zig|go|swift|py|java|kt|cs|ts|tsx|js|mjs|s|S|pdb)"
-    rb"(?=$|[\x00\s\"':,;<>()}\]])"
+_SOURCE_FILE = (rb"[A-Za-z0-9_.$@+~%()/\\-]{1,1024}"
+                rb"\.(?:rs|c|cc|cpp|cxx|h|hh|hpp|zig|go|swift|py|java|kt|cs|ts|tsx|js|mjs|s|S|pdb)"
+                rb"(?=$|[\x00\s\"':,;<>()}\]])")
+ROOTED_SOURCE = re.compile(_ROOTED + _SOURCE_FILE)
+DRIVE_SOURCE = re.compile(_DRIVE + _SOURCE_FILE)
+UNC_PATH = re.compile(rb"\\\\(?<![A-Za-z0-9_\\]\\\\)[A-Za-z0-9][A-Za-z0-9_.-]*\\[A-Za-z0-9_$.-]+\\")
+FILE_URI = re.compile(rb"file://(?:localhost)?(/[^\x00\s\"']+)")
+# Byte classes that locate UTF-16 text by substring search: NUL, printable ASCII, other.
+_TEXT_SHAPE = bytes(0 if byte == 0 else 1 if 0x20 <= byte <= 0x7e else 2 for byte in range(256))
+# UTF-16 markers that a path or assignment needs, the shape and rule for a text run, and its text offset.
+UTF16_ENCODINGS = (
+    ((b"/\0", b":\0\\\0", b"=\0"), b"\1\0" * 4, re.compile(rb"(?:[\x20-\x7e]\x00){4,}"), 0),
+    ((b"\0/", b"\0:\0\\", b"\0="), b"\0\1" * 4, re.compile(rb"(?:\x00[\x20-\x7e]){4,}"), 1),
 )
 BINARY_MAGICS = (b"\x7fELF", b"\0asm", b"MZ", b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
                  b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
@@ -97,8 +113,8 @@ def _prefix_pattern(prefix):
     value = os.fsencode(os.path.normpath(os.fspath(prefix)))
     if not os.path.isabs(os.fsdecode(value)) or value == b"/":
         raise ValueError("Forbidden privacy prefixes must be absolute directories, not filesystem roots")
-    return re.compile(rb"(?<![A-Za-z0-9_./\\-])" + re.escape(value)
-                      + rb"(?=$|[/\\\x00\s\"'`:=,;<>(){}\[\]])")
+    value = re.escape(value)
+    return re.compile(value + rb"(?<![A-Za-z0-9_./\\-]" + value + rb")(?=$|[/\\\x00\s\"'`:=,;<>(){}\[\]])")
 
 
 def _permitted_location(data, start, permitted_paths):
@@ -116,18 +132,34 @@ def _path_categories(data, prefixes, *, infer_paths=True, permitted_paths=()):
         categories.add("local-build-prefix")
     if not infer_paths:
         return categories
-    if any(not _permitted_location(data, match.start(), permitted_paths) for match in LOCAL_ROOT.finditer(data)):
+    if any(not _permitted_location(data, match.start(), permitted_paths)
+           for pattern in LOCAL_ROOTS for match in pattern.finditer(data)):
         categories.add("local-or-hosted-path")
-    if re.search(rb"(?<![A-Za-z0-9_\\])\\\\[A-Za-z0-9][A-Za-z0-9_.-]*\\[A-Za-z0-9_$.-]+\\", data):
+    if UNC_PATH.search(data):
         categories.add("local-or-hosted-path")
-    for uri in re.finditer(rb"file://(?:localhost)?(/[^\x00\s\"']+)", data):
+    for uri in FILE_URI.finditer(data):
         categories.update(_path_categories(uri.group(1), prefixes))
-    for match in ABSOLUTE_SOURCE.finditer(data):
-        path = match.group().decode("ascii").replace("\\", "/")
-        if not _under(path, VIRTUAL_ROOTS + SYSTEM_ROOTS):
-            categories.add("absolute-source-path")
-            break
+    # Public roots have no drive letter, so every drive source is private.
+    if DRIVE_SOURCE.search(data) or any(
+            not _under(match.group().decode("ascii").replace("\\", "/"), VIRTUAL_ROOTS + SYSTEM_ROOTS)
+            for match in ROOTED_SOURCE.finditer(data)):
+        categories.add("absolute-source-path")
     return categories
+
+
+def _utf16_text(data):
+    """Yield ASCII text from both UTF-16 byte orders without decoding entire binaries."""
+    shape = None
+    for markers, unit, run, start in UTF16_ENCODINGS:
+        if not any(marker in data for marker in markers):
+            continue
+        if shape is None:
+            shape = data.translate(_TEXT_SHAPE)
+        offset = shape.find(unit)
+        while offset >= 0:
+            match = run.match(data, offset)
+            yield match.group()[start::2]
+            offset = shape.find(unit, match.end())
 
 
 def _slice(data, offset, size):
@@ -303,18 +335,11 @@ class Scanner:
             self.finding(label, category, detail)
         for category in _path_categories(data, self.prefixes, infer_paths=infer_paths, permitted_paths=permitted_paths):
             self.finding(label, category, "Artifact contains a private build or source location")
-        # Inspect both UTF-16 byte orders without decoding/copying entire binaries.
-        encodings = ((b"/\0", b":\0\\\0", b"=\0", rb"(?:[\x20-\x7e]\x00){4,}", 0),
-                     (b"\0/", b"\0:\0\\", b"\0=", rb"(?:\x00[\x20-\x7e]){4,}", 1))
-        for slash, drive, assignment, pattern, start in encodings:
-            if slash not in data and drive not in data and assignment not in data:
-                continue
-            for match in re.finditer(pattern, data):
-                text = match.group()[start::2]
-                for category, detail in scan_content(text, environment=self.environment):
-                    self.finding(label, category, detail)
-                for category in _path_categories(text, self.prefixes, infer_paths=infer_paths, permitted_paths=permitted_paths):
-                    self.finding(label, category, "Artifact contains a private UTF-16 source location")
+        for text in _utf16_text(data):
+            for category, detail in scan_content(text, environment=self.environment):
+                self.finding(label, category, detail)
+            for category in _path_categories(text, self.prefixes, infer_paths=infer_paths, permitted_paths=permitted_paths):
+                self.finding(label, category, "Artifact contains a private UTF-16 source location")
 
     def name(self, name, label):
         for category, detail in scan_name(name):

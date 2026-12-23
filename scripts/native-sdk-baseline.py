@@ -247,33 +247,37 @@ def save(sdk, checks, output, languages):
     for path in (output, sidecar(output)):
         if os.path.lexists(path):
             raise SystemExit(f"Refusing to replace a saved baseline: {path}")
-    verified_library_sha256 = inspect(
-        sdk, checks, verified_library_sha256=os.environ.get("TE_SDK_VERIFIED_LIBRARY_SHA256", ""))
-    pkgconfig = (sdk / "lib/pkgconfig/terminal-engine.pc").read_text()
-    version = re.search(r"^Version:\s*(\S+)\s*$", pkgconfig, re.MULTILINE)[1]
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".sdk-baseline.", dir=output.parent) as temporary:
         stage = Path(temporary)
         tree = stage / NAME
+        # Inspect the staged copies: exactly the bytes that the archive receives.
         shutil.copytree(sdk, tree / "sdk", symlinks=True)
+        verified_library_sha256 = inspect(
+            tree / "sdk", checks, verified_library_sha256=os.environ.get("TE_SDK_VERIFIED_LIBRARY_SHA256", ""))
+        pkgconfig = (tree / "sdk/lib/pkgconfig/terminal-engine.pc").read_text()
+        version = re.search(r"^Version:\s*(\S+)\s*$", pkgconfig, re.MULTILINE)[1]
         for language in languages:
             client = checks / language / "client"
             require_client(client)
-            inspect(client, checks, verified_library_sha256=verified_library_sha256, private_language=language)
-            # Replay replaces this library; do not copy it into every staged client.
             library = client / SLOT
-            if not library.is_file() and not library.is_symlink():
+            # Replay installs a regular file here. The slot is neither saved nor inspected,
+            # so a link or a special file must not take its place.
+            if library.is_symlink() or not library.is_file():
                 raise SystemExit(f"Missing SDK client library: {library}")
+            staged = tree / "clients" / language
+            # Replay replaces this library before each run. Do not save or scan it.
             shutil.copytree(
-                client, tree / "clients" / language, symlinks=True,
+                client, staged, symlinks=True,
                 ignore=lambda directory, _names: (
                     (SLOT.name,) if Path(directory) == library.parent else ()
                 ),
             )
-        wheel = tested_wheel(sdk, checks / "python/wheels")
+            inspect(staged, checks, verified_library_sha256=verified_library_sha256, private_language=language)
+        wheel = tested_wheel(tree / "sdk", checks / "python/wheels")
         from native_distributions import LANGUAGES as DISTRIBUTIONS, tested_package
         from native_package import write_checksum
-        record = json.loads((sdk / "BUILD.json").read_text())
+        record = json.loads((tree / "sdk/BUILD.json").read_text())
         for language in DISTRIBUTIONS:
             package = tested_package(checks / language / "packages", language, record)
             packages = tree / "packages" / language
@@ -289,7 +293,7 @@ def save(sdk, checks, output, languages):
         (tree / "baseline.json").write_text(json.dumps({
             "format": FORMAT, "host": host(), "glibc": glibc(),
             "version": version, "languages": sorted(languages),
-            "source": json.loads((sdk / "BUILD.json").read_text())["source"],
+            "source": record["source"],
             "runtime_requirements": {
                 "swift": swift_runtime_requirements(tree / "clients/swift"),
             },

@@ -267,7 +267,8 @@ def private_artifacts(paths):
     return require_private(paths, forbidden_prefixes=prefixes)
 
 
-def check(baseline, *, expected=None):
+def check(baseline, *, expected=None, jobs=None):
+    """Run or resume checks. A jobs limit reaches the stages, not the input identity."""
     version, manifests = packages()
     tools = tool_identity()
     identity, commit = fingerprint(baseline, tools)
@@ -292,11 +293,12 @@ def check(baseline, *, expected=None):
         "features": ("bash", "scripts/check-release.sh", baseline, "--features-only"),
         "registry": ("bash", "scripts/prepare-registry.sh", "--dry-run", str(output)),
     }
+    env = None if jobs is None else dict(os.environ, CARGO_BUILD_JOBS=str(jobs))
     for stage in STAGES:
         if stage in receipt["completed"]:
             print(f"Reusing successful stage: {stage}")
         else:
-            run(*commands[stage], build=stage in ("api", "features", "registry"))
+            run(*commands[stage], env=env, build=stage in ("api", "features", "registry"))
             if fingerprint(baseline, tools)[0] != identity:
                 raise ReleaseError("Release inputs changed during check; no successful stage was recorded")
             if stage == "registry":

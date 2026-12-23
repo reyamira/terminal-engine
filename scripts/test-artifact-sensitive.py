@@ -61,6 +61,15 @@ class SensitiveArtifacts(unittest.TestCase):
         ):
             self.assertEqual(scan_content(data.encode()), [])
 
+    def test_every_named_credential_survives_candidate_filtering(self):
+        names = ("password", "passwd", "api_key", "client_secret", "access_token", "refresh_token", "auth_token",
+                 "github_token", "gh_token", "npm_token", "aws_secret_access_key", "aws_session_token", "_authToken")
+        for name in names:
+            for spelling in (name, name.upper(), name.title(), name[0] + name[1:].replace("_", "-")):
+                for text in (f"{spelling}={VALUE}", f'"{spelling}" : "{VALUE}"'):
+                    with self.subTest(text=text):
+                        self.assertEqual(scan_content(text.encode()), [("secret", "credential-assignment")])
+
     def test_provider_formats_exclude_partial_and_documented_example_tokens(self):
         body = "aB7q9" * 7 + "a"
         token = "ghp_" + body[:36]

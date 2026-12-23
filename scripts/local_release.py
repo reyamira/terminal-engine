@@ -6,14 +6,17 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
+import time
 
 import release as driver
 
 STAGES = ("check", "native", "browser")
 DIRECTORIES = {"native": ("native", "private"), "browser": ("browser",)}
+VALIDATED = set()  # Exact stage bytes proven by this process. Never persist this.
 
 
 def source(commit=None):
@@ -99,6 +102,11 @@ def check_receipt(record, version, baseline, commit):
 
 
 def stage_artifacts(root, stage, receipt):
+    """Hash all stage files, and validate the contents of each exact byte set once per process."""
+    artifacts = {name: inventory(root / name) for name in DIRECTORIES[stage]}
+    proof = json.dumps([stage, identity(receipt), artifacts], sort_keys=True)
+    if proof in VALIDATED:
+        return artifacts
     if stage == "native":
         if driver.load(root / "private/baseline-inputs.json") != receipt["native_inputs"]:
             raise driver.ReleaseError("Native output does not use the accepted baseline inputs")
@@ -111,7 +119,10 @@ def stage_artifacts(root, stage, receipt):
     else:
         from local_browser import validate_output
         validate_output(root / "browser", receipt["commit"], receipt["version"])
-    return {name: inventory(root / name) for name in DIRECTORIES[stage]}
+    if {name: inventory(root / name) for name in DIRECTORIES[stage]} != artifacts:
+        raise driver.ReleaseError(f"The {stage} release artifacts changed during validation")
+    VALIDATED.add(proof)
+    return artifacts
 
 
 def read_receipt(directory, commit=None, complete=False):
@@ -249,15 +260,57 @@ def promote(directory, stage, receipt):
     sync_directory(temporary.parent)
 
 
-def recover(directory, receipt):
+def remove_container(temporary):
+    """Remove only this output's native container, if it outlived its Docker client."""
+    output = str(temporary / "native")
+    candidates = subprocess.run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"volume={output}"],
+                                stdout=subprocess.PIPE, text=True).stdout.split()
+    if not candidates:
+        return
+    # Another container can mount the same path. Require the launcher's image and exact mount.
+    details = subprocess.run(["docker", "inspect", "--type", "container", *candidates],
+                             stdout=subprocess.PIPE, text=True).stdout
+    owned = [item["Id"] for item in json.loads(details or "[]")
+             if item["Config"]["Image"].startswith("terminal-engine-local-native:")
+             and any(mount["Source"] == output and mount["Destination"] == "/release/native"
+                     for mount in item["Mounts"])]
+    if owned:
+        subprocess.run(["docker", "rm", "--force", *owned], stdout=subprocess.DEVNULL)
+
+
+def discard_incomplete(directory, receipt):
+    """Remove output without a producer checkpoint and return the stages to build."""
     partial = directory / ".partial"
+    if partial.is_symlink() or (partial.exists() and not partial.is_dir()):
+        raise driver.ReleaseError("Unsafe partial release directory")
     if partial.exists():
-        if partial.is_symlink() or not partial.is_dir():
-            raise driver.ReleaseError("Unsafe partial release directory")
         for path in partial.iterdir():
             if path.name not in DIRECTORIES or path.is_symlink() or not path.is_dir():
                 raise driver.ReleaseError("Unexpected partial release state")
+    stages = []
     for stage, names in DIRECTORIES.items():
+        temporary = partial / stage
+        if stage in receipt["completed"] or any(
+                (temporary / marker).exists() or (temporary / marker).is_symlink()
+                for marker in ("stage.json", "producer.json")):
+            continue
+        if any((directory / name).exists() for name in names):
+            raise driver.ReleaseError(f"Unrecorded {stage} output has no recovery transaction")
+        if temporary.exists():
+            if stage == "native":
+                # Docker can finish creating a container after its client was stopped.
+                remove_container(temporary)
+            shutil.rmtree(temporary)
+        stages.append(stage)
+    return stages
+
+
+def recover(directory, receipt, building):
+    """Finish interrupted transactions, except for stages that this run builds."""
+    partial = directory / ".partial"
+    for stage, names in DIRECTORIES.items():
+        if stage in building:
+            continue
         temporary = partial / stage
         if stage in receipt["completed"]:
             if temporary.exists():
@@ -276,18 +329,102 @@ def recover(directory, receipt):
                 shutil.rmtree(temporary)
         elif (temporary / "stage.json").exists() or (temporary / "stage.json").is_symlink():
             promote(directory, stage, receipt)
-        elif (temporary / "producer.json").exists() or (temporary / "producer.json").is_symlink():
-            finish_producer(directory, stage, receipt)
         else:
-            if any((directory / name).exists() for name in names):
-                raise driver.ReleaseError(f"Unrecorded {stage} output has no recovery transaction")
-            if temporary.exists():
-                shutil.rmtree(temporary)
+            finish_producer(directory, stage, receipt)
+
+
+def verify(directory, receipt, jobs):
+    """Run or reuse the registry checks and record them before any artifact stage."""
+    completed = "check" in receipt["completed"]
+    driver.check(receipt["baseline"], jobs=jobs,
+                 expected=receipt["check"]["fingerprint"] if completed else None)
+    checked = driver.load(driver.STATE / "verified.json")
+    check_receipt(checked, receipt["version"], receipt["baseline"], receipt["commit"])
+    if completed:
+        if receipt["check"] != checked:
+            raise driver.ReleaseError("Local release verification inputs changed; use a new output directory")
+        return
+    receipt["check"] = checked
+    receipt["completed"].append("check")
+    atomic_json(directory / "receipt.json", receipt)
+
+
+@contextlib.contextmanager
+def interruptible():
+    """Make termination signals unwind, so producers in other sessions stop too."""
+    handled = [number for number in (signal.SIGTERM, signal.SIGHUP)
+               if signal.getsignal(number) == signal.SIG_DFL]
+
+    def stop(number, _frame):
+        for item in handled:
+            signal.signal(item, signal.SIG_IGN)
+        raise SystemExit(128 + number)
+
+    for number in handled:
+        signal.signal(number, stop)
+    try:
+        yield
+    finally:
+        for number in handled:
+            signal.signal(number, signal.SIG_DFL)
+
+
+def stop_producers(running):
+    """Stop whole process groups. A launcher can exit before its children do."""
+    active = [item for item in running if item[1].poll() is None]
+    for _stage, process, _alive, _temporary in active:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + 10
+    for stage, process, alive, temporary in active:
+        # The pipe closes only when the last process that inherited it exits.
+        if not select.select([alive], [], [], max(0, deadline - time.monotonic()))[0]:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        if stage == "native":
+            remove_container(temporary)
+
+
+@contextlib.contextmanager
+def producers(directory, receipt, env):
+    """Yield a start function and its futures. Stop unfinished producers on exit."""
+    running, futures = [], {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(DIRECTORIES))
+
+    def start(stage):
+        source(receipt["commit"])
+        temporary = directory / ".partial" / stage
+        temporary.mkdir(parents=True)
+        command = ["bash", f"scripts/local-{stage}.sh", str(temporary)]
+        print("+ " + " ".join(command), flush=True)
+        alive, inherited = os.pipe()
+        try:
+            process = subprocess.Popen(command, cwd=driver.ROOT, env=env, start_new_session=True,
+                                       pass_fds=(inherited,))
+        finally:
+            os.close(inherited)
+        running.append((stage, process, alive, temporary))
+        futures[pool.submit(wait_producer, process, temporary, stage, receipt)] = stage
+
+    try:
+        yield start, futures
+    finally:
+        try:
+            stop_producers(running)
+        finally:
+            # A producer that already succeeded still records its checkpoint for resume.
+            pool.shutdown(wait=True)
+            for _stage, _process, alive, _temporary in running:
+                os.close(alive)
 
 
 def local(baseline, output=None, commit=None):
     head = source(commit)
     driver.native_python_prerequisites()
+    jobs = os.environ.get("TE_LOCAL_JOBS", str(min(8, max(1, (os.cpu_count() or 1) // 2))))
+    if not jobs.isdecimal() or not 1 <= int(jobs) <= 256:
+        raise driver.ReleaseError("TE_LOCAL_JOBS must be an integer from 1 through 256")
     version, _ = driver.packages()
     directory = Path(output or driver.ROOT / "target/local-release" / head).absolute()
     if directory.is_symlink() or directory.resolve() != directory:
@@ -310,36 +447,19 @@ def local(baseline, output=None, commit=None):
                    "baseline": baseline, "native_inputs": native_inputs(), "completed": [], "artifacts": {}}
         atomic_json(directory / "receipt.json", receipt)
     source(head)
-    expected = receipt["check"]["fingerprint"] if "check" in receipt["completed"] else None
-    driver.check(baseline, expected=expected)
-    checked = driver.load(driver.STATE / "verified.json")
-    check_receipt(checked, version, baseline, head)
-    if "check" in receipt["completed"] and receipt["check"] != checked:
-        raise driver.ReleaseError("Local release verification inputs changed; use a new output directory")
-    receipt["check"] = checked
-    if "check" not in receipt["completed"]:
-        receipt["completed"].append("check")
-        atomic_json(directory / "receipt.json", receipt)
-    recover(directory, receipt)
-    stages = [stage for stage in DIRECTORIES if stage not in receipt["completed"]]
-    jobs = os.environ.get("TE_LOCAL_JOBS", str(min(8, max(1, (os.cpu_count() or 1) // 2))))
-    if not jobs.isdecimal() or not 1 <= int(jobs) <= 256:
-        raise driver.ReleaseError("TE_LOCAL_JOBS must be an integer from 1 through 256")
     env = dict(os.environ, TE_LOCAL_JOBS=jobs, CARGO_BUILD_JOBS=jobs)
-    processes = {}
+    building = discard_incomplete(directory, receipt)
     failures = []
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-    try:
-        futures = {}
-        for stage in stages:
-            source(head)
-            temporary = directory / ".partial" / stage
-            temporary.mkdir(parents=True)
-            command = ["bash", f"scripts/local-{stage}.sh", str(temporary)]
-            print("+ " + " ".join(command), flush=True)
-            process = subprocess.Popen(command, cwd=driver.ROOT, env=env, start_new_session=True)
-            processes[stage] = process
-            futures[pool.submit(wait_producer, process, temporary, stage, receipt)] = stage
+    # The native producer uses its own source snapshot and container, so it overlaps all host work.
+    # The browser producer shares the checkout and host toolchains, so it follows the checks.
+    # This keeps at most two job budgets active. No artifact stage is recorded before the checks.
+    with interruptible(), producers(directory, receipt, env) as (start, futures):
+        if "native" in building:
+            start("native")
+        verify(directory, receipt, jobs)
+        if "browser" in building:
+            start("browser")
+        recover(directory, receipt, building)
         for future in concurrent.futures.as_completed(futures):
             stage = futures[future]
             try:
@@ -349,18 +469,6 @@ def local(baseline, output=None, commit=None):
                 finish_producer(directory, stage, receipt)
             except (driver.ReleaseError, OSError, ValueError, KeyError) as error:
                 failures.append(str(error))
-    finally:
-        for process in processes.values():
-            if process.poll() is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-        pool.shutdown(wait=True)
     if failures:
         raise driver.ReleaseError("; ".join(failures))
     validate_receipt(directory, head)

@@ -37,6 +37,10 @@ te_native_rustflags() {
     TE_NATIVE_CFLAGS=$(IFS=$separator; printf '%s' "${TE_NATIVE_C_FLAGS[*]}")
     te_native_export_cflags "$target"
     TE_NATIVE_CARGO_FLAGS=()
+    if [[ -n ${TE_NATIVE_BUILD_EPOCH+set} ]]; then
+        [[ $TE_NATIVE_BUILD_EPOCH =~ ^[0-9]+$ ]] || { echo 'TE_NATIVE_BUILD_EPOCH must be a nonnegative integer.' >&2; return 2; }
+        TE_NATIVE_CARGO_FLAGS+=(--config "env.SOURCE_DATE_EPOCH.value=\"$TE_NATIVE_BUILD_EPOCH\"" --config env.SOURCE_DATE_EPOCH.force=true)
+    fi
     # A target environment setting takes precedence over build.rustflags too.
     if [[ -n $target ]]; then
         target_variable=CARGO_TARGET_$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS
@@ -72,7 +76,7 @@ te_native_rustflags() {
         done
         # Used by the calling build scripts; shell arrays cannot be exported.
         # shellcheck disable=SC2034
-        TE_NATIVE_CARGO_FLAGS=(--config "${config}]")
+        TE_NATIVE_CARGO_FLAGS+=(--config "${config}]")
     fi
 }
 

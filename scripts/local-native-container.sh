@@ -2,6 +2,17 @@
 # Provision once, warm download caches, then run the native gate without a network.
 set -euo pipefail
 
+# Download preparation follows dependency inputs, not unrelated source commits.
+native_download_inputs() {
+    {
+        git ls-files -z -- Cargo.lock Cargo.toml '**/Cargo.lock' '**/Cargo.toml' \
+            '.cargo/config*' '**/.cargo/config*' \
+            crates/native/libghostty-vt-sys/native/inputs.rs \
+            'crates/bindings/typescript/package*.json' | xargs -0 sha256sum
+        sha256sum "$1" | cut -d ' ' -f1
+    } | sha256sum | cut -d ' ' -f1
+}
+
 usage() {
     printf '%s\n' \
         'Usage: bash scripts/local-native-container.sh --prepare' \
@@ -45,7 +56,8 @@ if [[ ${1:-} == --warm ]]; then
     done
     cp crates/bindings/typescript/package.json "$temporary/typescript/"
     npm install --prefix "$temporary/typescript" --ignore-scripts --no-audit --no-fund --prefer-offline
-    git rev-parse HEAD > /cache/prepared-source
+    native_download_inputs /runner.sh > /cache/prepared-inputs.part
+    mv -- /cache/prepared-inputs.part /cache/prepared-inputs
     exit 0
 fi
 
@@ -76,13 +88,15 @@ command -v docker >/dev/null || { echo 'Install Docker before preparing native r
 root=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 dockerfile=$root/scripts/local-native.Dockerfile
 # Content identity keeps old caches reusable and separates every tool-image revision.
-version=$(cat "$dockerfile" "$root/scripts/local-native-container.sh" | sha256sum)
+version=$(cat "$dockerfile" "$root/scripts/local-native-container.sh" "$root/scripts/local_native_source.py" | sha256sum)
 version=${version%% *}
 image=terminal-engine-local-native:$version
 cache_root=${TE_LOCAL_NATIVE_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/terminal-engine/local-native}
+[[ ! -L $cache_root/$version ]] || { echo 'Native tool cache must not be a symlink.' >&2; exit 2; }
 mkdir -p -- "$cache_root/$version"
 cache=$(realpath -- "$cache_root/$version")
-exec 9>"$cache/.lock"
+[[ ! -L $cache/.lock && ( ! -e $cache/.lock || -f $cache/.lock ) ]] || { echo 'Native cache lock must be a regular file.' >&2; exit 2; }
+exec 9>>"$cache/.lock"
 flock 9
 cpus=${TE_LOCAL_NATIVE_CPUS:-${TE_LOCAL_JOBS:-2}}
 memory=${TE_LOCAL_NATIVE_MEMORY:-16g}
@@ -105,6 +119,13 @@ git -C "$snapshot/work" -c protocol.file.allow=always fetch --quiet --no-tags --
 git -C "$snapshot/work" checkout --quiet --detach FETCH_HEAD
 rm -- "$snapshot/work/.git/FETCH_HEAD"
 
+# Keep unchanged bytes and modes in place so Cargo does not rebuild a fresh
+# checkout on every run. The cache lock covers synchronization and all builds.
+# Only this owned source directory is synchronized; private inputs never enter it.
+[[ ! -L $cache/work ]] || { echo 'Native source cache must not be a symlink.' >&2; exit 2; }
+python3 -B "$root/scripts/local_native_source.py" "$snapshot/work" "$cache/work"
+prepared_inputs=$(cd "$snapshot/work" && native_download_inputs "$root/scripts/local-native-container.sh")
+
 # Seed source-only inputs when available. Never import host-linked build products or credentials.
 mkdir -p "$cache/sources" "$cache/zig/p"
 pins=$snapshot/work/crates/native/libghostty-vt-sys/native/inputs.rs
@@ -124,11 +145,11 @@ runner=(docker run --rm --init --platform linux/amd64 --read-only --cap-drop ALL
     --security-opt no-new-privileges --user "$(id -u):$(id -g)" --pids-limit 1024
     --cpus "$cpus" --memory "$memory" --memory-swap "$memory"
     --tmpfs /tmp:rw,exec,nosuid,nodev,size=4g,mode=1777
-    --mount "type=bind,src=$snapshot/work,dst=/work"
+    --mount "type=bind,src=$cache/work,dst=/work"
     --mount "type=bind,src=$cache,dst=/cache"
     --mount "type=bind,src=$root/scripts/local-native-container.sh,dst=/runner.sh,readonly"
     --env "CARGO_BUILD_JOBS=$cpus" --env "TE_LOCAL_JOBS=$cpus" --workdir /work)
-if [[ ! -f $cache/prepared-source || $(<"$cache/prepared-source") != "$head" ]]; then
+if [[ ! -f $cache/prepared-inputs || $(<"$cache/prepared-inputs") != "$prepared_inputs" ]]; then
     # This networked phase sees no private baselines, output directories or host credentials.
     "${runner[@]}" --network bridge "$image" bash /runner.sh --warm
 fi

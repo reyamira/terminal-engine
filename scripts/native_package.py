@@ -97,6 +97,7 @@ PUBLIC_BUILD_SETTINGS = {
     "LIBGHOSTTY_VT_SYS_CPU": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*"),
     "TERMINAL_ENGINE_GLIBC": re.compile(r"[0-9]+\.[0-9]+"),
     "TE_SDK_COMPAT_BUILD": re.compile(r"[01]"),
+    "TE_NATIVE_BUILD_EPOCH": re.compile(r"[0-9]+"),
 }
 
 

@@ -468,12 +468,20 @@ bash scripts/local-native-container.sh --prepare
 
 The native gate uses an isolated container and a 16 GiB memory limit by default.
 During a local release, `TE_LOCAL_JOBS` defaults to half the detected CPUs, with a minimum of one and maximum of eight.
-Set `TE_LOCAL_JOBS` to control both build stages.
+Set `TE_LOCAL_JOBS` to control the Rust release checks and both build stages.
+The native build runs at the same time as the Rust checks. The browser build starts after those checks pass.
+Thus, at most two of these job limits are active together.
 Set `TE_LOCAL_NATIVE_CPUS` and `TE_LOCAL_NATIVE_MEMORY` to change the native limits separately.
 Standalone provisioning uses two CPUs when neither CPU setting exists.
 The browser build provisions Rust 1.96.0, Node.js 24.12.0, wasm-bindgen 0.2.130 and cargo-zigbuild 0.25.0 when needed.
 It does not change the default Rust toolchain.
 Native and browser builds keep separate persistent compilation caches.
+The native cache also keeps an isolated mirror of the candidate source. Each run compares file contents and modes, then replaces only changed files.
+Unchanged files keep their modification times, so Cargo can reuse earlier results. Commit times never set file times in the mirror.
+Native compilation uses the fixed `SOURCE_DATE_EPOCH` value `315532800`. A new commit time alone does not cause recompilation.
+Archive timestamps still use the candidate commit time, and `BUILD.json` still records the exact commit.
+The native launcher repeats its download step only when dependency inputs, pinned source inputs or the launcher change.
+A changed launcher or tool image starts a new native cache, so the next native build is a full build.
 Browser host binaries target glibc 2.28. Native SDK binaries retain the Ubuntu 24.04 gate and their recorded glibc requirements.
 
 Keep the accepted first and latest private baselines outside the checkout.
@@ -499,6 +507,9 @@ It keeps the exact tested native and browser packages. It does not publish, uplo
 Unlike hosted `mode=release`, it does not validate macOS, Linux ARM64, Alpine or physical GPU hardware.
 
 Rerun the same command after an interruption.
+An interruption or a failed Rust check stops the unfinished builds, including the native container.
+If the interruption occurs while Docker creates the container, a container that never started can remain. The next run with the same output removes it.
+A build that finished before the interruption keeps its checkpoint. The driver does not record it as complete until the Rust checks pass.
 The driver validates completed stages and their files before reuse, then runs only incomplete producers.
 After a producer succeeds, the driver records its exact output digests before host validation.
 If host validation fails, the same command retries validation without rebuilding that producer.

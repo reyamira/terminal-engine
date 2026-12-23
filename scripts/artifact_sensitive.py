@@ -27,27 +27,58 @@ _PLACEHOLDERS = frozenset({
 })
 _TOKEN_BYTE = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
+# Rules start with a literal where possible: the regex engine then skips to it
+# instead of evaluating a boundary at every byte. A boundary lookbehind therefore
+# follows its literal and repeats it.
+_CREDENTIAL_NAMES = (
+    b"password", b"passwd", b"api[_-]key", b"client[_-]secret", b"access[_-]token", b"refresh[_-]token",
+    b"auth[_-]token", b"github[_-]token", b"gh[_-]token", b"npm[_-]token",
+    b"aws[_-]secret[_-]access[_-]key", b"aws[_-]session[_-]token", b"_authToken",
+)
+_MACHINE_NAMES = (b"machine[_-]id", b"product_uuid")
+_ASSIGN = rb"[\"']?[ \t]{0,8}[:=][ \t]{0,8}"
+
+
+def _candidates(names, value):
+    """Compile fast necessary conditions for a rule that assigns a value to a name.
+
+    Every rule match contains a candidate match, so a payload without candidates
+    cannot violate the rule. Candidates never decide a finding themselves.
+    """
+    words = {}
+    for name in names:
+        _, separator, word = name.rpartition(b"[_-]")
+        if separator:
+            leads = (b"_", b"-")
+        else:
+            leads, word = {name[:1].lower(), name[:1].upper()}, name[1:]
+        for lead in leads:
+            words.setdefault(lead, set()).add(word)
+    return tuple(re.compile(re.escape(lead) + rb"(?i:(?:" + b"|".join(sorted(group)) + rb")"
+                            + _ASSIGN + rb"[\"']?" + value + rb")")
+                 for lead, group in sorted(words.items()))
+
+
 _ASSIGNMENT = re.compile(
-    rb"(?<![A-Za-z0-9_])(?:[\"']?)(?:"
-    rb"password|passwd|api[_-]key|client[_-]secret|access[_-]token|refresh[_-]token|"
-    rb"auth[_-]token|github[_-]token|gh[_-]token|npm[_-]token|"
-    rb"aws[_-]secret[_-]access[_-]key|aws[_-]session[_-]token|_authToken"
-    rb")(?:[\"']?)[ \t]{0,8}[:=][ \t]{0,8}(?P<quote>[\"']?)"
-    rb"(?P<value>[^\s\x00\"'`{};,<>]{16,4096})(?![^\s\x00\"'`{};,<>])(?P=quote)",
+    rb"(?<![A-Za-z0-9_])(?:[\"']?)(?:" + b"|".join(_CREDENTIAL_NAMES) + rb")" + _ASSIGN
+    + rb"(?P<quote>[\"']?)(?P<value>[^\s\x00\"'`{};,<>]{16,4096})(?![^\s\x00\"'`{};,<>])(?P=quote)",
     re.IGNORECASE,
 )
+_ASSIGNMENT_CANDIDATES = _candidates(_CREDENTIAL_NAMES, rb"[^\s\x00\"'`{};,<>]{16}")
 _BARE_VALUE = re.compile(rb"[A-Za-z0-9_+./=:-]{16,4096}")
 _BARE_REFERENCE = re.compile(
     rb"(?:[A-Z_][A-Z0-9_]*|[A-Za-z_$]+|"
     rb"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+)"
 )
 _PROVIDER_TOKENS = (
-    ("github-token", re.compile(rb"(?<![A-Za-z0-9_])gh[opusr]_[A-Za-z0-9]{36}(?![A-Za-z0-9_])")),
-    ("github-token", re.compile(rb"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}(?![A-Za-z0-9_])")),
-    ("npm-token", re.compile(rb"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_])")),
-    ("aws-access-key", re.compile(rb"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])")),
-    ("google-api-key", re.compile(rb"(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])")),
-    ("stripe-secret-key", re.compile(rb"(?<![A-Za-z0-9_])sk_live_[A-Za-z0-9]{24,128}(?![A-Za-z0-9_])")),
+    ("github-token", re.compile(rb"gh(?<![A-Za-z0-9_]gh)[opusr]_[A-Za-z0-9]{36}(?![A-Za-z0-9_])")),
+    ("github-token", re.compile(
+        rb"github_pat_(?<![A-Za-z0-9_]github_pat_)[A-Za-z0-9]{22}_[A-Za-z0-9]{59}(?![A-Za-z0-9_])")),
+    ("npm-token", re.compile(rb"npm_(?<![A-Za-z0-9_]npm_)[A-Za-z0-9]{36}(?![A-Za-z0-9_])")),
+    ("aws-access-key", re.compile(rb"AKIA(?<![A-Za-z0-9]AKIA)[A-Z0-9]{16}(?![A-Za-z0-9])")),
+    ("aws-access-key", re.compile(rb"ASIA(?<![A-Za-z0-9]ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])")),
+    ("google-api-key", re.compile(rb"AIza(?<![A-Za-z0-9_-]AIza)[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])")),
+    ("stripe-secret-key", re.compile(rb"sk_live_(?<![A-Za-z0-9_]sk_live_)[A-Za-z0-9]{24,128}(?![A-Za-z0-9_])")),
 )
 _PRIVATE_KEY = re.compile(
     rb"-----BEGIN (?P<kind>(?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY)-----[\r\n]{1,2}"
@@ -57,22 +88,32 @@ _PRIVATE_KEY = re.compile(
     rb"-----END (?P=kind)-----"
 )
 _MACHINE_ID = re.compile(
-    rb"(?<![A-Za-z0-9_])[\"']?(?:machine[_-]id|product_uuid)[\"']?"
-    rb"[ \t]{0,8}[:=][ \t]{0,8}[\"']?"
+    rb"(?<![A-Za-z0-9_])[\"']?(?:" + b"|".join(_MACHINE_NAMES) + rb")" + _ASSIGN + rb"[\"']?"
     rb"(?P<value>[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![0-9a-f-])",
     re.IGNORECASE,
 )
+_MACHINE_ID_CANDIDATES = _candidates(_MACHINE_NAMES, rb"[0-9a-f]{8}")
+# The literal-led parts of these two rules are also their candidates.
+_SHADOW_HASH = rb":\$(?:[156]|2[aby]|y)\$[^:\r\n\x00]{16,256}:"
+_SHADOW_CANDIDATES = (re.compile(_SHADOW_HASH),)
 _SHADOW_ENTRY = re.compile(
-    rb"(?:^|[\r\n\x00])(?:root|[a-z_][a-z0-9_-]{0,31}):"
-    rb"\$(?:[156]|2[aby]|y)\$[^:\r\n\x00]{16,256}:"
-    rb"[0-9]{0,10}:[0-9]{0,10}:[0-9]{0,10}:[0-9]{0,10}:[0-9]{0,10}:[0-9]{0,10}:"
+    rb"(?:^|[\r\n\x00])(?:root|[a-z_][a-z0-9_-]{0,31})" + _SHADOW_HASH
+    + rb"[0-9]{0,10}:[0-9]{0,10}:[0-9]{0,10}:[0-9]{0,10}:[0-9]{0,10}:[0-9]{0,10}:"
 )
+_URL_CREDENTIAL = rb"://[^\s/:@\x00]{1,128}:(?P<value>[^\s/@\x00]{16,4096})@"
+_URL_CANDIDATES = (re.compile(_URL_CREDENTIAL),)
 _CREDENTIAL_URL = re.compile(
-    rb"(?:https?|socks5?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://"
-    rb"[^\s/:@\x00]{1,128}:(?P<value>[^\s/@\x00]{16,4096})@"
-    rb"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}",
+    rb"(?:https?|socks5?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)" + _URL_CREDENTIAL
+    + rb"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}",
     re.IGNORECASE,
 )
+
+
+def _matches(rule, candidates, data):
+    """Apply the complete rule only to data that can satisfy it."""
+    if any(candidate.search(data) for candidate in candidates):
+        return rule.finditer(data)
+    return ()
 
 
 def _plausible_value(value):
@@ -157,9 +198,9 @@ def scan_content(data, *, environment=()):
     if any(_plausible_value(match["value"])
            and (match["quote"] or (_BARE_VALUE.fullmatch(match["value"])
                                   and not _BARE_REFERENCE.fullmatch(match["value"])))
-           for match in _ASSIGNMENT.finditer(data)):
+           for match in _matches(_ASSIGNMENT, _ASSIGNMENT_CANDIDATES, data)):
         findings.add(("secret", "credential-assignment"))
-    if any(_plausible_value(match["value"]) for match in _CREDENTIAL_URL.finditer(data)):
+    if any(_plausible_value(match["value"]) for match in _matches(_CREDENTIAL_URL, _URL_CANDIDATES, data)):
         findings.add(("secret", "credential-url"))
     for match in _PRIVATE_KEY.finditer(data):
         try:
@@ -171,9 +212,9 @@ def scan_content(data, *, environment=()):
             findings.add(("secret", "private-key"))
             break
     if any(len(set(match["value"].lower().replace(b"-", b""))) >= 5
-           for match in _MACHINE_ID.finditer(data)):
+           for match in _matches(_MACHINE_ID, _MACHINE_ID_CANDIDATES, data)):
         findings.add(("machine-config", "machine-identity"))
-    if _SHADOW_ENTRY.search(data):
+    if any(_matches(_SHADOW_ENTRY, _SHADOW_CANDIDATES, data)):
         findings.add(("machine-config", "password-database"))
     return sorted(findings)
 
