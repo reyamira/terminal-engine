@@ -9,13 +9,14 @@
 
 Without --product or --wrappers, each command handles all seven packages. A selected package needs only its own tools.
 The normal producers do the packaging from an installed SDK. gihon_native_inputs.PACKAGES declares their inputs.
-Each producer runs in a private tree that contains only those inputs, so an undeclared input fails.
+Gihon runs each producer in a private tree that contains only those inputs, so an undeclared input fails.
 Supply your own trusted Gihon program with its SHA-256. Nothing is downloaded.
 Keep each pin outside the store, and send a transfer pin separately from its file.
 A pin selects exact bytes; it does not approve a release.
 """
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -27,8 +28,8 @@ import tempfile
 sys.dont_write_bytecode = True
 import native_distributions as distributions
 from artifact_privacy import require_private
-from gihon import Gihon, add_arguments
-from gihon_native_inputs import PACKAGES
+from gihon import Gihon, add_arguments, locked
+from gihon_native_inputs import EXTERNAL, INPUTS, PACKAGES, SDK
 from native_package import sdk_record, sha256, write_checksum
 from package_files import ROOT
 from products import DISTRIBUTIONS, TARGET, package_name
@@ -42,42 +43,59 @@ LIBRARY = "lib/libterminal_engine_interop.so.1"
 CHECKED = ("BUILD.json", LIBRARY, "lib/pkgconfig/terminal-engine.pc", "schema.json")
 
 
-def copy(source, destination, copy_file=shutil.copy):
-    destination.parent.mkdir(parents=True, exist_ok=True)
+def copy(source, destination):
+    """Copy a file, or each file of a directory. Links become files, and directories keep no read-only mode."""
     if source.is_dir():
-        shutil.copytree(source, destination, copy_function=copy_file)
+        for entry in source.iterdir():
+            copy(entry, destination / entry.name)
     else:
-        copy_file(source, destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, destination)
 
 
-def stage(prefix, work, gihon, languages):
-    """Give each producer a private tree with only its declared inputs. Return the SDK build record."""
-    sdk = work / "sdk"
+@contextlib.contextmanager
+def external_inputs():
+    """Give one command the input directory of this checkout. Gihon needs the same path each time."""
+    inputs = ROOT / INPUTS
+    inputs.parent.mkdir(exist_ok=True)
+    with locked(inputs.with_suffix(".lock")):
+        # A killed command can leave its files.
+        shutil.rmtree(inputs, ignore_errors=True)
+        inputs.mkdir(mode=0o700)
+        try:
+            yield
+        finally:
+            shutil.rmtree(inputs, ignore_errors=True)
+
+
+def declare(prefix, gihon, languages):
+    """Copy the external inputs, check the SDK and declare the packages. Return the SDK build record."""
+    sdk = ROOT / SDK
     entries = {*CHECKED, *(entry for language in languages for entry in PACKAGES[language].sdk)}
     for entry in entries:
         # A selected directory already contains the entries below it.
         if entries.isdisjoint(parent.as_posix() for parent in Path(entry).parents):
             copy(prefix / entry, sdk / entry)
-    # Check the private copy that the producers use.
+    # Check the private copy that Gihon reads.
     record = sdk_record(sdk, sdk / LIBRARY)
     subprocess.run([sys.executable, "-I", ROOT / "crates/c/schema.py", "check", sdk / LIBRARY, sdk / "schema.json"],
                    stdout=subprocess.DEVNULL, check=True)
     products = {}
     for language in languages:
-        package, tree = PACKAGES[language], work / language
-        for source in package.sources:
-            copy(ROOT / source, tree / source)
-        for entry in package.sdk:
-            copy(sdk / entry, tree / "sdk" / entry, os.link)
+        package = PACKAGES[language]
+        paths = [sdk / entry for entry in package.sdk]
         for variable, name in package.external:
             if not os.environ.get(variable):
                 raise ValueError(f"Set {variable} to build the {language} package")
-            copy(Path(os.environ[variable]), tree / name)
+            paths.append(ROOT / EXTERNAL / name)
+            copy(Path(os.environ[variable]), paths[-1])
+        files = {file for path in paths for file in (path, *path.rglob("*")) if file.is_file()}
         products[language] = {
             # `generated` means exact files without Git. An extracted source archive has no Git index.
-            "generated": sorted(path.relative_to(work).as_posix() for path in tree.rglob("*") if path.is_file()),
-            "tools": package.tools, "target": TARGET,
-            "command": ["bash", f"{language}/scripts/gihon-produce.sh", *package.command]}
+            "generated": sorted({*package.sources, *(file.relative_to(ROOT).as_posix() for file in files)}),
+            "isolated": True, "tools": package.tools, "target": TARGET,
+            "command": ["bash", "scripts/gihon-produce.sh", *package.command]}
+    gihon.input_root = ROOT
     gihon.declare(products)
     return record
 
@@ -104,12 +122,12 @@ def extract(gihon, pin, languages, output, record=None):
     with tempfile.TemporaryDirectory(prefix=f".{output.name}.", dir=output.parent) as temporary:
         directory = Path(temporary, "packages")
         directory.mkdir()
+        recovered = Path(temporary, "recovered")
+        gihon.recover(pin, languages, recovered)
         for language in languages:
-            recovered = Path(temporary, language)
-            gihon.recover(pin, language, recovered)
             name, own_record, validate = package_format(language)
-            expected = record or own_record(recovered)
-            package = recovered.rename(directory / name(expected))
+            expected = record or own_record(recovered / language)
+            package = (recovered / language).rename(directory / name(expected))
             package.chmod(0o644)
             validate(package, expected)
             write_checksum(package)
@@ -198,16 +216,17 @@ def main():
             work = Path(temporary).resolve()
             gihon = Gihon(PROJECT, args.gihon, args.gihon_sha256, args.store, work)
             if args.command in ("plan", "build"):
-                record = stage(args.sdk, work, gihon, languages)
-                if args.command == "plan":
-                    result = gihon.plan(args.base, args.prior_inventory)
-                else:
-                    build = gihon.build(args.base, args.resume, args.jobs, args.checkpoint_log)
-                    packages = extract(gihon, build["digest"], languages, output.absolute(), record)
-                    if args.inventory:
-                        gihon.inventory(args.inventory)
-                    result = {"manifest": build["digest"], "built": build["built"],
-                              "diagnostics": build["diagnostics"], "packages": packages}
+                with external_inputs():
+                    record = declare(args.sdk, gihon, languages)
+                    if args.command == "plan":
+                        result = gihon.plan(args.base, args.prior_inventory)
+                    else:
+                        build = gihon.build(args.base, args.resume, args.jobs, args.checkpoint_log)
+                        packages = extract(gihon, build["digest"], languages, output.absolute(), record)
+                        if args.inventory:
+                            gihon.inventory(args.inventory)
+                        result = {"manifest": build["digest"], "built": build["built"],
+                                  "diagnostics": build["diagnostics"], "packages": packages}
             else:
                 record = sdk_record(args.sdk, args.sdk / LIBRARY) if args.sdk else None
                 if args.command == "export":

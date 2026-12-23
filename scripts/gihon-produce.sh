@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run one package producer for Gihon. A new output directory follows the given command.
+# Run one package producer for Gihon, in the private tree of its declared inputs.
+# A new output directory follows the given command.
 # The producer leaves one package there, and can add checksums and directories.
 # That package becomes the Gihon product. Gihon removes everything beside it.
 set -euo pipefail
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 work=${GIHON_OUTPUT:?Gihon sets this output path}.work
 mkdir -p "$work/home" "$work/packages"
 export HOME=$work/home LC_ALL=C PYTHONDONTWRITEBYTECODE=1

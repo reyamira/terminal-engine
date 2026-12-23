@@ -5,6 +5,8 @@ The optional packaging commands import this module to run the program that you s
 """
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -14,7 +16,7 @@ import sys
 import tempfile
 
 # The private Gihon revision whose command line and store format this repository supports.
-GIHON_REVISION = "536b7e483066c9151abf696d7ee34277b5ae0afe"
+GIHON_REVISION = "8839e704ca2ed524db41cb5c3728f38765a8a456"
 # Gihon replaces this label with one digest of the declared tools.
 TOOLCHAIN = "declared tools"
 
@@ -41,6 +43,14 @@ def write_declarations(path, project, products):
     path.write_text("\n".join(lines) + "\n")
 
 
+@contextlib.contextmanager
+def locked(path):
+    """Serialize the users of inputs or caches at a stable path. Yield the descriptor of the lock file."""
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield lock.fileno()
+
+
 class Gihon:
     """One trusted Gihon program with the caller's store and a private working directory."""
 
@@ -57,40 +67,43 @@ class Gihon:
         self.project = project
         self.store = store.absolute()
         self.config = work / "Gihon.toml"
+        # Declared paths start here instead of beside the declarations. Isolated products need a stable
+        # directory: the store keeps one private tree for each input root and product.
+        self.input_root = None
         # Gihon and its producers keep these descriptors open, for example a lock that must outlive this process.
         self.pass_fds = ()
         # Tool probes and producers get only this environment. Name a setting that can change a product
         # in the product's `environment` field.
         self.environment = {"PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work), **(environment or {})}
 
-    def run(self, command, *arguments, config=None):
+    def run(self, command, *arguments, config=None, input_root=None):
         result = subprocess.run([self.program, "--config", config or self.config, "--store", self.store,
-                                 command, *arguments],
+                                 *options(input_root=input_root or self.input_root), command, *arguments],
                                 env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 pass_fds=self.pass_fds)
         if result.returncode:
             raise ValueError(f"gihon {command} stopped with status {result.returncode}")
         return json.loads(result.stdout)
 
-    def require_tools(self):
-        """Refuse a program that does not include declared tools in the package identity."""
+    def require_support(self):
+        """Refuse a program that cannot isolate producers or include declared tools in the package identity."""
         with tempfile.TemporaryDirectory(prefix="support-", dir=self.work) as temporary:
             config = Path(temporary, "Gihon.toml")
             write_declarations(config, "support", {"probe": {
                 "generated": [config.name], "tools": {"gihon": [str(self.program), "--version"]},
-                "target": "any", "command": ["false"]}})
+                "isolated": True, "target": "any", "command": ["false"]}})
             try:
-                probe = self.run("plan", "--explain", config=config)
+                probe = self.run("plan", "--explain", config=config, input_root=temporary)
                 supported = probe["products"]["probe"]["fingerprint"]["toolchain"] != TOOLCHAIN
             except (ValueError, KeyError):
                 supported = False
         if not supported:
-            raise ValueError("This Gihon program cannot track tools or explain plans. "
+            raise ValueError("This Gihon program cannot isolate producers, track tools or explain plans. "
                              f"To plan or build, use revision {GIHON_REVISION}")
 
     def declare(self, products):
         """Write the product graph. PRODUCTS maps each name to its Gihon fields, without the toolchain label."""
-        self.require_tools()
+        self.require_support()
         write_declarations(self.config, self.project, products)
 
     def plan(self, base=None, prior_inventory=None):
@@ -111,9 +124,13 @@ class Gihon:
             json.dump(record, file)
 
     # These commands read only the store. They need no declarations and no tools.
-    def recover(self, pin, product, output):
-        return self.run("recover", "--project", self.project, "--manifest", pin, "--product", product,
-                        "--output", output)
+    def recover(self, pin, products, output):
+        """Create the directory OUTPUT with one entry for each product, under its name."""
+        # Gihon writes several products below its output, but one product directly to it.
+        if len(products) == 1:
+            output.mkdir()
+            output /= products[0]
+        return self.run("recover", *self.selection(pin, products), "--output", output)
 
     def export(self, pin, products, output):
         return self.run("export", *self.selection(pin, products), "--output", output)
@@ -138,7 +155,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="terminal-engine-gihon-") as temporary:
             work = Path(temporary).resolve()
-            Gihon("support", args.gihon, args.gihon_sha256, work / "store", work).require_tools()
+            Gihon("support", args.gihon, args.gihon_sha256, work / "store", work).require_support()
     except (OSError, ValueError) as error:
         parser.exit(1, f"Gihon check failed: {error}\n")
 

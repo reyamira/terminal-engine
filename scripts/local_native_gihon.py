@@ -82,7 +82,7 @@ def run(private):
         status = subprocess.call(["bash", "scripts/check-native-sdks.sh"], cwd=ROOT, env=environment)
     if status == 0:
         # The portable export retains the packages. Do not inventory duplicate store
-        # objects or Gihon's empty working directories as release evidence.
+        # objects or Gihon's private input trees as release evidence.
         shutil.rmtree(directory / "store")
     return status
 

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 
 sys.dont_write_bytecode = True
 from artifact_privacy import require_private
@@ -46,6 +47,60 @@ def run(*args, cwd=ROOT, capture=False, env=None):
     print("+ " + shlex.join(map(str, args)), file=sys.stderr, flush=True)
     return subprocess.run(list(map(str, args)), cwd=cwd, env=env, check=True, text=True,
                           stdout=subprocess.PIPE if capture else sys.stderr).stdout
+
+
+def cargo_manifests(root, entry):
+    """Return ENTRY and the manifests of its path dependencies. Cargo reads the optional and unused ones too."""
+    pending, found = [entry], set()
+    while pending:
+        name = pending.pop()
+        if name in found:
+            continue
+        found.add(name)
+        manifest = root / name
+        data = tomllib.loads(manifest.read_text())
+        for replacements in (data.get("replace", {}), *data.get("patch", {}).values()):
+            if any(isinstance(value, dict) and "path" in value for value in replacements.values()):
+                raise ValueError("Optional browser reuse does not support Cargo path patches or replacements")
+        for table in (data, *data.get("target", {}).values()):
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for dependency in table.get(section, {}).values():
+                    if isinstance(dependency, dict) and "path" in dependency:
+                        path = (manifest.parent / dependency["path"] / "Cargo.toml").resolve()
+                        pending.append(path.relative_to(root).as_posix())
+    return found
+
+
+def add_unused_cargo_targets():
+    """Add an empty file for each Cargo target that a private input tree omits.
+
+    Cargo refuses a manifest without its target files, even if nothing builds them. The names come only from the
+    manifests, which are declared inputs. A complete checkout has all these files, so nothing changes there.
+    """
+    manifests = set()
+    for entry in ("crates/wasm/Cargo.toml", "crates/wasm/host/Cargo.toml"):
+        if (ROOT / entry).is_file():
+            manifests |= cargo_manifests(ROOT, entry)
+    for name in manifests:
+        package = (ROOT / name).parent
+        data = tomllib.loads((ROOT / name).read_text())
+        # Every package here is a library or has one. Each entry lists the paths that satisfy Cargo.
+        targets = [[data.get("lib", {}).get("path", "src/lib.rs")]]
+        for kind, directory in (("bin", "src/bin"), ("example", "examples"), ("test", "tests"), ("bench", "benches")):
+            for target in data.get(kind, ()):
+                stem = f"{directory}/{target['name']}"
+                targets.append([target["path"]] if "path" in target else [f"{stem}.rs", f"{stem}/main.rs"])
+        program = data["package"].get("default-run")
+        if program and all(target["name"] != program for target in data.get("bin", ())):
+            default = ["src/main.rs"] if program == data["package"]["name"] else []
+            targets.append([*default, f"src/bin/{program}.rs", f"src/bin/{program}/main.rs"])
+        build = data["package"].get("build")
+        if isinstance(build, str) or "links" in data["package"]:
+            targets.append([build if isinstance(build, str) else "build.rs"])
+        for paths in targets:
+            if not any((package / path).is_file() for path in paths):
+                (package / paths[0]).parent.mkdir(parents=True, exist_ok=True)
+                (package / paths[0]).touch(exist_ok=False)
 
 
 def build_environment():
@@ -261,6 +316,7 @@ def main():
     host.add_argument("output", type=Path)
     args = parser.parse_args()
     try:
+        add_unused_cargo_targets()
         if args.command == "wasm":
             build_wasm(args.variant, args.output.resolve())
         elif args.command == "sdk":

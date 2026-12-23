@@ -67,11 +67,15 @@ Cargo configuration that replaces sources with local files, such as `paths` or a
 With `--gihon`, the output directory must be new or empty. All files appear there in one step.
 Relative paths in environment variables, such as `CARGO_HOME`, start at the repository root.
 
-Producers run in a private source tree, `target/gihon-browser/source`, which contains only declared files.
+Gihon runs each producer in a private copy that contains only the declared files of its output.
+These copies stay in the store, below `trees`. Do not put your own files there. Store cleanup does not remove the copies.
+The copies limit the inputs, but they are not a sandbox. Run only producers that you trust.
 If a producer needs a new file, declare it in `scripts/browser_inputs.py`. New files must be in the Git index.
-The tree has its own Cargo cache, `target/gihon-browser/build`, so the first build compiles everything once.
+Each compiled output has its own Cargo cache below `target/gihon-browser/build`, so the first build compiles everything once.
+Another store or checkout directory changes the compiler paths, so the first build there also compiles everything.
 Producers do not receive your other environment settings, such as `RUSTFLAGS` or `CARGO_PROFILE_*`.
-Only one build uses the tree at a time. After a killed command, the next build waits until the old producers stop.
+Only one build runs at a time. After a killed command, the next build waits until the old producers stop.
+Do not edit declared files during a build. The build stops if its inputs change.
 When no build runs, you can delete `target/gihon-browser/build` to save space.
 
 Every request ends with the normal archive, privacy and checksum steps, even if nothing was built.
@@ -82,8 +86,10 @@ Every request ends with the normal archive, privacy and checksum steps, even if 
 | `--gihon-inventory FILE` | Save the input records of a build. Later, `--gihon-prior-inventory FILE` names the changed files in a plan. |
 | `--gihon-checkpoint-log FILE` | Write a pin to a new file after each output. |
 | `--gihon-resume CHECKPOINT` | Continue your own stopped build from the last pin in that log. Changed inputs stop it. |
-| `--gihon-recover PIN` | Extract the archives of a trusted build without building. |
+| `--gihon-recover PIN` | Extract the archives of a trusted build without building. If one archive is missing or damaged, you get neither. |
 | `--gihon-store DIR` | Select another store. The default is `target/gihon-browser/store`. |
+
+If a version manager selects Node or Python by directory, use the default store. Then the checks and the producers use the same program.
 
 Recovery accepts only a host archive that records the current commit, version, target and glibc baseline.
 With `--release-version`, the archive must also record a clean source, and the checkout must be clean.
@@ -359,10 +365,10 @@ This path is optional and local. By default, the normal producers, CI and releas
 Use it to repeat packaging without rebuilding unchanged packages. It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages.
 It runs the normal producers with an installed native SDK. It never compiles the engine.
 
-Gihon is a private tool. This repository supports revision `536b7e483066c9151abf696d7ee34277b5ae0afe`.
+Gihon is a private tool. This repository supports revision `8839e704ca2ed524db41cb5c3728f38765a8a456`.
 Build that revision yourself with `cargo build --locked --release`, then record the SHA-256 of the program.
 Set `gihon` to its path and `gihon_sha256` to your recorded digest. The command refuses any other program and does not download it.
-`plan` and `build` also refuse a program that cannot track tools, before a producer runs.
+`plan` and `build` also refuse a program that cannot track tools or isolate producers, before a producer runs.
 To check a program without an SDK, run `python3 scripts/gihon.py --gihon "$gihon" --gihon-sha256 "$gihon_sha256"`.
 Set `sdk` to an installed native SDK for Linux x86_64 glibc with all features, at the same version as this source.
 Use an SDK that you trust. The command checks its library, schema and notices against its own records, but not its origin.
@@ -423,8 +429,11 @@ Gihon identifies each tool by its program bytes and by the output of its version
 A manifest contains only one digest of all tools for each package. Thus, `toolchain_changed` does not name the changed tool.
 Tools that a declared program starts, and shared libraries, are not checked separately.
 A new SDK commit changes `BUILD.json`, so all packages are built again.
-Each producer sees only the inputs that `PACKAGES` in `scripts/gihon_native_inputs.py` declares.
+Gihon runs each producer in a private tree with only the inputs that `PACKAGES` in `scripts/gihon_native_inputs.py` declares.
 If a producer needs a new file or tool, declare it there. An undeclared file is missing in the private tree, but an undeclared tool is not detected.
+The private tree is not a sandbox. Declared source files must be regular files, not symbolic links.
+`plan` and `build` copy the SDK, JNA and npm archives to `target/gihon-native`, check the SDK copy, and delete the directory at the end.
+In one checkout, only one of these commands runs at a time. Another command waits.
 Producers do not receive your other environment settings, such as `SOURCE_DATE_EPOCH`.
 Every build checks the exported packages again, including reused packages.
 The commands also work from an extracted source archive without Git.
@@ -436,10 +445,13 @@ python3 scripts/gihon_packages.py recover --manifest "$pin" \
   --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/recovered
 ```
 
-Add `--product` to recover only some packages of the manifest. If the manifest contains fewer than seven packages, select them.
-Pins and transfer files from revision `cbcb27cf46088ef958f292f9e04c96358fc3f9e5` remain valid for recovery.
-As a `--base`, such a pin builds each package again once, because its tool identities have another format.
+Add `--product` to recover only some packages of the manifest, and repeat it for more. If the manifest contains fewer than seven packages, select them.
+Recovery checks all selected packages before the output directory appears. If one package is damaged or missing, there is no output.
+Pins and transfer files from revisions `cbcb27cf46088ef958f292f9e04c96358fc3f9e5` and `536b7e483066c9151abf696d7ee34277b5ae0afe` remain valid for recovery.
+As a `--base`, such a pin builds each package again once, because isolated producers have another identity.
 The store is `target/gihon`. Use `--store` to select another directory. Nothing removes old packages automatically.
+The store also keeps one private tree for each checkout and package under `trees/`. Each tree contains a copy of the SDK library.
+To save space when no build runs, delete `trees/`. Do not put your own files there.
 If a stored file is damaged, the command stops and does not replace it.
 To repair a damaged package, delete its file from `objects/` in the store, then build with the same `--base`.
 If the manifest is damaged, build without `--base` into a new store.
