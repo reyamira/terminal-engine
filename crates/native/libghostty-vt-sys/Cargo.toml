@@ -1,7 +1,7 @@
 [package]
 name = "terminal-engine-vt-sys"
 description = "Raw FFI bindings for libghostty-vt, the Ghostty terminal emulation library"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.96"

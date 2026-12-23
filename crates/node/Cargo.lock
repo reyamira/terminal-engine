@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "asciicast-rs",
  "base64",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-bindings"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "serde_json",
  "terminal-engine",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-node"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "napi",
  "napi-build",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "bitflags",
  "int-enum",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt-sys"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "sha2",
 ]

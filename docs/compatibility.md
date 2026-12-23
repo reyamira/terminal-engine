@@ -73,7 +73,7 @@ Only extend the reviewed boundary when consumers need the foreign type. Do not a
 | Stable from 1.0 | Published Rust APIs, documented CLI, MCP and Opcon operations | Use the 1.x contracts above. This does not stabilize generated machine code or a Rust dynamic ABI. |
 | Source and generated integrations | Python and Node.js | Generated language APIs remain preview. Check the application before regenerating a wrapper. N-API uses its matching native package. |
 | Preview | WASM recording replay | Use the matching JavaScript glue and WASM binary. No browser PTY or remote host guarantee. |
-| Forward stable distribution | [Native C SDK](client-interfaces.md#native-c-sdk) | The first final SDK distributed after 1.6.0 starts the family 1 contract on Linux x86-64 with glibc. Earlier builds remain preview. |
+| Stable from 1.7.0 | [Native C SDK](client-interfaces.md#native-c-sdk) | Version 1.7.0 starts the family 1 contract on Linux x86-64 with glibc. Earlier builds remain preview. |
 | Generated integrations | Swift, Kotlin, JavaScript/TypeScript, Go and C# | Their generated APIs remain preview. Unchanged clients use the stable C ABI only on the supported native target. No mobile SDK promise. |
 
 Support does not imply publication to PyPI or npm. See [client interfaces](client-interfaces.md) and [packaging](distribution.md).
@@ -81,7 +81,7 @@ Support does not imply publication to PyPI or npm. See [client interfaces](clien
 ### Forward native C ABI contract
 
 Version 1.6.0 introduced preview SDK checks. It did not promise cross-release binary compatibility.
-The first final native SDK distributed after 1.6.0 starts this contract.
+Version 1.7.0 is the first stable native SDK release and starts this contract.
 Prerelease SDKs remain preview. This policy does not declare any previous archive stable.
 The version boundary and supported target are recorded in `crates/c/abi-policy.json`.
 
@@ -232,6 +232,13 @@ Process-group shutdown does not stop descendants that detach into other sessions
 A live process needs a live owner. Recovery files cannot replace the [supervisor](supervisor.md).
 
 ## Upgrade notes
+
+### Changes after `1.6.0`
+
+- Version 1.7.0 starts the stable native C ABI family 1 contract on Linux x86-64 with glibc.
+  Earlier SDKs and prereleases remain preview. Generated language source APIs remain preview.
+- The release bundle adds independently installable Swift, Kotlin, JavaScript/TypeScript, Go and C# packages beside the C SDK and Python wheel.
+  Use packages from the same release and verify their signed provenance. See [native distribution](distribution.md#seven-native-sdk-packages).
 
 ### Changes after `1.3.1`
 

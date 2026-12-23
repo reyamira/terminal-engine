@@ -426,7 +426,7 @@ The checks compare UTF-8 input, accepted byte ranges, delivery, resize, errors a
 ## Native C SDK
 
 The seven prebuilt SDKs target Linux x86-64 with glibc. Read the signed `runtime.json` and package build records for host requirements.
-The first final SDK distributed after 1.6.0 starts the [forward C ABI contract](compatibility.md#forward-native-c-abi-contract).
+Version 1.7.0 starts the [forward C ABI contract](compatibility.md#forward-native-c-abi-contract).
 Version 1.6.0 and prereleases remain preview. No earlier binary guarantee is implied.
 The stable distribution uses `libterminal_engine_interop.so.1` and includes local, remote, device and directory clients.
 The [C header](../crates/c/terminal-engine-interop.h) preserves direct ABI 1.1 functions and layouts for local PTYs.

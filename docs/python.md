@@ -14,7 +14,7 @@ Keep both files in one directory and verify the checksum before installation.
 The checksum detects changed bytes; use the distribution's provenance to authenticate the source.
 Version 1.6.0 distributions remain previews.
 The embedded `_build.json` reports `distribution_status` for each wheel.
-The first later non-prerelease distribution can start the documented stable contract.
+Version 1.7.0 starts the documented stable native C ABI contract on Linux x86_64 with glibc.
 This status describes the native SDK distribution, not a new stability guarantee for Python source APIs.
 
 ```sh
