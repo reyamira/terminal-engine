@@ -82,9 +82,6 @@ unpack() {
 archive=$(te_native_timed 'SDK package' profiled sdk-package env TE_SDK_COMPAT_BUILD=0 bash crates/c/package.sh --directory)
 te_native_timed 'SDK archive validation' unpack "$archive" "$candidate"
 cp -a "$candidate/." "$next/"
-te_native_timed 'compatibility library' profiled compatibility-library env TE_SDK_COMPAT_BUILD=1 bash crates/c/build-library.sh release directory "$next/$library"
-te_native_timed 'compatibility schema generation' "$PYTHON" -I crates/c/contract/next-sdk.py "$next/schema.json"
-te_native_timed 'compatibility schema validation' "$PYTHON" -I crates/c/schema.py check "$next/$library" "$next/schema.json" --baseline "$candidate/schema.json"
 te_native_timed 'SDK declarations' "$PYTHON" - "$candidate/schema.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -106,11 +103,21 @@ prepare() {
         stress)
             profiled prepare-stress bash crates/c/stress.sh "$candidate" 10000 &&
                 TE_STRESS_SANITIZE=1 profiled prepare-stress-sanitized bash crates/c/stress.sh "$candidate" 32 ;;
-        fixtures)
+        clients)
+            te_native_timed 'compatibility library' profiled compatibility-library env TE_SDK_COMPAT_BUILD=1 bash crates/c/build-library.sh release directory "$next/$library" || return
+            te_native_timed 'compatibility schema generation' "$PYTHON" -I crates/c/contract/next-sdk.py "$next/schema.json" || return
+            te_native_timed 'compatibility schema validation' "$PYTHON" -I crates/c/schema.py check "$next/$library" "$next/schema.json" --baseline "$candidate/schema.json" || return
             profiled prepare-fixtures cargo build --offline --locked --release \
-                "${TE_NATIVE_CARGO_FLAGS[@]}" -p terminal-engine-bindings -p terminal-engine-remote \
-                --example remote_python --bin terminal-engine-device \
-                --features terminal-engine-bindings/remote,terminal-engine-remote/directory ;;
+                --manifest-path "$root/crates/c/Cargo.toml" "${TE_NATIVE_CARGO_FLAGS[@]}" \
+                -p terminal-engine-c -p terminal-engine-bindings -p terminal-engine-remote \
+                --example remote_python --bin terminal-engine-device --features directory || return
+            run_all check "${languages[@]}" || return
+            if [[ -n $saved ]]; then
+                # A baseline has every language that its own gate required.
+                local clients=("$saved"/clients/*/)
+                clients=("${clients[@]%/}")
+                run_all replay "${clients[@]##*/}" || return
+            fi ;;
         *) return 2 ;;
     esac
 }
@@ -162,19 +169,10 @@ run_all() {
     done
     return "$failed"
 }
-tasks=(fixtures abi)
+tasks=(abi clients)
 if [[ ${TE_SDK_STRESS:-0} == 1 ]]; then tasks+=(stress); fi
 run_all prepare "${tasks[@]}"
 
-failed=0
-run_all check "${languages[@]}" || failed=1
-if [[ -n $saved ]]; then
-    # A baseline has every language that its own gate required.
-    clients=("$saved"/clients/*/)
-    clients=("${clients[@]%/}")
-    run_all replay "${clients[@]##*/}" || failed=1
-fi
-((failed == 0)) || exit 1
 if [[ -n $save ]]; then
     te_native_timed 'baseline save' "$PYTHON" -I scripts/native-sdk-baseline.py save "$candidate" "$checks" "$save" "${languages[@]}"
 fi
