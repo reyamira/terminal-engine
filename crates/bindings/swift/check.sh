@@ -91,7 +91,7 @@ cp "$binaries"/{LocalProof,RemoteProof,DeviceProof} "$client/bin/"
 cp "$installed/$library" "$client/lib/"
 cp "$bindings/conformance/local-pty.tsv" "$bindings/swift/replay.sh" "$sdk/schema.json" "$client/"
 
-"$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out"
+"$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out" --language swift
 # Run the package's native library before the replacement harness can replace it.
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT

@@ -19,7 +19,7 @@ from native_package import public_build_settings
 import artifact_privacy as privacy
 
 
-def elf(payload=b"", *, compressed=False, debug=False, loader=None, loader_tag=29):
+def elf(payload=b"", *, compressed=False, debug=False, loader=None, loader_tag=29, section_name=None):
     identity = b"\x7fELF\x02\x01\x01" + bytes(9)
     if loader is not None:
         strings = b"\0" + loader + b"\0"
@@ -35,7 +35,7 @@ def elf(payload=b"", *, compressed=False, debug=False, loader=None, loader_tag=2
     if compressed:
         payload = struct.pack("<IIQQ", 1, 0, len(payload), 1) + zlib.compress(payload)
         flags = 0x800
-    section_name = b".debug_str" if debug or compressed else b".rodata"
+    section_name = section_name or (b".debug_str" if debug or compressed else b".rodata")
     names = b"\0" + section_name + b"\0.shstrtab\0"
     header = struct.pack("<HHIQQQIHHHHHH", 1, 62, 1, 0, 0, 64, 0, 64, 0, 0, 64, 3, 2)
     section = struct.pack("<IIQQQQIIQQ", 1, 1, flags, 0, 256, len(payload), 0, 0, 1, 0)
@@ -136,6 +136,31 @@ class ArtifactPrivacyTests(unittest.TestCase):
                        wasm(b"/unusual/private-build\0")):
             with self.subTest(magic=binary[:4]):
                 self.assertIn("absolute-debug-path", self.categories(binary))
+
+    def test_debug_opcodes_do_not_become_source_directories(self):
+        # These are real rejected byte runs from a Go cgo .debug_info section.
+        opcodes = b"/B\0/%D\0/rE\0/.\0"
+        self.assertFalse(self.scan(elf(opcodes, section_name=b".debug_info")).findings)
+        roots = b"/.\0/_/GOROOT/src/runtime/cgo\0/tmp/go-build\0"
+        self.assertFalse(self.scan(elf(roots, debug=True)).findings)
+        self.assertIn("local-or-hosted-path", self.categories(elf(b"/home/builder/src/private.c", section_name=b".debug_info")))
+
+    def test_private_swift_runtime_allowance_stays_file_scoped(self):
+        runtimes = (b"/usr/lib/swift/linux", b"/usr/share/swift/usr/lib/swift/linux",
+                    b"/opt/hostedtoolcache/swift-Ubuntu/6.2.1/x64/usr/lib/swift/linux")
+        for runtime in runtimes:
+            with self.subTest(runtime=runtime):
+                binary = elf(loader=runtime)
+                self.assertIn("loader-search-path", self.categories(binary))
+                scanner = privacy.Scanner(private_loader_paths={"bin/DeviceProof": (runtime,)})
+                scanner.payload(binary, "bin/DeviceProof", "bin/DeviceProof")
+                self.assertFalse(scanner.result.findings)
+                scanner.payload(binary, "bin/unrelated", "bin/unrelated")
+                self.assertIn("loader-search-path", {item.category for item in scanner.result.findings})
+                self.assertEqual(scanner.result.unique_binaries, 1)
+                scanner = privacy.Scanner(private_loader_paths={"bin/DeviceProof": (runtime,)})
+                scanner.payload(elf(loader=runtime + b"/private"), "bin/DeviceProof", "bin/DeviceProof")
+                self.assertTrue(scanner.result.findings)
 
     def test_sectionless_dynamic_loader_paths_are_checked(self):
         cases = ((b"/unusual/private/lib", 29, "loader-search-path"),

@@ -33,6 +33,10 @@ SLOT = Path("lib/libterminal_engine_interop.so.1")
 CLIENT_FILES = ("replay.sh", "schema.json")
 CHECKOUT = Path(__file__).resolve().parents[1]
 LANGUAGES = ("c", "csharp", "go", "kotlin", "python", "swift", "typescript")
+SWIFT_PROOFS = {f"bin/{name}" for name in ("LocalProof", "RemoteProof", "DeviceProof")}
+SWIFT_RUNTIME = re.compile(
+    rb"(?:/usr/lib/swift/linux|/usr/share/swift/usr/lib/swift/linux"
+    rb"|/opt/hostedtoolcache/swift-Ubuntu/[0-9]+\.[0-9]+(?:\.[0-9]+)?/x64/usr/lib/swift/linux)")
 
 
 
@@ -51,7 +55,7 @@ def _check_elf_loader_paths(library):
         raise SystemExit(f"SDK library has an unexpected loader name: {library}")
 
 
-def inspect(tree, *local_paths, verified_library_sha256=""):
+def inspect(tree, *local_paths, verified_library_sha256="", private_language=None):
     """Check private content with the shared public-artifact policy."""
     if verified_library_sha256 and not re.fullmatch(r"[0-9a-f]{64}", verified_library_sha256):
         raise SystemExit("Invalid verified SDK library digest")
@@ -70,8 +74,14 @@ def inspect(tree, *local_paths, verified_library_sha256=""):
             _check_elf_loader_paths(library)
         verified_library_sha256 = canonical_digest
     verified = (bytes.fromhex(verified_library_sha256),) if verified_library_sha256 and not check_canonical else ()
+    private_loader_paths = {}
+    if private_language == "swift":
+        for name, requirements in swift_runtime_requirements(tree).items():
+            if name in SWIFT_PROOFS:
+                private_loader_paths[name] = tuple(
+                    os.fsencode(path) for path in requirements["search_paths"] if SWIFT_RUNTIME.fullmatch(os.fsencode(path)))
     scanner = Scanner(forbidden_prefixes=[Path(path).absolute() for path in (CHECKOUT, *local_paths)],
-                      verified_digests=verified)
+                      verified_digests=verified, private_loader_paths=private_loader_paths)
     for path in sorted(tree.rglob("*")):
         name = path.relative_to(tree).as_posix()
         scanner.name(name, name)
@@ -92,7 +102,7 @@ def require_client(client):
             raise SystemExit(f"Incomplete SDK client: missing {client / name}")
 
 
-def seal(output):
+def seal(output, language=None):
     """Move OUTPUT/build/client to OUTPUT/client and delete everything else that built it."""
     output = output.resolve()
     build, client = output / "build", output / "client"
@@ -107,7 +117,8 @@ def seal(output):
         data = path.read_bytes()
         if data.startswith(b"\x7fELF") and local in data:
             path.write_bytes(data.replace(local, neutral))
-    inspect(client, output, verified_library_sha256=os.environ.get("TE_SDK_VERIFIED_LIBRARY_SHA256", ""))
+    inspect(client, output, verified_library_sha256=os.environ.get("TE_SDK_VERIFIED_LIBRARY_SHA256", ""),
+            private_language=language)
 
 
 def checksums(tree):
@@ -248,7 +259,7 @@ def save(sdk, checks, output, languages):
         for language in languages:
             client = checks / language / "client"
             require_client(client)
-            inspect(client, checks, verified_library_sha256=verified_library_sha256)
+            inspect(client, checks, verified_library_sha256=verified_library_sha256, private_language=language)
             # Replay replaces this library; do not copy it into every staged client.
             library = client / SLOT
             if not library.is_file() and not library.is_symlink():
@@ -451,6 +462,7 @@ def main():
     command.add_argument("local_paths", nargs="*", type=Path)
     command = commands.add_parser("seal", help="make OUTPUT/build/client independent of its build")
     command.add_argument("output", type=Path)
+    command.add_argument("--language", choices=LANGUAGES, help="private replay client language")
     command = commands.add_parser("save", help="write ARCHIVE from checked clients")
     command.add_argument("sdk", type=Path)
     command.add_argument("checks", type=Path, help="directory with LANGUAGE/client directories")
@@ -474,7 +486,7 @@ def main():
     command.add_argument("--baseline", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "seal":
-        seal(args.output)
+        seal(args.output, args.language)
     elif args.command == "inspect-sdk":
         digest = inspect(args.sdk.resolve(), *args.local_paths)
         if not digest:

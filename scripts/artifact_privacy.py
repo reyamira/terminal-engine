@@ -31,8 +31,10 @@ CACHES = {"__pycache__", ".build", ".cache", ".git", ".gradle", ".npm", ".nuget"
 # These roots are intentionally public source identities, not host directories.
 VIRTUAL_ROOTS = ("/terminal-engine", "/target", "/cargo", "/rustc", "/rust-toolchain",
                  "/zig-cache", "/ghostty-source", "/ghostty-deps", "/build-home", "/build-tmp",
-                 "/native-sdk", "/node-headers", "/rust/deps")
+                 "/native-sdk", "/node-headers", "/rust/deps", "/_", "/tmp/go-build")
 SYSTEM_ROOTS = ("/usr/include", "/usr/lib", "/lib", "/System/Library", "/Library/Developer/CommandLineTools/SDKs")
+DEBUG_STRING_SECTIONS = frozenset((b".debug_str", b".debug_line_str", b".zdebug_str", b".zdebug_line_str",
+                                   b".gnu_debuglink", b".gnu_debugaltlink"))
 LOCAL_ROOT = re.compile(
     rb"(?<![A-Za-z0-9_./\\:-])(?:"
     rb"/(?:home|Users|builds|workspace|work|__w|private/tmp|var/tmp|var/folders)/(?=[^\x00\s\"'/\\])"
@@ -99,13 +101,22 @@ def _prefix_pattern(prefix):
                       + rb"(?=$|[/\\\x00\s\"'`:=,;<>(){}\[\]])")
 
 
-def _path_categories(data, prefixes, *, infer_paths=True):
+def _permitted_location(data, start, permitted_paths):
+    for path in permitted_paths:
+        end = start + len(path)
+        if data.startswith(path, start) and (end == len(data) or data[end] in b"\x00 \t\r\n\"':,;<>(){}[]"):
+            return True
+    return False
+
+
+def _path_categories(data, prefixes, *, infer_paths=True, permitted_paths=()):
     categories = set()
-    if any(pattern.search(data) for pattern in prefixes):
+    if any(not _permitted_location(data, match.start(), permitted_paths)
+           for pattern in prefixes for match in pattern.finditer(data)):
         categories.add("local-build-prefix")
     if not infer_paths:
         return categories
-    if LOCAL_ROOT.search(data):
+    if any(not _permitted_location(data, match.start(), permitted_paths) for match in LOCAL_ROOT.finditer(data)):
         categories.add("local-or-hosted-path")
     if re.search(rb"(?<![A-Za-z0-9_\\])\\\\[A-Za-z0-9][A-Za-z0-9_.-]*\\[A-Za-z0-9_$.-]+\\", data):
         categories.add("local-or-hosted-path")
@@ -166,15 +177,16 @@ def _elf_payloads(data):
             if section[1] == 8:  # SHT_NOBITS has no file payload.
                 continue
             payload = _slice(data, section[4], section[5])
+            strings = name in DEBUG_STRING_SECTIONS
             if section[2] & 0x800:  # SHF_COMPRESSED, ELF compression header.
                 compression = _unpack(endian + ("IIQQ" if wide else "III"), payload, 0)
                 if compression[0] != 1:
                     raise ValueError("Unsupported ELF debug compression")
-                yield "debug", _inflate(payload[24 if wide else 12:], compression[2 if wide else 1])
+                yield "debug-strings" if strings else "debug", _inflate(payload[24 if wide else 12:], compression[2 if wide else 1])
             elif payload.startswith(b"ZLIB") and len(payload) >= 12:
-                yield "debug", _inflate(payload[12:], int.from_bytes(payload[4:12], "big"))
+                yield "debug-strings" if strings else "debug", _inflate(payload[12:], int.from_bytes(payload[4:12], "big"))
             elif name.startswith((b".debug_", b".zdebug_", b".gnu_debug")):
-                yield "debug-raw", payload
+                yield "debug-raw-strings" if strings else "debug-raw", payload
     loads, dynamic = [], []
     program_fmt = endian + ("IIQQQQQQ" if wide else "IIIIIIII")
     if phnum > MAX_MEMBERS or (phnum and phsize < struct.calcsize(program_fmt)):
@@ -259,21 +271,23 @@ def _wasm_sections(data):
 
 
 def _private_debug_path(data):
-    # DWARF gives directory strings meaning that raw code strings lack.
+    # Only callers that identified an actual DWARF string table use this inference.
     pattern = rb"(?<![A-Za-z0-9_./\\:-])(?:[A-Za-z]:[\\/]|/)[\x20-\x7e]{1,2048}(?=\x00|$)"
     for match in re.finditer(pattern, data):
         path = match.group().decode("ascii").replace("\\", "/")
-        if not _under(path, VIRTUAL_ROOTS + SYSTEM_ROOTS):
+        if os.path.normpath(path) not in ("/", "//") and not _under(path, VIRTUAL_ROOTS + SYSTEM_ROOTS):
             return True
     return False
 
 
 class Scanner:
-    def __init__(self, *, forbidden_prefixes=(), verified_digests=()):
+    def __init__(self, *, forbidden_prefixes=(), verified_digests=(), private_loader_paths=None):
         self.result = ScanResult()
         self.prefixes = tuple(_prefix_pattern(prefix) for prefix in (*default_prefixes(), *forbidden_prefixes))
         self.environment = environment_values()
-        self.seen = {(digest, True) for digest in verified_digests}
+        self.seen = {(digest, True, ()) for digest in verified_digests}
+        self.binary_digests = set()
+        self.private_loader_paths = private_loader_paths
         self.total = 0
         self.members = 0
         self._reported = set()
@@ -284,10 +298,10 @@ class Scanner:
             self._reported.add(key)
             self.result.findings.append(Finding(*key))
 
-    def content(self, data, label, *, infer_paths=True):
+    def content(self, data, label, *, infer_paths=True, permitted_paths=()):
         for category, detail in scan_content(data, environment=self.environment):
             self.finding(label, category, detail)
-        for category in _path_categories(data, self.prefixes, infer_paths=infer_paths):
+        for category in _path_categories(data, self.prefixes, infer_paths=infer_paths, permitted_paths=permitted_paths):
             self.finding(label, category, "Artifact contains a private build or source location")
         # Inspect both UTF-16 byte orders without decoding/copying entire binaries.
         encodings = ((b"/\0", b":\0\\\0", b"=\0", rb"(?:[\x20-\x7e]\x00){4,}", 0),
@@ -299,7 +313,7 @@ class Scanner:
                 text = match.group()[start::2]
                 for category, detail in scan_content(text, environment=self.environment):
                     self.finding(label, category, detail)
-                for category in _path_categories(text, self.prefixes, infer_paths=infer_paths):
+                for category in _path_categories(text, self.prefixes, infer_paths=infer_paths, permitted_paths=permitted_paths):
                     self.finding(label, category, "Artifact contains a private UTF-16 source location")
 
     def name(self, name, label):
@@ -341,12 +355,15 @@ class Scanner:
         self.name(name, label)
         # Hash each payload once; archives and identical embedded libraries share work.
         digest = hashlib.sha256(data).digest()
-        infer_paths = not _authored_source(name) or data.startswith(BINARY_MAGICS)
-        identity = (digest, infer_paths)
+        binary = data.startswith(BINARY_MAGICS)
+        infer_paths = not _authored_source(name) or binary
+        permitted_paths = self.private_loader_paths.get(label, ()) if self.private_loader_paths else ()
+        identity = (digest, infer_paths, permitted_paths)
         if identity in self.seen:
             return
         self.seen.add(identity)
-        if data.startswith(BINARY_MAGICS):
+        if binary and digest not in self.binary_digests:
+            self.binary_digests.add(digest)
             self.result.unique_binaries += 1
         if data.startswith(b"!<arch>\n"):
             self.ar(data, label, depth)
@@ -377,29 +394,29 @@ class Scanner:
         else:
             # Source fixtures and license histories are not build-location metadata.
             # Exact current-context paths and every sensitive-content rule still apply.
-            self.content(data, label, infer_paths=infer_paths)
+            self.content(data, label, infer_paths=infer_paths, permitted_paths=permitted_paths)
             if data.startswith(b"\x7fELF"):
                 for kind, value in _elf_payloads(data):
-                    if kind == "debug":
+                    if kind in ("debug", "debug-strings"):
                         self.total += len(value)
                         if self.total > MAX_TOTAL:
                             raise ValueError("Expanded debug sections exceed scan limits")
-                    if kind in ("debug", "debug-raw") and _private_debug_path(value):
-                        self.finding(label, "absolute-debug-path", "Debug metadata contains a private source directory")
-                    if kind != "debug-raw":
-                        self.content(value, label)
+                    if kind in ("debug-strings", "debug-raw-strings") and _private_debug_path(value):
+                        self.finding(label, "absolute-debug-path", "Debug string metadata contains a private source directory")
+                    if kind not in ("debug-raw", "debug-raw-strings"):
+                        self.content(value, label, permitted_paths=permitted_paths if kind == "loader-search" else ())
                     if kind == "loader-name" and (b"/" in value or b"\\" in value):
                         self.finding(label, "loader-dependency-path", "ELF dependency or SONAME contains a filesystem path")
                     elif kind == "loader-search":
                         for entry in value.split(b":"):
-                            if not (entry.startswith((b"$ORIGIN/", b"${ORIGIN}/")) or entry in (b"$ORIGIN", b"${ORIGIN}")):
+                            if not (entry in permitted_paths or entry.startswith((b"$ORIGIN/", b"${ORIGIN}/")) or entry in (b"$ORIGIN", b"${ORIGIN}")):
                                 self.finding(label, "loader-search-path", "ELF loader search path is not package-relative")
             elif data.startswith(b"\0asm"):
                 for section_name, value in _wasm_sections(data):
                     # The length-prefixed name can otherwise hide a leading path boundary.
                     self.content(section_name, label)
                     self.content(value, label)
-                    debug = section_name.startswith((b".debug_", b".zdebug_"))
+                    debug = section_name in DEBUG_STRING_SECTIONS
                     if (debug or section_name in (b"sourceMappingURL", b"external_debug_info")) and _private_debug_path(value):
                         self.finding(label, "absolute-debug-path", "WASM metadata contains a private source directory")
 
