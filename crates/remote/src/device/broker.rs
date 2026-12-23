@@ -29,6 +29,7 @@ const HOST_SLOTS: usize = 16;
 /// App identities and grants must come from the authenticated local control service.
 pub struct Broker {
     endpoint: iroh::Endpoint,
+    client_config: crate::ClientConfig,
     state: Arc<StdMutex<State>>,
     admission: Arc<Mutex<()>>,
     stop: CancellationToken,
@@ -76,13 +77,22 @@ enum Reply {
 }
 
 impl Broker {
+    #[cfg(test)]
     pub fn new(endpoint: iroh::Endpoint) -> Self {
+        Self::with_config(endpoint, crate::ClientConfig::default())
+    }
+
+    pub(super) fn with_config(
+        endpoint: iroh::Endpoint,
+        client_config: crate::ClientConfig,
+    ) -> Self {
         let input_key = blake3::derive_key(
             "terminal-engine device broker input v1",
             &endpoint.secret_key().to_bytes(),
         );
         Self {
             endpoint,
+            client_config,
             state: Arc::new(StdMutex::new(State::default())),
             admission: Arc::new(Mutex::new(())),
             stop: CancellationToken::new(),
@@ -218,8 +228,12 @@ impl Broker {
             let client = slot
                 .client
                 .get_or_try_init(|| async {
-                    let client =
-                        Client::connect_on(self.endpoint.clone(), host.addr.clone()).await?;
+                    let client = Client::connect_on_with_config(
+                        self.endpoint.clone(),
+                        host.addr.clone(),
+                        self.client_config,
+                    )
+                    .await?;
                     if let Some(session) = session {
                         let protocol = client.negotiated_protocol().await?;
                         let attach = if protocol.capabilities.supports("controlled_attachments") {

@@ -23,6 +23,7 @@ import zipfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from artifact_privacy import Scanner
 
 # Increase this when a saved replay.sh needs a different environment.
 FORMAT = 1
@@ -32,38 +33,67 @@ SLOT = Path("lib/libterminal_engine_interop.so.1")
 CLIENT_FILES = ("replay.sh", "schema.json")
 CHECKOUT = Path(__file__).resolve().parents[1]
 LANGUAGES = ("c", "csharp", "go", "kotlin", "python", "swift", "typescript")
+SWIFT_PROOFS = {f"bin/{name}" for name in ("LocalProof", "RemoteProof", "DeviceProof")}
+SWIFT_RUNTIME = re.compile(
+    rb"(?:/usr/lib/swift/linux|/usr/lib/swift/usr/lib/swift/linux|/usr/share/swift/usr/lib/swift/linux"
+    rb"|/opt/hostedtoolcache/swift-Ubuntu/[0-9]+\.[0-9]+(?:\.[0-9]+)?/x64/usr/lib/swift/linux)")
 
-CACHES = {"__pycache__", ".build", ".cache", ".git", ".gradle", ".npm", ".nuget", ".swiftpm"}
-SECRET_NAMES = {".env", ".netrc", ".npmrc", ".pypirc"}
-SECRET_SUFFIXES = {".key", ".p12", ".pem", ".pfx"}
-PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
 def files(tree):
     return [path for path in sorted(tree.rglob("*")) if path.is_file() and not path.is_symlink()]
 
 
-def inspect(tree, *local_paths):
-    """Reject content that must not leave this host. SLOT is a public SDK library."""
-    forbidden = [os.fsencode(path) for path in (CHECKOUT, *local_paths)]
+def _check_elf_loader_paths(library):
+    dynamic = subprocess.check_output(["readelf", "--dynamic", str(library)], text=True)
+    if re.search(r"\((?:RPATH|RUNPATH)\)", dynamic):
+        raise SystemExit(f"SDK library must not have a loader search path: {library}")
+    entries = re.findall(r"\((NEEDED|SONAME)\).*\[([^\]]*)\]", dynamic)
+    if any("/" in name or "\\" in name for _kind, name in entries):
+        raise SystemExit(f"SDK library has a path-based loader dependency: {library}")
+    if [name for kind, name in entries if kind == "SONAME"] != [SLOT.name]:
+        raise SystemExit(f"SDK library has an unexpected loader name: {library}")
+
+
+def inspect(tree, *local_paths, verified_library_sha256="", private_language=None):
+    """Check private content with the shared public-artifact policy."""
+    if verified_library_sha256 and not re.fullmatch(r"[0-9a-f]{64}", verified_library_sha256):
+        raise SystemExit("Invalid verified SDK library digest")
+    library, canonical_data, canonical_digest = tree / SLOT, None, ""
+    check_canonical = False
+    if (tree / "BUILD.json").is_file() and library.is_file():
+        if library.is_symlink():
+            raise SystemExit(f"The canonical SDK library must be a regular file: {library}")
+        canonical_data = library.read_bytes()
+        canonical_digest = hashlib.sha256(canonical_data).hexdigest()
+        expected = json.loads((tree / "BUILD.json").read_text())["target"]["library_sha256"]
+        if canonical_digest != expected or (verified_library_sha256 and canonical_digest != verified_library_sha256):
+            raise SystemExit(f"Canonical SDK library checksum mismatch: {library}")
+        check_canonical = not verified_library_sha256
+        if check_canonical and sys.platform == "linux":
+            _check_elf_loader_paths(library)
+        verified_library_sha256 = canonical_digest
+    verified = (bytes.fromhex(verified_library_sha256),) if verified_library_sha256 and not check_canonical else ()
+    private_loader_paths = {}
+    if private_language == "swift":
+        for name, requirements in swift_runtime_requirements(tree).items():
+            if name in SWIFT_PROOFS:
+                private_loader_paths[name] = tuple(
+                    os.fsencode(path) for path in requirements["search_paths"] if SWIFT_RUNTIME.fullmatch(os.fsencode(path)))
+    scanner = Scanner(forbidden_prefixes=[Path(path).absolute() for path in (CHECKOUT, *local_paths)],
+                      verified_digests=verified, private_loader_paths=private_loader_paths)
     for path in sorted(tree.rglob("*")):
-        name = path.relative_to(tree)
-        if CACHES.intersection(name.parts):
-            raise SystemExit(f"Cache in SDK files: {path}")
+        name = path.relative_to(tree).as_posix()
+        scanner.name(name, name)
         if path.is_symlink():
-            target = os.readlink(path)
-            resolved = Path(os.path.normpath(path.parent / target))
-            if os.path.isabs(target) or not resolved.is_relative_to(tree):
-                raise SystemExit(f"Link leaves the SDK files: {path} -> {target}")
-        elif path.is_file() and name != SLOT:
-            if path.name in SECRET_NAMES or path.suffix in SECRET_SUFFIXES:
-                raise SystemExit(f"Possible secret in SDK files: {path}")
-            data = path.read_bytes()
-            if PRIVATE_KEY.search(data):
-                raise SystemExit(f"Private key in SDK files: {path}")
-            for local in forbidden:
-                if local in data:
-                    raise SystemExit(f"{path} contains the local path {os.fsdecode(local)}")
+            scanner.link(name, os.readlink(path), name)
+        elif path.is_file():
+            data = canonical_data if path == library and canonical_data is not None else path.read_bytes()
+            scanner.payload(data, name, name)
+    if scanner.result.findings:
+        finding = scanner.result.findings[0]
+        raise SystemExit(f"SDK artifact privacy check failed: {finding.artifact}: {finding.category}")
+    return verified_library_sha256
 
 
 def require_client(client):
@@ -72,7 +102,7 @@ def require_client(client):
             raise SystemExit(f"Incomplete SDK client: missing {client / name}")
 
 
-def seal(output):
+def seal(output, language=None):
     """Move OUTPUT/build/client to OUTPUT/client and delete everything else that built it."""
     output = output.resolve()
     build, client = output / "build", output / "client"
@@ -87,7 +117,8 @@ def seal(output):
         data = path.read_bytes()
         if data.startswith(b"\x7fELF") and local in data:
             path.write_bytes(data.replace(local, neutral))
-    inspect(client, output)
+    inspect(client, output, verified_library_sha256=os.environ.get("TE_SDK_VERIFIED_LIBRARY_SHA256", ""),
+            private_language=language)
 
 
 def checksums(tree):
@@ -216,32 +247,37 @@ def save(sdk, checks, output, languages):
     for path in (output, sidecar(output)):
         if os.path.lexists(path):
             raise SystemExit(f"Refusing to replace a saved baseline: {path}")
-    inspect(sdk, checks)
-    pkgconfig = (sdk / "lib/pkgconfig/terminal-engine.pc").read_text()
-    version = re.search(r"^Version:\s*(\S+)\s*$", pkgconfig, re.MULTILINE)[1]
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".sdk-baseline.", dir=output.parent) as temporary:
         stage = Path(temporary)
         tree = stage / NAME
+        # Inspect the staged copies: exactly the bytes that the archive receives.
         shutil.copytree(sdk, tree / "sdk", symlinks=True)
+        verified_library_sha256 = inspect(
+            tree / "sdk", checks, verified_library_sha256=os.environ.get("TE_SDK_VERIFIED_LIBRARY_SHA256", ""))
+        pkgconfig = (tree / "sdk/lib/pkgconfig/terminal-engine.pc").read_text()
+        version = re.search(r"^Version:\s*(\S+)\s*$", pkgconfig, re.MULTILINE)[1]
         for language in languages:
             client = checks / language / "client"
             require_client(client)
-            inspect(client, checks)
-            # Replay replaces this library; do not copy it into every staged client.
             library = client / SLOT
-            if not library.is_file() and not library.is_symlink():
+            # Replay installs a regular file here. The slot is neither saved nor inspected,
+            # so a link or a special file must not take its place.
+            if library.is_symlink() or not library.is_file():
                 raise SystemExit(f"Missing SDK client library: {library}")
+            staged = tree / "clients" / language
+            # Replay replaces this library before each run. Do not save or scan it.
             shutil.copytree(
-                client, tree / "clients" / language, symlinks=True,
+                client, staged, symlinks=True,
                 ignore=lambda directory, _names: (
                     (SLOT.name,) if Path(directory) == library.parent else ()
                 ),
             )
-        wheel = tested_wheel(sdk, checks / "python/wheels")
+            inspect(staged, checks, verified_library_sha256=verified_library_sha256, private_language=language)
+        wheel = tested_wheel(tree / "sdk", checks / "python/wheels")
         from native_distributions import LANGUAGES as DISTRIBUTIONS, tested_package
         from native_package import write_checksum
-        record = json.loads((sdk / "BUILD.json").read_text())
+        record = json.loads((tree / "sdk/BUILD.json").read_text())
         for language in DISTRIBUTIONS:
             package = tested_package(checks / language / "packages", language, record)
             packages = tree / "packages" / language
@@ -257,7 +293,7 @@ def save(sdk, checks, output, languages):
         (tree / "baseline.json").write_text(json.dumps({
             "format": FORMAT, "host": host(), "glibc": glibc(),
             "version": version, "languages": sorted(languages),
-            "source": json.loads((sdk / "BUILD.json").read_text())["source"],
+            "source": record["source"],
             "runtime_requirements": {
                 "swift": swift_runtime_requirements(tree / "clients/swift"),
             },
@@ -425,8 +461,12 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("inspect-sdk", help="check canonical SDK privacy and print its verified library digest")
+    command.add_argument("sdk", type=Path)
+    command.add_argument("local_paths", nargs="*", type=Path)
     command = commands.add_parser("seal", help="make OUTPUT/build/client independent of its build")
     command.add_argument("output", type=Path)
+    command.add_argument("--language", choices=LANGUAGES, help="private replay client language")
     command = commands.add_parser("save", help="write ARCHIVE from checked clients")
     command.add_argument("sdk", type=Path)
     command.add_argument("checks", type=Path, help="directory with LANGUAGE/client directories")
@@ -450,7 +490,12 @@ def main():
     command.add_argument("--baseline", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "seal":
-        seal(args.output)
+        seal(args.output, args.language)
+    elif args.command == "inspect-sdk":
+        digest = inspect(args.sdk.resolve(), *args.local_paths)
+        if not digest:
+            raise SystemExit("SDK privacy inspection requires BUILD.json and its canonical library")
+        print(digest)
     elif args.command == "save":
         save(args.sdk.resolve(), args.checks.resolve(), args.archive, args.languages)
     elif args.command == "upgrade-policy":

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 SYS = Path(__file__).resolve().parents[1]
 ROOT = SYS.parent.parent.parent
@@ -19,10 +20,14 @@ ARCHIVE = Path("lib/libghostty-vt.a")
 PACKAGE = Path("crates/native/libghostty-vt-sys")
 
 
-def digest(path):
+def regular(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Expected a regular VT file: {path}")
-    with path.open("rb") as source:
+    return path
+
+
+def digest(path):
+    with regular(path).open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
@@ -37,7 +42,11 @@ def key():
     # Cargo.toml.orig, so published crates and this checkout share one identity.
     original = SYS / "Cargo.toml.orig"
     cargo = original if original.exists() else SYS / "Cargo.toml"
-    inputs = {str(PACKAGE / "Cargo.toml"): digest(cargo)}
+    # The crate version does not reach the native build, so a version-only
+    # release keeps its prebuild. Every other manifest setting stays an input.
+    settings = tomllib.loads(regular(cargo).read_text(encoding="utf-8"))
+    settings["package"].pop("version", None)
+    inputs = {str(PACKAGE / "Cargo.toml"): hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()}
     for path in [SYS / "build.rs", *files(SYS / "native")]:
         inputs[str(PACKAGE / path.relative_to(SYS))] = digest(path)
     return "te-vt-ubuntu24.04-x64-v2-" + hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -76,6 +85,24 @@ def verify(identity, prefix, trusted_manifest=None):
     print(f"Verified Ghostty VT: {identity}")
 
 
+def normalize_archive(archive):
+    # Zig preserves absolute object filenames in archive tables. They are not
+    # needed for linking, and the temporary producer directory must stay private.
+    zig = os.environ.get("ZIG", "zig")
+    members = subprocess.check_output([zig, "ar", "t", archive], text=True).splitlines()
+    with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
+        stage = Path(temporary)
+        objects = []
+        for index, member in enumerate(members):
+            path = stage / f"member-{index}.o"
+            with path.open("wb") as stream:
+                subprocess.run([zig, "ar", "pP", archive, member], stdout=stream, check=True)
+            objects.append(path)
+        normalized = stage / "library.a"
+        subprocess.run([zig, "ar", "rcsD", normalized, *objects], check=True)
+        normalized.replace(archive)
+
+
 def build(identity):
     if ("TE_CI_VT" in os.environ or "TE_CI_VT_MANIFEST_SHA256" in os.environ
             or os.environ.get("LIBGHOSTTY_VT_SYS_OPTIMIZE") != "ReleaseFast"):
@@ -88,15 +115,17 @@ def build(identity):
     PREFIX.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=PREFIX.parent) as target:
         output = subprocess.check_output([
+            "bash", SYS / "native/compiler-paths.sh", "--cargo", ROOT,
             "cargo", "build", "--locked", "--release", "-p", "terminal-engine-vt-sys",
             "--features", FEATURES, "--target", TARGET, "--target-dir", target,
             "--message-format=json-render-diagnostics",
-        ], cwd=ROOT, text=True)
+        ], cwd=ROOT, text=True, env=dict(os.environ, CARGO_TARGET_DIR=target, TE_BUILD_TARGET=TARGET))
         out, = (Path(message["out_dir"]) for message in map(json.loads, output.splitlines())
                 if message["reason"] == "build-script-executed" and message["package_id"] == package)
         install = out / "ghostty-install"
         (PREFIX / "lib").mkdir()
         shutil.copyfile(install / ARCHIVE, PREFIX / ARCHIVE)
+        normalize_archive(PREFIX / ARCHIVE)
         shutil.copytree(install / "include", PREFIX / "include", symlinks=True)
     (PREFIX / "manifest.json").write_text(json.dumps(manifest(identity, PREFIX), sort_keys=True) + "\n")
 

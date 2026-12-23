@@ -110,13 +110,14 @@ jobs:
           version: 0.17.1
           # .zig-cache is already in the target-specific compilation cache.
           use-cache: false
-      - name: Build local archives without publishing
+      - name: Build privacy-checked archives without publishing
         run: |
           if [[ "$RELEASE_PREPARED" == true ]]; then
             python3 scripts/release.py artifacts
           else
             python3 scripts/package-browser.py artifacts
           fi
+          # Both entry points enforce artifact_privacy before promoting the final npm and host archives.
       - name: Verify archive checksums and source provenance
         run: |
           python3 - <<'PY'

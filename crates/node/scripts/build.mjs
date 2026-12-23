@@ -42,6 +42,7 @@ const targetDir = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGE
 const env = {
   ...process.env,
   CARGO_TARGET_DIR: targetDir,
+  TE_BUILD_TARGET: triple,
   GHOSTTY_SOURCE_ARCHIVE: process.env.GHOSTTY_SOURCE_ARCHIVE ?? join(root, 'target/sources/ghostty.tar.gz'),
   GHOSTTY_ZIG_SYSTEM_DIR: process.env.GHOSTTY_ZIG_SYSTEM_DIR ?? join(root, 'target/sources/deps'),
 };
@@ -49,7 +50,8 @@ const baseline = process.env.TERMINAL_ENGINE_GLIBC;
 if (baseline && (!target.endsWith('-gnu') || !/^2\.\d+$/.test(baseline))) {
   throw new Error('TERMINAL_ENGINE_GLIBC requires a GNU Linux target and a 2.MINOR version');
 }
-if (!reuse) run('cargo', [baseline ? 'zigbuild' : 'build', '--manifest-path', join(here, 'Cargo.toml'),
+if (!reuse) run('bash', [join(root, 'scripts/native-build-env.sh'), '--cargo', root,
+  'cargo', baseline ? 'zigbuild' : 'build', '--manifest-path', join(here, 'Cargo.toml'),
   '--release', '--locked', '--target', baseline ? `${triple}.${baseline}` : triple]);
 const artifact = join(targetDir, triple, 'release',
   triple.includes('apple') ? 'libterminal_engine_node.dylib' : 'libterminal_engine_node.so');

@@ -142,7 +142,7 @@ pub struct Device {
 }
 impl Device {
     pub async fn start(dir: &Path, config: Config) -> Result<Self> {
-        Self::start_inner(dir, config, None).await
+        Self::start_inner(dir, config, None, crate::ClientConfig::default()).await
     }
 
     /// Serve an existing host. Its owner, not the device configuration, controls
@@ -153,10 +153,25 @@ impl Device {
                 "an existing host owns its commands, history and recordings".into(),
             ));
         }
-        Self::start_inner(dir, config, Some(host)).await
+        Self::start_inner(dir, config, Some(host), crate::ClientConfig::default()).await
     }
 
-    async fn start_inner(dir: &Path, config: Config, host: Option<Host>) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) async fn start_with_client_config(
+        dir: &Path,
+        config: Config,
+        client_config: crate::ClientConfig,
+    ) -> Result<Self> {
+        Self::start_inner(dir, config, None, client_config).await
+    }
+
+    async fn start_inner(
+        dir: &Path,
+        config: Config,
+        host: Option<Host>,
+        client_config: crate::ClientConfig,
+    ) -> Result<Self> {
+        client_config.validate()?;
         config.admission.validate()?;
         config.server.validate()?;
         let guard = lock(dir)?;
@@ -219,7 +234,7 @@ impl Device {
             #[cfg(feature = "directory")]
             directory,
             owner,
-            broker: Broker::new(endpoint.clone()),
+            broker: Broker::with_config(endpoint.clone(), client_config),
             endpoint,
             relay_urls: config.relays,
             discovery: config.discovery,

@@ -11,10 +11,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Linux checks, full validation, release validation, or publish only the CI VT package from main.
+        description: >-
+          Linux checks, full validation, release validation, the platform checks a local release cannot run
+          (main only), or publish only the CI VT package from main.
         type: choice
         default: full
-        options: [linux, full, release, prebuild-vt]
+        options: [linux, full, release, platform, prebuild-vt]
       apple_runner:
         description: Apple Silicon provider. Third-party charges may apply.
         type: choice
@@ -61,6 +63,7 @@ jobs:
       clients: ${{ steps.plan.outputs.clients }}
       source: ${{ steps.plan.outputs.source }}
       gpu: ${{ steps.plan.outputs.gpu }}
+      platforms: ${{ steps.plan.outputs.platforms }}
       vt: ${{ steps.plan.outputs.vt }}
       vt_hit: ${{ steps.vt.outputs.cache-hit }}
     steps:
@@ -75,6 +78,14 @@ jobs:
         run: python3 -B scripts/ci.py
       - name: Check planning rules
         run: python3 -B scripts/test-ci.py
+      - name: Check release tooling behavior
+        if: steps.plan.outputs.release == 'true'
+        run: python3 -B scripts/test-release-tools.py
+      - name: Check artifact privacy policy
+        if: steps.plan.outputs.privacy == 'true'
+        run: |
+          python3 -B scripts/test-artifact-sensitive.py
+          python3 -B scripts/test-artifact-privacy.py
       - name: Check C ABI declarations before installing SDKs
         if: steps.plan.outputs.clients == 'true'
         run: cc -std=c11 -Icrates/c -fsyntax-only crates/c/abi-contract.c
@@ -196,7 +207,8 @@ jobs:
     uses: ./.github/workflows/native-sdk.yml
     with:
       release_artifact: ${{ inputs.mode == 'release' }}
-      scope: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'linux' && 'full' || 'clients' }}
+      # The platforms job runs the native hosts of a full validation without waiting for VT.
+      scope: ${{ needs.plan.outputs.platforms == 'true' && 'full-clients' || 'clients' }}
       apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
       vt_artifact: ${{ needs.vt.outputs.artifact }}
       baseline_first_id: ${{ inputs.native_baseline_first_id || '' }}
@@ -208,9 +220,18 @@ jobs:
       NATIVE_BASELINE_FIRST_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'release' && github.ref == 'refs/heads/main' && github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork && inputs.native_baseline_first_sha256 != '' && inputs.native_baseline_first_id == '' && secrets.NATIVE_BASELINE_FIRST_URL || '' }}
       NATIVE_BASELINE_LATEST_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'release' && github.ref == 'refs/heads/main' && github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork && inputs.native_baseline_latest_sha256 != '' && inputs.native_baseline_latest_id == '' && secrets.NATIVE_BASELINE_LATEST_URL || '' }}
 
+  # Local release evidence requires the exact names of these jobs and the Metal job.
+  platforms:
+    needs: plan
+    if: needs.plan.outputs.platforms == 'true'
+    uses: ./.github/workflows/native-sdk.yml
+    with:
+      scope: platforms
+      apple_runner: ${{ inputs.apple_runner }}
+
   sign-sdk:
     name: Sign the seven exact tested Linux SDK packages
-    needs: native
+    needs: [contracts, native, platforms, gpu, portable]
     if: >-
       !cancelled() && github.event_name == 'workflow_dispatch' && inputs.mode == 'release' &&
       github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main' &&
@@ -223,15 +244,36 @@ jobs:
       attestations: write
     steps:
       # A cached VT producer is skipped. Do not inherit its implicit success() gate.
-      - name: Require successful native validation and its exact tested package
+      - name: Require every successful check and the exact tested package
         env:
-          NATIVE_RESULT: ${{ needs.native.result }}
+          # A call can succeed with skipped jobs, so also require what each platform job set when it completed.
+          CHECKS: >-
+            contracts=${{ needs.contracts.result }}
+            native=${{ needs.native.result }}
+            platforms=${{ needs.platforms.result }}
+            linux-arm64=${{ needs.platforms.outputs.linux_arm64 }}
+            macos-x86_64=${{ needs.platforms.outputs.macos_x86_64 }}
+            macos-arm64=${{ needs.platforms.outputs.macos_arm64 }}
+            alpine-x86_64=${{ needs.platforms.outputs.alpine_x86_64 }}
+            gpu=${{ needs.gpu.result }}
+            vulkan=${{ needs.gpu.outputs.vulkan }}
+            portable=${{ needs.portable.result }}
+            metal=${{ needs.portable.outputs.metal }}
           PACKAGE_ID: ${{ needs.native.outputs.package_id }}
         run: |
-          if [[ "$NATIVE_RESULT" != success || -z "$PACKAGE_ID" ]]; then
-            echo '::error::Release signing requires successful native validation and its exact tested package artifact.'
-            exit 1
+          status=0
+          for check in $CHECKS; do
+            if [[ "$check" != *=success ]]; then
+              echo "::error::Release signing requires success: $check"
+              status=1
+            fi
+          done
+          if [[ -z "$PACKAGE_ID" ]]; then
+            echo '::error::Release signing requires the exact tested package artifact.'
+            status=1
           fi
+          exit "$status"
+      # The successful native job seals privacy-checked files before this immutable upload.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ needs.native.outputs.package_id }}
@@ -250,16 +292,24 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  portable:
+  gpu:
     needs: [plan, vt]
-    if: ${{ !cancelled() && !failure() && (needs.plan.outputs.source == 'true' || needs.plan.outputs.gpu == 'true') }}
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.gpu == 'true' }}
+    uses: ./.github/workflows/gpu-portability.yml
+    with:
+      source: false
+      backends: '["vulkan"]'
+      vt_artifact: ${{ needs.vt.outputs.artifact }}
+
+  # Neither the source consumer nor Metal uses the Linux VT build.
+  portable:
+    needs: plan
+    if: needs.plan.outputs.source == 'true' || needs.plan.outputs.platforms == 'true'
     uses: ./.github/workflows/gpu-portability.yml
     with:
       source: ${{ needs.plan.outputs.source == 'true' }}
-      compile: ${{ needs.plan.outputs.gpu == 'true' }}
-      linux_only: ${{ inputs.mode == 'linux' }}
+      backends: ${{ needs.plan.outputs.platforms == 'true' && '["metal"]' || '[]' }}
       apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
-      vt_artifact: ${{ needs.vt.outputs.artifact }}
 
   archives:
     needs: plan

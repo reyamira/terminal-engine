@@ -16,41 +16,29 @@ te_native_build_env() {
     fi
 }
 
-te_native_rustflags() {
-    local root=$1 separator=$'\x1f' encoded remap quoted config='build.rustflags=['
-    local caller_flags=() remaps=(
-        "--remap-path-prefix=$root=/terminal-engine"
-        "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-        "--remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
-    )
-    TE_NATIVE_CARGO_FLAGS=()
-    # Cargo reads flags from one source only. Preserve the caller's selected source.
-    if [[ -n ${CARGO_ENCODED_RUSTFLAGS+set} || -n ${RUSTFLAGS+set} ]]; then
-        if [[ -n ${CARGO_ENCODED_RUSTFLAGS+set} ]]; then
-            encoded=$CARGO_ENCODED_RUSTFLAGS
-        else
-            read -r -a caller_flags <<< "$RUSTFLAGS"
-            encoded=$(IFS=$separator; printf '%s' "${caller_flags[*]-}")
-        fi
-        for remap in "${remaps[@]}"; do
-            case "$separator$encoded$separator" in
-                *"$separator$remap$separator"*) ;;
-                *) encoded+=${encoded:+$separator}$remap ;;
-            esac
-        done
-        export CARGO_ENCODED_RUSTFLAGS=$encoded
-    else
-        # Command-line arrays extend build.rustflags from Cargo configuration.
-        for remap in "${remaps[@]}"; do
-            quoted=${remap//\\/\\\\}
-            quoted=${quoted//\"/\\\"}
-            config+="\"$quoted\","
-        done
-        # Used by the calling build scripts; shell arrays cannot be exported.
-        # shellcheck disable=SC2034
-        TE_NATIVE_CARGO_FLAGS=(--config "${config}]")
-    fi
-}
+# Keep this policy in the packaged crate so producer and importer identities agree.
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/crates/native/libghostty-vt-sys/native/compiler-paths.sh"
+
+# Use the same compiler policy from Python and Node build entry points.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    set -euo pipefail
+    mode=$1 root=$2
+    shift 2
+    te_native_build_env "$root"
+    case $mode in
+        --cargo)
+            te_native_rustflags "$root" "${TE_BUILD_TARGET:-}"
+            exec "$@" "${TE_NATIVE_CARGO_FLAGS[@]}"
+            ;;
+        --cc)
+            te_native_cflags "$root"
+            compiler=$1
+            shift
+            exec "$compiler" "${TE_NATIVE_C_FLAGS[@]}" "$@"
+            ;;
+        *) echo 'Expected --cargo or --cc.' >&2; exit 2 ;;
+    esac
+fi
 
 # Keep stdout available for commands that return paths or Cargo JSON.
 te_native_timed() (

@@ -2,9 +2,10 @@
 """Resumable release preparation, checks, explicit publication and registry verification.
 
 Requires Python 3.11+, Unix flock, and the tools used by the existing release gates.
-No command commits or pushes. Only `publish` can upload crates.
+No command commits or pushes. Publication and signing handoff require explicit commands.
 """
 import argparse
+import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
@@ -12,13 +13,16 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -33,6 +37,22 @@ from build_lock import build_lock
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "target/release-driver"
 STAGES = ("fmt", "licenses", "api", "features", "registry")
+# A hosted release also runs these Linux x86_64 jobs. Local releases run the same commands
+# with the hosted compiler and profile: stage -> command, environment.
+LINUX_RUST = "1.96.0"
+LINUX_STAGES = {
+    "contracts": (("bash", "scripts/check-behavior.sh", "all"),
+                  {"CARGO_TARGET_DIR": "target/behavior/cargo"}),
+    "source": (("bash", "scripts/check-source-consumer.sh"),
+               {"CARGO_TARGET_DIR": "target/external-consumer"}),
+    "vulkan": (("bash", "scripts/check-gpu-portability.sh", "build"),
+               {"CARGO_TARGET_DIR": "target/gpu-portability", "CARGO_INCREMENTAL": "0",
+                "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0", "LIBGHOSTTY_VT_SYS_OPTIMIZE": "ReleaseFast"}),
+}
+LOCAL_STAGES = (*STAGES, *LINUX_STAGES)
+STOP_GRACE = 10  # Seconds between SIGTERM and SIGKILL.
+# These stages use separate Cargo targets, so the lanes can overlap. Each lane runs in order.
+LINUX_LANES = (("contracts",), ("source", "vulkan"))
 DIGEST_CACHE = {}
 REPOSITORY = "reyamira/terminal-engine"
 NATIVE_FEATURES = ["local", "remote", "device", "directory"]
@@ -52,6 +72,56 @@ def run(*args, capture=False, env=None, build=False):
                                 stdout=subprocess.PIPE if capture else None,
                                 pass_fds=() if descriptor is None else (descriptor,))
     return result.stdout if capture else None
+
+
+def start_group(args, env):
+    """Start a command in its own process group. The pipe closes when its last process exits.
+
+    Use wait_group for the result, then stop_groups to end and reap the group.
+    """
+    print("+ " + shlex.join(map(str, args)), flush=True)
+    alive, inherited = os.pipe()
+    try:
+        return subprocess.Popen(list(map(str, args)), cwd=ROOT, env=env, start_new_session=True,
+                                pass_fds=(inherited,)), alive
+    except BaseException:
+        os.close(alive)
+        raise
+    finally:
+        os.close(inherited)
+
+
+def wait_group(process):
+    """Return the launcher's exit code without reaping it, so the group ID stays reserved."""
+    try:
+        result = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+    except ChildProcessError:  # stop_groups reaped it first.
+        return process.wait()
+    return result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
+
+
+def stop_groups(groups):
+    """End and reap every group. Return the processes whose groups still ran.
+
+    A launcher can exit before its children do, so its own exit proves nothing about the group.
+    """
+    def ended(alive, timeout):
+        return bool(select.select([alive], [], [], timeout)[0])
+
+    active = [process for process, alive in groups if not ended(alive, 0)]
+    for process, _alive in groups:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + STOP_GRACE
+    for process, alive in groups:
+        stopped = ended(alive, max(0, deadline - time.monotonic()))
+        # A child can close the pipe and ignore SIGTERM. Always finish with SIGKILL.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        if not stopped and not ended(alive, 1):
+            print(f"Warning: a process that left group {process.pid} still runs", file=sys.stderr)
+    return active
 
 
 def git(*args):
@@ -134,6 +204,21 @@ def digest_file(path):
         raise ReleaseError(f"Input changed while hashing: {path}")
     DIGEST_CACHE[path] = (identity, checksum)
     return checksum
+
+
+def native_python_prerequisites():
+    """Load the wheel validation API before expensive release work."""
+    try:
+        from packaging.utils import parse_wheel_filename
+        from packaging.version import Version
+    except ImportError as error:
+        command = shlex.join([sys.executable, "-m", "pip", "install", "--upgrade", "packaging"])
+        raise ReleaseError(
+            f"Native release validation requires packaging for {sys.executable}. "
+            f"Install it in the release Python environment: {command}. "
+            "If this Python is system-managed, use a virtual environment."
+        ) from error
+    return parse_wheel_filename, Version
 
 
 def hash_path(digest, path, active=None):
@@ -243,10 +328,68 @@ def checked_archives(output, version, manifests, commit, clean):
     return records
 
 
-def check(baseline):
+def private_artifacts(paths):
+    """Reject non-public bytes without loading or executing candidate payloads."""
+    from artifact_privacy import require_private
+    prefixes = [str(ROOT), str(Path.home())]
+    if os.environ.get("RUNNER_TEMP"):
+        prefixes.append(os.environ["RUNNER_TEMP"])
+    return require_private(paths, forbidden_prefixes=prefixes)
+
+
+def linux_environment(stage, env):
+    """Use the hosted settings and pinned sources, not the caller's target or a prebuilt VT."""
+    result = {key: value for key, value in env.items() if key not in ("TE_CI_VT", "TE_CI_VT_MANIFEST_SHA256")}
+    return result | {"RUSTUP_TOOLCHAIN": LINUX_RUST} | LINUX_STAGES[stage][1]
+
+
+def run_linux(pending, env, jobs, record):
+    """Overlap independent checks within one job budget. Record each success; stop the rest on failure."""
+    lanes = [lane for lane in ([stage for stage in lane if stage in pending] for lane in LINUX_LANES) if lane]
+    if jobs is None or int(jobs) < len(lanes):
+        lanes = [list(pending)]
+    else:
+        env = dict(env, CARGO_BUILD_JOBS=str(int(jobs) // len(lanes)))
+    groups, futures = [], {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(lanes))
+
+    def start(lane):
+        process, alive = start_group(LINUX_STAGES[lane[0]][0], linux_environment(lane[0], env))
+        groups.append((process, alive))
+        futures[pool.submit(wait_group, process)] = lane
+
+    try:
+        for lane in lanes:
+            start(lane)
+        while futures:
+            done = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED).done
+            # Keep a success that finished together with a failure.
+            for future in sorted(done, key=lambda item: item.result() != 0):
+                stage, *rest = futures.pop(future)
+                if future.result():
+                    raise subprocess.CalledProcessError(future.result(), LINUX_STAGES[stage][0])
+                record(stage)
+                if rest:
+                    start(rest)
+    finally:
+        try:
+            stop_groups(groups)
+        finally:
+            pool.shutdown(wait=True)
+            for _process, alive in groups:
+                os.close(alive)
+
+
+def check(baseline, *, expected=None, jobs=None, linux=False):
+    """Run or resume checks. A jobs limit reaches the stages, not the input identity.
+
+    Publication needs only STAGES. A local release sets linux to add LINUX_STAGES.
+    """
     version, manifests = packages()
     tools = tool_identity()
     identity, commit = fingerprint(baseline, tools)
+    if expected is not None and identity != expected:
+        raise ReleaseError("Local release verification inputs changed; use a new output directory")
     directory = STATE / "checks" / identity
     receipt_path = directory / "receipt.json"
     receipt = load(receipt_path) if receipt_path.exists() else {
@@ -256,7 +399,8 @@ def check(baseline):
     if (receipt.get("schema") != 1 or receipt.get("fingerprint") != identity
             or receipt.get("commit") != commit or receipt.get("version") != version
             or receipt.get("baseline") != baseline or not isinstance(completed, list)
-            or completed != list(STAGES[:len(completed)])):
+            or completed != [stage for stage in LOCAL_STAGES if stage in completed]
+            or completed[:len(STAGES)] != list(STAGES[:len(completed)])):
         raise ReleaseError("Invalid or incompatible check receipt; no cached stage can be reused")
     output = directory / "registry"
     commands = {
@@ -266,22 +410,36 @@ def check(baseline):
         "features": ("bash", "scripts/check-release.sh", baseline, "--features-only"),
         "registry": ("bash", "scripts/prepare-registry.sh", "--dry-run", str(output)),
     }
-    for stage in STAGES:
+
+    def record(stage):
+        if fingerprint(baseline, tools)[0] != identity:
+            raise ReleaseError("Release inputs changed during check; no successful stage was recorded")
+        if stage == "registry":
+            receipt["archives"] = checked_archives(output, version, manifests, commit,
+                                                   clean=not git("status", "--porcelain", "--untracked-files=all"))
+        receipt["completed"] = [name for name in LOCAL_STAGES if name in (*receipt["completed"], stage)]
+        save(receipt_path, receipt)
+
+    env = dict(os.environ) if jobs is None else dict(os.environ, CARGO_BUILD_JOBS=str(jobs))
+    required = LOCAL_STAGES if linux else STAGES
+    for stage in required:
         if stage in receipt["completed"]:
             print(f"Reusing successful stage: {stage}")
-        else:
-            run(*commands[stage], build=stage in ("api", "features", "registry"))
-            if fingerprint(baseline, tools)[0] != identity:
-                raise ReleaseError("Release inputs changed during check; no successful stage was recorded")
-            if stage == "registry":
-                receipt["archives"] = checked_archives(output, version, manifests, commit,
-                                                       clean=not git("status", "--porcelain", "--untracked-files=all"))
-            receipt["completed"].append(stage)
-            save(receipt_path, receipt)
+    pending = [stage for stage in required if stage not in receipt["completed"]]
+    for stage in pending:
+        if stage in STAGES:
+            run(*commands[stage], env=env, build=stage in ("api", "features", "registry"))
+            record(stage)
+    if pending := [stage for stage in pending if stage in LINUX_STAGES]:
+        if subprocess.run(["rustup", "run", LINUX_RUST, "cargo", "--version"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            run("rustup", "toolchain", "install", LINUX_RUST, "--profile", "minimal", "--no-self-update")
+        run_linux(pending, env, jobs, record)
     archives = checked_archives(output, version, manifests, commit,
                                 clean=not git("status", "--porcelain", "--untracked-files=all"))
     if archives != receipt.get("archives"):
         raise ReleaseError("Checked artifacts changed; remove this check receipt and run check again")
+    private_artifacts([Path(record["path"]) for record in archives.values()])
     if fingerprint(baseline, tools)[0] != identity:
         raise ReleaseError("Release inputs changed during check")
     save(STATE / "verified.json", receipt)
@@ -360,12 +518,13 @@ def publish(version, baseline, resume):
     receipt = load(STATE / "verified.json")
     if (receipt.get("fingerprint") != identity or receipt.get("commit") != commit
             or receipt.get("version") != version or receipt.get("baseline") != baseline
-            or receipt.get("completed") != list(STAGES)):
+            or (receipt.get("completed") or [])[:len(STAGES)] != list(STAGES)):
         raise ReleaseError("No completed verification for these exact release inputs; run check BASELINE")
     output = STATE / "checks" / identity / "registry"
     archives = checked_archives(output, version, manifests, commit, clean=True)
     if archives != receipt.get("archives"):
         raise ReleaseError("Verified archives changed; publication is blocked")
+    private_artifacts([Path(record["path"]) for record in archives.values()])
     path = STATE / "publications" / f"{version}.json"
     publication = load(path) if path.exists() else {"fingerprint": identity, "commit": commit, "packages": {}}
     if publication.get("fingerprint") != identity or publication.get("commit") != commit:
@@ -497,6 +656,7 @@ def native_baselines(output):
 
 def native_payload(directory, version, commit):
     """Check all seven exact tested packages without loading or rebuilding native code."""
+    parse_wheel_filename, Version = native_python_prerequisites()
     from native_package import GLIBC_LIMIT, sdk_archive_name, sdk_is_stable
     from native_distributions import LANGUAGES as DISTRIBUTIONS, package_name, validate_package
     archive = directory / sdk_archive_name(version)
@@ -537,8 +697,6 @@ def native_payload(directory, version, commit):
             or info["variant"] != "directory" or info["source"] != record["source"]
             or info["target"] != record["target"] or wheel_library_digest != library_digest):
         raise ReleaseError("Tested wheel and tested C SDK do not contain the same full-feature library")
-    from packaging.utils import parse_wheel_filename
-    from packaging.version import Version
     name, wheel_version, _build, tags = parse_wheel_filename(wheel.name)
     if (name != "terminal-engine-bindings" or wheel_version != Version(version + "+directory")
             or {str(tag) for tag in tags} != {"py3-none-linux_x86_64"}
@@ -564,6 +722,7 @@ def seal_native(directory):
     if git("status", "--porcelain", "--untracked-files=all"):
         raise ReleaseError("Native release export requires a clean source checkout")
     record = native_payload(directory, version, commit)
+    private_artifacts([directory])
     record["compatibility"] = {
         "initial_stable_bootstrap": os.environ.get("TE_SDK_BASELINE_BOOTSTRAP") == "1",
         "baseline_sha256": {
@@ -644,6 +803,16 @@ def main():
     native = commands.add_parser("native-artifacts", help="download and verify exact tested native release artifacts; never upload")
     native.add_argument("run", type=int)
     native.add_argument("--output", type=Path, required=True)
+    local_command = commands.add_parser("local", help="resume a clean exact-source local release; never upload or dispatch")
+    local_command.add_argument("baseline", type=version_argument)
+    local_command.add_argument("--output", type=Path)
+    local_command.add_argument("--commit", help="require this exact full candidate commit at HEAD")
+    receipt = commands.add_parser("receipt", help="revalidate a completed local release without building")
+    receipt.add_argument("directory", type=Path)
+    receipt.add_argument("--commit", help="require this exact full candidate commit at HEAD")
+    handoff = commands.add_parser("handoff", add_help=False, help="explicit separate signing handoff commands")
+    handoff.add_argument("arguments", nargs=argparse.REMAINDER)
+    handoff.add_argument("-h", "--help", action="store_true", dest="handoff_help")
     args = parser.parse_args()
     try:
         with locked():
@@ -652,6 +821,16 @@ def main():
                 packages(args.version)
             elif args.command == "check":
                 check(args.baseline)
+            elif args.command in ("local", "receipt"):
+                import local_release
+                if args.command == "local":
+                    local_release.local(args.baseline, args.output, args.commit)
+                else:
+                    record = local_release.validate_receipt(args.directory, args.commit)
+                    print(f"Validated local release: {record['version']}, {record['commit']}")
+            elif args.command == "handoff":
+                import local_handoff
+                return local_handoff.main(["--help"] if args.handoff_help else args.arguments)
             elif args.command == "native-baselines":
                 native_baselines(args.output.resolve())
             elif args.command == "seal-native":
@@ -675,4 +854,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["release"] = sys.modules[__name__]
     sys.exit(main())

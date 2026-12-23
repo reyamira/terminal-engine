@@ -8,7 +8,37 @@ import subprocess
 
 
 CONTRACTS = {"core", "remote", "bindings", "operations"}
-ROUTINE = CONTRACTS | {"source", "gpu", "clients", "browser"}
+ROUTINE = CONTRACTS | {"source", "gpu", "clients", "browser", "privacy", "release"}
+
+# Scripts with exactly known consumers. They never reach the directory rules below.
+# "release" means the plan job runs scripts/test-release-tools.py. No PR build executes
+# the release driver, its trust checks or the local producers.
+OWNERS = dict.fromkeys((
+    ".github/workflows/sign-local.yml",
+    "scripts/release.py", "scripts/local_release.py", "scripts/ci-local.py",
+    "scripts/local_handoff.py", "scripts/verify_local_release.py",
+    "scripts/local_browser.py", "scripts/local-browser.sh",
+    "scripts/local_native_inputs.py", "scripts/local_native_source.py", "scripts/local-native.sh",
+    "scripts/local-native-container.sh", "scripts/local-native.Dockerfile",
+    "scripts/check-release.sh", "scripts/check-api.py", "scripts/check-api-test.py",
+    "scripts/api_surface.py", "scripts/prepare-registry.sh", "scripts/check-path-reproducibility.py",
+    "scripts/package-tools.sh", "scripts/install-native-sdk.sh",
+    "scripts/test-release-tools.py",
+), {"release"}) | {
+    # The hosted source job and the local release run the same consumer check.
+    "scripts/check-source-consumer.sh": {"source"},
+    # Release helpers that builds also execute.
+    "scripts/browser_package.py": {"browser", "clients", "release"},
+    "scripts/build_lock.py": {"clients", "release"},
+    "scripts/native-build-env.sh": CONTRACTS | {"browser", "clients", "release"},
+    "scripts/release_versions.py": {"browser", "clients", "release", "source"},
+    "scripts/native_distributions.py": {"clients", "release"},
+    "scripts/native_package.py": {"clients", "privacy", "release"},
+    "scripts/artifact_privacy.py": {"privacy"},
+    "scripts/artifact_sensitive.py": {"privacy"},
+    "scripts/test-artifact-privacy.py": {"privacy"},
+    "scripts/test-artifact-sensitive.py": {"privacy"},
+}
 
 
 def affected(paths):
@@ -16,6 +46,9 @@ def affected(paths):
     checks = set()
     for path in paths:
         if path.startswith(("docs/", "website/")) or path in (".gitignore", "README.md"):
+            continue
+        if path in OWNERS:
+            checks.update(OWNERS[path])
             continue
         if path.startswith(("crates/", "src/", "resources/", "scripts/", "examples/", "tests/", "fuzz/", "LICENSE")):
             checks.add("source")
@@ -35,18 +68,14 @@ def affected(paths):
             checks.add("clients")
             if path.startswith("crates/bindings/src/") or path == "crates/bindings/Cargo.toml":
                 checks.add("bindings")
-        elif path.startswith(("crates/wasm/", "scripts/package-browser", "scripts/browser_package")):
+        elif path.startswith(("crates/wasm/", "scripts/package-browser")):
             checks.add("browser")
-            if path == "scripts/browser_package.py":
-                checks.add("clients")  # Also used for native notices.
-        elif path in ("scripts/sdk-runner-metrics.py", "scripts/release.py", "scripts/install-native-sdk.sh"):
-            checks.add("clients")
         elif path.startswith(("scripts/native", "scripts/check-native-", "scripts/report-native-",
-                              "scripts/replay-native-", "scripts/build_lock", "LICENSE")):
+                              "scripts/replay-native-", "LICENSE")) or path == "scripts/sdk-runner-metrics.py":
             checks.add("clients")
         elif path in ("scripts/check-gpu-portability.sh", ".github/workflows/gpu-portability.yml"):
             checks.update(("source", "gpu"))
-        elif path == ".github/workflows/behavior.yml":
+        elif path in (".github/workflows/behavior.yml", "scripts/check-behavior.sh"):
             checks.update(CONTRACTS)
         elif path == ".github/workflows/native-sdk.yml":
             checks.add("clients")
@@ -111,11 +140,18 @@ def git(*args):
 
 def plan(event, payload, repo):
     if event == "workflow_dispatch":
-        if payload.get("inputs", {}).get("mode") == "prebuild-vt":
+        # A dispatch without inputs uses the declared default, full.
+        mode = payload.get("inputs", {}).get("mode") or "full"
+        if mode in ("prebuild-vt", "platform"):
             if payload["ref"] not in ("main", "refs/heads/main") or payload["repository"]["fork"]:
-                raise ValueError("Only the upstream main branch can publish VT prebuilts")
+                raise ValueError(f"Mode {mode} requires the upstream main branch")
+            if mode == "platform":
+                # privacy and release add only plan-job tests, never a build.
+                return {"platforms", "privacy", "release"}, "Platform-only companion to a local release"
             return {"seed-vt"}, "Prepare only the Linux CI dependency"
-        return ROUTINE, "Manual validation"
+        if mode == "linux":
+            return ROUTINE, "Manual validation"
+        return ROUTINE | {"platforms"}, "Manual validation"
     proof = None
     if event == "pull_request":
         base = payload["pull_request"]["base"]["sha"]
@@ -145,7 +181,7 @@ def main():
     with open(env["GITHUB_OUTPUT"], "a") as output:
         print("groups=" + ",".join(sorted(checks & CONTRACTS)), file=output)
         print(f"vt={vt_mode(checks)}", file=output)
-        for name in sorted(ROUTINE - CONTRACTS):
+        for name in sorted(ROUTINE - CONTRACTS | {"platforms"}):
             print(f"{name}={str(name in checks).lower()}", file=output)
     with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
         print(reason, file=summary)

@@ -218,13 +218,23 @@ pub(super) async fn loopback(key: SecretKey) -> Result<Endpoint> {
 pub struct DeviceClient {
     endpoint: Endpoint,
     addr: std::sync::RwLock<EndpointAddr>,
+    dial_timeout: Duration,
 }
 impl DeviceClient {
     pub async fn new(addr: EndpointAddr, key: SecretKey) -> Result<Self> {
+        Self::with_dial_timeout(addr, key, DEADLINE).await
+    }
+
+    pub(crate) async fn with_dial_timeout(
+        addr: EndpointAddr,
+        key: SecretKey,
+        dial_timeout: Duration,
+    ) -> Result<Self> {
         Self::validate_local_addr(&addr)?;
         Ok(Self {
             endpoint: loopback(key).await?,
             addr: std::sync::RwLock::new(addr),
+            dial_timeout,
         })
     }
 
@@ -257,10 +267,13 @@ impl DeviceClient {
     /// Read the daemon's public identity through the pinned local endpoint.
     /// Requires an approved application, publisher, or the owner key.
     pub async fn device_id(&self) -> Result<EndpointId> {
-        let conn = timeout(DEADLINE, self.endpoint.connect(self.local_addr(), LOCAL))
-            .await
-            .map_err(lost)?
-            .map_err(lost)?;
+        let conn = timeout(
+            self.dial_timeout,
+            self.endpoint.connect(self.local_addr(), LOCAL),
+        )
+        .await
+        .map_err(lost)?
+        .map_err(lost)?;
         let rpc = irpc::Client::<LocalProtocol>::boxed(conn.clone());
         let result = timeout(DEADLINE, rpc.rpc(DeviceId)).await;
         conn.close(0u32.into(), b"complete");
@@ -289,7 +302,7 @@ impl DeviceClient {
             TYPED_LOCAL.to_vec(),
             LOCAL.to_vec(),
         ]);
-        timeout(DEADLINE, async {
+        timeout(self.dial_timeout, async {
             self.endpoint
                 .connect_with_opts(self.local_addr(), INPUT_IMAGES_LOCAL, options)
                 .await
@@ -320,7 +333,7 @@ impl DeviceClient {
             TYPED_LOCAL.to_vec(),
             LOCAL.to_vec(),
         ]);
-        let conn = timeout(DEADLINE, async {
+        let conn = timeout(self.dial_timeout, async {
             self.endpoint
                 .connect_with_opts(self.local_addr(), IMAGES_LOCAL, options)
                 .await

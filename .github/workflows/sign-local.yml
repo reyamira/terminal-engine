@@ -1,0 +1,241 @@
+name: Approve and sign local release
+run-name: local signing / ${{ inputs.commit }} / asset ${{ inputs.asset_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Exact clean main commit used for the local build
+        required: true
+        type: string
+      asset_id:
+        description: Immutable public bundle asset ID from the local-signing/COMMIT draft
+        required: true
+        type: string
+      bundle_sha256:
+        description: Independently checked SHA256 of the exact public bundle bytes
+        required: true
+        type: string
+      platform_run:
+        description: Run ID of the successful Terminal Engine CI platform, full or release dispatch for this commit
+        required: true
+        type: string
+      approve:
+        description: Approve these exact local bytes; this is not a hosted build or publication
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-signing-${{ inputs.asset_id }}
+  cancel-in-progress: false
+
+jobs:
+  retrieve:
+    name: Retrieve the approved draft asset without repository code
+    if: &approved >-
+      github.event_name == 'workflow_dispatch' && inputs.approve &&
+      github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork &&
+      github.ref == 'refs/heads/main' && inputs.commit == github.sha &&
+      vars.LOCAL_RELEASE_APPROVER != '' && github.actor == vars.LOCAL_RELEASE_APPROVER &&
+      github.triggering_actor == vars.LOCAL_RELEASE_APPROVER
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # GitHub shows draft releases only to tokens with write access. This job only reads them.
+      contents: write
+    outputs:
+      artifact_id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      # No checkout, extraction or execution here. Later jobs never receive this token.
+      - name: Require the exact approved draft asset and download its bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$ASSET_ID" =~ ^[1-9][0-9]*$ && "$BUNDLE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$COMMIT" == "$GITHUB_SHA" ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp > "$RUNNER_TEMP/releases.json"
+          jq -e --arg id "$ASSET_ID" --arg tag "local-signing/$COMMIT" '
+            [.[][] | select(any(.assets[]; (.id | tostring) == $id))] |
+            length == 1 and .[0].draft == true and .[0].prerelease == true and .[0].tag_name == $tag
+          ' "$RUNNER_TEMP/releases.json" >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "$RUNNER_TEMP/asset.json"
+          jq -e --arg name "local-public-$COMMIT.tar.gz" --arg digest "sha256:$BUNDLE_SHA256" '
+            .name == $name and .state == "uploaded" and .size > 0 and .size <= 4294967296 and .digest == $digest
+          ' "$RUNNER_TEMP/asset.json" >/dev/null
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "$RUNNER_TEMP/public-bundle.tar.gz"
+          printf '%s  %s\n' "$BUNDLE_SHA256" "$RUNNER_TEMP/public-bundle.tar.gz" | sha256sum --check --strict
+      - name: Pass the unchanged bytes to verification
+        id: bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: retrieved-local-bundle-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/public-bundle.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    name: Verify approved local bytes without signing rights
+    needs: retrieve
+    if: *approved
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      attempt: ${{ github.run_attempt }}
+      artifact_id: ${{ steps.payload.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
+    steps:
+      - name: Refuse to sign again after this run produced a signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --paginate --slurp > "$RUNNER_TEMP/artifacts.json"
+          jq -e --arg name "signed-local-release-$COMMIT" '
+            length > 0 and all(.[].artifacts[]; .name != $name)
+          ' "$RUNNER_TEMP/artifacts.json" >/dev/null
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the hosted platform results for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM_RUN: ${{ inputs.platform_run }}
+        run: |
+          set -euo pipefail
+          [[ "$PLATFORM_RUN" =~ ^[1-9][0-9]*$ ]]
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$PLATFORM_RUN"
+          gh api "$run" > "$RUNNER_TEMP/platform-run.json"
+          gh api "$run/jobs?filter=all&per_page=100" --paginate --slurp > "$RUNNER_TEMP/platform-jobs.json"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.retrieve.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/retrieved
+      - name: Recheck the approved digest of the retrieved bytes
+        env:
+          BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$BUNDLE_SHA256" "$RUNNER_TEMP/retrieved/public-bundle.tar.gz" | sha256sum --check --strict
+      - name: Validate evidence, package privacy and structure without executing payloads
+        id: verify
+        env:
+          COMMIT: ${{ inputs.commit }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+          APPROVER: ${{ vars.LOCAL_RELEASE_APPROVER }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_local_release.py --archive "$RUNNER_TEMP/retrieved/public-bundle.tar.gz" \
+            --sha256 "$BUNDLE_SHA256" --commit "$COMMIT" --asset-id "$ASSET_ID" \
+            --approver "$APPROVER" --output "$RUNNER_TEMP/verified" \
+            --platform-run "$RUNNER_TEMP/platform-run.json" --platform-jobs "$RUNNER_TEMP/platform-jobs.json"
+          printf 'manifest_sha256=%s\n' "$(jq -er .public_manifest_sha256 "$RUNNER_TEMP/verified/local-origin.json")" >> "$GITHUB_OUTPUT"
+          {
+            echo '### Explicit local-origin approval'
+            printf 'Source: %s\n\nAsset ID: %s\n\nApproved bundle SHA256: %s\n\n' "$COMMIT" "$ASSET_ID" "$BUNDLE_SHA256"
+            printf 'Approving dispatch actor: %s\n\n' "$APPROVER"
+            echo 'Hosted jobs checked the other platforms from the same source commit. Linux x86_64 results are local claims.'
+            echo 'Hosted static verification does not prove local source-to-binary correspondence or repeat runtime and hardware checks.'
+            echo 'No release is published or replaced by this workflow.'
+            echo '```json'
+            cat "$RUNNER_TEMP/verified/verification.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Freeze the verified bytes for this run
+        id: payload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-local-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign only the approved imported bytes
+    needs: verify
+    if: >-
+      needs.verify.result == 'success' && needs.verify.outputs.artifact_id != '' &&
+      github.event_name == 'workflow_dispatch' && inputs.approve &&
+      github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main' &&
+      inputs.commit == github.sha && vars.LOCAL_RELEASE_APPROVER != '' &&
+      github.actor == vars.LOCAL_RELEASE_APPROVER && github.triggering_actor == vars.LOCAL_RELEASE_APPROVER
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # No checkout, package installation, build, extraction or candidate execution here.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          merge-multiple: true
+          path: signed
+      - name: Recheck immutable payload and explicit approval before signing
+        working-directory: signed
+        env:
+          COMMIT: ${{ inputs.commit }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+          MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          APPROVER: ${{ vars.LOCAL_RELEASE_APPROVER }}
+          PLATFORM_RUN: ${{ inputs.platform_run }}
+          VERIFIED_ATTEMPT: ${{ needs.verify.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$VERIFIED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo '::error::Rerun all jobs. A signing attempt must follow verification in the same attempt.'
+            exit 1
+          fi
+          printf '%s  %s\n' "$BUNDLE_SHA256" "local-public-$COMMIT.tar.gz" | sha256sum --check --strict
+          printf '%s  public-manifest.json\n' "$MANIFEST_SHA256" | sha256sum --check --strict
+          sha256sum --check --strict subjects.sha256
+          jq -e --arg commit "$COMMIT" --arg asset "$ASSET_ID" --arg digest "$BUNDLE_SHA256" \
+            --arg manifest "$MANIFEST_SHA256" --arg actor "$APPROVER" --argjson run "$PLATFORM_RUN" '
+            .schema == 1 and .origin == "local-linux" and .verification == "hosted-static" and
+            .source == {repository: "reyamira/terminal-engine", commit: $commit, ref: "refs/heads/main"} and
+            .approval == {method: "workflow_dispatch", actor: $actor, asset_id: $asset, bundle_sha256: $digest} and
+            .public_manifest_sha256 == $manifest and
+            .release_evidence.hosted_platforms.run_id == $run and
+            .release_evidence.hosted_platforms.commit == $commit
+          ' local-origin.json >/dev/null
+      - name: Attest local origin, not SLSA build provenance
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            signed/native/*
+            signed/browser/*
+            signed/public-manifest.json
+            signed/local-public-*.tar.gz
+          predicate-type: https://terminal-engine.dev/attestations/local-release/v1
+          predicate-path: signed/local-origin.json
+          create-storage-record: false
+      - name: Preserve the offline attestation with the unchanged approved bytes
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp -- "$BUNDLE" signed/attestation.jsonl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-local-release-${{ inputs.commit }}
+          path: signed/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30

@@ -11,6 +11,8 @@ mod images;
 mod opengl;
 #[path = "source.rs"]
 mod pinned_source;
+#[path = "build/privacy.rs"]
+mod privacy;
 #[path = "build/renderer.rs"]
 mod renderer;
 #[path = "build/shell.rs"]
@@ -26,6 +28,9 @@ pub use pinned_source::{global_cache_dir, zig};
 
 pub fn stage_source(out: &Path, stage: &Path) {
     pinned_source::extract_source(out, stage);
+    if env::var_os("TE_PRIVATE_BUILD").is_some() {
+        privacy::adapt(stage);
+    }
     if cfg!(feature = "kitty-graphics") && env::var("TARGET").unwrap().starts_with("wasm") {
         wasm::enable_images(stage);
     }

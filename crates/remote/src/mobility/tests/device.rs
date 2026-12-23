@@ -5,6 +5,22 @@ use crate::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+// Exercise the real recovery path without spending production's 10 s reconnect
+// or 15 s local dial budget on the deliberately stopped peer.
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn start_daemon(directory: &std::path::Path) -> Result<Device> {
+    Device::start_with_client_config(
+        &directory.join("device"),
+        Config::default(),
+        crate::ClientConfig {
+            reconnect_timeout: RECOVERY_TIMEOUT,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 struct LocalDevice {
     directory: tempfile::TempDir,
     daemon: Device,
@@ -15,9 +31,15 @@ impl LocalDevice {
     async fn start() -> Result<Self> {
         let directory = tempfile::tempdir()?;
         registry::initialize(&directory.path().join("device"))?;
-        let daemon = Device::start(&directory.path().join("device"), Config::default()).await?;
-        let app =
-            Arc::new(DeviceClient::new(daemon.local_addr().clone(), SecretKey::generate()).await?);
+        let daemon = start_daemon(directory.path()).await?;
+        let app = Arc::new(
+            DeviceClient::with_dial_timeout(
+                daemon.local_addr().clone(),
+                SecretKey::generate(),
+                RECOVERY_TIMEOUT,
+            )
+            .await?,
+        );
         control(
             &directory.path().join("device"),
             Control::SetApp {
@@ -100,6 +122,8 @@ async fn daemon_restart_recovers_read_only_and_app_revocation_is_fatal() -> Resu
                 state(&mut received).await,
                 SynchronizationState::Synchronized(_)
             ));
+            // Synchronization precedes the outage. The next watch can already be
+            // admitted or still dialing; either failure must publish Offline.
             let LocalDevice {
                 directory,
                 daemon,
@@ -112,8 +136,7 @@ async fn daemon_restart_recovers_read_only_and_app_revocation_is_fatal() -> Resu
             ));
             // The owner supplies the new pinned address. There is no ambient discovery
             // or trust in a changed daemon identity, and the application key stays fixed.
-            let restored =
-                Device::start(&directory.path().join("device"), Config::default()).await?;
+            let restored = start_daemon(directory.path()).await?;
             app.replace_local_addr(restored.local_addr().clone())?;
             signal.notify(RecoveryEvent::Retry);
             assert!(matches!(
@@ -180,6 +203,8 @@ async fn upstream_outage_goes_offline_then_restarts_without_writer_reclaim() -> 
                 state(&mut received).await,
                 SynchronizationState::Synchronized(_)
             ));
+            // Stop the real upstream before recovery, and keep it absent until
+            // the broker's bounded read-only replacement publishes Offline.
             server.shutdown().await;
             endpoint.close().await;
             assert!(matches!(

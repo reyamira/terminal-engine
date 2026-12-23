@@ -56,11 +56,15 @@ let package = Package(
     ]
 )
 SWIFT
+# Full checks keep release optimization; routine CI adds -Onone.
 options=(--package-path "$consumer" --scratch-path "$build/products"
     --cache-path "$build/cache/swiftpm" --configuration release)
+strip_debug=()
 # GNU ld must resolve the native dependency without a build-directory runtime path.
 if [[ $(uname -s) == Linux ]]; then
     command -v ld.bfd >/dev/null || { echo 'Linux Swift proofs require GNU ld.bfd.' >&2; exit 2; }
+    command -v objcopy >/dev/null || { echo 'Linux Swift proofs require objcopy.' >&2; exit 2; }
+    strip_debug=(objcopy --strip-debug)
     options+=(-Xswiftc -use-ld=bfd)
 fi
 # Routine CI checks keep the installed consumer and replay, without optimization.
@@ -87,11 +91,18 @@ binaries=$(consume --show-bin-path)
 
 client=$build/client
 mkdir -p "$client"/{bin,lib}
-cp "$binaries"/{LocalProof,RemoteProof,DeviceProof} "$client/bin/"
+# SwiftPM can append -g after custom compiler flags. Remove debug data only from
+# these staged replay executables, never from the SDK or Swift build products.
+for proof in LocalProof RemoteProof DeviceProof; do
+    cp "$binaries/$proof" "$client/bin/"
+    if ((${#strip_debug[@]})); then
+        "${strip_debug[@]}" "$client/bin/$proof"
+    fi
+done
 cp "$installed/$library" "$client/lib/"
 cp "$bindings/conformance/local-pty.tsv" "$bindings/swift/replay.sh" "$sdk/schema.json" "$client/"
 
-"$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out"
+"$PYTHON" -I "$root/scripts/native-sdk-baseline.py" seal "$out" --language swift
 # Run the package's native library before the replacement harness can replace it.
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT

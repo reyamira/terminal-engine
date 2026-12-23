@@ -7,9 +7,9 @@ on:
         description: 'Build the independent source consumer'
         type: boolean
         required: true
-      compile:
-        description: 'Compile and link the Linux Vulkan consumers'
-        type: boolean
+      backends:
+        description: 'JSON list of backends to compile and link: vulkan (Linux VT) or metal, or [] for none'
+        type: string
         required: true
       apple_runner:
         description: 'Metal compile provider: blacksmith or github'
@@ -18,10 +18,12 @@ on:
       vt_artifact:
         type: string
         default: ''
-      linux_only:
-        description: 'Build only the routine Linux source and Vulkan consumers'
-        type: boolean
-        default: false
+    outputs:
+      # A call can succeed with skipped jobs. Only the last step of a successful backend sets its own output.
+      vulkan:
+        value: ${{ jobs.compile.outputs.vulkan }}
+      metal:
+        value: ${{ jobs.compile.outputs.metal }}
   workflow_dispatch:
     inputs:
       apple_runner:
@@ -56,8 +58,9 @@ jobs:
 
   source:
     name: Independent source consumer
+    # A direct dispatch has no backends input. Calls keep the event of their caller.
     if: >-
-      (inputs.source || github.event_name == 'workflow_dispatch') &&
+      (inputs.source || !inputs.backends) &&
       !(inputs.linux_only && (inputs.hardware || inputs.windows))
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -78,17 +81,8 @@ jobs:
           key: gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-
-      - name: Fetch locked Rust dependencies
-        run: cargo fetch --locked
-      - name: Check locked dependency licenses
-        run: python3 scripts/check-licenses.py
-      - name: Package all local dependencies
-        run: bash scripts/package-source.sh
-      - name: Build an independent pure Rust consumer
-        run: |
-          mkdir -p target/source-check
-          tar -xzf target/packages/terminal-engine-source.tar.gz -C target/source-check
-          bash scripts/check-external-consumer.sh --source target/source-check/terminal-engine --features ""
+      - name: Check licenses and build a packaged pure Rust consumer
+        run: bash scripts/check-source-consumer.sh
       - name: Remove workspace outputs before caching source dependencies
         if: &save-source-cache >-
           github.ref == 'refs/heads/main' && !github.event.pull_request &&
@@ -110,25 +104,29 @@ jobs:
 
   compile:
     name: ${{ matrix.backend }} / native compile and link
+    # A caller cannot request a macOS runner from a pull request.
     if: >-
-      (inputs.compile || github.event_name == 'workflow_dispatch') &&
+      inputs.backends != '[]' &&
+      (github.event_name == 'workflow_dispatch' || inputs.backends == '["vulkan"]') &&
       !(inputs.linux_only && (inputs.hardware || inputs.windows))
     permissions:
       contents: read
       packages: read
       attestations: read
     # Hosted runners prove compilation and linking, not GPU hardware support.
-    # A caller cannot request a macOS runner from a pull request.
     runs-on: >-
       ${{ matrix.backend == 'metal' &&
           (!github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'macos-15') ||
           fromJSON('{"vulkan":"ubuntu-24.04","dx12":"windows-2025"}')[matrix.backend] }}
     timeout-minutes: 20
+    outputs:
+      vulkan: ${{ steps.completed.outputs.vulkan }}
+      metal: ${{ steps.completed.outputs.metal }}
     strategy:
       fail-fast: false
       matrix:
         backend: >-
-          ${{ fromJSON((github.event_name != 'workflow_dispatch' || inputs.linux_only) && '["vulkan"]' ||
+          ${{ fromJSON(inputs.backends || inputs.linux_only && '["vulkan"]' ||
                        inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]') }}
     defaults:
       run:
@@ -195,6 +193,9 @@ jobs:
       - name: Report compilation coverage
         if: always()
         run: echo 'Compilation job only. See its build result. No GPU hardware was verified.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Record completed compilation
+        id: completed
+        run: echo '${{ matrix.backend }}=success' >> "$GITHUB_OUTPUT"
 
   hardware:
     name: metal / physical GPU execution and readback

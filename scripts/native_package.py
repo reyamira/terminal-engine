@@ -75,10 +75,30 @@ EMBEDDED_NOTICES = {
     "sha1_smol": ["src/simd.rs"],
     "spin": ["src/barrier.rs"],
 }
-# Caller settings that change the library without changing the source revision.
-BUILD_SETTINGS = re.compile(
-    r"RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CFLAGS|CXXFLAGS|CARGO_PROFILE_RELEASE_\w+"
-    r"|LIBGHOSTTY_VT_SYS_\w+|TERMINAL_ENGINE_GLIBC|TE_SDK_COMPAT_BUILD")
+# Only typed settings belong in public provenance. Free-form flags can contain
+# source roots, credentials, compiler wrapper paths, or linker search directories.
+COMPILER_FLAG_VARIABLES = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS")
+PROFILE_SETTINGS = {
+    "OPT_LEVEL": r"[0-3sz]",
+    "LTO": r"true|false|off|thin|fat",
+    "DEBUG": r"[0-2]|true|false|none|limited|full|line-tables-only",
+    "SPLIT_DEBUGINFO": r"off|packed|unpacked",
+    "STRIP": r"true|false|none|debuginfo|symbols",
+    "DEBUG_ASSERTIONS": r"true|false",
+    "OVERFLOW_CHECKS": r"true|false",
+    "PANIC": r"unwind|abort",
+    "CODEGEN_UNITS": r"[0-9]+",
+    "INCREMENTAL": r"true|false",
+}
+PUBLIC_BUILD_SETTINGS = {
+    **{f"CARGO_PROFILE_RELEASE_{prefix}{name}": re.compile(pattern)
+       for prefix in ("", "BUILD_OVERRIDE_") for name, pattern in PROFILE_SETTINGS.items()},
+    "LIBGHOSTTY_VT_SYS_OPTIMIZE": re.compile(r"Debug|ReleaseSafe|ReleaseFast|ReleaseSmall"),
+    "LIBGHOSTTY_VT_SYS_CPU": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*"),
+    "TERMINAL_ENGINE_GLIBC": re.compile(r"[0-9]+\.[0-9]+"),
+    "TE_SDK_COMPAT_BUILD": re.compile(r"[01]"),
+    "TE_NATIVE_BUILD_EPOCH": re.compile(r"[0-9]+"),
+}
 
 
 def output(*command):
@@ -182,6 +202,19 @@ def identify(library):
             "import terminal_engine_bindings as te; print(te.native_build_info())", client))
 
 
+def public_build_settings(environ):
+    settings = {}
+    for name, pattern in sorted(PUBLIC_BUILD_SETTINGS.items()):
+        value = environ.get(name, "")
+        if not value or (name, value) == ("TE_SDK_COMPAT_BUILD", "0"):
+            continue
+        if not pattern.fullmatch(value):
+            raise ValueError(f"Unsupported public build setting: {name}")
+        settings[name] = value
+    flags = [name for name in COMPILER_FLAG_VARIABLES if environ.get(name)]
+    return settings, flags
+
+
 def source_record(profile):
     """Describe the inputs of a library that this checkout just built."""
     pins = dict(re.findall(r'^pub const (\w+): &str = "([^"]*)";',
@@ -191,8 +224,7 @@ def source_record(profile):
     if (ROOT / ".git").exists():
         commit = output("git", "rev-parse", "HEAD").strip()
         dirty = bool(output("git", "status", "--porcelain", "--untracked-files=all"))
-    settings = {name: value for name, value in sorted(os.environ.items())
-                if BUILD_SETTINGS.fullmatch(name) and value and (name, value) != ("TE_SDK_COMPAT_BUILD", "0")}
+    settings, compiler_flags = public_build_settings(os.environ)
     return {
         "repository": "https://github.com/reyamira/terminal-engine",
         "commit": commit, "dirty": dirty,
@@ -200,7 +232,7 @@ def source_record(profile):
         "ghostty_commit": pins["GHOSTTY_COMMIT"], "ghostty_archive_sha256": pins["ARCHIVE_SHA256"],
         "zig": pins["ZIG_VERSION"], "rustc": output("rustc", "--version").strip(),
         "cc": output(os.environ.get("CC") or "cc", "--version").splitlines()[0],
-        "profile": profile, "settings": settings,
+        "profile": profile, "settings": settings, "compiler_flags": compiler_flags,
     }
 
 
