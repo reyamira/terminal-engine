@@ -33,8 +33,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: ./.github/actions/ghostty-vt
+        id: vt
         with:
           artifact: ${{ inputs.vt_artifact }}
+      # scripts/ci.py repeats this check on main unless this step was skipped.
+      - name: Note a VT build cached only by this PR
+        if: steps.vt.outputs.pr_cached == 'true'
+        run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       # PRs restore successful main snapshots but never publish compiled caches.
       - uses: actions/cache/restore@v4
         id: cache
@@ -48,7 +53,8 @@ jobs:
           key: behavior-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-test0-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**') }}
           restore-keys: |
             behavior-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-test0-
-      - name: Run the selected contracts
+      # scripts/ci.py reads the tested groups from this name in later runs of the same PR.
+      - name: 'Run the selected contracts: ${{ env.CONTRACT_GROUPS }}'
         run: bash scripts/check-behavior.sh "$CONTRACT_GROUPS"
       - name: Remove workspace artifacts before caching dependencies
         if: &save-cache >-

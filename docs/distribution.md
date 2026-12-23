@@ -29,10 +29,14 @@ Before publishing `@reyamira/terminal-engine`, confirm that the npm account has 
 
 ## Source bundles and offline consumers
 
-Run these commands from the repository root. Source packaging requires Cargo, Bash, Python 3.11+, GNU tar and gzip.
+Run these commands from the repository root. Source packaging requires Cargo, Git, Bash, Python 3.11+, GNU tar and gzip.
 
 Create a complete source workspace with `bash scripts/package-source.sh`.
 The archive includes all local dependencies, licenses and the Cargo lockfile.
+It contains only files that Git tracks. Packaging names untracked files in a warning and leaves them out.
+Use `git add` for new source files before you package them. Packaging stops if a tracked source file is missing.
+`SOURCE-FILES` lists the contents. When you package an extracted archive again, only the listed files are included.
+Add a new file to that list to include it. Files in `native-inputs` need `--native-inputs` again.
 To include native source inputs, set `GHOSTTY_SOURCE_ARCHIVE` and
 `GHOSTTY_ZIG_SYSTEM_DIR`, then add `--native-inputs`.
 The archive preserves the Zig package sources and their license notices.
@@ -66,20 +70,25 @@ See the [native SDK guide](client-interfaces.md#native-c-sdk) for all seven lang
 
 ## Linux binary baseline
 
-For GNU/Linux tool and Node release builds, target glibc 2.28 instead of the build host's libc.
+For GNU/Linux tool and Node package builds, target glibc 2.28 instead of the build host's libc.
 Install `cargo-zigbuild` 0.25.0 alongside the pinned Zig toolchain.
 With native inputs configured, run:
 
 ```sh
 export TERMINAL_ENGINE_GLIBC=2.28
 bash scripts/package-tools.sh
-node crates/node/scripts/build.mjs
-node crates/node/scripts/check-package.mjs
+node_sdk=$(mktemp -d)
+bash crates/c/build-target.sh x86_64-unknown-linux-gnu "$node_sdk"
+node_out=$(mktemp -d)
+bash crates/bindings/typescript/package.sh "$node_sdk" "$node_out"
+node crates/bindings/typescript/check-package.mjs "$node_out"
 ```
 
-Both packagers check the linked ELF symbol versions before archiving.
+Both packagers inspect the linked ELF symbol versions before archiving.
+The Node package checks both the bridge and C library.
 The version limit does not certify the host kernel, Node runtime or other shared libraries.
-Without this variable, local builds use the host toolchain.
+Host builds without this variable use host requirements.
+The seven-SDK release archive retains its separate Linux x86-64 glibc contract and recorded build requirements.
 
 ## Prebuilt host tools
 
@@ -128,7 +137,7 @@ Do not bypass a failed signature or integrity check.
 ## Seven native SDK packages
 
 The native release export contains the exact tested C archive, Python wheel, Swift tarball,
-Kotlin JAR, TypeScript npm tarball, Go module tarball and C# NuGet package.
+Kotlin JAR, Node.js/TypeScript npm tarball, Go module tarball and C# NuGet package.
 It also includes their checksum sidecars, `runtime.json`, `release-manifest.json` and the attestation bundle.
 These packages target Linux x86_64 with glibc only. They do not establish support for other targets.
 Consult the signed `runtime.json` and each package's build record for host requirements.
@@ -203,15 +212,38 @@ JNA and the Kotlin standard library are separate requirements; `-include-runtime
 
 ### JavaScript and TypeScript
 
-Download and verify `terminal-engine-native-VERSION.tgz`. Set `archive` to its absolute path.
-From the application directory, install the package without network access or install scripts:
+The unreleased checkout produces one C-backed `@terminal-engine/node` package for JavaScript and TypeScript.
+For its seven-SDK export, verify `terminal-engine-node-VERSION-x86_64-unknown-linux-gnu.tgz`.
+Set `archive` to its absolute path.
+From the application directory, install the self-contained package without network access or install scripts:
 
 ```sh
-npm install --offline --ignore-scripts "$archive"
+npm install --offline --ignore-scripts --omit=optional "$archive"
 ```
 
-Import `@terminal-engine/native`. Node.js 20 or newer and the system C++ runtime are required.
-The package embeds its native library and loads it without environment overrides.
+Import `@terminal-engine/node`. Node.js 18 or newer is required.
+The package embeds its bridge and C library; it needs no runtime SDK path override or consumer build tools.
+Self-contained packaging does not include every system library.
+Host-compiler Linux builds need system `libstdc++.so.6` at the minimum recorded in `PLATFORM.json` field `bridge.minimumGlibcxx`.
+The producer caps that requirement at `GLIBCXX_3.4.32`; inspect the package's actual minimum before deployment.
+Zig-built packages, including `TERMINAL_ENGINE_GLIBC` builds, include their C++ runtime.
+CommonJS and ESM use the same runtime and included TypeScript declarations.
+The separate npm-layout delivery uses that runtime with one of six exact-version optional native packages.
+Keep optional dependencies enabled for registry installation.
+See the [Node guide](node.md) for source builds, offline npm-pair installation, ownership and migration.
+
+The native SDK CI job selects Node.js 22.
+Use `check-package.mjs --node /absolute/path/to/node` locally to check an installed package on Node 18.
+A Node 22 CI result does not establish Node 18 execution.
+Local Linux x86-64 glibc checks passed on Node 18.0.0, 18.20.8 and 26.15.1.
+They covered bundled and npm-pair installation, native lifecycle, remote and device APIs, and unchanged-client library replacement.
+Linux x86-64 glibc checks do not establish ARM64, musl or macOS execution.
+The six package target names do not widen the stable C ABI target contract.
+
+The historical signed 1.7.0 export remains `terminal-engine-native-1.7.0.tgz`, with import name `@terminal-engine/native`.
+That archive requires Node.js 20 or newer and the system C++ runtime.
+Use its matching release documentation and preserve its original manifest, attestations and client baseline.
+Do not rename or rebuild that historical payload to apply the checkout migration.
 
 ### Go
 
@@ -401,7 +433,7 @@ The standalone workspaces have independent lockfiles.
 ```sh
 (
   set -e
-  for dir in . crates/node crates/wasm crates/wasm/host crates/c scripts/iroh-lab scripts/patchbay fuzz examples/gpu-terminal; do
+  for dir in . crates/wasm crates/wasm/host crates/c scripts/iroh-lab scripts/patchbay fuzz examples/gpu-terminal; do
     cargo deny --manifest-path "$dir/Cargo.toml" --workspace --all-features --locked check advisories sources
   done
 )
@@ -424,14 +456,31 @@ It verifies the archive's GitHub attestation from `ci.yml` on `main` before extr
 It then checks the native inputs and file checksums. A failed verification stops the job.
 If CI cannot find or access the package, it builds from pinned sources.
 
-Only `main` can save VT for later runs. On a push, a new shared build also populates the registry.
+Only `main` saves the trusted VT cache and registry package.
+Same-repository, nonfork PRs can also save source-built VT under a separate PR-only cache key.
+Later runs of that PR try the trusted cache, signed registry package, PR cache, then pinned sources.
+Native input and checksum checks still apply. Forks, `main` and release runs do not read the PR cache.
 To seed the registry from an existing trusted cache, run `gh workflow run ci.yml --ref main -f mode=prebuild-vt`.
 This signs and stores a CI dependency, not a release or an SDK.
 GitHub creates new container packages as private. Review the notices and access settings before enabling public downloads.
 
 On a merge, CI reuses successful same-repository PR validation only for the same source tree and both parents.
+Each affected check also needs an executed, successful job from that run or an earlier PR run with no relevant difference.
+A skipped job is not enough.
+CI repeats a check on `main` if its PR job used a cache that only the PR wrote.
 Missing evidence, different parents or a changed tree require fresh checks.
 This does not authorize publication or replace release checks. A new PR revision cancels its superseded run.
+
+A new PR revision can also reuse single checks that passed in an earlier run of the same PR, even if that run failed elsewhere.
+This covers each contract group, the source consumer, the Vulkan build and the complete SDK job.
+CI compares the exact merge that the earlier job tested with the new merge, including changes from the base branch.
+It reuses a check only if no difference can affect that check.
+For reuse, any change to the engine sources or resources affects every check, including the SDKs.
+A change to the CI rules reuses nothing.
+Skipped or cancelled jobs prove nothing, and a newer failure on equivalent content blocks an older success.
+CI considers the ten newest runs of the branch. The run summary links each reused result.
+Forks and manual runs never reuse checks. A push reuses them only under the merge rule above.
+To force fresh check results, use **Re-run all jobs**.
 
 To populate the Linux Rust dependency caches without requesting macOS runners, use
 `gh workflow run ci.yml --ref main -f mode=linux`. This runs the Linux PR checks, not ARM or Alpine.
@@ -439,6 +488,19 @@ Routine SDK checks can use installed Go 1.23 or later in the 1.x series and Swif
 Full and release checks use Go 1.24.0 and Swift 6.2. All three use Node.js 22 and Rust 1.96.0.
 Routine installed Swift checks disable Swift optimization without reducing consumer, API parity or replay coverage.
 Local, full and release checks retain optimized Swift builds.
+
+Failed routine SDK gates can preserve successful clients' compiler outputs for three days.
+Later runs or attempts of the same nonfork PR can restore them from an immutable Actions artifact.
+CI validates the source workflow, PR identity, upload step, artifact identity and digest before extraction.
+Content keys include the client sources, native inputs, toolchains and compiler settings.
+Swift, Kotlin, Go and TypeScript can reuse compiler output across commits.
+C, Python and C# reuse build output only when the same run and commit retries.
+A new commit rebuilds those three clients because their build output records package provenance.
+Each run builds fresh packages with the current source record and runs every proof and replay again.
+A Swift-only fix can therefore reuse unchanged Go, Kotlin and TypeScript compiler outputs without accepting old check results.
+Missing, expired, oversized, corrupt or mismatched data requires fresh compilation.
+Green gates upload no additional compiler-cache artifact. Their existing independent-consumer baseline remains available.
+Main, manual and release checks do not use this PR compiler cache.
 
 ### Local-first build and resume
 
@@ -648,6 +710,7 @@ This approval does not establish that GitHub built or independently tested the b
 Existing `ci.yml` attestations retain their hosted-build meaning.
 
 If an attempt fails before it uploads the signed output, use **Re-run all jobs**. Signing requires verification in the same attempt.
+**Re-run failed jobs** cannot recover a failed signing job here. The job refuses to sign without a new approval check.
 Do not rerun a successful signing run. The workflow refuses to sign again in a run that already has a signed output.
 
 After the exact-source signing run succeeds, download and verify its unchanged output:
@@ -659,6 +722,14 @@ python3 scripts/release.py handoff fetch "$candidate" --run "$run_id" --output t
 The fetch checks the run, provenance, signatures and exact bundle bytes without rebuilding.
 Keep the complete signed output and its offline verification evidence.
 Repeated bundle, stage and fetch commands validate existing output instead of replacing conflicting files.
+If a stage upload stops early, run `handoff stage` again with the same candidate directory and GitHub login.
+It removes only the incomplete asset of its own recorded upload. It never replaces a completed upload.
+If another person or directory started the incomplete upload, the command stops and prints the asset ID.
+
+You can accept this release as the latest private baseline before you fetch or clean up.
+The `fetch` and `cleanup` commands then require the index to name this exact version, commit and saved baseline digest, with the same first baseline.
+They still validate every saved file, the earlier upgrade evidence and the signed output.
+After any other index change, all handoff commands stop. The other commands require the original index.
 Signing and staging do not authorize later publication.
 
 The signed output keeps packages under `native/` and `browser/`, with the attestation bundle and verification records at its root.
@@ -725,11 +796,36 @@ Set `TE_SDK_REQUIRE_BASELINES=1` when running `bash scripts/check-native-sdks.sh
 `release` runs all contract groups, the independent source consumer, all native SDK platforms,
 Vulkan and Metal compilation, and the browser package build. It does not publish.
 Use `mode=full` for the same validation without building distribution archives for the browser.
+A `full` run checks the WASM modules and the browser host directly instead.
 Use **Portable GPU backends** separately for Windows DX12 or the trusted default-branch physical Metal check.
 Compilation alone does not verify hardware.
 
-Use the browser artifact from the successful release run instead of rebuilding it.
-Check its `SHA256SUMS`, the source commit in `BUILD.json` and the target platform before distribution.
+#### Recover a failed release run
+
+Use **Re-run failed jobs** in the same run. GitHub keeps the successful jobs and their artifacts from earlier attempts.
+A failed platform, GPU or contract job repeats without a new SDK build.
+If only signing failed, only the signing job repeats. It signs the same tested package.
+Before signing, CI requires a successful latest result from each required job. A skipped or missing job blocks signing.
+CI then selects the package by the artifact ID that the successful SDK job uploaded.
+
+Artifact names end with the attempt that uploaded them, so the package and its attestation can have different numbers.
+The export commands below select the correct attempts. Do not select artifacts by the newest name.
+A new attempt keeps the earlier packages and attestations. **Re-run all jobs** builds and signs new packages.
+GitHub permits reruns for 30 days, and the packages expire after 30 days. After that, start a new release run.
+
+#### Export the release artifacts
+
+Every job of the release run must succeed before you export any artifact. This includes the browser archives and signing.
+If a job failed, rerun the failed jobs first.
+
+Do not rebuild the browser archives. Export them from the successful release run and the matching source checkout:
+
+```sh
+python3 scripts/release.py browser-artifacts "$run_id" --output target/browser-release
+```
+
+The driver checks the recorded artifact digest, archive checksums, source commit, target and privacy policy.
+Hosted browser archives have no signed attestation.
 Keep the native SDK validation baselines separate from public packages.
 Install Python 3.11 or newer and the Python `packaging` package for the export driver.
 For a successful `release` run on `main`, fetch its exact tested native packages from the matching source checkout:
@@ -739,6 +835,8 @@ python3 scripts/release.py native-artifacts "$run_id" --output target/native-rel
 ```
 
 The driver requires a successful exact-source release run and verifies the signed manifest, payload digests and attestations.
+Before extraction, it checks each artifact's source run, size and recorded digest. An expired or changed artifact stops the export.
+A failed export leaves no output. Run the same command again.
 It exports the seven exact tested SDK artifacts, their sidecars, `runtime.json` and `release-manifest.json`.
 It preserves the source, target and build provenance and does not rebuild packages during export.
 The output includes the original attestation bundle as `attestation.jsonl`.

@@ -33,6 +33,9 @@ sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
 from release_versions import parse_version, prepare, workspace
 from browser_package import validate as validate_browser
 from build_lock import build_lock
+import hosted_release
+from hosted_release import REPOSITORY
+from products import BASELINE_ARTIFACT
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "target/release-driver"
@@ -54,7 +57,6 @@ STOP_GRACE = 10  # Seconds between SIGTERM and SIGKILL.
 # These stages use separate Cargo targets, so the lanes can overlap. Each lane runs in order.
 LINUX_LANES = (("contracts",), ("source", "vulkan"))
 DIGEST_CACHE = {}
-REPOSITORY = "reyamira/terminal-engine"
 NATIVE_FEATURES = ["local", "remote", "device", "directory"]
 
 
@@ -541,6 +543,7 @@ def publish(version, baseline, resume):
             raise ReleaseError(f"{name}: previous attempt is not visible; confirm the registry state before --resume")
         else:
             missing.append(name)
+    save(path, publication)
     if missing:
         if fingerprint(baseline, tools)[0] != identity or clean_pushed_main() != commit:
             raise ReleaseError("Release inputs or pushed main changed before upload")
@@ -636,7 +639,7 @@ def native_baselines(output):
             download_private_baseline(url, archive)
         else:
             metadata = github_json(f"repos/{REPOSITORY}/actions/artifacts/{artifact}")
-            if metadata["expired"] or not metadata["name"].startswith("native-sdk-baseline-linux-x86_64-glibc-"):
+            if metadata["expired"] or not metadata["name"].startswith(BASELINE_ARTIFACT):
                 raise ReleaseError(f"{label}: artifact is expired or is not a private Linux client baseline")
             with tempfile.TemporaryFile() as stream:
                 subprocess.run(["gh", "api", f"repos/{REPOSITORY}/actions/artifacts/{artifact}/zip"],
@@ -658,13 +661,13 @@ def native_payload(directory, version, commit):
     """Check all seven exact tested packages without loading or rebuilding native code."""
     parse_wheel_filename, Version = native_python_prerequisites()
     from native_package import GLIBC_LIMIT, sdk_archive_name, sdk_is_stable
-    from native_distributions import LANGUAGES as DISTRIBUTIONS, package_name, validate_package
+    from native_distributions import LANGUAGES as DISTRIBUTIONS, find_package, validate_package
     archive = directory / sdk_archive_name(version)
     wheels = list(directory.glob("terminal_engine_bindings-*-py3-none-linux_x86_64.whl"))
     if len(wheels) != 1:
         raise ReleaseError("Expected exactly one tested Linux Python wheel")
     wheel = wheels[0]
-    distributions = {language: directory / package_name(language, version) for language in DISTRIBUTIONS}
+    distributions = {language: find_package(directory, language, version) for language in DISTRIBUTIONS}
     expected = {"runtime.json", *(name for path in (archive, wheel, *distributions.values())
                                 for name in (path.name, path.name + ".sha256"))}
     actual = {path.name for path in directory.iterdir()} - {"release-manifest.json"}
@@ -734,48 +737,94 @@ def seal_native(directory):
     print(f"Sealed all seven exact tested native SDK packages: {directory}")
 
 
-def native_artifacts(run_id, output):
-    """Download a successful exact-source release run, verify attestations, never upload."""
-    version, _ = packages()
+def hosted_run(run_id, *, completed=True):
+    """Read one release dispatch of this exact commit with the jobs and artifacts of all its attempts."""
     commit = git("rev-parse", "HEAD").decode().strip()
-    workflow = github_json(f"repos/{REPOSITORY}/actions/runs/{run_id}")
-    if (workflow["path"] != ".github/workflows/ci.yml" or workflow["event"] != "workflow_dispatch"
-            or workflow["head_sha"] != commit or workflow["head_branch"] != "main"
-            or workflow["head_repository"]["full_name"] != REPOSITORY
-            or workflow["display_title"] != f"release / {commit}"
-            or workflow["status"] != "completed" or workflow["conclusion"] != "success"):
-        raise ReleaseError("Require a successful ci.yml release dispatch on main at this exact commit")
+    endpoint = f"repos/{REPOSITORY}/actions/runs/{run_id}"
+    record = github_json(endpoint)
+    hosted_release.require_source(record, commit, ("release",))
+    if completed:
+        hosted_release.require_success(record)
+    pages = ("--paginate", "--slurp")
+    return (record, hosted_release.listed(github_json(f"{endpoint}/jobs?filter=all&per_page=100", *pages), "jobs"),
+            hosted_release.listed(github_json(f"{endpoint}/artifacts?per_page=100", *pages), "artifacts"))
+
+
+def release_evidence(run_id, package):
+    """Let the current run sign only its exact tested package, after every release job succeeded.
+
+    A partial rerun keeps successful jobs, so this reads job results instead of the outputs of each attempt.
+    """
+    record, jobs, artifacts = hosted_run(run_id, completed=False)
+    for choices in hosted_release.RELEASE_JOBS:
+        hosted_release.successful_job(jobs, choices, record)
+    artifact = hosted_release.job_artifact(record, jobs, artifacts, hosted_release.PACKAGE)
+    if artifact["id"] != package:
+        raise ReleaseError("The SDK job reported a different artifact than its successful execution uploaded")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+        stream.write(f"package_id={package}\n")
+    print(f"Selected {artifact['name']} ({package}), {artifact['digest']}")
+
+
+@contextlib.contextmanager
+def new_output(output):
+    """Yield a private directory beside an output that does not exist yet."""
     if output.exists():
         raise ReleaseError(f"Refusing to replace release output: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    artifact = f"native-sdk-package-linux-x86_64-glibc-{workflow['run_attempt']}"
-    with tempfile.TemporaryDirectory(prefix=".native-release-", dir=output.parent) as temporary:
-        stage = Path(temporary) / "payload"
-        run("gh", "run", "download", str(run_id), "--repo", REPOSITORY, "--name", artifact, "--dir", stage)
-        attestations = Path(temporary) / "attestations"
-        run("gh", "run", "download", str(run_id), "--repo", REPOSITORY,
-            "--name", f"native-sdk-attestations-linux-x86_64-glibc-{workflow['run_attempt']}",
-            "--dir", attestations)
+    with tempfile.TemporaryDirectory(prefix=".hosted-release-", dir=output.parent) as temporary:
+        yield Path(temporary)
+
+
+def native_artifacts(run_id, output):
+    """Download a successful exact-source release run, verify attestations, never upload."""
+    version, _ = packages()
+    record, jobs, artifacts = hosted_run(run_id)
+    commit = record["head_sha"]
+    # Signing can run in a later attempt than the build, so each artifact has its own attempt number.
+    selected = [(producer, hosted_release.job_artifact(record, jobs, artifacts, producer))
+                for producer in (hosted_release.PACKAGE, hosted_release.ATTESTATION)]
+    with new_output(output) as temporary:
+        stage, attestations = temporary / "payload", temporary / "attestations"
+        for (producer, artifact), destination in zip(selected, (stage, attestations)):
+            hosted_release.download(artifact, destination, producer)
         bundles = list(attestations.iterdir())
-        if len(bundles) != 1 or not bundles[0].is_file() or bundles[0].is_symlink():
+        if len(bundles) != 1:
             raise ReleaseError("Expected one unchanged native release attestation bundle")
         bundle = bundles[0]
+
+        def attested(path):
+            run("gh", "attestation", "verify", path, "--bundle", bundle, "--repo", REPOSITORY,
+                "--source-digest", commit, "--source-ref", "refs/heads/main",
+                "--signer-workflow", f"{REPOSITORY}/{hosted_release.CI_WORKFLOW}", "--deny-self-hosted-runners")
+
         manifest = stage / "release-manifest.json"
-        run("gh", "attestation", "verify", manifest, "--bundle", bundle, "--repo", REPOSITORY,
-            "--source-digest", commit, "--source-ref", "refs/heads/main",
-            "--signer-workflow", f"{REPOSITORY}/.github/workflows/ci.yml", "--deny-self-hosted-runners")
+        attested(manifest)
         recorded = load(manifest)
         expected = native_payload(stage, version, commit)
         if any(recorded.get(key) != value for key, value in expected.items()):
             raise ReleaseError("Signed release manifest does not match the downloaded packages")
         for name in expected["files"]:
-            run("gh", "attestation", "verify", stage / name, "--bundle", bundle, "--repo", REPOSITORY,
-                "--source-digest", commit, "--source-ref", "refs/heads/main",
-                "--signer-workflow", f"{REPOSITORY}/.github/workflows/ci.yml", "--deny-self-hosted-runners")
+            attested(stage / name)
         shutil.copyfile(bundle, stage / "attestation.jsonl")
         stage.rename(output)
     print(f"Verified exact tested native release assets: {output}")
     print("Attach these files unchanged only after publication approval; keep client baselines private")
+
+
+def browser_artifacts(run_id, output):
+    """Download the browser archives of a successful exact-source release run. They have no attestation."""
+    from local_browser import validate_output
+    version, _ = packages()
+    record, jobs, artifacts = hosted_run(run_id)
+    artifact = hosted_release.job_artifact(record, jobs, artifacts, hosted_release.BROWSER)
+    with new_output(output) as temporary:
+        stage = temporary / "browser"
+        hosted_release.download(artifact, stage, hosted_release.BROWSER)
+        validate_output(stage, record["head_sha"], version)
+        private_artifacts([stage])
+        stage.rename(output)
+    print(f"Verified exact hosted browser archives: {output}")
 
 
 def version_argument(value):
@@ -800,9 +849,13 @@ def main():
     artifacts.add_argument("--output", type=Path, default=ROOT / "target/packages")
     commands.add_parser("native-baselines", help="prepare private digest-pinned CI baseline inputs; never upload").add_argument("--output", type=Path, required=True)
     commands.add_parser("seal-native", help="seal the exact tested native CI export; never upload").add_argument("directory", type=Path)
-    native = commands.add_parser("native-artifacts", help="download and verify exact tested native release artifacts; never upload")
-    native.add_argument("run", type=int)
-    native.add_argument("--output", type=Path, required=True)
+    evidence = commands.add_parser("release-evidence", help="select the exact tested package that this CI run may sign")
+    evidence.add_argument("run", type=int)
+    evidence.add_argument("package", type=int)
+    for name, contents in (("native-artifacts", "tested native"), ("browser-artifacts", "browser")):
+        hosted = commands.add_parser(name, help=f"download and verify the exact {contents} artifacts of a release run; never upload")
+        hosted.add_argument("run", type=int)
+        hosted.add_argument("--output", type=Path, required=True)
     local_command = commands.add_parser("local", help="resume a clean exact-source local release; never upload or dispatch")
     local_command.add_argument("baseline", type=version_argument)
     local_command.add_argument("--output", type=Path)
@@ -835,8 +888,12 @@ def main():
                 native_baselines(args.output.resolve())
             elif args.command == "seal-native":
                 seal_native(args.directory.resolve())
+            elif args.command == "release-evidence":
+                release_evidence(args.run, args.package)
             elif args.command == "native-artifacts":
                 native_artifacts(args.run, args.output.resolve())
+            elif args.command == "browser-artifacts":
+                browser_artifacts(args.run, args.output.resolve())
             elif args.command == "artifacts":
                 version, _ = packages()
                 # The WASM modules and native host otherwise each start a cold Zig cache.
@@ -847,7 +904,7 @@ def main():
                 publish(args.version, args.baseline, args.resume)
             else:
                 verify(args.version)
-    except (ReleaseError, OSError, ValueError, KeyError, tarfile.TarError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+    except (ReleaseError, OSError, ValueError, KeyError, tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
         print(f"Release failed: {error}", file=sys.stderr)
         return 1
     return 0

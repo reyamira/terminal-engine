@@ -10,6 +10,12 @@
 # TE_SDK_REQUIRE_BASELINES=1            Require release upgrade evidence.
 # TE_SDK_BASELINE_BOOTSTRAP=1           Explicit first stable distribution only.
 # TE_SDK_PROFILE=1             Record command CPU, wall time and maximum RSS with GNU time.
+#
+# Pull request CI only. This never skips a proof or a replay.
+# TE_SDK_CHECKPOINT_SAVE=DIR   If a check fails, save the build output of the languages that
+#                              passed. DIR must not exist.
+# TE_SDK_CHECKPOINT_RESUME=DIR Reuse build output saved by an earlier run of the same pull
+#                              request. A missing or unsuitable entry builds normally.
 set -euo pipefail
 baseline=${TE_SDK_BASELINE:-}
 [[ -z $baseline || $baseline == /* ]] || baseline=$PWD/$baseline
@@ -27,6 +33,21 @@ bootstrap=${TE_SDK_BASELINE_BOOTSTRAP:-0}
 [[ -n $first && -n $latest || -z $first && -z $latest ]] || {
     echo 'Supply both TE_SDK_BASELINE_FIRST and TE_SDK_BASELINE_LATEST.' >&2; exit 2;
 }
+checkpoint_save=${TE_SDK_CHECKPOINT_SAVE:-}
+[[ -z $checkpoint_save || $checkpoint_save == /* ]] || checkpoint_save=$PWD/$checkpoint_save
+checkpoint_resume=${TE_SDK_CHECKPOINT_RESUME:-}
+[[ -z $checkpoint_resume || $checkpoint_resume == /* ]] || checkpoint_resume=$PWD/$checkpoint_resume
+if [[ -n $checkpoint_save$checkpoint_resume ]]; then
+    [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_EVENT_NAME:-} == pull_request &&
+        $required == 0 && $bootstrap == 0 && -z $baseline$first$latest ]] || {
+        echo 'SDK checkpoints are only for pull request checks without release baselines.' >&2; exit 2;
+    }
+    [[ -z $checkpoint_save || ! -e $checkpoint_save ]] || {
+        echo "Refusing to replace an SDK checkpoint: $checkpoint_save" >&2; exit 2;
+    }
+fi
+# Only this script enables the cache, after the checks above.
+unset TE_SDK_CLIENT_CACHE
 root=$(cd -P "$(dirname "$0")/.." && pwd)
 cd "$root"
 for path in ${save:+"$save" "$save.sha256"}; do
@@ -37,6 +58,7 @@ te_native_build_env "$root"
 if [[ ! ${TE_BUILD_LOCK_FD:-} =~ ^[0-9]+$ ]] || [[ ! /dev/fd/${TE_BUILD_LOCK_FD:-} -ef $CARGO_TARGET_DIR/.terminal-engine-build.lock ]]; then
     export TE_SDK_BASELINE=$baseline TE_SDK_SAVE_BASELINE=$save
     export TE_SDK_BASELINE_FIRST=$first TE_SDK_BASELINE_LATEST=$latest
+    export TE_SDK_CHECKPOINT_SAVE=$checkpoint_save TE_SDK_CHECKPOINT_RESUME=$checkpoint_resume
     exec "${PYTHON:-python3}" "$root/scripts/build_lock.py" bash "$root/scripts/check-native-sdks.sh" "$@"
 fi
 te_native_rustflags "$root"
@@ -82,6 +104,14 @@ candidate=$work/candidate
 next=$work/next
 checks=$work/checks
 mkdir "$candidate" "$next" "$checks"
+if [[ -n $checkpoint_save$checkpoint_resume ]]; then
+    export TE_SDK_CLIENT_CACHE=$work/client-cache
+    mkdir -p "$TE_SDK_CLIENT_CACHE/out"
+    if [[ -n $checkpoint_resume && -d $checkpoint_resume ]]; then
+        "$PYTHON" -I scripts/native_client_cache.py "$TE_SDK_CLIENT_CACHE" open "$checkpoint_resume" ||
+            echo 'SDK checkpoint: not usable; build every client' >&2
+    fi
+fi
 
 # Reject a bad baseline before the long builds.
 saved=()
@@ -170,13 +200,15 @@ prepare() {
 export REMOTE_FIXTURE=$CARGO_TARGET_DIR/release/examples/remote_python
 export DEVICE_BIN=$CARGO_TARGET_DIR/release/terminal-engine-device
 
-languages=(c python swift kotlin typescript go csharp)
+clients=$("$PYTHON" -I scripts/products.py clients)
+mapfile -t languages <<<"$clients"
 # Compile a client against the candidate. Run it with the candidate and the next library.
 check() {
     local script=$root/crates/bindings/$1/check.sh
     if [[ $1 == c ]]; then script=$root/crates/c/check.sh; fi
     mkdir "$checks/$1" || return
-    bounded "check-$1" "$script" "$candidate" "$checks/$1" "$next"
+    bounded "check-$1" "$script" "$candidate" "$checks/$1" "$next" || return
+    : >"$work/check-$1.passed"
 }
 # Run a saved client with the candidate library. Nothing compiles here.
 replay() { bounded "replay-$1" scripts/replay-native-client.sh "$replay_tree/clients/$1" "$candidate"; }
@@ -217,7 +249,20 @@ run_all() {
 }
 tasks=(abi clients)
 if [[ ${TE_SDK_STRESS:-0} == 1 ]]; then tasks+=(stress); fi
-run_all prepare "${tasks[@]}"
+status=0
+run_all prepare "${tasks[@]}" || status=$?
+if [[ -n ${TE_SDK_CLIENT_CACHE:-} && -f $TE_SDK_CLIENT_CACHE/log ]]; then sort "$TE_SDK_CLIENT_CACHE/log"; fi
+if ((status)); then
+    if [[ -n $checkpoint_save ]]; then
+        passed=()
+        for language in "${languages[@]}"; do
+            if [[ -f $work/check-$language.passed ]]; then passed+=("$language"); fi
+        done
+        # The gate has already failed. A problem here must not hide that result.
+        "$PYTHON" -I scripts/native_client_cache.py "$TE_SDK_CLIENT_CACHE" export "$checkpoint_save" "${passed[@]}" || true
+    fi
+    exit "$status"
+fi
 
 if [[ -n $save ]]; then
     te_native_timed 'baseline save' "$PYTHON" -I scripts/native-sdk-baseline.py save "$candidate" "$checks" "$save" "${languages[@]}"

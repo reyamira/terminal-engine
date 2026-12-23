@@ -1,4 +1,5 @@
-import { isDeepStrictEqual } from 'node:util';
+/// <reference lib="esnext.disposable" preserve="true" />
+import { loadBridge, target } from './platform';
 
 interface Field { name: string; type: string; default?: unknown }
 interface Spec { kind: string; fields?: Field[]; variants?: { name: string; fields: Field[] }[] }
@@ -8,18 +9,28 @@ interface NativeResult { status: number; data: Buffer }
 // An undefined buffer reports a gap: the range, event count and output bytes that were discarded.
 type EventCallback = (sequence: bigint, bytes: Buffer | undefined, last: bigint, events: bigint, outputBytes: bigint) => void;
 interface Bridge {
-  schema(): Buffer;
+  /** The npm target that this bridge was compiled for. */
+  readonly target: string;
+  /** False when an environment variable selected a replacement library. */
+  readonly bundled: boolean;
+  validate(schema: Buffer): NativeResult;
+  buildInfo(): NativeResult;
   call(method: string, bytes: Buffer, layout?: string, listener?: EventCallback): Promise<NativeResult>;
   release(handle: bigint): Promise<NativeResult>;
+  flush(): Promise<NativeResult>;
 }
-const bridge: Bridge = require('../native/bridge.node');
+// The bridge negotiates the C ABI and resolves the required symbols when it loads.
+const bridge = loadBridge() as Bridge;
 let schema: Schema;
 const methods = new Map<string, Method>();
 // Methods whose results own handles. The bridge needs these layouts to track handles itself.
 const layouts = new Map<string, string>();
 interface Registration { prototype?: object; construct?: (fields: Record<string, unknown>) => unknown }
 const constructors = new Map<string, Registration>();
-export class InternalError extends Error {}
+/** The native SDK or its bridge failed, or does not match this package. */
+export class InternalError extends Error {
+  override readonly name: string = 'InternalError';
+}
 export class TypedError extends Error {
   readonly tag: string;
   constructor(name: string, value: { tag: string; [key: string]: unknown }) {
@@ -34,30 +45,36 @@ function record(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Expected an SDK record');
   return value as Record<string, unknown>;
 }
+function checkBundledLibrary(features: string[]): void {
+  const { version } = require('../package.json') as { version: string };
+  const result = bridge.buildInfo();
+  if (result.status) throw new InternalError(`Cannot identify the bundled SDK: ${result.data.toString('utf8')}`);
+  const info = record(JSON.parse(new Reader(result.data).decode('String') as string));
+  const same = Array.isArray(info.features) && info.features.length === features.length && features.every(name => (info.features as unknown[]).includes(name));
+  if (info.engine_version !== version || !same) {
+    throw new InternalError(`The bundled Terminal Engine library ${info.engine_version} (${info.features}) does not match @terminal-engine/node ${version} (${features}). Reinstall matching packages.`);
+  }
+}
+/** Check the loaded library before any typed call. A replacement library can have another engine
+ * version and additional methods, but must keep every feature, type and method of this package. */
 export function configure(expected: Schema): void {
-  const actual = record(JSON.parse(bridge.schema().toString('utf8')));
-  const actualTypes = record(actual.types);
-  if (!Array.isArray(actual.methods) || !Array.isArray(actual.features)) throw new InternalError('Invalid SDK schema');
-  const available = new Map<string, unknown>();
-  for (const value of actual.methods) {
-    const method = record(value);
-    if ((method.owner !== null && typeof method.owner !== 'string') || typeof method.name !== 'string') throw new InternalError('Invalid SDK method');
-    available.set((method.owner ? method.owner + '.' : '') + method.name, value);
-  }
-  for (const feature of expected.features) if (!actual.features.includes(feature)) throw new InternalError(`Missing SDK feature ${feature}`);
-  for (const [name, spec] of Object.entries(expected.types)) {
-    if (!isDeepStrictEqual(spec, actualTypes[name])) throw new InternalError(`Incompatible SDK type ${name}`);
-  }
-  for (const method of expected.methods) {
-    const key = (method.owner ? method.owner + '.' : '') + method.name;
-    if (!isDeepStrictEqual(method, available.get(key))) throw new InternalError(`Incompatible SDK method ${key}`);
-    methods.set(key, method);
-  }
+  if (bridge.target !== target) throw new InternalError(`The native bridge for ${bridge.target} does not match this ${target} runtime`);
+  if (bridge.bundled) checkBundledLibrary(expected.features);
+  const compatible = bridge.validate(Buffer.from(JSON.stringify(expected)));
+  if (compatible.status) throw new InternalError(`Incompatible Terminal Engine library: ${compatible.data.toString('utf8')}`);
   schema = expected;
+  for (const method of expected.methods) methods.set((method.owner ? method.owner + '.' : '') + method.name, method);
   for (const [key, method] of methods) {
     const result = layout(method.return);
     if (result.includes('h')) layouts.set(key, result);
   }
+}
+/** The method that stops an object's work, if its type has one. */
+function stopMethod(type: string): string | undefined {
+  return [`${type}.shutdown`, `${type}.cancel`].find(key => {
+    const method = methods.get(key);
+    return method && method.return === '()' && !method.args.length;
+  });
 }
 /** Describe a type for HandleReader in bridge.cc, which documents the grammar. */
 function layout(type: string): string {
@@ -69,17 +86,11 @@ function layout(type: string): string {
   if (type.startsWith('Option<')) return '?' + layout(type.slice(7, -1));
   if (type.startsWith('Vec<')) return '*' + layout(type.slice(4, -1));
   const spec = schema.types[type];
-  if (spec.kind === 'object') {
-    const stop = [`${type}.shutdown`, `${type}.cancel`].find(key => {
-      const method = methods.get(key);
-      return method && method.return === '()' && !method.args.length;
-    });
-    return `h${stop ?? ''};`;
-  }
+  if (spec.kind === 'object') return `h${stopMethod(type) ?? ''};`;
   const group = (fields: Field[]) => `(${fields.map(f => layout(f.type)).join('')})`;
   return spec.variants ? `<${spec.variants.map(v => group(v.fields)).join('')}>` : group(spec.fields!);
 }
-interface ObjectState { handle: bigint; active: number; closed: boolean; released?: Promise<void>; finish?: () => void; pending?: Promise<void> }
+interface ObjectState { type: string; handle: bigint; active: number; closed: boolean; released?: Promise<void>; finish?: () => void; pending?: Promise<void> }
 const objects = new WeakMap<NativeObject, ObjectState>();
 function warn(error: unknown): void { process.emitWarning(error instanceof Error ? error : String(error)); }
 async function releaseHandle(handle: bigint): Promise<void> {
@@ -103,15 +114,33 @@ export abstract class NativeObject {
     const s = state(this);
     if (!s.closed) { s.closed = true; finalizers.unregister(this); }
     if (!s.active) return release(s);
-    // Node 20 lacks Promise.withResolvers; the package supports Node 20 and newer.
+    // Node 18 and 20 lack Promise.withResolvers.
     return s.pending ??= new Promise<void>(resolve => { s.finish = resolve; }).then(() => release(s));
   }
+}
+export interface NativeObject extends AsyncDisposable {
+  /** Shut down or cancel the object if its type supports that, then dispose it.
+   * This method exists only when the runtime provides Symbol.asyncDispose. */
+  [Symbol.asyncDispose](): Promise<void>;
+}
+// Early Node 18 releases lack the symbol.
+if (Symbol.asyncDispose) {
+  Object.defineProperty(NativeObject.prototype, Symbol.asyncDispose, {
+    configurable: true,
+    writable: true,
+    async value(this: NativeObject): Promise<void> {
+      const s = state(this);
+      const stop = stopMethod(s.type);
+      try { if (stop && !s.closed) await invoke(stop, [this]); }
+      finally { await this.dispose(); }
+    },
+  });
 }
 function object(name: string, handle: bigint): NativeObject {
   if (!handle) throw new InternalError('Null SDK handle');
   // This prototype belongs to a generated NativeObject subclass.
   const result = Object.create(constructors.get(name)!.prototype!) as NativeObject;
-  objects.set(result, { handle, active: 0, closed: false });
+  objects.set(result, { type: name, handle, active: 0, closed: false });
   finalizers.register(result, handle, result);
   return result;
 }
@@ -294,6 +323,8 @@ function eventCallback(listener: unknown): EventCallback | undefined {
     } catch (error) { warn(error); }
   };
 }
+/** Resolve after listeners receive every event that the SDK has already emitted. */
+export async function flushEvents(): Promise<void> { await bridge.flush(); }
 export async function invoke(key: string, values: unknown[]): Promise<unknown> {
   const method = methods.get(key);
   if (!method) throw new InternalError(`Unknown SDK method ${key}`);

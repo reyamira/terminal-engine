@@ -1,6 +1,9 @@
 //! Owns the native VT handles. No callbacks, PTY, filesystem or browser grants.
-use crate::state::{
-    Limits, NativeCell, Result, Revisions, RowHashes, Scroll, SelectionUnit, Size, ViewState,
+use crate::{
+    input::Encoders,
+    state::{
+        Limits, NativeCell, Result, Revisions, RowHashes, Scroll, SelectionUnit, Size, ViewState,
+    },
 };
 use libghostty_vt_sys as ffi;
 use std::{ffi::c_void, ptr};
@@ -11,6 +14,7 @@ pub struct Terminal {
     rows: ffi::RenderStateRowIterator,
     cells: ffi::RenderStateRowCells,
     pub(crate) images: ffi::RenderStateImageIterator,
+    pub(crate) encoders: Option<Encoders>,
     text: Vec<u8>,
     placements: u64,
     pub size: Size,
@@ -49,6 +53,7 @@ impl Terminal {
             rows: ptr::null_mut(),
             cells: ptr::null_mut(),
             images: ptr::null_mut(),
+            encoders: None,
             text: Vec::with_capacity(64),
             placements: 0,
             size,
@@ -147,7 +152,7 @@ impl Terminal {
         unsafe { check(ffi::ghostty_terminal_set(self.terminal, key, value)) }
     }
 
-    fn mode(&self, mode: u16) -> Result<bool> {
+    pub(crate) fn mode(&self, mode: u16) -> Result<bool> {
         let mut config = ffi::TerminalModeConfig { mode, value: false };
         self.get(ffi::TerminalData::MODE, &mut config)?;
         Ok(config.value)

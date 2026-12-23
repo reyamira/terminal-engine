@@ -207,6 +207,21 @@ def validate_asset(asset, path):
             raise ReleaseError("Existing staging asset digest differs; refusing to clobber")
 
 
+def remove_interrupted_upload(directory, intent, release, asset):
+    """Delete the empty placeholder of an upload that this output started. Never delete uploaded bytes."""
+    path = directory / "handoff/upload.json"
+    recorded = json.loads(path.read_text()) if path.exists() else None
+    # Read the state again: an upload that outlived its driver can finish at any time.
+    current = api(endpoint(f"releases/assets/{asset['id']}"))
+    if current.get("state") != "starter":
+        return
+    if (recorded != intent or current.get("name") != intent["asset_name"]
+            or (current.get("uploader") or {}).get("login") != intent["uploader"]):
+        raise ReleaseError(f"Draft {release['id']} has an incomplete upload (asset {asset['id']}) that this output "
+                           "did not start; refusing to remove it")
+    gh("api", endpoint(f"releases/assets/{asset['id']}"), "--method", "DELETE")
+
+
 def stage(directory, receipt, path):
     state = directory / "handoff/stage.json"
     old = json.loads(state.read_text()) if state.exists() else None
@@ -226,8 +241,15 @@ def stage(directory, receipt, path):
     assets = api(endpoint(f"releases/{release['id']}/assets?per_page=100"))
     if len(assets) > 1 or (assets and assets[0].get("name") != path.name):
         raise ReleaseError("Unexpected staging assets; refusing changes")
+    if not assets or (old is None and assets[0].get("state") == "starter"):
+        intent = {"schema": 1, "commit": receipt["commit"], "release_id": release["id"],
+                  "asset_name": path.name, "bundle_sha256": digest(path), "uploader": api("user")["login"]}
+        if assets:
+            remove_interrupted_upload(directory, intent, release, assets[0])
+            assets = api(endpoint(f"releases/{release['id']}/assets?per_page=100"))
     if not assets:
-        # No --clobber: a concurrent upload or partial asset fails closed.
+        save(directory / "handoff/upload.json", intent)
+        # No --clobber: a concurrent upload fails closed.
         gh("release", "upload", release["tag_name"], path, "--repo", REPOSITORY)
         assets = api(endpoint(f"releases/{release['id']}/assets?per_page=100"))
     if len(assets) != 1:
@@ -335,7 +357,8 @@ def main(argv=None):
     try:
         from local_release import validate_receipt
         directory = args.directory.resolve()
-        receipt = validate_receipt(directory)
+        # Fetch and cleanup finish a signed release, which can already be the accepted latest baseline.
+        receipt = validate_receipt(directory, accepted=args.command in ("fetch", "cleanup"))
         if args.command == "platform":
             platform(receipt["commit"], args.run)
             return 0

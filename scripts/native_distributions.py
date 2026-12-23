@@ -9,17 +9,19 @@ import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
 
-LANGUAGES = ("swift", "kotlin", "typescript", "go", "csharp")
-TARGET = "x86_64-unknown-linux-gnu"
+from products import DISTRIBUTIONS, HISTORICAL_DISTRIBUTIONS, TARGET, package_name
+
+LANGUAGES = tuple(DISTRIBUTIONS)
 
 
-def package_name(language, version):
-    if language == "typescript":
-        return f"terminal-engine-native-{version}.tgz"
-    if language == "csharp":
-        return f"TerminalEngine.{version}.nupkg"
-    extension = "jar" if language == "kotlin" else "tar.gz"
-    return f"terminal-engine-{language}-{version}-{TARGET}.{extension}"
+def find_package(directory, language, version):
+    """Return the one package of this language: the current identity, or the one its signed release used."""
+    identities = [DISTRIBUTIONS[language], HISTORICAL_DISTRIBUTIONS.get((language, version))]
+    names = [item.archive.format(version=version, target=TARGET) for item in identities if item]
+    found = [directory / name for name in names if (directory / name).exists()]
+    if len(found) != 1:
+        raise ValueError(f"Expected exactly one {language} package named {' or '.join(names)} in {directory}")
+    return found[0]
 
 
 def package_entries(path, language):
@@ -71,23 +73,22 @@ def package_entries(path, language):
 
 def validate_package(path, language, record):
     """Require package identity, notices, provenance and the exact tested native bytes."""
-    if path.is_symlink() or not path.is_file() or path.name != package_name(language, record["version"]):
+    version = record["version"]
+    declared = DISTRIBUTIONS[language]
+    historical = HISTORICAL_DISTRIBUTIONS.get((language, version))
+    # The file name selects the identity: a checkout can still have the version of the signed release.
+    if historical and path.name == historical.archive.format(version=version, target=TARGET):
+        declared = historical
+    elif path.name != package_name(language, version):
         raise ValueError(f"Unexpected {language} distribution identity: {path}")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{language} distribution is not a regular file: {path}")
     entries = package_entries(path, language)
-    root = {"swift": "swift-package/", "go": "terminal-engine-go/",
-            "typescript": "package/"}.get(language, "")
-    metadata = root + ("META-INF/terminal-engine/" if language == "kotlin" else "")
+    metadata = declared.metadata
     build = json.loads(entries[metadata + "BUILD.json"])
     if build != record:
         raise ValueError(f"{language} build metadata differs from the tested C SDK")
-    library = {
-        "swift": "swift-package/lib/libterminal_engine_interop.so.1",
-        "kotlin": "linux-x86-64/libterminal_engine_bindings.so",
-        "typescript": "package/native/libterminal_engine_interop.so.1",
-        "go": "terminal-engine-go/lib/libterminal_engine_interop.so.1",
-        "csharp": "runtimes/linux-x64/native/libterminal_engine_interop.so",
-    }[language]
-    if hashlib.sha256(entries[library]).hexdigest() != record["target"]["library_sha256"]:
+    if hashlib.sha256(entries[declared.library]).hexdigest() != record["target"]["library_sha256"]:
         raise ValueError(f"{language} distribution contains a different native library")
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         if not entries[metadata + name].strip():
@@ -104,37 +105,67 @@ def validate_package(path, language, record):
         if ".." in PurePosixPath(name).parts or not entries[metadata + "notices/" + name].strip():
             raise ValueError(f"Missing {language} component notice: {name}")
     if language == "swift":
-        manifest = entries[root + "Package.swift"].decode()
-        if 'name: "TerminalEngine"' not in manifest or root + "Sources/TerminalEngine/terminal_engine_bindings.swift" not in entries:
+        manifest = entries[metadata + "Package.swift"].decode()
+        if (f'name: "{declared.identity}"' not in manifest
+                or metadata + "Sources/TerminalEngine/terminal_engine_bindings.swift" not in entries):
             raise ValueError("Swift package has a different product identity")
     elif language == "kotlin":
         manifest = entries["META-INF/MANIFEST.MF"].decode().replace("\r\n", "\n")
-        if ("Implementation-Title: terminal-engine\n" not in manifest
-                or f"Implementation-Version: {record['version']}\n" not in manifest
+        if (f"Implementation-Title: {declared.identity}\n" not in manifest
+                or f"Implementation-Version: {version}\n" not in manifest
                 or metadata + "CONSUMING.txt" not in entries):
             raise ValueError("Kotlin JAR has a different implementation identity")
     elif language == "typescript":
-        manifest = json.loads(entries[root + "package.json"])
-        if (manifest["name"] != "@terminal-engine/native" or manifest["version"] != record["version"]
-                or not entries[root + "native/bridge.node"].startswith(b"\x7fELF\x02\x01")):
-            raise ValueError("TypeScript package has a different native npm identity")
+        manifest = json.loads(entries[metadata + "package.json"])
+        if (manifest["name"] != declared.identity or manifest["version"] != version
+                or not entries[metadata + "native/bridge.node"].startswith(b"\x7fELF\x02\x01")):
+            raise ValueError("Node package has a different npm identity")
+        if declared is not historical:
+            validate_bundled_node(entries, metadata, manifest, record)
     elif language == "go":
-        manifest = entries[root + "go.mod"].decode()
-        if not re.search(r"^module github\.com/reyamira/terminal-engine/sdk/go\s*$", manifest, re.M):
+        manifest = entries[metadata + "go.mod"].decode()
+        if not re.search(rf"^module {re.escape(declared.identity)}\s*$", manifest, re.M):
             raise ValueError("Go archive has a different module identity")
-        if root + "include/terminal-engine-interop.h" not in entries or root + "schema.json" not in entries:
+        if metadata + "include/terminal-engine-interop.h" not in entries or metadata + "schema.json" not in entries:
             raise ValueError("Go module is missing its native interface")
     else:
         manifest = ET.fromstring(entries["TerminalEngine.nuspec"])
         values = {item.tag.rsplit("}", 1)[-1]: item.text for item in manifest.iter()}
-        if (values.get("id") != "TerminalEngine" or values.get("version") != record["version"]
+        if (values.get("id") != declared.identity or values.get("version") != version
                 or not entries["lib/net10.0/TerminalEngine.dll"].startswith(b"MZ")):
             raise ValueError("C# distribution has a different NuGet identity")
     return path
+
+
+def validate_bundled_node(entries, root, manifest, record):
+    """Require the CLI, both module entries and native files that work without a platform package."""
+    if manifest.get("optionalDependencies") or manifest.get("dependencies") or manifest.get("scripts"):
+        raise ValueError("The bundled Node package must not install or run anything else")
+    if [manifest.get(key) for key in ("os", "cpu", "libc")] != [["linux"], ["x64"], ["glibc"]]:
+        raise ValueError("The bundled Node package must select only Linux x64 glibc")
+    if manifest["engines"] != {"node": ">=18"}:
+        raise ValueError("The bundled Node package has a different Node requirement")
+    commands = manifest["bin"]
+    if set(commands) != {"terminal-engine-node"}:
+        raise ValueError("The bundled Node package has a different command")
+    for name in (manifest["main"], manifest["types"], *commands.values()):
+        if not entries.get(root + name.removeprefix("./")):
+            raise ValueError(f"The bundled Node package lacks its declared file: {name}")
+    platform = json.loads(entries[root + "PLATFORM.json"])
+    minimum = record["target"]["minimum_glibc"]
+    bridge = platform["bridge"]["minimumGlibc"]
+    if (platform["schema"] != 1 or platform["rustTarget"] != TARGET
+            or platform["npmTarget"] != "linux-x64-gnu" or platform["nodeApi"] != 8
+            or platform["library"]["minimumGlibc"] != minimum
+            or tuple(map(int, bridge.split("."))) > tuple(map(int, minimum.split(".")))):
+        raise ValueError("The bundled Node package has a different native target")
 
 
 def tested_package(directory, language, record):
     paths = list(directory.iterdir())
     if len(paths) != 1:
         raise ValueError(f"Expected exactly one tested {language} package in {directory}")
+    # A new build must have the current identity, even if its version has a historical one.
+    if paths[0].name != package_name(language, record["version"]):
+        raise ValueError(f"Unexpected tested {language} package name: {paths[0].name}")
     return validate_package(paths[0], language, record)

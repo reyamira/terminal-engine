@@ -10,5 +10,7 @@ rm -rf -- target/source-check
 mkdir -p target/source-check
 # Archive times are fixed. Use extraction times so that Cargo cannot reuse a build of older source.
 tar -xmzf target/packages/terminal-engine-source.tar.gz -C target/source-check
+# The extracted bytes must cover every product, not only the consumer built below.
+python3 -B scripts/source_inventory.py verify target/source-check/terminal-engine
 python3 -B target/source-check/terminal-engine/scripts/check-licenses.py
 bash scripts/check-external-consumer.sh --source target/source-check/terminal-engine --features ""

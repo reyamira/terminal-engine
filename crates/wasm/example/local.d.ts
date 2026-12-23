@@ -1,7 +1,7 @@
 import type { LiveTerminal } from './pkg/terminal_engine_wasm.js';
 
 /** An initialized LiveTerminal instance. The caller owns and frees it after unmounting. */
-export interface LocalTerminal {
+export interface LocalTerminal extends Pick<LiveTerminal, 'bracketedPaste' | 'encodeKey' | 'encodeMouse' | 'encodePaste'> {
   feed(data: Uint8Array): void;
   frame(): string;
   resize(columns: number, rows: number): void;

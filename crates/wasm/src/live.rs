@@ -1,6 +1,7 @@
 use crate::{
+    browser_key::{physical_key, unshifted_codepoint},
     packed::Packed,
-    state::{Limits, Scroll, SelectionUnit, Size},
+    state::{KeyEvent, Limits, MouseEvent, Scroll, SelectionUnit, Size},
     terminal::Terminal,
 };
 use js_sys::{Reflect, Uint8Array, Uint32Array};
@@ -39,6 +40,19 @@ pub struct LiveTerminal {
 
 fn js(error: String) -> JsError {
     JsError::new(&error)
+}
+
+fn modifier_bits(bits: u32) -> Result<u16, JsError> {
+    if bits & !15 != 0 {
+        return Err(JsError::new("unknown modifier bits"));
+    }
+    Ok(bits as u16)
+}
+
+fn input_text(encoded: &[u8]) -> Result<String, JsError> {
+    std::str::from_utf8(encoded)
+        .map(str::to_owned)
+        .map_err(|error| JsError::new(&error.to_string()))
 }
 
 fn option(options: &JsValue, name: &str, default: f64, maximum: f64) -> Result<f64, JsError> {
@@ -309,6 +323,87 @@ impl LiveTerminal {
     #[wasm_bindgen(js_name = selectionText)]
     pub fn selection_text(&mut self) -> Result<String, JsError> {
         self.terminal.selection_text().map_err(js)
+    }
+
+    /// Whether the program enabled bracketed paste. Show this when the user reviews a paste.
+    #[wasm_bindgen(getter, js_name = bracketedPaste)]
+    pub fn bracketed_paste(&self) -> Result<bool, JsError> {
+        self.terminal.bracketed_paste().map_err(js)
+    }
+
+    /// Encode a keyboard event with the live terminal modes. `code` and `key` are the
+    /// `KeyboardEvent` values. `action` is `press`, `repeat` or `release`. Modifier bits are
+    /// Shift 1, Control 2, Alt 4 and Meta 8. For committed text, pass empty `code` and `key`.
+    /// An empty result means that the program did not request this event.
+    #[wasm_bindgen(js_name = encodeKey)]
+    pub fn encode_key(
+        &mut self,
+        code: &str,
+        key: &str,
+        action: &str,
+        modifiers: u32,
+        consumed_modifiers: u32,
+        text: &str,
+    ) -> Result<String, JsError> {
+        let event = KeyEvent {
+            action,
+            key: physical_key(code, key),
+            modifiers: modifier_bits(modifiers)?,
+            consumed_modifiers: modifier_bits(consumed_modifiers)?,
+            unshifted_codepoint: unshifted_codepoint(key, modifiers),
+            text,
+        };
+        input_text(self.terminal.encode_key(event).map_err(js)?)
+    }
+
+    /// Encode a mouse event with the live terminal modes. `action` is `press`, `release` or
+    /// `move`. `button` is `left`, `middle`, `right`, `none` or `wheel_` and a direction.
+    /// Fractions locate the pointer within its cell, from zero to below one.
+    /// Pass every press and release. An empty result means that there is nothing to send.
+    #[wasm_bindgen(js_name = encodeMouse)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mouse(
+        &mut self,
+        action: &str,
+        button: &str,
+        column: u32,
+        row: u32,
+        column_fraction: f64,
+        row_fraction: f64,
+        modifiers: u32,
+    ) -> Result<String, JsError> {
+        let event = MouseEvent {
+            action,
+            button,
+            // A resize can leave the pointer outside the new grid.
+            column: column.min(self.columns() - 1),
+            row: row.min(self.rows() - 1),
+            fraction: [column_fraction, row_fraction],
+            modifiers: modifier_bits(modifiers)?,
+        };
+        let report = self.terminal.encode_mouse(event).map_err(js)?;
+        // The oldest report form holds raw bytes above 127, which are not text.
+        input_text(if report.starts_with(b"\x1b[M") {
+            b""
+        } else {
+            report
+        })
+    }
+
+    /// Encode a paste that the user approved. Fails if bracketed paste changed after
+    /// `reviewedBracketed` was shown. Control characters that act as keys become spaces.
+    #[wasm_bindgen(js_name = encodePaste)]
+    pub fn encode_paste(
+        &mut self,
+        text: String,
+        reviewed_bracketed: bool,
+    ) -> Result<String, JsError> {
+        let mut text = text.into_bytes();
+        input_text(
+            self.terminal
+                .encode_paste(&mut text, reviewed_bracketed)
+                .map_err(js)?,
+        )
     }
 
     pub fn frame(&mut self) -> Result<String, JsError> {

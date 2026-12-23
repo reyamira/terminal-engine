@@ -155,6 +155,17 @@ for (const axis of ['deltaY', 'deltaX']) {
   assert.equal(t.sent.length, 1, 'aborted binding cannot send');
 }
 
+for (const bracketed of [false, true]) {
+  const t = setup({ maxInputBytes: bracketed ? 23 : 11 });
+  t.terminal.dataset.bracketedPaste = String(bracketed);
+  t.fire(t.input, 'paste', { clipboardData: { getData: () => 'a\r\nb\rc\nd\r\n\r\ne' } });
+  assert.equal(t.pasteText.textContent, 'a\nb\nc\nd\n\ne', 'the review shows one break for each CRLF, CR or LF');
+  t.fire(t.confirmPaste, 'click');
+  assert.deepEqual(t.sent, [{ type: 'input', kind: 'paste', text: 'a\nb\nc\nd\n\ne', reviewed_bracketed: bracketed }],
+    'the reviewed text is sent, and only its size counts');
+  t.dispose();
+}
+
 {
   const t = setup();
   assert(!t.fire(t.terminal, 'pointerdown').defaultPrevented, 'normal output remains selectable');

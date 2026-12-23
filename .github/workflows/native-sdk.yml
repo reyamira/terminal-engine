@@ -47,19 +47,6 @@ on:
     outputs:
       package_id:
         value: ${{ jobs.seven-sdks.outputs.package_id }}
-      package_name:
-        value: ${{ jobs.seven-sdks.outputs.package_name }}
-      package_artifact:
-        value: ${{ jobs.seven-sdks.outputs.package_artifact }}
-      # A call can succeed with skipped jobs. Only the last step of each successful host sets its own output.
-      linux_arm64:
-        value: ${{ jobs.native-platform.outputs.linux_arm64 }}
-      macos_x86_64:
-        value: ${{ jobs.native-platform.outputs.macos_x86_64 }}
-      macos_arm64:
-        value: ${{ jobs.native-platform.outputs.macos_arm64 }}
-      alpine_x86_64:
-        value: ${{ jobs.musl.outputs.alpine_x86_64 }}
   workflow_dispatch:
     inputs:
       scope:
@@ -105,8 +92,6 @@ jobs:
     timeout-minutes: 30
     outputs:
       package_id: ${{ steps.release-upload.outputs.artifact-id }}
-      package_name: ${{ steps.release-package.outputs.package_name }}
-      package_artifact: ${{ steps.release-upload.outputs.artifact-id && format('native-sdk-package-linux-x86_64-glibc-{0}', github.run_attempt) || '' }}
     permissions:
       contents: read
       packages: read
@@ -143,8 +128,13 @@ jobs:
           if ((status)); then exit "$status"; fi
           rustc --version
       - uses: ./.github/actions/ghostty-vt
+        id: vt
         with:
           artifact: ${{ inputs.vt_artifact }}
+      # scripts/ci.py repeats this check on main unless this step was skipped.
+      - name: Note a VT build cached only by this PR
+        if: steps.vt.outputs.pr_cached == 'true'
+        run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
       - name: Record runner before dependency cache restores
         id: before-cache
@@ -242,6 +232,35 @@ jobs:
           SUMS
           unzip -q "$kotlin" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
+      - name: Find resumable SDK evidence from this PR
+        id: resume
+        if: >-
+          github.event_name == 'pull_request' && inputs.scope == 'clients' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          !github.event.pull_request.head.repo.fork && !github.event.repository.fork &&
+          !inputs.release_artifact
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci_evidence.py
+      - name: Restore PR SDK compiler cache
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          !github.event.pull_request.head.repo.fork && !github.event.repository.fork &&
+          inputs.scope == 'clients' && !inputs.release_artifact &&
+          steps.resume.outputs.run_id != '' &&
+          steps.resume.outputs.artifact_id != '' && steps.resume.outputs.digest != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_RUN_ID: ${{ steps.resume.outputs.run_id }}
+          RESUME_ARTIFACT_ID: ${{ steps.resume.outputs.artifact_id }}
+          RESUME_DIGEST: ${{ steps.resume.outputs.digest }}
+        run: >-
+          python3 scripts/sdk-pr-artifacts.py --run "$RESUME_RUN_ID"
+          --artifact "$RESUME_ARTIFACT_ID" --digest "$RESUME_DIGEST"
+          --destination target/native-sdk-ci/resume
       - name: Record runner before SDK gate
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py before-sdk-gate
@@ -269,6 +288,8 @@ jobs:
           TE_CI_KOTLIN_SINGLE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
           TE_CI_SWIFT_ONONE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
           TE_SDK_PROFILE: ${{ inputs.sdk_profile && '1' || '0' }}
+          TE_SDK_CHECKPOINT_RESUME: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork && !github.event.repository.fork && inputs.scope == 'clients' && !inputs.release_artifact && format('{0}/target/native-sdk-ci/resume', github.workspace) || '' }}
+          TE_SDK_CHECKPOINT_SAVE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork && !github.event.repository.fork && inputs.scope == 'clients' && !inputs.release_artifact && format('{0}/target/native-sdk-ci/resume-export', github.workspace) || '' }}
         run: |
           mkdir -p target/native-sdk-ci
           bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
@@ -276,6 +297,27 @@ jobs:
         if: always() && steps.sdk-gate.outcome != 'skipped'
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py after-sdk-gate
+      # This successful upload step binds the immutable artifact to this attempt,
+      # even when another language made the SDK gate fail.
+      - name: Preserve resumable SDK evidence
+        if: >-
+          failure() && steps.sdk-gate.outcome == 'failure' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          !github.event.pull_request.head.repo.fork && !github.event.repository.fork &&
+          inputs.scope == 'clients' && !inputs.release_artifact &&
+          hashFiles('target/native-sdk-ci/resume-export/checkpoint.json') != '' &&
+          hashFiles('target/native-sdk-ci/resume-export/checkpoint.tar.gz') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-pr-resume-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+          path: |
+            target/native-sdk-ci/resume-export/checkpoint.json
+            target/native-sdk-ci/resume-export/checkpoint.tar.gz
       - name: Extract tested library and record runtime requirements
         shell: bash
         run: |
@@ -378,11 +420,6 @@ jobs:
     name: Native C and installed Python / ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    # Matrix jobs combine outputs with different names. An empty output is not set, so it replaces nothing.
-    outputs:
-      linux_arm64: ${{ steps.completed.outputs.Linux-aarch64 }}
-      macos_x86_64: ${{ steps.completed.outputs.Darwin-x86_64 }}
-      macos_arm64: ${{ steps.completed.outputs.Darwin-arm64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -477,9 +514,6 @@ jobs:
         if: always()
         run: |
           echo 'Native C and installed Python local PTY checks only. See step results and runtime.json. No older OS, other language SDK, remote/device transport or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Record completed validation under the actual host
-        id: completed
-        run: echo "$(uname -s)-$(uname -m)=success" >> "$GITHUB_OUTPUT"
 
   musl:
     if: >-
@@ -489,8 +523,6 @@ jobs:
     name: Native C and installed Python / Alpine x86_64 musl
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    outputs:
-      alpine_x86_64: ${{ steps.completed.outputs.alpine }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -548,6 +580,3 @@ jobs:
         if: always()
         run: |
           echo 'Alpine 3.23 x86_64 native C and installed Python local PTY checks only. No musllinux certification, older musl, arm64 musl, other language SDK or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Record completed validation
-        id: completed
-        run: echo 'alpine=success' >> "$GITHUB_OUTPUT"

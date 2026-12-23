@@ -32,9 +32,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
             ;;
         --cc)
             te_native_cflags "$root"
-            compiler=$1
-            shift
-            exec "$compiler" "${TE_NATIVE_C_FLAGS[@]}" "$@"
+            # The compiler can be several words, such as zig c++, so its options come last.
+            exec "$@" "${TE_NATIVE_C_FLAGS[@]}"
             ;;
         *) echo 'Expected --cargo or --cc.' >&2; exit 2 ;;
     esac

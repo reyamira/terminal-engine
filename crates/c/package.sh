@@ -29,6 +29,10 @@ export LC_ALL=C
 umask 022
 host=$(rustc -vV | sed -n 's/^host: //p')
 [[ $host == x86_64-unknown-linux-gnu ]] || { echo 'Requires x86_64 Linux with glibc.' >&2; exit 2; }
+# Distribution remains host-only even though the shared producer supports cross builds.
+[[ ${TE_BUILD_TARGET:-$host} == "$host" && ${CARGO_BUILD_TARGET:-$host} == "$host" ]] || {
+    echo 'Build the stable C SDK without a foreign build target.' >&2; exit 2;
+}
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/graphics}"
 [[ $CARGO_TARGET_DIR == /* ]] || export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
 python=${PYTHON:-python3}

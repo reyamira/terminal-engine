@@ -86,19 +86,29 @@ consume() {
         CLANG_MODULE_CACHE_PATH="$CLANG_MODULE_CACHE_PATH" \
         "$swift" build "${options[@]}" "$@"
 }
-consume
-binaries=$(consume --show-bin-path)
-
 client=$build/client
 mkdir -p "$client"/{bin,lib}
-# SwiftPM can append -g after custom compiler flags. Remove debug data only from
-# these staged replay executables, never from the SDK or Swift build products.
-for proof in LocalProof RemoteProof DeviceProof; do
-    cp "$binaries/$proof" "$client/bin/"
-    if ((${#strip_debug[@]})); then
-        "${strip_debug[@]}" "$client/bin/$proof"
-    fi
-done
+compile_proofs() {
+    local binaries proof
+    consume
+    binaries=$(consume --show-bin-path)
+    # SwiftPM can append -g after custom compiler flags. Remove debug data only from
+    # these staged replay executables, never from the SDK or Swift build products.
+    for proof in LocalProof RemoteProof DeviceProof; do
+        cp "$binaries/$proof" "$client/bin/"
+        if ((${#strip_debug[@]})); then
+            "${strip_debug[@]}" "$client/bin/$proof"
+        fi
+    done
+}
+swift_tools=(--tool 'swift --version' --tool 'cc --version')
+if [[ $(uname -s) == Linux ]]; then swift_tools+=(--tool 'ld.bfd --version' --tool 'objcopy --version'); fi
+# shellcheck source=scripts/native-client-cache.sh
+source "$root/scripts/native-client-cache.sh"
+te_client_cached --label swift/proofs --base "$client" --neutral "$build" \
+    --output bin/LocalProof --output bin/RemoteProof --output bin/DeviceProof \
+    --input "$installed" --input "$consumer" --input "$bindings/swift/check.sh" "${swift_tools[@]}" \
+    -- compile_proofs
 cp "$installed/$library" "$client/lib/"
 cp "$bindings/conformance/local-pty.tsv" "$bindings/swift/replay.sh" "$sdk/schema.json" "$client/"
 

@@ -17,7 +17,7 @@ printf 'Access token file: %s\n' "$token"
 Open the printed loopback URL. Copy the token from the private file into **Access token**.
 Choose **Connect** to observe. Choose **Claim writer** to type or resize the PTY.
 Each observer can scroll independently. Select text directly in the grid.
-Review pasted text before sending it. The host rechecks bracketed paste mode.
+Review pasted text before sending it. Each CRLF, CR or LF becomes one line break before the review. The host rechecks bracketed paste mode.
 
 The browser never chooses the process. Treat the token as permission to control that process, not just view it.
 Keep the token outside the served files. Do not expose the loopback listener through a public proxy.
@@ -157,9 +157,28 @@ Exit stops input and preserves the last scheduled frame. It does not dispose the
 Stop the runtime and release its resources in `dispose()`.
 
 Click the viewport or call `session.focus()` to start typing. Shift+Tab moves focus out of the terminal.
-If the runtime supports bracketed paste, keep `viewport.dataset.bracketedPaste` set to `'true'` while that mode is active.
+The terminal encodes keys, mouse reports and pastes with the modes that the program selected in its output.
+Pass all runtime output to `events.write`, including mode changes. The SDK reads bracketed paste from the terminal, not from `viewport.dataset`.
+
+Before the review, the SDK changes each CRLF, CR or LF in a paste to one line feed. The review shows the text that the SDK sends.
+With bracketed paste, the runtime receives those line feeds. Otherwise, it receives a carriage return for each one, as if the user pressed Enter.
 The SDK rejects a paste if the mode changes during review or if the text contains terminal control characters.
-It permits tabs, carriage returns and line feeds. Use `onError` to display rejection messages.
+It permits tabs and line breaks. Use `onError` to display rejection messages.
+
+Input follows Ghostty's key encoding. For example, Shift+Enter and Ctrl+[ send extended sequences, not a plain Return or Escape.
+
+If you pass your own object as `terminal`, it must also provide these `LiveTerminal` members. Forward them to the `LiveTerminal` that receives the output:
+
+| Member | Result |
+| --- | --- |
+| `bracketedPaste` | Whether the program enabled bracketed paste |
+| `encodeKey(code, key, action, modifiers, consumedModifiers, text)` | Input for a key press, repeat or release. For committed text, pass empty `code` and `key` |
+| `encodeMouse(action, button, column, row, columnFraction, rowFraction, modifiers)` | A mouse report. Pass every press and release |
+| `encodePaste(text, reviewedBracketed)` | Input for an approved paste. It throws if bracketed paste changed after the review |
+
+The three methods return a string for `LocalBackend.send`. An empty string means that there is nothing to send.
+Modifier bits are Shift 1, Control 2, Alt 4 and Meta 8. Columns and rows start at zero.
+You can also call these methods without a mount. They do not ask for confirmation or change line breaks to one form, so do both before `encodePaste`.
 
 Call `session.resize(columns, rows)` to update both sides.
 When unmounting, call `session.dispose()` before `terminal.free()`.
@@ -208,7 +227,7 @@ The mount also supplies the browser behavior that a canvas lacks:
 - Drag, double-click and triple-click select cells, words and lines. Hold Alt to select a rectangle.
 - The browser's copy command copies the selection, including rows outside the viewport.
 - The wheel and Shift+PageUp scroll history. In a full-screen program, the wheel sends arrow keys.
-- Mouse reporting uses SGR coordinates. Hold Shift to select text while a program reports the mouse.
+- Mouse reporting supports SGR, SGR-pixel and urxvt coordinates. Hold Shift to select text while a program reports the mouse.
 - IME composition appears at the cursor. The backend receives only the committed text.
 - A visually hidden element contains the readable screen text. The SDK does not announce new output.
 
@@ -409,13 +428,19 @@ These local builds target the build host, not iOS or Android. For verified relea
 
 ## Native Node.js
 
-Run `npm --prefix crates/node run build` with the native inputs configured.
-This builds a napi-rs addon, the JavaScript package and a host-specific binary package under `crates/node/dist`.
-Run `npm --prefix crates/node run test:package` to test an installed package pair.
-The N-API addon uses Rust session owners directly, not the C ABI. Only use it from trusted code.
-See the [Node.js guide](node.md) for offline installation, runnable examples and lifecycle rules.
+Use `@terminal-engine/node` for the generated JavaScript and TypeScript API over the [shared C SDK](#native-c-sdk).
+Node.js 18 or later is required. CommonJS and ESM use the same runtime.
+The package includes local sessions, observers and documents, plus remote, device and directory APIs from its full SDK profile.
+Available APIs do not grant remote access, writer ownership or device approval.
+Only load trusted native packages.
+See the [Node.js guide](node.md) for build commands, offline installation, migration and lifecycle rules.
 
-After building the addon, compare the same PTY scenarios across the four native clients:
+The seven-SDK export contains one self-contained Linux x86-64 glibc npm tarball.
+Multi-platform npm installation uses the same runtime with a matching optional native package.
+The six Node package targets do not expand the stable C ABI's supported-target contract.
+Verify installed consumers on each target before claiming execution support.
+
+After building the packages, compare the same PTY scenarios across the four native clients:
 
 ```sh
 python3 crates/bindings/conformance/run.py --languages python swift kotlin node
@@ -500,10 +525,11 @@ Retain a verified offline copy before relying on it.
 
 ### Build JavaScript/TypeScript, Go and C# packages
 
-
-The Node.js client queues up to 4,096 events or 8 MiB per session.
+The Node bridge queues up to 4,096 events or 8 MiB per session.
 If JavaScript falls behind, `EventListener.on_overflow` reports the missing sequence range, event count and output bytes.
 Without that handler, Node emits `TERMINAL_ENGINE_EVENT_OVERFLOW`. Exit and drain notifications remain available.
+Events emitted before a native call returns reach JavaScript before that call's promise settles, including shutdown.
+See [bounded event capture](node.md#bounded-event-capture) before retaining raw output.
 In Go, `Close` prevents new work without waiting for active calls. You can still cancel or shut down an active operation.
 In Swift, call `try validateNativeSDK()` before nonthrowing operations to handle a mismatched library.
 For a source build, use a trusted full SDK on x86-64 Linux with glibc. Run these commands from the checkout:
@@ -519,9 +545,10 @@ feed=$(mktemp -d)
 bash crates/bindings/csharp/package.sh "$sdk" "$feed"
 ```
 
-- **Node.js 20+:** Install the tarball with `npm install "$js"` in the application. Import `@terminal-engine/native` for the asynchronous API and TypeScript declarations.
-  Keep `TERMINAL_ENGINE_SDK_PREFIX` set at runtime. The build needs Node headers, a C++ compiler and npm access or cached development dependencies.
-  Await `shutdown()` before `dispose()`. The separate `@terminal-engine/node` package uses the Rust API directly.
+- **Node.js 18+:** Install the self-contained tarball with `npm install --ignore-scripts --offline --omit=optional "$js"`.
+  Import `@terminal-engine/node` for the asynchronous API and included TypeScript declarations.
+  The tarball includes the bridge, C library, schema, metadata and notices. No SDK path override is required.
+  Await `shutdown()` before `dispose()`. See the [Node.js guide](node.md) for ownership and library replacement.
 - **Go 1.23+:** Use a local `replace` directive for `github.com/reyamira/terminal-engine/sdk/go` pointing to `$sdk/go`.
   Enable cgo. Set `CGO_CFLAGS="-I$sdk/include"` and `CGO_LDFLAGS="-L$sdk/lib"` when building.
   Set `LD_LIBRARY_PATH="$sdk/lib"` when running. Close owned handles after use.

@@ -152,7 +152,15 @@ SWIFT
         if [[ ${TE_CI_KOTLIN_SINGLE:-0} == 1 ]]; then
             kotlin_compiler+=(-J-XX:ActiveProcessorCount=1)
         fi
-        "${kotlin_compiler[@]}" -jvm-target 1.8 -classpath "$JNA_JAR" "$source/terminal_engine_bindings.kt" -d "$classes" >&2
+        # shellcheck source=scripts/native-client-cache.sh
+        source "$scripts/native-client-cache.sh"
+        compile_classes() {
+            "${kotlin_compiler[@]}" -jvm-target 1.8 -classpath "$JNA_JAR" "$source/terminal_engine_bindings.kt" -d "$classes" >&2
+        }
+        te_client_cached --label kotlin/sdk --base "$classes" --output . \
+            --input "$source/terminal_engine_bindings.kt" --input "$source/$library" --input "$JNA_JAR" \
+            --input "$binding_root/package-native.sh" --tool 'kotlinc -version' --tool 'java -version' \
+            -- compile_classes
         ;;
 esac
 "${PYTHON:-python3}" - "$scripts" "$package" "$language" "$source" "${classes:-}" <<'PYTHON'

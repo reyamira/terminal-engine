@@ -1,6 +1,9 @@
 const DEFAULT_INPUT_BYTES = 16 * 1024;
 const modifierBits = event => (event.shiftKey ? 1 : 0) | (event.ctrlKey ? 2 : 0)
   | (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0);
+// Windows reports AltGr as Control and Alt. Neither belongs to the character that AltGr types.
+const keyModifiers = (event, printable) => modifierBits(event)
+  & (printable && event.getModifierState?.('AltGraph') ? ~6 : ~0);
 const buttons = ['left', 'middle', 'right'];
 
 export function createPasteControls(root) {
@@ -25,7 +28,7 @@ export function createPasteControls(root) {
 // The caller owns encoding, input authority, UUIDs, and delivery receipts.
 export function bindInput({ input, terminal, send, signal, canWrite, pasteControls = {}, limits = {},
   captureScroll = true, escapeFocus = false, preserveBrowserShortcuts = true, hasSelection = () => false,
-  cellAt = () => null }) {
+  cellAt = () => null, bracketedPaste = () => terminal.dataset.bracketedPaste === 'true' }) {
   const controller = new AbortController();
   const document = input.ownerDocument;
   const dialog = pasteControls.dialog ?? document.getElementById('paste');
@@ -95,8 +98,8 @@ export function bindInput({ input, terminal, send, signal, canWrite, pasteContro
     if (['Alt', 'AltGraph', 'Control', 'Meta', 'Shift', 'CapsLock', 'NumLock', 'ScrollLock'].includes(event.key)) return;
     const printable = Array.from(event.key).length === 1 && !/[\x00-\x1f\x7f]/.test(event.key);
     const payload = { kind: 'key', code: event.code || '', key: event.key,
-      action: event.repeat ? 'repeat' : 'press', modifiers: modifierBits(event),
-      consumed_modifiers: printable ? (event.shiftKey ? 1 : 0) | (event.getModifierState?.('AltGraph') ? 6 : 0) : 0,
+      action: event.repeat ? 'repeat' : 'press', modifiers: keyModifiers(event, printable),
+      consumed_modifiers: printable && event.shiftKey ? 1 : 0,
       text: printable ? event.key : '' };
     event.preventDefault();
     emit(payload);
@@ -109,7 +112,7 @@ export function bindInput({ input, terminal, send, signal, canWrite, pasteContro
     pressed.delete(identity);
     if (!previous) return;
     event.preventDefault();
-    emit({ ...previous, action: 'release', modifiers: modifierBits(event), text: '', consumed_modifiers: 0 });
+    emit({ ...previous, action: 'release', modifiers: keyModifiers(event, previous.text), text: '', consumed_modifiers: 0 });
   });
   listen(input, 'compositionstart', () => { composing = true; committedComposition = null; });
   listen(input, 'compositionend', event => {
@@ -161,9 +164,10 @@ export function bindInput({ input, terminal, send, signal, canWrite, pasteContro
   function reviewPaste(event) {
     event.preventDefault();
     if (!writable()) return;
-    const value = event.clipboardData?.getData('text/plain');
+    // Each CRLF, CR or LF is one line break. Normalize before the review, so that the user approves the text that is sent.
+    const value = event.clipboardData?.getData('text/plain').replace(/\r\n?/g, '\n');
     if (!value) return;
-    const bracketed = terminal.dataset.bracketedPaste === 'true';
+    const bracketed = bracketedPaste();
     const oversized = !fits(value, bracketed ? 12 : 0);
     paste = oversized ? null : { text: value, reviewed_bracketed: bracketed };
     preview.textContent = value.length > maxInputBytes ? value.slice(0, maxInputBytes) : value;

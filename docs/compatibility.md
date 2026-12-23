@@ -71,10 +71,10 @@ Only extend the reviewed boundary when consumers need the foreign type. Do not a
 | Tier | Interfaces | Upgrade rule |
 | --- | --- | --- |
 | Stable from 1.0 | Published Rust APIs, documented CLI, MCP and Opcon operations | Use the 1.x contracts above. This does not stabilize generated machine code or a Rust dynamic ABI. |
-| Source and generated integrations | Python and Node.js | Generated language APIs remain preview. Check the application before regenerating a wrapper. N-API uses its matching native package. |
+| Source and generated integrations | Python and Node.js/TypeScript | Generated language APIs remain preview. Check the application before regenerating a wrapper. Node uses its matching C SDK and Node-API bridge. |
 | Preview | WASM recording replay | Use the matching JavaScript glue and WASM binary. No browser PTY or remote host guarantee. |
 | Stable from 1.7.0 | [Native C SDK](client-interfaces.md#native-c-sdk) | Version 1.7.0 starts the family 1 contract on Linux x86-64 with glibc. Earlier builds remain preview. |
-| Generated integrations | Swift, Kotlin, JavaScript/TypeScript, Go and C# | Their generated APIs remain preview. Unchanged clients use the stable C ABI only on the supported native target. No mobile SDK promise. |
+| Generated integrations | Swift, Kotlin, Go and C# | Their generated APIs remain preview. Unchanged clients use the stable C ABI only on the supported native target. No mobile SDK promise. |
 
 Support does not imply publication to PyPI or npm. See [client interfaces](client-interfaces.md) and [packaging](distribution.md).
 
@@ -88,6 +88,8 @@ The version boundary and supported target are recorded in `crates/c/abi-policy.j
 The initial target is Linux x86-64, glibc, LP64, System V C calling conventions and default C packing.
 Distributed libraries require glibc 2.39 or newer. Check `BUILD.json` for other system dependencies.
 This contract does not cover musl, ARM, macOS, Windows or hardware behavior.
+The Node package's six target identities do not expand this stable target contract.
+Cross-compilation and package inspection do not establish native execution.
 
 Within stable ABI family 1, a newer library must accept unchanged clients built against an earlier stable SDK.
 This includes saved C headers and generated clients that use the earlier SDK's schema.
@@ -197,8 +199,13 @@ See [recording and recovery](recording-recovery.md) and [terminal intelligence](
 
 ## Generated bindings and Python wheels
 
-Python, Swift, Kotlin, Go, C# and `@terminal-engine/native` use the same C ABI.
-The separate `@terminal-engine/node` package uses Rust session owners directly through N-API.
+Python, Swift, Kotlin, Node.js/TypeScript, Go and C# use the same C ABI in this checkout.
+`@terminal-engine/node` provides the generated Node API through one Node-API 8 bridge.
+It replaces the independent `@terminal-engine/native` package and the direct Rust Node addon.
+This source migration does not alter historical packages or signed release payloads.
+The included Node engine library does not remove system-runtime requirements.
+Host-compiler Linux bridges use system `libstdc++.so.6`; check `PLATFORM.json` field `bridge.minimumGlibcxx`.
+Zig-built bridges include their C++ runtime. Runtime packaging does not expand the stable native target contract.
 The direct C functions retain their ABI 1.1 layouts. The `te_sdk_*` extension requires ABI 1.2 or newer within family 1.
 These numbers describe the library contract, not the engine package version.
 Before passing handles, compare the runtime with the minimum for the interface.
@@ -232,6 +239,22 @@ Process-group shutdown does not stop descendants that detach into other sessions
 A live process needs a live owner. Recovery files cannot replace the [supervisor](supervisor.md).
 
 ## Upgrade notes
+
+### Unreleased Node.js/TypeScript migration
+
+This checkout consolidates the generated API and CLI in `@terminal-engine/node`.
+The generated source API remains preview; the stable C ABI contract remains unchanged.
+Published 1.7.0 packages retain their original APIs, names and archive contents.
+Use the matching release documentation when maintaining those installed packages.
+
+For the current checkout, replace `@terminal-engine/native` imports with `@terminal-engine/node`.
+For the former direct Rust Node addon, migrate session creation, wait operations, receipts, typed errors and explicit disposal.
+No compatibility aliases retain the former camel-case API.
+See the [migration table](node.md#migrate-existing-node-applications) and installed examples before upgrading an application.
+
+Node.js 18 is the runtime floor for the unified package.
+The self-contained seven-SDK tarball targets Linux x86-64 with glibc.
+The same runtime supports six optional native package targets; each target still needs its own installed-consumer evidence.
 
 ### Changes after `1.6.0`
 

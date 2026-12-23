@@ -39,12 +39,25 @@ export CGO_ENABLED=1 GOCACHE="$build/cache" GOMODCACHE="$build/modules" GOPATH="
 export GOTMPDIR="$build/tmp" GOBIN="$client/bin"
 # The installed module supplies its own native headers and link directory.
 unset CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAGS CGO_FFLAGS CGO_LDFLAGS LD_LIBRARY_PATH LD_PRELOAD
-(
+compile_client() (
     cd "$build/consumer"
     # Run the module's handle and callback tests against its bundled library.
     LD_LIBRARY_PATH="$module_dir/lib" go test "$module"
+    # Keep the test program only when a later run can reuse it.
+    if [[ -n ${TE_SDK_CLIENT_CACHE:-} ]]; then go test -c -o "$build/module.test" "$module"; fi
     go install -trimpath ./cmd/native-proof
 )
+# shellcheck source=scripts/native-client-cache.sh
+source "$root/scripts/native-client-cache.sh"
+te_client_cached --label go/client --base "$build" --neutral "$build" \
+    --output client/bin/native-proof --output module.test \
+    --input "$module_dir" --input "$build/consumer/cmd" --input "$source_dir/check.sh" \
+    --tool 'go version' --tool 'cc --version' \
+    -- compile_client
+if ((TE_CLIENT_CACHE_HIT)); then
+    # Reuse skips the compiler, never the module tests. Go runs them in the package directory.
+    (cd "$module_dir" && LD_LIBRARY_PATH="$module_dir/lib" "$build/module.test")
+fi
 # The executable includes the Go runtime, even though the generated module does not.
 go_license=${GO_LICENSE_FILE:-$(go env GOROOT)/LICENSE}
 if [[ ! -f $go_license && -z ${GO_LICENSE_FILE:-} ]]; then go_license=/usr/share/licenses/go/LICENSE; fi

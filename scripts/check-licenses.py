@@ -52,7 +52,7 @@ def inventory(distribution=False):
     rows = packages_for(ROOT)
     if distribution:
         sys.dont_write_bytecode = True
-        from release_versions import CONSUMERS
+        from products import CONSUMERS
 
         seen = {tuple(row[:3]): row for row in rows}
         for path in CONSUMERS:

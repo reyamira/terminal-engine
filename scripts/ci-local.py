@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run offline CI and selected build-free checks, preview routing, and optionally run only act's plan job."""
+"""Run offline CI checks, preview routing, and optionally run selected browser checks or act's plan job."""
 
 import argparse
 import json
@@ -126,14 +126,16 @@ def main():
     parser.add_argument("paths", nargs="*", help="preview these repository-relative paths instead of the tracked diff")
     parser.add_argument("--base", help="local commit/ref for the diff (default: merge-base with local main, else HEAD)")
     parser.add_argument("--act-plan", action="store_true", help="also run only the Linux plan job with nektos/act")
+    parser.add_argument("--browser", action="store_true",
+                        help="also build and run selected WASM and browser host checks with installed local tools")
     parser.add_argument("--image", default="ghcr.io/catthehacker/ubuntu:act-24.04",
                         help="act Linux runner image; a local digest-pinned image is recommended")
     parser.add_argument("--cache-dir", type=Path,
                         default=Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "terminal-engine/ci-local",
                         help="persistent local action and workflow caches")
     args = parser.parse_args()
-    if args.act_plan and args.paths:
-        parser.error("explicit paths preview routing only; use --base with --act-plan")
+    if args.paths and (args.act_plan or args.browser):
+        parser.error("explicit paths preview routing only; use --base with --act-plan or --browser")
     lint = shutil.which("actionlint")
     if lint is None:
         parser.error("Install actionlint first. The default checks require no network or credentials.")
@@ -148,13 +150,21 @@ def main():
     selected = ci.affected(paths)
     print("Selected checks: " + (", ".join(sorted(selected)) or "none"), flush=True)
     # The same build-free checks the CI plan job runs for this selection.
-    tests = []
+    checks = []
     if "privacy" in selected:
-        tests += ["scripts/test-artifact-sensitive.py", "scripts/test-artifact-privacy.py"]
+        checks += [["scripts/test-artifact-sensitive.py"], ["scripts/test-artifact-privacy.py"]]
     if "release" in selected:
-        tests.append("scripts/test-release-tools.py")
-    for test in tests:
-        run(sys.executable, "-B", test)
+        checks.append(["scripts/test-release-tools.py"])
+    if "browser" in selected:
+        checks.append(["scripts/package-browser.py", "check"])
+    # The hosted source job runs this inventory before it packages and builds.
+    if "source" in selected:
+        checks.append(["scripts/source_inventory.py", "check"])
+    for check in checks:
+        run(sys.executable, "-B", *check)
+    browser_scopes = selected & ci.BROWSER_SCOPES
+    if args.browser and browser_scopes:
+        run("bash", "scripts/check-browser.sh", ",".join(sorted(browser_scopes)))
     if args.act_plan:
         act_plan(base, args.image, args.cache_dir.expanduser().resolve())
 

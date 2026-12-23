@@ -18,12 +18,6 @@ on:
       vt_artifact:
         type: string
         default: ''
-    outputs:
-      # A call can succeed with skipped jobs. Only the last step of a successful backend sets its own output.
-      vulkan:
-        value: ${{ jobs.compile.outputs.vulkan }}
-      metal:
-        value: ${{ jobs.compile.outputs.metal }}
   workflow_dispatch:
     inputs:
       apple_runner:
@@ -81,7 +75,7 @@ jobs:
           key: gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-
-      - name: Check licenses and build a packaged pure Rust consumer
+      - name: Verify the complete source archive and build a packaged pure Rust consumer
         run: bash scripts/check-source-consumer.sh
       - name: Remove workspace outputs before caching source dependencies
         if: &save-source-cache >-
@@ -119,9 +113,6 @@ jobs:
           (!github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'macos-15') ||
           fromJSON('{"vulkan":"ubuntu-24.04","dx12":"windows-2025"}')[matrix.backend] }}
     timeout-minutes: 20
-    outputs:
-      vulkan: ${{ steps.completed.outputs.vulkan }}
-      metal: ${{ steps.completed.outputs.metal }}
     strategy:
       fail-fast: false
       matrix:
@@ -144,9 +135,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: ./.github/actions/ghostty-vt
+        id: vt
         if: matrix.backend == 'vulkan'
         with:
           artifact: ${{ inputs.vt_artifact }}
+      # scripts/ci.py repeats this check on main unless this step was skipped.
+      - name: Note a VT build cached only by this PR
+        if: steps.vt.outputs.pr_cached == 'true'
+        run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       - uses: mlugg/setup-zig@v2
         if: matrix.backend != 'vulkan'
         with:
@@ -193,9 +189,6 @@ jobs:
       - name: Report compilation coverage
         if: always()
         run: echo 'Compilation job only. See its build result. No GPU hardware was verified.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Record completed compilation
-        id: completed
-        run: echo '${{ matrix.backend }}=success' >> "$GITHUB_OUTPUT"
 
   hardware:
     name: metal / physical GPU execution and readback

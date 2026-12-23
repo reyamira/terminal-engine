@@ -99,7 +99,7 @@ impl Session {
             None
         };
         let buttons = self.prepare_mouse(request, self.mouse_buttons)?;
-        self.encode_mouse()?;
+        self.encode_mouse_event()?;
         let encoded_len = self.encoded.len();
         if encoded_len > budget {
             self.mouse_encoder.reset();
@@ -144,7 +144,7 @@ impl Session {
                 pointers.write_all(b"\n")?;
             }
             buttons = self.prepare_mouse(input, buttons)?;
-            self.encode_mouse()?;
+            self.encode_mouse_event()?;
             batch.write_all(&self.encoded)?;
         }
         batch.rewind()?;
@@ -172,11 +172,17 @@ impl Session {
         self.check_reply()
     }
 
-    pub(in crate::runtime::session) fn prepare_mouse(
-        &mut self,
-        request: MouseInput,
-        buttons: u8,
-    ) -> Result<u8> {
+    /// Encode with live terminal modes without submitting, for hosts that own delivery.
+    /// Pass every press and release, because the session tracks the pressed buttons.
+    /// Empty means that the application did not request this report.
+    pub fn encode_mouse(&mut self, request: MouseInput) -> Result<&[u8]> {
+        let buttons = self.prepare_mouse(request, self.mouse_buttons)?;
+        self.encode_mouse_event()?;
+        self.mouse_buttons = buttons;
+        Ok(&self.encoded)
+    }
+
+    fn prepare_mouse(&mut self, request: MouseInput, buttons: u8) -> Result<u8> {
         self.point(request.column, request.row)?;
         if !request.column_fraction.is_finite()
             || !request.row_fraction.is_finite()
@@ -239,7 +245,7 @@ impl Session {
         })
     }
 
-    pub(in crate::runtime::session) fn encode_mouse(&mut self) -> Result<()> {
+    fn encode_mouse_event(&mut self) -> Result<()> {
         self.encoded.clear();
         self.mouse_encoder
             .encode_to_vec(&self.mouse_event, &mut self.encoded)?;

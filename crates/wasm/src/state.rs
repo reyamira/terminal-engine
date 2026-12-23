@@ -148,6 +148,26 @@ pub enum Scroll {
     Bottom,
 }
 
+/// A key event. Modifier bits are Shift 1, Control 2, Alt 4 and Super 8.
+pub struct KeyEvent<'a> {
+    pub action: &'a str,
+    pub key: ffi::Key::Type,
+    pub modifiers: ffi::Mods,
+    pub consumed_modifiers: ffi::Mods,
+    pub unshifted_codepoint: Option<char>,
+    pub text: &'a str,
+}
+
+pub struct MouseEvent<'a> {
+    pub action: &'a str,
+    pub button: &'a str,
+    pub column: u32,
+    pub row: u32,
+    /// Position within the cell, from zero to below one.
+    pub fraction: [f64; 2],
+    pub modifiers: ffi::Mods,
+}
+
 pub struct Image<'a> {
     pub width: u32,
     pub height: u32,

@@ -81,9 +81,12 @@ See [runnable examples](https://github.com/reyamira/terminal-engine/blob/v1.7.0/
 Use path dependencies for unreleased features.
 Commands that use `scripts/`, `crates/`, or examples require a checkout or extracted source bundle.
 
-In this checkout, Python, Swift and Kotlin use the same C ABI.
-See `docs/client-interfaces.md` for the Linux x86-64 glibc SDK preview and instructions to generate clients from its library.
-The Node.js addon uses the Rust session owners directly through N-API.
+In this checkout, Python, Swift, Kotlin, Node.js/TypeScript, Go and C# use the same C ABI.
+The generated Node.js API lives in `@terminal-engine/node`; it replaces the separate `@terminal-engine/native` package.
+See [client interfaces](docs/client-interfaces.md) and the [Node.js guide](docs/node.md) for current checkout instructions.
+The seven-SDK distribution targets Linux x86-64 with glibc.
+The Node package also has six native package targets; build coverage does not establish execution on each target.
+These checkout changes do not alter the published 1.7.0 packages or their signed release records.
 
 ## Build a multi-device environment
 
