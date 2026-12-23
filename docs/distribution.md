@@ -278,11 +278,11 @@ The package includes its native library. It does not need a separate C SDK or na
 
 ### Reuse local SDK packages with Gihon
 
-This path is optional and local. The normal producers, CI and releases do not use Gihon.
+This path is optional and local. By default, the normal producers, CI and releases do not use Gihon.
 Use it to repeat packaging without rebuilding unchanged packages. It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages.
 It runs the normal producers with an installed native SDK. It never compiles the engine.
 
-Gihon is a private tool. This repository supports revision `31babbc52c5b96d7414ddd72042854bfef37c8b6`.
+Gihon is a private tool. This repository supports revision `cbcb27cf46088ef958f292f9e04c96358fc3f9e5`.
 Build that revision yourself with `cargo build --locked --release`, then record the SHA-256 of the program.
 Set `gihon` to its path and `gihon_sha256` to your recorded digest. The command refuses any other program and does not download it.
 Set `sdk` to an installed native SDK for Linux x86_64 glibc with all features, at the same version as this source.
@@ -370,6 +370,30 @@ A checkpoint pin is not a manifest pin. Its packages are complete, but this repo
 `--base` and `recover` refuse a checkpoint pin. You cannot use `--resume` together with `--base`.
 A resumed build stops if an input or tool of a finished package changed, or if a stored file is damaged.
 When it succeeds, it checks all packages and prints a normal `manifest` pin.
+
+#### Use Gihon in the seven-SDK check
+
+By default, the [seven-SDK check](client-interfaces.md#check-all-seven-sdks) makes each client package in its own client check.
+With the options below, Gihon makes the six packages other than C in one step, from the C SDK that the check has just built.
+Each client check then validates, installs and tests its exact package. All proofs, replacement checks and baseline replays still run.
+
+```sh
+TE_SDK_GIHON="$gihon" TE_SDK_GIHON_SHA256="$gihon_sha256" TE_SDK_GIHON_STORE=target/gihon \
+  bash scripts/check-native-sdks.sh
+```
+
+`TE_SDK_GIHON` requires the digest, the store and `TE_NODE_DEPENDENCIES`.
+The check prints the `manifest` pin of the six packages. The other options are the same as in the commands above:
+
+| Variable | Option |
+|---|---|
+| `TE_SDK_GIHON_BASE` | `--base` |
+| `TE_SDK_GIHON_CHECKPOINT_LOG` | `--checkpoint-log` |
+| `TE_SDK_GIHON_RESUME` | `--resume` |
+
+For `TE_SDK_GIHON_RESUME`, use only a checkpoint of an earlier run of this check. Use the same store.
+A resumed run needs the same C SDK. If its files changed, packaging stops. Then omit `TE_SDK_GIHON_RESUME`.
+To test one supplied package without the complete check, add its absolute path as the fourth argument of that client's `check.sh`.
 
 ## Precompiled full Linux C SDK
 

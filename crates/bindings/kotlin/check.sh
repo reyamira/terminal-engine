@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 usage() {
-    echo 'Usage: bash crates/bindings/kotlin/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX' >&2
+    echo 'Usage: bash crates/bindings/kotlin/check.sh SDK_PREFIX EMPTY_OUTPUT_DIR REPLACEMENT_SDK_PREFIX [PACKAGE_ARCHIVE]' >&2
     echo 'Linux x86_64 glibc only. Requires PYTHON, JNA_JAR, REMOTE_FIXTURE, DEVICE_BIN, kotlinc and java.' >&2
 }
-[[ $# == 3 ]] || { usage; exit 2; }
-for path in "$@"; do
+[[ $# == 3 || $# == 4 ]] || { usage; exit 2; }
+for path in "${@:1:3}"; do
     [[ $path == /* && -d $path ]] || { usage; exit 2; }
 done
+if [[ $# == 4 ]]; then
+    [[ $4 == /* && -f $4 && ! -L $4 ]] || { echo 'PACKAGE_ARCHIVE must be an absolute regular file.' >&2; exit 2; }
+fi
 bindings=$(cd -P "$(dirname "$0")/.." && pwd)
 root=$(cd "$bindings/../.." && pwd)
 sdk=$1 replacement=$3
@@ -35,10 +38,14 @@ kotlin_home=$(cd "$(dirname "$(readlink -f "$(command -v kotlinc)")")/.." && pwd
 build=$out/build
 client=$build/client
 mkdir -p "$build/consumer" "$client" "$out/packages"
-bash "$bindings/package-native.sh" kotlin --directory \
-    --library "$sdk/lib/libterminal_engine_interop.so.1" --out-dir "$build/generated"
-install -m644 "$build/generated/"terminal-engine-kotlin-*-x86_64-unknown-linux-gnu.jar "$out/packages/"
-distribution=$(echo "$out/packages/"*.jar)
+if [[ $# == 4 ]]; then
+    distribution=$("$PYTHON" -I "$root/scripts/native_distributions.py" retain kotlin "$4" "$sdk" "$out/packages")
+else
+    bash "$bindings/package-native.sh" kotlin --directory \
+        --library "$sdk/lib/libterminal_engine_interop.so.1" --out-dir "$build/generated"
+    install -m644 "$build/generated/"terminal-engine-kotlin-*-x86_64-unknown-linux-gnu.jar "$out/packages/"
+    distribution=$(echo "$out/packages/"*.jar)
+fi
 cp "$distribution" "$client/terminal-engine.jar"
 # The consumer compiles against the preserved JAR, without generated SDK sources.
 rm -rf -- "$build/generated"
