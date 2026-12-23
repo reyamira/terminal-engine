@@ -7,8 +7,8 @@ on:
         description: >-
           clients runs the routine seven-SDK gate; full-clients runs it with release toolchains and settings;
           platforms runs only the native hosts and Alpine; full runs full-clients and platforms.
-          node-macos runs installed Node packages on both Macs; node-linux runs ARM64 glibc and both musl hosts;
-          node-platforms runs those five Node hosts without release or other SDK jobs.
+          node-macos runs installed Node packages on both Macs; node-macos-arm64 runs only Apple Silicon;
+          node-linux runs ARM64 glibc and both musl hosts; node-platforms runs those five Node hosts without other SDK jobs.
         type: string
         required: true
       apple_runner:
@@ -52,12 +52,12 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: 'Node scopes run only installed Node packages. node-macos uses two Macs; node-linux uses three Linux hosts; node-platforms uses all five.'
+        description: 'Node package scopes: node-macos uses both Macs; node-macos-arm64 uses Apple Silicon only; node-linux uses three Linux hosts; node-platforms uses all five.'
         type: choice
         default: full
-        options: [clients, platforms, full, node-macos, node-linux, node-platforms]
+        options: [clients, platforms, full, node-macos, node-macos-arm64, node-linux, node-platforms]
       apple_runner:
-        description: 'Apple Silicon provider. Node scopes accept github or blacksmith. GitHub Intel is always used. Third-party charges may apply.'
+        description: 'Apple Silicon provider. Node scopes accept github or blacksmith. Any Intel Mac uses GitHub. Third-party charges may apply.'
         type: choice
         default: blacksmith
         options: [blacksmith, github, namespace-6x14, namespace-12x28, blacksmith-12vcpu]
@@ -75,7 +75,7 @@ permissions:
 jobs:
   invalid-request:
     if: >-
-      ${{ !contains(fromJSON('["clients","full-clients","platforms","full","node-macos","node-linux","node-platforms"]'), inputs.scope) ||
+      ${{ !contains(fromJSON('["clients","full-clients","platforms","full","node-macos","node-macos-arm64","node-linux","node-platforms"]'), inputs.scope) ||
           !contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) ||
           (startsWith(inputs.scope, 'node-') && !contains(fromJSON('["blacksmith","github"]'), inputs.apple_runner)) ||
           (inputs.release_sha && !contains(fromJSON('["platforms","full"]'), inputs.scope)) }}
@@ -419,7 +419,7 @@ jobs:
     # A direct manual scope never allocates release, seven-language or other platform jobs.
     if: >-
       ${{ github.event_name == 'workflow_dispatch' &&
-          contains(fromJSON('["node-macos","node-linux","node-platforms"]'), inputs.scope) &&
+          contains(fromJSON('["node-macos","node-macos-arm64","node-linux","node-platforms"]'), inputs.scope) &&
           contains(fromJSON('["blacksmith","github"]'), inputs.apple_runner) && !inputs.release_sha }}
     name: Installed Node package / ${{ matrix.target }}
     runs-on: >-
@@ -432,7 +432,8 @@ jobs:
       fail-fast: false
       matrix:
         target: >-
-          ${{ fromJSON(inputs.scope == 'node-macos' && '["x86_64-apple-darwin","aarch64-apple-darwin"]' ||
+          ${{ fromJSON(inputs.scope == 'node-macos-arm64' && '["aarch64-apple-darwin"]' ||
+            inputs.scope == 'node-macos' && '["x86_64-apple-darwin","aarch64-apple-darwin"]' ||
             inputs.scope == 'node-linux' && '["aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]' ||
             '["x86_64-apple-darwin","aarch64-apple-darwin","aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]') }}
     defaults:
