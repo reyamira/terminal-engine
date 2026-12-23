@@ -104,6 +104,7 @@ connectButton.onclick = () => {
 Serve the application and `/attach` from the same trusted origin. The bundled host is a loopback example, not a public file server.
 Each mount owns its viewport, input and paste dialog unless the application supplies those controls.
 Use `disconnect()` for a temporary interruption and `dispose()` when removing the pane.
+Disposal is final, including when a state callback tries to reconnect.
 The host releases disconnected views even when the ordinary command queue is full.
 On SIGINT or SIGTERM, the host shuts down the session before it finishes draining HTTP connections.
 The client retains unresolved input IDs until disposal. It never persists them across page reloads.
