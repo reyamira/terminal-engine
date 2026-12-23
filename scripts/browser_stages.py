@@ -110,7 +110,10 @@ def pack_sdk(base_dir, webgpu_dir, out_file):
             if any(pattern.startswith(module) for module in MODULES):
                 continue
             for source in BROWSER.glob(pattern):
-                copy_changed(source, workspace / source.relative_to(BROWSER))
+                destination = workspace / source.relative_to(BROWSER)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                # npm records the executable bit, for example of subset-fonts.py.
+                shutil.copy(source, destination)
         for source in BROWSER.iterdir():
             if (source.is_file()
                     and source.name.lower().split(".", 1)[0] in ("readme", "license", "licence", "copying")):
