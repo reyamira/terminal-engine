@@ -299,6 +299,9 @@ Never replace a failing baseline with the current candidate. Never attach client
 
 For the Linux x86-64 archive, glibc 2.39 is the maximum permitted build requirement.
 Read `BUILD.json` for the actual library requirement, enabled features, toolchains, input hashes and source information.
+New native build records keep only known safe values in `source.settings`.
+The `source.compiler_flags` list identifies supplied compiler-flag variables, not their values.
+Public records omit raw compiler flags and hashes of private root paths.
 A missing source record means that the packager could not establish the origin of a supplied library.
 Do not use that record as proof of origin. Verify each `.sha256` sidecar against a trusted digest before installation.
 After extraction, run `sha256sum -c SHA256SUMS` in the C SDK directory.

@@ -15,6 +15,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from native_package import public_build_settings
 import artifact_privacy as privacy
 
 
@@ -103,6 +104,26 @@ class ArtifactPrivacyTests(unittest.TestCase):
 
     def test_compressed_elf_debug_cannot_hide_source_location(self):
         self.assertIn("local-or-hosted-path", self.categories(elf(b"/home/builder/src/private.c", compressed=True)))
+
+    def test_public_build_metadata_omits_free_form_flags_and_keeps_typed_settings(self):
+        private = "/private/build-machine/project"
+        flags = {name: f"-ffile-prefix-map={private}=/terminal-engine -DAPI_TOKEN=private-value"
+                 for name in ("CFLAGS", "CXXFLAGS", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
+        settings, supplied = public_build_settings({
+            **flags, "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0",
+            "LIBGHOSTTY_VT_SYS_OPTIMIZE": "ReleaseFast", "TE_SDK_COMPAT_BUILD": "1",
+        })
+        self.assertEqual(settings, {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "0",
+                                   "LIBGHOSTTY_VT_SYS_OPTIMIZE": "ReleaseFast", "TE_SDK_COMPAT_BUILD": "1"})
+        self.assertEqual(set(supplied), set(flags))
+        self.assertNotIn(private, repr((settings, supplied)))
+        self.assertNotIn("private-value", repr((settings, supplied)))
+
+    def test_public_build_metadata_cannot_hide_compatibility_mode(self):
+        self.assertNotIn("TE_SDK_COMPAT_BUILD", public_build_settings({"TE_SDK_COMPAT_BUILD": "0"})[0])
+        self.assertEqual(public_build_settings({"TE_SDK_COMPAT_BUILD": "1"})[0]["TE_SDK_COMPAT_BUILD"], "1")
+        with self.assertRaises(ValueError):
+            public_build_settings({"TE_SDK_COMPAT_BUILD": "unexpected"})
 
     def test_length_prefixed_unknown_wasm_custom_section_cannot_hide_leading_path(self):
         custom = b"\x01x/home/runner/build/source.rs"
