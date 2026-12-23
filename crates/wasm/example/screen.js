@@ -93,7 +93,7 @@ export function bindScreen({ root, viewport, input, terminal, surface, signal, c
       viewport.style.backgroundColor = css(frame.background);
       state = { cursor: frame.cursor, modes: frame.modes, scroll: frame.scroll, rows: frame.rows };
       Object.assign(viewport.dataset, { columns: frame.columns, rows: frame.rows,
-        mouseTracking: frame.modes.mouseTracking, bracketedPaste: frame.modes.bracketedPaste });
+        mouseTracking: frame.modes.mouseTracking });
     });
     if (state.cursor.visible) placeInput();
     surface.render();
@@ -131,14 +131,13 @@ export function bindScreen({ root, viewport, input, terminal, surface, signal, c
     fit,
     clearSelection,
     hasSelection: () => selected,
-    get state() { return state; },
     /** Positive lines show older output. Returns input for full-screen programs. */
     scroll(lines) {
       const { modes } = state ?? {};
       if (modes?.alternateScreen) {
         if (!modes.alternateScroll) return '';
-        const prefix = modes.applicationCursor ? '\x1bO' : '\x1b[';
-        return (prefix + (lines > 0 ? 'A' : 'B')).repeat(Math.min(Math.abs(lines), state.rows));
+        const key = lines > 0 ? 'ArrowUp' : 'ArrowDown';
+        return terminal.encodeKey(key, key, 'press', 0, 0, '').repeat(Math.min(Math.abs(lines), state.rows));
       }
       terminal.scroll(-lines);
       schedule();

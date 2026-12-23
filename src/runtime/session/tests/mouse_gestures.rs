@@ -8,23 +8,17 @@ fn encoded_mouse<'a>(
     column: u32,
     fraction: f64,
 ) -> &'a [u8] {
-    let buttons = session
-        .prepare_mouse(
-            MouseInput {
-                action: action.into(),
-                button: button.into(),
-                column,
-                row: 0,
-                column_fraction: fraction,
-                row_fraction: 0.5,
-                modifiers: 0,
-            },
-            session.mouse_buttons,
-        )
-        .unwrap();
-    session.encode_mouse().unwrap();
-    session.mouse_buttons = buttons;
-    &session.encoded
+    session
+        .encode_mouse(MouseInput {
+            action: action.into(),
+            button: button.into(),
+            column,
+            row: 0,
+            column_fraction: fraction,
+            row_fraction: 0.5,
+            modifiers: 0,
+        })
+        .unwrap()
 }
 
 #[test]

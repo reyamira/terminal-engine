@@ -1,12 +1,13 @@
 //! The live terminal interface on a native engine session, whose frames, images and
 //! selection the native renderer draws directly.
 use crate::state::{
-    Image, Limits, NativeCell, PLACEMENT_WORDS, Result, Revisions, RowHashes, Scroll,
-    SelectionUnit, Size, ViewState,
+    Image, KeyEvent, Limits, MouseEvent, NativeCell, PLACEMENT_WORDS, Result, Revisions, RowHashes,
+    Scroll, SelectionUnit, Size, ViewState,
 };
 use libghostty_vt_sys as ffi;
 use terminal_engine::{
-    CellPosition, FrameCell, ScrollNavigation, SelectionUnit as Unit, Session, SessionOptions,
+    CellPosition, FrameCell, KeyAction, KeyInput, MouseInput, PhysicalKey, ScrollNavigation,
+    SelectionUnit as Unit, Session, SessionOptions,
 };
 use web_time::Instant;
 
@@ -347,5 +348,49 @@ impl Terminal {
 
     pub fn selection_text(&mut self) -> Result<String> {
         self.session.selection_text().map_err(error)
+    }
+
+    pub fn bracketed_paste(&self) -> Result<bool> {
+        Ok(self.session.input_modes().map_err(error)?.bracketed_paste)
+    }
+
+    pub fn encode_key(&mut self, event: KeyEvent<'_>) -> Result<&[u8]> {
+        self.session
+            .encode_key(KeyInput {
+                action: match event.action {
+                    "press" => KeyAction::Press,
+                    "repeat" => KeyAction::Repeat,
+                    "release" => KeyAction::Release,
+                    _ => return Err("key action must be press, repeat, or release".into()),
+                },
+                physical_key: PhysicalKey::try_from(event.key)
+                    .map_err(|key| format!("unknown key {key}"))?,
+                modifiers: event.modifiers.into(),
+                consumed_modifiers: event.consumed_modifiers.into(),
+                unshifted_codepoint: event.unshifted_codepoint,
+                text: event.text.into(),
+                composing: false,
+            })
+            .map_err(error)
+    }
+
+    pub fn encode_mouse(&mut self, event: MouseEvent<'_>) -> Result<&[u8]> {
+        self.session
+            .encode_mouse(MouseInput {
+                action: event.action.into(),
+                button: event.button.into(),
+                column: event.column,
+                row: event.row,
+                column_fraction: event.fraction[0],
+                row_fraction: event.fraction[1],
+                modifiers: event.modifiers.into(),
+            })
+            .map_err(error)
+    }
+
+    pub fn encode_paste(&mut self, text: &mut [u8], reviewed_bracketed: bool) -> Result<&[u8]> {
+        self.session
+            .encode_paste(text, reviewed_bracketed)
+            .map_err(error)
     }
 }

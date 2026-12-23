@@ -60,12 +60,14 @@ impl Session {
         Ok(())
     }
 
-    pub(in crate::runtime::session) fn encode_key(&mut self, input: KeyInput) -> Result<()> {
+    /// Encode with live terminal modes without submitting, for hosts that own delivery.
+    /// Legacy releases and modifier-only events can legitimately produce no bytes.
+    pub fn encode_key(&mut self, input: KeyInput) -> Result<&[u8]> {
         self.prepare_key(input)?;
         self.encoded.clear();
         self.encoder
             .encode_to_vec(&self.key_event, &mut self.encoded)?;
-        Ok(())
+        Ok(&self.encoded)
     }
 
     pub fn keyboard(&mut self, input: KeyInput) -> Result<()> {

@@ -1,6 +1,70 @@
-// Run: node crates/wasm/checks/local.mjs
+// Run after build.sh: node crates/wasm/checks/local.mjs
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { mountLocalTerminal } from '../example/local.js';
+import * as base from '../example/pkg/terminal_engine_wasm.js';
+import * as webgpu from '../example/pkg-webgpu/terminal_engine_webgpu.js';
+
+await base.default({ module_or_path: await readFile(new URL('../example/pkg/terminal_engine_wasm_bg.wasm', import.meta.url)) });
+await webgpu.default({ module_or_path: await readFile(new URL('../example/pkg-webgpu/terminal_engine_webgpu_bg.wasm', import.meta.url)) });
+const { LiveTerminal } = base;
+const utf8 = text => new TextEncoder().encode(text);
+
+// Both modules must encode input with the modes that the program selected.
+for (const [name, module] of Object.entries({ base, webgpu })) {
+  const encode = (modes, run) => {
+    const terminal = module.LiveTerminal.withOptions(80, 24, { cellWidth: 10, cellHeight: 20 });
+    terminal.feed(utf8(modes));
+    const encoded = run(terminal);
+    terminal.free();
+    return encoded;
+  };
+  const key = (modes, code, value, modifiers = 0, action = 'press') => encode(modes, terminal =>
+    terminal.encodeKey(code, value, action, modifiers, value.length === 1 ? modifiers & 1 : 0, value.length === 1 && action !== 'release' ? value : ''));
+  const kitty = '\x1b[>3u';
+  for (const [expected, ...event] of [
+    ['\x1b[A', '', 'ArrowUp', 'ArrowUp'],
+    ['\x1bOA', '\x1b[?1h', 'ArrowUp', 'ArrowUp'],
+    ['\x1bOA', '\x1b[?1h', 'Numpad8', 'ArrowUp'],
+    ['8', '', 'Numpad8', '8'],
+    ['\r', '', 'NumpadEnter', 'Enter'],
+    ['\x1b', '', 'CapsLock', 'Escape'],
+    ['\x0f', '', 'KeyS', 'o', 2],
+    ['\x03', '', 'KeyC', 'C', 2],
+    ['A', '', 'KeyA', 'A', 1],
+    ['', '', 'KeyA', 'a', 0, 'release'],
+    ['\x1b[99;5u', kitty, 'KeyC', 'c', 2],
+    ['\x1b[99;6u', kitty, 'KeyC', 'C', 3],
+    ['\x1b[99;5:3u', kitty, 'KeyC', 'c', 2, 'release'],
+    ['日本', kitty, '', '日本'],
+  ]) {
+    const [modes, code, value] = event;
+    const encoded = value === '日本' ? encode(modes, terminal => terminal.encodeKey('', '', 'press', 0, 0, value)) : key(...event);
+    assert.equal(encoded, expected, `${name}: ${JSON.stringify([modes, code, value, ...event.slice(3)])}`);
+  }
+
+  const mouse = (modes, ...events) => encode(modes, terminal => events.map(([action, button, column, modifiers = 0, fraction = 0]) =>
+    terminal.encodeMouse(action, button, column, 4, fraction, 0, modifiers)));
+  const sgr = '\x1b[?1003h\x1b[?1006h';
+  assert.deepEqual(mouse(sgr, ['press', 'left', 2], ['move', 'left', 2], ['move', 'left', 3, 2], ['release', 'left', 3], ['move', 'none', 5]),
+    ['\x1b[<0;3;5M', '', '\x1b[<48;4;5M', '\x1b[<0;4;5m', '\x1b[<35;6;5M'], `${name}: a drag reports each cell once`);
+  assert.deepEqual(mouse(sgr, ['press', 'wheel_up', 0], ['press', 'wheel_right', 500]), ['\x1b[<64;1;5M', '\x1b[<67;80;5M'], name);
+  assert.deepEqual(mouse('\x1b[?1002h\x1b[?1016h', ['press', 'left', 2, 0, 0.5]), ['\x1b[<0;25;80M'], `${name}: pixel coordinates`);
+  assert.deepEqual(mouse('\x1b[?9h\x1b[?1006h', ['press', 'left', 2], ['release', 'left', 2]), ['\x1b[<0;3;5M', ''], `${name}: X10 mode`);
+  assert.deepEqual(mouse('\x1b[?1000h', ['press', 'left', 2]), [''], `${name}: reports that are not text`);
+  assert.deepEqual(mouse('', ['press', 'left', 2]), [''], `${name}: no tracking`);
+
+  encode('\x1b[?2004h', terminal => {
+    assert.equal(terminal.bracketedPaste, true, name);
+    assert.throws(() => terminal.encodePaste('text', false), /paste mode changed/, name);
+    assert.equal(terminal.encodePaste('日本\nb', true), '\x1b[200~日本\nb\x1b[201~', name);
+    assert(!terminal.encodePaste('\x1b[201~x', true).slice(1, -6).includes('\x1b'), `${name}: a paste cannot end its own frame`);
+    terminal.feed(utf8('\x1b[?2004l'));
+    const long = '日本\n'.repeat(5000);
+    assert.equal(terminal.encodePaste(long, false), long.replaceAll('\n', '\r'), name);
+    assert.throws(() => terminal.encodeKey('', '', 'press', 0, 0, '\x1b'), /must not contain/, name);
+  });
+}
 
 class Element extends EventTarget {
   constructor(document, tag) {
@@ -46,12 +110,17 @@ function setup(mount = true) {
   const frames = [];
   const exits = [];
   const errors = [];
+  const vt = new LiveTerminal(80, 24);
   const terminal = {
     frames: 0, freed: false, size: [80, 24],
-    feed(data) { chunks.push(data); },
+    feed(data) { chunks.push(data); vt.feed(data); },
     frame() { this.frames++; return JSON.stringify({ columns: this.size[0], rows: this.size[1] }); },
     resize(columns, rows) { this.size = [columns, rows]; },
     free() { this.freed = true; },
+    get bracketedPaste() { return vt.bracketedPaste; },
+    encodeKey: (...event) => vt.encodeKey(...event),
+    encodeMouse: (...event) => vt.encodeMouse(...event),
+    encodePaste: (...paste) => vt.encodePaste(...paste),
   };
   const backend = {
     disposed: 0, sizes: [],
@@ -121,7 +190,7 @@ function setup(mount = true) {
     t.fire(t.input, 'keydown', props);
     t.fire(t.input, 'keyup', props);
   }
-  t.fire(t.input, 'keydown', { key: 'F13', ctrlKey: true });
+  t.fire(t.input, 'keydown', { key: 'LaunchMail', code: 'LaunchMail' });
   assert.deepEqual(t.sent, keys.map(([, data]) => data), 'VT keys encode once; releases and unknown keys do not send');
   t.fire(t.input, 'compositionstart');
   t.fire(t.input, 'input', { data: 'に', isComposing: true });
@@ -142,12 +211,22 @@ function setup(mount = true) {
   assert.deepEqual(t.sent, [], 'pasting never sends before review');
   t.fire(cancel, 'click');
   assert.deepEqual(t.sent, []);
-  t.viewport.dataset.bracketedPaste = 'true';
+  t.backend.events.write(utf8('\x1b[?2004h'));
   t.fire(t.input, 'paste', { clipboardData: { getData: () => paste } });
-  t.viewport.dataset.bracketedPaste = 'false';
+  t.backend.events.write(utf8('\x1b[?2004l'));
   t.fire(confirm, 'click');
   assert.match(t.errors.pop(), /mode changed/);
-  t.viewport.dataset.bracketedPaste = 'true';
+  t.fire(t.input, 'paste', { clipboardData: { getData: () => paste } });
+  t.fire(confirm, 'click');
+  assert.deepEqual(t.sent.splice(0), [paste.replace('\n', '\r')], 'an unbracketed line ends as if typed');
+  const breaks = 'a\r\nb\rc\nd\r\n\r\ne';
+  t.fire(t.input, 'paste', { clipboardData: { getData: () => breaks } });
+  t.fire(confirm, 'click');
+  assert.deepEqual(t.sent.splice(0), ['a\rb\rc\rd\r\re'], 'each CRLF, CR or LF is one Return');
+  t.backend.events.write(utf8('\x1b[?2004h'));
+  t.fire(t.input, 'paste', { clipboardData: { getData: () => breaks } });
+  t.fire(confirm, 'click');
+  assert.deepEqual(t.sent.splice(0), ['\x1b[200~a\nb\nc\nd\n\ne\x1b[201~'], 'brackets keep each line break as one LF');
   t.fire(t.input, 'paste', { clipboardData: { getData: () => '\x1b[201~echo unsafe\n' } });
   t.fire(confirm, 'click');
   assert.match(t.errors.pop(), /control characters/);

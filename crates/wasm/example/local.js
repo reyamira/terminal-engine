@@ -2,61 +2,18 @@ import { bindInput, createPasteControls } from './input.js';
 import { bindScreen } from './screen.js';
 
 const chunkBytes = 64 * 1024;
-const cursorKeys = { ArrowUp: 'A', ArrowDown: 'B', ArrowRight: 'C', ArrowLeft: 'D', Home: 'H', End: 'F' };
-const functionKeys = { F1: 'P', F2: 'Q', F3: 'R', F4: 'S' };
-const numberedKeys = { Insert: 2, Delete: 3, PageUp: 5, PageDown: 6,
-  F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11: 23, F12: 24 };
-const controlKeys = { ' ': 0, '2': 0, '3': 27, '4': 28, '5': 29, '6': 30, '7': 31, '8': 127, '?': 127 };
 
-const mouseButtons = { left: 0, middle: 1, right: 2, none: 3, wheel_up: 64, wheel_down: 65, wheel_left: 66, wheel_right: 67 };
-
-function encodeMouse(message, modes) {
-  // SGR is the only encoding without coordinate limits. Older forms stay unsupported.
-  if (!modes?.mouseSgr || (message.action === 'release' && modes.mouseTracking === 'x10')) return '';
-  const { modifiers } = message;
-  const code = mouseButtons[message.button] + (message.action === 'move' ? 32 : 0)
-    + (modifiers & 1 ? 4 : 0) + (modifiers & 4 ? 8 : 0) + (modifiers & 2 ? 16 : 0);
-  return `\x1b[<${code};${message.column + 1};${message.row + 1}${message.action === 'release' ? 'm' : 'M'}`;
-}
-
-function encodeInput(message, modes) {
-  if (message.kind === 'mouse') return encodeMouse(message, modes);
-  if (message.type !== 'input' || message.action === 'release') return '';
-  if (message.kind === 'text') return message.text;
-  if (message.kind === 'paste') {
-    return message.reviewed_bracketed ? `\x1b[200~${message.text}\x1b[201~` : message.text;
+/** The terminal encodes input, because only it knows the modes that the program selected. */
+function encodeInput(terminal, message) {
+  switch (message.kind) {
+    case 'text': return terminal.encodeKey('', '', 'press', 0, 0, message.text);
+    case 'key': return terminal.encodeKey(message.code, message.key, message.action,
+      message.modifiers, message.consumed_modifiers, message.text);
+    case 'mouse': return terminal.encodeMouse(message.action, message.button, message.column, message.row,
+      message.column_fraction, message.row_fraction, message.modifiers);
+    case 'paste': return terminal.encodePaste(message.text, message.reviewed_bracketed);
+    default: throw new Error(`Unknown terminal input: ${message.kind}`);
   }
-  if (message.kind !== 'key') return '';
-  const modifiers = message.modifiers & ~message.consumed_modifiers;
-  const shift = Boolean(modifiers & 1);
-  const control = Boolean(modifiers & 2);
-  const alt = Boolean(modifiers & 4);
-  const parameter = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (control ? 4 : 0);
-  const cursor = cursorKeys[message.key];
-  if (cursor && modes?.applicationCursor && parameter === 1) return `\x1bO${cursor}`;
-  if (cursor) return `\x1b[${parameter === 1 ? '' : `1;${parameter}`}${cursor}`;
-  const functionKey = functionKeys[message.key];
-  if (functionKey) return parameter === 1 ? `\x1bO${functionKey}` : `\x1b[1;${parameter}${functionKey}`;
-  const number = numberedKeys[message.key];
-  if (number) return `\x1b[${number}${parameter === 1 ? '' : `;${parameter}`}~`;
-  let value;
-  switch (message.key) {
-    case 'Enter': value = '\r'; break;
-    case 'Backspace': value = control ? '\x08' : '\x7f'; break;
-    case 'Tab': value = '\t'; break;
-    case 'Escape': value = '\x1b'; break;
-    default: {
-      value = message.text;
-      if (!value) return '';
-      if (control) {
-        const code = message.key.toUpperCase().charCodeAt(0);
-        const controlCode = controlKeys[message.key] ?? (code >= 64 && code <= 95 ? code - 64 : undefined);
-        if (controlCode === undefined) return '';
-        value = String.fromCharCode(controlCode);
-      }
-    }
-  }
-  return value ? (alt ? `\x1b${value}` : value) : '';
 }
 
 function createControls(root) {
@@ -122,24 +79,27 @@ export function mountLocalTerminal(root, { viewport, terminal, backend, surface,
     pasteControls, captureScroll, escapeFocus: true, preserveBrowserShortcuts: false,
     hasSelection: () => screen?.hasSelection() ?? false,
     cellAt: (x, y) => surface?.cellAt(x, y) ?? null,
+    bracketedPaste: () => terminal.bracketedPaste,
     send(message) {
       if (message.type === 'scroll') {
         const keys = screen?.scroll(message.lines);
         if (keys && writable()) backend.send(keys);
         return;
       }
+      if (!writable()) return;
       if (message.kind === 'paste') {
-        if (message.reviewed_bracketed !== (viewport.dataset.bracketedPaste === 'true')) {
+        if (message.reviewed_bracketed !== terminal.bracketedPaste) {
           onError?.('Paste mode changed. Review and approve the paste again.');
           return;
         }
+        // Native encoding would replace these with spaces, which is not the text that the user approved.
         if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(message.text)) {
           onError?.('Paste rejected. Remove terminal control characters and try again.');
           return;
         }
       }
-      const data = encodeInput(message, screen?.state?.modes);
-      if (!data || !writable()) return;
+      const data = encodeInput(terminal, message);
+      if (!data) return;
       if (screen && message.kind !== 'mouse') {
         screen.clearSelection();
         terminal.scrollToBottom();

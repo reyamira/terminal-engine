@@ -117,6 +117,38 @@ impl Session {
         Ok(())
     }
 
+    /// Encode an approved paste without submitting it, for hosts that own delivery.
+    /// `reviewed_bracketed` must match the mode shown during approval.
+    /// Encoding sanitizes `bytes` in place.
+    pub fn encode_paste(&mut self, bytes: &mut [u8], reviewed_bracketed: bool) -> Result<&[u8]> {
+        self.prepare_paste(bytes, reviewed_bracketed, usize::MAX)?;
+        Ok(&self.encoded)
+    }
+
+    /// Return false, leaving `bytes` unchanged, when the encoding can exceed `max_bytes`.
+    fn prepare_paste(
+        &mut self,
+        bytes: &mut [u8],
+        reviewed_bracketed: bool,
+        max_bytes: usize,
+    ) -> Result<bool> {
+        let bracketed = self.terminal.mode(Mode::BRACKETED_PASTE)?;
+        if bracketed != reviewed_bracketed {
+            return Err(crate::Error::invalid(
+                "paste mode changed; review and approve the paste again",
+            ));
+        }
+        // A slice holds at most isize::MAX bytes, so the frame cannot overflow.
+        let capacity = bytes.len() + if bracketed { 12 } else { 0 };
+        if capacity > max_bytes {
+            return Ok(false);
+        }
+        self.encoded.resize(capacity, 0);
+        let size = libghostty_vt::paste::encode(bytes, bracketed, &mut self.encoded)?;
+        self.encoded.truncate(size);
+        Ok(true)
+    }
+
     /// Admit an approved paste atomically using the current authoritative mode.
     /// `reviewed_bracketed` must match the mode shown during approval.
     /// Encoding sanitizes `bytes` in place. None means the byte limit rejected the paste.
@@ -129,21 +161,9 @@ impl Session {
         self.transport_diagnostics()?;
         self.outbound.live()?;
         self.check_reply()?;
-        let bracketed = self.terminal.mode(Mode::BRACKETED_PASTE)?;
-        if bracketed != reviewed_bracketed {
-            return Err(crate::Error::invalid(
-                "paste mode changed; review and approve the paste again",
-            ));
-        }
-        let Some(capacity) = bytes.len().checked_add(if bracketed { 12 } else { 0 }) else {
-            return Ok(None);
-        };
-        if capacity > max_bytes {
+        if !self.prepare_paste(bytes, reviewed_bracketed, max_bytes)? {
             return Ok(None);
         }
-        self.encoded.resize(capacity, 0);
-        let size = libghostty_vt::paste::encode(bytes, bracketed, &mut self.encoded)?;
-        self.encoded.truncate(size);
         let receipt = self.submit_tracked(&self.encoded)?;
         self.observe_input(InputOrigin::Paste, &self.encoded);
         let finish = (|| {

@@ -17,7 +17,7 @@ printf 'Access token file: %s\n' "$token"
 Open the printed loopback URL. Copy the token from the private file into **Access token**.
 Choose **Connect** to observe. Choose **Claim writer** to type or resize the PTY.
 Each observer can scroll independently. Select text directly in the grid.
-Review pasted text before sending it. The host rechecks bracketed paste mode.
+Review pasted text before sending it. Each CRLF, CR or LF becomes one line break before the review. The host rechecks bracketed paste mode.
 
 The browser never chooses the process. Treat the token as permission to control that process, not just view it.
 Keep the token outside the served files. Do not expose the loopback listener through a public proxy.
@@ -157,9 +157,28 @@ Exit stops input and preserves the last scheduled frame. It does not dispose the
 Stop the runtime and release its resources in `dispose()`.
 
 Click the viewport or call `session.focus()` to start typing. Shift+Tab moves focus out of the terminal.
-If the runtime supports bracketed paste, keep `viewport.dataset.bracketedPaste` set to `'true'` while that mode is active.
+The terminal encodes keys, mouse reports and pastes with the modes that the program selected in its output.
+Pass all runtime output to `events.write`, including mode changes. The SDK reads bracketed paste from the terminal, not from `viewport.dataset`.
+
+Before the review, the SDK changes each CRLF, CR or LF in a paste to one line feed. The review shows the text that the SDK sends.
+With bracketed paste, the runtime receives those line feeds. Otherwise, it receives a carriage return for each one, as if the user pressed Enter.
 The SDK rejects a paste if the mode changes during review or if the text contains terminal control characters.
-It permits tabs, carriage returns and line feeds. Use `onError` to display rejection messages.
+It permits tabs and line breaks. Use `onError` to display rejection messages.
+
+Input follows Ghostty's key encoding. For example, Shift+Enter and Ctrl+[ send extended sequences, not a plain Return or Escape.
+
+If you pass your own object as `terminal`, it must also provide these `LiveTerminal` members. Forward them to the `LiveTerminal` that receives the output:
+
+| Member | Result |
+| --- | --- |
+| `bracketedPaste` | Whether the program enabled bracketed paste |
+| `encodeKey(code, key, action, modifiers, consumedModifiers, text)` | Input for a key press, repeat or release. For committed text, pass empty `code` and `key` |
+| `encodeMouse(action, button, column, row, columnFraction, rowFraction, modifiers)` | A mouse report. Pass every press and release |
+| `encodePaste(text, reviewedBracketed)` | Input for an approved paste. It throws if bracketed paste changed after the review |
+
+The three methods return a string for `LocalBackend.send`. An empty string means that there is nothing to send.
+Modifier bits are Shift 1, Control 2, Alt 4 and Meta 8. Columns and rows start at zero.
+You can also call these methods without a mount. They do not ask for confirmation or change line breaks to one form, so do both before `encodePaste`.
 
 Call `session.resize(columns, rows)` to update both sides.
 When unmounting, call `session.dispose()` before `terminal.free()`.
@@ -208,7 +227,7 @@ The mount also supplies the browser behavior that a canvas lacks:
 - Drag, double-click and triple-click select cells, words and lines. Hold Alt to select a rectangle.
 - The browser's copy command copies the selection, including rows outside the viewport.
 - The wheel and Shift+PageUp scroll history. In a full-screen program, the wheel sends arrow keys.
-- Mouse reporting uses SGR coordinates. Hold Shift to select text while a program reports the mouse.
+- Mouse reporting supports SGR, SGR-pixel and urxvt coordinates. Hold Shift to select text while a program reports the mouse.
 - IME composition appears at the cursor. The backend receives only the committed text.
 - A visually hidden element contains the readable screen text. The SDK does not announce new output.
 
