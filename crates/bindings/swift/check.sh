@@ -56,8 +56,10 @@ let package = Package(
     ]
 )
 SWIFT
+# Retained replay proofs need no debug data from the consumer or its toolchain.
+# Keep optimization independent: full checks use release; routine CI adds -Onone.
 options=(--package-path "$consumer" --scratch-path "$build/products"
-    --cache-path "$build/cache/swiftpm" --configuration release)
+    --cache-path "$build/cache/swiftpm" --configuration release -Xswiftc -gnone)
 # GNU ld must resolve the native dependency without a build-directory runtime path.
 if [[ $(uname -s) == Linux ]]; then
     command -v ld.bfd >/dev/null || { echo 'Linux Swift proofs require GNU ld.bfd.' >&2; exit 2; }
