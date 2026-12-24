@@ -65,6 +65,9 @@ SCOPES = {
     "node-macos-arm64": ("node_macos_arm64",),
     "node-macos-intel": ("node_macos_x64",),
     "node-linux": _NODE_LINUX,
+    "node-linux-arm64": ("node_linux_arm64",),
+    "node-musl-x64": ("node_musl_x64",),
+    "node-musl-arm64": ("node_musl_arm64",),
     "node-platforms": ("node_macos_arm64", *_NODE_LINUX),
 }
 INTEL = "native_macos_x64"  # Its host always needs an explicit request.

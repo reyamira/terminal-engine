@@ -568,7 +568,8 @@ class PreparedProgram(unittest.TestCase):
 
     def test_other_source_build_or_bytes_are_prepared_again(self):
         for changes in (dict(content=b"changed"), dict(sha256="0" * 64), dict(sha256=None), dict(crate_version="0.0.9"),
-                        dict(crate_sha256="0" * 64), dict(rust_version="1.0.0"), dict(static=False), dict(schema=1)):
+                        dict(crate_sha256="0" * 64), dict(rust_version="1.0.0"), dict(static=False), dict(schema=1),
+                        dict(recipe_sha256="0" * 64)):
             with self.subTest(changes=changes), self.assertRaisesRegex(ConnectionError, "download"):
                 self.prepare(**changes)
 

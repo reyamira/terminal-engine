@@ -116,6 +116,27 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+      - &dependency-cache-scope
+        name: Select dependency cache scope
+        id: dependency-cache-scope
+        shell: python
+        env:
+          VALIDATION_DISPATCH: >-
+            ${{ github.event_name == 'workflow_dispatch' && inputs.request == '' &&
+                github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork &&
+                startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' }}
+          MAIN_CACHE_WRITE: >-
+            ${{ github.ref == 'refs/heads/main' && !github.event.pull_request &&
+                github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork }}
+        run: |
+          import hashlib
+          import os
+          validation = os.environ["VALIDATION_DISPATCH"] == "true"
+          # Hash the full ref: no truncation collisions or oversized cache keys.
+          prefix = "validation-v1-" + hashlib.sha256(os.environ["GITHUB_REF"].encode()).hexdigest() + "-" if validation else ""
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("prefix=" + prefix, file=output)
+              print("writable=" + str(validation or os.environ["MAIN_CACHE_WRITE"] == "true").lower(), file=output)
       - name: Restore source consumer dependencies
         uses: actions/cache/restore@v4
         id: source-cache
@@ -125,9 +146,8 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/git/db
             target/external-consumer
-          key: gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-
+          key: ${{ steps.dependency-cache-scope.outputs.prefix }}gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ steps.dependency-cache-scope.outputs.prefix }}gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-
       - uses: ./.github/actions/gihon
         with:
           request: ${{ inputs.request || needs.plan.outputs.request }}
@@ -160,8 +180,8 @@ jobs:
           retention-days: 3
       - name: Remove workspace outputs before caching source dependencies
         if: &save-source-cache >-
-          github.ref == 'refs/heads/main' && !github.event.pull_request &&
-          !github.event.repository.fork && steps.source-cache.outputs.cache-hit != 'true'
+          steps.dependency-cache-scope.outputs.writable == 'true' &&
+          steps.source-cache.outputs.cache-hit != 'true'
         run: |
           # Both the packaged source and the temporary consumer are new on each run.
           cargo clean --release --locked --offline \
@@ -242,10 +262,12 @@ jobs:
           request: ${{ inputs.request || needs.plan.outputs.request }}
           vt: ${{ matrix.backend == 'vulkan' && inputs.vt || '' }}
           zig: ${{ matrix.backend != 'vulkan' || inputs.request == '' }}
+      - *dependency-cache-scope
       - name: Select compilation cache
         run: |
-          echo "CACHE_PREFIX=gpu-compile-v2-$BACKEND-$RUNNER_OS-$RUNNER_ARCH-$PROVIDER-rust1.96.0-zig0.17.1-release0-" >> "$GITHUB_ENV"
+          echo "CACHE_PREFIX=${CACHE_SCOPE}gpu-compile-v2-$BACKEND-$RUNNER_OS-$RUNNER_ARCH-$PROVIDER-rust1.96.0-zig0.17.1-release0-" >> "$GITHUB_ENV"
         env:
+          CACHE_SCOPE: ${{ steps.dependency-cache-scope.outputs.prefix }}
           BACKEND: ${{ matrix.backend }}
           PROVIDER: ${{ matrix.backend == 'metal' && (!github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'macos-15') || 'github' }}
       - name: Restore Rust and native dependency cache
@@ -258,7 +280,7 @@ jobs:
             ~/.cargo/git/db
             target/gpu-portability
             .zig-cache
-          # Separate providers, backends and build profiles; PRs only restore.
+          # Validation refs, providers, backends and build profiles stay separate; PRs only restore main.
           key: ${{ env.CACHE_PREFIX }}${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**', 'build.rs') }}
           restore-keys: ${{ env.CACHE_PREFIX }}
       - name: Report build environment
@@ -304,8 +326,8 @@ jobs:
           retention-days: 3
       - name: Remove workspace outputs before caching compiled dependencies
         if: &save-compile-cache >-
-          github.ref == 'refs/heads/main' && !github.event.pull_request &&
-          !github.event.repository.fork && steps.compile-cache.outputs.cache-hit != 'true'
+          steps.dependency-cache-scope.outputs.writable == 'true' &&
+          steps.compile-cache.outputs.cache-hit != 'true'
         # Cargo preserves dependencies and removes the library and both example variants.
         run: cargo clean --release --locked --offline -p terminal-engine
       - name: Save verified compilation cache

@@ -44,22 +44,25 @@ runs:
         import sys
         sys.dont_write_bytecode = True
         sys.path.insert(0, "scripts")
-        from gihon import PREPARED, PROGRAM_NAME, ROOT
+        from gihon import PREPARED, PREPARED_KEY, PROGRAM_NAME, ROOT
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("path=" + PREPARED.relative_to(ROOT).as_posix(), file=output)
             print("program=" + PROGRAM_NAME, file=output)
-    # scripts/gihon.py holds every pin: the crate, its checksum and its compiler.
+            print("key=" + PREPARED_KEY, file=output)
+    # scripts/gihon.py holds every pin: the crate, its checksum and its compiler. The key covers the pins, the host
+    # and the build code, not the rest of that file.
     # GitHub keeps the caches of a PR apart from those of main.
     - uses: actions/cache/restore@v4
       id: program
       if: ${{ !env.ACT }}
       with:
-        key: gihon-cli-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/gihon.py') }}
+        key: gihon-cli-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.location.outputs.key }}
         path: |
           ${{ steps.location.outputs.path }}/${{ steps.location.outputs.program }}
           ${{ steps.location.outputs.path }}/trust.json
     # This checks a restored program and returns without a download. Otherwise it builds the published crate.
     - name: Prepare the pinned Gihon program
+      id: prepared
       shell: python
       env:
         REQUEST: ${{ inputs.request }}
@@ -73,9 +76,10 @@ runs:
         if os.environ["REQUEST"]:
             verify_request(json.loads(os.environ["REQUEST"]))
         record = prepare_crate()
-        with open(os.environ["GITHUB_ENV"], "a") as output:
-            print("TE_GIHON=" + record["program"], file=output)
-            print("TE_GIHON_SHA256=" + record["sha256"], file=output)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print("program=" + record["program"], file=output)
+            print("sha256=" + record["sha256"], file=output)
+    # The verified build is cached before the support check. A fix of that check can then reuse it.
     - uses: actions/cache/save@v4
       if: ${{ !env.ACT && steps.program.outputs.cache-hit != 'true' }}
       with:
@@ -84,14 +88,22 @@ runs:
           ${{ steps.location.outputs.path }}/${{ steps.location.outputs.program }}
           ${{ steps.location.outputs.path }}/trust.json
     # Each host checks its own executable. Gihon checks transferred plans and bundles against job-output pins.
+    # Later steps get the program only after this check passes.
     - name: Check the native Gihon program
       shell: python
+      env:
+        PROGRAM: ${{ steps.prepared.outputs.program }}
+        SHA256: ${{ steps.prepared.outputs.sha256 }}
       run: |
+        import os
         import sys
         sys.dont_write_bytecode = True
         sys.path.insert(0, "scripts")
         from gihon import main
-        main()
+        main(["--gihon", os.environ["PROGRAM"], "--gihon-sha256", os.environ["SHA256"]])
+        with open(os.environ["GITHUB_ENV"], "a") as output:
+            print("TE_GIHON=" + os.environ["PROGRAM"], file=output)
+            print("TE_GIHON_SHA256=" + os.environ["SHA256"], file=output)
     - uses: mlugg/setup-zig@v2
       if: inputs.zig == 'true'
       with:

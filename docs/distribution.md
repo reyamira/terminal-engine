@@ -677,6 +677,7 @@ Do not use a provider change to dismiss a failed test.
 Inspect `runtime.json` for the linked dependencies and macOS deployment target. These jobs do not certify all seven SDKs on those hosts.
 For Node packages, `scope: node-macos` checks Apple Silicon; `scope: node-macos-intel` checks Intel only.
 The `node-platforms` scope checks Apple Silicon and three Linux hosts. It does not select Intel.
+For one Linux host, use `node-linux-arm64` (ARM64 glibc), `node-musl-x64` or `node-musl-arm64` (Alpine).
 
 ## Python wheels
 
@@ -774,7 +775,12 @@ Each product declares its source files, tools, settings and host. The plan job p
 Each job compares the plan with its own checkout, then runs its products on their real host.
 A successful check leaves a receipt for exactly these inputs. The last job of every run combines the receipts and fails if a selected product has none.
 The plan job also runs the build-free checks of the graph. If one fails, no other job starts.
-Each job builds Gihon from the published crate whose version and checksum `scripts/gihon.py` pins, and caches the program until a pin changes.
+Each job builds Gihon from the published crate whose version and checksum `scripts/gihon.py` pins.
+The job caches the verified program, then checks Gihon support. It does not continue if that check fails.
+The cache key covers the pins, the host and the build code, so other edits of `scripts/gihon.py` keep the program.
+A direct dispatch of the SDK or GPU workflow on an upstream branch other than `main` keeps separate dependency caches.
+These caches belong to that branch. PR, push and release runs never restore them.
+A direct dispatch on `main` uses the `main` dependency caches.
 
 If a job fails, it saves its finished products for a rerun of the failed jobs in the same run.
 The rerun repeats only the unfinished products. **Re-run all jobs** makes a new plan and does not use them.

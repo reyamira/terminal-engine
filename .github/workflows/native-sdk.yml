@@ -9,6 +9,7 @@ on:
           platforms runs only the native hosts and Alpine; full runs full-clients and platforms.
           node-macos and node-macos-arm64 run installed Node packages on Apple Silicon; node-macos-intel runs only Intel;
           node-linux runs ARM64 glibc and both musl hosts; node-platforms runs Apple Silicon and those three Linux hosts.
+          node-linux-arm64 runs only ARM64 glibc; node-musl-x64 and node-musl-arm64 run only that Alpine host.
         type: string
         required: true
       apple_runner:
@@ -71,10 +72,10 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: 'Node scopes: node-macos and node-macos-arm64 use Apple Silicon; node-macos-intel uses Intel only; node-linux uses three Linux hosts; node-platforms excludes Intel.'
+        description: 'Node scopes: node-macos and node-macos-arm64 use Apple Silicon; node-macos-intel uses Intel only; node-linux uses three Linux hosts; node-linux-arm64, node-musl-x64 and node-musl-arm64 use one of them; node-platforms excludes Intel.'
         type: choice
         default: full
-        options: [clients, platforms, full, node-macos, node-macos-arm64, node-macos-intel, node-linux, node-platforms]
+        options: [clients, platforms, full, node-macos, node-macos-arm64, node-macos-intel, node-linux, node-linux-arm64, node-musl-x64, node-musl-arm64, node-platforms]
       apple_runner:
         description: 'Apple Silicon provider. Node scopes accept github or blacksmith. Any Intel Mac uses GitHub. Third-party charges may apply.'
         type: choice
@@ -96,7 +97,7 @@ permissions:
 jobs:
   invalid-request:
     if: >-
-      ${{ !contains(fromJSON('["clients","full-clients","platforms","full","node-macos","node-macos-arm64","node-macos-intel","node-linux","node-platforms"]'), inputs.scope) ||
+      ${{ !contains(fromJSON('["clients","full-clients","platforms","full","node-macos","node-macos-arm64","node-macos-intel","node-linux","node-linux-arm64","node-musl-x64","node-musl-arm64","node-platforms"]'), inputs.scope) ||
           !contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) ||
           (startsWith(inputs.scope, 'node-') && !contains(fromJSON('["blacksmith","github"]'), inputs.apple_runner)) ||
           (inputs.release_sha && !contains(fromJSON('["platforms","full"]'), inputs.scope)) }}
@@ -187,11 +188,33 @@ jobs:
           request: ${{ env.REQUEST }}
           vt: ${{ inputs.vt }}
           zig: ${{ inputs.request == '' }}
-      # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
+      # Validation dispatches keep dependency snapshots separate from PR, main and release caches.
       - name: Record runner before dependency cache restores
         id: before-cache
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py before-cache-restore
+      - &dependency-cache-scope
+        name: Select dependency cache scope
+        id: dependency-cache-scope
+        shell: python
+        env:
+          VALIDATION_DISPATCH: >-
+            ${{ github.event_name == 'workflow_dispatch' && inputs.request == '' &&
+                !inputs.release_artifact && !inputs.release_sha &&
+                github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork &&
+                startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' }}
+          MAIN_CACHE_WRITE: >-
+            ${{ github.ref == 'refs/heads/main' && !github.event.pull_request &&
+                github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork }}
+        run: |
+          import hashlib
+          import os
+          validation = os.environ["VALIDATION_DISPATCH"] == "true"
+          # Hash the full ref: no truncation collisions or oversized cache keys.
+          prefix = "validation-v1-" + hashlib.sha256(os.environ["GITHUB_REF"].encode()).hexdigest() + "-" if validation else ""
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("prefix=" + prefix, file=output)
+              print("writable=" + str(validation or os.environ["MAIN_CACHE_WRITE"] == "true").lower(), file=output)
       - uses: actions/cache/restore@v4
         id: seven-cache
         with:
@@ -200,13 +223,13 @@ jobs:
             ~/.cargo/registry/cache
             target/native-sdk-ci/cargo
             .zig-cache
-          key: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-sdks.sh') }}
-          restore-keys: seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-
+          key: ${{ steps.dependency-cache-scope.outputs.prefix }}seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-sdks.sh') }}
+          restore-keys: ${{ steps.dependency-cache-scope.outputs.prefix }}seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-
       - uses: actions/cache/restore@v4
         id: tool-cache
         with:
           path: target/native-language-toolchain/downloads
-          key: native-tools-v1-kotlin2.1.20-jna5.18.1
+          key: ${{ steps.dependency-cache-scope.outputs.prefix }}native-tools-v1-kotlin2.1.20-jna5.18.1
       - name: Record runner after dependency cache restores
         if: always() && steps.before-cache.outcome != 'skipped'
         continue-on-error: true
@@ -417,13 +440,13 @@ jobs:
           ARTIFACT_ID: ${{ steps.release-upload.outputs.artifact-id }}
         run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
       - name: Save verified tool downloads
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.tool-cache.outputs.cache-hit != 'true'
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.tool-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: target/native-language-toolchain/downloads
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
       - name: Remove workspace outputs from compiled cache
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true'
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.seven-cache.outputs.cache-hit != 'true'
         run: &prune-compiled-cache |
           # A new checkout always rebuilds these. Keep dependencies and Zig's build cache.
           # Gihon can reuse every compiled product, so the directory can be absent.
@@ -433,7 +456,7 @@ jobs:
           rm -rf packages release/examples release/libterminal_engine* release/terminal-engine-* \
             release/build/terminal-engine-vt-sys-*/out/ghostty-vt-source
       - name: Save verified compiled cache
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true'
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.seven-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *seven-cache-paths
@@ -495,6 +518,9 @@ jobs:
         target: >-
           ${{ fromJSON(inputs.scope == 'node-macos-intel' && '["x86_64-apple-darwin"]' ||
             contains(fromJSON('["node-macos","node-macos-arm64"]'), inputs.scope) && '["aarch64-apple-darwin"]' ||
+            inputs.scope == 'node-linux-arm64' && '["aarch64-unknown-linux-gnu"]' ||
+            inputs.scope == 'node-musl-x64' && '["x86_64-unknown-linux-musl"]' ||
+            inputs.scope == 'node-musl-arm64' && '["aarch64-unknown-linux-musl"]' ||
             inputs.scope == 'node-linux' && '["aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]' ||
             '["aarch64-apple-darwin","aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]') }}
     outputs:
@@ -567,15 +593,20 @@ jobs:
             assert.equal(process.arch, expected);
             accessSync(resolve(dirname(process.execPath), "../include/node/node_api.h"));
           '
+      - *dependency-cache-scope
       - uses: actions/cache/restore@v4
         id: node-cache
         with:
           path: &node-cache-paths |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            target/native-platform/node-${{ matrix.target }}
-          key: node-platform-v2-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-node22-release0-${{ hashFiles('crates/c/Cargo.lock', 'crates/**/Cargo.toml', 'Cargo.toml', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-node-platform.sh') }}
-          restore-keys: node-platform-v2-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-node22-release0-
+            target/native-platform/node-${{ matrix.target }}/cargo
+            target/native-platform/node-${{ matrix.target }}/zig
+            target/native-platform/node-${{ matrix.target }}/cargo-home/registry/index
+            target/native-platform/node-${{ matrix.target }}/cargo-home/registry/cache
+            target/native-platform/node-${{ matrix.target }}/npm
+          key: ${{ steps.dependency-cache-scope.outputs.prefix }}node-platform-v3-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target == 'aarch64-apple-darwin' && !github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'github' }}-rust1.96.0-zig0.17.1-node22-release0-${{ hashFiles('crates/c/Cargo.lock', 'crates/**/Cargo.toml', 'Cargo.toml', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'crates/c/build-target.sh', 'scripts/native-build-env.sh', 'scripts/check-node-platform.sh', 'scripts/alpine-container.sh') }}
+          restore-keys: ${{ steps.dependency-cache-scope.outputs.prefix }}node-platform-v3-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target == 'aarch64-apple-darwin' && !github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'github' }}-rust1.96.0-zig0.17.1-node22-release0-
       - *restore-progress
       - name: Build and validate both installed Node deliveries
         id: check
@@ -600,7 +631,7 @@ jobs:
         run: echo "result_$CHECK=$CI_RESULT" >> "$GITHUB_OUTPUT"
       - *upload-result
       - name: Save verified dependency cache
-        if: github.ref == 'refs/heads/main' && steps.node-cache.outputs.cache-hit != 'true'
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.node-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *node-cache-paths
@@ -684,18 +715,18 @@ jobs:
             exit 1
           fi
           echo "Validated source: $RELEASE_SHA" >> "$GITHUB_STEP_SUMMARY"
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-          use-cache: false # The compiled cache below holds Zig's own cache.
-      - *prepare-gihon
       - name: Verify Apple Silicon host
         if: matrix.runner != 'ubuntu-24.04-arm' && matrix.runner != 'macos-15-intel'
         run: |
           test "$(uname -m)" = arm64
           test "$(sw_vers -productVersion | cut -d. -f1)" = 15
           sysctl hw.ncpu hw.memsize
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: false # The compiled cache below holds Zig's own cache.
+      - *prepare-gihon
       - name: Ensure the Linux application fixture
         if: runner.os == 'Linux'
         run: |
@@ -703,6 +734,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends vim
           fi
+      - *dependency-cache-scope
       - uses: actions/cache/restore@v4
         id: platform-cache
         if: ${{ !inputs.release_sha }}
@@ -710,9 +742,10 @@ jobs:
           path: &platform-cache-paths |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            target/native-platform/native-${{ env.TARGET }}
-          key: platform-sdk-v4-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh') }}
-          restore-keys: platform-sdk-v4-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-
+            target/native-platform/native-${{ env.TARGET }}/cargo
+            target/native-platform/native-${{ env.TARGET }}/zig
+          key: ${{ steps.dependency-cache-scope.outputs.prefix }}platform-sdk-v5-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-platform.sh') }}
+          restore-keys: ${{ steps.dependency-cache-scope.outputs.prefix }}platform-sdk-v5-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-
       - name: Install packaging tools
         run: python3 -m pip install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
       - *restore-progress
@@ -727,12 +760,12 @@ jobs:
       - *publish-result
       - *upload-result
       - name: Remove workspace outputs from compiled cache
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
         env:
           CARGO_TARGET_DIR: target/native-platform/native-${{ env.TARGET }}/cargo
         run: *prune-compiled-cache
       - name: Save verified compiled cache
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *platform-cache-paths
@@ -776,6 +809,7 @@ jobs:
         with:
           persist-credentials: false
       - *prepare-gihon
+      - *dependency-cache-scope
       - uses: actions/cache/restore@v4
         id: musl-cache
         with:
@@ -784,14 +818,14 @@ jobs:
             target/native-platform/native-x86_64-unknown-linux-musl/cargo-home/registry/cache
             target/native-platform/native-x86_64-unknown-linux-musl/zig
             target/native-platform/native-x86_64-unknown-linux-musl/cargo
-          key: musl-sdk-v4-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-musl.sh') }}
-          restore-keys: musl-sdk-v4-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-
+          key: ${{ steps.dependency-cache-scope.outputs.prefix }}musl-sdk-v4-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-musl.sh') }}
+          restore-keys: ${{ steps.dependency-cache-scope.outputs.prefix }}musl-sdk-v4-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-
       # The pinned Zig and Ghostty archives. The check verifies both before use.
       - uses: actions/cache/restore@v4
         id: musl-downloads
         with:
           path: target/native-platform/native-x86_64-unknown-linux-musl/downloads
-          key: musl-downloads-v2-${{ hashFiles('crates/native/libghostty-vt-sys/native/inputs.rs') }}
+          key: ${{ steps.dependency-cache-scope.outputs.prefix }}musl-downloads-v2-${{ hashFiles('crates/native/libghostty-vt-sys/native/inputs.rs') }}
       - *restore-progress
       - name: Build and execute inside Alpine
         id: check
@@ -803,18 +837,18 @@ jobs:
       - *recover-tested
       - *upload-result
       - name: Save verified tool downloads
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.musl-downloads.outputs.cache-hit != 'true'
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.musl-downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: target/native-platform/native-x86_64-unknown-linux-musl/downloads
           key: ${{ steps.musl-downloads.outputs.cache-primary-key }}
       - name: Remove workspace outputs from compiled cache
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.musl-cache.outputs.cache-hit != 'true'
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.musl-cache.outputs.cache-hit != 'true'
         env:
           CARGO_TARGET_DIR: target/native-platform/native-x86_64-unknown-linux-musl/cargo
         run: *prune-compiled-cache
       - name: Save verified compiled cache
-        if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.musl-cache.outputs.cache-hit != 'true'
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.musl-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: *musl-cache-paths

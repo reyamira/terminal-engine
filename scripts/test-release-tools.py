@@ -679,6 +679,21 @@ class GihonCrate(unittest.TestCase):
         self.assertEqual(record["program"], str(program))
         self.assertEqual(record["sha256"], digest)
 
+    def test_a_failed_support_check_fails_preparation_but_keeps_the_verified_build(self):
+        built = self.root / "built"
+        built.write_bytes(b"built program")
+        with (patch.object(gihon, "PREPARED", self.root / "prepared"),
+              patch.object(gihon, "build_crate", return_value=built),
+              patch.object(gihon.Gihon, "require_support", side_effect=ValueError("unsupported")),
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO())):
+            with self.assertRaises(SystemExit) as stopped:
+                gihon.main(["--prepare-crate"])
+            with patch.object(gihon, "build_crate", side_effect=AssertionError("built again")):
+                record = gihon.prepare_crate()
+        self.assertEqual((stopped.exception.code, output.getvalue()), (1, ""))
+        self.assertEqual(record["sha256"], hashlib.sha256(b"built program").hexdigest())
+
 
 class BuildHistory(unittest.TestCase):
     def setUp(self):
