@@ -662,6 +662,23 @@ class GihonCrate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match the pinned public crate and build"):
                 gihon.program_selection()
 
+    def test_verified_windows_executable_reuses_its_native_record_offline(self):
+        prepared = self.root / "prepared"
+        prepared.mkdir()
+        program = prepared / "gihon.exe"
+        program.write_bytes(b"verified native program")
+        identity = {**gihon.PREPARED_IDENTITY, "target": "x86_64-pc-windows-msvc", "static": False}
+        digest = hashlib.sha256(program.read_bytes()).hexdigest()
+        (prepared / "trust.json").write_text(json.dumps({**identity, "sha256": digest}))
+        with (patch.object(gihon, "PREPARED", prepared),
+              patch.object(gihon, "PROGRAM_NAME", "gihon.exe"),
+              patch.object(gihon, "PREPARED_IDENTITY", identity),
+              patch.object(gihon.urllib.request, "urlopen", side_effect=AssertionError("unexpected download")),
+              patch.object(gihon.subprocess, "run", side_effect=AssertionError("unexpected tool"))):
+            record = gihon.prepare_crate()
+        self.assertEqual(record["program"], str(program))
+        self.assertEqual(record["sha256"], digest)
+
 
 class BuildHistory(unittest.TestCase):
     def setUp(self):
@@ -731,6 +748,7 @@ class Driver(unittest.TestCase):
         patched(self, release, "private_artifacts")
         patched(self, release, "clean_pushed_main", return_value=COMMIT)
         patched(self, release, "published", return_value=None)
+        self.opaque = patched(self, release, "opaque_inputs", return_value=[])
         patched(self, release_checks, "products", return_value={})
         patched(self, release, "graph", return_value=contextlib.nullcontext(Mock(plan=self.plan)))
 
@@ -753,6 +771,16 @@ class Driver(unittest.TestCase):
                     release.publish("1.0.0", "0.9.0", resume=False)
                 (self.state / "verified.json").unlink()
         self.assertEqual(self.commands, [])
+
+    def test_unidentified_files_never_support_a_release(self):
+        self.opaque.return_value = ["LD_PRELOAD"]
+        release.save(self.state / "verified.json", self.receipt)
+        source = patched(self, local_release, "source")
+        for command in (lambda: release.publish("1.0.0", "0.9.0", resume=False), lambda: local_release.local("0.9.0")):
+            with self.assertRaisesRegex(release.ReleaseError, "LD_PRELOAD"):
+                command()
+        source.assert_not_called()
+        release.graph.assert_not_called()
 
     def test_a_receipt_covers_only_its_own_checks_and_source(self):
         complete = self.receipt | {"completed": list(release.LOCAL_STAGES)}

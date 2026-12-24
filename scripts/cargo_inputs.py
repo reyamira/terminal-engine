@@ -20,6 +20,25 @@ PROGRAM_VARIABLES = {
     "rust": re.compile(r"RUSTC|RUSTDOC|RUSTC_(WORKSPACE_)?WRAPPER|CARGO_BUILD_(RUSTC|RUSTDOC|RUSTC_(WORKSPACE_)?WRAPPER)"),
     "zig": re.compile("ZIG"), "tic": re.compile("TIC"),
 }
+# Gihon gives this variable a new value for each command, whatever the caller sets.
+COMMAND = "TE_COMMAND_ID"
+FLAG_VARIABLES = re.compile(
+    r"(CARGO_(ENCODED|BUILD|TARGET_.+|PROFILE_.+)_)?RUST(DOC)?FLAGS|(HOST_|TARGET_)?(C|CXX|CPP|LD|AR)FLAGS(_.+)?|TE_NATIVE_CFLAGS")
+TARGET_VARIABLES = ("CARGO_BUILD_TARGET", "TARGET", "TE_BUILD_TARGET")
+# Variables that make a tool load files, or search directories for them.
+OPAQUE_VARIABLES = re.compile(
+    r"LD_PRELOAD|LD_LIBRARY_PATH|DYLD_.+|LIBRARY_PATH|CPATH|(C|CPLUS|OBJC)_INCLUDE_PATH|GCC_EXEC_PREFIX|COMPILER_PATH|"
+    r"BINDGEN_EXTRA_CLANG_ARGS(_.+)?|(HOST_|TARGET_)?PKG_CONFIG(_(PATH|LIBDIR|SYSROOT_DIR)(_.+)?)?|"
+    r"NODE_OPTIONS|NODE_PATH|LIBCLANG_PATH|CMAKE_.+|ZIG_LIB_DIR")
+# Flags that name no file. Keep this list short and exact: each other flag only stops reuse by later commands.
+RUST_SPLIT_FLAGS = ("-C", "--codegen", "--cfg", "-A", "-D", "-W")
+PLAIN_FLAG = re.compile(
+    r"(-C|--codegen=?)(opt-level|target-cpu|target-feature|debuginfo|debug-assertions|overflow-checks|codegen-units|lto|"
+    r"panic|strip|force-frame-pointers|relocation-model)(=[\w.,+-]*)?|--cfg=?[\w=\"-]+|--cap-lints=\w+|"
+    r"-O[0-3sgz]?|-Ofast|-g[0-3]?|-ggdb[0-3]?|-gdwarf-[2-5]|-[ADUW]\w[\w:-]*(=[\w-]*)?|-std=[\w+:]+|"
+    r"-m(arch|tune|cpu)=[\w.+-]+|-m(32|64)|-pipe|-pthread|-f(PIC|pic|PIE|pie)|-f(no-)?(omit-frame-pointer|"
+    r"strict-aliasing|exceptions|plt|function-sections|data-sections|stack-clash-protection|cf-protection)|"
+    r"-fstack-protector(-strong|-all)?|-flto(=(auto|thin|full))?")
 
 
 def tracked(root, paths):
@@ -158,37 +177,84 @@ def tree_digest(path, skip=lambda name: False):
     return hashlib.sha256(json.dumps([content, sorted(links)]).encode()).hexdigest() if links else content
 
 
-def flag_linkers(flags):
-    """Return the possible program names of each linker that these rustc flags select."""
-    linkers, flags = [], iter(flags)
-    for flag in flags:
-        if flag in ("-C", "--codegen"):
-            option = next(flags, "")
-        elif flag.startswith(("-C", "--codegen=")):
-            option = flag.removeprefix("--codegen=").removeprefix("-C")
-        else:
-            continue
-        name, _, value = option.partition("=")
-        if name == "linker":
-            linkers.append((value,))
-        elif name in ("link-arg", "link-args"):
-            for argument in value.split():
-                option, _, linker = argument.partition("=")
-                if option == "--ld-path":
-                    linkers.append((linker,))
-                elif option == "-fuse-ld":
-                    linkers.append((linker,) if "/" in linker else (f"ld.{linker}", f"ld64.{linker}", linker))
-    return linkers
+def opaque_flags(flags, split=()):
+    """Return whether these compiler flags can name content that no identity covers. Unknown flags count.
+
+    SPLIT names the flags that take the next word as their value.
+    """
+    flags = iter(flags)
+    return any(not PLAIN_FLAG.fullmatch(flag + next(flags, "") if flag in split else flag) for flag in flags)
 
 
-def find_program(names, base, environment):
-    """Return the path of the first program that exists. Cargo starts a relative path from BASE."""
-    for name in names:
-        path = shutil.which(str(Path(base, name)) if "/" in name or os.sep in name else name,
-                            path=environment.get("PATH"))
-        if path:
-            return Path(path)
-    raise ValueError(f"A selected build program does not exist: {names[0]}")
+def _opaque_command(words, environment):
+    """Return whether an argument is neither a program, which has its own identity, nor a plain flag."""
+    return any(opaque_flags([word]) and not find_program(word, environment) for word in words[1:])
+
+
+def _opaque_variable(name, value, environment):
+    if any(pattern.fullmatch(name) for pattern in PROGRAM_VARIABLES.values()):
+        return _opaque_command(command_words(value, environment), environment)
+    if name in TARGET_VARIABLES:
+        return _custom_target(value)
+    if FLAG_VARIABLES.fullmatch(name):
+        # This also splits at the separator of the encoded Cargo variables.
+        return opaque_flags(value.split(), RUST_SPLIT_FLAGS if "RUST" in name else ())
+    return bool(OPAQUE_VARIABLES.fullmatch(name))
+
+
+def _custom_target(value):
+    return any("/" in target or "\\" in target or target.endswith(".json") for target in _words(value))
+
+
+def _opaque_settings(path, environment):
+    """Yield the settings of this Cargo configuration that can bring in content that no identity covers."""
+    config = tomllib.loads(path.read_text())
+    build, targets = config.get("build", {}), config.get("target", {})
+    yield from ({"include", "host"} & config.keys())
+    yield from (f"build.{key}" for key in ("rustc", "rustdoc") if build.get(key))
+    yield from (f"profile.{name}.rustflags" for name, profile in config.get("profile", {}).items() if "rustflags" in profile)
+    if _custom_target(build.get("target")):
+        yield "build.target"
+    for name, table in (("build", build), *((f"target.{name}", table) for name, table in targets.items())):
+        yield from (f"{name}.{key}" for key in ("rustflags", "rustdocflags")
+                   if opaque_flags(_words(table.get(key)), RUST_SPLIT_FLAGS))
+        if name != "build":
+            if _opaque_command(_words(table.get("runner")), environment):
+                yield f"{name}.runner"
+            # A table replaces the build script of a native library.
+            yield from (f"{name}.{key}" for key, value in table.items() if isinstance(value, dict))
+    for name, value in config.get("env", {}).items():
+        value = value["value"] if isinstance(value, dict) else value
+        if value and (name == "PATH" or _opaque_variable(name, value, environment)):
+            yield f"env.{name}"
+
+
+def opaque_inputs(environment, root):
+    """Name the settings that can bring in content that no identity covers, for example a library in RUSTFLAGS.
+
+    A build with such a setting works, but only its own command can use the result again.
+    """
+    external, internal = configuration_files(environment, root, root)
+    return sorted({*opaque_variables(environment),
+                   *(f"{name} in the Cargo configuration" for path in (*external, *internal)
+                     for name in _opaque_settings(path, environment))})
+
+
+def opaque_variables(environment):
+    return [name for name, value in sorted(environment.items()) if value and _opaque_variable(name, value, environment)]
+
+
+def command_identity(environment):
+    """Return the value that is the same in all graphs and probes of one command, and new in the next command."""
+    if not environment.get(COMMAND):
+        raise ValueError(f"Build settings name inputs without an identity, and {COMMAND} does not identify this command")
+    return environment[COMMAND]
+
+
+def find_program(name, environment, base="."):
+    """Return the path of a program, or None. Cargo starts a relative path from BASE."""
+    path = shutil.which(str(Path(base, name)) if "/" in name or os.sep in name else name, path=environment.get("PATH"))
+    return Path(path) if path else None
 
 
 def command_words(command, environment):
@@ -199,29 +265,28 @@ def command_words(command, environment):
 
 
 def _words(value):
+    """Split a Cargo setting that is a string or a list."""
     return value.split() if isinstance(value, str) else list(value or ())
 
 
 def _selected_programs(path, environment):
-    """Return the paths of all programs that this Cargo configuration makes a build start."""
+    """Return each program that this Cargo configuration selects, or None in place of one that does not exist."""
     config, base = tomllib.loads(path.read_text()), path.parent.parent
     build = config.get("build", {})
     commands = [[build[key]] for key in ("rustc-wrapper", "rustc-workspace-wrapper") if build.get(key)]
-    flags = _words(build.get("rustflags"))
     for target in config.get("target", {}).values():
         commands += [[target[key]] for key in ("linker", "ar") if target.get(key)]
         commands.append(_words(target.get("runner")))
-        flags += _words(target.get("rustflags"))
     for name, value in config.get("env", {}).items():
         relative = isinstance(value, dict) and value.get("relative")
         value = value["value"] if isinstance(value, dict) else value
         if value and any(pattern.fullmatch(name) for pattern in PROGRAM_VARIABLES.values()):
             commands.append([str(base / value)] if relative else command_words(value, environment))
-    programs = [find_program(names, base, environment) for names in flag_linkers(flags)]
+    programs = []
     for command in filter(None, commands):
-        programs.append(find_program(command[:1], base, environment))
+        programs.append(find_program(command[0], environment, base))
         # A wrapper such as ccache has the real compiler as an argument.
-        programs += [Path(found) for word in command[1:] if (found := shutil.which(word, path=environment.get("PATH")))]
+        programs += filter(None, (find_program(word, environment) for word in command[1:]))
     return programs
 
 
@@ -229,14 +294,6 @@ def _validate_configuration(path):
     config = tomllib.loads(path.read_text())
     if config.get("paths"):
         raise ValueError("Artifact builds do not support Cargo path overrides")
-    if config.get("include"):
-        raise ValueError("Builds do not support included Cargo configuration files; put the settings in one file")
-    if {"rustc", "rustdoc"} & config.get("build", {}).keys():
-        raise ValueError("Select the compiler with RUSTC, RUSTDOC or a rustup toolchain, not in a Cargo configuration")
-    if "PATH" in config.get("env", {}):
-        raise ValueError("Builds do not support PATH in a Cargo configuration")
-    if any(isinstance(value, dict) for target in config.get("target", {}).values() for value in target.values()):
-        raise ValueError("Builds do not support Cargo overrides of native library build scripts")
     for source in config.get("source", {}).values():
         if any(key in source for key in ("directory", "local-registry", "replace-with")):
             raise ValueError("Artifact builds do not support Cargo source replacements")
@@ -250,30 +307,27 @@ def _validate_configuration(path):
             raise ValueError("Artifact builds do not support Cargo path patches")
 
 
+def configuration_files(environment, root, trees):
+    """Return the Cargo configuration files of the user and the parents of TREES, and those of ROOT itself."""
+    root, trees = Path(root).resolve(), Path(trees).resolve()
+    homes = [Path(environment.get("CARGO_HOME", str(Path(environment["HOME"]) / ".cargo")))]
+    # Cargo reads the configuration of every parent of a private input tree.
+    homes += [parent / ".cargo" for parent in (trees, *trees.parents) if parent != root]
+    return tuple([path for home in directories for name in ("config", "config.toml") if (path := home / name).is_file()]
+                 for directories in (homes, [root / ".cargo"]))
+
+
 def configuration_digest(environment, root, trees):
     """Hash the external Cargo configuration and the programs that any configuration of ROOT selects.
 
-    Reject source overrides and settings whose effect this identity cannot cover.
+    Reject source overrides. Include the current command if a setting can bring in content without an identity.
     """
-    root, trees = Path(root).resolve(), Path(trees).resolve()
-    files, tracked_files = [], []
-    cargo_home = Path(environment.get("CARGO_HOME", str(Path(environment["HOME"]) / ".cargo")))
-    for name in ("config", "config.toml"):
-        if (cargo_home / name).is_file():
-            _validate_configuration(cargo_home / name)
-            files.append(("cargo_home/" + name, cargo_home / name))
-    # Cargo reads the configuration of every parent of a private input tree.
-    for level, parent in enumerate((trees, *trees.parents)):
-        for name in ("config", "config.toml"):
-            path = parent / ".cargo" / name
-            if path.is_file():
-                _validate_configuration(path)
-                files.append((f"ancestor_{level}/" + name, path))
-    for name in ("config", "config.toml"):
-        path = root / ".cargo" / name
-        if path.is_file():
-            _validate_configuration(path)
-            tracked_files.append(path)
-    programs = [program for path in (*(path for _name, path in files), *tracked_files)
-                for program in _selected_programs(path, environment)]
-    return digest([*files, *((f"program_{index:04}", program) for index, program in enumerate(programs))])
+    external, internal = configuration_files(environment, root, trees)
+    for path in (*external, *internal):
+        _validate_configuration(path)
+    programs = [program for path in (*external, *internal) for program in _selected_programs(path, environment)]
+    content = digest([*((f"configuration_{index:04}", path) for index, path in enumerate(external)),
+                      *((f"program_{index:04}", path) for index, path in enumerate(programs) if path)])
+    if any(True for path in (*external, *internal) for _name in _opaque_settings(path, environment)):
+        content = hashlib.sha256(f"{content} {command_identity(environment)}".encode()).hexdigest()
+    return content

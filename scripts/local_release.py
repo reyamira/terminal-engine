@@ -190,6 +190,7 @@ def owned_containers():
 
 
 def local(baseline, output=None, commit=None):
+    driver.require_identified_inputs()
     head = source(commit)
     driver.native_python_prerequisites()
     jobs = os.environ.get("TE_LOCAL_JOBS", str(min(8, max(1, (os.cpu_count() or 1) // 2))))

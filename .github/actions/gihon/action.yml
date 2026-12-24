@@ -16,6 +16,11 @@ runs:
     - uses: actions/setup-python@v5
       with:
         python-version: '3.11'
+    # This Python finds its own library without these settings. The files in a search directory have no identity,
+    # so results that are built with such a setting could not pass between jobs.
+    - name: Remove the search directories of the installed Python
+      shell: bash
+      run: printf '%s\n' LD_LIBRARY_PATH= PKG_CONFIG_PATH= >> "$GITHUB_ENV"
     # The artifacts carry bytes only. Their trusted pins are in the job outputs of this run.
     - uses: actions/download-artifact@v4
       if: inputs.request != ''

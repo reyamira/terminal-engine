@@ -19,9 +19,10 @@ import sys
 import tempfile
 import tarfile
 import urllib.request
+import uuid
 
-GIHON_CRATE_VERSION = "0.1.0"
-GIHON_CRATE_SHA256 = "b2751e273093e004b15a784e1375211fac7bdb8388364e9a73b5321d8a7cf599"
+GIHON_CRATE_VERSION = "0.1.1"
+GIHON_CRATE_SHA256 = "dc23d2d3bf876184d57423dcf91a8b81a6238803baa8d44baaa3c2c1f0d4faf5"
 GIHON_RUST_VERSION = "1.96.0"
 
 
@@ -46,6 +47,9 @@ BOOTSTRAP_IDENTITY = {"crate_version": GIHON_CRATE_VERSION, "crate_sha256": GIHO
 PREPARED_IDENTITY = {"schema": 3, **BOOTSTRAP_IDENTITY, "target": GIHON_TARGET, "static": STATIC}
 # Gihon replaces this label with one digest of the declared tools.
 TOOLCHAIN = "declared tools"
+# All graphs of this process get this value. It never comes from the caller, because it permits the reuse of results
+# that were built with unidentified files.
+COMMAND_ID = uuid.uuid4().hex
 # Gihon allows 15 seconds for producers; leave time for its own durable cleanup.
 STOP_GRACE = 30
 
@@ -131,8 +135,6 @@ def verify_request(request):
 
 def prepare_crate():
     """Reuse a checked public build offline, or build the checksum-pinned registry source."""
-    if PROGRAM_NAME.endswith(".exe") and GIHON_CRATE_VERSION == "0.1.0":
-        raise ValueError("Gihon 0.1.0 does not support native Windows; a verified public update is required")
     PREPARED.parent.mkdir(parents=True, exist_ok=True)
     with locked(PREPARED.parent / ".prepare.lock"):
         try:
@@ -285,7 +287,7 @@ class Gihon:
                                                           "USERPROFILE", "APPDATA", "LOCALAPPDATA"}}
         self.environment = {**runtime, "PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work),
                             **({"TEMP": str(work), "TMP": str(work)} if os.name == "nt" else {}),
-                            **(environment or {})}
+                            **(environment or {}), "TE_COMMAND_ID": COMMAND_ID}
 
     @classmethod
     def trusted(cls, project, store, work, environment=None):

@@ -233,7 +233,7 @@ def producer_environment(environment):
     inherited = ("PATH", "HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
                  "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR", "SOURCE_DATE_EPOCH", "ZIG",
                  "ZIG_GLOBAL_CACHE_DIR", "GHOSTTY_SOURCE_ARCHIVE", "GHOSTTY_ZIG_SYSTEM_DIR",
-                 "TERMINAL_ENGINE_GLIBC", "TE_GIHON_TREES", "GITHUB_ACTIONS", "GITHUB_SHA")
+                 "TERMINAL_ENGINE_GLIBC", "TE_GIHON_TREES", "TE_COMMAND_ID", "GITHUB_ACTIONS", "GITHUB_SHA")
     from package_files import ROOT
     checkout = Path(environment.get("TE_NATIVE_CHECKOUT", ROOT))
     selected = {name: environment[name] for name in inherited if environment.get(name)}

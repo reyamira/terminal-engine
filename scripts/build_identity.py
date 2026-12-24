@@ -4,7 +4,8 @@
 Gihon runs this as a tool probe, so its output is part of the identity of a product. A fixed probe such as `cc -v`
 misses a compiler that CC selects, and a list of variables misses a new compiler at the same path.
 Each argument is one part. A product names only the parts that can change it. The output holds names and digests,
-never values. A selected program that does not exist fails the probe.
+never values. A variable that selects a missing program fails the probe. A later command cannot reuse a result that
+was built with settings whose content has no identity, for example a library in RUSTFLAGS.
 
 An isolated product runs this in its private tree, so it declares SOURCES. Both files use only the standard library.
 """
@@ -18,7 +19,8 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from cargo_inputs import PROGRAM_VARIABLES, command_words, configuration_digest, find_program, flag_linkers, tree_digest
+from cargo_inputs import (FLAG_VARIABLES, OPAQUE_VARIABLES, PROGRAM_VARIABLES, command_identity, command_words,
+                          configuration_digest, opaque_variables, tree_digest)
 
 SOURCES = ("scripts/build_identity.py", "scripts/cargo_inputs.py")
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,10 +30,9 @@ NEUTRAL = frozenset({
     "CARGO_BUILD_JOBS", "CARGO_HOME", "CARGO_NET_OFFLINE", "CARGO_TARGET_DIR", "RUSTUP_HOME", "RUSTUP_AUTO_INSTALL",
     "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR"})
 SETTINGS = frozenset({
-    "CC", "CXX", "AR", "LD", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LD_LIBRARY_PATH", "LD_PRELOAD",
-    "MACOSX_DEPLOYMENT_TARGET", "NODE_OPTIONS", "NODE_PATH", "SDKROOT", "SOURCE_DATE_EPOCH", "TARGET",
-    "TERMINAL_ENGINE_GLIBC", "TE_BUILD_TARGET", "TE_NATIVE_CFLAGS", "TE_PRIVATE_BUILD", "TIC"})
-PREFIXES = ("CARGO_", "RUST", "ZIG", "PKG_CONFIG", "CC_", "CXX_", "AR_", "CFLAGS_", "CXXFLAGS_", "HOST_", "TARGET_",
+    "CC", "CXX", "AR", "LD", "MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "SOURCE_DATE_EPOCH", "TARGET",
+    "TERMINAL_ENGINE_GLIBC", "TE_BUILD_TARGET", "TE_PRIVATE_BUILD", "TIC"})
+PREFIXES = ("CARGO_", "RUST", "ZIG", "PKG_CONFIG", "CC_", "CXX_", "AR_", "HOST_", "TARGET_",
             "LIBGHOSTTY_", "TE_CI_")
 DARWIN = sys.platform == "darwin"
 DEFAULTS = {"cc": ("cc", "-v"), "cxx": ("c++", "-v"), "ar": ("ar", "-V" if DARWIN else "--version"),
@@ -50,7 +51,8 @@ def probe(*parts):
 def relevant(name):
     """Whether this environment variable can change the result of a build."""
     return (name not in NEUTRAL and not name.startswith("CARGO_TERM_")
-            and (name in SETTINGS or name.startswith(PREFIXES)))
+            and bool(name in SETTINGS or name.startswith(PREFIXES)
+                     or FLAG_VARIABLES.fullmatch(name) or OPAQUE_VARIABLES.fullmatch(name)))
 
 
 def text_digest(value):
@@ -91,18 +93,7 @@ def programs(part):
         # A later installation of such a program changes this identity.
         optional = (part == "tic" or os.name == "nt") and not shutil.which(default)
         chosen["default"] = "missing" if optional else selected(default, *version)
-    if part == "ld":
-        chosen["flags"] = [file_digest(find_program(names, ROOT, os.environ)) for names in flag_linkers(environment_flags())]
     return chosen
-
-
-def environment_flags():
-    """Return the rustc flags of all variables that Cargo reads. One of them can select another linker."""
-    flags = os.environ.get("CARGO_ENCODED_RUSTFLAGS", "").split("\x1f")
-    for name, value in sorted(os.environ.items()):
-        if name in ("RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS") or name.startswith("CARGO_TARGET_") and name.endswith("_RUSTFLAGS"):
-            flags += value.split()
-    return flags
 
 
 def rust(toolchain):
@@ -173,7 +164,11 @@ def identify(part):
 
 def main():
     try:
-        print(json.dumps({part: identify(part) for part in sys.argv[1:]}, sort_keys=True))
+        identity = {part: identify(part) for part in sys.argv[1:]}
+        # Such a variable can name content that no part covers, so the result belongs to this command only.
+        if opaque_variables(os.environ):
+            identity["command"] = command_identity(os.environ)
+        print(json.dumps(identity, sort_keys=True))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"Cannot identify the build: {error}")
 

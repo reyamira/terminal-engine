@@ -27,6 +27,7 @@ import zipfile
 sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
 from release_versions import parse_version, prepare, workspace
 from browser_package import validate as validate_browser
+from cargo_inputs import opaque_inputs
 from gihon import Gihon
 from gihon_history import build_recorded
 import hosted_release
@@ -209,6 +210,15 @@ def graph(products, commit, jobs=None):
         yield gihon
 
 
+OPAQUE = "These settings can use files that the checks cannot identify: {}. Results with them cannot support a release."
+
+
+def require_identified_inputs():
+    """Refuse settings that can use files without an identity."""
+    if opaque := opaque_inputs(os.environ, ROOT):
+        raise ReleaseError(f"{OPAQUE.format(', '.join(opaque))} Remove these settings, then run the command again")
+
+
 def require_current(pin, version, manifests, baseline, commit, linux):
     """Require that every selected check of this pin still matches the source, tools and settings. Build nothing."""
     selected = release_checks.selection(linux)
@@ -265,6 +275,8 @@ def check(baseline):
     version, manifests = packages()
     commit = git("rev-parse", "HEAD").decode().strip()
     selected = release_checks.selection(linux=False)
+    if opaque := opaque_inputs(os.environ, ROOT):
+        print(f"Warning: {OPAQUE.format(', '.join(opaque))}", file=sys.stderr)
     with graph(release_checks.products(version, manifests, baseline), commit, os.cpu_count()) as gihon:
         build = build_recorded(gihon, STATE / "pins.json", products=selected, jobs=2)
         for name in selected:
@@ -339,6 +351,7 @@ def published(name, version, commit, expected=None):
 
 
 def publish(version, baseline, resume):
+    require_identified_inputs()
     _, manifests = packages(version)
     commit = clean_pushed_main()
     receipt = load(STATE / "verified.json")

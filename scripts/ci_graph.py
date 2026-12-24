@@ -237,7 +237,7 @@ def session(program=None, digest=None, store=None):
                         # A tool probe must never change the tools. rustup would install a missing toolchain,
                         # and its messages would become part of the identity of only the first probe.
                         "RUSTUP_AUTO_INSTALL": "0",
-                        RUN: os.environ.get("GITHUB_RUN_ID") or uuid.uuid4().hex}
+                        RUN: os.environ["GITHUB_RUN_ID"] if os.environ.get("GITHUB_ACTIONS") == "true" else uuid.uuid4().hex}
         gihon = Gihon(PROJECT, program, digest, store, Path(temporary).resolve(), environment)
         gihon.input_root = ROOT
         gihon.commit = source_commit()

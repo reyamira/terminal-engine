@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import posixpath
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -458,13 +460,12 @@ class BuildIdentity(unittest.TestCase):
                 self.assertNotEqual(changed, plain)
                 self.assertNotIn("private-value", json.dumps(changed))
 
-
-    def configuration(self, text):
-        """Identify a Cargo configuration of the user, outside the checkout."""
+    def configuration(self, text, command="1"):
+        """Identify a Cargo configuration of the user, outside the checkout, in one public command."""
         home = self.directory / "home"
         (home / ".cargo").mkdir(parents=True, exist_ok=True)
         (home / ".cargo/config.toml").write_text(text)
-        environment = {"HOME": str(home), "PATH": f"{self.directory}:/usr/bin:/bin"}
+        environment = {"HOME": str(home), "PATH": f"{self.directory}:/usr/bin:/bin", "TE_COMMAND_ID": command}
         return cargo_inputs.configuration_digest(environment, self.directory / "root", self.directory / "root")
 
     def test_program_that_a_cargo_configuration_selects_changes_the_identity(self):
@@ -475,8 +476,6 @@ class BuildIdentity(unittest.TestCase):
                 ('[target."cfg(unix)"]\nrunner = "wrapper other"', "other"),
                 ('[build]\nrustc-wrapper = "other"', "other"),
                 ('[build]\nrustc-workspace-wrapper = "other"', "other"),
-                ('[build]\nrustflags = ["-C", "linker=other"]', "other"),
-                ('[target.x86_64-unknown-linux-gnu]\nrustflags = "-Clink-arg=-fuse-ld=fast"', "ld.fast"),
                 ('[env]\nCC = "wrapper other"', "other"),
                 ('[env]\nCC_x86_64-unknown-linux-gnu = { value = "other", force = true }', "other"),
                 # Cargo starts a relative path from the directory that holds .cargo.
@@ -488,13 +487,50 @@ class BuildIdentity(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertNotEqual(self.configuration(text), before)
 
-    def test_cargo_configuration_without_a_complete_identity_is_refused(self):
-        for text, message in (('[build]\nrustc-wrapper = "absent"', "does not exist"),
-                              ('[build]\nrustc = "other"', "RUSTC"), ('include = "more.toml"', "included"),
-                              ('[env]\nPATH = "/x"', "PATH"),
-                              ('[target.x86_64-unknown-linux-gnu.foo]\nrustc-link-lib = ["foo"]', "native library")):
-            with self.subTest(text=text), self.assertRaisesRegex(ValueError, message):
-                self.configuration(text)
+    def test_only_the_same_command_reuses_results_with_unidentified_content(self):
+        opaque = ({"RUSTFLAGS": "-C link-arg=/x/libcustom.a"}, {"RUSTFLAGS": "--extern name=file"},
+                  {"CARGO_ENCODED_RUSTFLAGS": "-C\x1flinker=/x/ld"}, {"RUSTFLAGS": "-C profile-use=default"},
+                  {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-lcustom"}, {"RUSTFLAGS": "@flags"},
+                  {"CFLAGS": "-W -lcustom"}, {"CFLAGS": "-W object"}, {"CXXFLAGS_x86_64-unknown-linux-gnu": "-fplugin=name"},
+                  {"CFLAGS": "-O2 -Wl,-T,script"}, {"LDFLAGS": "-Lx"}, {"CC": "cc -specs=name"}, {"CPATH": "/x"},
+                  {"LD_LIBRARY_PATH": "/python/lib", "pythonLocation": "/python"}, {"LD_PRELOAD": "x.so"}, {"NODE_OPTIONS": "--require=x"}, {"CARGO_BUILD_TARGET": "custom.json"})
+        plain = ({}, {"RUSTFLAGS": "-C target-cpu=x86-64-v3 -Copt-level=0 -D warnings --cfg tokio_unstable"},
+                 {"CFLAGS": "-O2 -g -Wall -Wno-error=format -fPIC -DNAME=1 -march=x86-64-v3"},
+                 {"LD_LIBRARY_PATH": "", "PKG_CONFIG_PATH": ""},
+                 {"CC": "wrapper other -m64"}, {"CARGO_BUILD_TARGET": "x86_64-unknown-linux-gnu"})
+        for environment, reusable in (*((case, False) for case in opaque), *((case, True) for case in plain)):
+            environment = {"PATH": f"{self.directory}:/usr/bin:/bin", **environment}
+            with self.subTest(environment=environment):
+                self.assertEqual(cargo_inputs.opaque_variables(environment) == [], reusable)
+
+        for text in ('[build]\nrustflags = ["-C", "link-arg=/x/libcustom.a"]', '[build]\nrustc = "other"',
+                     '[build]\ntarget = "custom.json"', 'include = "more.toml"', '[env]\nPATH = "/x"',
+                     '[env]\nCFLAGS = { value = "x.o" }', '[target.x86_64-unknown-linux-gnu]\nrunner = ["other", "-L", "/x"]',
+                     '[target.x86_64-unknown-linux-gnu.foo]\nrustc-link-lib = ["foo"]'):
+            with self.subTest(text=text):
+                self.assertEqual(self.configuration(text), self.configuration(text))
+                self.assertNotEqual(self.configuration(text), self.configuration(text, command="2"))
+        for text in ('[build]\nrustflags = "-D warnings"\njobs = 2', '[target.unused]\nlinker = "absent"'):
+            with self.subTest(text=text):
+                self.assertEqual(self.configuration(text), self.configuration(text, command="2"))
+
+    def test_the_caller_cannot_choose_the_command_identity(self):
+        def identity():
+            code = "import gihon; print(gihon.COMMAND_ID)"
+            return subprocess.check_output([sys.executable, "-B", "-c", code], cwd=ci_graph.ROOT / "scripts",
+                                           env={**os.environ, "TE_COMMAND_ID": "forced", "GITHUB_RUN_ID": "forced"})
+
+        self.assertNotEqual(identity(), identity())
+
+    def test_probe_output_binds_unidentified_content_to_the_command(self):
+        def output(command, **environment):
+            return subprocess.check_output(
+                [sys.executable, "-B", "scripts/build_identity.py", "settings"], cwd=ci_graph.ROOT,
+                env={"PATH": os.environ["PATH"], "HOME": str(self.directory), "TE_COMMAND_ID": command, **environment})
+
+        self.assertEqual(output("1", RUSTFLAGS="-Copt-level=0"), output("2", RUSTFLAGS="-Copt-level=0"))
+        self.assertEqual(output("1", RUSTFLAGS="-lcustom"), output("1", RUSTFLAGS="-lcustom"))
+        self.assertNotEqual(output("1", RUSTFLAGS="-lcustom"), output("2", RUSTFLAGS="-lcustom"))
 
     def test_linked_sources_cannot_change_unseen(self):
         tree, outside = self.directory / "tree", self.directory / "outside"

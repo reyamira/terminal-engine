@@ -150,6 +150,8 @@ The command prints the resulting manifest pin.
 The shared graph store keeps matching results and completed work after a failed run.
 A result is reused only while its files, build settings, external Cargo configuration and actual programs are unchanged.
 This includes a compiler that `CC`, `RUSTC` or a wrapper selects. The seven-SDK gate always starts and then reuses its own products.
+Some settings can use files that this identity does not cover, for example a library in `RUSTFLAGS` or `LIBRARY_PATH`.
+Builds with such settings work, but a later command does not reuse their results. `release.py local` and `release.py publish` refuse such settings.
 If a tool probe fails, run `python3 scripts/build_identity.py settings cargo rust cc ld` to see the reason.
 
 Explicit paths preview routing only. They do not prepare tools, write graph state or run checks:
@@ -439,7 +441,7 @@ The seven packages, their installed-client checks and the release baseline come 
 The [seven-SDK check](client-interfaces.md#check-all-seven-sdks), CI and the local release run this graph.
 It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages for Linux x86_64 glibc.
 
-This repository pins the public [Gihon crate](https://crates.io/crates/gihon) and its registry checksum in `scripts/gihon.py`.
+This repository pins the public [Gihon 0.1.1 crate](https://crates.io/crates/gihon/0.1.1) and its registry checksum in `scripts/gihon.py`.
 The public source repository is [gihon-rs](https://github.com/reyamira/gihon-rs).
 Preparation checks the source archive before extraction and builds it with the pinned Rust compiler and locked dependencies.
 It records the executable's SHA-256 separately from the source archive checksum.
@@ -450,13 +452,13 @@ python3 scripts/gihon.py --prepare-crate
 ```
 
 Preparation needs network access unless the recorded executable already exists and passes its identity and checksum checks.
-Preparation selects the native Linux or macOS target for x86_64 or ARM64.
+Preparation selects the native Linux, macOS or Windows target for x86_64 or ARM64.
 Each target has a separate program, build directory and trust record under `target/tools/gihon/`.
 The path also includes the crate version, source checksum and Rust version.
 Linux programs use a static C runtime, including the program mounted into the local release container.
 macOS programs use the system C runtime.
-The pinned Gihon 0.1.0 does not support native Windows.
-Windows preparation stops with an error until a verified public release supplies that support.
+Windows preparation builds a native MSVC executable. Windows producers run without filesystem isolation.
+The DX12 job disables Git line-ending conversion before checkout and uses Git Bash with the MSVC developer environment.
 An isolated Linux producer also requires kernel support for `openat2`.
 
 Hosted jobs prepare and verify their own native program, including when they receive a plan from another host.
@@ -1157,7 +1159,7 @@ The public `scripts/check-gpu-portability.sh` commands use the same graph for lo
 Local preparation and hardware requests always run again. Offline checks retain the existing source and Zig package overrides.
 Metal and DX12 build VT for their native host; neither consumes the Linux VT archive.
 The physical Metal job still requires a manual run on the trusted default branch and rejects software adapters.
-Windows execution requires a pinned Gihon release with native Windows support. Unsupported releases fail before the DX12 producer runs.
+The pinned Gihon 0.1.1 supports native Windows DX12 compilation without filesystem isolation.
 Compilation alone does not verify hardware.
 
 #### Recover a failed release run
