@@ -84,6 +84,26 @@ class ExactIntegration(unittest.TestCase):
             self.assertFalse(any(path.startswith(("rulesets", "contents/", "actions/runs/"))
                                  for path in metadata.calls))
 
+    def test_merged_run_with_empty_association_needs_exact_pr_head(self):
+        metadata = Metadata()
+        metadata.run["pull_requests"] = []
+        self.assertTrue(metadata.verify())
+        for head in (TESTED, sha(100)):
+            metadata.run["head_sha"] = head
+            metadata.values[f"check-suites/{SUITE_ID}"]["head_sha"] = head
+            self.assertFalse(metadata.verify())
+
+    def test_nonempty_association_cannot_use_head_fallback(self):
+        for field, value in (("number", 2), ("head", {"sha": sha(100)}),
+                             ("base", {"sha": sha(100)})):
+            metadata = Metadata()
+            metadata.run["pull_requests"][0][field] = value
+            self.assertFalse(metadata.verify())
+        for association in (None, {}, ""):
+            metadata = Metadata()
+            metadata.run["pull_requests"] = association
+            self.assertFalse(metadata.verify())
+
     def test_rebase_needs_complete_linear_range_and_exact_tree(self):
         metadata = Metadata()
         intermediate = sha(90)
