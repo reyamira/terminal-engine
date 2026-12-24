@@ -937,7 +937,7 @@ python3 scripts/release.py ship "$version"
 ```
 
 If versions differ, `ship` prepares version files and stops for review, commit and push.
-It never commits or pushes for you.
+It never commits or pushes the release candidate for you.
 Once the candidate is committed, run the same command again.
 The previous registry baseline defaults to the accepted latest native baseline version.
 Use `--baseline VERSION` when the registry baseline differs.
@@ -975,6 +975,23 @@ RC releases skip npm and do not advance the latest stable baseline.
 After saving complete public and private receipts, `ship` removes only its verified signing transit draft.
 It preserves published assets, tags and durable evidence.
 
+After a stable release and its cleanup are verified, `ship` prepares the next patch version:
+
+- It commits `X.Y.(Z+1)` on `release/X.Y.(Z+1)` from the current `main`, in a temporary worktree.
+- It opens a pull request and enables squash auto-merge for that exact commit.
+- It then stops. GitHub merges the pull request when the required checks pass.
+
+Your checkout stays on its clean `main`. After the merge, update it before the next release.
+Public registry examples and README release links move only to the version that was just published.
+The prepared version changes only checkout package versions, exact sibling pins and their lockfiles.
+
+The repository must permit auto-merge. Protection rules still apply; the driver never bypasses them.
+If this step fails, `ship` prints a warning. The published release stays complete.
+If the pull request falls behind a moved `main`, GitHub does not merge it.
+In both cases, run `resume` with the published version. It continues or refreshes the same pull request.
+The driver never replaces commits of other authors on that branch, and never reopens a closed pull request.
+If `main` already has another version, no pull request is necessary. RC releases skip this step.
+
 After an interruption or a corrected failure, continue the same transaction:
 
 ```sh
@@ -983,7 +1000,8 @@ python3 scripts/release.py resume "$version" --read-only
 ```
 
 Read-only mode reconciles existing public state without external changes.
-If `main` moves, resume automatically becomes read-only.
+If `main` moves before completion, resume automatically becomes read-only.
+For a completed release, resume inspects public state and continues only the next version preparation.
 Every external mutation rechecks the current tip, authenticated actor, frozen files and saved approval.
 Existing remote assets must match actual downloaded bytes; matching names are insufficient.
 Conflicting immutable bytes, ambiguous dispatches or uncertain crate uploads stop recovery.

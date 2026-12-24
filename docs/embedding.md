@@ -34,21 +34,21 @@ See [terminal intelligence](intelligence.md#clipboard-and-hyperlinks), [device a
 
 ## Embedding
 
-The fluent configuration examples require RC.2 or later. Until the matching crates are published,
-use `path = "../terminal-engine"` instead of the registry version below.
+The registry examples use published version `2.0.0`.
+For unreleased features, use `path = "../terminal-engine"` instead of the registry version below.
 
 For example, a tool that only processes shell events needs no native toolchain:
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=2.0.1", default-features = false }
+terminal-engine = { version = "=2.0.0", default-features = false }
 ```
 
 For local sessions, enable `pty`:
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=2.0.1", default-features = false, features = ["pty"] }
+terminal-engine = { version = "=2.0.0", default-features = false, features = ["pty"] }
 ```
 
 Registry builds resolve the matching native packages automatically. Do not add them as separate dependencies.
@@ -251,7 +251,7 @@ Enable `pty` and `automation` for one-shot commands:
 
 ```toml
 [dependencies]
-terminal-engine = { version = "=2.0.1", default-features = false, features = ["pty", "automation"] }
+terminal-engine = { version = "=2.0.0", default-features = false, features = ["pty", "automation"] }
 ```
 
 ```rust,no_run

@@ -37,6 +37,7 @@ class GithubPublication(unittest.TestCase):
         self.tag = None
         self.guards = 0
         self.uploads = 0
+        self.downloads = []
         self.bad_bytes = False
         self.lost_upload = False
         self.starters = {}
@@ -85,6 +86,7 @@ class GithubPublication(unittest.TestCase):
                 self.deletions += 1
                 self.starters.pop(args[1].split("/")[-1])
                 return
+            self.downloads.append(args[1].split("/")[-1])
             output.write(b"changed" if self.bad_bytes else self.assets[args[1].split("/")[-1]])
         else:
             self.uploads += 1
@@ -103,8 +105,8 @@ class GithubPublication(unittest.TestCase):
     def guard(self):
         self.guards += 1
 
-    def run_release(self, **kwargs):
-        return github.github_release("v2.1.0", COMMIT, {"asset.bin": self.asset},
+    def run_release(self, *, assets=None, **kwargs):
+        return github.github_release("v2.1.0", COMMIT, {"asset.bin": self.asset} if assets is None else assets,
                                      state_directory=self.root / "state", guard=self.guard, **kwargs)
 
     def test_exact_final_release_is_resumable_without_duplicate_uploads(self):
@@ -115,6 +117,52 @@ class GithubPublication(unittest.TestCase):
         self.bad_bytes = True
         with self.assertRaisesRegex(ReleaseError, "Downloaded final asset"):
             self.run_release(publish=True)
+
+    def test_upload_downloads_scale_linearly_and_full_reconciliation_still_verifies_every_asset(self):
+        assets = {}
+        for index in range(20):
+            path = self.root / f"asset-{index:02d}.bin"
+            path.write_bytes(f"approved public bytes {index}".encode())
+            assets[path.name] = path
+        self.assertTrue(self.run_release(assets=assets, publish=True)["published"])
+        self.assertEqual(len(self.downloads), 40)
+        self.assertTrue(self.run_release(assets=assets, read_only=True)["complete"])
+        self.assertEqual(len(self.downloads), 80)
+        self.assertEqual({name: self.downloads.count(name) for name in assets}, dict.fromkeys(assets, 4))
+        self.assertEqual(self.uploads, 20)
+
+    def test_upload_still_rejects_changed_metadata_on_an_earlier_asset(self):
+        second = self.root / "second.bin"
+        second.write_bytes(b"second approved asset")
+
+        def upload(*args, **kwargs):
+            result = self.gh(*args, **kwargs)
+            if args[0] == "release" and self.uploads == 2:
+                self.assets[self.asset.name] = b"x" * self.asset.stat().st_size
+            return result
+
+        with patch.object(github, "gh", side_effect=upload):
+            with self.assertRaisesRegex(ReleaseError, "Final asset metadata differs: asset.bin"):
+                self.run_release(assets={self.asset.name: self.asset, second.name: second}, publish=True)
+        self.assertTrue(self.release["draft"])
+        self.assertEqual(self.uploads, 2)
+
+    def test_final_reconciliation_rechecks_previously_uploaded_bytes(self):
+        second = self.root / "second.bin"
+        second.write_bytes(b"second approved asset")
+
+        def download(*args, output=None):
+            name = args[1].split("/")[-1] if args[0] == "api" else None
+            if name == self.asset.name and self.uploads == 2:
+                self.downloads.append(name)
+                output.write(b"x" * self.asset.stat().st_size)
+                return
+            return self.gh(*args, output=output)
+
+        with patch.object(github, "gh", side_effect=download):
+            with self.assertRaisesRegex(ReleaseError, "Downloaded final asset bytes differ: asset.bin"):
+                self.run_release(assets={self.asset.name: self.asset, second.name: second})
+        self.assertEqual(self.downloads.count(self.asset.name), 2)
 
     def test_lost_upload_response_reconciles_actual_bytes_before_retry(self):
         self.lost_upload = True

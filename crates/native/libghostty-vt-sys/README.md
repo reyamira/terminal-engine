@@ -88,10 +88,10 @@ The public CI archive can replace Zig for native x86_64 Linux GNU builds on syst
 It contains a baseline-CPU, ReleaseFast static VT library with `kitty-graphics` and `osc-context`.
 It does not contain the offscreen renderer.
 Enable both features and disable `offscreen`, `pkg-config`, `link-dynamic`, and `bindgen-tool`.
-For example, a direct raw-binding dependency can use:
+For example, a direct raw-binding dependency can use published version `2.0.0`:
 
 ```toml
-terminal-engine-vt-sys = { version = "=2.0.1", features = ["kitty-graphics", "osc-context"] }
+terminal-engine-vt-sys = { version = "=2.0.0", features = ["kitty-graphics", "osc-context"] }
 ```
 
 Use the repository's prebuilt download script to authenticate `ghostty-vt.tar.gz` with GitHub attestations before extraction.

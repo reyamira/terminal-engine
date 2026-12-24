@@ -30,6 +30,7 @@ import products
 import registry_packages
 import release
 import release_checks
+import release_versions
 import verify_local_release as verifier
 
 COMMIT = "c" * 40
@@ -1219,6 +1220,65 @@ class NpmRelease(unittest.TestCase):
         clock.sleep.side_effect = None
         with self.assertRaisesRegex(ValueError, "within 15 minutes: latest is still 2.0.0"):
             self.confirm()
+
+
+class CheckoutVersions(unittest.TestCase):
+    def setUp(self):
+        root = temporary(self)
+        patched(self, release_versions, "ROOT", root)
+        self.documents = {
+            "README.md": 'Registry examples and release links below use published version `2.0.0`.\n'
+                         'All eight workspace packages target `2.0.1`.\n'
+                         'terminal-engine = { version = "=2.0.0" }\n'
+                         '[Release](https://github.com/reyamira/terminal-engine/blob/v2.0.0/docs/embedding.md)\n'
+                         '[Historical](https://github.com/reyamira/terminal-engine/blob/v1.7.0/docs/node.md)\n',
+            "docs/distribution.md": 'All eight workspace packages target `2.0.1`, with exact local dependency versions.\n'
+                                    'python3 scripts/release.py prepare 1.7.0\n'
+                                    'python3 scripts/release.py publish 1.7.0 1.6.0\n'
+                                    'python3 scripts/release.py verify 1.7.0\n'
+                                    'terminal-engine-node-1.7.0-x86_64-unknown-linux-gnu.tgz\n',
+            "docs/rendering.md": 'The engine uses `terminal-engine-glyphon` 2.0.1, based on glyphon 0.12.\n',
+            "crates/native/libghostty-vt/README.md": 'This is `terminal-engine-vt` 2.0.1, derived from `libghostty-vt` 0.2.1.\n'
+                'libghostty-vt = { package = "terminal-engine-vt", path = "/checkout", version = "=2.0.1" }\n',
+            "crates/native/libghostty-vt-sys/README.md": 'Package `terminal-engine-vt-sys` 2.0.1 uses a separate identity.\n'
+                'terminal-engine-vt-sys = { version = "=2.0.0" }\n',
+            "docs/embedding.md": 'The registry examples use published version `2.0.0`.\n'
+                                 'terminal-engine = { version = "=2.0.0", default-features = false }\n',
+            "docs/remote.md": 'The registry pins below use published version `2.0.0`.\n'
+                              'terminal-engine = "=2.0.0"\nterminal-engine-remote = "=2.0.0"\n',
+        }
+        for relative, text in self.documents.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.root = root
+
+    def test_preparation_preserves_published_and_historical_examples(self):
+        for version in ("2.1.0-rc.1", "2.1.0"):
+            with self.subTest(version=version):
+                updates = release_versions.checkout_documentation(version)
+                for path, text in updates.items():
+                    original = self.documents[path.relative_to(self.root).as_posix()]
+                    self.assertEqual(text, original.replace("2.0.1", version))
+                    path.write_text(text)
+                self.assertEqual(release_versions.checkout_documentation(version), updates)
+
+    def test_published_promotion_keeps_checkout_pins_and_historical_examples(self):
+        updates = release_versions.checkout_documentation("2.1.0")
+        release_versions.published_documentation("2.0.1", updates)
+        for relative, original in self.documents.items():
+            expected = original.replace("2.0.1", "2.1.0")
+            if relative != "docs/distribution.md":
+                expected = expected.replace("2.0.0", "2.0.1")
+            path = self.root / relative
+            self.assertEqual(updates[path], expected)
+            path.write_text(updates[path])
+        for path, text in release_versions.published_documentation("2.0.1").items():
+            self.assertEqual(text, updates[path])
+
+    def test_candidate_cannot_become_the_public_install_version(self):
+        with self.assertRaisesRegex(ValueError, "stable published version"):
+            release_versions.published_documentation("2.1.0-rc.1")
 
 
 class Syntax(unittest.TestCase):

@@ -5,7 +5,9 @@ import argparse
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -15,6 +17,7 @@ import release
 import release_coordinator as coordinator
 import local_handoff
 import local_handoff_runs
+import next_version
 import npm_release
 import release_publication
 
@@ -262,6 +265,137 @@ class CandidateIntegrity(unittest.TestCase):
                 coordinator.npm_publish(self.directory, self.record, {}, retry_failed=True)
             self.assertEqual(retried, [])
             complete.assert_not_called()
+
+    def test_next_version_failure_keeps_the_published_result(self):
+        self.record.update(status="complete", transit_cleanup="verified")
+        coordinator.store(self.directory, self.record)
+        args = argparse.Namespace(command="resume", version="1.2.3", approve_sha256=None, read_only=False)
+        # The merged next version moves main, so a completed release must continue without its old tip.
+        with patch.dict("os.environ", {"TE_SHIP_STATE_ROOT": str(self.root)}), \
+             patch.object(release, "clean_pushed_main", return_value="f" * 40), \
+             patch.object(next_version, "advance", side_effect=release.ReleaseError("no merge")) as advance, \
+             contextlib.redirect_stdout(io.StringIO()) as output, \
+             contextlib.redirect_stderr(io.StringIO()) as warning:
+            coordinator.execute(args)
+        advance.assert_called_once()
+        self.assertEqual(json.loads(output.getvalue())["local_status"], "complete")
+        self.assertIn("no merge", warning.getvalue())
+        self.assertEqual(coordinator.load_state(self.directory, "1.2.3"), self.record)
+
+
+class NextVersion(unittest.TestCase):
+    """Use real Git repositories for the branch races. Only GitHub's pull request API is simulated."""
+
+    BRANCH = "refs/heads/release/1.2.4"
+    PREPARE = """import pathlib, sys
+assert sys.argv[1:] == ["prepare", "1.2.4", "--published", "1.2.3"]
+path = pathlib.Path("Cargo.toml")
+path.write_text(path.read_text().replace("1.2.3", "1.2.4"))
+"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.checkout = root / "checkout"
+        identity = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
+                    for key, value in (("NAME", "maintainer"), ("EMAIL", "maintainer@example.invalid"))}
+        self.enterContext(patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **identity}))
+        subprocess.run(["git", "init", "--quiet", "--bare", "--initial-branch=main", root / "origin"], check=True)
+        subprocess.run(["git", "init", "--quiet", "--initial-branch=main", self.checkout], check=True)
+        (self.checkout / "scripts").mkdir()
+        (self.checkout / "scripts/release.py").write_text(self.PREPARE)
+        (self.checkout / "Cargo.toml").write_text('[package]\nversion = "1.2.3"\n')
+        self.git("remote", "add", "origin", str(root / "origin"))
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Release")
+        self.git("push", "--quiet", "origin", "main")
+        self.pulls, self.merges, self.saves = [], [], []
+        self.record = {"version": "1.2.3", "actor": "maintainer"}
+        self.enterContext(patch.object(release, "ROOT", self.checkout))
+        self.enterContext(patch.object(local_handoff, "api", self.api))
+        self.enterContext(patch.object(local_handoff, "gh", self.merge))
+
+    def git(self, *arguments):
+        return subprocess.check_output(["git", *arguments], cwd=self.checkout, text=True).strip()
+
+    def api(self, endpoint, *arguments):
+        if endpoint == "user":
+            return {"login": "maintainer"}
+        if "POST" in arguments:
+            self.pulls.append({"number": 7, "html_url": "https://example.invalid/7", "state": "open",
+                               "auto_merge": None, "merged": False})
+            return self.pulls[-1]
+        return self.pulls if "pulls?" in endpoint else self.pulls[0]
+
+    def merge(self, *arguments):
+        self.merges.append(arguments)
+        self.pulls[0]["auto_merge"] = {"merge_method": "squash"}
+
+    def advance(self):
+        next_version.advance(self.record, lambda: self.saves.append(json.dumps(self.record)))
+
+    def remote(self, reference):
+        return self.git("ls-remote", "origin", reference).partition("\t")[0]
+
+    def move_main(self):
+        self.git("commit", "--quiet", "--allow-empty", "-m", "Other change")
+        self.git("push", "--quiet", "origin", "main")
+
+    def test_request_is_repeatable_and_leaves_the_checkout_alone(self):
+        main = self.remote("refs/heads/main")
+        self.advance()
+        self.advance()
+        head = self.remote(self.BRANCH)
+        self.assertEqual(self.git("rev-parse", head + "^"), main)
+        self.assertIn("1.2.4", self.git("show", head + ":Cargo.toml"))
+        self.assertEqual(len(self.pulls), 1)
+        self.assertEqual(self.merges, [("pr", "merge", 7, "--repo", release.REPOSITORY, "--auto", "--squash",
+                                        "--match-head-commit", head)])
+        self.assertEqual(self.record["next_version"]["state"], "auto-merge")
+        self.assertEqual((self.git("rev-parse", "main"), self.git("status", "--porcelain"),
+                          self.git("symbolic-ref", "--short", "HEAD")), (main, "", "main"))
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_retry_after_moved_main_refreshes_the_same_pull_request(self):
+        with patch.object(local_handoff, "gh", side_effect=subprocess.CalledProcessError(1, "gh")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.advance()
+        stale = self.remote(self.BRANCH)
+        self.move_main()
+        self.record = json.loads(self.saves[-1])
+        self.advance()
+        head = self.remote(self.BRANCH)
+        self.assertNotEqual(head, stale)
+        self.assertEqual(self.git("rev-parse", head + "^"), self.remote("refs/heads/main"))
+        self.assertEqual(len(self.pulls), 1)
+        self.assertEqual(self.merges[-1][-1], head)
+
+    def test_other_commits_on_the_branch_are_never_replaced(self):
+        self.advance()
+        self.move_main()
+        self.git("push", "--quiet", "--force", "origin", f"main:{self.BRANCH}")
+        other = self.remote(self.BRANCH)
+        with self.assertRaisesRegex(release.ReleaseError, "did not create"):
+            self.advance()
+        self.assertEqual(self.remote(self.BRANCH), other)
+
+    def test_closed_pull_request_is_not_reopened(self):
+        self.advance()
+        self.pulls[0].update(state="closed")
+        with self.assertRaisesRegex(release.ReleaseError, "is closed"):
+            self.advance()
+        self.assertEqual((len(self.pulls), len(self.merges)), (1, 1))
+
+    def test_main_with_another_version_needs_no_pull_request(self):
+        (self.checkout / "Cargo.toml").write_text('[package]\nversion = "1.3.0"\n')
+        self.git("commit", "--quiet", "--all", "-m", "Prepare a minor version")
+        self.git("push", "--quiet", "origin", "main")
+        self.advance()
+        self.assertEqual(self.pulls, [])
+        self.assertEqual(self.remote(self.BRANCH), "")
+        self.assertEqual(self.record["next_version"]["main_version"], "1.3.0")
 
 
 if __name__ == "__main__":

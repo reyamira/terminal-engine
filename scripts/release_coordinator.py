@@ -404,6 +404,8 @@ def reconcile(directory, record):
         result["npm"] = npm_publish(directory, record, assets, read_only=True)
     else:
         result["remaining"] = "hosted signing and public release"
+    if "next_version" in record:
+        result["next_version"] = record["next_version"]
     return result
 
 
@@ -478,6 +480,20 @@ def continue_release(directory, record, approved_sha256=None, *, retry_failed=Fa
     record["transit_cleanup"] = "verified"
     store(directory, record)
     print(f"Shipped and verified {record['version']} at {record['commit']}\nState: {directory / 'state.json'}")
+
+
+def prepare_next_version(directory, record):
+    """Continue after a completed release. A failure here never changes the published result."""
+    import next_version
+    try:
+        next_version.advance(record, lambda: store(directory, record))
+    except (driver.ReleaseError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"Warning: {record['version']} is published and verified, but the next version is not ready: {error}\n"
+              f"Correct the cause, then run: release.py resume {record['version']}", file=sys.stderr)
+        return
+    if "next_version" in record:
+        # Standard output of `resume` holds only JSON.
+        print(f"Next version: {json.dumps(record['next_version'], sort_keys=True)}", file=sys.stderr)
 
 
 def abandon_candidate(root, directory, record, commit):
@@ -559,7 +575,11 @@ def execute(args):
                     raise driver.ReleaseError("Cannot add or change commit authorization on an existing release attempt")
         else:
             record = initial_state(args, directory)
-        if read_only or not source_is_current(record):
+        # The next version moves main. A completed release needs only inspection, not the frozen source tip.
+        complete = record["status"] == "complete" and record.get("transit_cleanup") == "verified"
+        if complete and not read_only:
+            prepare_next_version(directory, record)
+        if read_only or complete or not source_is_current(record):
             print(json.dumps(reconcile(directory, record), indent=2, sort_keys=True))
             return
         try:
@@ -568,3 +588,5 @@ def execute(args):
             if source_is_current(record):
                 raise
             print(json.dumps(reconcile(directory, record), indent=2, sort_keys=True))
+            return
+        prepare_next_version(directory, record)
