@@ -216,7 +216,7 @@ jobs:
           arch: x64
       - name: Select Git Bash before Windows system tools
         if: matrix.backend == 'dx12'
-        run: echo 'C:\Program Files\Git\bin' >> "$GITHUB_PATH"
+        run: printf '%s\n' 'C:\Program Files\Git\bin' >> "$GITHUB_PATH"
       - uses: ./.github/actions/gihon
         # Each host prepares its own trusted program; plans never transfer executable trust.
         with:

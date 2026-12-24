@@ -658,7 +658,7 @@ class GihonCrate(unittest.TestCase):
         other = "aarch64-apple-darwin" if gihon.GIHON_TARGET != "aarch64-apple-darwin" else "x86_64-unknown-linux-gnu"
         (prepared / "trust.json").write_text(json.dumps({**gihon.PREPARED_IDENTITY, "target": other,
                                                         "sha256": "0" * 64}))
-        with patch.object(gihon, "PREPARED", prepared):
+        with patch.dict(os.environ, {}, clear=True), patch.object(gihon, "PREPARED", prepared):
             with self.assertRaisesRegex(ValueError, "does not match the pinned public crate and build"):
                 gihon.program_selection()
 

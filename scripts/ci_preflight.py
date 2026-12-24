@@ -2,8 +2,6 @@
 """Shared build-free CI products. Producers never prepare Gihon or schedule another graph."""
 
 import argparse
-import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -66,15 +64,13 @@ def declarations(files, context):
 
 
 def produce(name):
-    """Run only the selected check commands, then write an explicit completion receipt."""
+    """Run only the selected check commands. Gihon writes the verification receipt."""
     commands = COMMANDS.get(name)
     if name == "workflows":
         commands = (("actionlint", *(str(path.relative_to(ROOT))
                                      for path in sorted((ROOT / ".github/workflows").glob("*.yml")))),)
     for command in commands:
         subprocess.run(command, cwd=ROOT, check=True)
-    output = Path(os.environ["GIHON_OUTPUT"])
-    output.write_text(json.dumps({"check": PREFIX + name, "status": "passed"}) + "\n")
 
 
 def main():

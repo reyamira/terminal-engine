@@ -179,7 +179,10 @@ def session(program=None, digest=None, store=None):
         environment.setdefault("TMPDIR", tempfile.gettempdir())
         store = (store or STORE).absolute()
         # Isolated producers keep their compiler caches below the checkout and run in private trees below the store.
-        environment |= {"TE_NATIVE_CHECKOUT": str(ROOT), "TE_GIHON_TREES": str(store / "trees")}
+        environment |= {"TE_NATIVE_CHECKOUT": str(ROOT), "TE_GIHON_TREES": str(store / "trees"),
+                        # A tool probe must never change the tools. rustup would install a missing toolchain,
+                        # and its messages would become part of the identity of only the first probe.
+                        "RUSTUP_AUTO_INSTALL": "0"}
         gihon = Gihon(PROJECT, program, digest, store, Path(temporary).resolve(), environment)
         gihon.input_root = ROOT
         gihon.commit = git("rev-parse", "HEAD").strip()
