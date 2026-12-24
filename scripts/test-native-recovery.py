@@ -81,6 +81,39 @@ class PublicRecovery(unittest.TestCase):
         gihon.return_value.receive.assert_not_called()
 
 
+class GateDelivery(unittest.TestCase):
+    def test_only_full_gate_recovers_and_delivers_the_private_baseline(self):
+        for full in (False, True):
+            with self.subTest(full=full), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                output = directory / "output"
+                gihon = mock.Mock()
+
+                def recover(pin, products, destination):
+                    self.assertEqual(pin, "a" * 64)
+                    self.assertEqual(products, ("c", "reports", *(("baseline",) if full else ())))
+                    for product in products:
+                        target = destination / product
+                        if product == "c":
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(b"package")
+                            continue
+                        target.mkdir(parents=True)
+                        for name in gihon_packages.inputs.BASELINE if product == "baseline" else gihon_packages.inputs.REPORTS:
+                            (target / name).write_text(name)
+
+                gihon.recover.side_effect = recover
+                build = {"digest": "a" * 64, "built": [], "diagnostics": {}}
+                with mock.patch.object(gihon_packages, "name_packages", return_value={"c": {}}):
+                    result = gihon_packages.deliver(gihon, build, output, languages=("c",), full=full)
+                self.assertEqual(json.loads((output / "result.json").read_text()), result)
+                self.assertTrue(all((output / name).is_file() for name in gihon_packages.inputs.REPORTS))
+                for name in gihon_packages.inputs.BASELINE:
+                    self.assertEqual((output / name).exists(), full)
+                    if full:
+                        self.assertEqual((output / name).stat().st_mode & 0o777, 0o600)
+
+
 class CheckpointContext(unittest.TestCase):
     ENVIRONMENT = {"GITHUB_REPOSITORY": "reyamira/terminal-engine", "GITHUB_REF": "refs/heads/main",
                    "TRUSTED_MAIN": "true", "GITHUB_RUN_ID": "1", "GITHUB_SHA": "d" * 40,

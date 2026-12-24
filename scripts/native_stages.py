@@ -375,14 +375,14 @@ def upgrades(args, work):
 
 
 def routine(args, _work):
-    """Record the exact packages whose installed and replacement clients passed."""
+    """Report the exact packages whose installed and replacement clients passed, without producing an artifact."""
     from native_distributions import package_format
     packages = {}
     for language in args.languages:
         _name, read_record, _validate = package_format(language)
         package = dependency(language)
         packages[language] = {"sha256": native_package.sha256(package), "build": read_record(package)}
-    product().write_text(json.dumps({"packages": packages}, sort_keys=True) + "\n")
+    print(json.dumps({"packages": packages}, sort_keys=True))
 
 
 def baseline(_args, work):

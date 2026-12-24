@@ -1,11 +1,19 @@
 """Check native SDK cache boundaries and header identity without compiling or downloading."""
 
+import contextlib
+import io
+import json
+import os
 from pathlib import Path
 import tempfile
+import tarfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import gihon_native_inputs as inputs
 import node_headers
+import native_stages
 from package_files import ROOT
 from products import CLIENTS
 
@@ -59,6 +67,26 @@ class NativeScheduling(unittest.TestCase):
         self.assertIn('check_python', needed)
         self.assertNotIn('client_kotlin', needed)
         self.assertIn('replay_latest_kotlin', selected(products, 'baseline'))
+
+
+class RoutineReceipt(unittest.TestCase):
+    def test_checked_package_identity_is_logged_without_an_output_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            package, output = directory / 'c.tar.gz', directory / 'routine'
+            record = {'version': '2.0.0', 'features': ['local']}
+            payload = json.dumps(record).encode()
+            with tarfile.open(package, 'w:gz') as archive:
+                member = tarfile.TarInfo('sdk/BUILD.json')
+                member.size = len(payload)
+                archive.addfile(member, io.BytesIO(payload))
+            log = io.StringIO()
+            with mock.patch.dict(os.environ, {'GIHON_DEP_c': str(package), 'GIHON_OUTPUT': str(output)}):
+                with contextlib.redirect_stdout(log):
+                    native_stages.routine(SimpleNamespace(languages=('c',)), directory)
+            self.assertFalse(output.exists())
+            self.assertEqual(json.loads(log.getvalue()), {'packages': {'c': {
+                'sha256': native_stages.native_package.sha256(package), 'build': record}}})
 
 
 class NodeHeaderIdentity(unittest.TestCase):
