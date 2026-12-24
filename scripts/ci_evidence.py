@@ -1,27 +1,20 @@
-"""Find earlier CI runs of one same-repository PR and exactly what each of them tested.
+"""Read the job results that GitHub recorded for one same-repository PR, and exactly what each run tested.
 
-Run as a script in the SDK job, it reports the newest resumable SDK artifact of the PR.
+A merge to `main` uses this evidence. It never downloads code, caches or artifacts of the PR.
 Callers treat every error as missing evidence and do the real work.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cached_property
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import time
 from urllib.parse import quote
 
-from products import CHECKS
-
 
 WORKFLOW = ".github/workflows/ci.yml"
-SDK_UPLOAD_STEP = "Preserve resumable SDK evidence"
-# These produce or select the SDK artifact. A change to one of them refuses it.
-SDK_PRODUCERS = {"scripts/ci_evidence.py", "scripts/products.py", "scripts/check-native-sdks.sh",
-                 "scripts/native-client-cache.sh", "scripts/native_client_cache.py", "scripts/sdk-pr-artifacts.py"}
 LOOKUP_ERRORS = (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError)
 # The plan job has three minutes. A slow API must cost reuse, not the job.
 LOOKUP_SECONDS = 45
@@ -109,46 +102,3 @@ def pr_runs(repo, number, branch):
         called = {(workflow["sha"], workflow["ref"]) for workflow in run["referenced_workflows"]}
         if title and called == {(title[1], f"refs/pull/{number}/merge")}:
             yield PRRun(repo, run["id"], run["run_attempt"], run["head_sha"], title[1], run["html_url"])
-
-
-def sdk_artifact(repo, number, branch, run_id, attempt):
-    """Return the newest SDK artifact of this PR from an earlier run or an earlier attempt of this run.
-
-    The SDK gate can fail after its upload step succeeds, so the step must succeed, not the job.
-    """
-    for run in pr_runs(repo, number, branch):
-        latest = attempt - 1 if run.id == run_id else run.attempt
-        for earlier in range(latest, 0, -1):
-            source = replace(run, attempt=earlier)
-            steps = source.jobs.get(CHECKS["clients"].job, {}).get("steps", ())
-            if not any(step["name"] == SDK_UPLOAD_STEP and step["conclusion"] == "success" for step in steps):
-                continue
-            # A partial rerun keeps the job of an older attempt. Its artifact keeps the older name.
-            artifact = source.artifact(f"sdk-pr-resume-{run.id}-{earlier}")
-            if not artifact:
-                continue
-            if any(path in SDK_PRODUCERS or path.startswith(".github/") for path in source.changed):
-                break
-            return {"run_id": run.id, "artifact_id": artifact["id"], "digest": artifact["digest"]}
-    return {}
-
-
-def main():
-    env = os.environ
-    if env["GITHUB_EVENT_NAME"] != "pull_request":
-        raise SystemExit("Only a pull request can resume SDK evidence")
-    pull_request = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
-    try:
-        found = sdk_artifact(env["GITHUB_REPOSITORY"], pull_request["number"], pull_request["head"]["ref"],
-                             int(env["GITHUB_RUN_ID"]), int(env["GITHUB_RUN_ATTEMPT"]))
-    except LOOKUP_ERRORS as error:
-        print(f"Cannot establish SDK evidence ({error}); building every client.")
-        return
-    print(f"Resumable SDK evidence: {found or 'none'}")
-    with open(env["GITHUB_OUTPUT"], "a") as output:
-        for name, value in found.items():
-            print(f"{name}={value}", file=output)
-
-
-if __name__ == "__main__":
-    main()

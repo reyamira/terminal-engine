@@ -3,7 +3,8 @@ set -euo pipefail
 binding_root="$(cd -P "$(dirname "$0")" && pwd)"
 usage() {
     cat <<'HELP'
-Usage: package-native.sh swift|kotlin [--skip-build] [GENERATOR_OPTIONS...]
+Usage: package-native.sh swift [--skip-build] [GENERATOR_OPTIONS...]
+       package-native.sh kotlin [--compile-classes DIR | --classes DIR] [GENERATOR_OPTIONS...]
 Generate a host-native Swift package or a Kotlin/JVM jar with its native library.
 Generator options pass unchanged to generate-bindings.sh. No dependencies are downloaded.
 Swift requires swift and Python 3.11+; Kotlin requires kotlinc, Python 3.11+, and JNA_JAR.
@@ -26,6 +27,8 @@ Reproduction requires identical generated bindings, native library and toolchain
 The Swift archive excludes build output. Rebuild after moving the package.
 Swift builds the package by default. --skip-build skips this producer validation;
 use it only when the consumer will build the extracted Swift archive.
+--compile-classes only compiles the Kotlin API into a new DIR. --classes packages such a DIR
+without kotlinc or JNA. Both calls need the same library and generator options.
 HELP
 }
 case "${1:-}" in
@@ -38,6 +41,13 @@ if [[ $language == swift && ${1:-} == --skip-build ]]; then
     validate_swift=0
     shift
 fi
+classes='' compile_only=0
+if [[ $language == kotlin && ( ${1:-} == --compile-classes || ${1:-} == --classes ) ]]; then
+    classes=${2:?missing class directory}
+    if [[ $1 == --compile-classes ]]; then compile_only=1; mkdir "$classes"; fi
+    classes=$(cd "$classes" && pwd)
+    shift 2
+fi
 require() { command -v "$1" >/dev/null || { echo "Missing required tool: $1" >&2; exit 2; }; }
 require "${PYTHON:-python3}"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
@@ -47,9 +57,11 @@ umask 022
 case "$language" in
     swift) require swift ;;
     kotlin)
-        require kotlinc
-        [[ -f "${JNA_JAR:-}" ]] || { echo 'Set JNA_JAR to an existing JNA runtime jar.' >&2; exit 2; }
-        [[ "$JNA_JAR" == /* ]] || export JNA_JAR="$PWD/$JNA_JAR"
+        if [[ -z $classes ]] || ((compile_only)); then
+            require kotlinc
+            [[ -f "${JNA_JAR:-}" ]] || { echo 'Set JNA_JAR to an existing JNA runtime jar.' >&2; exit 2; }
+            [[ "$JNA_JAR" == /* ]] || export JNA_JAR="$PWD/$JNA_JAR"
+        fi
         ;;
 esac
 package_options=()
@@ -62,6 +74,15 @@ for ((i = 0; i + 1 < $#; i++)); do
 done
 generated="$("$binding_root/generate-bindings.sh" "$language" "$@")"
 source="$generated/$language"
+compile_classes() {
+    local compiler=(kotlinc)
+    if [[ ${TE_CI_KOTLIN_SINGLE:-0} == 1 ]]; then compiler+=(-J-XX:ActiveProcessorCount=1); fi
+    "${compiler[@]}" -jvm-target 1.8 -classpath "$JNA_JAR" "$source/terminal_engine_bindings.kt" -d "$classes" >&2
+}
+if ((compile_only)); then
+    compile_classes
+    exit 0
+fi
 case "$(uname -s)" in
     Linux) library=libterminal_engine_bindings.so; os=linux ;;
     Darwin) library=libterminal_engine_bindings.dylib; os=darwin ;;
@@ -147,24 +168,14 @@ SWIFT
             "$package/resources/META-INF/terminal-engine/"
         cp "$binding_root/kotlin/CONSUMING.txt" "$package/resources/META-INF/terminal-engine/"
         cp -L "$source/$library" "$package/resources/$os-$arch/$library"
-        classes="$(mktemp -d "$generated/.kotlin-classes.XXXXXXXX")"
-        trap 'rm -rf "$classes"' EXIT
-        kotlin_compiler=(kotlinc)
-        if [[ ${TE_CI_KOTLIN_SINGLE:-0} == 1 ]]; then
-            kotlin_compiler+=(-J-XX:ActiveProcessorCount=1)
+        if [[ -z $classes ]]; then
+            classes="$(mktemp -d "$generated/.kotlin-classes.XXXXXXXX")"
+            trap 'rm -rf "$classes"' EXIT
+            compile_classes
         fi
-        # shellcheck source=scripts/native-client-cache.sh
-        source "$scripts/native-client-cache.sh"
-        compile_classes() {
-            "${kotlin_compiler[@]}" -jvm-target 1.8 -classpath "$JNA_JAR" "$source/terminal_engine_bindings.kt" -d "$classes" >&2
-        }
-        te_client_cached --label kotlin/sdk --base "$classes" --output . \
-            --input "$source/terminal_engine_bindings.kt" --input "$source/$library" --input "$JNA_JAR" \
-            --input "$binding_root/package-native.sh" --tool 'kotlinc -version' --tool 'java -version' \
-            -- compile_classes
         ;;
 esac
-"${PYTHON:-python3}" - "$scripts" "$package" "$language" "$source" "${classes:-}" <<'PYTHON'
+"${PYTHON:-python3}" - "$scripts" "$package" "$language" "$source" "$classes" <<'PYTHON'
 import gzip
 import json
 import os

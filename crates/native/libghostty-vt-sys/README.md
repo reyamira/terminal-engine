@@ -1,7 +1,7 @@
 # libghostty-vt-sys local derivative
 
 This package preserves Uzaaft's raw Ghostty VT bindings under MIT OR Apache-2.0.
-Package `terminal-engine-vt-sys` 1.7.0 uses a separate registry identity from upstream.
+Package `terminal-engine-vt-sys` 2.0.0 uses a separate registry identity from upstream.
 See `UPSTREAM` and `LICENSE` for attribution.
 Use the matching `terminal-engine-vt` package for the safe public API.
 
@@ -91,7 +91,7 @@ Enable both features and disable `offscreen`, `pkg-config`, `link-dynamic`, and 
 For example, a direct raw-binding dependency can use:
 
 ```toml
-terminal-engine-vt-sys = { version = "=1.7.0", features = ["kitty-graphics", "osc-context"] }
+terminal-engine-vt-sys = { version = "=2.0.0", features = ["kitty-graphics", "osc-context"] }
 ```
 
 Use the repository's prebuilt download script to authenticate `ghostty-vt.tar.gz` with GitHub attestations before extraction.

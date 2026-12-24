@@ -19,15 +19,16 @@ on:
         description: 'Also validate native C and installed Python on Intel macOS.'
         type: boolean
         default: false
-      vt_artifact:
+      request:
+        description: Request of the CI plan job. A direct manual run schedules its checks itself.
+        type: string
+        default: ''
+      vt:
+        description: Result of the VT job, if this run built VT.
         type: string
         default: ''
       release_artifact:
         description: 'Expose the seven exact tested Linux SDK packages only for the trusted main release dispatch.'
-        type: boolean
-        default: false
-      sdk_profile:
-        description: 'Record SDK build and client CPU, wall time and maximum RSS.'
         type: boolean
         default: false
       baseline_first_id:
@@ -53,6 +54,8 @@ on:
     outputs:
       package_id:
         value: ${{ jobs.seven-sdks.outputs.package_id }}
+      result:
+        value: ${{ jobs.seven-sdks.outputs.result }}
   workflow_dispatch:
     inputs:
       scope:
@@ -72,10 +75,6 @@ on:
       release_sha:
         description: 'Optional full commit SHA to check on Apple Silicon only.'
         type: string
-      sdk_profile:
-        description: 'Record SDK build and client CPU, wall time and maximum RSS.'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -103,17 +102,16 @@ jobs:
     timeout-minutes: 30
     outputs:
       package_id: ${{ steps.release-upload.outputs.artifact-id }}
+      result: ${{ steps.check.outputs.result }}
     permissions:
       contents: read
-      packages: read
-      attestations: read
       actions: read
     env:
       RUSTUP_TOOLCHAIN: '1.96.0'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
       CARGO_TARGET_DIR: target/native-sdk-ci/cargo
-      TE_SDK_SAVE_BASELINE: ${{ github.workspace }}/target/native-sdk-ci/baseline.tar.gz
+      TE_SDK_OUTPUT: ${{ github.workspace }}/target/native-sdk-ci/output
     steps:
       - uses: actions/checkout@v4
         with:
@@ -138,13 +136,14 @@ jobs:
           wait "$rust" || status=$?
           if ((status)); then exit "$status"; fi
           rustc --version
-      - uses: ./.github/actions/ghostty-vt
-        id: vt
+      - uses: ./.github/actions/gihon
         with:
-          artifact: ${{ inputs.vt_artifact }}
+          request: ${{ inputs.request }}
+          vt: ${{ inputs.vt }}
+          zig: ${{ inputs.request == '' }}
       # scripts/ci.py repeats this check on main unless this step was skipped.
       - name: Note a VT build cached only by this PR
-        if: steps.vt.outputs.pr_cached == 'true'
+        if: fromJSON(inputs.request || '{}').vt_pr_only == true
         run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
       - name: Record runner before dependency cache restores
@@ -243,35 +242,33 @@ jobs:
           SUMS
           unzip -q "$kotlin" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
-      - name: Find resumable SDK evidence from this PR
-        id: resume
-        if: >-
-          github.event_name == 'pull_request' && inputs.scope == 'clients' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !github.event.pull_request.head.repo.fork && !github.event.repository.fork &&
-          !inputs.release_artifact
+      # The key ends with the pin of the bundle. GitHub limits a cache to the branch or PR that wrote it.
+      # Only routine checks reuse products of earlier runs. That includes passed behavior checks with unchanged inputs.
+      # The release packages name the commit, so every new commit assembles and verifies them again.
+      - name: Look up finished SDK products of earlier routine checks
+        id: sdk-record
+        if: inputs.scope == 'clients' && !inputs.release_artifact && !github.event.repository.fork
+        uses: actions/cache/restore@v4
+        with:
+          path: &sdk-record-path target/native-sdk-ci/record
+          key: gihon-sdk-${{ github.event_name == 'pull_request' && 'pr' || 'main' }}-
+          restore-keys: |
+            gihon-sdk-${{ github.event_name == 'pull_request' && 'pr' || 'main' }}-
+            gihon-sdk-main-
+      # scripts/ci.py repeats this check on main unless this step was skipped.
+      - name: Note SDK products cached only by this PR
+        if: startsWith(steps.sdk-record.outputs.cache-matched-key, 'gihon-sdk-pr-')
+        run: echo 'This check could reuse SDK products that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Receive the pinned SDK products
+        if: steps.sdk-record.outputs.cache-matched-key != ''
+        # Unusable products cost only time. The gate then builds them.
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci_evidence.py
-      - name: Restore PR SDK compiler cache
-        if: >-
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !github.event.pull_request.head.repo.fork && !github.event.repository.fork &&
-          inputs.scope == 'clients' && !inputs.release_artifact &&
-          steps.resume.outputs.run_id != '' &&
-          steps.resume.outputs.artifact_id != '' && steps.resume.outputs.digest != ''
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RESUME_RUN_ID: ${{ steps.resume.outputs.run_id }}
-          RESUME_ARTIFACT_ID: ${{ steps.resume.outputs.artifact_id }}
-          RESUME_DIGEST: ${{ steps.resume.outputs.digest }}
-        run: >-
-          python3 scripts/sdk-pr-artifacts.py --run "$RESUME_RUN_ID"
-          --artifact "$RESUME_ARTIFACT_ID" --digest "$RESUME_DIGEST"
-          --destination target/native-sdk-ci/resume
+          RECORD: ${{ steps.sdk-record.outputs.cache-matched-key }}
+        run: |
+          record=target/native-sdk-ci/record
+          mapfile -t options < <(jq -r '.products[] | "--product", .' "$record/products.json")
+          python3 -B scripts/gihon_packages.py receive --completed --transfer "${RECORD##*-}" "${options[@]}" --input "$record/gihon.bundle"
       - name: Record runner before SDK gate
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py before-sdk-gate
@@ -291,62 +288,48 @@ jobs:
           TE_SDK_BASELINE_BOOTSTRAP: ${{ inputs.baseline_bootstrap && '1' || '0' }}
         run: python3 -B scripts/release.py native-baselines --output target/native-sdk-ci/trusted
       - name: Install all seven SDKs and replace only the native library
-        id: sdk-gate
+        id: check
         shell: bash
         env:
-          TE_SDK_STRESS: '1'
+          CI_REQUEST: ${{ inputs.request }}
+          CI_VT: ${{ inputs.vt }}
           TE_CI_LLD: ${{ inputs.scope == 'clients' && '1' || '0' }}
           TE_CI_KOTLIN_SINGLE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
           TE_CI_SWIFT_ONONE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
-          TE_SDK_PROFILE: ${{ inputs.sdk_profile && '1' || '0' }}
-          TE_SDK_CHECKPOINT_RESUME: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork && !github.event.repository.fork && inputs.scope == 'clients' && !inputs.release_artifact && format('{0}/target/native-sdk-ci/resume', github.workspace) || '' }}
-          TE_SDK_CHECKPOINT_SAVE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork && !github.event.repository.fork && inputs.scope == 'clients' && !inputs.release_artifact && format('{0}/target/native-sdk-ci/resume-export', github.workspace) || '' }}
         run: |
           mkdir -p target/native-sdk-ci
-          bash scripts/check-native-sdks.sh 2>&1 | tee target/native-sdk-ci/gate.log
+          python3 -B scripts/ci.py run clients clients 2>&1 | tee target/native-sdk-ci/gate.log
       - name: Record runner after SDK gate
-        if: always() && steps.sdk-gate.outcome != 'skipped'
+        if: always() && steps.check.outcome != 'skipped'
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py after-sdk-gate
-      # This successful upload step binds the immutable artifact to this attempt,
-      # even when another language made the SDK gate fail.
-      - name: Preserve resumable SDK evidence
+      # A failed gate also keeps its finished products, so a later run builds only the others.
+      - name: Export the finished SDK products
+        id: sdk-products
         if: >-
-          failure() && steps.sdk-gate.outcome == 'failure' &&
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !github.event.pull_request.head.repo.fork && !github.event.repository.fork &&
-          inputs.scope == 'clients' && !inputs.release_artifact &&
-          hashFiles('target/native-sdk-ci/resume-export/checkpoint.json') != '' &&
-          hashFiles('target/native-sdk-ci/resume-export/checkpoint.tar.gz') != ''
+          always() && steps.check.outcome != 'skipped' &&
+          inputs.scope == 'clients' && !inputs.release_artifact && !github.event.repository.fork &&
+          (github.ref == 'refs/heads/main' ||
+           github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        env:
+          SCOPE: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+        run: |
+          record=target/native-sdk-ci/record
+          rm -rf "$record"
+          mkdir "$record"
+          python3 -B scripts/gihon_packages.py export --completed --output "$record/gihon.bundle" > "$record/products.json"
+          pin=$(jq -r '.transfer // empty' "$record/products.json")
+          if [[ -n $pin ]]; then echo "key=gihon-sdk-$SCOPE-$pin" >> "$GITHUB_OUTPUT"; fi
+      - name: Save the finished SDK products for later routine checks
+        if: >-
+          always() && steps.sdk-products.outputs.key != '' &&
+          steps.sdk-products.outputs.key != steps.sdk-record.outputs.cache-matched-key
+        continue-on-error: true
+        uses: actions/cache/save@v4
         with:
-          name: sdk-pr-resume-${{ github.run_id }}-${{ github.run_attempt }}
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
-          path: |
-            target/native-sdk-ci/resume-export/checkpoint.json
-            target/native-sdk-ci/resume-export/checkpoint.tar.gz
-      - name: Extract tested library and record runtime requirements
-        shell: bash
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
-          name=$(python3 -B -c 'import sys; sys.path.insert(0, "scripts"); from native_package import sdk_archive_name; print(sdk_archive_name(sys.argv[1]))' "$version")
-          archive="$CARGO_TARGET_DIR/packages/$name"
-          mkdir -p target/native-sdk-ci/sdk
-          tar -xzf "$archive" --strip-components=1 -C target/native-sdk-ci/sdk
-          python3 scripts/report-native-runtime.py target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1 target/native-sdk-ci/runtime.json
-      - name: Decoder rejection properties and instrumented boundary
-        shell: bash
-        run: |
-          source scripts/native-build-env.sh
-          te_native_build_env "$PWD"
-          te_native_rustflags "$PWD"
-          te_native_timed 'decoder Rust properties' cargo test --manifest-path crates/c/Cargo.toml --lib --release --locked --offline --features directory "${TE_NATIVE_CARGO_FLAGS[@]}" sdk::properties
-          te_native_timed 'decoder C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --report "$PWD/target/native-sdk-ci/decoder-report.json"
-          te_native_timed 'decoder instrumented C properties' bash crates/c/decoder/run.sh --library "$PWD/target/native-sdk-ci/sdk/lib/libterminal_engine_interop.so.1" --seed 0x54454445434f4445 --rounds 32 --sanitize --report "$PWD/target/native-sdk-ci/decoder-sanitized-report.json"
+          path: *sdk-record-path
+          key: ${{ steps.sdk-products.outputs.key }}
       - name: Privacy-check and seal the seven exact tested SDK packages for release signing
         id: release-package
         if: >-
@@ -360,9 +343,11 @@ jobs:
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
           name=$(python3 -B -c 'import sys; sys.path.insert(0, "scripts"); from native_package import sdk_archive_name; print(sdk_archive_name(sys.argv[1]))' "$version")
-          archive="$CARGO_TARGET_DIR/packages/$name"
-          python3 -I scripts/native-sdk-baseline.py export-sdk "$archive" target/native-sdk-ci/sdk target/native-sdk-ci/release "$SOURCE_COMMIT" --baseline "$TE_SDK_SAVE_BASELINE"
-          cp target/native-sdk-ci/runtime.json target/native-sdk-ci/release/
+          archive="$TE_SDK_OUTPUT/packages/$name"
+          mkdir target/native-sdk-ci/sdk
+          tar -xzf "$archive" --strip-components=1 -C target/native-sdk-ci/sdk
+          python3 -I scripts/native-sdk-baseline.py export-sdk "$archive" target/native-sdk-ci/sdk target/native-sdk-ci/release "$SOURCE_COMMIT" --baseline "$TE_SDK_OUTPUT/baseline.tar.gz"
+          cp "$TE_SDK_OUTPUT/runtime.json" target/native-sdk-ci/release/
           python3 -B scripts/release.py seal-native target/native-sdk-ci/release
           echo "package_name=$(basename "$archive")" >> "$GITHUB_OUTPUT"
       - name: Upload public packages separately from the private upgrade baseline
@@ -375,6 +360,12 @@ jobs:
           retention-days: 30
           compression-level: 0
           path: target/native-sdk-ci/release/
+      # Signing and recovery read the immutable ID from this step name. See scripts/hosted_release.py.
+      - name: gihon-id-${{ steps.release-upload.outputs.artifact-id }}-ok
+        if: steps.release-package.outputs.package_name != ''
+        env:
+          ARTIFACT_ID: ${{ steps.release-upload.outputs.artifact-id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
       - name: Save verified tool downloads
         if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.tool-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -385,6 +376,8 @@ jobs:
         if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.seven-cache.outputs.cache-hit != 'true'
         run: &prune-compiled-cache |
           # A new checkout always rebuilds these. Keep dependencies and Zig's build cache.
+          # Gihon can reuse every compiled product, so the directory can be absent.
+          mkdir -p "$CARGO_TARGET_DIR/release/deps"
           cd "$CARGO_TARGET_DIR"
           find release/deps -name '*terminal_engine*' -delete
           rm -rf packages release/examples release/libterminal_engine* release/terminal-engine-* \
@@ -403,9 +396,17 @@ jobs:
           retention-days: 30
           compression-level: 0
           path: |
-            target/native-sdk-ci/baseline.tar.gz
-            target/native-sdk-ci/baseline.tar.gz.sha256
-            target/native-sdk-ci/runtime.json
+            target/native-sdk-ci/output/baseline.tar.gz
+            target/native-sdk-ci/output/baseline.tar.gz.sha256
+            target/native-sdk-ci/output/runtime.json
+      - uses: actions/upload-artifact@v4
+        if: inputs.request != ''
+        with:
+          name: ${{ steps.check.outputs.artifact }}
+          path: target/gihon-ci/result/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
       - name: Preserve validation logs and runtime reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -415,9 +416,10 @@ jobs:
           path: |
             target/native-sdk-ci/gate.log
             target/native-sdk-ci/runner.jsonl
-            target/native-sdk-ci/runtime.json
-            target/native-sdk-ci/decoder-report.json
-            target/native-sdk-ci/decoder-sanitized-report.json
+            target/native-sdk-ci/output/runtime.json
+            target/native-sdk-ci/output/result.json
+            target/native-sdk-ci/output/decoder-report.json
+            target/native-sdk-ci/output/decoder-sanitized-report.json
       - name: Report coverage limits
         if: always()
         run: |

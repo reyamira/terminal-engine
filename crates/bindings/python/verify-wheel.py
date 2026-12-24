@@ -111,6 +111,11 @@ def main():
         type=Path,
         help="Built terminal-engine-device CLI with device or directory support",
     )
+    parser.add_argument(
+        "--install-only",
+        action="store_true",
+        help="Check the archive, its installation and its import, without the API proofs",
+    )
     args = parser.parse_args()
     wheel = args.wheel.resolve(strict=True)
     fixture = args.remote_proof.resolve(strict=True) if args.remote_proof else None
@@ -228,6 +233,9 @@ def main():
             environment,
         )
         run([str(python), "-I", "-c", INSTALLED_CHECK], directory, environment)
+        if args.install_only:
+            print(f"Installed wheel passed without API proofs: {wheel.name}")
+            return
         schema = directory / "schema.json"
         schema.write_bytes(schema_data)
         parity = directory / "parity.py"

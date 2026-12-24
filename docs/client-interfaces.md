@@ -461,7 +461,13 @@ The engine package version and C ABI version are independent. See [native distri
 
 ### Check all seven SDKs
 
-Run `bash scripts/check-native-sdks.sh` on x86-64 Linux with glibc.
+Run the check on x86-64 Linux with glibc. Select a new output directory:
+
+```sh
+TE_SDK_OUTPUT=target/sdk-check bash scripts/check-native-sdks.sh
+```
+
+Prepare the pinned Gihon program first. See [Build and reuse SDK packages with Gihon](distribution.md#build-and-reuse-sdk-packages-with-gihon).
 Use the [offline native inputs](distribution.md#source-bundles-and-offline-consumers) and the [Python wheel tools](python.md#install-an-independent-package).
 Set `PYTHON` to that environment's interpreter if it is not under `target/python-tools`.
 Install a C compiler, `pkg-config`, GNU binutils and coreutils, Vim, Swift, Kotlin/JVM, a JDK, Node.js, npm, Go and the .NET 10 SDK.
@@ -471,14 +477,25 @@ Set `JNA_JAR` to the JNA runtime jar.
 The check installs clients outside the checkout and exercises local PTYs, private remote hosts and approved device applications.
 It runs the same installed clients against a replacement library. No language is optional.
 The gate also tests a simulated newer ABI minor with extra declarations and different Rust optimization settings.
-To preserve a known-good client set, choose a new path outside the checkout:
+To run one check, name its product. This also builds the packages that the check needs:
 
 ```sh
-TE_SDK_SAVE_BASELINE=/path/to/clients.tar.gz bash scripts/check-native-sdks.sh
+python3 scripts/gihon_packages.py check --product check_go
 ```
 
-Keep the archive and its `.sha256` file together in durable release storage outside expiring CI artifacts.
-The private archive preserves all seven clients, the SDK, C header checks, upgrade evidence and the exact tested packages.
+The names are `check_c`, `check_csharp`, `check_go`, `check_kotlin`, `check_python`, `check_swift` and `check_typescript`.
+These checks use packages without a commit. `verify_go` and the others prove that a release package adds only the commit.
+See [the native package graph](distribution.md#build-and-reuse-sdk-packages-with-gihon).
+
+After all checks pass, the output directory appears with these files:
+
+- `packages/`: the release packages with their checksums. Each is an exact checked package plus the source commit;
+- `baseline.tar.gz` and `baseline.tar.gz.sha256`: the private set of compiled clients;
+- `runtime.json` and the two decoder reports;
+- `result.json`: the manifest pin and the result of each product.
+
+Keep the baseline archive and its `.sha256` file together in durable release storage outside expiring CI artifacts.
+The private archive preserves all seven clients, the SDK, C header checks, upgrade evidence and the exact release packages.
 Never attach this baseline or its compiled test clients to a public release.
 For replay, keep the matching Swift runtime and JNA jar installed. Set `JNA_JAR` to its absolute path.
 New baselines record Swift shared-library names and embedded loader paths in `baseline.json` under `runtime_requirements.swift`.
@@ -490,7 +507,7 @@ Use only trusted baselines: the archive contains executable code. A checksum doe
 For each later candidate on the same target, run:
 
 ```sh
-TE_SDK_BASELINE=/path/to/clients.tar.gz bash scripts/check-native-sdks.sh
+TE_SDK_OUTPUT=target/sdk-check TE_SDK_BASELINE=/path/to/baseline.tar.gz bash scripts/check-native-sdks.sh
 ```
 
 This checks the current clients and replays the saved clients without regenerating or relinking them.
@@ -503,13 +520,13 @@ For stable release validation, select the preserved first and latest stable base
 TE_SDK_REQUIRE_BASELINES=1 \
 TE_SDK_BASELINE_FIRST=/trusted/first/baseline.tar.gz \
 TE_SDK_BASELINE_LATEST=/trusted/latest/baseline.tar.gz \
-TE_SDK_SAVE_BASELINE=/new/release/baseline.tar.gz \
+TE_SDK_OUTPUT=/new/release/native \
 bash scripts/check-native-sdks.sh
 ```
 
 Both baselines must identify earlier stable releases and clean source commits distinct from the candidate.
 The first baseline cannot change after the first stable distribution.
-If only one stable release exists, use its baseline for both roles.
+If only one stable release exists, use its baseline for both roles. The check then replays its clients once.
 Record each trusted archive digest with its release identity before selecting it.
 Use the release workflow's explicit bootstrap option only for the first stable distribution.
 `TE_SDK_BASELINE_BOOTSTRAP=1` implements that decision in the gate; it does not authorize repeating bootstrap.

@@ -1,112 +1,303 @@
-"""Declare the inputs of the seven native SDK packages for scripts/gihon_packages.py.
+"""Declare every product of the native SDK graph for scripts/gihon_packages.py. This module only holds data.
 
-This module only holds data. The normal producers and hosted CI do not read it.
+    compiled -> payload_c -> payload_* -> client_* -> check_* -> baseline
+                payload_* -> the seven release packages -> verify_* -> baseline
+
+`compiled` holds all Rust output. The payloads are complete packages whose build record names no commit.
+All clients and behavior checks use the payloads, so a new commit without source changes repeats none of them.
+A release package such as `go` is its payload with the commit added. `verify_go` proves that and uses its exact bytes.
+scripts/native_stages.py runs each producer in a private tree with only the sources that this file names.
+scripts/native_compile.py is the producer of `compiled`, so later stages can change without compiling the engine again.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
+import subprocess
+
+import cargo_inputs
+from products import CLIENTS, TARGET
+
+MANIFEST = "crates/c/Cargo.toml"
+LIBRARY = "libterminal_engine_interop.so.1"
+COMPILED = (LIBRARY, "schema.json", "record.tar", "next.so.1", "next-schema.json",
+            "remote_python", "terminal-engine-device", "decoder-properties")
+REPORTS = ("runtime.json", "decoder-report.json", "decoder-sanitized-report.json")
+BASELINE = ("baseline.tar.gz", "baseline.tar.gz.sha256")
+# Change this label when a pass gets a different meaning. Changed proof files need no new label.
+POLICY = "terminal-engine-native-v1"
 
 
 @dataclass(frozen=True)
-class Package:
-    """Every input of one SDK package producer."""
-
-    sources: tuple[str, ...]  # Exact files of this repository.
-    sdk: tuple[str, ...]  # Files and directories of the installed native SDK, under sdk/ for the producer.
+class Product:
+    stage: tuple[str, ...]  # Arguments of PROGRAM.
+    sources: tuple[str, ...]  # Files, or directories with only tracked files.
     # Gihon identifies each tool by its program bytes and by the output of this stable version command.
     tools: dict[str, tuple[str, ...]]
-    command: tuple[str, ...]  # The normal producer. A new output directory follows.
-    external: tuple[tuple[str, str], ...] = ()  # (Caller's variable with a path, name for the producer).
+    dependencies: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ()  # Without names, the product is one file.
+    environment: tuple[str, ...] = ()  # Caller settings that can change the product.
+    external: tuple[str, ...] = ()  # Names of content outside the checkout. See gihon_packages.external_settings.
+    commit_bound: bool = False
+    verify: str = ""  # The baseline label of a check. A check produces only its receipt.
+    priority: int = 0  # Start long dependency chains first.
+    program: str = "scripts/native_stages.py"
 
 
-_SDK_FILES = ("BUILD.json", "LICENSE-APACHE", "LICENSE-MIT", "notices", "lib/libterminal_engine_interop.so.1")
-_BASH = ("bash", "--version")
-# The gzip bytes also depend on Python's zlib.
-_PYTHON = ("python3", "-I", "-c", "import sys, zlib; print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION)")
-PACKAGES = {
-    "c": Package(
-        (*(f"crates/c/{name}" for name in (
-            "Cargo.toml", "abi-contract.c", "abi-policy.json", "c-proof.c", "exports.map", "package.sh",
-            "python-proof.py", "scenario.c", "scenario.h", "schema.json", "schema.py", "sdk-proof.c",
-            "terminal-engine-interop.h")),
-         "scripts/gihon-produce.sh", "scripts/native_package.py", "scripts/package_files.py",
-         "scripts/release_versions.py"),
-        (*_SDK_FILES, "include/terminal-engine-interop.h", "lib/pkgconfig/terminal-engine.pc", "schema.json"),
-        # The compiled proofs also depend on the assembler, the linker and the system C library.
-        {"as": ("as", "--version"), "bash": _BASH, "cc": ("cc", "-v"), "gzip": ("gzip", "--version"),
-         "ld": ("ld", "--version"), "libc": ("ldd", "--version"), "python": _PYTHON,
-         "readelf": ("readelf", "--version"), "tar": ("tar", "--version")},
-        ("bash", "crates/c/package.sh", "--directory", "--prefix", "sdk", "--out-dir")),
-    "csharp": Package(
-        ("crates/bindings/csharp/generate.py", "crates/bindings/csharp/package.sh",
-         *(f"crates/bindings/csharp/package/{name}" for name in (
-             "Errors.cs", "IEventListener.cs", "Native.cs", "SdkObject.cs", "TerminalEngine.csproj",
-             "WireReader.cs", "WireWriter.cs")),
-         "crates/c/Cargo.toml", "crates/c/schema.json", "crates/c/schema.py",
-         "scripts/gihon-produce.sh", "scripts/native_package.py", "scripts/package_files.py"),
-        (*_SDK_FILES, "lib/pkgconfig/terminal-engine.pc"),
-        {"bash": _BASH, "dotnet": ("dotnet", "--version"), "python": _PYTHON},
-        ("bash", "crates/bindings/csharp/package.sh", "sdk")),
-    "go": Package(
-        ("crates/bindings/LICENSE-APACHE", "crates/bindings/LICENSE-MIT",
-         *(f"crates/bindings/go/{name}" for name in (
-             "bridge.c", "bridge.h", "generate.py", "native.go", "native_test.go", "package.py", "wire.go")),
-         "scripts/gihon-produce.sh"),
-        (*_SDK_FILES, "include", "schema.json"),
+_BASH = {"bash": ("bash", "--version")}
+# Archive bytes also depend on Python's zlib.
+_PYTHON = {"python": ("python3", "-I", "-c",
+                      "import sys, zlib; print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION)")}
+_WHEEL = {"python": ("python3", "-I", "-c",
+                     "import sys, zlib; from importlib.metadata import version; "
+                     "print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION, *(f'{name}=={version(name)}' for name in "
+                     "('build', 'packaging', 'pyproject_hooks', 'setuptools', 'wheel')))")}
+_ELF = {"readelf": ("readelf", "--version")}
+# Linked output also depends on the assembler, the linker and the system C library.
+_LINK = {"as": ("as", "--version"), "ld": ("ld", "--version"), "libc": ("ldd", "--version")}
+_CC = {"cc": ("cc", "-v"), **_LINK}
+_NODE = {"node": ("node", "-p", "JSON.stringify(process.versions)"), "npm": ("npm", "--version")}
+_JAVA = {"java": ("java", "-version")}
+_KOTLIN = {"kotlinc": ("kotlinc", "-version"), **_JAVA}
+_SWIFT = {"swift": ("swift", "--version")}
+_BASE = {**_BASH, **_PYTHON}
+
+_COMPILER = ("scripts/native_compile.py", "scripts/native_package.py", "scripts/package_files.py")
+_STAGES = ("scripts/native_stages.py", *_COMPILER, "scripts/release_versions.py", MANIFEST, "crates/c/abi-policy.json")
+_DISTRIBUTIONS = ("scripts/native_archive.py", "scripts/native_distributions.py", "scripts/products.py")
+_BASELINE = (*_STAGES, *_DISTRIBUTIONS, "scripts/native-sdk-baseline.py",
+             "scripts/artifact_privacy.py", "scripts/artifact_sensitive.py")
+_HEADER = "crates/c/terminal-engine-interop.h"
+_SCHEMA = ("crates/c/schema.json", "crates/c/schema.py")
+_CONFORMANCE = "crates/bindings/conformance/local-pty.tsv"
+_COMPILER_PATHS = ("scripts/native-build-env.sh", "crates/native/libghostty-vt-sys/native/compiler-paths.sh")
+
+
+def _in(directory, *names):
+    return tuple(f"{directory}/{name}" for name in names)
+
+
+def _compiled(root, imported_vt):
+    """Return the producer of all Rust output: the library, its compatibility build and the fixtures.
+
+    IMPORTED_VT: CI supplies an attested Ghostty VT build. TE_CI_VT_MANIFEST_SHA256 identifies it, so Zig is not used.
+    """
+    manifests = cargo_inputs.manifests(root, MANIFEST)
+    # The notices include the license files beside each local manifest.
+    licenses = [name for name in subprocess.check_output(["git", "ls-files", "-z"], cwd=root, text=True).split("\0")
+                if name and Path(name).name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))
+                and (Path(name).parent / "Cargo.toml").as_posix() in manifests]
+    return Product(
+        (),
+        (*_COMPILER, *manifests, *cargo_inputs.settings_files(root, manifests), *licenses,
+         "crates/c/Cargo.lock", "LICENSE-APACHE", "LICENSE-MIT", *_COMPILER_PATHS, *_SCHEMA,
+         *_in("crates/c", "build-library.sh", "build.rs", "dispatch.py", "exports.map", "ffi.rs",
+              "schema-compat.rs", "wait.rs", "sdk", "contract/next-sdk.py", "contract/next-sdk.rs"),
+         *_in("crates/bindings", "src", "examples/remote_python.rs", "licenses",
+              "python/generate.py", "python/native.py"),
+         "crates/remote/src",
+         *_in("crates/native/libghostty-vt-sys", "build.rs", "src", "native", "licenses"),
+         *_in("crates/native/libghostty-vt", "build.rs", "src"),
+         "build.rs", "README.md", "resources/ghostty", "resources/terminal-engine", "src/lib.rs", "src/error.rs",
+         *(path for name in ("automation", "document", "intelligence", "interaction", "model", "observability",
+                             "observation", "persistence", "runtime", "terminal", "transport")
+           for path in (f"src/{name}.rs", f"src/{name}"))),
+        {**_BASE, **_CC, **_ELF, "ar": ("ar", "--version"), "cargo": ("cargo", "--version"),
+         "rustc": ("rustc", "-vV"), "strip": ("strip", "--version"), "tar": ("tar", "--version"), "tic": ("tic", "-V"),
+         **({} if imported_vt else {"zig": ("zig", "version")})},
+        outputs=COMPILED,
+        environment=("CARGO_PROFILE_RELEASE_OPT_LEVEL", "CC", "CXX", "LIBGHOSTTY_VT_SYS_CPU",
+                     "LIBGHOSTTY_VT_SYS_OPTIMIZE", "TE_CI_LLD", "TE_CI_VT_MANIFEST_SHA256", "TE_NATIVE_BUILD_EPOCH"),
+        external=("cargo_configuration", *(() if imported_vt else ("zig_packages",))), priority=100,
+        program=_COMPILER[0])
+
+
+_KOTLIN_PACKAGE = (*_in("crates/bindings", "generate-bindings.sh", "package-native.sh", "kotlin/CONSUMING.txt",
+                        "kotlin/generate.py", "kotlin/runtime.kt"), *_SCHEMA)
+_NODE_PACKAGE = _in("crates/bindings/typescript", "build-native.mjs", "cli.cjs", "generate.mjs", "native-linkage.mjs",
+                    "native-target.mjs", "native/bridge.cc", "native/exports.map", "package.json", "package.mjs",
+                    "package.sh", "src/index.ts", "src/lifecycle.ts", "src/platform.ts", "src/runtime.ts",
+                    "targets.json", "tsconfig.json")
+
+# These packages name no commit. Their archive times are fixed too.
+_PAYLOADS = {
+    "c": Product(
+        ("package", "c"),
+        (*_STAGES, _HEADER, *_SCHEMA,
+         *_in("crates/c", "abi-contract.c", "c-proof.c", "package.sh", "python-proof.py", "scenario.c",
+              "scenario.h", "sdk-proof.c")),
+        {**_BASE, **_CC, **_ELF, "gzip": ("gzip", "--version"), "tar": ("tar", "--version")},
+        ("compiled",), environment=("CC",), priority=100),
+    "csharp": Product(
+        ("package", "csharp"),
+        (*_STAGES, *_SCHEMA, *_in("crates/bindings/csharp", "generate.py", "package.sh", *_in(
+            "package", "Errors.cs", "IEventListener.cs", "Native.cs", "SdkObject.cs", "TerminalEngine.csproj",
+            "WireReader.cs", "WireWriter.cs"))),
+        {**_BASE, "dotnet": ("dotnet", "--version")}, ("payload_c",), priority=20),
+    "go": Product(
+        ("package", "go"),
+        (*_STAGES, "crates/bindings/LICENSE-APACHE", "crates/bindings/LICENSE-MIT",
+         *_in("crates/bindings/go", "bridge.c", "bridge.h", "generate.py", "native.go", "native_test.go",
+              "package.py", "wire.go")),
         # Without files, gofmt formats its empty input. It has no version command.
-        {"bash": _BASH, "gofmt": ("gofmt",), "python": _PYTHON},
-        ("python3", "-I", "crates/bindings/go/package.py", "sdk")),
-    "kotlin": Package(
-        ("crates/bindings/generate-bindings.sh", "crates/bindings/package-native.sh",
-         *(f"crates/bindings/kotlin/{name}" for name in ("CONSUMING.txt", "generate.py", "runtime.kt")),
-         "crates/c/Cargo.toml", "crates/c/schema.json", "crates/c/schema.py", "crates/c/terminal-engine-interop.h",
-         "scripts/gihon-produce.sh", "scripts/native-client-cache.sh",
-         "scripts/native_package.py", "scripts/package_files.py"),
-        (*_SDK_FILES, "lib/pkgconfig/terminal-engine.pc"),
-        {"bash": _BASH, "java": ("java", "-version"), "kotlinc": ("kotlinc", "-version"), "python": _PYTHON},
-        ("env", "JNA_JAR=external/jna.jar", "bash", "crates/bindings/package-native.sh", "kotlin", "--directory",
-         "--library", "sdk/lib/libterminal_engine_interop.so.1", "--out-dir"),
-        (("JNA_JAR", "external/jna.jar"),)),
-    "python": Package(
-        ("crates/bindings/conformance/local-pty.tsv", "crates/bindings/generate-bindings.sh",
-         "crates/bindings/package-python.sh",
-         *(f"crates/bindings/python/{name}.py" for name in (
-             "applications", "bulk-buffer-proof", "conformance", "contracts", "generate", "native", "parity",
-             "prepare-package", "proof", "reference", "runtime", "verify-wheel")),
-         "crates/c/Cargo.toml", "crates/c/abi-policy.json", "crates/c/schema.json", "crates/c/schema.py",
-         "scripts/gihon-produce.sh", "scripts/native_package.py", "scripts/package_files.py",
-         "scripts/release_versions.py"),
-        # The producer checks SHA256SUMS, which covers the complete SDK.
-        ("BUILD.json", "LICENSE-APACHE", "LICENSE-MIT", "SHA256SUMS", "bin", "examples", "include", "lib",
-         "notices", "schema.json"),
-        {"bash": _BASH,
-         "python": ("python3", "-I", "-c",
-                    "import sys, zlib; from importlib.metadata import version; "
-                    "print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION, *(f'{name}=={version(name)}' for name in "
-                    "('build', 'packaging', 'pyproject_hooks', 'setuptools', 'wheel')))")},
-        ("bash", "crates/bindings/package-python.sh", "--directory",
-         "--library", "sdk/lib/libterminal_engine_interop.so.1", "--wheel-dir")),
-    "swift": Package(
-        ("crates/bindings/generate-bindings.sh", "crates/bindings/package-native.sh",
-         "crates/bindings/swift/generate.py", "crates/bindings/swift/runtime.swift",
-         "crates/c/Cargo.toml", "crates/c/schema.json", "crates/c/schema.py", "crates/c/terminal-engine-interop.h",
-         "scripts/gihon-produce.sh", "scripts/native_package.py", "scripts/package_files.py"),
-        (*_SDK_FILES, "lib/pkgconfig/terminal-engine.pc"),
-        {"bash": _BASH, "python": _PYTHON, "readelf": ("readelf", "--version"), "swift": ("swift", "--version")},
-        ("bash", "crates/bindings/package-native.sh", "swift", "--directory",
-         "--library", "sdk/lib/libterminal_engine_interop.so.1", "--out-dir")),
-    "typescript": Package(
-        (*(f"crates/bindings/typescript/{name}" for name in (
-             "build-native.mjs", "cli.cjs", "generate.mjs", "native-linkage.mjs", "native-target.mjs",
-             "native/bridge.cc", "native/exports.map", "package.json", "package.mjs", "package.sh",
-             "src/index.ts", "src/lifecycle.ts", "src/platform.ts", "src/runtime.ts", "targets.json", "tsconfig.json")),
-         "crates/c/Cargo.toml", "crates/native/libghostty-vt-sys/native/compiler-paths.sh",
-         "scripts/gihon-produce.sh", "scripts/native-build-env.sh",
-         "scripts/native-client-cache.sh", "scripts/native_package.py", "scripts/package_files.py"),
-        (*_SDK_FILES, "include", "lib/pkgconfig/terminal-engine.pc", "schema.json"),
-        # The compiled bridge also depends on the assembler, the linker and the system C library.
-        {"as": ("as", "--version"), "bash": _BASH, "cxx": ("c++", "-v"), "ld": ("ld", "--version"),
-         "libc": ("ldd", "--version"), "node": ("node", "-p", "JSON.stringify(process.versions)"),
-         "npm": ("npm", "--version"), "python": _PYTHON, "readelf": ("readelf", "--version")},
-        ("env", "TE_NODE_DEPENDENCIES=external/npm", "bash", "crates/bindings/typescript/package.sh", "--bundle", "sdk"),
-        (("TE_NODE_DEPENDENCIES", "external/npm"),)),
+        {**_BASE, "gofmt": ("gofmt",)}, ("payload_c",), priority=10),
+    "kotlin": Product(
+        ("package", "kotlin"), (*_STAGES, *_KOTLIN_PACKAGE), _BASE,
+        ("payload_c", "kotlin_classes"), priority=30),
+    "python": Product(
+        ("package", "python"),
+        (*_STAGES, *_SCHEMA, *_in("crates/bindings", "generate-bindings.sh", "package-python.sh"),
+         *_in("crates/bindings/python", "generate.py", "native.py", "prepare-package.py", "reference.py",
+              "runtime.py")),
+        {**_BASH, **_WHEEL}, ("payload_c",), priority=20),
+    "swift": Product(
+        ("package", "swift"),
+        (*_STAGES, _HEADER, *_SCHEMA, *_in("crates/bindings", "generate-bindings.sh", "package-native.sh",
+                                          "swift/generate.py", "swift/runtime.swift")),
+        {**_BASE, **_ELF, **_SWIFT}, ("payload_c",), priority=30),
+    "typescript": Product(
+        ("package", "typescript"), (*_STAGES, *_NODE_PACKAGE), {**_BASE, **_ELF, **_NODE},
+        ("payload_c", "typescript_compiled"), priority=20),
 }
+# Compiler output that the payloads contain.
+_COMPILERS = {
+    "kotlin_classes": Product(
+        ("kotlin-classes",), (*_STAGES, *_KOTLIN_PACKAGE), {**_BASE, **_KOTLIN}, ("compiled",),
+        environment=("TE_CI_KOTLIN_SINGLE",), external=("jna",), priority=40),
+    "node_dependencies": Product(
+        ("node-dependencies",), (*_STAGES, "crates/bindings/typescript/package.json"), {**_PYTHON, **_NODE},
+        priority=50),
+    "typescript_compiled": Product(
+        ("typescript-compiled",), (*_STAGES, _HEADER, *_NODE_PACKAGE, *_COMPILER_PATHS),
+        {**_BASE, **_NODE, **_LINK, "cxx": ("c++", "-v")}, ("compiled", "node_dependencies"),
+        outputs=("dist.tar", "bridge.node"), environment=("CXX", "NODE_INCLUDE_DIR"), priority=30),
+}
+
+
+def _client(language, sources, tools, dependencies=(), environment=(), external=(), priority=0):
+    package = () if language == "c" else (f"payload_{language}",)
+    return Product(("client", language), (*_BASELINE, *sources), {**_BASE, **_ELF, **tools},
+                   ("payload_c", *package, *dependencies), environment=environment, external=external, priority=priority)
+
+
+_BINDINGS = "crates/bindings"
+_CLIENTS = {
+    "c": _client("c", (_HEADER, *_in("crates/c", "c-proof.c", "client.sh", "contract", "replay.sh", "scenario.c",
+                                     "scenario.h", "sdk-proof.c")), _CC, environment=("CC",)),
+    "csharp": _client("csharp", (_CONFORMANCE, *_in(f"{_BINDINGS}/csharp", "client.sh", "proof", "replay.sh")),
+                      {"dotnet": ("dotnet", "--version")}, priority=20),
+    "go": _client("go", _in(f"{_BINDINGS}/go", "client.sh", "proof.go", "replay.sh"),
+                  {"go": ("go", "version"), **_CC}, environment=("GO_LICENSE_FILE",), priority=10),
+    "kotlin": _client("kotlin", (_CONFORMANCE, *_in(f"{_BINDINGS}/kotlin", "client.sh", "device-proof.kt", "parity.py",
+                                                    "proof.kt", "remote-proof.kt", "replay.sh")),
+                      _KOTLIN, environment=("TE_CI_KOTLIN_SINGLE",), external=("jna",), priority=30),
+    "python": _client("python", (_CONFORMANCE, *_in(f"{_BINDINGS}/python", "client.sh", "conformance.py",
+                                                    "contracts.py", "device-proof.py", "generate.py", "native.py",
+                                                    "parity.py", "proof.py", "remote-proof.py", "replay.sh")), {}),
+    "swift": _client("swift", (_CONFORMANCE, *_in(f"{_BINDINGS}/swift", "client.sh", "device-proof.swift", "parity.py",
+                                                  "proof.swift", "remote-proof.swift", "replay.sh")),
+                     {**_SWIFT, **_CC, "ld_bfd": ("ld.bfd", "--version"), "objcopy": ("objcopy", "--version")},
+                     environment=("TE_CI_SWIFT_ONONE",), priority=30),
+    "typescript": _client("typescript", (_CONFORMANCE, *_in(
+        f"{_BINDINGS}/typescript", "check-package.mjs", "client.sh", "native-linkage.mjs", "native-target.mjs",
+        "package.json", "package.mjs", "proof.ts", "replay.sh", "targets.json", "tests")),
+        {**_NODE, "vim": ("vim", "--version")}, ("node_dependencies",), priority=20),
+}
+_RUNTIMES = {"c": {}, "csharp": {"dotnet": ("dotnet", "--version")}, "go": {}, "kotlin": _JAVA,
+             "python": {**_WHEEL, "vim": ("vim", "--version")}, "swift": _SWIFT, "typescript": _NODE}
+_REPLAY = (*_STAGES, *_SCHEMA, *_in("scripts", "native-device-fixture.py", "replay-native-client.sh"),
+           "crates/bindings/swift/replay.sh")
+
+
+def _runs(stage, language, sources, dependencies, label, priority=0):
+    """Return a check that runs one compiled client."""
+    return Product((*stage, language), (*_REPLAY, *sources),
+                   {**_BASE, **_ELF, "libc": ("ldd", "--version"), **_RUNTIMES[language]},
+                   tuple(dict.fromkeys(("payload_c", "compiled", *dependencies))),
+                   external=("jna",) if language == "kotlin" else (),
+                   environment=("TE_SDK_SWIFT_RUNTIME_PATH",) if language == "swift" else (),
+                   verify=label, priority=priority)
+
+
+def _release(language):
+    """Return the package that names the commit, and the check that compares it with its payload and uses it."""
+    package = Product(("assemble", language), (*_STAGES, *_DISTRIBUTIONS, "scripts/native_provenance.py"), _PYTHON,
+                      (f"payload_{language}",), commit_bound=True, priority=80)
+    sources = {
+        # The C validator compares the archive with the licenses of this checkout.
+        "c": ("LICENSE-APACHE", "LICENSE-MIT", "resources/ghostty/licenses"),
+        "csharp": (f"{_BINDINGS}/csharp/proof/Proof.csproj",),
+        "python": (f"{_BINDINGS}/python/verify-wheel.py",)}
+    check = _runs(("verify",), language, (*_DISTRIBUTIONS, *sources.get(language, ())),
+                  (language, f"payload_{language}", f"client_{language}"), "release-package", 70)
+    return package, replace(check, commit_bound=True)
+
+
+def declarations(root, baselines, required, bootstrap, imported_vt):
+    """Return every product by name.
+
+    BASELINES maps each supplied role to the SHA-256 of its archive and to the languages that it preserves.
+    Roles with the same archive share their replays, because these would run the same bytes twice.
+    """
+    products = {"compiled": _compiled(root, imported_vt), **_COMPILERS,
+                **{f"payload_{language}": payload for language, payload in _PAYLOADS.items()},
+                **{f"client_{language}": client for language, client in _CLIENTS.items()}}
+    checks = {}
+    for language in CLIENTS:
+        products[language], checks[f"verify_{language}"] = _release(language)
+        extra = ("payload_python",) if language == "python" else ()
+        sources = (_CONFORMANCE, *_DISTRIBUTIONS, *_in(f"{_BINDINGS}/python", "applications.py", "bulk-buffer-proof.py",
+                                      "conformance.py", "contracts.py", "device-proof.py", "parity.py", "proof.py",
+                                      "remote-proof.py", "verify-wheel.py")) if language == "python" else ()
+        checks[f"check_{language}"] = _runs(("check",), language, sources,
+                                            (f"client_{language}", *extra), "replacement-sdk", 10)
+    abi = Product(("abi",), (*_BASELINE, *_SCHEMA, *_in("crates/c", "exports.map", "run-proof.sh")),
+                  {**_BASE, **_CC, **_ELF, "nm": ("nm", "--version"), "pkg_config": ("pkg-config", "--version")},
+                  ("payload_c",), environment=("CC",), verify="current-sdk")
+    checks["abi"] = abi
+    checks["privacy"] = Product(("privacy",), _BASELINE, {**_PYTHON, **_ELF}, ("payload_c",), verify="artifact-privacy")
+    stress = Product(("stress",), (*_STAGES, *_in("crates/c", "stress.c", "stress.sh")), {**_BASE, **_CC},
+                     ("payload_c",), environment=("CC",), verify="lifecycles", priority=-10)
+    checks["stress"] = stress
+    checks["stress_sanitized"] = replace(stress, stage=("stress", "--sanitize"))
+    checks["decoder"] = Product(("decoder",), _STAGES, _PYTHON, ("compiled",), verify="decoder-properties")
+    replayed = set()
+    for role, (digest, languages) in baselines.items():
+        if digest in replayed:
+            continue
+        replayed.add(digest)
+        checks[f"abi_{role}"] = replace(abi, stage=("abi", role), verify=digest)
+        for language in languages:
+            checks[f"replay_{role}_{language}"] = _runs(("replay", role), language, _BASELINE, (), digest)
+    products |= checks
+    products["reports"] = Product(
+        ("reports",), (*_STAGES, _HEADER, "crates/c/decoder", "scripts/report-native-runtime.py"),
+        {**_BASE, **_CC, **_ELF}, ("payload_c",), outputs=REPORTS, environment=("CC",))
+    policy = [flag for flag, chosen in (("--required", required), ("--bootstrap", bootstrap)) if chosen]
+    products["upgrades"] = Product(
+        ("upgrades", *(f"--{role}={digest}" for role, (digest, _) in baselines.items()), *policy),
+        _BASELINE, {**_PYTHON, **_ELF, "libc": ("ldd", "--version")}, ("c",), priority=90)
+    # The saved baseline exists only if every check passed.
+    products["baseline"] = Product(
+        ("baseline",), _BASELINE, {**_PYTHON, **_ELF, **_NODE, "libc": ("ldd", "--version")},
+        (*CLIENTS, *(f"client_{language}" for language in CLIENTS), "upgrades", "reports", *checks),
+        outputs=BASELINE)
+    return products
+
+
+def fields(root, product, settings, dirty):
+    """Return the Gihon fields of one product. SETTINGS maps external input names to their digests."""
+    files = sorted(cargo_inputs.tracked(root, dict.fromkeys(product.sources)))
+    declared = {
+        # `generated` means exact files. Reviewed changes to them need no commit first.
+        "generated": files, "isolated": True, "tools": product.tools, "target": TARGET,
+        "environment": product.environment, "dependencies": product.dependencies, "outputs": product.outputs,
+        "settings": {name: settings[name] for name in product.external}, "priority": product.priority,
+        "command": ["python3", "-B", product.program, *product.stage]}
+    if product.program == _COMPILER[0]:
+        declared["empty_files"] = cargo_inputs.empty_files(root, files)
+    if product.commit_bound:
+        declared["commit_bound"] = True
+        declared["settings"]["source_dirty"] = "true" if dirty else "false"
+    if product.verify:
+        declared["verify"] = {"policy": POLICY, "baseline": product.verify}
+    return declared

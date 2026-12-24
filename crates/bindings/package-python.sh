@@ -13,6 +13,8 @@ venv with ensurepip, and packaging. Use PYTHON to select a build environment.
 remote wheel. Pass its release executable, built with the remote feature.
 --device-proof runs installed device contracts against real local CLI processes.
 Pass terminal-engine-device built with device or directory to match the wheel.
+--skip-verification only builds the wheel. Use it when another step installs and checks
+the same wheel with python/verify-wheel.py.
 No tool is downloaded. Builds use --no-isolation; verification uses --no-index.
 The package directory supports `python -m pip install --no-build-isolation PATH`.
 Wheels embed the library, not a checkout-relative symlink.
@@ -44,6 +46,7 @@ generator_options=()
 verification_options=()
 package_options=()
 wheel_dir=''
+verify=1
 while (($#)); do
     if [[ "$1" == --remote-proof || "$1" == --device-proof ]]; then
         (($# >= 2)) || { echo "Missing $1 executable." >&2; exit 2; }
@@ -56,6 +59,9 @@ while (($#)); do
         if [[ "$1" == --library ]]; then package_options+=(--from "$2"); else package_options+=(--profile "$2"); fi
         generator_options+=("$1" "$2")
         shift 2
+    elif [[ "$1" == --skip-verification ]]; then
+        verify=0
+        shift
     elif [[ "$1" == --wheel-dir ]]; then
         wheel_dir="${2:?missing wheel directory}"
         shift 2
@@ -79,6 +85,8 @@ if len(found) != 1:
     raise SystemExit("Expected one wheel for this version and feature set; use a clean output directory")
 print(found[0])
 ' "$package" "$wheels")"
-"$python" "$binding_root/python/verify-wheel.py" "$wheel" ${verification_options[@]+"${verification_options[@]}"} >&2
+if ((verify)); then
+    "$python" "$binding_root/python/verify-wheel.py" "$wheel" ${verification_options[@]+"${verification_options[@]}"} >&2
+fi
 "$python" "$binding_root/../../scripts/native_package.py" checksum "$wheel"
 printf '%s\n' "$wheels"

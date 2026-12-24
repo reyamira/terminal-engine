@@ -3,6 +3,8 @@
 
 `retain` copies one supplied package for a client check and validates the copy against
 the installed SDK. It prints the path of the copy. A wheel also gets its checksum file.
+
+require_checked_payload proves that a release package is a checked package with only its source commit added.
 """
 
 import argparse
@@ -345,6 +347,50 @@ def _validate_c_archive(path, record):
     if payload["SHA256SUMS"].decode() != sums:
         raise ValueError("C archive files do not match SHA256SUMS")
     return path
+
+
+def package_format(language):
+    """Return the functions that name a package, read its build record and check it."""
+    if language == "c":
+        return c_archive_name, c_archive_record, validate_c_archive
+    if language == "python":
+        return wheel_name, wheel_record, validate_wheel
+    build = DISTRIBUTIONS[language].metadata + "BUILD.json"
+    return (lambda record: package_name(language, record["version"]),
+            lambda path: json.loads(package_entries(path, language)[build]),
+            lambda path, record: validate_package(path, language, record))
+
+
+def provenance_files(language, names):
+    """Name the members that a source commit changes: the build record and, if there is one, the file that covers it."""
+    if language == "python":
+        sums, = (name for name in names if name.endswith(".dist-info/RECORD"))
+        return "terminal_engine_bindings/_build.json", sums
+    if language == "c":
+        root = names[0].partition("/")[0]
+        return f"{root}/BUILD.json", f"{root}/SHA256SUMS"
+    return (DISTRIBUTIONS[language].metadata + "BUILD.json",)
+
+
+def require_checked_payload(language, package, checked, commit, dirty):
+    """Require that PACKAGE is the CHECKED package, except for the commit in its build record.
+
+    The caller must also check the file that covers this record. For C, validate_c_archive does that here.
+    A wheel needs verify-wheel.py.
+    """
+    from native_archive import frame, load, names, read
+    before, after = load(checked), load(package)
+    changed = provenance_files(language, names(after))
+    if frame(before, changed) != frame(after, changed):
+        raise ValueError(f"The {language} package differs from the checked package outside {', '.join(changed)}")
+    old, new = (json.loads(read(data, changed[0])) for data in (before, after))
+    source = old["source"]
+    if source["commit"] is not None or source["dirty"] is not None:
+        raise ValueError(f"The checked {language} package already names a commit")
+    if new != {**old, "source": {**source, "commit": commit, "dirty": dirty}}:
+        raise ValueError(f"The {language} build record changes more than the source commit")
+    _name, read_record, validate = package_format(language)
+    validate(package, read_record(package))
 
 
 def retain_package(language, package, sdk, directory):

@@ -8,7 +8,6 @@ import io
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import sys
 import tarfile
@@ -18,12 +17,16 @@ from unittest.mock import Mock, patch
 import zipfile
 
 sys.dont_write_bytecode = True
+import gihon
+import gihon_history
 import hosted_release as hosted
 import local_handoff as handoff
 import local_release
 from native_distributions import find_package
 import products
+import registry_packages
 import release
+import release_checks
 import verify_local_release as verifier
 
 COMMIT = "c" * 40
@@ -163,7 +166,7 @@ class HostedEvidence(unittest.TestCase):
 
 
 class HostedRecovery(unittest.TestCase):
-    """A partial rerun copies kept jobs into the new attempt; artifacts keep the attempt that uploaded them."""
+    """A partial rerun copies kept jobs and their steps into the new attempt. A step names each uploaded artifact."""
 
     def setUp(self):
         quiet(self)
@@ -184,8 +187,7 @@ class HostedRecovery(unittest.TestCase):
         return self.record
 
     def execute(self, name, attempt, conclusion="success"):
-        self.jobs.append(job(name, len(self.jobs) + 1, run_attempt=attempt, conclusion=conclusion,
-                             started_at=f"start {attempt}", completed_at=f"end {attempt}"))
+        self.jobs.append(job(name, len(self.jobs) + 1, run_attempt=attempt, conclusion=conclusion, steps=[]))
 
     def rerun(self, *names):
         """Repeat these jobs in a new attempt and copy the others, as GitHub does."""
@@ -201,7 +203,15 @@ class HostedRecovery(unittest.TestCase):
                     "digest": "sha256:" + hashlib.sha256(content).hexdigest(), "size_in_bytes": len(content) or 1,
                     "workflow_run": {"id": 7, "head_sha": COMMIT}} | changes
         self.artifacts.append(artifact)
+        for item in self.jobs:
+            if (item["name"], item["run_attempt"]) == (producer[0], attempt):
+                item["steps"] = [*item["steps"], {"name": f"gihon-id-{artifact['id']}-ok", "conclusion": "success"}]
         return artifact
+
+    def forget_uploads(self):
+        self.artifacts = []
+        for item in self.jobs:
+            item["steps"] = []
 
     def select(self, producer):
         return hosted.job_artifact(self.record, self.jobs, self.artifacts, producer)["name"]
@@ -238,16 +248,28 @@ class HostedRecovery(unittest.TestCase):
     def test_rejects_untrusted_artifact_records(self):
         for changes in (dict(expired=True), dict(digest=None), dict(size_in_bytes=0),
                         dict(size_in_bytes=hosted.PACKAGE[2] + 1), dict(workflow_run={"id": 8, "head_sha": COMMIT}),
-                        dict(workflow_run={"id": 7, "head_sha": "d" * 40}), dict(name="another")):
-            self.artifacts = []
+                        dict(workflow_run={"id": 7, "head_sha": "d" * 40}), dict(name="another"),
+                        dict(name=hosted.PACKAGE[1] + "2"), dict(name=hosted.PACKAGE[1])):
+            self.forget_uploads()
             self.upload(hosted.PACKAGE, 1, **changes)
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.select(hosted.PACKAGE)
-        self.artifacts = []
+        self.forget_uploads()
         self.upload(hosted.PACKAGE, 1)
         self.upload(hosted.PACKAGE, 1)
         with self.assertRaises(ValueError):
             self.select(hosted.PACKAGE)
+
+    def test_only_the_recorded_upload_id_selects_an_artifact(self):
+        package = next(item for item in self.jobs if item["name"] == hosted.PACKAGE[0])
+        recorded, = package["steps"]
+        for steps in ([], [recorded, recorded], [recorded | {"conclusion": "failure"}],
+                      [recorded | {"name": "gihon-id-999-ok"}], [recorded | {"name": "gihon-id--ok"}]):
+            with self.subTest(steps=steps), patch.dict(package, steps=steps), self.assertRaises(ValueError):
+                self.select(hosted.PACKAGE)
+        # A later artifact with a matching name does not replace the recorded one.
+        self.artifacts.append(self.artifacts[0] | {"id": 999})
+        self.assertEqual(self.select(hosted.PACKAGE), hosted.PACKAGE[1] + "1")
 
     def test_release_signing_requires_optional_intel_only_when_selected(self):
         intel, = hosted.OPTIONAL_PLATFORM_JOBS[0]
@@ -460,76 +482,81 @@ class Handoff(unittest.TestCase):
         download.assert_not_called()
 
 
-class Transactions(unittest.TestCase):
+class LocalRelease(unittest.TestCase):
     def setUp(self):
-        self.directory = temporary(self)
-        self.receipt = {"schema": 1, "kind": "local-release", "commit": COMMIT, "version": "1.0.0",
-                        "baseline": "0.9.0", "native_inputs": {}, "completed": ["check"], "artifacts": {}}
-        # Keep the transaction logic real; package content validation has its own inputs.
+        self.root = temporary(self)
+        self.output = self.root / "release"
+        self.receipt = {"schema": 2, "kind": "local-release", "commit": COMMIT, "version": "1.0.0",
+                        "baseline": "0.9.0", "native_inputs": {}, "check": {}}
+        # Package content validation has its own inputs.
         patched(self, local_release, "stage_artifacts", lambda root, stage, _receipt:
                 {name: local_release.inventory(root / name) for name in local_release.DIRECTORIES[stage]})
-        patched(self, local_release, "source")
-        patched(self, local_release, "native_inputs", return_value={})
+        self.private = patched(self, release, "private_artifacts")
 
-    def produce(self, stage):
-        partial = self.directory / ".partial" / stage
-        for name in local_release.DIRECTORIES[stage]:
-            (partial / name).mkdir(parents=True)
-            (partial / name / "file").write_bytes(name.encode())
-        return partial
+    def stage(self, name, script):
+        """Run the real stage producer with SCRIPT as its lane. Return its status and its archive."""
+        checkout = self.root / name
+        (checkout / "scripts").mkdir(parents=True)
+        (checkout / f"scripts/local-{name}.sh").write_text(script)
+        archive = checkout / "output"
+        result = subprocess.run(["bash", Path(__file__).with_name("local-release-stage.sh"), name,
+                                 *local_release.DIRECTORIES[name]], cwd=checkout,
+                                env=os.environ | {"GIHON_OUTPUT": str(archive)}, stderr=subprocess.DEVNULL)
+        return result.returncode, archive
 
-    def test_interrupted_promotion_resumes(self):
-        partial = self.produce("native")
-        local_release.record_producer(partial, "native", self.receipt)
-        (partial / "producer.json").rename(partial / "stage.json")
-        (partial / "native").rename(self.directory / "native")
-        local_release.recover(self.directory, self.receipt, building=["browser"])
-        self.assertEqual(self.receipt["completed"], ["check", "native"])
-        self.assertTrue((self.directory / "private/file").is_file())
-        self.assertFalse(partial.exists())
+    def gihon(self):
+        archives = {}
+        for name, directories in local_release.DIRECTORIES.items():
+            status, archives[name] = self.stage(name, "\n".join(
+                f'mkdir "$1/{directory}"; echo {directory} > "$1/{directory}/file"' for directory in directories))
+            self.assertEqual(status, 0)
 
-    def test_changed_producer_output_is_never_promoted(self):
-        partial = self.produce("browser")
-        local_release.record_producer(partial, "browser", self.receipt)
-        (partial / "browser/file").write_bytes(b"tampered")
-        with self.assertRaises(release.ReleaseError):
-            local_release.recover(self.directory, self.receipt, building=["native"])
-        self.assertFalse((self.directory / "browser").exists())
-        self.assertEqual(self.receipt["completed"], ["check"])
+        def recover(_pin, names, output):
+            output.mkdir()
+            for name in names:
+                (output / name).write_bytes(archives[name].read_bytes())
 
-    def test_only_checkpointed_output_survives_a_restart(self):
-        partial = self.produce("browser")
-        self.assertIn("browser", local_release.discard_incomplete(self.directory, self.receipt))
-        self.assertFalse(partial.exists())
-        (self.directory / "browser").mkdir()
-        with self.assertRaises(release.ReleaseError):
-            local_release.discard_incomplete(self.directory, self.receipt)
+        return Mock(recover=recover)
 
-    def test_registry_only_receipt_cannot_complete_a_local_release(self):
-        record = {"schema": 1, "fingerprint": "f" * 64, "commit": COMMIT, "version": "1.0.0",
-                  "baseline": "0.9.0", "completed": list(release.STAGES)}
-        with self.assertRaisesRegex(release.ReleaseError, "Incomplete"):
-            local_release.check_receipt(record, "1.0.0", "0.9.0", COMMIT)
+    def test_a_stage_must_create_exactly_its_directories(self):
+        for number, script in enumerate(('mkdir "$1/browser" "$1/extra"', ":", 'mkdir "$1/browser"; exit 3')):
+            with self.subTest(script), patch.dict(local_release.DIRECTORIES, {f"case{number}": ("browser",)}):
+                status, archive = self.stage(f"case{number}", script)
+                self.assertNotEqual(status, 0)
+                self.assertFalse(archive.exists())
+
+    def test_output_appears_only_after_validation(self):
+        gihon = self.gihon()
+        self.private.side_effect = ValueError("private path")
+        with self.assertRaises(ValueError):
+            local_release.publish(gihon, "a" * 64, self.output, self.receipt)
+        self.assertFalse(self.output.exists())
+        self.private.side_effect = None
+        local_release.publish(gihon, "a" * 64, self.output, self.receipt)
+        self.assertEqual((self.output / "private/file").read_text(), "private\n")
+        self.assertEqual(release.load(self.output / "receipt.json")["artifacts"]["browser"],
+                         local_release.inventory(self.output / "browser"))
 
     def test_accepting_this_release_as_latest_baseline_still_allows_a_verified_handoff(self):
         patched(self, release, "packages", return_value=("1.0.0", {}))
-        patched(self, local_release, "check_receipt")
+        patched(self, release, "native_python_prerequisites")
+        patched(self, release, "check_receipt")
         patched(self, local_release, "source", return_value=COMMIT)
         built = {role: {"version": version, "commit": "a" * 40, "sha256": digest * 64}
                  for role, version, digest in (("first", "0.8.0", "1"), ("latest", "0.9.0", "2"))}
         for name in ("native", "private", "browser"):
-            (self.directory / name).mkdir()
-            (self.directory / name / "file").write_bytes(name.encode())
-        baseline = self.directory / "private/baseline.tar.gz"
+            (self.output / name).mkdir(parents=True)
+            (self.output / name / "file").write_bytes(name.encode())
+        baseline = self.output / "private/baseline.tar.gz"
         baseline.write_bytes(b"candidate")
-        self.receipt |= {"native_inputs": built, "completed": list(local_release.STAGES), "artifacts": {
-            name: local_release.inventory(self.directory / name) for name in ("native", "private", "browser")}}
-        release.save(self.directory / "receipt.json", self.receipt)
+        self.receipt |= {"native_inputs": built, "artifacts": {
+            name: local_release.inventory(self.output / name) for name in ("native", "private", "browser")}}
+        release.save(self.output / "receipt.json", self.receipt)
         candidate = {"version": "1.0.0", "commit": COMMIT, "sha256": hashlib.sha256(b"candidate").hexdigest()}
         index = patched(self, local_release, "native_inputs", return_value=built | {"latest": candidate})
 
         def read(accepted=True):
-            return local_release.read_receipt(self.directory, complete=True, accepted=accepted)
+            return local_release.validate_receipt(self.output, accepted=accepted)
 
         self.assertEqual(read(), self.receipt)
         with self.assertRaises(release.ReleaseError):
@@ -545,170 +572,167 @@ class Transactions(unittest.TestCase):
             read()
 
 
-class ProcessGroups(unittest.TestCase):
+class GihonCrate(unittest.TestCase):
     def setUp(self):
-        quiet(self)
-        patched(self, release, "STOP_GRACE", 0.2)
-        self.removed = patched(self, local_release, "remove_container")
-        self.directory = temporary(self)
+        self.root = temporary(self)
 
-    def start(self, script, exited=False):
-        """Start a group whose child reports its PID through a pipe. Return it and the child's pidfd."""
-        ready = self.directory / "ready"
-        ready.unlink(missing_ok=True)
-        os.mkfifo(ready)
-        process, alive = release.start_group(["bash", "-c", script.replace("READY", str(ready))], dict(os.environ))
-        self.addCleanup(os.close, alive)
-        child = os.pidfd_open(int(ready.read_text()))
-        self.addCleanup(os.close, child)
-        if exited:
-            self.assertEqual(release.wait_group(process), 0)
-        return process, alive, child
+    def crate(self, files=None, symlink=False):
+        archive = self.root / "source.crate"
+        with tarfile.open(archive, "w:gz") as package:
+            for name, data in ({"Cargo.lock": b"locked dependency bytes"} if files is None else files).items():
+                member = tarfile.TarInfo(f"gihon-{gihon.GIHON_CRATE_VERSION}/{name}")
+                member.size = len(data)
+                package.addfile(member, io.BytesIO(data))
+            if symlink:
+                member = tarfile.TarInfo(f"gihon-{gihon.GIHON_CRATE_VERSION}/link")
+                member.type, member.linkname = tarfile.SYMTYPE, "../../escaped"
+                package.addfile(member)
+        return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
-    def assertStopped(self, child):
-        self.assertTrue(select.select([child], [], [], 5)[0], "The child still runs")
+    def test_unverified_source_never_reaches_extraction_or_the_toolchain(self):
+        with (patch.object(gihon, "PREPARED", self.root / "prepared"),
+              patch.object(gihon.urllib.request, "urlopen", return_value=io.BytesIO(b"untrusted source")),
+              patch.object(gihon.tarfile, "open", side_effect=AssertionError("unverified archive was opened")),
+              patch.object(gihon.subprocess, "run", side_effect=AssertionError("unverified source reached a tool"))):
+            with self.assertRaisesRegex(ValueError, "crate SHA-256 mismatch"):
+                gihon.prepare_crate()
 
-    def test_stubborn_child_is_killed_with_or_without_its_launcher(self):
-        child = "(trap '' TERM; CLOSE echo $BASHPID > READY; while :; do sleep 60; done) &"
-        # Python subprocess children do not inherit the pipe. Close it to match them.
-        close = 'for fd in /proc/$BASHPID/fd/*; do fd=${fd##*/}; ((fd < 3)) || eval "exec $fd>&-"; done;'
-        for script, exited in ((child.replace("CLOSE", ""), True), (child.replace("CLOSE", "") + " wait", False),
-                               (child.replace("CLOSE", close), True)):
-            with self.subTest(script=script):
-                process, alive, running = self.start(script, exited)
-                local_release.stop_producers([("native", process, alive, self.directory)])
-                self.assertStopped(running)
-                self.assertIsNotNone(process.returncode)
+    def test_pinned_source_preserves_its_lockfile(self):
+        archive, checksum = self.crate()
+        with patch.object(gihon, "GIHON_CRATE_SHA256", checksum):
+            source = gihon.unpack_crate(archive, self.root / "unpacked")
+        self.assertEqual((source / "Cargo.lock").read_bytes(), b"locked dependency bytes")
 
-    def test_only_an_unfinished_native_group_removes_its_container(self):
-        process, alive = release.start_group(["true"], dict(os.environ))
-        self.addCleanup(os.close, alive)
-        self.assertEqual(release.wait_group(process), 0)
-        local_release.stop_producers([("native", process, alive, self.directory)])
-        self.assertEqual(process.returncode, 0)
-        self.removed.assert_not_called()
-        # The launcher has exited, but its child still runs.
-        process, alive, child = self.start("(echo $BASHPID > READY; exec sleep 60) &", exited=True)
-        local_release.stop_producers([("native", process, alive, self.directory)])
-        self.assertStopped(child)
-        self.removed.assert_called_once_with(self.directory)
+    def test_archive_must_stay_inside_its_source_tree_and_supply_a_lockfile(self):
+        for files, symlink, message in (
+                ({"../../escaped": b"outside"}, False, "Unsafe Gihon crate member"),
+                (None, True, "Unsafe Gihon crate member"),
+                ({}, False, "does not contain Cargo.lock")):
+            with self.subTest(files=files, symlink=symlink):
+                archive, checksum = self.crate(files, symlink)
+                with patch.object(gihon, "GIHON_CRATE_SHA256", checksum):
+                    with self.assertRaisesRegex(ValueError, message):
+                        gihon.unpack_crate(archive, self.root / "unpacked")
+                self.assertFalse((self.root / "escaped").exists())
 
-    def test_wait_reports_failures_and_signals(self):
-        for script, expected in (("exit 3", 3), ("kill -KILL $$", -9)):
-            process, alive = release.start_group(["bash", "-c", script], dict(os.environ))
-            self.addCleanup(os.close, alive)
-            self.assertEqual(release.wait_group(process), expected)
-            release.stop_groups([(process, alive)])
-            self.assertEqual(release.wait_group(process), expected)
+    def test_consumer_settings_cannot_change_the_static_bootstrap_build(self):
+        settings = {"PATH": "/tools", "CARGO_HOME": "/cache/cargo",
+                    "RUSTFLAGS": "-C target-feature=-crt-static", "RUSTUP_TOOLCHAIN": "nightly",
+                    "RUSTC": "other-rustc", "RUSTDOC": "other-rustdoc", "RUSTC_WRAPPER": "wrapper",
+                    "RUSTC_WORKSPACE_WRAPPER": "workspace-wrapper", "RUSTC_BOOTSTRAP": "1",
+                    "CARGO_INCREMENTAL": "1", "CARGO_ENCODED_RUSTFLAGS": "-Copt-level=0",
+                    "CARGO_TARGET_DIR": "consumer-target", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "other-cc",
+                    "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0", "CARGO_BUILD_RUSTFLAGS": "-Cprefer-dynamic"}
+        with patch.dict(os.environ, settings, clear=True):
+            environment = gihon.build_environment()
+        self.assertEqual(environment, {"PATH": "/tools", "CARGO_HOME": "/cache/cargo",
+                                       "RUSTFLAGS": "-C target-feature=+crt-static"})
+
+
+class BuildHistory(unittest.TestCase):
+    def setUp(self):
+        self.root = temporary(self)
+        self.record = self.root / "pins.json"
+        (self.root / "store/manifests").mkdir(parents=True)
+        (self.root / "store/checkpoints").mkdir()
+        self.bases = None
+
+    def build(self, *finished, failure=None, truncated=False):
+        """Finish these (product, pin) pairs in order, as Gihon does. The last pin names the manifest."""
+        def run(*, base, checkpoint_log, **_options):
+            self.bases = list(base)
+            with checkpoint_log.open("x") as log:
+                for product, pin in finished:
+                    (self.root / f"store/checkpoints/{pin}.json").touch()
+                    log.write(json.dumps({"product": product, "digest": pin}) + "\n")
+                log.write('{"product": "la' if truncated else "")
+            if failure:
+                raise failure
+            pin = finished[-1][1]
+            (self.root / f"store/manifests/{pin}.json").touch()
+            return {"digest": pin, "manifest": {"artifacts": dict(finished)}}
+
+        return gihon_history.build_recorded(Mock(store=self.root / "store", build=run), self.record)
+
+    def test_a_stopped_build_keeps_its_finished_products(self):
+        old, first, second, new = (letter * 64 for letter in "abcd")
+        self.build(("api", "0" * 64), ("contracts", old))
+        for failure in (ValueError("a check failed"), KeyboardInterrupt()):
+            with self.subTest(failure), self.assertRaises(type(failure)):
+                self.build(("api", first), ("source", second), failure=failure, truncated=True)
+            self.assertEqual(gihon_history.pins(self.record), [second, old])
+        # A complete build replaces every pin that it covers.
+        self.build(("api", first), ("contracts", first), ("source", new))
+        self.assertEqual(self.bases, [second, old])
+        self.assertEqual(gihon_history.pins(self.record), [new])
+        (self.root / f"store/manifests/{new}.json").unlink()
+        (self.root / f"store/checkpoints/{new}.json").unlink()
+        self.build(("api", new))
+        self.assertEqual(self.bases, [], "a deleted store must allow a fresh build")
+
+    def test_interruption_lets_gihon_stop_its_producers(self):
+        stopped = self.root / "stopped"
+        child = ("import os, pathlib, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM]); "
+                 "os.kill(os.getppid(), signal.SIGTERM); "
+                 "signal.sigtimedwait([signal.SIGTERM], 10) and pathlib.Path(sys.argv[1]).touch()")
+        adapter = gihon.Gihon.__new__(gihon.Gihon)
+        with self.assertRaises(SystemExit):
+            adapter.launch([sys.executable, "-c", child, stopped], stdout=subprocess.PIPE)
+        self.assertTrue(stopped.exists(), "Gihon was killed before it could stop its producers")
 
 
 class Driver(unittest.TestCase):
     def setUp(self):
         quiet(self)
         self.state = temporary(self)
-        self.inputs = "a" * 64
         self.commands = []
-        self.failure = None
+        self.stale = set()
+        self.receipt = {"schema": 2, "commit": COMMIT, "version": "1.0.0", "baseline": "0.9.0", "manifest": "a" * 64,
+                        "completed": list(release.STAGES), "archives": {"engine": {"path": "x", "sha256": "1"}}}
         patched(self, release, "STATE", self.state)
         patched(self, release, "packages", return_value=("1.0.0", {}))
-        patched(self, release, "tool_identity", return_value={})
-        patched(self, release, "fingerprint", lambda _baseline, _tools: (self.inputs, COMMIT))
         patched(self, release, "run", self.run_command)
         patched(self, release, "git", return_value=b"")
-        patched(self, release, "checked_archives", return_value={"engine": {"path": "x", "sha256": "1"}})
+        patched(self, release, "checked_archives", return_value=self.receipt["archives"])
         patched(self, release, "private_artifacts")
-        patched(self, release.subprocess, "run", return_value=Mock(returncode=0))
-
-    def run_command(self, *command, env=None, **_options):
-        self.commands.append((command, env))
-        if self.failure:
-            self.failure(command)
-
-    def completed(self):
-        path = self.state / "checks" / ("a" * 64) / "receipt.json"
-        return release.load(path)["completed"] if path.exists() else []
-
-    def test_resume_reruns_only_unproven_stages(self):
-        def fail(command):
-            if "--features-only" in command:
-                raise OSError("interrupted")
-
-        self.failure = fail
-        with self.assertRaises(OSError):
-            release.check("0.9.0")
-        self.assertEqual(self.completed(), ["fmt", "licenses", "api"])
-        self.failure, self.commands = None, []
-        release.check("0.9.0")
-        self.assertEqual(len(self.commands), 2)
-        self.assertEqual(self.completed(), list(release.STAGES))
-
-    def test_stage_is_not_recorded_when_inputs_change_under_it(self):
-        self.failure = lambda _command: setattr(self, "inputs", "b" * 64)
-        with self.assertRaises(release.ReleaseError):
-            release.check("0.9.0")
-        self.assertEqual(self.completed(), [])
-
-    def linux_commands(self, **commands):
-        """Replace the builds with small real processes that keep each stage's environment."""
-        patched(self, release, "LINUX_STAGES", {
-            stage: (("bash", "-c", commands.get(stage, ":")), settings)
-            for stage, (_command, settings) in release.LINUX_STAGES.items()})
-
-    def test_linux_checks_use_hosted_settings_not_prebuilt_vt(self):
-        started = patched(self, release, "start_group", wraps=release.start_group)
-        self.linux_commands()
-        with patch.dict(release.os.environ, TE_CI_VT="/tmp/vt", CARGO_TARGET_DIR="/tmp/mine"):
-            release.check("0.9.0", jobs="8", linux=True)
-        self.assertEqual(self.completed(), list(release.LOCAL_STAGES))
-        targets = set()
-        for call in started.call_args_list:
-            env = call.args[1]
-            self.assertNotIn("TE_CI_VT", env)
-            self.assertEqual((env["RUSTUP_TOOLCHAIN"], env["CARGO_BUILD_JOBS"]), (release.LINUX_RUST, "4"))
-            targets.add(env["CARGO_TARGET_DIR"])
-        self.assertEqual(len(targets - {"/tmp/mine"}), len(release.LINUX_STAGES))
-
-    def test_linux_lanes_overlap(self):
-        pipe = self.state / "pipe"
-        os.mkfifo(pipe)
-        # Each side blocks until the other opens the pipe, so serial stages cannot pass.
-        self.linux_commands(contracts=f"timeout 10 cat {pipe}", vulkan=f"timeout 10 bash -c 'echo > {pipe}'")
-        release.check("0.9.0", jobs="2", linux=True)
-        self.assertEqual(self.completed(), list(release.LOCAL_STAGES))
-
-    def test_linux_failure_stops_the_other_lane_and_keeps_finished_checks(self):
-        pipe, pid = self.state / "pipe", self.state / "pid"
-        os.mkfifo(pipe)
-        self.linux_commands(contracts=f"sleep 60 & echo $! > {pid}; echo > {pipe}; wait",
-                            vulkan=f"cat {pipe}; exit 3")
-        with self.assertRaises(subprocess.CalledProcessError):
-            release.check("0.9.0", jobs="2", linux=True)
-        self.assertEqual(self.completed(), [*release.STAGES, "source"])
-        with contextlib.suppress(ProcessLookupError):  # It is already gone.
-            child = os.pidfd_open(int(pid.read_text()))
-            self.addCleanup(os.close, child)
-            self.assertTrue(select.select([child], [], [], 5)[0], "The child still runs")
-
-        self.commands = []
-        started = patched(self, release, "start_group", wraps=release.start_group)
-        self.linux_commands()
-        release.check("0.9.0", jobs="2", linux=True)
-        self.assertEqual((self.commands, started.call_count), ([], 2))
-        self.assertEqual(self.completed(), list(release.LOCAL_STAGES))
-        release.check("0.9.0", jobs="2", linux=True)
-        self.assertEqual(started.call_count, 2)
-
-    def test_ambiguous_upload_is_retried_only_on_request(self):
         patched(self, release, "clean_pushed_main", return_value=COMMIT)
         patched(self, release, "published", return_value=None)
-        patched(self, release, "verify")
-        release.check("0.9.0")
+        patched(self, release_checks, "products", return_value={})
+        patched(self, release, "graph", return_value=contextlib.nullcontext(Mock(plan=self.plan)))
 
-        def fail(command):
-            if "publish" in command:
-                raise OSError("connection lost")
+    def run_command(self, *command, **_options):
+        self.commands.append(command)
+        raise OSError("connection lost")
 
-        self.failure, self.commands = fail, []
+    def plan(self, base, products):
+        return {name: {"action": "build" if name in self.stale else "reuse"} for name in products}
+
+    def test_a_stale_check_never_reaches_a_receipt_or_an_upload(self):
+        for product in ("api", "registry_consumer"):
+            self.stale = {product}
+            with self.subTest(product):
+                with self.assertRaisesRegex(release.ReleaseError, product):
+                    release.record_checks(Mock(), "a" * 64, "1.0.0", "0.9.0", COMMIT, linux=False)
+                self.assertFalse((self.state / "verified.json").exists())
+                release.save(self.state / "verified.json", self.receipt)
+                with self.assertRaisesRegex(release.ReleaseError, product):
+                    release.publish("1.0.0", "0.9.0", resume=False)
+                (self.state / "verified.json").unlink()
+        self.assertEqual(self.commands, [])
+
+    def test_a_receipt_covers_only_its_own_checks_and_source(self):
+        complete = self.receipt | {"completed": list(release.LOCAL_STAGES)}
+        for linux in (True, False):
+            release.check_receipt(complete, "1.0.0", "0.9.0", COMMIT, linux=linux)
+        release.check_receipt(self.receipt, "1.0.0", "0.9.0", COMMIT, linux=False)
+        # A local release also needs the Linux checks.
+        for receipt in (self.receipt, complete | {"commit": "d" * 40}, complete | {"baseline": "0.8.0"},
+                        complete | {"manifest": "../registry"}, complete | {"archives": {}}):
+            with self.subTest(receipt=receipt), self.assertRaises(release.ReleaseError):
+                release.check_receipt(receipt, "1.0.0", "0.9.0", COMMIT)
+
+    def test_ambiguous_upload_is_retried_only_on_request(self):
+        release.save(self.state / "verified.json", self.receipt)
         with self.assertRaises(OSError):
             release.publish("1.0.0", "0.9.0", resume=False)
         self.assertEqual(len(self.commands), 1)
@@ -718,6 +742,65 @@ class Driver(unittest.TestCase):
         with self.assertRaises(OSError):
             release.publish("1.0.0", "0.9.0", resume=True)
         self.assertEqual(len(self.commands), 2)
+        # Other crates of the same version must not continue this attempt.
+        crates = {"engine": {"path": "x", "sha256": "2"}}
+        release.save(self.state / "verified.json", self.receipt | {"archives": crates})
+        with patch.object(release, "checked_archives", return_value=crates), \
+                self.assertRaisesRegex(release.ReleaseError, "different inputs"):
+            release.publish("1.0.0", "0.9.0", resume=True)
+        self.assertEqual(len(self.commands), 2)
+
+    def test_checks_get_pinned_sources_but_no_prebuilt_vt_or_credentials(self):
+        archive, dependencies = self.state / "ghostty.tar.gz", self.state / "deps"
+        archive.touch()
+        dependencies.mkdir()
+        inputs = {"GHOSTTY_SOURCE_ARCHIVE": str(archive), "GHOSTTY_ZIG_SYSTEM_DIR": str(dependencies),
+                  "ZIG": sys.executable, "PATH": os.environ["PATH"]}
+        with patch.dict(os.environ, inputs | {"TE_CI_VT": "/tmp/vt", "TE_CI_VT_MANIFEST_SHA256": "0",
+                                              "CARGO_REGISTRY_TOKEN": "private"}, clear=True):
+            result = release_checks.environment(8)
+            self.assertEqual({name: result[name] for name in inputs}, inputs)
+            self.assertFalse(result.keys() & {"TE_CI_VT", "TE_CI_VT_MANIFEST_SHA256", "CARGO_REGISTRY_TOKEN"})
+            for name in ("DOCS_RS", "GHOSTTY_SOURCE_DIR"):
+                with self.subTest(name), patch.dict(os.environ, {name: "1"}), self.assertRaises(ValueError):
+                    release_checks.environment()
+
+
+class RegistryPackages(unittest.TestCase):
+    """The consumer check uses crates without a commit. Only equal contents make it valid for a release."""
+
+    def crate(self, commit=COMMIT, source=b"source", checksum="1", other="1", mode=0o644):
+        lock = "\n".join(f'[[package]]\nname = "{name}"\nversion = "1.0.0"\nchecksum = "{value}"'
+                         for name, value in (("sibling", checksum), ("other", other)))
+        path = temporary(self) / "engine-1.0.0.crate"
+        with tarfile.open(path, "w:gz") as archive:
+            for name, content in ((".cargo_vcs_info.json", json.dumps({"git": {"sha1": commit}}).encode()),
+                                  ("Cargo.lock", lock.encode()), ("src/lib.rs", source)):
+                entry = tarfile.TarInfo(f"engine-1.0.0/{name}")
+                entry.size, entry.mode = len(content), mode
+                archive.addfile(entry, io.BytesIO(content))
+        return registry_packages.Crate(path, "en/gi/engine", {"name": "engine", "vers": "1.0.0", "features": {},
+                                                              "cksum": registry_packages.sha256(path)})
+
+    def test_only_the_commit_can_differ_from_the_checked_contents(self):
+        old = self.crate(commit="d" * 40, checksum="2")
+        checked = temporary(self)
+        path = checked / old.archive.name
+        registry_packages.remove_commit(old.archive, path)
+        self.assertIsNone(registry_packages.crate_files(path, ())[1], "the commit record remains")
+        (checked / "index.json").write_text(json.dumps(
+            {old.index: old.record | {"cksum": registry_packages.sha256(path)}}))
+
+        def compare(crate):
+            registry_packages.require_same_contents(crate, checked, {"engine", "sibling"}, COMMIT)
+
+        compare(self.crate())
+        features = self.crate()
+        features.record["features"] = {"new": []}
+        for name, crate in (("commit", old), ("source", self.crate(source=b"changed")), ("features", features),
+                            ("dependency", self.crate(other="2")), ("mode", self.crate(mode=0o755))):
+            with self.subTest(name), self.assertRaises(ValueError):
+                compare(crate)
 
 
 class Installer(unittest.TestCase):

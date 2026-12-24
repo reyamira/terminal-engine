@@ -1,9 +1,10 @@
 """Select the exact jobs and artifacts of one hosted run, including after partial reruns.
 
-A partial rerun repeats failed jobs. GitHub copies every other job into the new attempt with a new
-job ID and attempt number, but with its original start and completion times. An artifact keeps the
-attempt that uploaded it in its name. So the latest attempt decides whether a job succeeded, and the
-first attempt with the same execution times names its artifact. All errors are ValueError.
+A partial rerun repeats failed jobs. GitHub copies every other job, with its steps, into the new attempt
+with a new job ID and attempt number. So the latest attempt decides whether a job succeeded.
+The artifact API names neither the job nor the attempt of an upload. Each producer therefore records the
+immutable ID in a step named `gihon-id-ID-ok`, which is the producer protocol of Gihon. Artifact names,
+upload times and job times select nothing. All errors are ValueError.
 """
 
 import hashlib
@@ -45,6 +46,7 @@ PACKAGE = (CHECKS["clients"].job, SDK_ARTIFACT, 1024 * MIB)
 ATTESTATION = ("Sign the seven exact tested Linux SDK packages", ATTESTATION_ARTIFACT, 16 * MIB)
 BROWSER = ("archives / Build verified browser and GNU/Linux archives", "browser-gnu-linux-X64-", 256 * MIB)
 MAX_FILES = 64
+UPLOAD_STEP = re.compile(r"gihon-id-([1-9][0-9]*)-ok")
 DOWNLOAD_SECONDS = 900
 
 
@@ -100,17 +102,21 @@ def successful_job(jobs, choices, run):
 
 
 def job_artifact(run, jobs, artifacts, producer):
-    """Return the only artifact that the successful execution of this producer uploaded."""
+    """Return the only artifact that the successful execution of this producer recorded."""
     name, prefix, limit = producer
     job = successful_job(jobs, (name,), run)
-    execution = job["started_at"], job["completed_at"]
-    require(all(execution), f"Hosted job has no execution times: {name}")
-    attempt = min(item["run_attempt"] for item in jobs
-                  if item["name"] == name and (item["started_at"], item["completed_at"]) == execution)
-    name = f"{prefix}{attempt}"
-    found = [artifact for artifact in artifacts if artifact["name"] == name]
-    require(len(found) == 1, f"Expected one hosted artifact: {name}")
+    markers = [step for step in job.get("steps") or () if UPLOAD_STEP.fullmatch(step["name"])]
+    require(markers and all(step["conclusion"] == "success" for step in markers)
+            and len({step["name"] for step in markers}) == len(markers),
+            f"Hosted job has no valid record of its uploads: {name}")
+    recorded = {int(UPLOAD_STEP.fullmatch(step["name"])[1]) for step in markers}
+    # A job can also upload other artifacts. The prefix selects this one among the recorded IDs.
+    found = [artifact for artifact in artifacts if artifact["id"] in recorded and artifact["name"].startswith(prefix)]
+    require(len(found) == 1, f"Expected one recorded hosted artifact: {prefix}ATTEMPT")
     artifact, = found
+    name = artifact["name"]
+    attempt = re.fullmatch(r"[1-9][0-9]*", name.removeprefix(prefix))
+    require(attempt and int(attempt[0]) <= job["run_attempt"], f"Hosted artifact names a wrong attempt: {name}")
     source = artifact["workflow_run"]
     require((source["id"], source["head_sha"]) == (run["id"], run["head_sha"]),
             f"Hosted artifact belongs to another run or commit: {name}")

@@ -2,7 +2,8 @@
 set -euo pipefail
 usage() {
   cat >&2 <<'HELP'
-Usage: bash crates/bindings/typescript/package.sh [--bundle] SDK_PREFIX EMPTY_OUTPUT_DIRECTORY
+Usage: bash crates/bindings/typescript/package.sh [--bundle] [--compiled DIR] SDK_PREFIX EMPTY_OUTPUT_DIRECTORY
+       bash crates/bindings/typescript/package.sh --compile-only SDK_PREFIX EMPTY_OUTPUT_DIRECTORY
 Build @terminal-engine/node for the target of one native SDK prefix. Prints the bundled archive path.
 SDK_PREFIX is an extracted C SDK, or the output of crates/c/build-target.sh for another target.
   OUTPUT/bundled  self-contained archive with the native library
@@ -11,12 +12,25 @@ SDK_PREFIX is an extracted C SDK, or the output of crates/c/build-target.sh for 
 With --bundle, build only the self-contained archive and write it directly to OUTPUT.
 TE_NODE_DEPENDENCIES can name a directory with the npm archives of the build dependencies
 in package.json and everything that they need. The build then uses only these archives, offline.
+--compile-only stops after OUTPUT/package/dist and OUTPUT/package/native/bridge.node. It needs only the
+library, header, schema and build record of the SDK.
+--compiled uses dist and bridge.node from DIR instead of a compiler and npm packages.
 HELP
   exit 2
 }
-bundle=
-if [[ ${1:-} == --bundle ]]; then bundle=--bundle; shift; fi
-[[ $# == 2 ]] || usage
+bundle='' compiled='' compile_only=false
+while [[ ${1:-} == --* ]]; do
+  case $1 in
+    --bundle) bundle=--bundle; shift ;;
+    --compile-only) compile_only=true; shift ;;
+    --compiled)
+      [[ -d ${2:-} ]] || usage
+      compiled=$(cd "$2" && pwd)
+      shift 2 ;;
+    *) usage ;;
+  esac
+done
+[[ $# == 2 && ( $compile_only == false || -z $bundle$compiled ) ]] || usage
 for path in "$1" "$2" "${TE_NODE_DEPENDENCIES:-.}"; do
   [[ -d $path ]] || { echo "Not an existing directory: $path" >&2; exit 2; }
 done
@@ -31,7 +45,7 @@ if [[ -n ${TE_NODE_DEPENDENCIES:-} ]]; then
 fi
 case $output/ in "$root/"*) echo 'The output directory must be outside the checkout.' >&2; exit 2 ;; esac
 [[ -z $(ls -A "$output") ]] || { echo 'The output directory must be empty.' >&2; exit 2; }
-"${PYTHON:-python3}" "$root/scripts/native_package.py" version "$prefix" >&2
+if [[ $compile_only == false ]]; then "${PYTHON:-python3}" "$root/scripts/native_package.py" version "$prefix" >&2; fi
 package=$output/package
 mkdir -p "$package/native"
 cp -R "$source_dir/src" "$package/"
@@ -44,28 +58,24 @@ cp "$prefix"/{LICENSE-MIT,LICENSE-APACHE,BUILD.json} "$package/"
 cp -R "$prefix/notices" "$package/"
 node "$source_dir/generate.mjs" "$prefix/schema.json" "$package/src"
 export TERMINAL_ENGINE_SDK_PREFIX=$prefix TE_NATIVE_BUILD_ROOT=$root
-(
-  cd "$package"
-  install_options=(--ignore-scripts --no-audit --no-fund --package-lock=false)
-  if ((${#dependencies[@]})); then
-    npm install --offline --no-save "${install_options[@]}" "${dependencies[@]}" >&2
-    # Refuse archives with other versions than package.json requires.
-    npm ls --all >&2
-  else
-    npm install --prefer-offline "${install_options[@]}" >&2
-  fi
-  compile_api() { node_modules/.bin/tsc -p tsconfig.json >&2; }
-  compile_bridge() { node "$source_dir/build-native.mjs" >&2; }
-  # shellcheck source=scripts/native-client-cache.sh
-  source "$root/scripts/native-client-cache.sh"
-  # JavaScript and native code have separate identities, so a change to one reuses the other.
-  te_client_cached --label typescript/api --base "$package" --output dist \
-    --input "$package/src" --input "$package/package.json" --input "$package/tsconfig.json" \
-    --tool 'node --version' -- compile_api
-  te_client_cached --label typescript/bridge --base "$package" --output native/bridge.node \
-    --input "$package/native/bridge.cc" --input "$package/native/exports.map" --input "$prefix/include" --input "$source_dir/build-native.mjs" \
-    --input "$source_dir/native-target.mjs" --input "$root/scripts/native-build-env.sh" \
-    --input "$root/crates/native/libghostty-vt-sys/native/compiler-paths.sh" \
-    --tool 'node --version' --tool "node '$source_dir/build-native.mjs' --compiler" -- compile_bridge
-)
+if [[ -n $compiled ]]; then
+  cp -R "$compiled/dist" "$package/"
+  cp "$compiled/bridge.node" "$package/native/"
+  chmod 755 "$package/native/bridge.node"
+else
+  (
+    cd "$package"
+    install_options=(--ignore-scripts --no-audit --no-fund --package-lock=false)
+    if ((${#dependencies[@]})); then
+      npm install --offline --no-save "${install_options[@]}" "${dependencies[@]}" >&2
+      # Refuse archives with other versions than package.json requires.
+      npm ls --all >&2
+    else
+      npm install --prefer-offline "${install_options[@]}" >&2
+    fi
+    node_modules/.bin/tsc -p tsconfig.json >&2
+    node "$source_dir/build-native.mjs" >&2
+  )
+fi
+if [[ $compile_only == true ]]; then exit 0; fi
 node "$source_dir/package.mjs" "$prefix" "$package" "$output" ${bundle:+"$bundle"}

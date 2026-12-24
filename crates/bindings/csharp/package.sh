@@ -45,10 +45,6 @@ install -m755 "$library" "$project/runtimes/linux-x64/native/libterminal_engine_
 # Keep standalone packaging free of compiler or build servers.
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 MSBUILDDISABLENODEREUSE=1
 export UseSharedCompilation=false NuGetAudit=false
-# check.sh owns this unique server and shuts it down before sealing the client.
-if [[ -n ${SharedCompilationId:-} && -n ${TerminalEngineCompilerServerPathFile:-} ]]; then
-    export UseSharedCompilation=true
-fi
 dotnet pack "$project/TerminalEngine.csproj" --configuration Release --output "$stage/feed" \
     -p:Version="$version" -p:PathMap="$project=/_" -p:IncludeSourceRevisionInInformationalVersion=false \
     -p:DebugType=none >&2

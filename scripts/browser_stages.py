@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reusable browser producers for direct builds and opt-in staged execution."""
+"""Browser producers for the Gihon graph and npm development builds."""
 
 import argparse
 from dataclasses import dataclass

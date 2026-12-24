@@ -5,7 +5,6 @@ Requires Python 3.11+, Unix flock, and the tools used by the existing release ga
 No command commits or pushes. Publication and signing handoff require explicit commands.
 """
 import argparse
-import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
@@ -13,16 +12,12 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shlex
 import shutil
-import signal
-import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
-import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -33,29 +28,16 @@ sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
 from release_versions import parse_version, prepare, workspace
 from browser_package import validate as validate_browser
 from build_lock import build_lock
+from gihon import Gihon
+from gihon_history import build_recorded
 import hosted_release
 from hosted_release import REPOSITORY
 from products import BASELINE_ARTIFACT
+import release_checks
+from release_checks import LOCAL_STAGES, STAGES
 
 ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "target/release-driver"
-STAGES = ("fmt", "licenses", "api", "features", "registry")
-# A hosted release also runs these Linux x86_64 jobs. Local releases run the same commands
-# with the hosted compiler and profile: stage -> command, environment.
-LINUX_RUST = "1.96.0"
-LINUX_STAGES = {
-    "contracts": (("bash", "scripts/check-behavior.sh", "all"),
-                  {"CARGO_TARGET_DIR": "target/behavior/cargo"}),
-    "source": (("bash", "scripts/check-source-consumer.sh"),
-               {"CARGO_TARGET_DIR": "target/external-consumer"}),
-    "vulkan": (("bash", "scripts/check-gpu-portability.sh", "build"),
-               {"CARGO_TARGET_DIR": "target/gpu-portability", "CARGO_INCREMENTAL": "0",
-                "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0", "LIBGHOSTTY_VT_SYS_OPTIMIZE": "ReleaseFast"}),
-}
-LOCAL_STAGES = (*STAGES, *LINUX_STAGES)
-STOP_GRACE = 10  # Seconds between SIGTERM and SIGKILL.
-# These stages use separate Cargo targets, so the lanes can overlap. Each lane runs in order.
-LINUX_LANES = (("contracts",), ("source", "vulkan"))
+STATE = release_checks.STATE
 DIGEST_CACHE = {}
 NATIVE_FEATURES = ["local", "remote", "device", "directory"]
 
@@ -74,56 +56,6 @@ def run(*args, capture=False, env=None, build=False):
                                 stdout=subprocess.PIPE if capture else None,
                                 pass_fds=() if descriptor is None else (descriptor,))
     return result.stdout if capture else None
-
-
-def start_group(args, env):
-    """Start a command in its own process group. The pipe closes when its last process exits.
-
-    Use wait_group for the result, then stop_groups to end and reap the group.
-    """
-    print("+ " + shlex.join(map(str, args)), flush=True)
-    alive, inherited = os.pipe()
-    try:
-        return subprocess.Popen(list(map(str, args)), cwd=ROOT, env=env, start_new_session=True,
-                                pass_fds=(inherited,)), alive
-    except BaseException:
-        os.close(alive)
-        raise
-    finally:
-        os.close(inherited)
-
-
-def wait_group(process):
-    """Return the launcher's exit code without reaping it, so the group ID stays reserved."""
-    try:
-        result = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
-    except ChildProcessError:  # stop_groups reaped it first.
-        return process.wait()
-    return result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
-
-
-def stop_groups(groups):
-    """End and reap every group. Return the processes whose groups still ran.
-
-    A launcher can exit before its children do, so its own exit proves nothing about the group.
-    """
-    def ended(alive, timeout):
-        return bool(select.select([alive], [], [], timeout)[0])
-
-    active = [process for process, alive in groups if not ended(alive, 0)]
-    for process, _alive in groups:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
-    deadline = time.monotonic() + STOP_GRACE
-    for process, alive in groups:
-        stopped = ended(alive, max(0, deadline - time.monotonic()))
-        # A child can close the pipe and ignore SIGTERM. Always finish with SIGKILL.
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-        if not stopped and not ended(alive, 1):
-            print(f"Warning: a process that left group {process.pid} still runs", file=sys.stderr)
-    return active
 
 
 def git(*args):
@@ -223,74 +155,6 @@ def native_python_prerequisites():
     return parse_wheel_filename, Version
 
 
-def hash_path(digest, path, active=None):
-    active = set() if active is None else active
-    info = path.lstat()
-    digest.update(str(path).encode() + b"\0" + str(stat.S_IMODE(info.st_mode)).encode() + b"\0")
-    if path.is_symlink():
-        destination = path.resolve(strict=True)
-        digest.update(b"link\0" + os.fsencode(os.readlink(path)) + b"\0")
-        if destination in active:
-            raise ReleaseError(f"Cyclic input symlink: {path}")
-        hash_path(digest, destination, active | {destination})
-    elif path.is_dir():
-        digest.update(b"directory\0")
-        for child in sorted(path.iterdir()):
-            hash_path(digest, child, active)
-    elif path.is_file():
-        digest.update(b"file\0" + digest_file(path).encode() + b"\0")
-    else:
-        raise ReleaseError(f"Unsupported release input: {path}")
-
-
-def tool_identity():
-    commands = (("cargo", "--version"), ("rustc", "-Vv"), ("rustc", "+nightly", "-Vv"),
-                ("cargo", "fmt", "--version"), ("cargo", "hack", "--version"),
-                ("cargo", "semver-checks", "--version"), ("cargo", "public-api", "--version"),
-                ("cargo", "+nightly", "public-api", "--version"),
-                ("bash", "--version"), (os.environ.get("ZIG", "zig"), "version"))
-    return [(command, run(*command, capture=True).decode()) for command in commands]
-
-
-def fingerprint(baseline, tools):
-    if "DOCS_RS" in os.environ:
-        raise ReleaseError("Unset DOCS_RS; documentation builds do not verify native release inputs")
-    digest = hashlib.sha256()
-    head = git("rev-parse", "HEAD").decode().strip()
-    environment = {key: value for key, value in os.environ.items()
-                   if (key.startswith(("CARGO_", "RUST", "GHOSTTY_", "ZIG", "PKG_CONFIG", "CC_", "CXX_"))
-                       or key in ("PATH", "CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
-                                  "LD_LIBRARY_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"))
-                   and not any(secret in key for secret in ("TOKEN", "PASSWORD", "SECRET"))}
-    digest.update(json.dumps([1, baseline, head, tools, environment, sys.version], sort_keys=True).encode())
-    files = set(git("ls-files", "--cached", "--others", "--exclude-standard", "-z").split(b"\0")) - {b""}
-    for name in sorted(files):
-        path = ROOT / os.fsdecode(name)
-        if path.exists() or path.is_symlink():
-            hash_path(digest, path)
-        else:
-            digest.update(b"missing\0" + name + b"\0")
-    if os.environ.get("GHOSTTY_SOURCE_DIR"):
-        raise ReleaseError("Unset GHOSTTY_SOURCE_DIR; release checks require the pinned archive")
-    for key in ("GHOSTTY_SOURCE_ARCHIVE", "GHOSTTY_ZIG_SYSTEM_DIR"):
-        value = os.environ.get(key)
-        if not value:
-            raise ReleaseError(f"Set {key} before check or publish")
-        path = Path(value).resolve(strict=True)
-        if (key.endswith("ARCHIVE") and not path.is_file()) or (key.endswith("DIR") and not path.is_dir()):
-            raise ReleaseError(f"Invalid {key}: {path}")
-        hash_path(digest, path)
-    zig = shutil.which(os.environ.get("ZIG", "zig"))
-    if not zig:
-        raise ReleaseError("Cannot find Zig")
-    hash_path(digest, Path(zig))
-    cargo_home = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
-    for path in (cargo_home / "config", cargo_home / "config.toml"):
-        if path.exists():
-            hash_path(digest, path)
-    return digest.hexdigest(), head
-
-
 def archive_info(path, name, version, commit):
     with tarfile.open(path, "r:gz") as archive:
         prefix = f"{name}-{version}/"
@@ -308,8 +172,7 @@ def archive_info(path, name, version, commit):
 
 
 def checked_archives(output, version, manifests, commit, clean):
-    expected = {data["package"]["name"] for data in manifests.values()
-                if data["package"].get("publish") is not False and data["package"].get("publish") != []}
+    expected = set(release_checks.published_names(manifests))
     records = {}
     for line in (output / "SHA256SUMS").read_text().splitlines():
         checksum, relative = line.split("  ", 1)
@@ -339,112 +202,81 @@ def private_artifacts(paths):
     return require_private(paths, forbidden_prefixes=prefixes)
 
 
-def linux_environment(stage, env):
-    """Use the hosted settings and pinned sources, not the caller's target or a prebuilt VT."""
-    result = {key: value for key, value in env.items() if key not in ("TE_CI_VT", "TE_CI_VT_MANIFEST_SHA256")}
-    return result | {"RUSTUP_TOOLCHAIN": LINUX_RUST} | LINUX_STAGES[stage][1]
+@contextlib.contextmanager
+def graph(products, commit, jobs=None):
+    """Yield Gihon with these products declared for this checkout and commit. JOBS is the whole CPU budget."""
+    # The store can hold private artifacts of a local release.
+    release_checks.STORE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="terminal-engine-release-") as temporary:
+        gihon = Gihon.trusted(release_checks.PROJECT, release_checks.STORE, Path(temporary).resolve(),
+                              release_checks.environment(jobs))
+        gihon.input_root, gihon.commit = ROOT, commit
+        gihon.declare(products)
+        yield gihon
 
 
-def run_linux(pending, env, jobs, record):
-    """Overlap independent checks within one job budget. Record each success; stop the rest on failure."""
-    lanes = [lane for lane in ([stage for stage in lane if stage in pending] for lane in LINUX_LANES) if lane]
-    if jobs is None or int(jobs) < len(lanes):
-        lanes = [list(pending)]
-    else:
-        env = dict(env, CARGO_BUILD_JOBS=str(int(jobs) // len(lanes)))
-    groups, futures = [], {}
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(lanes))
-
-    def start(lane):
-        process, alive = start_group(LINUX_STAGES[lane[0]][0], linux_environment(lane[0], env))
-        groups.append((process, alive))
-        futures[pool.submit(wait_group, process)] = lane
-
-    try:
-        for lane in lanes:
-            start(lane)
-        while futures:
-            done = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED).done
-            # Keep a success that finished together with a failure.
-            for future in sorted(done, key=lambda item: item.result() != 0):
-                stage, *rest = futures.pop(future)
-                if future.result():
-                    raise subprocess.CalledProcessError(future.result(), LINUX_STAGES[stage][0])
-                record(stage)
-                if rest:
-                    start(rest)
-    finally:
-        try:
-            stop_groups(groups)
-        finally:
-            pool.shutdown(wait=True)
-            for _process, alive in groups:
-                os.close(alive)
+def require_current(pin, version, manifests, baseline, commit, linux):
+    """Require that every selected check of this pin still matches the source, tools and settings. Build nothing."""
+    selected = release_checks.selection(linux)
+    with graph(release_checks.products(version, manifests, baseline), commit) as gihon:
+        plan = gihon.plan(base=pin, products=selected)
+    if stale := sorted(name for name in selected if plan[name]["action"] != "reuse"):
+        raise ReleaseError(f"No completed verification for these exact release inputs: {', '.join(stale)}. "
+                           "Run the checks again")
 
 
-def check(baseline, *, expected=None, jobs=None, linux=False):
-    """Run or resume checks. A jobs limit reaches the stages, not the input identity.
+def archive_directory(pin):
+    return STATE / "registry" / pin
 
-    Publication needs only STAGES. A local release sets linux to add LINUX_STAGES.
-    """
-    version, manifests = packages()
-    tools = tool_identity()
-    identity, commit = fingerprint(baseline, tools)
-    if expected is not None and identity != expected:
-        raise ReleaseError("Local release verification inputs changed; use a new output directory")
-    directory = STATE / "checks" / identity
-    receipt_path = directory / "receipt.json"
-    receipt = load(receipt_path) if receipt_path.exists() else {
-        "schema": 1, "fingerprint": identity, "commit": commit, "version": version,
-        "baseline": baseline, "completed": []}
-    completed = receipt.get("completed")
-    if (receipt.get("schema") != 1 or receipt.get("fingerprint") != identity
-            or receipt.get("commit") != commit or receipt.get("version") != version
-            or receipt.get("baseline") != baseline or not isinstance(completed, list)
-            or completed != [stage for stage in LOCAL_STAGES if stage in completed]
-            or completed[:len(STAGES)] != list(STAGES[:len(completed)])):
-        raise ReleaseError("Invalid or incompatible check receipt; no cached stage can be reused")
-    output = directory / "registry"
-    commands = {
-        "fmt": ("cargo", "fmt", "--all", "--", "--check"),
-        "licenses": (sys.executable, "scripts/check-licenses.py"),
-        "api": ("bash", "scripts/check-release.sh", baseline, "--api-only"),
-        "features": ("bash", "scripts/check-release.sh", baseline, "--features-only"),
-        "registry": ("bash", "scripts/prepare-registry.sh", "--dry-run", str(output)),
-    }
 
-    def record(stage):
-        if fingerprint(baseline, tools)[0] != identity:
-            raise ReleaseError("Release inputs changed during check; no successful stage was recorded")
-        if stage == "registry":
-            receipt["archives"] = checked_archives(output, version, manifests, commit,
-                                                   clean=not git("status", "--porcelain", "--untracked-files=all"))
-        receipt["completed"] = [name for name in LOCAL_STAGES if name in (*receipt["completed"], stage)]
-        save(receipt_path, receipt)
-
-    env = dict(os.environ) if jobs is None else dict(os.environ, CARGO_BUILD_JOBS=str(jobs))
-    required = LOCAL_STAGES if linux else STAGES
-    for stage in required:
-        if stage in receipt["completed"]:
-            print(f"Reusing successful stage: {stage}")
-    pending = [stage for stage in required if stage not in receipt["completed"]]
-    for stage in pending:
-        if stage in STAGES:
-            run(*commands[stage], env=env, build=stage in ("api", "features", "registry"))
-            record(stage)
-    if pending := [stage for stage in pending if stage in LINUX_STAGES]:
-        if subprocess.run(["rustup", "run", LINUX_RUST, "cargo", "--version"],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
-            run("rustup", "toolchain", "install", LINUX_RUST, "--profile", "minimal", "--no-self-update")
-        run_linux(pending, env, jobs, record)
+def record_checks(gihon, pin, version, baseline, commit, linux):
+    """Validate the checks and crates of a build independently. Return and save the check receipt."""
+    _, manifests = packages(version)
+    require_current(pin, version, manifests, baseline, commit, linux)
+    output = archive_directory(pin)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".recovered-", dir=output.parent) as temporary:
+        recovered = Path(temporary, "products")
+        gihon.recover(pin, ["registry"], recovered)
+        if output.exists():
+            shutil.rmtree(output)
+        (recovered / "registry").rename(output)
     archives = checked_archives(output, version, manifests, commit,
                                 clean=not git("status", "--porcelain", "--untracked-files=all"))
-    if archives != receipt.get("archives"):
-        raise ReleaseError("Checked artifacts changed; remove this check receipt and run check again")
     private_artifacts([Path(record["path"]) for record in archives.values()])
-    if fingerprint(baseline, tools)[0] != identity:
-        raise ReleaseError("Release inputs changed during check")
+    receipt = {"schema": 2, "commit": commit, "version": version, "baseline": baseline, "manifest": pin,
+               "completed": list(LOCAL_STAGES if linux else STAGES), "archives": archives}
     save(STATE / "verified.json", receipt)
+    return receipt
+
+
+def check_receipt(record, version, baseline, commit, linux=True):
+    """Return the recorded crates of a check receipt after checking their bytes. Plan and build nothing."""
+    stages = list(LOCAL_STAGES if linux else STAGES)
+    if (not isinstance(record, dict) or record.get("schema") != 2
+            or not isinstance(record.get("manifest"), str) or not re.fullmatch(r"[0-9a-f]{64}", record["manifest"])
+            or record.get("commit") != commit or record.get("version") != version
+            or record.get("baseline") != baseline
+            or record.get("completed") not in (stages, list(LOCAL_STAGES))):
+        raise ReleaseError("Incomplete or mismatched release check receipt")
+    _, manifests = packages(version)
+    archives = checked_archives(archive_directory(record["manifest"]), version, manifests, commit, clean=True)
+    if archives != record.get("archives"):
+        raise ReleaseError("Verified registry archives changed")
+    return archives
+
+
+def check(baseline):
+    """Run or reuse the checks that publication needs. A local release adds the Linux checks to the same graph."""
+    version, manifests = packages()
+    commit = git("rev-parse", "HEAD").decode().strip()
+    selected = release_checks.selection(linux=False)
+    with graph(release_checks.products(version, manifests, baseline), commit, os.cpu_count()) as gihon:
+        build = build_recorded(gihon, STATE / "pins.json", products=selected, jobs=2)
+        for name in selected:
+            if name not in build["built"]:
+                print(f"Reusing successful check: {name}")
+        record_checks(gihon, build["digest"], version, baseline, commit, linux=False)
     print(f"Completed verification: {version}, {commit}, baseline {baseline}")
 
 
@@ -515,21 +347,15 @@ def published(name, version, commit, expected=None):
 def publish(version, baseline, resume):
     _, manifests = packages(version)
     commit = clean_pushed_main()
-    tools = tool_identity()
-    identity, _ = fingerprint(baseline, tools)
     receipt = load(STATE / "verified.json")
-    if (receipt.get("fingerprint") != identity or receipt.get("commit") != commit
-            or receipt.get("version") != version or receipt.get("baseline") != baseline
-            or (receipt.get("completed") or [])[:len(STAGES)] != list(STAGES)):
-        raise ReleaseError("No completed verification for these exact release inputs; run check BASELINE")
-    output = STATE / "checks" / identity / "registry"
-    archives = checked_archives(output, version, manifests, commit, clean=True)
-    if archives != receipt.get("archives"):
-        raise ReleaseError("Verified archives changed; publication is blocked")
+    archives = check_receipt(receipt, version, baseline, commit, linux=False)
+    require_current(receipt["manifest"], version, manifests, baseline, commit, linux=False)
     private_artifacts([Path(record["path"]) for record in archives.values()])
+    # The exact crates identify an attempt. A repeated check can have another pin for the same crates.
+    identity = {"commit": commit, "archives": {name: record["sha256"] for name, record in archives.items()}}
     path = STATE / "publications" / f"{version}.json"
-    publication = load(path) if path.exists() else {"fingerprint": identity, "commit": commit, "packages": {}}
-    if publication.get("fingerprint") != identity or publication.get("commit") != commit:
+    publication = load(path) if path.exists() else {**identity, "packages": {}}
+    if any(publication.get(key) != value for key, value in identity.items()):
         raise ReleaseError("This version has a publication attempt with different inputs; inspect its receipt")
     missing = []
     # Reconcile the exact staged archives before asking Cargo to order and upload
@@ -545,7 +371,8 @@ def publish(version, baseline, resume):
             missing.append(name)
     save(path, publication)
     if missing:
-        if fingerprint(baseline, tools)[0] != identity or clean_pushed_main() != commit:
+        require_current(receipt["manifest"], version, manifests, baseline, commit, linux=False)
+        if clean_pushed_main() != commit:
             raise ReleaseError("Release inputs or pushed main changed before upload")
         publication["packages"].update(dict.fromkeys(missing, "upload-started"))
         save(path, publication)
@@ -566,10 +393,7 @@ def verify(version):
     receipt_path = STATE / "verified.json"
     receipt = load(receipt_path) if receipt_path.exists() else {}
     expected = receipt.get("archives", {}) if (receipt.get("version"), receipt.get("commit")) == (version, commit) else {}
-    for data in manifests.values():
-        if data["package"].get("publish") in (False, []):
-            continue
-        name = data["package"]["name"]
+    for name in release_checks.published_names(manifests):
         checksum = published(name, version, commit, expected.get(name, {}).get("sha256"))
         if checksum is None:
             raise ReleaseError(f"Not published: {name} {version}")
@@ -840,7 +664,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("prepare", help="update versions, exact pins, current references and consumer lockfiles").add_argument("version", type=version_argument)
-    commands.add_parser("check", help="resume content-matched checks and one registry rehearsal").add_argument("baseline", type=version_argument)
+    commands.add_parser("check", help="run or reuse the checks and registry crates that publication needs").add_argument("baseline", type=version_argument)
     publication = commands.add_parser("publish", help="UPLOAD to crates.io from verified, clean, pushed main only")
     publication.add_argument("version", type=version_argument)
     publication.add_argument("baseline", type=version_argument)
