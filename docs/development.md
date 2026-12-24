@@ -30,6 +30,23 @@ The command prints the resulting manifest pin.
 The shared store reuses matching receipts and completed work after a failed run.
 Preflight producers do not prepare Gihon or start another graph.
 
+Release checks run the actual `npm` command on `PATH`, including its OIDC exchange for dist-tag changes.
+Hosted preflight matches publication: official Node 26.15.1 with npm 11.21.3.
+The workflow checks this npm version before it pins the graph.
+Local checks can use newer npm versions when the same behavior test passes.
+The release receipt includes the selected Node, npm, and packaging versions.
+Release checks also require `packaging==25.0` for Python wheel validation.
+
+Install the Python dependencies in the environment that runs the selected checks:
+
+```sh
+python3 -m venv target/ci-tools/python
+. target/ci-tools/python/bin/activate
+python3 -m pip install --disable-pip-version-check PyYAML==6.0.3 packaging==25.0
+```
+
+Install actionlint 1.7.11 on `PATH` to match hosted workflow validation.
+
 To use another local base or preview explicit repository-relative paths:
 
 ```sh

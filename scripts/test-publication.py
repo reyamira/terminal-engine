@@ -422,10 +422,9 @@ esac
                            "NPM_CONFIG_FETCH_RETRIES": "0", "NPM_CONFIG_AUDIT": "false"}
             for key in ("NPM_TOKEN", "NODE_AUTH_TOKEN", "NPM_ID_TOKEN"):
                 environment.pop(key, None)
-            cli = os.environ.get("NPM_CLI", "npm")
 
             def command(*args):
-                return subprocess.run([cli, *args, "--registry=" + registry], cwd=workspace, env=environment,
+                return subprocess.run(["npm", *args, "--registry=" + registry], cwd=workspace, env=environment,
                                       capture_output=True, text=True, timeout=5)
 
             result = command("publish", "./terminal-engine.tgz", "--ignore-scripts", "--provenance=false",

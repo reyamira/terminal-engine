@@ -67,7 +67,8 @@ def declarations(files, context):
     tools = {name: dict(python) for name in inputs}
     tools["planning"]["git"] = ("git", "--version")
     tools["release"].update({"bash": ("bash", "--version"), "git": ("git", "--version"),
-                             "node": ("node", "--version"), "npm": ("npm", "--version")})
+                             "node": ("node", "--version"), "npm": ("npm", "--version"),
+                             "packaging": ("python3", "-I", "-c", "import packaging; print(packaging.__version__)")})
     tools["c_abi"].update({"cc": ("cc", "--version"), "cc_target": ("cc", "-dumpmachine")})
     tools["source"].update({"cargo": ("cargo", "--version"), "rustc": ("rustc", "-Vv"),
                             "git": ("git", "--version")})
