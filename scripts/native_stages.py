@@ -2,7 +2,7 @@
 """Run one producer or check of the native SDK graph. Gihon starts this program in the private tree of a product.
 
 scripts/gihon_native_inputs.py declares the stages, their inputs and their order. Nothing here selects or schedules work.
-GIHON_DEP_NAME holds the exact output of another product. Only `compile` runs Rust or reads the Cargo cache.
+GIHON_DEP_NAME holds the exact output of another product. native_compile.py runs Rust. No stage here does.
 """
 
 import argparse
@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
 import shutil
 import signal
 import subprocess
@@ -23,11 +22,11 @@ import tempfile
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import native_package
+from native_compile import C, LIBRARY, SCRIPTS, pack, product, python, run, unwind_on_signals, usage
 from package_files import ROOT
 
-LIBRARY = "libterminal_engine_interop.so.1"
 HEADER = ROOT / "crates/c/terminal-engine-interop.h"
-C, BINDINGS, SCRIPTS = ROOT / "crates/c", ROOT / "crates/bindings", ROOT / "scripts"
+BINDINGS = ROOT / "crates/bindings"
 BASELINE_TOOL = SCRIPTS / "native-sdk-baseline.py"
 # A consumer of the Node package sees these programs and no compiler.
 NODE_RUNTIME = ("node", "npm", "bash", "dirname", "mktemp", "rm", "find", "sort", "xargs", "sha256sum", "install",
@@ -37,33 +36,8 @@ INSTALLED_RUN = {"kotlin": ["--embedded"], "swift": [], "typescript": ["--bundle
 DEADLINE = 300  # Seconds for one package, client build, check or replay, including all its processes.
 
 
-def run(*command, **options):
-    subprocess.run(list(map(str, command)), check=True, stdin=subprocess.DEVNULL, **options)
-
-
-def python(script, *arguments, **options):
-    run(sys.executable, "-I", "-B", script, *arguments, **options)
-
-
 def dependency(name):
     return Path(os.environ[f"GIHON_DEP_{name}"])
-
-
-def product():
-    """Return the output path of this product: a new file, or an existing directory for several files."""
-    return Path(os.environ["GIHON_OUTPUT"])
-
-
-def pack(directory, archive):
-    """Keep a tree with its links and executable bits in one file, without this host's owners or times."""
-    def normalize(info):
-        info.uid = info.gid = info.mtime = 0
-        info.uname = info.gname = ""
-        return info
-
-    with tarfile.open(archive, "w", format=tarfile.PAX_FORMAT) as tar:
-        for path in sorted(directory.rglob("*")):
-            tar.add(path, path.relative_to(directory), recursive=False, filter=normalize)
 
 
 def unpack(archive, directory):
@@ -102,57 +76,6 @@ def fixtures():
     return {**os.environ, "PYTHON": sys.executable, "REMOTE_FIXTURE": str(compiled / "remote_python"),
             "DEVICE_BIN": str(compiled / "terminal-engine-device"),
             "DEVICE_FIXTURE": str(SCRIPTS / "native-device-fixture.py")}
-
-
-def compile_native(_args, work):
-    """Compile the library, a later compatible library for replacement checks, the fixtures and the decoder tests."""
-    output = product()
-    library, schema = output / LIBRARY, output / "schema.json"
-    build = ("bash", C / "build-library.sh", "release", "directory")
-    run(*build, library)
-    python(C / "schema.py", "dump", library, schema, "--features", "directory")
-    contract = json.loads((C / "schema.json").read_text())
-    methods = {(method["owner"], method["name"]) for method in contract["methods"]}
-    # ABI 1.2 started with these counts. Later additions can only increase them.
-    if len(methods) != len(contract["methods"]) or len(methods) < 148 or len(contract["types"]) < 107:
-        raise ValueError("Incomplete or duplicate SDK declarations")
-    if json.loads(schema.read_text()) != contract:
-        raise ValueError("The compiled SDK does not have the full contract")
-    # This tree has no Git data, so the record names no commit. The C package adds it.
-    native_package.prepare(library, work / "record")
-    pack(work / "record", output / "record.tar")
-
-    # Simulate a later compatible SDK: other code generation, a newer ABI minor and more declarations.
-    # Today's clients must accept it, or their baseline is useless.
-    later, later_schema = output / "next.so.1", output / "next-schema.json"
-    run(*build, later, env={**os.environ, "TE_SDK_COMPAT_BUILD": "1"})
-    shutil.copyfile(schema, later_schema)
-    python(C / "contract/next-sdk.py", later_schema)
-    python(C / "schema.py", "check", later, later_schema, "--baseline", schema)
-
-    cargo = ("bash", SCRIPTS / "native-build-env.sh", "--cargo", ROOT, "cargo")
-    options = ("--offline", "--locked", "--release", "--manifest-path", C / "Cargo.toml", "--features", "directory")
-    run(*cargo, "build", *options, "-p", "terminal-engine-c", "-p", "terminal-engine-bindings",
-        "-p", "terminal-engine-remote", "--example", "remote_python", "--bin", "terminal-engine-device")
-    release = Path(os.environ["CARGO_TARGET_DIR"], "release")
-    programs = {"remote_python": release / "examples/remote_python",
-                "terminal-engine-device": release / "terminal-engine-device",
-                "decoder-properties": test_program(cargo, options)}
-    for name, program in programs.items():
-        shutil.copyfile(program, output / name)
-        run("strip", "--strip-debug", output / name)
-
-
-def test_program(cargo, options):
-    """Compile the unit tests of the C library and return their program."""
-    command = [*map(str, cargo), "test", "--lib", "--no-run", *map(str, options),
-               "--message-format=json-render-diagnostics"]
-    events = map(json.loads, subprocess.check_output(command, stdin=subprocess.DEVNULL, text=True).splitlines())
-    programs = {event["executable"] for event in events if event["reason"] == "compiler-artifact"
-                and event["target"]["name"] == "terminal_engine_interop" and event.get("executable")}
-    if len(programs) != 1:
-        raise ValueError("Expected one test program of the C library")
-    return Path(programs.pop())
 
 
 def kotlin_classes(_args, work):
@@ -361,14 +284,6 @@ def baseline(_args, work):
     python(BASELINE_TOOL, "save", sdk, checks, product() / "baseline.tar.gz", *CLIENTS)
 
 
-def usage(name, started):
-    """Report the cost of this producer. CPU includes finished children. RSS is a process maximum, not a sum."""
-    used = resource.getrusage(resource.RUSAGE_CHILDREN)
-    wall = os.times().elapsed - started
-    return (f"PROFILE phase={name} wall_s={wall:.1f} user_s={used.ru_utime:.1f} sys_s={used.ru_stime:.1f} "
-            f"max_rss_kb={used.ru_maxrss}")
-
-
 @contextlib.contextmanager
 def grouped_log(name):
     """Print the output of this producer in one piece, because others run at the same time."""
@@ -394,10 +309,6 @@ def grouped_log(name):
                 stream.write(f"{result} {name}\n{usage(name, started)}\n".encode())
 
 
-def stop(number, _frame):
-    raise SystemExit(128 + number)
-
-
 def expire(_number, _frame):
     """End the process group that Gihon made for this producer. Its own children cannot outlive the deadline."""
     print(f"The producer did not finish within {DEADLINE} seconds.", file=sys.stderr)
@@ -412,7 +323,7 @@ def main():
     commands = parser.add_subparsers(dest="stage", required=True)
     languages = {package: ("c", "csharp", "go", "kotlin", "python", "swift", "typescript")}
     languages[client] = languages[check] = languages[package]
-    for name, action in (("compile", compile_native), ("kotlin-classes", kotlin_classes),
+    for name, action in (("kotlin-classes", kotlin_classes),
                          ("node-dependencies", node_dependencies), ("typescript-compiled", typescript_compiled),
                          ("package", package), ("client", client), ("check", check), ("privacy", privacy),
                          ("decoder", decoder), ("reports", reports), ("baseline", baseline)):
@@ -440,24 +351,18 @@ def main():
     if os.getpgrp() != os.getpid():
         parser.error("Gihon starts this program in its own process group")
     os.umask(0o022)
-    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-        signal.signal(number, stop)
-    name = " ".join(sys.argv[1:3]) if len(sys.argv) > 2 else args.stage
+    unwind_on_signals()
+    # For example replay-latest-go. The digests of the baselines are not part of the name.
+    name = "-".join(word.strip("-") for word in sys.argv[1:] if "=" not in word)
+    # Clients create sockets below this directory, so its path must be short.
+    tempfile.tempdir = os.environ["TE_NATIVE_SCRATCH"]
     try:
-        if args.action is compile_native:
-            # Compiler flags contain TMPDIR, so keep Gihon's stable directory. Show the progress of this long build.
-            os.environ["LC_ALL"] = "C"
-            # The commit time must not reach compiled files. TE_NATIVE_BUILD_EPOCH replaces it for the build.
-            os.environ.pop("SOURCE_DATE_EPOCH", None)
-            started = os.times().elapsed
-            with tempfile.TemporaryDirectory(prefix="terminal-engine-") as temporary:
-                compile_native(args, Path(temporary))
-            print(usage("compile", started), file=sys.stderr)
-            return
-        # Clients create sockets with short paths here, and no caller setting comes from a home directory.
-        os.environ["TMPDIR"] = tempfile.tempdir = os.environ["TE_NATIVE_SCRATCH"]
-        with grouped_log(name), tempfile.TemporaryDirectory(prefix="te-") as temporary:
+        # A stopped child can still write while this directory is removed.
+        with grouped_log(name), tempfile.TemporaryDirectory(prefix="te-", ignore_cleanup_errors=True) as temporary:
             work = Path(temporary).resolve()
+            # Children that end without their own cleanup leave their temporary files here.
+            os.environ["TMPDIR"] = tempfile.tempdir = str(work)
+            # No caller setting comes from a home directory.
             (work / "home").mkdir()
             os.environ["HOME"] = str(work / "home")
             if args.action in (package, kotlin_classes, typescript_compiled):

@@ -7,7 +7,7 @@ usage() {
 Usage: bash crates/c/package.sh [--remote|--device|--directory] [--out-dir DIRECTORY]
        bash crates/c/package.sh --compiled DIRECTORY --commit ID --dirty true|false [--out-dir DIRECTORY]
 Build a Linux x86-64 SDK, or package the compiled output of the native SDK graph without Rust.
-DIRECTORY holds the library, its schema.json and the record.tar of scripts/native_stages.py.
+DIRECTORY holds the library, its schema.json and the record.tar of scripts/native_compile.py.
 Print the archive path. --out-dir selects its directory.
 The default SDK contains local sessions. --remote adds direct remote clients.
 --device adds approved application clients. --directory adds directory lookup.

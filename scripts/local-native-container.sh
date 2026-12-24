@@ -2,17 +2,6 @@
 # Provision once, warm download caches, then run the native gate without a network.
 set -euo pipefail
 
-# Download preparation follows dependency inputs, not unrelated source commits.
-native_download_inputs() {
-    {
-        git ls-files -z -- Cargo.lock Cargo.toml '**/Cargo.lock' '**/Cargo.toml' \
-            '.cargo/config*' '**/.cargo/config*' \
-            crates/native/libghostty-vt-sys/native/inputs.rs \
-            'crates/bindings/typescript/package*.json' | xargs -0 sha256sum
-        sha256sum "$1" | cut -d ' ' -f1
-    } | sha256sum | cut -d ' ' -f1
-}
-
 usage() {
     printf '%s\n' \
         'Usage: bash scripts/local-native-container.sh --prepare' \
@@ -23,44 +12,6 @@ usage() {
         'TE_LOCAL_NATIVE_CPUS falls back to TE_LOCAL_JOBS, then 2; TE_LOCAL_NATIVE_MEMORY defaults to 16g.' \
         'A build also needs the Gihon program that scripts/gihon.py selects. It must be static for the image.'
 }
-
-if [[ ${1:-} == --warm ]]; then
-    (($# == 1)) || exit 2
-    mkdir -p "$HOME" "$CARGO_HOME" "$CARGO_TARGET_DIR" "$ZIG_GLOBAL_CACHE_DIR/p" \
-        "$npm_config_cache" "$DOTNET_CLI_HOME" "$NUGET_PACKAGES" "$GOCACHE" /cache/sources "$ZIG_GLOBAL_CACHE_DIR/tmp"
-    pins=crates/native/libghostty-vt-sys/native/inputs.rs
-    commit=$(sed -n 's/^pub const GHOSTTY_COMMIT: &str = "\([^"]*\)";.*/\1/p' "$pins")
-    checksum=$(sed -n 's/^pub const ARCHIVE_SHA256: &str = "\([^"]*\)";.*/\1/p' "$pins")
-    archive=/cache/sources/ghostty-$commit.tar.gz
-    if [[ ! -f $archive ]]; then
-        curl --fail --location --retry 3 --connect-timeout 30 --max-time 600 \
-            "https://codeload.github.com/ghostty-org/ghostty/tar.gz/$commit" -o "$archive.part"
-        mv -- "$archive.part" "$archive"
-    fi
-    printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check -
-    cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
-    temporary=$(mktemp -d "$ZIG_GLOBAL_CACHE_DIR/tmp/prepare.XXXXXXXX")
-    trap 'rm -rf -- "$temporary"' EXIT
-    mkdir "$temporary/ghostty" "$temporary/typescript" "$temporary/expanded"
-    tar -xzf "$archive" --strip-components=1 -C "$temporary/ghostty"
-    # Fetch mode resolves packages only. It does not compile Ghostty.
-    (cd "$temporary/ghostty" && zig build --fetch=all)
-    # Zig 0.17 caches normalized archives; --system needs their expanded source trees.
-    for package in "$ZIG_GLOBAL_CACHE_DIR"/p/*.tar.gz; do
-        [[ -f $package ]] || continue
-        name=${package##*/}
-        name=${name%.tar.gz}
-        if [[ ! -d $ZIG_GLOBAL_CACHE_DIR/p/$name ]]; then
-            tar -xzf "$package" -C "$temporary/expanded"
-            mv -- "$temporary/expanded/$name" "$ZIG_GLOBAL_CACHE_DIR/p/$name"
-        fi
-    done
-    cp crates/bindings/typescript/package.json "$temporary/typescript/"
-    npm install --prefix "$temporary/typescript" --ignore-scripts --no-audit --no-fund --prefer-offline
-    native_download_inputs /runner.sh > /cache/prepared-inputs.part
-    mv -- /cache/prepared-inputs.part /cache/prepared-inputs
-    exit 0
-fi
 
 if [[ ${1:-} == --run ]]; then
     (($# == 1)) || exit 2
@@ -96,17 +47,9 @@ fi
 command -v docker >/dev/null || { echo 'Install Docker before preparing native release tools.' >&2; exit 2; }
 root=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 dockerfile=$root/scripts/local-native.Dockerfile
-# Content identity keeps old caches reusable and separates every tool-image revision.
-version=$(cat "$dockerfile" "$root/scripts/local-native-container.sh" "$root/scripts/local_native_source.py" | sha256sum)
-version=${version%% *}
-image=terminal-engine-local-native:$version
-cache_root=${TE_LOCAL_NATIVE_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/terminal-engine/local-native}
-[[ ! -L $cache_root/$version ]] || { echo 'Native tool cache must not be a symlink.' >&2; exit 2; }
-mkdir -p -- "$cache_root/$version"
-cache=$(realpath -- "$cache_root/$version")
-[[ ! -L $cache/.lock && ( ! -e $cache/.lock || -f $cache/.lock ) ]] || { echo 'Native cache lock must be a regular file.' >&2; exit 2; }
-exec 9>>"$cache/.lock"
-flock 9
+# The build context is empty, so only the Dockerfile selects the image.
+image=$(sha256sum "$dockerfile")
+image=terminal-engine-local-native:${image%% *}
 cpus=${TE_LOCAL_NATIVE_CPUS:-${TE_LOCAL_JOBS:-2}}
 memory=${TE_LOCAL_NATIVE_MEMORY:-16g}
 [[ $cpus =~ ^[1-9][0-9]*$ ]] || { echo 'TE_LOCAL_NATIVE_CPUS must be a positive integer.' >&2; exit 2; }
@@ -148,6 +91,22 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
     # An empty build context prevents source, private records and credentials entering image layers.
     docker build --platform linux/amd64 --file "$dockerfile" --tag "$image" "$snapshot/context"
 fi
+# Use this exact image, also if its tag moves later.
+image_id=$(docker image inspect --format '{{.Id}}' "$image")
+# The actual tools select the cache, because the same Dockerfile can install newer system packages.
+# Increase the layout number when the mounts, the cache paths or the meaning of cached files change.
+version=$({
+    echo 'cache-layout-1'
+    docker image inspect --format '{{json .RootFS.Layers}}{{json .Config}}' "$image_id"
+} | sha256sum)
+version=${version%% *}
+cache_root=${TE_LOCAL_NATIVE_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/terminal-engine/local-native}
+[[ ! -L $cache_root/$version ]] || { echo 'Native tool cache must not be a symlink.' >&2; exit 2; }
+mkdir -p -- "$cache_root/$version"
+cache=$(realpath -- "$cache_root/$version")
+[[ ! -L $cache/.lock && ( ! -e $cache/.lock || -f $cache/.lock ) ]] || { echo 'Native cache lock must be a regular file.' >&2; exit 2; }
+exec 9>>"$cache/.lock"
+flock 9
 # Fetch a shallow object graph, not the user's Git configuration, hooks or worktree.
 # Disabling templates also excludes any host-provided init hooks.
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
@@ -162,7 +121,7 @@ rm -- "$snapshot/work/.git/FETCH_HEAD"
 # Only this owned source directory is synchronized; private inputs never enter it.
 [[ ! -L $cache/work ]] || { echo 'Native source cache must not be a symlink.' >&2; exit 2; }
 python3 -B "$root/scripts/local_native_source.py" "$snapshot/work" "$cache/work"
-prepared_inputs=$(cd "$snapshot/work" && native_download_inputs "$root/scripts/local-native-container.sh")
+prepared_inputs=$(cd "$snapshot/work" && bash "$root/scripts/local-native-prepare.sh" --inputs)
 
 # Seed source-only inputs when available. Never import host-linked build products or credentials.
 mkdir -p "$cache/sources" "$cache/zig/p"
@@ -190,13 +149,15 @@ runner=(docker run --rm --init --platform linux/amd64 --read-only --cap-drop ALL
 if [[ -n ${TE_RELEASE_RUN:-} ]]; then runner+=(--label "terminal-engine.release-run=$TE_RELEASE_RUN"); fi
 if [[ ! -f $cache/prepared-inputs || $(<"$cache/prepared-inputs") != "$prepared_inputs" ]]; then
     # This networked phase sees no private baselines, output directories or host credentials.
-    run_container --network bridge "$image" bash /runner.sh --warm
+    run_container --network bridge \
+        --mount "type=bind,src=$root/scripts/local-native-prepare.sh,dst=/prepare.sh,readonly" \
+        "$image_id" bash /prepare.sh
 fi
-printf 'Native tool image: %s\nNative cache: %s\n' "$image" "$cache" >&2
+printf 'Native tool image: %s (%s)\nNative cache: %s\n' "$image" "$image_id" "$cache" >&2
 if [[ $prepare == true ]]; then exit 0; fi
 run_container --network none \
     --mount "type=bind,src=$gihon,dst=/opt/gihon/gihon,readonly" \
     --env TE_GIHON=/opt/gihon/gihon --env "TE_GIHON_SHA256=$gihon_sha256" \
     --mount "type=bind,src=$release/private,dst=/release/private" \
     --mount "type=bind,src=$release/native,dst=/release/native" \
-    "$image" bash /runner.sh --run
+    "$image_id" bash /runner.sh --run

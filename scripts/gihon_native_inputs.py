@@ -5,6 +5,7 @@
 `compiled` holds all Rust output and no commit. A new commit without source changes repeats only what follows it.
 `c` records the commit in BUILD.json, and every package copies that record.
 scripts/native_stages.py runs each producer in a private tree with only the sources that this file names.
+scripts/native_compile.py is the producer of `compiled`, so later stages can change without compiling the engine again.
 """
 
 from dataclasses import dataclass, replace
@@ -26,7 +27,7 @@ POLICY = "terminal-engine-native-v1"
 
 @dataclass(frozen=True)
 class Product:
-    stage: tuple[str, ...]  # Arguments of scripts/native_stages.py.
+    stage: tuple[str, ...]  # Arguments of PROGRAM.
     sources: tuple[str, ...]  # Files, or directories with only tracked files.
     # Gihon identifies each tool by its program bytes and by the output of this stable version command.
     tools: dict[str, tuple[str, ...]]
@@ -37,6 +38,7 @@ class Product:
     commit_bound: bool = False
     verify: str = ""  # The baseline label of a check. A check produces only its receipt.
     priority: int = 0  # Start long dependency chains first.
+    program: str = "scripts/native_stages.py"
 
 
 _BASH = {"bash": ("bash", "--version")}
@@ -57,8 +59,8 @@ _KOTLIN = {"kotlinc": ("kotlinc", "-version"), **_JAVA}
 _SWIFT = {"swift": ("swift", "--version")}
 _BASE = {**_BASH, **_PYTHON}
 
-_STAGES = ("scripts/native_stages.py", "scripts/native_package.py", "scripts/package_files.py",
-           "scripts/release_versions.py", MANIFEST, "crates/c/abi-policy.json")
+_COMPILER = ("scripts/native_compile.py", "scripts/native_package.py", "scripts/package_files.py")
+_STAGES = ("scripts/native_stages.py", *_COMPILER, "scripts/release_versions.py", MANIFEST, "crates/c/abi-policy.json")
 _DISTRIBUTIONS = ("scripts/native_distributions.py", "scripts/products.py")
 _BASELINE = (*_STAGES, *_DISTRIBUTIONS, "scripts/native-sdk-baseline.py",
              "scripts/artifact_privacy.py", "scripts/artifact_sensitive.py")
@@ -83,8 +85,8 @@ def _compiled(root, imported_vt):
                 if name and Path(name).name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))
                 and (Path(name).parent / "Cargo.toml").as_posix() in manifests]
     return Product(
-        ("compile",),
-        (*_STAGES, *manifests, *cargo_inputs.settings_files(root, manifests), *licenses,
+        (),
+        (*_COMPILER, *manifests, *cargo_inputs.settings_files(root, manifests), *licenses,
          "crates/c/Cargo.lock", "LICENSE-APACHE", "LICENSE-MIT", *_COMPILER_PATHS, *_SCHEMA,
          *_in("crates/c", "build-library.sh", "build.rs", "dispatch.py", "exports.map", "ffi.rs",
               "schema-compat.rs", "wait.rs", "sdk", "contract/next-sdk.py", "contract/next-sdk.rs"),
@@ -103,7 +105,8 @@ def _compiled(root, imported_vt):
         outputs=COMPILED,
         environment=("CARGO_PROFILE_RELEASE_OPT_LEVEL", "CC", "CXX", "LIBGHOSTTY_VT_SYS_CPU",
                      "LIBGHOSTTY_VT_SYS_OPTIMIZE", "TE_CI_LLD", "TE_CI_VT_MANIFEST_SHA256", "TE_NATIVE_BUILD_EPOCH"),
-        external=("cargo_configuration", *(() if imported_vt else ("zig_packages",))), priority=100)
+        external=("cargo_configuration", *(() if imported_vt else ("zig_packages",))), priority=100,
+        program=_COMPILER[0])
 
 
 _KOTLIN_PACKAGE = (*_in("crates/bindings", "generate-bindings.sh", "package-native.sh", "kotlin/CONSUMING.txt",
@@ -252,7 +255,7 @@ def declarations(root, baselines, required, bootstrap, imported_vt):
         {**_BASE, **_CC, **_ELF}, ("c",), outputs=REPORTS, environment=("CC",))
     policy = [flag for flag, chosen in (("--required", required), ("--bootstrap", bootstrap)) if chosen]
     products["upgrades"] = Product(
-        ("upgrades", *(f"--{role}={digest}" for role, digest in baselines.items()), *policy),
+        ("upgrades", *(f"--{role}={digest}" for role, (digest, _) in baselines.items()), *policy),
         _BASELINE, {**_PYTHON, **_ELF, "libc": ("ldd", "--version")}, ("c",), priority=90)
     # The saved baseline exists only if every check passed.
     products["baseline"] = Product(
@@ -270,8 +273,8 @@ def fields(root, product, settings, dirty):
         "generated": files, "isolated": True, "tools": product.tools, "target": TARGET,
         "environment": product.environment, "dependencies": product.dependencies, "outputs": product.outputs,
         "settings": {name: settings[name] for name in product.external}, "priority": product.priority,
-        "command": ["python3", "-B", "scripts/native_stages.py", *product.stage]}
-    if product.stage == ("compile",):
+        "command": ["python3", "-B", product.program, *product.stage]}
+    if product.program == _COMPILER[0]:
         declared["empty_files"] = cargo_inputs.empty_files(root, files)
     if product.commit_bound:
         declared["commit_bound"] = True

@@ -438,6 +438,7 @@ Producers receive only the settings that `scripts/gihon_packages.py` names. Othe
 In one checkout, only one of these commands runs at a time. Another command waits.
 
 Use `plan` without `--output` to see which products would be built and why. It does not run a producer.
+For `plan`, `--product` accepts every product of the graph, for example `check_go`. Use `baseline` for the complete check.
 To also name the changed files, save the input records of a build with `--inventory FILE`. Then compare them:
 
 ```sh
@@ -779,8 +780,8 @@ The native cache also keeps an isolated mirror of the candidate source. Each run
 Unchanged files keep their modification times, so Cargo can reuse earlier results. Commit times never set file times in the mirror.
 Native compilation uses the fixed `SOURCE_DATE_EPOCH` value `315532800`. A new commit time alone does not cause recompilation.
 Archive timestamps still use the candidate commit time, and `BUILD.json` still records the exact commit.
-The native launcher repeats its download step only when dependency inputs, pinned source inputs or the launcher change.
-A changed launcher or tool image starts a new native cache, so the next native build is a full build.
+The native launcher repeats its download step only when dependency inputs, pinned source inputs or the download script change.
+A changed launcher keeps the tool image and the native cache. A changed tool image starts a new cache, so the next native build is a full build.
 Browser host binaries target glibc 2.28. Native SDK binaries retain the Ubuntu 24.04 gate and their recorded glibc requirements.
 
 Keep the accepted first and latest private baselines outside the checkout.
@@ -992,8 +993,8 @@ python3 scripts/release.py handoff cleanup "$candidate"
 
 Cleanup revalidates the signed output before deleting the matching draft. It leaves public releases and tags unchanged.
 Keep private baselines, trusted hashes and accepted release records in offline storage.
-The native cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/terminal-engine/local-native/<tool-file-sha256>`.
-Its matching image is `terminal-engine-local-native:<tool-file-sha256>`.
+The native cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/terminal-engine/local-native/<tool-image-content-sha256>`.
+Its matching image is `terminal-engine-local-native:<dockerfile-sha256>`. These two values differ.
 Set `TE_LOCAL_NATIVE_CACHE_ROOT` to change the cache parent. The provision command prints the exact cache path and image tag.
 To recover disk space, remove only the selected cache version and matching image after preserving release records.
 When no browser build runs, its separate caches can also be removed:

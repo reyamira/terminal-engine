@@ -340,12 +340,10 @@ def parse_arguments():
         add_arguments(command)
         command.add_argument("--store", type=Path, default=os.environ.get("TE_SDK_GIHON_STORE") or STORE,
                              help="local store (default: TE_SDK_GIHON_STORE or target/gihon-native/store)")
-        if name != "check":
-            command.add_argument("--product", action="append", default=[],
-                                 help="select one package; repeat for more (default: all seven)")
-        else:
-            command.add_argument("--product", action="append", default=[],
-                                 help="run only this product of the graph, for example check_go; repeat for more")
+        choice = {"plan": "plan one product of the graph, for example check_go or baseline (default: all packages)",
+                  "check": "run only this product of the graph, for example check_go"}
+        command.add_argument("--product", action="append", default=[],
+                             help=choice.get(name, "select one package (default: all seven)") + "; repeat for more")
         if name in ("plan", "build", "check"):
             command.add_argument("--base", action="append", default=[], metavar="PIN",
                                  help="also reuse this trusted manifest or checkpoint; repeat for more")
@@ -374,7 +372,7 @@ def parse_arguments():
     if args.command == "check":
         if bool(args.product) == bool(args.output):
             parser.error("check needs --output for all SDKs, or --product for single checks")
-    elif not getattr(args, "completed", False) and not set(args.product) <= set(CLIENTS):
+    elif args.command != "plan" and not getattr(args, "completed", False) and not set(args.product) <= set(CLIENTS):
         parser.error(f"--product must be one of: {', '.join(CLIENTS)}")
     if args.command == "export" and bool(args.manifest) == args.completed:
         parser.error("export needs either --manifest or --completed")
