@@ -163,9 +163,15 @@ class Proof:
                 and timestamp(run["updated_at"]) <= timestamp(pr["merged_at"])):
             return False
         if run["event"] == "pull_request":
+            pull_requests = run["pull_requests"]
+            require(isinstance(pull_requests, list))
+            # GitHub can clear this association after merge. The exact merged
+            # head still binds the run; nonempty metadata must match in full.
+            associated = (any(item["number"] == pr["number"] and item["head"]["sha"] == pr["head"]["sha"]
+                              and item["base"]["sha"] == before for item in pull_requests)
+                          if pull_requests else run["head_sha"] == pr["head"]["sha"])
             if not (parents[1] == pr["head"]["sha"] and run["head_sha"] in (tested, pr["head"]["sha"])
-                    and any(item["number"] == pr["number"] and item["head"]["sha"] == pr["head"]["sha"]
-                            and item["base"]["sha"] == before for item in run["pull_requests"])):
+                    and associated):
                 return False
         elif not (run["head_sha"] == tested and run["head_branch"].startswith("gh-readonly-queue/main/")
                   and run["head_repository"]["full_name"] == REPOSITORY):
@@ -200,12 +206,13 @@ class Proof:
                 run_id = summary["id"]
                 require(type(run_id) is int and run_id > 0)
                 # Ignore unrelated recent runs; this only filters candidates.
-                # run() independently validates the authoritative list metadata.
+                # run() independently validates exact parents, policy, and associations.
                 marker = MARKER.fullmatch(summary.get("display_title", ""))
                 if not marker or marker[1] != event:
                     continue
                 if event == "pull_request" and not any(
-                        item.get("number") == pr["number"] for item in summary.get("pull_requests", [])
+                        any(item.get("number") == pr["number"] for item in summary.get("pull_requests", []))
+                        if summary.get("pull_requests") else summary.get("head_sha") == pr["head"]["sha"]
                         for pr in prs):
                     continue
                 if any(self.run(summary, before, after, pr, policy) for pr in prs):
