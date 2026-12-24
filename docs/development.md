@@ -30,7 +30,9 @@ The command prints the resulting manifest pin.
 The shared store reuses matching receipts and completed work after a failed run.
 Preflight producers do not prepare Gihon or start another graph.
 
-Release checks run the actual `npm` command on `PATH`, including its OIDC exchange for dist-tag changes.
+Release checks run the `npm` command on `PATH` against a temporary registry on the loopback interface.
+The test simulates GitHub’s OIDC service and checks that npm authenticates package uploads and `dist-tag` updates.
+It does not publish to npmjs.org or verify the live trusted-publisher configuration.
 Hosted preflight matches publication: official Node 26.15.1 with npm 11.21.3.
 The workflow checks this npm version before it pins the graph.
 Local checks can use newer npm versions when the same behavior test passes.
