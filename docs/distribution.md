@@ -214,7 +214,7 @@ GPU modes `auto` and `required` always run fresh for Gizmo acceptance, including
 They cannot reuse a base, resume pin or checkpoint.
 The source archive check calls the consumer producer directly inside its existing Gihon product, without another scheduler.
 
-All eight workspace packages target `2.0.0`, with exact local dependency versions.
+All eight workspace packages target `2.0.1`, with exact local dependency versions.
 Seven packages support registry publication. `terminal-engine-bindings` is not a registry crate.
 See the [native SDK guide](client-interfaces.md#native-c-sdk) for all seven language clients.
 
@@ -1557,7 +1557,7 @@ Install `tomlkit` for `prepare`. Use a major version bump for incompatible chang
 Prepare the next major candidate against the published `1.7.0` baseline:
 
 ```sh
-python3 scripts/release.py prepare 2.0.0
+python3 scripts/release.py prepare 2.0.1
 ```
 
 The driver accepts canonical `MAJOR.MINOR.PATCH` and `MAJOR.MINOR.PATCH-rc.N` versions, with a positive RC number.
@@ -1632,11 +1632,11 @@ For a registry-only diagnostic, `publish` requires the approved checked crates a
 It requires registry credentials and the candidate and baseline versions, in that order:
 
 ```sh
-python3 scripts/release.py publish 2.0.0 1.7.0
+python3 scripts/release.py publish 2.0.1 1.7.0
 ```
 
 To check published archive checksums and source revision without uploading,
-run `python3 scripts/release.py verify 2.0.0` from the released revision.
+run `python3 scripts/release.py verify 2.0.1` from the released revision.
 After an interrupted upload, rerun `publish` only to reconcile registry state.
 An uncertain prior upload that remains invisible stops recovery; the driver never blindly retries it.
 Conflicting bytes, a yanked version or another source revision stop publication.

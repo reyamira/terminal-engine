@@ -3776,56 +3776,56 @@
     ],
     [
       "terminal-engine",
-      "2.0.0",
+      "2.0.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-bindings",
-      "2.0.0",
+      "2.0.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-glyphon",
-      "2.0.0",
+      "2.0.1",
       null,
       null,
       "MIT OR Apache-2.0 OR Zlib"
     ],
     [
       "terminal-engine-operations",
-      "2.0.0",
+      "2.0.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-remote",
-      "2.0.0",
+      "2.0.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-render-interop",
-      "2.0.0",
+      "2.0.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-vt",
-      "2.0.0",
+      "2.0.1",
       null,
       null,
       "MIT OR Apache-2.0"
     ],
     [
       "terminal-engine-vt-sys",
-      "2.0.0",
+      "2.0.1",
       null,
       null,
       "MIT OR Apache-2.0"
