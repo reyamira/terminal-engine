@@ -187,10 +187,6 @@ jobs:
           request: ${{ env.REQUEST }}
           vt: ${{ inputs.vt }}
           zig: ${{ inputs.request == '' }}
-      # scripts/ci.py repeats this check on main unless this step was skipped.
-      - name: Note a VT build cached only by this PR
-        if: fromJSON(inputs.request || '{}').vt_pr_only == true
-        run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       # Cargo checks dependency fingerprints. Only main can refresh a snapshot.
       - name: Record runner before dependency cache restores
         id: before-cache
@@ -301,10 +297,6 @@ jobs:
           restore-keys: |
             gihon-sdk-${{ github.event_name == 'pull_request' && 'pr' || 'main' }}-
             gihon-sdk-main-
-      # scripts/ci.py repeats this check on main unless this step was skipped.
-      - name: Note SDK products cached only by this PR
-        if: startsWith(steps.sdk-record.outputs.cache-matched-key, 'gihon-sdk-pr-')
-        run: echo 'This check could reuse SDK products that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       - name: Receive the pinned SDK products
         if: steps.sdk-record.outputs.cache-matched-key != ''
         # Unusable products cost only time. The gate then builds them.

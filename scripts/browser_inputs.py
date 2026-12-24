@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 import shutil
 import subprocess
+import build_identity
 
 from cargo_inputs import configuration_digest, digest, manifests, settings_files, tree_digest
 
@@ -21,7 +22,7 @@ _PYTHON = ("python3", "-I", "-c",
            "import sys, zlib; print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION)")
 _PRODUCER = ("scripts/browser_stages.py", "scripts/browser_package.py", "scripts/package_files.py",
              "scripts/artifact_privacy.py", "scripts/artifact_sensitive.py",
-             "scripts/browser_inputs.py", "scripts/cargo_inputs.py")
+             "scripts/browser_inputs.py", *build_identity.SOURCES)
 _NOTICES = ("LICENSE-MIT", "LICENSE-APACHE", "crates/native/libghostty-vt-sys/licenses",
             "resources/ghostty/licenses", "resources/ghostty/NOTICE.txt",
             "resources/ghostty/NOTICE-dependencies.txt", "crates/wasm/licenses/HARFRUST-MIT")
@@ -191,21 +192,17 @@ def settings(product, environment, root, trees, cache=None):
     # Share this cache only within one complete fingerprint round. The graph
     # must start with a fresh dictionary for its post-build comparison.
     cache = {} if cache is None else cache
-    for tool in (("cargo", "rustc") if product in COMPILE else ("cargo",)):
-        program = Path(shutil.which(tool) or tool)
-        if program.name in ("cargo", "rustc") and program.resolve().name == "rustup":
-            program = Path(subprocess.check_output(["rustup", "which", tool], cwd=root,
-                                                   env=environment, text=True).strip())
-        values = cache.setdefault("resolved_tools", {})
-        if tool not in values:
-            values[tool] = digest(((tool, program),))
-    values = {"locale": "C"}
-    values["resolved_tools"] = json.dumps(cache["resolved_tools"], sort_keys=True)
+    parts = ("rust",)
+    if product in COMPILE:
+        target = WASM_TARGET if product in _WASM_VARIANTS else HOST_TARGET
+        parts += (f"std={target}", "zig")
+    if parts not in cache:
+        cache[parts] = json.loads(subprocess.check_output(
+            build_identity.probe(*parts), cwd=root, env=environment, text=True))
+    values = {"locale": "C", "toolchain": cache[parts]}
     if product in COMPILE:
         values.update({"cargo_locked": "true", "cargo_offline": "true", "profile": "release",
                        "incremental": "0", "native_cpu": "baseline", "native_optimize": "ReleaseFast"})
-        zig = Path(shutil.which(environment.get("ZIG") or "zig", path=environment["PATH"]) or "zig")
-        values["native_zig"] = digest((("zig", zig),))
         dependencies = environment.get("GHOSTTY_ZIG_SYSTEM_DIR")
         if dependencies:
             key = ("ghostty_dependencies", dependencies)

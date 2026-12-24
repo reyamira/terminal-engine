@@ -43,10 +43,6 @@ jobs:
           request: ${{ inputs.request }}
           vt: ${{ inputs.vt }}
           zig: ${{ inputs.request == '' }}
-      # scripts/ci.py repeats this check on main unless this step was skipped.
-      - name: Note a VT build cached only by this PR
-        if: fromJSON(inputs.request || '{}').vt_pr_only == true
-        run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       # PRs restore successful main snapshots but never publish compiled caches.
       - uses: actions/cache/restore@v4
         id: cache
@@ -67,7 +63,6 @@ jobs:
           key: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || '{}').artifact }}-contracts-${{ github.run_attempt }}
           restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || '{}').artifact }}-contracts-
           path: target/gihon-ci/progress
-      # scripts/ci.py reads the executed groups from this name after a merge.
       - name: 'Run the selected contracts: ${{ env.CONTRACT_GROUPS }}'
         id: check
         env:

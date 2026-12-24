@@ -44,7 +44,7 @@ dependency() {
 prepare_rust() {
     [[ $(rustc -vV | sed -n 's/^host: //p') == "$target" ]] || { echo "Rust does not run natively on $target." >&2; exit 2; }
     # Only pinned downloads and the checked GHOSTTY_SOURCE_ARCHIVE can supply native sources.
-    unset GHOSTTY_SOURCE_DIR GHOSTTY_ZIG_SYSTEM_DIR TE_NATIVE_SOURCE_DIR TE_CI_VT TE_CI_VT_MANIFEST_SHA256 ZIG
+    unset GHOSTTY_SOURCE_DIR GHOSTTY_ZIG_SYSTEM_DIR TE_NATIVE_SOURCE_DIR TE_CI_VT TE_CI_VT_MANIFEST_SHA256
     source "$root/scripts/native-build-env.sh"
     te_native_build_env "$root"
     cargo fetch --locked --manifest-path crates/c/Cargo.toml --target "$target"

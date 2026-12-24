@@ -33,15 +33,19 @@ import runpy
 import shutil
 import subprocess
 import tempfile
+import uuid
 
 import browser_gihon
+from build_identity import probe
 import ci_preflight
 from gihon import BOOTSTRAP_IDENTITY, Gihon, locked, repeated
 from gihon_history import build_recorded, checkpoints
 import gpu_products
 import native_platforms
 from products import BROWSER_SCOPES, CHECKS, CONTRACTS, REUSABLE, TARGET, Context, definition, owner
-from release_checks import linux_check, workspace_files
+from release_checks import LINUX_RUST, linux_check, workspace_files
+import source_inventory
+import tool_products
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = "terminal-engine-ci"
@@ -53,7 +57,7 @@ RECORDS = WORK / "records"  # Restored and saved caches, one directory for each 
 RESULT = WORK / "result"  # The result of this job.
 PROGRESS = WORK / "progress"  # The finished products of this job after a failure.
 BUNDLE = "gihon.bundle"
-CONTRIBUTORS = (ci_preflight, native_platforms, gpu_products, browser_gihon)
+CONTRIBUTORS = (ci_preflight, native_platforms, gpu_products, browser_gihon, tool_products)
 VT = "vt"
 VT_EXAMPLE = "vt_example"  # An independent program, linked with the exact archive of the VT build.
 RUNNER = "linux-x64"
@@ -69,7 +73,7 @@ VT_FILES = ("LICENSE-APACHE", "LICENSE-MIT", "crates/bindings/licenses/", "scrip
 SHARED = {**dict.fromkeys(CONTRACTS, "contracts"), "source": "source", "gpu": "vulkan"}
 COMMANDS = {
     # The hosted graph selects each contract group separately.
-    **{name: ("bash", "scripts/check-behavior.sh", name) for name in CONTRACTS},
+    **{name: ("bash", "scripts/behavior-producer.sh", name) for name in CONTRACTS},
     # Without --producer, this script is a public entry point that uses this graph.
     **{name: ("bash", "scripts/check-browser.sh", "--producer", name) for name in BROWSER_SCOPES},
     "clients": ("bash", "scripts/check-native-sdks.sh"),
@@ -78,11 +82,30 @@ COMMANDS = {
 # They always run when selected. The SDK gate probes its real tools and reuses its own products.
 FLOATING = frozenset({"clients", "wasm"})
 RECORDED = (REUSABLE - FLOATING) | {VT, VT_EXAMPLE} | {ci_preflight.PREFIX + name for name in ci_preflight.COMMANDS}
-# These settings change what a check compiles, so they belong to its receipt.
-SETTINGS = {
-    "gpu": ("CARGO_PROFILE_RELEASE_OPT_LEVEL",),
-    "clients": ("CARGO_PROFILE_RELEASE_OPT_LEVEL", "TE_CI_LLD", "TE_CI_KOTLIN_SINGLE", "TE_CI_SWIFT_ONONE"),
+# The programs and settings of each check. A record of an earlier run needs the same runner image instead,
+# but a local receipt and a partial rerun have only these identities.
+_COMPILER = ("settings", "cargo", "cc", "cxx", "ar", "ld")
+_TERMINAL = ("tic", "terminal")
+_VT_BUILD = ("zig", "native-sources")
+_HOST_TOOLS = {"bash": ("bash", "--version"), "libc": ("ldd", "--version"),
+               "python": ("python3", "-I", "-c", "import sys; print(sys.version)")}
+TOOLS = {
+    VT: {"build": probe(*_COMPILER, "rust", *_VT_BUILD)},
+    VT_EXAMPLE: {"build": probe(*_COMPILER, "rust")},
+    # behavior-producer.sh selects this toolchain itself.
+    **{name: {"build": probe(*_COMPILER, f"rust={LINUX_RUST}", *_TERMINAL)} for name in CONTRACTS},
+    "source": {"build": probe(*_COMPILER, "rust"), "git": ("git", "--version"), "tar": ("tar", "--version"),
+               "gzip": ("gzip", "--version")},
+    "gpu": {"build": probe(*_COMPILER, "rust")},
+    "wasm": {"build": probe(*_COMPILER, "rust", "std=wasm32-unknown-unknown", *_VT_BUILD),
+             "node": ("node", "-p", "JSON.stringify(process.versions)"), "npm": ("npm", "--version"),
+             "wasm_bindgen": ("target/wasm-bindgen-0.2.130/bin/wasm-bindgen", "--version")},
+    "host": {"build": probe(*_COMPILER, "rust", *_TERMINAL)},
+    "clients": {},
 }
+# The SDK gate is itself a graph. It probes the tools of every language and writes files that no receipt holds.
+# Only a rerun of the same Actions run can use its receipt. Every other run starts the gate, which reuses its products.
+RUN = "TE_RUN_ID"
 # A producer never needs a token or the Actions runtime credentials.
 PRIVATE = ("GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
 
@@ -95,11 +118,25 @@ def tracked_files():
     return git("ls-files", "-z").split("\0")[:-1]
 
 
+def is_checkout():
+    """Whether Git tracks this tree. An extracted source archive has a list of its files instead.
+
+    Such an archive can lie inside another repository, where Git commands would describe that repository.
+    """
+    return (ROOT / ".git").exists()
+
+
+def source_commit():
+    return git("rev-parse", "HEAD").strip() if is_checkout() else None
+
+
 def local_files():
-    """Return the tracked files of this worktree and new files that Git does not ignore.
+    """Return the tracked files of this worktree and new files that Git does not ignore, or those of the archive.
 
     A build can read a new file before it is in the index, so its content must be part of the local receipt.
     """
+    if not is_checkout():
+        return [*source_inventory.inventory(), source_inventory.MANIFEST]
     names = git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")[:-1]
     return sorted({name for name in names if (ROOT / name).is_file()})
 
@@ -119,20 +156,20 @@ def vt_identity():
 
 def linux_declarations(files, context):
     """Return the shared VT build and the Linux x86_64 checks that a change can select."""
-    rust = {"rustc": ["rustc", "-Vv"], "cc": ["cc", "--version"]}
+    tools = {name: {**_HOST_TOOLS, **selected} for name, selected in TOOLS.items()}
     routine = {"policy": "routine", "baseline": "none"}
     products = {
         VT: {
             # The key covers the native sources. The files are the notices and the packaging of the public archive.
             "generated": [path for path in files if path.startswith(VT_FILES)],
             "settings": {"runner": "ubuntu-24.04", "vt": vt_identity()},
-            "requires": [RUNNER, BUILDER], "target": TARGET, "tools": {**rust, "zig": ["zig", "version"]},
+            "requires": [RUNNER, BUILDER], "target": TARGET, "tools": tools[VT],
             "command": ["bash", "scripts/ci-vt-package.sh"]},
         VT_EXAMPLE: {
             "generated": sorted({*workspace_files("Cargo.lock", "crates/native", files=files), "scripts/ci-vt.py",
                                  *definition(files)}),
-            "settings": {"runner": "ubuntu-24.04"}, "requires": [RUNNER], "target": TARGET, "tools": rust,
-            "dependencies": [VT], "verify": routine,
+            "settings": {"runner": "ubuntu-24.04"}, "requires": [RUNNER], "target": TARGET,
+            "tools": tools[VT_EXAMPLE], "dependencies": [VT], "verify": routine,
             "command": ["env", "CARGO_TARGET_DIR=target/ci-vt-build", "bash", "scripts/ci-check.sh",
                         "cargo", "run", "--locked", "-p", "terminal-engine-vt", "--features", "osc-context",
                         "--example", "vt"]}}
@@ -149,8 +186,8 @@ def linux_declarations(files, context):
             command = command or common
         products[name] = {
             "generated": inputs,
-            "settings": {"runner": "ubuntu-24.04"}, "environment": SETTINGS.get(name, ()),
-            "requires": [RUNNER], "target": "wasm32-unknown-unknown" if name == "wasm" else TARGET, "tools": rust,
+            "settings": {"runner": "ubuntu-24.04"}, "environment": [RUN] if name == "clients" else [],
+            "requires": [RUNNER], "target": "wasm32-unknown-unknown" if name == "wasm" else TARGET, "tools": tools[name],
             "dependencies": [VT] if CHECKS[name].uses_vt else [],
             "verify": {"policy": context.policy, "baseline": context.baseline} if name == "clients" else routine,
             "command": ["bash", "scripts/ci-check.sh", *command]}
@@ -169,6 +206,23 @@ def declarations(context=Context(), files=None):
     return {name: {**product, "requires": product.get("requires") or [ANY_HOST]} for name, product in products.items()}
 
 
+def local_declarations(context, products):
+    """Return the declarations for this worktree or extracted source archive.
+
+    An archive names no commit. Never invent one: leave out the products that would record it.
+    """
+    declared = declarations(context, local_files())
+    if is_checkout():
+        return declared
+    bound = {name for name, product in declared.items() if product.get("commit_bound")}
+    while more := {name for name, product in declared.items()
+                   if name not in bound and not bound.isdisjoint(product.get("dependencies", ()))}:
+        bound |= more
+    if refused := sorted(bound.intersection(products)):
+        raise ValueError(f"These products record a Git commit, so they need a Git checkout: {', '.join(refused)}")
+    return {name: product for name, product in declared.items() if name not in bound}
+
+
 @contextlib.contextmanager
 def session(program=None, digest=None, store=None):
     """Yield the trusted program with this checkout as its input root. Producers get no credentials."""
@@ -182,10 +236,11 @@ def session(program=None, digest=None, store=None):
         environment |= {"TE_NATIVE_CHECKOUT": str(ROOT), "TE_GIHON_TREES": str(store / "trees"),
                         # A tool probe must never change the tools. rustup would install a missing toolchain,
                         # and its messages would become part of the identity of only the first probe.
-                        "RUSTUP_AUTO_INSTALL": "0"}
+                        "RUSTUP_AUTO_INSTALL": "0",
+                        RUN: os.environ.get("GITHUB_RUN_ID") or uuid.uuid4().hex}
         gihon = Gihon(PROJECT, program, digest, store, Path(temporary).resolve(), environment)
         gihon.input_root = ROOT
-        gihon.commit = git("rev-parse", "HEAD").strip()
+        gihon.commit = source_commit()
         yield gihon
 
 
@@ -201,7 +256,6 @@ class Record:
 
     scope: str
     pin: str
-    artifacts: dict
     reusable: frozenset
 
 
@@ -215,12 +269,12 @@ def read_records(gihon, keys, plan):
         directory = RECORDS / scope
         try:
             products = json.loads((directory / "products.json").read_text())
-            artifacts = gihon.receive(pin, products, directory / BUNDLE)["manifest"]["artifacts"]
+            gihon.receive(pin, products, directory / BUNDLE)
         except (OSError, ValueError, KeyError) as error:
             print(f"Cannot use the {scope} record ({error}); running its checks.")
             continue
         reusable = gihon.schedule(plan.with_name(f"{scope}.json"), base=(pin,))["reusable"]
-        records.append(Record(scope, pin, artifacts, frozenset(reusable)))
+        records.append(Record(scope, pin, frozenset(reusable)))
     return records
 
 
@@ -253,12 +307,9 @@ def schedule(selection, keys):
     run = wanted - reusable
     if VT not in reusable and any(VT in products[name].get("dependencies", ()) for name in run):
         run.add(VT)
-    trusted_vt = {record.artifacts[VT]["id"] for record in records if record.scope == "main" and VT in record.artifacts}
     return {"bootstrap": BOOTSTRAP_IDENTITY, "plan": pin, "context": selection["context"], "scope": selection["scope"],
             "image": selection["image"],
-            "wanted": sorted(wanted), "run": sorted(run), "base": base,
-            # A merge repeats checks that used a VT build which only the pull request wrote.
-            "vt_pr_only": VT in reusable and best.artifacts[VT]["id"] not in trusted_vt}
+            "wanted": sorted(wanted), "run": sorted(run), "base": base}
 
 
 def receive_result(gihon, result):
@@ -360,8 +411,8 @@ def require_current(gihon, context, products, build):
     Gihon checks the inputs of each producer when that producer ends. A user can still edit them afterward,
     while another producer runs. The finished products stay in the history, so a new run repeats only the changed ones.
     """
-    gihon.commit = git("rev-parse", "HEAD").strip()
-    gihon.declare(declarations(context, local_files()))
+    gihon.commit = source_commit()
+    gihon.declare(local_declarations(context, products))
     current = {name: decision["key"] for name, decision in
                gihon.run("plan", *repeated("product", products))["products"].items()}
     produced = {name: artifact["key"] for name, artifact in build["manifest"]["artifacts"].items()}
@@ -390,7 +441,7 @@ def run_local(products, context=Context(), *, program=None, digest=None, store=N
     with locked(store.with_name(store.name + ".lock")) as lock, session(program, digest, store) as gihon:
         if os.name != "nt":
             gihon.pass_fds = (lock,)
-        gihon.declare(declarations(context, local_files()))
+        gihon.declare(local_declarations(context, products))
         if explain:
             return gihon.plan(base, prior_inventory, products)
         execute = partial(execute_local, gihon, capabilities=capabilities)

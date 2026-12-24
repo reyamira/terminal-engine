@@ -4,23 +4,18 @@ Linux Vulkan retains the shared Linux VT dependency. Other native targets build
 VT with their own compiler inside the portable consumer, never a Linux archive.
 """
 
+from build_identity import SOURCES, probe
 from products import definition
 from release_checks import linux_check
 
-ENVIRONMENT = (
-    "CARGO_INCREMENTAL", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_BUILD_TARGET", "RUSTFLAGS",
-    "CARGO_ENCODED_RUSTFLAGS", "CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "LDFLAGS",
-    "LIBGHOSTTY_VT_SYS_OPTIMIZE", "LIBGHOSTTY_VT_SYS_CPU", "MACOSX_DEPLOYMENT_TARGET",
-    "SDKROOT", "VCToolsVersion", "WindowsSDKVersion", "GHOSTTY_SOURCE_ARCHIVE", "ZIG", "ZIG_LIB_DIR",
-    "RUSTUP_TOOLCHAIN", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "TERMINAL_ENGINE_GLIBC",
-    "INCLUDE", "LIB", "LIBPATH", "DEVELOPER_DIR",
-)
+SDK_ENVIRONMENT = ("SDKROOT", "DEVELOPER_DIR", "VCToolsVersion", "WindowsSDKVersion", "INCLUDE", "LIB", "LIBPATH")
+BUILD_PARTS = ("settings", "cargo", "rust", "cc", "cxx", "ar", "ld", "zig", "native-sources")
 
 
 def declarations(files, context):
     """Return native compile and physical Metal declarations without probing this host."""
     sources, _ = linux_check("vulkan", files=files)
-    sources = sorted(set(sources) | set(definition(files)) |
+    sources = sorted(set(sources) | set(definition(files)) | set(SOURCES) |
                      {"scripts/gpu_products.py", "scripts/gpu-producer.py"})
     products = {}
     for name, target, capability, backend in (
@@ -32,14 +27,13 @@ def declarations(files, context):
     ):
         hardware = name == "gpu_hardware_metal"
         tools = {
-            "rustc": ["rustc", "-Vv"], "cargo": ["cargo", "--version"],
-            "zig": ["zig", "version"], "bash": ["bash", "--version"],
+            "build": probe(*BUILD_PARTS), "bash": ["bash", "--version"],
             "python": ["python3", "--version"],
             "native_sdk": ["python3", "-B", "scripts/gpu-producer.py", "tools", backend],
         }
         products[name] = {
             "generated": sources, "target": target, "requires": [capability], "tools": tools,
-            "environment": (*ENVIRONMENT, "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT") if hardware else ENVIRONMENT,
+            "environment": (*SDK_ENVIRONMENT, "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT") if hardware else SDK_ENVIRONMENT,
             "settings": {"backend": backend, "native_vt": target},
             "verify": {"policy": "physical-metal-readback-rebind" if hardware else "native-gpu-compilation",
                        "baseline": "none"},
@@ -59,8 +53,6 @@ HOSTS = {
 }
 TARGETS = ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
            "x86_64-apple-darwin", "aarch64-apple-darwin")
-LOCAL_ENVIRONMENT = (*ENVIRONMENT, "CARGO_TARGET_DIR", "RUSTUP_HOME", "GHOSTTY_SOURCE_DIR",
-                     "GHOSTTY_ZIG_SYSTEM_DIR", "CARGO_NET_OFFLINE")
 
 
 def local_name(mode, target, host, offline=False):
@@ -85,18 +77,20 @@ def local_declarations(sources):
                         command.extend(("--backend", backend))
                     if offline:
                         command.append("--offline")
-                    tools = {"rustc": ["rustc", "-Vv"], "cargo": ["cargo", "--version"],
-                             "bash": ["bash", "--version"], "python": ["python3", "--version"]}
+                    tools = {"bash": ["bash", "--version"], "python": ["python3", "--version"]}
                     if mode == "prepare":
+                        tools["build"] = probe("settings", "rust")
                         tools["rustup"] = ["rustup", "--version"]
                     else:
-                        tools["inputs"] = ["python3", "-B", "scripts/gpu-producer.py", "local-tools", target or native]
-                    if mode in ("build", "hardware"):
-                        tools["native_sdk"] = ["python3", "-B", "scripts/gpu-producer.py", "tools", backend]
+                        tools["build"] = probe(*BUILD_PARTS, f"std={target or native}")
+                        if target:
+                            tools["private_std"] = ["python3", "-B", "scripts/gpu-producer.py", "private-std", target]
+                        if backend != "vulkan":
+                            tools["native_sdk"] = ["python3", "-B", "scripts/gpu-producer.py", "tools", backend]
                     products[local_name(mode, target, host, offline)] = {
                         "generated": sources, "target": target or native,
                         "requires": [host, "local-gpu-hardware"] if mode == "hardware" else [host],
-                        "environment": LOCAL_ENVIRONMENT, "tools": tools,
+                        "environment": () if mode == "prepare" else SDK_ENVIRONMENT, "tools": tools,
                         "verify": {"policy": f"local-gpu-{mode}", "baseline": "none"}, "command": command,
                     }
     return products

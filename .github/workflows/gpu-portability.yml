@@ -223,10 +223,6 @@ jobs:
           request: ${{ inputs.request || needs.plan.outputs.request }}
           vt: ${{ matrix.backend == 'vulkan' && inputs.vt || '' }}
           zig: ${{ matrix.backend != 'vulkan' || inputs.request == '' }}
-      # scripts/ci.py repeats this check on main unless this step was skipped.
-      - name: Note a VT build cached only by this PR
-        if: matrix.backend == 'vulkan' && fromJSON(inputs.request || '{}').vt_pr_only == true
-        run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       - name: Select compilation cache
         run: |
           echo "CACHE_PREFIX=gpu-compile-v2-$BACKEND-$RUNNER_OS-$RUNNER_ARCH-$PROVIDER-rust1.96.0-zig0.17.1-release0-" >> "$GITHUB_ENV"

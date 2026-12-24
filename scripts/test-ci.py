@@ -1,4 +1,4 @@
-"""Check that CI skips work only for changes and results that justify it."""
+"""Check that CI skips work only for changes and receipts that justify it."""
 
 import hashlib
 import json
@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import build_identity
 import ci
-import ci_evidence
 import ci_graph
 import gihon
 import products
@@ -64,6 +64,7 @@ class Routing(unittest.TestCase):
             ("crates/c/abi-policy.json", {"source", "clients"}),
             ("crates/wasm/subset-fonts.py", {"source", "browser"}),
             ("scripts/check-behavior.sh", ci.CONTRACTS | {"source"}),
+            ("scripts/behavior-producer.sh", ci.CONTRACTS | {"source"}),
             ("scripts/package_files.py", {"clients", "browser", "release"}),
             ("scripts/browser_package.py", {"browser", "release"}),
             ("scripts/native-build-env.sh",
@@ -79,7 +80,6 @@ class Routing(unittest.TestCase):
             ("Cargo.lock", ci.ROUTINE),
             ("crates/native/libghostty-vt-sys/native/inputs.rs", ci.ROUTINE),
             ("scripts/ci-vt.py", ci.ROUTINE),
-            ("scripts/ci_evidence.py", ci.ROUTINE),
             ("scripts/ci_graph.py", ci.ROUTINE),
             ("scripts/ci_preflight.py", {"browser", "privacy", "release"}),
             # No PR allocates the hosts of these checks.
@@ -96,35 +96,17 @@ class Routing(unittest.TestCase):
         self.assertEqual(ci.affected(["scripts/release.py", "crates/remote/src/lib.rs"]),
                          {"release", "source", "remote", "bindings", "host"})
 
-    def test_local_packaging_change_builds_nothing(self):
-        paths = ["scripts/browser_gihon.py", "scripts/local_release.py", "scripts/local-native.sh"]
-        with patch.object(ci, "git", return_value=b"\0".join(path.encode() for path in paths) + b"\0"):
-            checks, _ = ci.plan("pull_request", {"pull_request": {"base": {"sha": "base"}}}, "org/repo")
-        self.assertEqual(checks, {"release"})
-        self.assertEqual(ci.outdated(paths), {"release"})
-
-    def test_identical_merge_can_renew_vt_without_repeating_checks(self):
-        # The PR can have reused its own receipts of build-free checks, so main repeats those.
-        quick = {"browser", "privacy", "release"}
-        for path, expected in (("crates/native/libghostty-vt-sys/native/inputs.rs", {"vt"} | quick),
-                               ("scripts/ci-vt.py", {"vt"} | quick), ("src/lib.rs", {"vt"}),
-                               ("crates/wasm/package.json", {"browser"}), ("README.md", set())):
-            with self.subTest(path=path):
-                self.assertEqual(self.merge(path, ci.REUSABLE), expected)
-
-    def test_merge_repeats_checks_that_no_executed_pr_job_proves(self):
-        for path, proven, expected in (("src/lib.rs", ci.REUSABLE - {"gpu"}, {"gpu"}),
-                                       ("src/lib.rs", ci.REUSABLE - {"source"}, {"source", "vt"}),
-                                       ("crates/wasm/src/input.rs", ci.REUSABLE - {"wasm"}, {"browser", "wasm"}),
-                                       ("crates/c/ffi.rs", set(), {"source", "clients"})):
-            with self.subTest(path=path, proven=proven):
-                self.assertEqual(self.merge(path, proven), expected)
-
-    def merge(self, path, proven):
-        with patch.object(ci, "verified_merge", return_value=(9, "topic", "url")), \
-                patch.object(ci, "merge_evidence", return_value=set(proven)), \
-                patch.object(ci, "git", side_effect=[b"tree base head", path.encode() + b"\0"]):
-            return ci.plan("push", {"before": "base"}, "org/repo")[0]
+    def test_merge_requires_every_check_that_its_pr_required(self):
+        # A merge once dropped checks that its PR had passed, so the fan-in on main never required their receipts.
+        for paths, expected in ((["src/lib.rs"], ci.CONTRACTS | ci.BROWSER_SCOPES | {"gpu", "source"}),
+                                (["crates/wasm/package.json", "crates/c/ffi.rs"], {"browser", "clients", "source"}),
+                                (["scripts/browser_gihon.py", "scripts/local-native.sh"], {"release"}),
+                                (["README.md"], set())):
+            diff = b"".join(path.encode() + b"\0" for path in paths)
+            for event, payload in (("pull_request", {"pull_request": {"base": {"sha": "base"}}}),
+                                   ("push", {"before": "base"})):
+                with self.subTest(paths=paths, event=event), patch.object(ci, "git", return_value=diff):
+                    self.assertEqual(ci.plan(event, payload)[0], expected)
 
     def test_large_pr_and_moved_file(self):
         paths = [f"docs/{i}.md" for i in range(350)] + ["crates/c/old.rs", "crates/remote/new.rs"]
@@ -132,19 +114,17 @@ class Routing(unittest.TestCase):
 
     def test_missing_diff_base_runs_all_linux_checks(self):
         with patch.object(ci, "git", side_effect=subprocess.CalledProcessError(128, "git diff")):
-            checks, _ = ci.plan("pull_request", {"pull_request": {"base": {"sha": "missing"}}}, "org/repo")
+            checks, _ = ci.plan("pull_request", {"pull_request": {"base": {"sha": "missing"}}})
         self.assertEqual(checks, ci.ROUTINE)
 
-    def test_manual_validation_never_consults_pr_results(self):
+    def test_manual_validation_selects_its_whole_mode(self):
         full = ci.ROUTINE | {"platforms"}
         # A release builds and checks the browser archives instead of the browser checks.
         for payload, expected in (({}, full), ({"inputs": {"mode": "full"}}, full), ({"inputs": {"mode": "linux"}}, ci.ROUTINE),
                                   ({"inputs": {"mode": "release"}},
                                    full - {"browser", "host", "wasm"} | {"archives"})):
-            with self.subTest(payload=payload), patch.object(ci, "api") as api:
-                checks, _ = ci.plan("workflow_dispatch", payload, "org/repo")
-                self.assertEqual(checks, expected)
-                api.assert_not_called()
+            with self.subTest(payload=payload):
+                self.assertEqual(ci.plan("workflow_dispatch", payload)[0], expected)
 
     def test_privileged_modes_only_on_upstream_main(self):
         # The platform companion must never repeat a Linux x64 build.
@@ -155,9 +135,9 @@ class Routing(unittest.TestCase):
                 with self.subTest(mode=mode, ref=ref, fork=fork):
                     if fork or ref != "refs/heads/main":
                         with self.assertRaises(ValueError):
-                            ci.plan("workflow_dispatch", event, "org/repo")
+                            ci.plan("workflow_dispatch", event)
                     else:
-                        self.assertEqual(ci.plan("workflow_dispatch", event, "org/repo")[0], expected)
+                        self.assertEqual(ci.plan("workflow_dispatch", event)[0], expected)
 
 
 class Required(unittest.TestCase):
@@ -171,6 +151,9 @@ class Required(unittest.TestCase):
                 ({"vt"}, {planning, "vt", "vt_example"}),
                 ({"core", "privacy"}, {planning, "core", "vt_example", "preflight_privacy"}),
                 ({"clients"}, {planning, "clients", "vt_example", "preflight_c_abi"}),
+                # The browser host links the shared VT build. The WASM modules compile their own.
+                ({"host"}, {planning, "host", "vt_example"}),
+                ({"wasm"}, {planning, "wasm"}),
                 ({"platforms"}, {planning, "native_linux_arm64", "native_macos_arm64", "native_musl_x64", "gpu_metal"}),
                 ({"archives"}, {planning, "browser_archives"})):
             with self.subTest(checks=checks):
@@ -188,8 +171,7 @@ class Required(unittest.TestCase):
         self.assertEqual(started(*everything), set(ci.jobs(set())))
         for product in everything - {name for name in everything if name.startswith("preflight_")}:
             with self.subTest(product=product):
-                self.assertEqual(len(started(product) - {"any"}), 1)
-                self.assertIn("any", started(product))
+                self.assertEqual(len(started(product)), 1)
 
     def test_results_of_matrix_jobs_and_called_workflows_count(self):
         a, b, c = ({"artifact": name} for name in "abc")
@@ -199,213 +181,18 @@ class Required(unittest.TestCase):
         self.assertEqual(ci.job_results(needs), [a, b, c])
 
 
-class MergeProof(unittest.TestCase):
-    def setUp(self):
-        self.repo = "org/repo"
-        self.run = dict(event="pull_request", status="completed", conclusion="success", head_sha="head",
-                        path=".github/workflows/ci.yml", head_repository={"full_name": self.repo}, head_branch="topic",
-                        display_title="PR #9 / " + "a" * 40, html_url="https://github.com/org/repo/actions/runs/9")
-        self.tested = {"parents": [{"sha": "base"}, {"sha": "head"}], "tree": {"sha": "tree"}}
-
-    def proof(self, before="base", parents=("base", "head"), tree="tree", **changes):
-        replies = [{"workflow_runs": [self.run | changes]}, self.tested]
-        with patch.object(ci, "api", side_effect=replies):
-            return ci.verified_merge(self.repo, before, list(parents), tree)
-
-    def test_exact_merge_only(self):
-        self.assertEqual(self.proof(), (9, "topic", self.run["html_url"]))
-        for mismatch in (dict(tree="conflict resolution"), dict(before="other"),
-                         dict(before="new", parents=("new", "head")), dict(parents=("base",)),
-                         dict(head_sha="other"), dict(head_repository={"full_name": "fork/repo"}),
-                         dict(path="another.yml"), dict(event="push"), dict(display_title="PR #9"),
-                         dict(status="in_progress"), dict(head_repository=None),
-                         dict(conclusion="failure"), dict(conclusion=None), dict(conclusion="cancelled")):
-            with self.subTest(mismatch=mismatch):
-                self.assertIsNone(self.proof(**mismatch))
-
-    def test_newer_failure_blocks_an_older_success(self):
-        runs = [self.run | {"conclusion": "failure"}, self.run]
-        with patch.object(ci, "api", side_effect=[{"workflow_runs": runs}, self.tested]):
-            self.assertIsNone(ci.verified_merge(self.repo, "base", ["base", "head"], "tree"))
-
-    def test_missing_commit_cannot_suppress_push_checks(self):
-        with patch.object(ci, "api", side_effect=[{"workflow_runs": [self.run]}, OSError("missing commit")]):
-            self.assertIsNone(ci.verified_merge(self.repo, "base", ["base", "head"], "tree"))
-
-
-REPO = "org/repo"
-
-
-class GitHub:
-    """Answer the evidence API for runs that each tested one tree, given newest first."""
-
-    def __init__(self, *runs):
-        self.runs = {number: run for number, run in zip(range(len(runs), 0, -1), runs)}
-
-    def __call__(self, path):
-        path = path.removeprefix(f"repos/{REPO}/")
-        if path.startswith("actions/workflows/ci.yml/runs?"):
-            return {"workflow_runs": [self.run(number) for number in self.runs]}
-        if path.startswith("actions/runs/"):
-            _, _, number, *rest = path.split("/")
-            run = self.runs[int(number)]
-            if rest[0].startswith("artifacts?name="):
-                name = rest[0].partition("=")[2]
-                available = run.get("artifacts", [f"native-sdk-baseline-linux-x86_64-glibc-{int(number):040}"])
-                return {"artifacts": [self.artifact(int(number), name) | run.get("artifact", {})]
-                        if name in available else []}
-            jobs = run["jobs"] if rest[1] == str(run.get("attempt", 1)) else run["earlier"]
-            jobs = [dict(id=1, name=name, conclusion=result, steps=steps, run_id=int(number),
-                         run_attempt=int(rest[1]), head_sha=f"head{number}")
-                    for name, (result, steps) in jobs.items()]
-            return {"jobs": jobs, "total_count": len(jobs) + run.get("missing_jobs", 0)}
-        kind, sha = path.removeprefix("git/").split("/")
-        number = int(sha.partition("?")[0].removeprefix("tree"))
-        run = self.runs[number]
-        if kind == "commits":
-            return {"tree": {"sha": f"tree{number}"},
-                    "parents": [{"sha": "base"}, {"sha": run.get("merged", f"head{number}")}]}
-        return {"truncated": run.get("truncated", False), "tree": [
-            {"path": name, "mode": mode, "sha": blob, "type": "blob"} for name, (mode, blob) in run["tree"].items()]}
-
-    def run(self, number):
-        commit = f"{number:040}"
-        return dict(id=number, event="pull_request", path=ci_evidence.WORKFLOW, head_branch="topic",
-                    head_sha=f"head{number}", head_repository={"full_name": REPO}, html_url="url",
-                    run_attempt=self.runs[number].get("attempt", 1), display_title=f"PR #9 / {commit}",
-                    referenced_workflows=[{"sha": commit, "ref": "refs/pull/9/merge"}],
-                    ) | self.runs[number].get("run", {})
-
-    def artifact(self, number, name):
-        return dict(id=70 + number, name=name, expired=False, digest="sha256:" + "a" * 64,
-                    workflow_run={"id": number, "head_sha": f"head{number}"})
-
-
-def steps(pr_only=()):
-    markers = {name: "success" if name in pr_only else "skipped"
-               for name in (products.PR_VT_STEP, products.PR_SDK_STEP)}
-    return [{"name": name, "conclusion": conclusion} for name, conclusion in markers.items()]
-
-
-def scoped(result, scopes, **options):
-    check = products.CHECKS[scopes.split(",")[0]]
-    ran = {"name": check.scopes + scopes, "conclusion": result}
-    return {check.job: (result, [ran, *steps(**options)])}
-
-
-def contracts(result, groups="bindings,core,operations,remote", **options):
-    return scoped(result, groups, **options)
-
-
-def job(check, result, **options):
-    return {products.CHECKS[check].job: (result, steps(**options))}
-
-
-class MergeEvidence(unittest.TestCase):
-    TREE = {"src/lib.rs": ("100644", "1"), "crates/remote/src/lib.rs": ("100644", "1"),
-            "crates/bindings/swift/Client.swift": ("100644", "1")}
-    CHECKS = ci.CONTRACTS | {"source", "gpu", "clients"}
-
-    def reused(self, *runs, tree=TREE, checks=CHECKS):
-        with patch.object(ci_evidence, "api", side_effect=GitHub(*runs)), \
-                patch.object(ci_evidence, "current_files", return_value=tree):
-            return ci.merge_evidence(checks, REPO, 9, "topic")
-
-    def test_failed_run_keeps_its_unaffected_successes(self):
-        before = self.TREE | {"crates/bindings/swift/Client.swift": ("100644", "0")}
-        failed = dict(tree=before, jobs=contracts("success") | job("gpu", "success")
-                      | job("source", "success") | job("clients", "failure"))
-        self.assertEqual(self.reused(failed), ci.CONTRACTS | {"gpu"})
-
-    def test_change_since_the_executed_merge_counts_across_skipping_runs(self):
-        # Run 2 skipped the SDK job. Its tree equals the current one, but only run 1 tested clients.
-        skipped = dict(tree=self.TREE, jobs=job("clients", "skipped") | job("gpu", "cancelled"))
-        tested = dict(tree=self.TREE | {"crates/c/ffi.rs": ("100644", "0")},
-                      jobs=job("clients", "success") | job("gpu", "success"))
-        self.assertEqual(self.reused(skipped, tested), {"gpu"})
-
-    def test_only_the_executed_contract_groups_are_proven(self):
-        self.assertEqual(self.reused(dict(tree=self.TREE, jobs=contracts("success", "bindings,remote"))),
-                         {"bindings", "remote"})
-        unnamed = {products.CHECKS["core"].job:
-                   ("success", [{"name": "Run the selected contracts", "conclusion": "success"}])}
-        self.assertEqual(self.reused(dict(tree=self.TREE, jobs=unnamed)), set())
-
-    def test_browser_scopes_are_proven_separately(self):
-        checks = {"browser", "wasm", "host"}
-        self.assertEqual(self.reused(dict(tree=self.TREE, jobs=scoped("success", "wasm")), checks=checks), {"wasm"})
-        changed = self.TREE | {"crates/wasm/host/src/lib.rs": ("100644", "0")}
-        self.assertEqual(self.reused(dict(tree=changed, jobs=scoped("success", "host,wasm")), checks=checks),
-                         {"wasm"})
-
-    def test_newer_failure_on_equivalent_content_blocks_an_older_success(self):
-        success = dict(tree=self.TREE, jobs=job("gpu", "success"))
-        for result in ("failure", "timed_out", None):
-            with self.subTest(result=result):
-                self.assertEqual(self.reused(dict(tree=self.TREE, jobs=job("gpu", result)), success), set())
-        # A failure on other content does not contradict the older result.
-        other = dict(tree=self.TREE | {"src/lib.rs": ("100644", "0")}, jobs=job("gpu", "failure"))
-        self.assertEqual(self.reused(other, success), {"gpu"})
-
-    def test_changed_ci_rules_reuse_nothing(self):
-        for path in ("scripts/ci.py", "scripts/products.py", ".github/workflows/ci.yml",
-                     ".github/actions/gihon/action.yml"):
-            with self.subTest(path=path):
-                run = dict(tree=self.TREE | {path: ("100644", "0")}, jobs=contracts("success") | job("gpu", "success"))
-                self.assertEqual(self.reused(run), set())
-
-    def test_changed_compiled_inputs_outdate_results_that_selection_ignores(self):
-        for path, kept in (("src/lib.rs", set()), ("src/graphics/mod.rs", set()), ("resources/ghostty/NOTICE.txt", set()),
-                           ("crates/remote/src/lib.rs", {"core", "gpu"}),
-                           ("crates/bindings/src/lib.rs", {"core", "remote", "operations", "gpu"}),
-                           ("crates/c/terminal_engine.h", ci.CONTRACTS | {"gpu"}),
-                           ("crates/bindings/typescript/package.mjs", ci.CONTRACTS | {"gpu"}),
-                           ("scripts/artifact_privacy.py", self.CHECKS - {"clients"}),
-                           ("scripts/new-helper.sh", ci.CONTRACTS | {"gpu"}),
-                           ("scripts/release.py", self.CHECKS), ("docs/distribution.md", self.CHECKS),
-                           ("crates/operations/src/main.rs", {"core", "remote", "bindings", "gpu", "clients"})):
-            with self.subTest(path=path):
-                self.assertEqual(self.CHECKS - ci.outdated([path]), kept)
-
-    def test_slow_lookup_costs_reuse_only(self):
-        success = dict(tree=self.TREE, jobs=job("gpu", "success"))
-        with patch.object(ci_evidence, "LOOKUP_SECONDS", -1):
-            self.assertEqual(self.reused(success), set())
-
-    def test_unproven_provenance_is_not_evidence(self):
-        success = dict(tree=self.TREE, jobs=job("gpu", "success"))
-        self.assertEqual(self.reused(success), {"gpu"})
-        commit = f"{1:040}"
-        for change in (dict(run=dict(head_repository={"full_name": "fork/repo"})), dict(run=dict(head_repository=None)),
-                       dict(run=dict(event="push")), dict(run=dict(path="other.yml")),
-                       dict(run=dict(head_branch="other")),
-                       dict(run=dict(display_title=f"PR #8 / {commit}")),
-                       dict(run=dict(referenced_workflows=[])),
-                       dict(run=dict(referenced_workflows=[{"sha": "f" * 40, "ref": "refs/pull/9/merge"}])),
-                       dict(run=dict(referenced_workflows=[{"sha": commit, "ref": "refs/pull/8/merge"}])),
-                       dict(merged="other head"), dict(truncated=True), dict(missing_jobs=1)):
-            with self.subTest(change=change):
-                self.assertEqual(self.reused(success | change), set())
-
-    def test_clients_need_the_baseline_of_their_run(self):
-        success = dict(tree=self.TREE, jobs=job("clients", "success"))
-        self.assertEqual(self.reused(success), {"clients"})
-        for change in (dict(artifacts=[]), dict(artifact={"expired": True})):
-            with self.subTest(change=change):
-                self.assertEqual(self.reused(success | change), set())
-
-    def test_results_that_used_pr_only_products_prove_nothing(self):
-        def run(jobs=None, **options):
-            return dict(tree=self.TREE, jobs=jobs or contracts("success", **options)
-                        | job("clients", "success", **options) | job("source", "success", **options))
-
-        everything = ci.CONTRACTS | {"clients", "source"}
-        unmarked = {name: (result, []) for name, (result, _) in job("clients", "success").items()}
-        for case, expected in ((run(), everything), (run(pr_only=[products.PR_VT_STEP]), {"source"}),
-                               (run(pr_only=[products.PR_SDK_STEP]), everything - {"clients"}),
-                               (run(jobs=unmarked), set())):
-            with self.subTest(expected=expected):
-                self.assertEqual(self.reused(case), expected)
+class RecordTrust(unittest.TestCase):
+    def test_only_a_pr_of_this_repository_reads_a_pr_record(self):
+        records = {"RECORD_MAIN": "gihon-ci-main-1", "RECORD_PR": "gihon-ci-pr-2"}
+        for scope, expected in (("main", ""), ("", ""), ("pr", "gihon-ci-pr-2")):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as temporary:
+                selection = Path(temporary, "selection.json")
+                selection.write_text(json.dumps({"scope": scope}))
+                with patch.multiple(ci, SELECTION=selection, outputs=Mock(), summarize=Mock()), \
+                        patch.dict(ci.os.environ, records), \
+                        patch.object(ci, "pin", return_value={"run": [], "wanted": []}) as pin:
+                    ci.schedule()
+                self.assertEqual(pin.call_args.args[1], {"main": "gihon-ci-main-1", "pr": expected})
 
 
 class FakeGihon:
@@ -454,7 +241,6 @@ class Reuse(unittest.TestCase):
     def test_receipts_for_unchanged_inputs_replace_their_checks(self):
         request = self.request({"main": {"vt": "now", "core": "now", "gpu": "old"}})
         self.assertEqual((request["run"], request["base"]["products"]), (["gpu"], ["core", "vt"]))
-        self.assertFalse(request["vt_pr_only"])
 
     def test_missing_vt_is_built_only_for_a_check_that_uses_it(self):
         self.assertEqual(self.request({})["run"], ["core", "gpu", "vt"])
@@ -467,12 +253,6 @@ class Reuse(unittest.TestCase):
         self.assertEqual((request["run"], request["base"]["products"]), (["core", "gpu"], ["vt"]))
         self.assertEqual(self.request({"pr": proven}, fresh=True)["run"], ["core", "gpu", "vt"])
         self.assertEqual(self.request({"main": proven}, wanted=["vt"], fresh=True, rebuild=["vt"])["run"], ["vt"])
-
-    def test_vt_that_only_the_pr_built_is_marked_for_the_merge(self):
-        main, own = {"vt": "now main"}, {"vt": "now own", "core": "now"}
-        self.assertTrue(self.request({"main": {"vt": "old"}, "pr": own})["vt_pr_only"])
-        self.assertTrue(self.request({"main": main, "pr": own})["vt_pr_only"])
-        self.assertFalse(self.request({"main": main, "pr": {"vt": "now main", "core": "now"}})["vt_pr_only"])
 
     def test_undeclared_product_stops_the_plan(self):
         with self.assertRaisesRegex(ValueError, "unknown"):
@@ -516,12 +296,23 @@ class LocalRun(unittest.TestCase):
             gihon = Mock()
             gihon.run.return_value = {"products": {name: {"key": key} for name, key in current.items()}}
             build = {"manifest": {"artifacts": {"wasm": {"key": "1"}, "sdk": {"key": "2"}}}}
-            with patch.multiple(ci_graph, declarations=lambda *_: {}, local_files=list, git=lambda *_: "commit"):
+            with patch.multiple(ci_graph, local_declarations=lambda *_: {}, source_commit=lambda: "commit"):
                 ci_graph.require_current(gihon, products.Context(), ["sdk"], build)
         check(wasm="1", sdk="2")
         for current, changed in ((dict(wasm="3", sdk="4"), "sdk, wasm"), (dict(sdk="2"), "wasm")):
             with self.subTest(current=current), self.assertRaisesRegex(ValueError, f"run: {changed}"):
                 check(**current)
+
+
+    def test_source_archive_never_invents_a_commit(self):
+        declared = {"consumer": {}, "host": {"commit_bound": True}, "archives": {"dependencies": ["host"]},
+                    "bundle": {"dependencies": ["archives"]}}
+        with patch.multiple(ci_graph, is_checkout=lambda: False, declarations=lambda *_: declared, local_files=list,
+                            git=Mock(side_effect=AssertionError("asked Git about another repository"))):
+            self.assertIsNone(ci_graph.source_commit())
+            self.assertEqual(ci_graph.local_declarations(products.Context(), ["consumer"]), {"consumer": {}})
+            with self.assertRaisesRegex(ValueError, "Git checkout: bundle"):
+                ci_graph.local_declarations(products.Context(), ["bundle"])
 
 
 class Declarations(unittest.TestCase):
@@ -556,6 +347,13 @@ class Declarations(unittest.TestCase):
                 self.assertLessEqual(set(product.get("dependencies", ())), self.products.keys())
                 self.assertTrue(product["requires"])
 
+    def test_every_linux_check_identifies_its_build(self):
+        for name in (ci.REUSABLE - {"clients"}) | {"vt", "vt_example"}:
+            with self.subTest(name=name):
+                self.assertLessEqual({"settings", "cargo", "cc", "ld"}, set(self.products[name]["tools"]["build"]))
+        # The SDK gate probes its own tools, so no other run can use its receipt.
+        self.assertEqual(self.products["clients"]["environment"], [ci_graph.RUN])
+
     def test_every_host_computes_the_same_declarations(self):
         # A job on macOS, ARM or Windows validates the plan of the Linux job.
         for system, machine in (("Darwin", "arm64"), ("Windows", "AMD64"), ("Linux", "aarch64")):
@@ -570,6 +368,59 @@ class Declarations(unittest.TestCase):
         records = [verification("linux"), verification("full"), verification("release", native_baseline_first_sha256="a"),
                    verification("release", native_baseline_first_sha256="b"), verification("release", native_bootstrap=True)]
         self.assertEqual(len(set(records)), len(records))
+
+
+class BuildIdentity(unittest.TestCase):
+    """Local receipts depend on the programs and settings that a build really uses."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        for name in ("cc", "wrapper", "other"):
+            self.program(name, name)
+
+    def program(self, name, version):
+        path = self.directory / name
+        path.write_text(f"#!/bin/sh\necho {version}\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def identity(self, part, **environment):
+        with patch.dict(build_identity.os.environ, {"PATH": f"{self.directory}:/usr/bin:/bin", **environment}, clear=True):
+            return build_identity.identify(part)
+
+    def test_every_way_to_select_a_compiler_changes_the_identity(self):
+        other, plain = str(self.directory / "other"), self.identity("cc")
+        for name in ("CC", "HOST_CC", "TARGET_CC", "CC_x86_64-unknown-linux-gnu", "CC_x86_64_unknown_linux_gnu"):
+            with self.subTest(name=name):
+                self.assertNotEqual(self.identity("cc", **{name: other}), plain)
+        for name in ("CXX", "CC_ENABLE_DEBUG_OUTPUT"):
+            with self.subTest(name=name):
+                self.assertEqual(self.identity("cc", **{name: other}), plain)
+
+    def test_replaced_program_at_the_same_path_changes_the_identity(self):
+        # A wrapper keeps its own bytes and here also its output, so only the second word shows the change.
+        for command in ("other", "wrapper other"):
+            self.program("other", "other")
+            before = self.identity("cc", CC=command)
+            self.program("other", "updated")
+            with self.subTest(command=command):
+                self.assertNotEqual(self.identity("cc", CC=command), before)
+
+    def test_missing_selected_program_fails(self):
+        with self.assertRaises(ValueError):
+            self.identity("cc", CC="absent")
+
+    def test_settings_leave_out_locations_and_values(self):
+        plain = self.identity("settings")
+        self.assertEqual(self.identity("settings", CARGO_TARGET_DIR="/x", CARGO_HOME="/x", CARGO_TERM_COLOR="always",
+                                       GH_TOKEN="secret", EDITOR="vi"), plain)
+        for name in ("RUSTFLAGS", "CFLAGS", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "NODE_OPTIONS", "TE_CI_LLD"):
+            with self.subTest(name=name):
+                changed = self.identity("settings", **{name: "private-value"})
+                self.assertNotEqual(changed, plain)
+                self.assertNotIn("private-value", json.dumps(changed))
 
 
 class PreparedProgram(unittest.TestCase):

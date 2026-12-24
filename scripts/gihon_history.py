@@ -4,6 +4,7 @@ Gihon trusts only the pins that its caller supplies. This module keeps the pins 
 in one file outside the store. Gihon decides which products still match, and schedules the others.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -71,18 +72,34 @@ def remember(record, pin, products):
 
 def save(path, value):
     """Replace a JSON file in one durable step."""
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
-        try:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+            temporary = stream.name
             json.dump(value, stream, indent=2, sort_keys=True)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-            os.replace(stream.name, path)
-        except BaseException:
-            os.unlink(stream.name)
-            raise
-    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+        # Windows cannot rename the open temporary file or fsync a directory.
+        # Request a write-through replacement after the file itself is durable.
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            replace = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+            replace.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+            replace.restype = wintypes.BOOL
+            if not replace(temporary, str(path), 0x1 | 0x8):  # REPLACE_EXISTING | WRITE_THROUGH
+                raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            os.replace(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
+        raise
+    if os.name != "nt":
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)

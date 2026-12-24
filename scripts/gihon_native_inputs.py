@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import subprocess
 
+import build_identity
 import cargo_inputs
 from products import CLIENTS, TARGET
 
@@ -54,7 +55,9 @@ _WHEEL = {"python": ("python3", "-I", "-c",
 _ELF = {"readelf": ("readelf", "--version")}
 # Linked output also depends on the assembler, the linker and the system C library.
 _LINK = {"as": ("as", "--version"), "ld": ("ld", "--version"), "libc": ("ldd", "--version")}
-_CC = {"cc": ("cc", "-v"), **_LINK}
+# CC and CXX can select other programs, which the version of the default compiler does not show.
+_CC = {"cc": build_identity.probe("cc"), **_LINK}
+_CXX = {"cxx": build_identity.probe("cxx")}
 _NODE = {"node": ("node", "-p", "JSON.stringify(process.versions)"), "npm": ("npm", "--version")}
 _JAVA = {"java": ("java", "-version")}
 _KOTLIN = {"kotlinc": ("kotlinc", "-version"), **_JAVA}
@@ -76,15 +79,14 @@ def _in(directory, *names):
     return tuple(f"{directory}/{name}" for name in names)
 
 
-def _compiled(root, imported_vt):
+def _compiled(root, imported_vt, files):
     """Return the producer of all Rust output: the library, its compatibility build and the fixtures.
 
     IMPORTED_VT: CI supplies an attested Ghostty VT build. TE_CI_VT_MANIFEST_SHA256 identifies it, so Zig is not used.
     """
     manifests = cargo_inputs.manifests(root, MANIFEST)
     # The notices include the license files beside each local manifest.
-    licenses = [name for name in subprocess.check_output(["git", "ls-files", "-z"], cwd=root, text=True).split("\0")
-                if name and Path(name).name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))
+    licenses = [name for name in files if Path(name).name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))
                 and (Path(name).parent / "Cargo.toml").as_posix() in manifests]
     return Product(
         (),
@@ -101,7 +103,7 @@ def _compiled(root, imported_vt):
          *(path for name in ("automation", "document", "intelligence", "interaction", "model", "observability",
                              "observation", "persistence", "runtime", "terminal", "transport")
            for path in (f"src/{name}.rs", f"src/{name}"))),
-        {**_BASE, **_CC, **_ELF, "ar": ("ar", "--version"), "cargo": ("cargo", "--version"),
+        {**_BASE, **_CC, **_CXX, **_ELF, "ar": ("ar", "--version"), "cargo": ("cargo", "--version"),
          "rustc": ("rustc", "-vV"), "strip": ("strip", "--version"), "tar": ("tar", "--version"), "tic": ("tic", "-V"),
          **({} if imported_vt else {"zig": ("zig", "version")})},
         outputs=COMPILED,
@@ -168,7 +170,7 @@ _COMPILERS = {
         priority=50),
     "typescript_compiled": Product(
         ("typescript-compiled",), (*_STAGES, _HEADER, *_NODE_PACKAGE, *_COMPILER_PATHS),
-        {**_BASE, **_NODE, **_LINK, "cxx": ("c++", "-v")}, ("compiled", "node_dependencies"),
+        {**_BASE, **_NODE, **_LINK, **_CXX}, ("compiled", "node_dependencies"),
         outputs=("dist.tar", "bridge.node"), environment=("CXX", "NODE_INCLUDE_DIR"), priority=30),
 }
 
@@ -232,13 +234,16 @@ def _release(language):
     return package, replace(check, commit_bound=True)
 
 
-def declarations(root, baselines, required, bootstrap, imported_vt):
+def declarations(root, baselines, required, bootstrap, imported_vt, files=None):
     """Return every product by name.
 
     BASELINES maps each supplied role to the SHA-256 of its archive and to the languages that it preserves.
     Roles with the same archive share their replays, because these would run the same bytes twice.
+    FILES are the source files of ROOT. An extracted source archive has no Git data and must supply them.
     """
-    products = {"compiled": _compiled(root, imported_vt), **_COMPILERS,
+    if files is None:
+        files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, text=True).split("\0")[:-1]
+    products = {"compiled": _compiled(root, imported_vt, files), **_COMPILERS,
                 **{f"payload_{language}": payload for language, payload in _PAYLOADS.items()},
                 **{f"client_{language}": client for language, client in _CLIENTS.items()}}
     checks = {}
@@ -286,7 +291,10 @@ def declarations(root, baselines, required, bootstrap, imported_vt):
 
 def fields(root, product, settings, dirty):
     """Return the Gihon fields of one product. SETTINGS maps external input names to their digests."""
-    files = sorted(cargo_inputs.tracked(root, dict.fromkeys(product.sources)))
+    # Gihon runs a probe script in the private tree too, so the script is an input.
+    probed = any(set(build_identity.SOURCES) & set(command) for command in product.tools.values())
+    sources = (*product.sources, *(build_identity.SOURCES if probed else ()))
+    files = sorted(cargo_inputs.tracked(root, dict.fromkeys(sources)))
     declared = {
         # `generated` means exact files. Reviewed changes to them need no commit first.
         "generated": files, "isolated": True, "tools": product.tools, "target": TARGET,

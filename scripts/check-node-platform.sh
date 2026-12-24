@@ -75,7 +75,7 @@ if [[ $target == *-linux-musl && $inside == false ]]; then
                 -e LIBGHOSTTY_VT_SYS_CPU -e LIBGHOSTTY_VT_SYS_OPTIMIZE
                 -e CARGO_HOME=/state/cargo-home -e npm_config_cache=/state/npm)
             if [[ $stage == sdk ]]; then
-                zig=$(command -v zig) || { echo 'Install the official Zig build first.' >&2; exit 2; }
+                zig=$(command -v "${ZIG:-zig}") || { echo 'Install the official Zig build first.' >&2; exit 2; }
                 OPTIONS+=(-v "$(dirname "$(readlink -f "$zig")"):/opt/zig:ro")
             fi
             te_alpine_run "$image" "$root" "$state" bash scripts/check-node-platform.sh --inside "$stage" "$target" ;;
@@ -84,13 +84,17 @@ if [[ $target == *-linux-musl && $inside == false ]]; then
 fi
 if [[ $inside == true ]]; then
     export PATH=$PATH:/opt/zig
+    if [[ $stage == sdk ]] && ! zig version > /dev/null; then
+        echo 'This Zig program does not run in Alpine. Install the official static Zig build, or name it with ZIG.' >&2
+        exit 2
+    fi
     # Alpine Rust links musl statically by default. Procedural macros and the SDK need the shared one.
     export RUSTFLAGS='-C target-feature=-crt-static -C relocation-model=pic'
 fi
 export CARGO_TARGET_DIR=$state/cargo ZIG_GLOBAL_CACHE_DIR=$state/zig
 export PYTHON=python3 PYTHONDONTWRITEBYTECODE=1 # Gihon records the identity of this interpreter.
 # Only pinned downloads and the checked GHOSTTY_SOURCE_ARCHIVE can supply native sources.
-unset GHOSTTY_SOURCE_DIR GHOSTTY_ZIG_SYSTEM_DIR TE_NATIVE_SOURCE_DIR TE_CI_VT TE_CI_VT_MANIFEST_SHA256 TE_NODE_DEPENDENCIES ZIG
+unset GHOSTTY_SOURCE_DIR GHOSTTY_ZIG_SYSTEM_DIR TE_NATIVE_SOURCE_DIR TE_CI_VT TE_CI_VT_MANIFEST_SHA256 TE_NODE_DEPENDENCIES
 # Keep links and executable bits in one file.
 pack() {
     python3 -B -c '

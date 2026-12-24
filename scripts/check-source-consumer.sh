@@ -13,4 +13,5 @@ tar -xmzf target/packages/terminal-engine-source.tar.gz -C target/source-check
 # The extracted bytes must cover every product, not only the consumer built below.
 python3 -B scripts/source_inventory.py verify target/source-check/terminal-engine
 python3 -B target/source-check/terminal-engine/scripts/check-licenses.py
-bash scripts/check-external-consumer.sh --source target/source-check/terminal-engine --features ""
+# Call the producer. The public check-external-consumer.sh starts a graph, and this script already runs in one.
+bash scripts/check-external-consumer-producer.sh --source target/source-check/terminal-engine --features ""

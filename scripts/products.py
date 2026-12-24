@@ -29,11 +29,17 @@ class Context:
     baseline: str = "none"
     glibc: str = "2.28"  # The GNU/Linux baseline of the browser host archive.
     release: bool = False  # Require release-prepared versions in the browser archives.
+    # Only local commands select the settings below. Hosted requests keep these values.
+    tools_glibc: str = ""  # The GNU/Linux baseline of the command-line tool archives.
+    external_source: str = ""  # Another source tree for the external consumer, instead of this checkout.
+    external_features: str = "automation,document,render-cpu,render-gpu,vulkan-interop"
+    external_acceptance: str = "none"
+    external_gpu: str = "none"
 
 
 # Workflows and CI scripts choose compilers and settings, so every hosted check also depends on them.
 _DEFINITION = (".github/", "scripts/ci.py", "scripts/ci_graph.py", "scripts/ci-check.sh", "scripts/products.py",
-               "scripts/gihon.py")
+               "scripts/gihon.py", "scripts/build_identity.py", "scripts/cargo_inputs.py")
 
 
 def definition(files):
@@ -93,44 +99,34 @@ BASELINE_ARTIFACT = "native-sdk-baseline-linux-x86_64-glibc-"
 SDK_ARTIFACT = "native-sdk-package-linux-x86_64-glibc-"
 ATTESTATION_ARTIFACT = "native-sdk-attestations-linux-x86_64-glibc-"
 
-# Each of these steps runs only if its job used products that only the PR wrote.
-PR_VT_STEP = "Note a VT build cached only by this PR"
-PR_SDK_STEP = "Note SDK products cached only by this PR"
-
 
 @dataclass(frozen=True)
 class Check:
     """One CI check. Without a job, it selects a build-free product of ci_preflight.py for the plan job."""
 
-    job: str = ""  # The exact Actions job name. A merge of the same PR can accept its success.
-    scopes: str = ""  # The job runs only selected checks. This step prefix precedes their names.
-    pr_caches: tuple[str, ...] = ()
-    artifact: str = ""  # Reuse also needs this artifact, followed by the tested commit.
-
-    @property
-    def uses_vt(self):
-        return PR_VT_STEP in self.pr_caches
+    job: str = ""  # The exact Actions job name. Release evidence requires some of these jobs by name.
+    uses_vt: bool = False  # The check links the shared Linux VT product.
 
 
-_CONTRACT = Check("contracts / Selected engine, remote, binding and operation contracts",
-                  scopes="Run the selected contracts: ", pr_caches=(PR_VT_STEP,))
-_BROWSER = Check("Selected WASM and browser host checks", scopes="Run the selected browser checks: ")
+_CONTRACT = Check("contracts / Selected engine, remote, binding and operation contracts", uses_vt=True)
+_BROWSER_JOB = "Selected WASM and browser host checks"
 CONTRACTS = frozenset({"core", "remote", "bindings", "operations"})
 BROWSER_SCOPES = frozenset({"wasm", "host"})
 CHECKS = {
     **dict.fromkeys(CONTRACTS, _CONTRACT),
-    **dict.fromkeys(BROWSER_SCOPES, _BROWSER),
+    "wasm": Check(_BROWSER_JOB),  # The WASM modules compile VT for their own target.
+    "host": Check(_BROWSER_JOB, uses_vt=True),
     "source": Check("portable / Independent source consumer"),
-    "gpu": Check("gpu / vulkan / native compile and link", pr_caches=(PR_VT_STEP,)),
+    "gpu": Check("gpu / vulkan / native compile and link", uses_vt=True),
     # The seven installed SDKs, including the Node package, its CLI and its consumers.
-    "clients": Check("native / Seven installed SDKs / Linux x86_64 glibc",
-                     pr_caches=(PR_VT_STEP, PR_SDK_STEP), artifact=BASELINE_ARTIFACT),
+    "clients": Check("native / Seven installed SDKs / Linux x86_64 glibc", uses_vt=True),
     # The build-free checks of ci_preflight.py. `browser` checks npm and Cargo metadata.
     "browser": Check(),
     "privacy": Check(),
     "release": Check(),
 }
 ROUTINE = frozenset(CHECKS)
+# The checks with their own job. Gihon can reuse their receipts.
 REUSABLE = frozenset(name for name, check in CHECKS.items() if check.job)
 
 
@@ -140,7 +136,7 @@ class Area:
 
     A path is exact, a directory with a final "/", or a pattern whose "*" also matches "/".
     `checks` run when the area changes. `outdates` names other checks that compile or run
-    the area: a change does not select them, but it prevents reuse of their old results.
+    the area: a change does not select them, but their old receipts are no longer valid.
     Both together limit the Gihon inputs of a check in scripts/ci_graph.py.
     """
 
@@ -162,12 +158,14 @@ AREAS = (
     _area((), "docs/", "website/", "README.md", ".gitignore"),
 
     # CI configuration that every job depends on.
-    _area(ROUTINE, "scripts/products.py", "scripts/ci.py", "scripts/ci_graph.py", "scripts/ci_evidence.py",
-          "scripts/test-ci.py", "scripts/ci-check.sh", "scripts/ci-vt.py", "scripts/ci-vt-package.sh", "scripts/gihon.py"),
+    _area(ROUTINE, "scripts/products.py", "scripts/ci.py", "scripts/ci_graph.py", "scripts/test-ci.py",
+          "scripts/ci-check.sh", "scripts/ci-vt.py", "scripts/ci-vt-package.sh", "scripts/gihon.py",
+          "scripts/build_identity.py"),
 
     # Declarations and producers that no PR build runs. The planning tests validate every declaration.
     _area({"browser", "privacy", "release"}, "scripts/ci_preflight.py"),
-    _area({"release"}, "scripts/native_platforms.py", "scripts/gpu_products.py", "scripts/gpu-producer.py"),
+    _area({"release"}, "scripts/native_platforms.py", "scripts/gpu_products.py", "scripts/gpu-producer.py",
+          "scripts/tool_products.py"),
 
     # Tools with exactly known users. The release check is scripts/test-release-tools.py in the
     # plan job. No PR build runs the release driver, its trust checks or the local producers.
@@ -183,13 +181,14 @@ AREAS = (
           "scripts/check-release.sh", "scripts/check-api.py", "scripts/check-api-test.py",
           "scripts/api_surface.py", "scripts/release_checks.py", "scripts/registry_packages.py",
           "scripts/fixtures/registry-consumer/", "scripts/check-path-reproducibility.py",
-          "scripts/package-tools.sh", "scripts/install-native-sdk.sh", "scripts/install-vt.sh",
+          "scripts/package-tools.sh", "scripts/package-tools-producer.sh", "scripts/install-native-sdk.sh", "scripts/install-vt.sh",
           "scripts/test-release-tools.py"),
     # The product graph of the seven SDKs. The local browser and release graphs share its helpers.
     _area({"clients", "release"}, "scripts/gihon_packages.py", "scripts/gihon_native_inputs.py",
           "scripts/gihon_history.py", "scripts/cargo_inputs.py"),
     # The hosted source job and the local release run the same package and consumer check.
     _area({"source"}, "scripts/check-source-consumer.sh", "scripts/package-source.sh",
+          "scripts/check-external-consumer.sh", "scripts/check-external-consumer-producer.sh",
           "scripts/source_inventory.py"),
     _area({"browser", "clients", "release"}, "scripts/package_files.py"),
     _area({"browser", "release"}, "scripts/browser_package.py", "scripts/browser_stages.py"),
@@ -234,7 +233,7 @@ AREAS = (
     _area(BROWSER_SCOPES, "scripts/check-browser.sh"),
     _area({"browser"}, ".github/workflows/browser-artifacts.yml"),
 
-    _area(CONTRACTS | {"source"}, "scripts/check-behavior.sh"),
+    _area(CONTRACTS | {"source"}, "scripts/check-behavior.sh", "scripts/behavior-producer.sh"),
     _area(CONTRACTS, ".github/workflows/behavior.yml"),
     _area({"clients"}, ".github/workflows/native-sdk.yml"),
     # The SDK gate can call a new helper before this table names it.

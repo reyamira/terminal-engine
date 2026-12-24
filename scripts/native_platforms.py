@@ -21,6 +21,7 @@ import sys
 import tarfile
 
 sys.dont_write_bytecode = True
+import build_identity
 import cargo_inputs
 import gihon_native_inputs
 from products import definition
@@ -71,10 +72,10 @@ INTEL = "native_macos_x64"  # Its host always needs an explicit request.
 CHECKS = {name: HOSTS[name.partition("_")[2]].target
           for name in dict.fromkeys((*(name for scope in SCOPES.values() for name in scope), INTEL))}
 
-# These settings change what a host compiles. A container gets only the ones that its script passes.
-_SETTINGS = ("CARGO_BUILD_TARGET", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CC", "CFLAGS", "CPPFLAGS", "CXX", "CXXFLAGS",
-             "GHOSTTY_SOURCE_ARCHIVE", "LDFLAGS", "LIBGHOSTTY_VT_SYS_CPU", "LIBGHOSTTY_VT_SYS_OPTIMIZE",
-             "MACOSX_DEPLOYMENT_TARGET", "NODE_INCLUDE_DIR", "RUSTFLAGS", "SDKROOT", "TERMINAL_ENGINE_GLIBC", "TIC")
+# A container gets only these settings of its host.
+_CONTAINER_SETTINGS = ("CARGO_PROFILE_RELEASE_OPT_LEVEL", "LIBGHOSTTY_VT_SYS_CPU", "LIBGHOSTTY_VT_SYS_OPTIMIZE")
+# The shared probe covers the settings of all compilers. Only these producers read the other ones.
+_HOST_SETTINGS = ("NODE_INCLUDE_DIR", "SOURCE_DATE_EPOCH", "TE_NATIVE_BUILD_EPOCH", "TE_SDK_COMPAT_BUILD")
 _BASH = {"bash": ("bash", "--version")}
 _PYTHON = {"python": ("python3", "-I", "-c",
                       "import sys, zlib; print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION)")}
@@ -82,15 +83,13 @@ _WHEEL = {"python": ("python3", "-I", "-c",
                      "import sys, zlib; from importlib.metadata import version; "
                      "print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION, *(f'{name}=={version(name)}' for name in "
                      "('build', 'packaging', 'pyproject_hooks', 'setuptools', 'wheel')))")}
-_RUST = {"cargo": ("cargo", "--version"), "rustc": ("rustc", "-vV")}
-_ZIG = {"zig": ("zig", "version")}
-_TIC = {"tic": ("tic", "-V")}
 _NODE = {"node": ("node", "-p", "JSON.stringify(process.versions)"), "npm": ("npm", "--version")}
 _VIM = {"vim": ("vim", "--version")}
-_LINUX = {"as": ("as", "--version"), "ld": ("ld", "--version"), "libc": ("ldd", "--version"),
-          "readelf": ("readelf", "--version")}
+_LINUX = {"as": ("as", "--version"), "libc": ("ldd", "--version"), "readelf": ("readelf", "--version")}
 # The SDK holds the headers and the stubs of the system libraries. The system itself has no other version command.
-_DARWIN = {"ld": ("ld", "-v"), "sdk": ("xcrun", "--sdk", "macosx", "--show-sdk-version"), "system": ("sw_vers",)}
+_DARWIN = {"sdk": ("xcrun", "--sdk", "macosx", "--show-sdk-version"), "system": ("sw_vers",)}
+# These probes also follow overrides such as CC and RUSTC_WRAPPER to the programs that they select.
+_COMPILE = {"build": build_identity.probe("settings", "cargo", "rust", "cc", "cxx", "ar", "ld", "zig", "tic")}
 
 _PACK = ("scripts/native_compile.py", "scripts/native_package.py", "scripts/package_files.py")
 _HEADER = "crates/c/terminal-engine-interop.h"
@@ -105,7 +104,7 @@ def checks(scope, intel=False):
 def _products(files):
     """Return the producers and checks as {name: (host, script, stage, sources, tools, extra fields)}."""
     # The SDK gate compiles the same library and packages in private trees, which proves these input lists.
-    sdk = gihon_native_inputs.declarations(ROOT, {}, False, False, False)
+    sdk = gihon_native_inputs.declarations(ROOT, {}, False, False, False, files)
     compiled = sdk["compiled"].sources
     hosted = tuple(definition(files))
     products = {}
@@ -122,11 +121,11 @@ def _products(files):
         script = MUSL if host.musl else NATIVE
         scripts = (NATIVE, *((MUSL, CONTAINER) if host.musl else ()))
         alpine = {"alpine": ("bash", MUSL, "tools"), "docker": ("docker", "--version")}
-        compiler = {"cc": ("cc", "-v")}
+        compiler = {"build": build_identity.probe("settings", "cc", "ld")}
         verify = {"policy": POLICY, "baseline": "none"}
         products |= {
             f"{key}_library": (host, script, "library", (*scripts, *compiled, "scripts/report-native-runtime.py"),
-                               tools(host, alpine=alpine, native={**compiler, **_PYTHON, **_RUST, **_ZIG, **_TIC}),
+                               tools(host, alpine=alpine, native={**_COMPILE, **_PYTHON}),
                                {"outputs": (host.library, "runtime.json", "schema.json"), "priority": 100}),
             f"{key}_c": (host, script, "c",
                          (*scripts, _HEADER, "scripts/native-platform-proof.c", *hosted,
@@ -135,7 +134,7 @@ def _products(files):
                          {"dependencies": (f"{key}_library",), "verify": verify, "priority": 10}),
             # The notices of a wheel come from the locked Rust sources of the library.
             f"{key}_wheel": (host, script, "wheel", (*scripts, *compiled, *sdk["payload_python"].sources),
-                             tools(host, alpine=alpine, native={**_WHEEL, **_RUST}),
+                             tools(host, alpine=alpine, native={**_WHEEL, "build": build_identity.probe("cargo", "rust")}),
                              {"dependencies": (f"{key}_library",)}),
             f"{key}_python": (host, script, "python",
                               (*scripts, *hosted, *(file for file in sdk["check_python"].sources
@@ -157,11 +156,12 @@ def _products(files):
                            (*scripts, *compiled, *_PACK, _HEADER, "crates/c/build-target.sh", "crates/c/abi-policy.json",
                             "scripts/release_versions.py"),
                            # The Alpine build uses the Zig program of its host.
-                           tools(host, alpine={**build, **_ZIG},
-                                 native={"cc": ("cc", "-v"), **_PYTHON, **_RUST, **_ZIG, **_TIC}),
+                           tools(host, alpine={**build, "zig": build_identity.probe("zig")},
+                                 native={**_COMPILE, **_PYTHON}),
                            {"priority": 100}),
             f"{key}_packages": (host, NODE, "packages", (*scripts, *_PACK, *node),
-                                tools(host, alpine=build, native={"cxx": ("c++", "-v"), **_PYTHON, **_NODE}),
+                                tools(host, alpine=build, native={
+                                    "build": build_identity.probe("settings", "cxx", "ld"), **_PYTHON, **_NODE}),
                                 {"dependencies": (f"{key}_sdk",), "outputs": ("archives.tar", "stage.tar")}),
             key: (host, NODE, "consumer",
                   (*scripts, *hosted, "crates/bindings/typescript/check-package.mjs", "crates/bindings/typescript/tests",
@@ -194,12 +194,16 @@ def declarations(files, _context=None):
     """Return the Gihon fields of every product. FILES are the tracked files of this checkout."""
     products = _products(files)
     declared = {}
-    inputs = _expand(files, [sources for _host, _script, _stage, sources, _tools, _extra in products.values()])
+    # Gihon runs a probe script in the private tree too, so the script is an input.
+    inputs = _expand(files, [
+        (*sources, *(build_identity.SOURCES if {"build", "zig"} & tools.keys() else ()))
+        for _host, _script, _stage, sources, tools, _extra in products.values()])
     for generated, (name, (host, script, stage, _sources, tools, extra)) in zip(inputs, products.items()):
         declared[name] = {
             "generated": generated, "isolated": True, "empty_files": cargo_inputs.empty_files(ROOT, generated),
-            "tools": tools, "environment": _SETTINGS, "requires": [host.capability], "target": host.target,
-            "command": ["bash", script, stage, host.target], **extra}
+            "tools": tools, "environment": _CONTAINER_SETTINGS if host.musl else _HOST_SETTINGS,
+            "requires": [host.capability],
+            "target": host.target, "command": ["bash", script, stage, host.target], **extra}
     return declared
 
 

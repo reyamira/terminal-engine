@@ -51,6 +51,7 @@ Gihon runs the same scoped WASM and host products as routine CI.
 
 The WASM scope builds development-profile base and WebGPU modules, then runs the existing Node checks.
 The host scope runs the existing Rust library and binary checks, including loopback WebSocket, PTY, and Iroh checks.
+The host scope links the shared VT product, which Gihon builds once and reuses. The WASM scope compiles VT for its own target.
 These checks create no release archives and do not run the release producer.
 They need no browser, Bashkit installation, generated fonts, or GPU.
 They do not prove browser rendering or GPU behavior.
@@ -248,14 +249,21 @@ Neither run contains the new CPU-time and runner snapshots needed to distinguish
 
 ## Run the behavior contracts locally
 
+Prepare the pinned Gihon CLI before running the public behavior command:
+
 ```sh
+python3 -B scripts/gihon.py --prepare-crate
 bash scripts/check-behavior.sh all
 ```
 
-This runs the same Linux contract groups, filters, features and Rust 1.96.0 compiler as hosted CI.
+The command uses the shared Gihon graph, including its verified VT dependency and completion receipts.
+It runs the same Linux contract groups, filters, features and Rust 1.96.0 compiler as hosted CI.
 For a focused change, name the groups, for example `bash scripts/check-behavior.sh remote,bindings`.
 The groups are `core`, `remote`, `bindings` and `operations`. Each group keeps its own feature set.
-Compiled files stay in `target/behavior/cargo`. The command prints build and test durations.
+Gihon reuses matching check receipts and completed work after a failed run.
+Compiled files stay in `target/behavior/cargo`.
+Executed checks print build and test durations; the command prints each product's decision.
+The graph calls `scripts/behavior-producer.sh` internally. That producer does not start another graph.
 
 ## Build and examples
 
