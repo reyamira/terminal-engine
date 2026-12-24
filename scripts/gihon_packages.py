@@ -65,6 +65,7 @@ def absolute(value):
 def producer_environment(state):
     """Return the complete environment of the tool probes and producers."""
     environment = {name: os.environ[name] for name in INHERITED if os.environ.get(name)}
+    environment["RUSTUP_AUTO_INSTALL"] = "0"
     if os.environ.get("GHOSTTY_SOURCE_DIR"):
         raise ValueError("Unset GHOSTTY_SOURCE_DIR; the packages need the pinned native sources")
     imported_vt = os.environ.get("TE_CI_VT")
@@ -97,7 +98,7 @@ def producer_environment(state):
     programs.mkdir()
     # rustup can select a toolchain by directory, but probes and producers run in different ones.
     rust = Path(subprocess.check_output(["rustc", "--print", "sysroot"], cwd=ROOT, text=True,
-                                        env={**environment, "PATH": path}).strip(), "bin")
+                                        env={**environment, "PATH": path}, timeout=10).strip(), "bin")
     for tool in ("cargo", "rustc"):
         (programs / tool).symlink_to(rust / tool)
     if not imported_vt:

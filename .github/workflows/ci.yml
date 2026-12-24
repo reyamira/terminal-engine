@@ -126,7 +126,7 @@ jobs:
   vt:
     name: Build shared Linux Ghostty VT
     needs: plan
-    if: needs.plan.outputs.vt != ''
+    if: needs.plan.outputs.vt != '' && fromJSON(needs.plan.outputs.request || '{}').artifact != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -138,6 +138,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+        timeout-minutes: 5
       - uses: ./.github/actions/gihon
         with:
           request: ${{ needs.plan.outputs.request }}
@@ -217,6 +218,7 @@ jobs:
           subject-path: ghostty-vt.tar.gz
           create-storage-record: false
       - uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+        timeout-minutes: 5
         with:
           version: 1.5.0
       - name: Push the attested archive under its native input key
@@ -383,7 +385,9 @@ jobs:
     name: Selected WASM and browser host checks
     # The host contracts link the shared VT build. A reused build skips its producer.
     needs: [plan, vt]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.browser_scope != '' }}
+    if: >-
+      ${{ !cancelled() && !failure() && needs.plan.outputs.browser_scope != '' &&
+          fromJSON(needs.plan.outputs.request || '{}').artifact != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -403,19 +407,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+        timeout-minutes: 5
         with:
           targets: ${{ env.WASM == 'true' && 'wasm32-unknown-unknown' || '' }}
       - uses: actions/setup-node@v4
+        timeout-minutes: 5
         if: env.WASM == 'true'
         with:
           node-version: '24'
-      # Only the WASM modules compile VT here.
-      - uses: mlugg/setup-zig@v2
-        if: env.WASM == 'true'
-        with:
-          version: 0.17.1
-          use-cache: false # The cache below owns the Zig build caches.
-          use-tool-cache: true # Zig reuses its output only when its own path is stable.
       # PRs only restore. Cargo and Zig check every restored output against the current sources.
       - uses: actions/cache/restore@v4
         id: browser-cache
@@ -432,27 +431,41 @@ jobs:
           restore-keys: |
             browser-check-v3-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-${{ env.BROWSER_CACHE_SCOPE }}-
             browser-check-v3-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-wasm0.2.130-
-      # Reuse the trusted release tool cache before compiling the same pinned CLI.
-      # Match its complete path list: Actions includes the paths in the cache version.
-      - name: Restore pinned browser release tools
+      # The release build saves the same pinned CLI under this key.
+      - name: Restore the pinned wasm-bindgen tool
         if: env.WASM == 'true' && steps.browser-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
-          path: |
-            target/wasm-bindgen-0.2.130/bin/wasm-bindgen
-            target/browser-tools/bin/cargo-zigbuild
-          key: browser-tools-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-wasm0.2.130-zigbuild0.25.0
+          path: target/wasm-bindgen-0.2.130/bin/wasm-bindgen
+          key: browser-bindgen-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-wasm0.2.130
       - name: Install the pinned wasm-bindgen tool
+        id: bindgen
         if: env.WASM == 'true'
+        timeout-minutes: 10
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/browser-tool-build
         run: |
-          [[ -x target/wasm-bindgen-0.2.130/bin/wasm-bindgen ]] ||
-            cargo install wasm-bindgen-cli --bin wasm-bindgen --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
+          tool=target/wasm-bindgen-0.2.130/bin/wasm-bindgen
+          if [[ $("$tool" --version 2>/dev/null) != 'wasm-bindgen 0.2.130' ]]; then
+            cargo install wasm-bindgen-cli --bin wasm-bindgen --version 0.2.130 --locked --force --root target/wasm-bindgen-0.2.130
+            [[ $("$tool" --version) == 'wasm-bindgen 0.2.130' ]]
+            echo 'installed=true' >> "$GITHUB_OUTPUT"
+          fi
+      # Save now: a later check failure must not discard the installed tool.
+      - name: Save the verified wasm-bindgen tool
+        if: >-
+          steps.bindgen.outputs.installed == 'true' && github.ref == 'refs/heads/main' &&
+          !github.event.pull_request && !github.event.repository.fork
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: target/wasm-bindgen-0.2.130/bin/wasm-bindgen
+          key: browser-bindgen-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-wasm0.2.130
       - uses: ./.github/actions/gihon
         with:
           request: ${{ needs.plan.outputs.request }}
           vt: ${{ needs.vt.outputs.result }}
+          zig: ${{ env.WASM }} # Only the WASM modules compile VT here.
       - uses: actions/cache/restore@v4
         id: progress
         with:

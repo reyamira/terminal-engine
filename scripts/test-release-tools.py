@@ -15,6 +15,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 import zipfile
+import urllib.error
+import urllib.request
 
 sys.dont_write_bytecode = True
 import gihon
@@ -590,12 +592,16 @@ class GihonCrate(unittest.TestCase):
         return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
     def test_unverified_source_never_reaches_extraction_or_the_toolchain(self):
+        def download(command, **options):
+            Path(command[-1]).write_bytes(b"untrusted source")
+
         with (patch.object(gihon, "PREPARED", self.root / "prepared"),
-              patch.object(gihon.urllib.request, "urlopen", return_value=io.BytesIO(b"untrusted source")),
+              patch.dict(os.environ, {"CARGO_HOME": str(self.root / "cargo")}),
               patch.object(gihon.tarfile, "open", side_effect=AssertionError("unverified archive was opened")),
-              patch.object(gihon.subprocess, "run", side_effect=AssertionError("unverified source reached a tool"))):
+              patch.object(gihon.subprocess, "run", side_effect=download) as run):
             with self.assertRaisesRegex(ValueError, "crate SHA-256 mismatch"):
                 gihon.prepare_crate()
+        self.assertEqual(run.call_count, 1, "unverified source reached the compiler")
 
     def test_pinned_source_preserves_its_lockfile(self):
         archive, checksum = self.crate()
@@ -673,7 +679,7 @@ class GihonCrate(unittest.TestCase):
         with (patch.object(gihon, "PREPARED", prepared),
               patch.object(gihon, "PROGRAM_NAME", "gihon.exe"),
               patch.object(gihon, "PREPARED_IDENTITY", identity),
-              patch.object(gihon.urllib.request, "urlopen", side_effect=AssertionError("unexpected download")),
+              patch.object(gihon, "crate_source", side_effect=AssertionError("unexpected download")),
               patch.object(gihon.subprocess, "run", side_effect=AssertionError("unexpected tool"))):
             record = gihon.prepare_crate()
         self.assertEqual(record["program"], str(program))
@@ -693,6 +699,44 @@ class GihonCrate(unittest.TestCase):
                 record = gihon.prepare_crate()
         self.assertEqual((stopped.exception.code, output.getvalue()), (1, ""))
         self.assertEqual(record["sha256"], hashlib.sha256(b"built program").hexdigest())
+
+    def test_verified_registry_source_survives_a_later_compiler_failure(self):
+        archive, checksum = self.crate()
+        cargo_home = self.root / "cargo"
+        registry = cargo_home / "registry/cache/registry"
+        registry.mkdir(parents=True)
+        archive.replace(registry / f"gihon-{gihon.GIHON_CRATE_VERSION}.crate")
+        prepared = self.root / "version/target"
+        with (patch.object(gihon, "PREPARED", prepared),
+              patch.object(gihon, "GIHON_CRATE_SHA256", checksum),
+              patch.dict(os.environ, {"CARGO_HOME": str(cargo_home)}),
+              patch.object(gihon.subprocess, "run", side_effect=FileNotFoundError("rustup"))):
+            with self.assertRaisesRegex(FileNotFoundError, "rustup"):
+                gihon.prepare_crate()
+            registry.rename(self.root / "removed-registry")
+            work = self.root / "retry"
+            work.mkdir()
+            source = gihon.crate_source(work)
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), checksum)
+
+    def test_source_download_has_a_total_deadline_and_keeps_no_unverified_cache(self):
+        with (patch.object(gihon, "PREPARED", self.root / "prepared"),
+              patch.dict(os.environ, {"CARGO_HOME": str(self.root / "cargo")}),
+              patch.object(gihon.subprocess, "run",
+                           side_effect=subprocess.TimeoutExpired("download", gihon.DOWNLOAD_TIMEOUT)) as run):
+            with self.assertRaisesRegex(ValueError, "source download failed"):
+                gihon.prepare_crate()
+        self.assertEqual(run.call_args.kwargs["timeout"], gihon.DOWNLOAD_TIMEOUT)
+        self.assertFalse((self.root / "source.crate").exists())
+
+    def test_transient_source_failure_retries_once_inside_the_download_child(self):
+        archive = self.root / "download.crate"
+        transient = urllib.error.HTTPError("https://registry/source", 429, "rate limited", {}, None)
+        with (patch.object(sys, "argv", ["download", "https://registry/source", str(archive)]),
+              patch.object(urllib.request, "urlopen", side_effect=[transient, io.BytesIO(b"source")]) as fetch):
+            exec(gihon.DOWNLOAD_CRATE, {})
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(archive.read_bytes(), b"source")
 
 
 class BuildHistory(unittest.TestCase):

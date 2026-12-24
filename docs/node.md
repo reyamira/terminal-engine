@@ -329,8 +329,8 @@ python3 scripts/native_platforms.py check node --output node-check
 The command uses the same Gihon products as CI and never cross-compiles. The output contains `bundled/*.tgz` and `npm/*.tgz`.
 If a stage fails, run the command again. Gihon repeats only the unfinished stages.
 GNU Linux and macOS use the installed Rust, Zig, Node.js, Python, Vim and C++ tools.
-For the musl target of a Linux machine, add `--musl`. It needs Docker and the official static Zig build.
-Zig packages of Linux distributions usually do not run in Alpine. Set `ZIG` to the path of the official program if necessary.
+For the musl target of a Linux machine, add `--musl`. It needs Docker and a static Zig program.
+Zig packages of Linux distributions are usually not static. The check then installs the pinned official build below `target/zig`.
 One Alpine container builds the packages.
 A second Alpine container has Vim but no build tools or network access. It runs the installed consumers.
 

@@ -39,7 +39,7 @@ class Context:
 
 # Workflows and CI scripts choose compilers and settings, so every hosted check also depends on them.
 _DEFINITION = (".github/", "scripts/ci.py", "scripts/ci_graph.py", "scripts/ci-check.sh", "scripts/products.py",
-               "scripts/gihon.py", "scripts/build_identity.py", "scripts/cargo_inputs.py")
+               "scripts/gihon.py", "scripts/install_zig.py", "scripts/build_identity.py", "scripts/cargo_inputs.py")
 
 
 def definition(files):
@@ -160,7 +160,7 @@ AREAS = (
     # CI configuration that every job depends on.
     _area(ROUTINE, "scripts/products.py", "scripts/ci.py", "scripts/ci_graph.py", "scripts/test-ci.py",
           "scripts/ci-check.sh", "scripts/ci-vt.py", "scripts/ci-vt-package.sh", "scripts/gihon.py",
-          "scripts/build_identity.py"),
+          "scripts/build_identity.py", "scripts/install_zig.py"),
 
     # Declarations and producers that no PR build runs. The planning tests validate every declaration.
     _area({"browser", "privacy", "release"}, "scripts/ci_preflight.py"),

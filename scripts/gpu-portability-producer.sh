@@ -115,8 +115,14 @@ if [[ -z ${TE_CI_VT:-} && -z ${GHOSTTY_SOURCE_DIR:-} && -z ${GHOSTTY_SOURCE_ARCH
     [[ $offline == false ]] || fail "source archive is not cached: $GHOSTTY_SOURCE_ARCHIVE"
     download=$(mktemp "$cache/ghostty-download.XXXXXX")
     trap 'rm -f -- "$download"' EXIT
-    curl --fail --location --retry 2 --connect-timeout 30 --max-time 300 \
+    curl --fail --location --retry 2 --retry-max-time 120 --connect-timeout 15 \
+      --speed-limit 10240 --speed-time 20 --max-time 300 \
       "https://codeload.github.com/ghostty-org/ghostty/tar.gz/$commit" --output "$download"
+    # Keep only a verified archive. macOS has no sha256sum.
+    if command -v sha256sum >/dev/null; then digest=(sha256sum); else digest=(shasum -a 256); fi
+    actual=$("${digest[@]}" < "$download")
+    [[ ${actual%% *} == "$(sed -n 's/^pub const ARCHIVE_SHA256: &str = "\([^"]*\)";.*/\1/p' "$inputs")" ]] ||
+      fail 'the downloaded Ghostty source has a wrong checksum'
     mv "$download" "$GHOSTTY_SOURCE_ARCHIVE"
     trap - EXIT
   fi

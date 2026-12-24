@@ -71,12 +71,14 @@ def private_standard_library(target):
     version = output(rustc, "-Vv")
     fields = dict(line.split(": ", 1) for line in version.splitlines() if ": " in line)
     global_std = Path(output(rustc, "--print", "target-libdir", "--target", target))
-    if global_std.is_dir():
-        return "global"
+    if global_std.is_dir() and any(global_std.glob("libstd-*.rlib")):
+        return {"global": sorted(path.name for path in global_std.iterdir())}
     cache = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target/gpu-portability"))
     libraries = (cache / "portability/rustup/toolchains" /
                  f"{fields['release']}-{fields['host']}" / "lib/rustlib" / target / "lib")
-    return tree_digest(libraries) if libraries.is_dir() else "missing"
+    if not libraries.is_dir() or not any(libraries.glob("libstd-*.rlib")):
+        raise ValueError(f"No global or prepared private Rust standard library for {target}; run prepare first")
+    return {"private": tree_digest(libraries)}
 
 
 def main():

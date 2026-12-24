@@ -82,7 +82,7 @@ def local_declarations(sources):
                         tools["build"] = probe("settings", "rust")
                         tools["rustup"] = ["rustup", "--version"]
                     else:
-                        tools["build"] = probe(*BUILD_PARTS, f"std={target or native}")
+                        tools["build"] = probe(*BUILD_PARTS, *((f"std={native}",) if not target else ()))
                         if target:
                             tools["private_std"] = ["python3", "-B", "scripts/gpu-producer.py", "private-std", target]
                         if backend != "vulkan":

@@ -6,7 +6,7 @@ on:
       request:
         description: 'Pinned request of the shared Gihon plan'
         type: string
-        default: ''
+        required: true
       release:
         description: 'Require release-prepared SDK, browser crates and engine versions'
         type: boolean
@@ -43,8 +43,20 @@ permissions:
   contents: read
 
 jobs:
+  # A call must bring the pinned request of its plan job.
+  invalid-request:
+    if: >-
+      ${{ !contains(github.workflow_ref, '/.github/workflows/browser-artifacts.yml@') &&
+          fromJSON(inputs.request || '{}').artifact == '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo '::error::A call requires the pinned request of its plan job.'
+          exit 2
+
   plan:
-    if: inputs.request == ''
+    needs: invalid-request
+    if: ${{ !cancelled() && !failure() && inputs.request == '' }}
     uses: ./.github/workflows/gihon-plan.yml
     with:
       products: browser_archives
@@ -54,7 +66,9 @@ jobs:
     name: Build verified browser and GNU/Linux archives
     needs: plan
     # Calls retain the caller's event. Only explicit dispatches can use release caches.
-    if: ${{ !cancelled() && !failure() && github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/pull/') }}
+    if: >-
+      ${{ !cancelled() && !failure() && github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/pull/') &&
+          fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -73,22 +87,28 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+        timeout-minutes: 5
         with:
           targets: wasm32-unknown-unknown
       - uses: ./.github/actions/gihon
         with:
           request: ${{ env.CI_REQUEST }}
+          zig: 'true'
       - uses: actions/setup-node@v4
+        timeout-minutes: 5
         with:
           node-version: '24'
       # Tool binaries are independent of the application's lockfiles and glibc target.
-      - uses: actions/cache@v4
-        id: tools
+      - uses: actions/cache/restore@v4
+        id: zigbuild
         with:
-          path: |
-            target/wasm-bindgen-${{ env.WASM_BINDGEN_VERSION }}/bin/wasm-bindgen
-            target/browser-tools/bin/cargo-zigbuild
-          key: browser-tools-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-wasm${{ env.WASM_BINDGEN_VERSION }}-zigbuild${{ env.CARGO_ZIGBUILD_VERSION }}
+          path: target/browser-tools/bin/cargo-zigbuild
+          key: browser-zigbuild-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-${{ env.CARGO_ZIGBUILD_VERSION }}
+      - uses: actions/cache/restore@v4
+        id: bindgen
+        with:
+          path: target/wasm-bindgen-${{ env.WASM_BINDGEN_VERSION }}/bin/wasm-bindgen
+          key: browser-bindgen-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-wasm${{ env.WASM_BINDGEN_VERSION }}
       - uses: actions/cache@v4
         with:
           path: |
@@ -100,26 +120,41 @@ jobs:
           key: browser-artifacts-v3-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-glibc${{ inputs.glibc }}-${{ hashFiles('crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
           restore-keys: |
             browser-artifacts-v3-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-glibc${{ inputs.glibc }}-
-      - name: Install pinned packaging tools
-        if: steps.tools.outputs.cache-hit != 'true'
+      # Each tool is saved as soon as it verifies, so a later failure keeps it.
+      - name: Install pinned cargo-zigbuild
+        if: steps.zigbuild.outputs.cache-hit != 'true'
+        timeout-minutes: 10
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/browser-tool-build
-        run: |
-          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root target/browser-tools
-          cargo install wasm-bindgen-cli --bin wasm-bindgen --version "$WASM_BINDGEN_VERSION" --locked --root "target/wasm-bindgen-$WASM_BINDGEN_VERSION"
+        run: cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root target/browser-tools
+      - name: Verify pinned cargo-zigbuild
+        run: test "$(target/browser-tools/bin/cargo-zigbuild --version)" = "cargo-zigbuild $CARGO_ZIGBUILD_VERSION"
+      - name: Save verified cargo-zigbuild
+        if: steps.zigbuild.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: target/browser-tools/bin/cargo-zigbuild
+          key: ${{ steps.zigbuild.outputs.cache-primary-key }}
+      - name: Install pinned wasm-bindgen
+        if: steps.bindgen.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/browser-tool-build
+        run: cargo install wasm-bindgen-cli --bin wasm-bindgen --version "$WASM_BINDGEN_VERSION" --locked --root "target/wasm-bindgen-$WASM_BINDGEN_VERSION"
+      - name: Verify pinned wasm-bindgen
+        run: test "$("target/wasm-bindgen-$WASM_BINDGEN_VERSION/bin/wasm-bindgen" --version)" = "wasm-bindgen $WASM_BINDGEN_VERSION"
+      - name: Save verified wasm-bindgen
+        if: steps.bindgen.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: target/wasm-bindgen-${{ env.WASM_BINDGEN_VERSION }}/bin/wasm-bindgen
+          key: ${{ steps.bindgen.outputs.cache-primary-key }}
       - name: Select packaging tools
         run: |
           echo "$PWD/target/browser-tools/bin" >> "$GITHUB_PATH"
           echo "$PWD/target/wasm-bindgen-$WASM_BINDGEN_VERSION/bin" >> "$GITHUB_PATH"
-      - name: Verify pinned packaging tools
-        run: |
-          test "$(target/browser-tools/bin/cargo-zigbuild --version)" = "cargo-zigbuild $CARGO_ZIGBUILD_VERSION"
-          test "$("target/wasm-bindgen-$WASM_BINDGEN_VERSION/bin/wasm-bindgen" --version)" = "wasm-bindgen $WASM_BINDGEN_VERSION"
-      - name: Provision verified Zig and shared compilation cache
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-          use-cache: false
       - name: Restore finished products of this plan
         uses: actions/cache/restore@v4
         id: progress

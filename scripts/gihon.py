@@ -19,11 +19,10 @@ import signal
 import sys
 import tempfile
 import tarfile
-import urllib.request
 import uuid
 
-GIHON_CRATE_VERSION = "0.1.1"
-GIHON_CRATE_SHA256 = "dc23d2d3bf876184d57423dcf91a8b81a6238803baa8d44baaa3c2c1f0d4faf5"
+GIHON_CRATE_VERSION = "0.1.2"
+GIHON_CRATE_SHA256 = "c98d9be906af6b6db57d518d10ccff70a922da280611a4873fc0d148cf85d3a4"
 GIHON_RUST_VERSION = "1.96.0"
 
 
@@ -52,6 +51,26 @@ TOOLCHAIN = "declared tools"
 COMMAND_ID = uuid.uuid4().hex
 # Gihon allows 15 seconds for producers; leave time for its own durable cleanup.
 STOP_GRACE = 30
+# A stalled registry cannot hold a runner indefinitely. The child owns the entire transfer deadline.
+DOWNLOAD_TIMEOUT = 20
+TOOLCHAIN_INSTALL_TIMEOUT = 60
+DOWNLOAD_CRATE = """\
+import http.client, pathlib, shutil, sys, urllib.error, urllib.request
+for attempt in range(2):
+    try:
+        with urllib.request.urlopen(sys.argv[1], timeout=10) as response, open(sys.argv[2], "xb") as output:
+            shutil.copyfileobj(response, output)
+    except urllib.error.HTTPError as error:
+        error.close()
+        if attempt or not (error.code in (408, 429) or 500 <= error.code < 600):
+            raise
+    except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
+        if attempt:
+            raise
+    else:
+        break
+    pathlib.Path(sys.argv[2]).unlink(missing_ok=True)
+"""
 
 
 def add_arguments(parser):
@@ -95,12 +114,17 @@ def trusted_program(program=None, digest=None):
     return program, digest
 
 
-def unpack_crate(archive, directory):
-    """Check the registry source pin before reading archive members or extracting any source."""
+def verify_crate(archive):
+    """Check source bytes before extraction or reuse from any cache."""
     with archive.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
     if actual != GIHON_CRATE_SHA256:
         raise ValueError(f"Gihon crate SHA-256 mismatch: expected {GIHON_CRATE_SHA256}, found {actual}")
+
+
+def unpack_crate(archive, directory):
+    """Check the registry source pin before reading archive members or extracting any source."""
+    verify_crate(archive)
     root = f"gihon-{GIHON_CRATE_VERSION}"
     with tarfile.open(archive, "r:gz") as package:
         for member in package.getmembers():
@@ -133,20 +157,52 @@ def verify_request(request):
         raise ValueError("The transferred Gihon plan does not match the pinned public bootstrap")
 
 
-def build_crate(work):
-    """Download, check and build the pinned public crate inside WORK. Return the built program."""
+def crate_source(work):
+    """Reuse verified local source, or allow one transient retry within one registry download deadline."""
     archive = work / "gihon.crate"
-    url = (f"https://static.crates.io/crates/gihon/"
-           f"gihon-{GIHON_CRATE_VERSION}.crate")
-    with urllib.request.urlopen(url, timeout=30) as response, archive.open("xb") as output:
-        shutil.copyfileobj(response, output)
-    source = unpack_crate(archive, work)
+    cached = PREPARED.parent / "source.crate"
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    candidates = (cached, *sorted((cargo_home / "registry/cache").glob(
+        f"*/gihon-{GIHON_CRATE_VERSION}.crate")))
+    for candidate in candidates:
+        try:
+            verify_crate(candidate)
+        except (OSError, ValueError):
+            continue
+        shutil.copyfile(candidate, archive)
+        break
+    else:
+        url = f"https://static.crates.io/crates/gihon/gihon-{GIHON_CRATE_VERSION}.crate"
+        try:
+            subprocess.run([sys.executable, "-I", "-c", DOWNLOAD_CRATE, url, str(archive)],
+                           stdin=subprocess.DEVNULL, timeout=DOWNLOAD_TIMEOUT, check=True)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            raise ValueError(f"Gihon source download failed within {DOWNLOAD_TIMEOUT} seconds. "
+                             "Restore a verified prepared CLI or the pinned crate in Cargo's registry cache, "
+                             "then run preparation again.") from error
+        verify_crate(archive)
+    # Preserve successful source acquisition even if the compiler installation or build later fails.
+    temporary = cached.with_suffix(".crate.tmp")
+    shutil.copyfile(archive, temporary)
+    os.replace(temporary, cached)
+    return archive
+
+
+def build_crate(work):
+    """Reuse or download checked source, then build the pinned public crate inside WORK."""
+    source = unpack_crate(crate_source(work), work)
     environment = build_environment()
+    environment |= {"CARGO_HTTP_TIMEOUT": str(DOWNLOAD_TIMEOUT), "CARGO_NET_RETRY": "1"}
     available = subprocess.run(["rustup", "run", GIHON_RUST_VERSION, "rustc", "--version"],
-                               env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                               env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     if available.returncode:
-        subprocess.run(["rustup", "toolchain", "install", GIHON_RUST_VERSION,
-                        "--profile", "minimal", "--no-self-update"], env=environment, check=True)
+        try:
+            subprocess.run(["rustup", "toolchain", "install", GIHON_RUST_VERSION,
+                            "--profile", "minimal", "--no-self-update"], env=environment, check=True,
+                           timeout=TOOLCHAIN_INSTALL_TIMEOUT)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(f"Gihon compiler installation exceeded {TOOLCHAIN_INSTALL_TIMEOUT} seconds. "
+                             "Restore a verified prepared CLI or install the pinned Rust compiler before preparation.") from error
     install = work / "install"
     subprocess.run(["rustup", "run", GIHON_RUST_VERSION, "cargo", "install", "--path", source,
                     "--locked", "--target", GIHON_TARGET, "--target-dir", PREPARED / "build",
@@ -159,7 +215,7 @@ def build_crate(work):
 PREPARED_IDENTITY = {
     "schema": 4, **BOOTSTRAP_IDENTITY, "target": GIHON_TARGET, "static": STATIC,
     "recipe_sha256": hashlib.sha256("".join(map(inspect.getsource,
-                                                (unpack_crate, build_environment, build_crate))).encode()).hexdigest()}
+                                                (verify_crate, unpack_crate, build_environment, build_crate))).encode()).hexdigest()}
 PREPARED_KEY = hashlib.sha256(json.dumps(PREPARED_IDENTITY, sort_keys=True).encode()).hexdigest()
 
 
@@ -338,9 +394,10 @@ class Gihon:
         return json.loads(stdout)
 
     def require_support(self):
-        """Check native tool and commit support; require isolation planning support only on supported hosts.
+        """Check the CLI contract, not the readiness of the caller's graph or environment.
 
-        An instance runs its own copy of the program, so it checks that copy once.
+        An instance checks its own executable once. Normal `run` validates the real graph and its tools
+        before dispatch; a separate `plan` or `--preflight` would repeat those probes.
         """
         if self.supported:
             return
@@ -394,7 +451,7 @@ class Gihon:
 
     def execute(self, plan, pin, capabilities=(), products=(), base=None, resume=None, jobs=None,
                 checkpoint_log=None, fail_fast=False, keep_going=False):
-        """Execute a pinned graph through Gihon's capability-aware scheduler."""
+        """Validate the pinned graph and local tools, then execute it through Gihon's scheduler once."""
         return self.run("run", *bases(base),
                         *options(plan=plan, pin=pin, resume=resume, jobs=jobs, checkpoint_log=checkpoint_log),
                         *(["--fail-fast"] if fail_fast else []), *(["--keep-going"] if keep_going else []),
@@ -466,7 +523,7 @@ def main(argv=None):
             Gihon("support", program, digest, work / "store", work).require_support()
         if record:
             print(json.dumps(record, indent=2))
-    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Gihon check failed: {error}\n")
 
 

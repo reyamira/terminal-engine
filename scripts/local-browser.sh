@@ -47,7 +47,10 @@ export PATH=$rust_bin:$PATH
 fetch() {
     local url=$1 destination=$2 checksum=$3
     if [[ ! -f $destination ]]; then
-        curl --fail --location --retry 2 --connect-timeout 30 --max-time 300 "$url" --output "$destination.download"
+        curl --fail --location --retry 2 --connect-timeout 15 --speed-limit 10240 --speed-time 30 --max-time 300 \
+            "$url" --output "$destination.download"
+        # Keep only verified files, so a bad download cannot stay in the cache.
+        printf '%s  %s\n' "$checksum" "$destination.download" | sha256sum --check - >&2
         mv -- "$destination.download" "$destination"
     fi
     printf '%s  %s\n' "$checksum" "$destination" | sha256sum --check - >&2
@@ -68,21 +71,8 @@ fi
 node_bin=$(dirname -- "$(command -v node)")
 [[ -x $node_bin/npm ]] || { echo 'The selected Node installation must include npm.' >&2; exit 1; }
 export PATH=$node_bin:$PATH
-zig_version=$(sed -n 's/^pub const ZIG_VERSION: &str = "\([^"]*\)";.*/\1/p' crates/native/libghostty-vt-sys/native/inputs.rs)
-[[ $zig_version == 0.17.1 ]] || { echo 'Update the local Zig checksum together with the native input pin.' >&2; exit 1; }
-if [[ $("${ZIG:-zig}" version 2>/dev/null || true) != "$zig_version" ]]; then
-    zig_name=zig-x86_64-linux-$zig_version
-    fetch "https://ziglang.org/download/$zig_version/$zig_name.tar.xz" "$downloads/$zig_name.tar.xz" \
-        3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
-    if [[ ! -x $cache/$zig_name/zig ]]; then
-        rm -rf -- "$cache/$zig_name"
-        tar -xJf "$downloads/$zig_name.tar.xz" -C "$cache"
-    fi
-    export ZIG=$cache/$zig_name/zig
-else
-    export ZIG=$(command -v "${ZIG:-zig}")
-fi
-[[ $("$ZIG" version) == "$zig_version" ]] || { echo 'Unexpected Zig release compiler.' >&2; exit 1; }
+ZIG=$(python3 -B scripts/install_zig.py)
+export ZIG
 # cargo-zigbuild invokes Zig through PATH; the native build also reads ZIG.
 export PATH=$node_bin:$rust_bin:$(dirname -- "$ZIG"):$PATH
 source_commit=$(sed -n 's/^pub const GHOSTTY_COMMIT: &str = "\([^"]*\)";.*/\1/p' crates/native/libghostty-vt-sys/native/inputs.rs)

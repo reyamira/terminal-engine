@@ -115,24 +115,21 @@ pub fn extract_source(out: &Path, stage: &Path) {
         } else {
             let archive = out.join(format!("ghostty-{COMMIT}.tar.gz"));
             if !archive.exists() {
-                let download = out.join("ghostty-download.tar.gz");
+                let partial = out.join("ghostty-download.tar.gz");
+                // A stalled attempt ends after 20 seconds, so a retry can use a new connection.
                 run(Command::new("curl")
-                    .args([
-                        "--fail",
-                        "--location",
-                        "--retry",
-                        "2",
-                        "--connect-timeout",
-                        "30",
-                        "--max-time",
-                        "300",
-                    ])
+                    .args(["--fail", "--location", "--retry", "2"])
+                    .args(["--retry-max-time", "120", "--connect-timeout", "15"])
+                    .args(["--speed-limit", "10240", "--speed-time", "20"])
+                    .args(["--max-time", "300"])
                     .arg(format!(
                         "https://codeload.github.com/ghostty-org/ghostty/tar.gz/{COMMIT}"
                     ))
                     .arg("--output")
-                    .arg(&download));
-                fs::rename(download, &archive).expect("store downloaded source archive");
+                    .arg(&partial));
+                // Keep only a verified archive. A later build could not replace a damaged one.
+                verify_archive(&partial);
+                fs::rename(partial, &archive).expect("store downloaded source archive");
             }
             archive
         };

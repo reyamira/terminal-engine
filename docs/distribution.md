@@ -441,7 +441,7 @@ The seven packages, their installed-client checks and the release baseline come 
 The [seven-SDK check](client-interfaces.md#check-all-seven-sdks), CI and the local release run this graph.
 It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages for Linux x86_64 glibc.
 
-This repository pins the public [Gihon 0.1.1 crate](https://crates.io/crates/gihon/0.1.1) and its registry checksum in `scripts/gihon.py`.
+This repository pins the public [Gihon 0.1.2 crate](https://crates.io/crates/gihon/0.1.2) and its registry checksum in `scripts/gihon.py`.
 The public source repository is [gihon-rs](https://github.com/reyamira/gihon-rs).
 Preparation checks the source archive before extraction and builds it with the pinned Rust compiler and locked dependencies.
 It records the executable's SHA-256 separately from the source archive checksum.
@@ -451,7 +451,12 @@ Prepare it once:
 python3 scripts/gihon.py --prepare-crate
 ```
 
-Preparation needs network access unless the recorded executable already exists and passes its identity and checksum checks.
+Preparation reuses a verified recorded executable before using source or build tools.
+If needed, it checks the saved source archive and Cargo's registry cache before downloading.
+The official source download permits one transient retry within one 20-second deadline. A failed download does not start compilation.
+It saves verified source before installing the compiler or building, so a later failure keeps that source.
+Missing compiler installation has a 60-second deadline. Cargo dependency downloads use a 20-second timeout and at most one retry.
+Offline compilation also needs the pinned Rust compiler and its locked dependencies.
 Preparation selects the native Linux, macOS or Windows target for x86_64 or ARM64.
 Each target has a separate program, build directory and trust record under `target/tools/gihon/`.
 The path also includes the crate version, source checksum and Rust version.
@@ -465,6 +470,9 @@ Hosted jobs prepare and verify their own native program, including when they rec
 The request pins the same public source and compiler across hosts; it does not select a foreign executable.
 Artifacts carry the plan and product bundles. Gihon checks them against the independent pins from job outputs.
 Preparation does not change runner, release, attestation or approval policy.
+Gihon's normal run checks the assigned graph, declared tools, capabilities and transferred evidence before starting producers.
+The adapter does not run a second plan or preflight that would repeat tool probes.
+Gihon also prepares all assigned isolated input trees before starting any producer, including products without tool probes.
 
 To use another trusted program, set `TE_GIHON` to its path and `TE_GIHON_SHA256` to your recorded digest.
 You can also use `--gihon` and `--gihon-sha256`. Build commands check those exact bytes and never download a program.
@@ -861,7 +869,8 @@ python -m pip install packaging
 
 Before starting, configure the pinned native Zig and source inputs for the host Rust release checks.
 Those checks also require the API tools listed below and access to the previous registry version.
-The browser launcher downloads missing pinned Zig 0.17.1 and Ghostty source inputs.
+The browser launcher uses an installed Zig 0.17.1, or installs the verified official build below `target/zig`.
+It also downloads missing pinned Ghostty source inputs.
 
 The local release requires the public Gihon crate and registry checksum that `scripts/gihon.py` pins.
 Prepare the static Linux x86_64 program once:
@@ -1117,8 +1126,8 @@ The native cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/terminal-engine/lo
 Its matching image is `terminal-engine-local-native:<dockerfile-sha256>`. These two values differ.
 Set `TE_LOCAL_NATIVE_CACHE_ROOT` to change the cache parent. The provision command prints the exact cache path and image tag.
 To recover disk space, remove only the selected cache version and matching image after preserving release records.
-When no browser build runs, its separate caches can also be removed:
-`target/local-browser-tools`, `target/local-browser-tool-build`, `target/gihon-ci/browser-build` and `target/local-browser-zig-cache`.
+When no browser build or Alpine check runs, these separate caches can also be removed:
+`target/local-browser-tools`, `target/local-browser-tool-build`, `target/gihon-ci/browser-build`, `target/local-browser-zig-cache` and `target/zig`.
 The pinned wasm-bindgen installation is `target/wasm-bindgen-0.2.130`. Keep it for reuse, or remove it to force reinstallation.
 There is no automatic cleanup of local candidate output.
 
@@ -1170,7 +1179,7 @@ The public `scripts/check-gpu-portability.sh` commands use the same graph for lo
 Local preparation and hardware requests always run again. Offline checks retain the existing source and Zig package overrides.
 Metal and DX12 build VT for their native host; neither consumes the Linux VT archive.
 The physical Metal job still requires a manual run on the trusted default branch and rejects software adapters.
-The pinned Gihon 0.1.1 supports native Windows DX12 compilation without filesystem isolation.
+The pinned Gihon 0.1.2 supports native Windows DX12 compilation without filesystem isolation.
 Compilation alone does not verify hardware.
 
 #### Recover a failed release run

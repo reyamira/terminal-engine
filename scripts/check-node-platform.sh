@@ -54,9 +54,9 @@ if [[ $target == *-linux-musl && $inside == false ]]; then
     case $stage in
         consumer|consumer-tools)
             # The application check needs Vim. Only this image build uses the network.
-            image=$(te_alpine_image "$consumer_image" 'apk add --no-cache vim') ;;
+            image=$(te_alpine_image "$consumer_image" 'apk add --timeout 30 --no-cache vim') ;;
         *)
-            image=$(te_alpine_image "$build_image" 'apk add --no-cache bash build-base linux-headers binutils curl git ncurses nodejs nodejs-dev npm python3') ;;
+            image=$(te_alpine_image "$build_image" 'apk add --timeout 30 --no-cache bash build-base linux-headers binutils curl git ncurses nodejs nodejs-dev npm python3') ;;
     esac
     case $stage in
         *-tools) te_alpine_tools "$image" ;;
@@ -75,19 +75,15 @@ if [[ $target == *-linux-musl && $inside == false ]]; then
                 -e LIBGHOSTTY_VT_SYS_CPU -e LIBGHOSTTY_VT_SYS_OPTIMIZE
                 -e CARGO_HOME=/state/cargo-home -e npm_config_cache=/state/npm)
             if [[ $stage == sdk ]]; then
-                zig=$(command -v "${ZIG:-zig}") || { echo 'Install the official Zig build first.' >&2; exit 2; }
-                OPTIONS+=(-v "$(dirname "$(readlink -f "$zig")"):/opt/zig:ro")
+                zig=$(python3 -B scripts/install_zig.py --static)
+                OPTIONS+=(-v "$(dirname "$zig"):/opt/zig:ro")
             fi
             te_alpine_run "$image" "$root" "$state" bash scripts/check-node-platform.sh --inside "$stage" "$target" ;;
     esac
     exit
 fi
 if [[ $inside == true ]]; then
-    export PATH=$PATH:/opt/zig
-    if [[ $stage == sdk ]] && ! zig version > /dev/null; then
-        echo 'This Zig program does not run in Alpine. Install the official static Zig build, or name it with ZIG.' >&2
-        exit 2
-    fi
+    export PATH=/opt/zig:$PATH
     # Alpine Rust links musl statically by default. Procedural macros and the SDK need the shared one.
     export RUSTFLAGS='-C target-feature=-crt-static -C relocation-model=pic'
 fi

@@ -14,7 +14,7 @@ if [[ ${1:-} != --inside ]]; then
     source scripts/alpine-container.sh
     # Alpine Python cannot install build requirements into its managed system environment.
     image=$(te_alpine_image rust:1.96-alpine3.23@sha256:addffc00fc29651ab600b411be00775753252125b017a92513f76ca12c0b9624 \
-        'apk add --no-cache bash build-base linux-headers binutils curl xz python3 py3-pip py3-virtualenv ca-certificates vim && python3 -m venv /opt/python-tools && /opt/python-tools/bin/python -m pip install --no-cache-dir build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1')
+        'apk add --timeout 30 --no-cache bash build-base linux-headers binutils curl xz python3 py3-pip py3-virtualenv ca-certificates vim && python3 -m venv /opt/python-tools && /opt/python-tools/bin/python -m pip install --timeout 30 --retries 3 --no-cache-dir build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1')
     if [[ $1 == tools ]]; then
         te_alpine_tools "$image"
         exit
@@ -27,6 +27,10 @@ if [[ ${1:-} != --inside ]]; then
         -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-0}"
         -e LIBGHOSTTY_VT_SYS_CPU -e LIBGHOSTTY_VT_SYS_OPTIMIZE
         -e CARGO_HOME=/state/cargo-home)
+    if [[ $1 == library ]]; then
+        zig=$(python3 -B scripts/install_zig.py --static)
+        OPTIONS+=(-v "$(dirname "$zig"):/opt/zig:ro")
+    fi
     te_alpine_run "$image" "$root" "${TE_NATIVE_CHECKOUT:?}/target/native-platform/native-$target" \
         bash scripts/check-native-musl.sh --inside "$1"
     exit
@@ -37,31 +41,17 @@ mkdir -p "$CARGO_HOME"
 export PATH=/opt/python-tools/bin:$PATH
 export RUSTFLAGS='-C target-feature=-crt-static -C relocation-model=pic'
 if [[ $stage == library ]]; then
-    # Verify the archive on each run, then extract it again. Never execute a restored compiler.
-    version=$(sed -n 's/^pub const ZIG_VERSION: &str = "\([^"]*\)";.*/\1/p' crates/native/libghostty-vt-sys/native/inputs.rs)
-    # From https://ziglang.org/download/index.json. Change it together with ZIG_VERSION.
-    zig_checksum=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
-    zig=/state/zig-$version
+    export PATH=/opt/zig:$PATH
+    zig version
     downloads=/state/downloads
     mkdir -p "$downloads"
-    zig_archive=$downloads/zig-$version-x86_64-linux.tar.xz
-    if [[ ! -f $zig_archive ]]; then
-        curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 \
-            "https://ziglang.org/download/$version/zig-x86_64-linux-$version.tar.xz" --output "$zig_archive.download"
-        mv "$zig_archive.download" "$zig_archive"
-    fi
-    printf '%s  %s\n' "$zig_checksum" "$zig_archive" | sha256sum -c -
-    rm -rf "$zig"
-    mkdir "$zig"
-    tar -xJf "$zig_archive" --strip-components=1 -C "$zig"
-    export PATH=$zig:$PATH
-    [[ $(zig version) == "$version" ]] || { echo 'Unexpected Zig compiler version.' >&2; exit 1; }
     commit=$(sed -n 's/^pub const GHOSTTY_COMMIT: &str = "\([^"]*\)";.*/\1/p' crates/native/libghostty-vt-sys/native/inputs.rs)
     checksum=$(sed -n 's/^pub const ARCHIVE_SHA256: &str = "\([^"]*\)";.*/\1/p' crates/native/libghostty-vt-sys/native/inputs.rs)
     export GHOSTTY_SOURCE_ARCHIVE=$downloads/ghostty-$commit.tar.gz
     if [[ ! -f $GHOSTTY_SOURCE_ARCHIVE ]]; then
-        curl --fail --location --retry 2 --connect-timeout 30 --max-time 300 \
+        curl --fail --location --retry 2 --connect-timeout 15 --speed-limit 10240 --speed-time 30 --max-time 300 \
             "https://codeload.github.com/ghostty-org/ghostty/tar.gz/$commit" --output "$GHOSTTY_SOURCE_ARCHIVE.download"
+        printf '%s  %s\n' "$checksum" "$GHOSTTY_SOURCE_ARCHIVE.download" | sha256sum -c -
         mv "$GHOSTTY_SOURCE_ARCHIVE.download" "$GHOSTTY_SOURCE_ARCHIVE"
     fi
     printf '%s  %s\n' "$checksum" "$GHOSTTY_SOURCE_ARCHIVE" | sha256sum -c -

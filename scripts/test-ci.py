@@ -58,6 +58,7 @@ class Routing(unittest.TestCase):
             ("scripts/browser_inputs.py", {"release"}),
             ("scripts/browser_stages.py", {"browser", "release"}),
             ("scripts/gihon.py", ci.ROUTINE),
+            ("scripts/install_zig.py", ci.ROUTINE),
             ("scripts/gihon_native_inputs.py", {"clients", "release"}),
             ("scripts/gihon_packages.py", {"clients", "release"}),
             ("scripts/gihon_history.py", {"clients", "release"}),
@@ -197,6 +198,11 @@ class RecordTrust(unittest.TestCase):
                         patch.object(ci, "pin", return_value={"run": [], "wanted": []}) as pin:
                     ci.schedule()
                 self.assertEqual(pin.call_args.args[1], {"main": "gihon-ci-main-1", "pr": expected})
+
+    def test_an_incompatible_request_never_opens_a_build_session(self):
+        with patch.object(ci_graph, "session", side_effect=AssertionError("started incompatible graph")):
+            with self.assertRaisesRegex(ValueError, "pinned public bootstrap"):
+                ci_graph.run(["vt"], "vt", {"bootstrap": {**gihon.BOOTSTRAP_IDENTITY, "crate_sha256": "0" * 64}})
 
 
 class FakeGihon:
@@ -450,6 +456,30 @@ class BuildIdentity(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.identity("cc", CC="absent")
 
+    def test_a_broken_required_tool_fails_before_a_build_can_start(self):
+        (self.directory / "cc").write_text("#!/bin/sh\nexit 1\n")
+        with self.assertRaisesRegex(ValueError, "version probe"):
+            self.identity("cc")
+
+    def test_an_override_without_the_default_version_flag_keeps_its_identity(self):
+        (self.directory / "other").write_text("#!/bin/sh\nexit 2\n")
+        self.assertEqual(self.identity("cc", CC="other")["CC"]["status"], 2)
+
+    def test_missing_target_libraries_fail_without_installing_them(self):
+        target = self.directory / "rustlib"
+        target.mkdir()
+        with patch.object(build_identity.subprocess, "check_output", return_value=str(target)):
+            with self.assertRaisesRegex(ValueError, "standard library"):
+                build_identity.standard_library("wasm32-unknown-unknown")
+            (target / "libstd-compiler-hash.rlib").touch()
+            self.assertEqual(build_identity.standard_library("wasm32-unknown-unknown"), ["libstd-compiler-hash.rlib"])
+
+    def test_optional_tic_is_not_required_but_terminal_test_programs_are(self):
+        with patch.object(build_identity.shutil, "which", return_value=None):
+            self.assertEqual(build_identity.programs("tic"), {"default": "missing"})
+            with self.assertRaisesRegex(ValueError, "terminal test program"):
+                build_identity.terminal()
+
     def test_settings_leave_out_locations_and_values(self):
         plain = self.identity("settings")
         self.assertEqual(self.identity("settings", CARGO_TARGET_DIR="/x", CARGO_HOME="/x", CARGO_TERM_COLOR="always",
@@ -560,7 +590,7 @@ class PreparedProgram(unittest.TestCase):
             (prepared / "trust.json").write_text(json.dumps(record))
             with patch.object(gihon, "PREPARED", prepared), \
                     patch.object(gihon.subprocess, "run", side_effect=AssertionError("started a build tool")), \
-                    patch.object(gihon.urllib.request, "urlopen", side_effect=ConnectionError("download")):
+                    patch.object(gihon, "crate_source", side_effect=ConnectionError("download")):
                 return gihon.prepare_crate()
 
     def test_valid_program_needs_no_network_or_build_tool(self):

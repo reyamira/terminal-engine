@@ -57,6 +57,8 @@ They need no browser, Bashkit installation, generated fonts, or GPU.
 They do not prove browser rendering or GPU behavior.
 
 Install Rust 1.96.0, Zig 0.17.1, and Node 24 first.
+If Zig 0.17.1 is not installed, run `python3 scripts/install_zig.py`. It installs the verified official build below `target/zig` and prints its path.
+Set `ZIG` to that path.
 For WASM checks, install the `wasm32-unknown-unknown` Rust target and the pinned local binding tool:
 
 ```sh

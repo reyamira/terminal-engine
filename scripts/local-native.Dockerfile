@@ -8,7 +8,8 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0.405-noble@sha256:75e4e163eab3277548a21815
 FROM swift:6.2.1-noble@sha256:0e4716bd34384d22963a63afbdbc93be3129dfd0753185aa1ded27755abdcae8
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+RUN printf 'Acquire::Retries "3";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' > /etc/apt/apt.conf.d/80-network \
+    && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       binutils build-essential ca-certificates curl fontconfig git libfreetype6 libicu74 \
       libssl3t64 pkg-config python3 python3-venv time unzip util-linux vim xz-utils zlib1g \
     && rm -rf /var/lib/apt/lists/*
@@ -22,21 +23,30 @@ COPY --from=java /opt/java/openjdk /opt/java
 COPY --from=dotnet /usr/share/dotnet /opt/dotnet
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /opt/node/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /opt/node/bin/npx \
-    && mkdir -p /opt/zig /opt/native/downloads \
-    && curl --fail --location --retry 3 --connect-timeout 30 --max-time 600 \
-      https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz \
-    && echo '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz' | sha256sum --check - \
-    && tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig \
-    && rm /tmp/zig.tar.xz \
-    && curl --fail --location --retry 3 --connect-timeout 30 --max-time 600 \
+    && mkdir -p /opt/zig /opt/native/downloads
+# The build context is empty. Keep these sources, limits and pins equal to those of scripts/install_zig.py.
+RUN archive=zig-x86_64-linux-0.17.1.tar.xz; \
+    checksum='3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz'; \
+    for source in https://pkg.hexops.org/zig https://pkg.earth/zig https://pkg.alexrp.com/zig \
+        https://zig.linus.dev/zig https://ziglang.org/download/0.17.1; do \
+      curl --fail --location --proto =https --connect-timeout 10 --speed-limit 262144 --speed-time 15 --max-time 150 \
+        "$source/$archive?source=terminal-engine" -o /tmp/zig.tar.xz && echo "$checksum" | sha256sum --check - && break; \
+    done; \
+    echo "$checksum" | sha256sum --check -; \
+    tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig; \
+    rm /tmp/zig.tar.xz
+# One layer for each download: Docker keeps the finished ones when a later one fails.
+RUN curl --fail --location --retry 3 --connect-timeout 15 --speed-limit 102400 --speed-time 30 --max-time 300 \
       https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip -o /tmp/kotlin.zip \
     && echo 'a118197b0de55ffab2bc8d5cd03a5e39033cfb53383d6931bc761dec0784891a  /tmp/kotlin.zip' | sha256sum --check - \
-    && unzip -q /tmp/kotlin.zip -d /opt/native && rm /tmp/kotlin.zip \
-    && curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 \
-      https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar -o /opt/native/downloads/jna-5.18.1.jar \
-    && echo '260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557  /opt/native/downloads/jna-5.18.1.jar' | sha256sum --check - \
-    && python3 -m venv /opt/python-tools \
-    && /opt/python-tools/bin/python -m pip --disable-pip-version-check install \
+    && unzip -q /tmp/kotlin.zip -d /opt/native && rm /tmp/kotlin.zip
+# Maven Central can reject shared addresses with HTTP 429. Google hosts a mirror.
+RUN path=net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar \
+    && fetch() { curl --fail --location --retry 2 --retry-max-time 30 --connect-timeout 10 --max-time 60 "$1/$path" -o /opt/native/downloads/jna-5.18.1.jar; } \
+    && { fetch https://repo.maven.apache.org/maven2 || fetch https://maven-central.storage-download.googleapis.com/maven2; } \
+    && echo '260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557  /opt/native/downloads/jna-5.18.1.jar' | sha256sum --check -
+RUN python3 -m venv /opt/python-tools \
+    && /opt/python-tools/bin/python -m pip --disable-pip-version-check install --timeout 30 --retries 3 \
       pip==25.1.1 build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1 pyproject-hooks==1.2.0 \
     && rm -rf /root/.cache
 

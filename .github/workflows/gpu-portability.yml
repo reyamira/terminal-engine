@@ -18,7 +18,7 @@ on:
       request:
         description: Request of the CI plan job. A direct manual run schedules its checks itself.
         type: string
-        default: ''
+        required: true
       vt:
         description: Result of the VT job, if this run built VT.
         type: string
@@ -54,21 +54,22 @@ permissions:
   contents: read
 
 jobs:
+  # The input conflicts apply to direct runs. A call must bring the pinned request of its plan job.
   invalid-request:
     if: >-
       (inputs.linux_only && (inputs.hardware || inputs.windows)) ||
-      (inputs.dx12_only && (inputs.hardware || inputs.windows || inputs.linux_only))
+      (inputs.dx12_only && (inputs.hardware || inputs.windows || inputs.linux_only)) ||
+      (!contains(github.workflow_ref, '/.github/workflows/gpu-portability.yml@') &&
+       fromJSON(inputs.request || '{}').artifact == '')
     runs-on: ubuntu-24.04
     steps:
       - run: |
-          echo '::error::Choose either dx12_only, linux_only, or the default hardware/windows options.'
+          echo '::error::Choose either dx12_only, linux_only, or the default hardware/windows options. A call requires the pinned request of its plan job.'
           exit 2
 
   selection:
     needs: invalid-request
-    if: >-
-      !cancelled() && !failure() && inputs.request == '' &&
-      !(inputs.linux_only && (inputs.hardware || inputs.windows))
+    if: ${{ !cancelled() && !failure() && inputs.request == '' }}
     runs-on: ubuntu-24.04
     outputs:
       products: ${{ steps.select.outputs.products }}
@@ -94,7 +95,8 @@ jobs:
 
   plan:
     needs: selection
-    if: inputs.request == ''
+    # A valid run skips invalid-request. Do not inherit its implicit success() gate.
+    if: ${{ !cancelled() && !failure() && inputs.request == '' }}
     uses: ./.github/workflows/gihon-plan.yml
     with:
       products: ${{ needs.selection.outputs.products }}
@@ -105,8 +107,8 @@ jobs:
     # A direct dispatch has no backends input. Calls keep the event of their caller.
     if: >-
       !cancelled() && !failure() &&
-      !inputs.dx12_only && (inputs.source || !inputs.backends) &&
-      !(inputs.linux_only && (inputs.hardware || inputs.windows))
+      fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' &&
+      !inputs.dx12_only && (inputs.source || !inputs.backends)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -116,6 +118,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+        timeout-minutes: 5
       - &dependency-cache-scope
         name: Select dependency cache scope
         id: dependency-cache-scope
@@ -202,9 +205,10 @@ jobs:
     needs: plan
     # A caller cannot request a macOS runner from a pull request.
     if: >-
-      !cancelled() && !failure() && inputs.backends != '[]' &&
-      (github.event_name == 'workflow_dispatch' || inputs.backends == '["vulkan"]') &&
-      !(inputs.linux_only && (inputs.hardware || inputs.windows))
+      !cancelled() && !failure() &&
+      fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' &&
+      inputs.backends != '[]' &&
+      (github.event_name == 'workflow_dispatch' || inputs.backends == '["vulkan"]')
     # Hosted runners prove compilation and linking, not GPU hardware support.
     runs-on: >-
       ${{ matrix.backend == 'metal' &&
@@ -240,7 +244,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+        timeout-minutes: 5
       - uses: ilammy/msvc-dev-cmd@v1
+        timeout-minutes: 5
         if: matrix.backend == 'dx12'
         with:
           arch: x64
@@ -346,6 +352,7 @@ jobs:
     # Never expose trusted runners to pull requests or automatic push jobs.
     if: >-
       !cancelled() && !failure() && github.event_name == 'workflow_dispatch' &&
+      fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' &&
       inputs.hardware && !inputs.linux_only && !inputs.dx12_only && !github.event.repository.fork &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: [self-hosted, macOS, gpu]
@@ -363,6 +370,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+        timeout-minutes: 5
       - uses: ./.github/actions/gihon
         with:
           request: ${{ inputs.request || needs.plan.outputs.request }}

@@ -23,7 +23,7 @@ on:
       request:
         description: Request of the CI plan job. A direct manual run pins its own plan.
         type: string
-        default: ''
+        required: true
       vt:
         description: Result of the VT job, if this run built VT.
         type: string
@@ -95,16 +95,19 @@ permissions:
   contents: read
 
 jobs:
+  # A call must also bring the pinned request of its plan job.
   invalid-request:
     if: >-
       ${{ !contains(fromJSON('["clients","full-clients","platforms","full","node-macos","node-macos-arm64","node-macos-intel","node-linux","node-linux-arm64","node-musl-x64","node-musl-arm64","node-platforms"]'), inputs.scope) ||
           !contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) ||
           (startsWith(inputs.scope, 'node-') && !contains(fromJSON('["blacksmith","github"]'), inputs.apple_runner)) ||
-          (inputs.release_sha && !contains(fromJSON('["platforms","full"]'), inputs.scope)) }}
+          (inputs.release_sha && !contains(fromJSON('["platforms","full"]'), inputs.scope)) ||
+          (!contains(github.workflow_ref, '/.github/workflows/native-sdk.yml@') &&
+           fromJSON(inputs.request || '{}').artifact == '') }}
     runs-on: ubuntu-24.04
     steps:
       - run: |
-          echo '::error::Choose a supported runner and scope. Node scopes require github or blacksmith. A pinned Apple SHA requires platforms or full.'
+          echo '::error::Choose a supported runner and scope. Node scopes require github or blacksmith. A pinned Apple SHA requires platforms or full. A call requires the pinned request of its plan job.'
           exit 2
 
   # A direct run pins one plan for all of its jobs. A caller supplies its own plan.
@@ -137,11 +140,40 @@ jobs:
       products: ${{ needs.selection.outputs.products }}
       context: ${{ inputs.scope == 'full' && '{"policy":"full","baseline":"none"}' || '' }}
 
+  # A pinned commit has no shared plan. Check it here, before its job allocates a Mac.
+  release-source:
+    needs: invalid-request
+    if: ${{ !cancelled() && !failure() && inputs.release_sha != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate pinned release input
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          if [[ ! $RELEASE_SHA =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::release_sha requires a full lowercase commit SHA.'
+            exit 2
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_sha }}
+          persist-credentials: false
+      - name: Verify release commit
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          if [[ ! -f scripts/native_platforms.py ]]; then
+            echo '::error::This commit has no Gihon platform checks. Run this workflow from the tag of that release instead.'
+            exit 1
+          fi
+
   seven-sdks:
     needs: plan
     if: >-
       ${{ !cancelled() && !failure() && contains(fromJSON('["clients","full-clients","full"]'), inputs.scope) &&
-          !inputs.release_sha }}
+          !inputs.release_sha && fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' }}
     name: Seven installed SDKs / Linux x86_64 glibc
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -164,9 +196,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
+        timeout-minutes: 5
         with:
           python-version: '3.11'
       - name: Start Swift detection and install Rust and Python tools
+        timeout-minutes: 10
         shell: bash
         run: |
           # A cold Swift launch can take 20s. Hold the lock through the probe
@@ -176,10 +210,13 @@ jobs:
           (version=$(swift --version) && printf '%s\n' "$version") </dev/null >&9 2>/dev/null &
           exec 9>&-
 
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update &
+          {
+            rustup run "$RUSTUP_TOOLCHAIN" cargo --version >/dev/null 2>&1 ||
+              rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          } &
           rust=$!
           status=0
-          python3 -m pip --disable-pip-version-check install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1 || status=$?
+          python3 -m pip --disable-pip-version-check install --timeout 30 --retries 3 build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1 || status=$?
           wait "$rust" || status=$?
           if ((status)); then exit "$status"; fi
           rustc --version
@@ -226,10 +263,15 @@ jobs:
           key: ${{ steps.dependency-cache-scope.outputs.prefix }}seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-sdks.sh') }}
           restore-keys: ${{ steps.dependency-cache-scope.outputs.prefix }}seven-sdk-v3-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-release0-
       - uses: actions/cache/restore@v4
-        id: tool-cache
+        id: kotlin-cache
         with:
-          path: target/native-language-toolchain/downloads
-          key: ${{ steps.dependency-cache-scope.outputs.prefix }}native-tools-v1-kotlin2.1.20-jna5.18.1
+          path: target/native-language-toolchain/downloads/kotlin-compiler-2.1.20.zip
+          key: ${{ steps.dependency-cache-scope.outputs.prefix }}native-kotlin-v1-2.1.20
+      - uses: actions/cache/restore@v4
+        id: jna-cache
+        with:
+          path: target/native-language-toolchain/downloads/jna-5.18.1.jar
+          key: ${{ steps.dependency-cache-scope.outputs.prefix }}native-jna-v1-5.18.1
       - name: Record runner after dependency cache restores
         if: always() && steps.before-cache.outcome != 'skipped'
         continue-on-error: true
@@ -262,50 +304,92 @@ jobs:
               echo 'swift=true' >> "$GITHUB_OUTPUT"
             fi
           fi
+          # The hosted image carries Temurin 21 beside its default Java.
+          if [[ -n ${JAVA_HOME_21_X64:-} && $("$JAVA_HOME_21_X64/bin/javac" -version 2>/dev/null) =~ ^javac\ 21(\.|$) ]]; then
+            echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+            echo 'java=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v4
+        timeout-minutes: 5
         if: steps.installed-sdks.outputs.node != 'true'
         with:
           node-version: '22'
       - uses: actions/setup-go@v5
+        timeout-minutes: 5
         if: steps.installed-sdks.outputs.go != 'true'
         with:
           go-version: '1.24.0'
           cache: false
       - uses: actions/setup-java@v4
+        timeout-minutes: 5
+        if: steps.installed-sdks.outputs.java != 'true'
         with:
           distribution: temurin
           java-version: '21'
       - uses: actions/setup-dotnet@v4
+        timeout-minutes: 5
         if: steps.installed-sdks.outputs.dotnet != 'true'
         with:
           dotnet-version: '10.0.x'
       - uses: swift-actions/setup-swift@v2
+        timeout-minutes: 10
         if: steps.installed-sdks.outputs.swift != 'true'
         with:
           swift-version: '6.2'
-      - name: Prepare Kotlin, JNA and locked Cargo dependencies
+      # Each pinned tool is saved as soon as it verifies, so a later failure keeps it.
+      - name: Prepare pinned Kotlin
         shell: bash
         run: |
           # The SDK gate finds Kotlin and JNA in this directory.
           tools=target/native-language-toolchain
           mkdir -p "$tools/downloads"
-          download() {
-            curl --fail --location --retry 3 --retry-max-time 60 --connect-timeout 30 --max-time 300 "$1" --output "$2.part" &&
-              mv "$2.part" "$2"
-          }
           kotlin=$tools/downloads/kotlin-compiler-2.1.20.zip
-          jna=$tools/downloads/jna-5.18.1.jar
-          jna_path=net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
-          [[ -f $kotlin ]] || download https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip "$kotlin"
-          # Maven Central can reject shared runner addresses with HTTP 429. Google hosts a mirror.
-          [[ -f $jna ]] || download "https://repo.maven.apache.org/maven2/$jna_path" "$jna" ||
-            download "https://maven-central.storage-download.googleapis.com/maven2/$jna_path" "$jna"
-          # Check cached and downloaded files alike before use.
-          sha256sum --check - <<SUMS
-          a118197b0de55ffab2bc8d5cd03a5e39033cfb53383d6931bc761dec0784891a  $kotlin
-          260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557  $jna
-          SUMS
-          unzip -q "$kotlin" -d "$tools"
+          sum=a118197b0de55ffab2bc8d5cd03a5e39033cfb53383d6931bc761dec0784891a
+          if ! echo "$sum  $kotlin" | sha256sum --check --status 2>/dev/null; then
+            curl --fail --location --retry 2 --retry-max-time 200 --connect-timeout 15 \
+              --speed-limit 102400 --speed-time 30 --max-time 180 \
+              https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip --output "$kotlin.part"
+            echo "$sum  $kotlin.part" | sha256sum --check -
+            mv "$kotlin.part" "$kotlin"
+          fi
+      - name: Save verified Kotlin
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.kotlin-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: target/native-language-toolchain/downloads/kotlin-compiler-2.1.20.zip
+          key: ${{ steps.kotlin-cache.outputs.cache-primary-key }}
+      - name: Prepare pinned JNA
+        shell: bash
+        run: |
+          jna=target/native-language-toolchain/downloads/jna-5.18.1.jar
+          sum=260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557
+          path=net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
+          if ! echo "$sum  $jna" | sha256sum --check --status 2>/dev/null; then
+            # Maven Central can reject shared runner addresses with HTTP 429. Google hosts a mirror.
+            for base in https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+              if curl --fail --location --retry 2 --retry-max-time 30 --connect-timeout 10 --max-time 60 \
+                "$base/$path" --output "$jna.part" && echo "$sum  $jna.part" | sha256sum --check -; then
+                mv "$jna.part" "$jna"
+                break
+              fi
+            done
+          fi
+          echo "$sum  $jna" | sha256sum --check -
+      - name: Save verified JNA
+        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.jna-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: target/native-language-toolchain/downloads/jna-5.18.1.jar
+          key: ${{ steps.jna-cache.outputs.cache-primary-key }}
+      - name: Unpack Kotlin and fetch locked Cargo dependencies
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          tools=target/native-language-toolchain
+          unzip -q "$tools/downloads/kotlin-compiler-2.1.20.zip" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
       # The key ends with the pin of the bundle. GitHub limits a cache to the branch or PR that wrote it.
       # Only routine checks reuse products of earlier runs. That includes passed behavior checks with unchanged inputs.
@@ -439,12 +523,6 @@ jobs:
         env:
           ARTIFACT_ID: ${{ steps.release-upload.outputs.artifact-id }}
         run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
-      - name: Save verified tool downloads
-        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.tool-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: target/native-language-toolchain/downloads
-          key: ${{ steps.tool-cache.outputs.cache-primary-key }}
       - name: Remove workspace outputs from compiled cache
         if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.seven-cache.outputs.cache-hit != 'true'
         run: &prune-compiled-cache |
@@ -504,7 +582,8 @@ jobs:
     # A direct manual scope never allocates release, seven-language or other platform jobs.
     if: >-
       ${{ !cancelled() && !failure() && github.event_name == 'workflow_dispatch' &&
-          startsWith(inputs.scope, 'node-') && !inputs.release_sha }}
+          startsWith(inputs.scope, 'node-') && !inputs.release_sha &&
+          fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' }}
     name: Installed Node package / ${{ matrix.target }}
     runs-on: >-
       ${{ matrix.target == 'x86_64-apple-darwin' && 'macos-15-intel' ||
@@ -561,22 +640,39 @@ jobs:
         uses: ./.github/actions/gihon
         with:
           request: ${{ env.REQUEST }}
+          zig: 'true' # An Alpine build mounts the Zig program of its host.
       - uses: dtolnay/rust-toolchain@1.96.0
+        timeout-minutes: 5
         if: ${{ !endsWith(matrix.target, '-musl') }}
+      - name: Select compatible installed Node
+        id: installed-node
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          # Node 22 with npm, the native headers and the target architecture needs no download.
+          if command -v npm >/dev/null && node -e '
+            const { accessSync } = require("node:fs");
+            const { dirname, resolve } = require("node:path");
+            const arch = process.env.TARGET.startsWith("aarch64-") ? "arm64" : "x64";
+            if (!process.version.startsWith("v22.") || process.arch !== arch) process.exit(1);
+            accessSync(resolve(dirname(process.execPath), "../include/node/node_api.h"));
+          ' 2>/dev/null; then
+            echo 'node=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v4
-        if: ${{ !endsWith(matrix.target, '-musl') }}
+        timeout-minutes: 5
+        if: ${{ !endsWith(matrix.target, '-musl') && steps.installed-node.outputs.node != 'true' }}
         with:
           node-version: '22'
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-          use-cache: false
       - name: Ensure the GNU Linux application fixture
         if: matrix.target == 'aarch64-unknown-linux-gnu'
+        timeout-minutes: 5
         run: |
           if ! command -v vim >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends vim
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends vim
           fi
       - name: Verify native package prerequisites
         if: ${{ !endsWith(matrix.target, '-musl') }}
@@ -652,11 +748,13 @@ jobs:
           echo 'See the check result for bundled and npm-installed CJS, ESM, TypeScript, CLI, local PTY, cancellation and application conformance on Node 22. No older OS, other Node major, remote/device transport or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
 
   native-platform:
-    needs: plan
+    needs: [plan, release-source]
     # Reusable workflows inherit the caller's event. PRs must never allocate native hosts.
     if: >-
       ${{ !cancelled() && !failure() && github.event_name == 'workflow_dispatch' &&
-          contains(fromJSON('["platforms","full"]'), inputs.scope) }}
+          contains(fromJSON('["platforms","full"]'), inputs.scope) &&
+          (inputs.release_sha && needs.release-source.result == 'success' ||
+           !inputs.release_sha && fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '') }}
     name: Native C and installed Python / ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -694,12 +792,6 @@ jobs:
         ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64-unknown-linux-gnu' ||
             matrix.runner == 'macos-15-intel' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
     steps:
-      - name: Validate pinned release input
-        if: inputs.release_sha
-        env:
-          RELEASE_SHA: ${{ inputs.release_sha }}
-        run: |
-          [[ $RELEASE_SHA =~ ^[0-9a-f]{40}$ ]]
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
@@ -710,10 +802,6 @@ jobs:
           RELEASE_SHA: ${{ inputs.release_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
-          if [[ ! -f scripts/native_platforms.py ]]; then
-            echo '::error::This commit has no Gihon platform checks. Run this workflow from the tag of that release instead.'
-            exit 1
-          fi
           echo "Validated source: $RELEASE_SHA" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify Apple Silicon host
         if: matrix.runner != 'ubuntu-24.04-arm' && matrix.runner != 'macos-15-intel'
@@ -722,17 +810,15 @@ jobs:
           test "$(sw_vers -productVersion | cut -d. -f1)" = 15
           sysctl hw.ncpu hw.memsize
       - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-          use-cache: false # The compiled cache below holds Zig's own cache.
+        timeout-minutes: 5
       - *prepare-gihon
       - name: Ensure the Linux application fixture
         if: runner.os == 'Linux'
+        timeout-minutes: 5
         run: |
           if ! command -v vim >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends vim
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends vim
           fi
       - *dependency-cache-scope
       - uses: actions/cache/restore@v4
@@ -747,7 +833,8 @@ jobs:
           key: ${{ steps.dependency-cache-scope.outputs.prefix }}platform-sdk-v5-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-platform.sh') }}
           restore-keys: ${{ steps.dependency-cache-scope.outputs.prefix }}platform-sdk-v5-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-
       - name: Install packaging tools
-        run: python3 -m pip install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
+        timeout-minutes: 5
+        run: python3 -m pip install --timeout 30 --retries 3 build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
       - *restore-progress
       - name: Build and run native consumers and installed wheel
         id: check
@@ -790,7 +877,8 @@ jobs:
     needs: plan
     if: >-
       ${{ !cancelled() && !failure() && github.event_name == 'workflow_dispatch' &&
-          contains(fromJSON('["platforms","full"]'), inputs.scope) && !inputs.release_sha }}
+          contains(fromJSON('["platforms","full"]'), inputs.scope) && !inputs.release_sha &&
+          fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' }}
     name: Native C and installed Python / Alpine x86_64 musl
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -820,7 +908,7 @@ jobs:
             target/native-platform/native-x86_64-unknown-linux-musl/cargo
           key: ${{ steps.dependency-cache-scope.outputs.prefix }}musl-sdk-v4-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-musl.sh') }}
           restore-keys: ${{ steps.dependency-cache-scope.outputs.prefix }}musl-sdk-v4-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-
-      # The pinned Zig and Ghostty archives. The check verifies both before use.
+      # The pinned Ghostty archive. The check verifies it before use.
       - uses: actions/cache/restore@v4
         id: musl-downloads
         with:
@@ -833,15 +921,20 @@ jobs:
         run: |
           mkdir -p target/native-platform
           TE_MUSL_CPUS=$(nproc) python3 -B scripts/ci.py run "$SLOT" "$CHECK" 2>&1 | tee target/native-platform/check.log
-      - *save-progress
-      - *recover-tested
-      - *upload-result
+      # Save the archives before any later step can fail. The check downloads and verifies them.
       - name: Save verified tool downloads
-        if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.musl-downloads.outputs.cache-hit != 'true'
+        if: >-
+          !cancelled() && steps.check.outcome != 'skipped' &&
+          steps.dependency-cache-scope.outputs.writable == 'true' && steps.musl-downloads.outputs.cache-hit != 'true' &&
+          hashFiles('target/native-platform/native-x86_64-unknown-linux-musl/downloads/ghostty-*.tar.gz') != ''
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: target/native-platform/native-x86_64-unknown-linux-musl/downloads
           key: ${{ steps.musl-downloads.outputs.cache-primary-key }}
+      - *save-progress
+      - *recover-tested
+      - *upload-result
       - name: Remove workspace outputs from compiled cache
         if: steps.dependency-cache-scope.outputs.writable == 'true' && steps.musl-cache.outputs.cache-hit != 'true'
         env:

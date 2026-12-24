@@ -93,6 +93,9 @@ _LINUX = {"as": ("as", "--version"), "libc": ("ldd", "--version"), "readelf": ("
 _DARWIN = {"sdk": ("xcrun", "--sdk", "macosx", "--show-sdk-version"), "system": ("sw_vers",)}
 # These probes also follow overrides such as CC and RUSTC_WRAPPER to the programs that they select.
 _COMPILE = {"build": build_identity.probe("settings", "cargo", "rust", "cc", "cxx", "ar", "ld", "zig", "tic")}
+# An Alpine build mounts a static Zig program of its host. This probe names that program and installs nothing.
+_ALPINE_ZIG = ("scripts/install_zig.py",)
+_ALPINE_ZIG_TOOL = {"zig": ("python3", "-B", *_ALPINE_ZIG, "--static", "--identity")}
 
 _PACK = ("scripts/native_compile.py", "scripts/native_package.py", "scripts/package_files.py")
 _HEADER = "crates/c/terminal-engine-interop.h"
@@ -124,11 +127,13 @@ def _products(files):
         script = MUSL if host.musl else NATIVE
         scripts = (NATIVE, *((MUSL, CONTAINER) if host.musl else ()))
         alpine = {"alpine": ("bash", MUSL, "tools"), "docker": ("docker", "--version")}
+        zig = _ALPINE_ZIG if host.musl else ()
         compiler = {"build": build_identity.probe("settings", "cc", "ld")}
         verify = {"policy": POLICY, "baseline": "none"}
         products |= {
-            f"{key}_library": (host, script, "library", (*scripts, *compiled, "scripts/report-native-runtime.py"),
-                               tools(host, alpine=alpine, native={**_COMPILE, **_PYTHON}),
+            f"{key}_library": (host, script, "library",
+                               (*scripts, *zig, *compiled, "scripts/report-native-runtime.py"),
+                               tools(host, alpine={**alpine, **_ALPINE_ZIG_TOOL}, native={**_COMPILE, **_PYTHON}),
                                {"outputs": (host.library, "runtime.json", "schema.json"), "priority": 100}),
             f"{key}_c": (host, script, "c",
                          (*scripts, _HEADER, "scripts/native-platform-proof.c", *hosted,
@@ -154,12 +159,12 @@ def _products(files):
         scripts = (NODE, *((CONTAINER,) if host.musl else ()))
         docker = {"docker": ("docker", "--version")}
         build = {**docker, "alpine": ("bash", NODE, "build-tools", host.target)}
+        zig = _ALPINE_ZIG if host.musl else ()
         products |= {
             f"{key}_sdk": (host, NODE, "sdk",
-                           (*scripts, *compiled, *_PACK, _HEADER, "crates/c/build-target.sh", "crates/c/abi-policy.json",
-                            "scripts/release_versions.py"),
-                           # The Alpine build uses the Zig program of its host.
-                           tools(host, alpine={**build, "zig": build_identity.probe("zig")},
+                           (*scripts, *zig, *compiled, *_PACK, _HEADER, "crates/c/build-target.sh",
+                            "crates/c/abi-policy.json", "scripts/release_versions.py"),
+                           tools(host, alpine={**build, **_ALPINE_ZIG_TOOL},
                                  native={**_COMPILE, **_PYTHON}),
                            {"priority": 100}),
             f"{key}_packages": (host, NODE, "packages", (*scripts, *_PACK, *node),
@@ -199,7 +204,7 @@ def declarations(files, _context=None):
     declared = {}
     # Gihon runs a probe script in the private tree too, so the script is an input.
     inputs = _expand(files, [
-        (*sources, *(build_identity.SOURCES if {"build", "zig"} & tools.keys() else ()))
+        (*sources, *(build_identity.SOURCES if "build" in tools else ()))
         for _host, _script, _stage, sources, tools, _extra in products.values()])
     for generated, (name, (host, script, stage, _sources, tools, extra)) in zip(inputs, products.items()):
         declared[name] = {

@@ -17,7 +17,7 @@ Trust between jobs and runs:
 - A failed job passes its finished products to a rerun of itself in the same way. Only the same plan can use them.
 
 The plan job cannot probe the tools of another job, so it accepts a receipt only if the tools are known to match.
-The workflows pin Rust and Zig, and the inputs contain the workflows. All other tools come from the runner image,
+The inputs contain the workflows, which pin Rust, and the pins of Zig. All other tools come from the runner image,
 so the cache key also holds the image version. FLOATING checks get tools that neither one fixes.
 Platform checks and archives run only on explicit requests, which always repeat them, so no record holds them.
 """
@@ -38,7 +38,7 @@ import uuid
 import browser_gihon
 from build_identity import probe
 import ci_preflight
-from gihon import BOOTSTRAP_IDENTITY, Gihon, locked, repeated
+from gihon import BOOTSTRAP_IDENTITY, Gihon, locked, repeated, verify_request
 from gihon_history import build_recorded, checkpoints
 import gpu_products
 import native_platforms
@@ -362,6 +362,8 @@ def run(products, slot, request=None, vt=None, progress="", capabilities=(), con
     Without one, this job is the whole run. It schedules its products itself and can build VT.
     CAPABILITIES are statements of the workflow about this runner, in addition to its operating system and CPU.
     """
+    if request is not None:
+        verify_request(request)
     with session() as gihon:
         gihon.declare(declarations(Context(**request["context"]) if request else context))
         labels, bases = {host(), ANY_HOST, *capabilities}, []
@@ -380,6 +382,8 @@ def run(products, slot, request=None, vt=None, progress="", capabilities=(), con
             bases += read_progress(gihon, progress, request, slot)
         log = gihon.work / "checkpoints"
         try:
+            # Normal run validates this worker's graph, tools, isolation and foreign evidence before dispatch.
+            # A separate preflight would probe the same tools twice.
             # One failed branch must not hide the result of another.
             build = gihon.execute(plan, pin, sorted(labels), products, base=bases, jobs=jobs, checkpoint_log=log,
                                   keep_going=True)

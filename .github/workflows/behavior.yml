@@ -10,7 +10,7 @@ on:
       request:
         description: Request of the CI plan job. A direct manual run schedules its checks itself.
         type: string
-        default: ''
+        required: true
       vt:
         description: Result of the VT job, if this run built VT.
         type: string
@@ -24,7 +24,20 @@ permissions:
   contents: read
 
 jobs:
+  # A call must bring the pinned request of its plan job. A direct run has none.
+  invalid-request:
+    if: >-
+      ${{ !contains(github.workflow_ref, '/.github/workflows/behavior.yml@') &&
+          fromJSON(inputs.request || '{}').artifact == '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo '::error::A call requires the pinned request of its plan job.'
+          exit 2
+
   contracts:
+    needs: invalid-request
+    if: ${{ !cancelled() && !failure() }}
     name: Selected engine, remote, binding and operation contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -38,6 +51,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
+        timeout-minutes: 5
       - uses: ./.github/actions/gihon
         with:
           request: ${{ inputs.request }}

@@ -44,22 +44,32 @@ runs:
         import sys
         sys.dont_write_bytecode = True
         sys.path.insert(0, "scripts")
-        from gihon import PREPARED, PREPARED_KEY, PROGRAM_NAME, ROOT
+        from gihon import GIHON_CRATE_VERSION, GIHON_CRATE_SHA256, PREPARED, PREPARED_KEY, PROGRAM_NAME, ROOT
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("path=" + PREPARED.relative_to(ROOT).as_posix(), file=output)
             print("program=" + PROGRAM_NAME, file=output)
             print("key=" + PREPARED_KEY, file=output)
+            print("source=" + (PREPARED.parent / "source.crate").relative_to(ROOT).as_posix(), file=output)
+            print("source-key=" + GIHON_CRATE_VERSION + "-" + GIHON_CRATE_SHA256, file=output)
     # scripts/gihon.py holds every pin: the crate, its checksum and its compiler. The key covers the pins, the host
     # and the build code, not the rest of that file.
     # GitHub keeps the caches of a PR apart from those of main.
     - uses: actions/cache/restore@v4
       id: program
       if: ${{ !env.ACT }}
+      continue-on-error: true
       with:
         key: gihon-cli-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.location.outputs.key }}
         path: |
           ${{ steps.location.outputs.path }}/${{ steps.location.outputs.program }}
           ${{ steps.location.outputs.path }}/trust.json
+    - uses: actions/cache/restore@v4
+      id: source
+      if: ${{ !env.ACT }}
+      continue-on-error: true
+      with:
+        key: gihon-source-v1-${{ steps.location.outputs.source-key }}
+        path: ${{ steps.location.outputs.source }}
     # This checks a restored program and returns without a download. Otherwise it builds the published crate.
     - name: Prepare the pinned Gihon program
       id: prepared
@@ -79,9 +89,17 @@ runs:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("program=" + record["program"], file=output)
             print("sha256=" + record["sha256"], file=output)
+    # Keep checked source even when installing the compiler or building the CLI fails.
+    - uses: actions/cache/save@v4
+      if: ${{ !cancelled() && !env.ACT && steps.source.outputs.cache-hit != 'true' && hashFiles(steps.location.outputs.source) != '' }}
+      continue-on-error: true
+      with:
+        key: gihon-source-v1-${{ steps.location.outputs.source-key }}
+        path: ${{ steps.location.outputs.source }}
     # The verified build is cached before the support check. A fix of that check can then reuse it.
     - uses: actions/cache/save@v4
       if: ${{ !env.ACT && steps.program.outputs.cache-hit != 'true' }}
+      continue-on-error: true
       with:
         key: ${{ steps.program.outputs.cache-primary-key }}
         path: |
@@ -104,8 +122,53 @@ runs:
         with open(os.environ["GITHUB_ENV"], "a") as output:
             print("TE_GIHON=" + os.environ["PROGRAM"], file=output)
             print("TE_GIHON_SHA256=" + os.environ["SHA256"], file=output)
-    - uses: mlugg/setup-zig@v2
+    # scripts/install_zig.py holds the pins and the sources. It prefers a compatible installed Zig, and then the cache.
+    - name: Select the installed Zig or locate its pinned archive
+      id: zig
       if: inputs.zig == 'true'
+      shell: python
+      run: |
+        import os
+        import sys
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, "scripts")
+        from install_zig import NAME, archive_path, find
+        if find() is None:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print(f"archive={archive_path()}", file=output)
+                print(f"key=setup-zig-tarball-{NAME}", file=output)
+    # This key and path also match the archives that mlugg/setup-zig saved. The next step verifies every archive.
+    - uses: actions/cache/restore@v4
+      id: zig-archive
+      if: ${{ !env.ACT && steps.zig.outputs.archive != '' }}
+      continue-on-error: true
       with:
-        version: 0.17.1
-        use-cache: false
+        key: ${{ steps.zig.outputs.key }}
+        path: ${{ steps.zig.outputs.archive }}
+    - name: Install the pinned Zig
+      if: inputs.zig == 'true'
+      shell: python
+      run: |
+        import os
+        import sys
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, "scripts")
+        from install_zig import install, selected
+        program = selected()
+        if program is None:
+            program = install()
+            with open(os.environ["GITHUB_PATH"], "a") as output:
+                print(program.parent, file=output)
+        print(f"Zig: {program}")
+        # The compiled caches of the jobs hold this directory.
+        cache = os.path.join(os.environ["GITHUB_WORKSPACE"], ".zig-cache")
+        with open(os.environ["GITHUB_ENV"], "a") as output:
+            print(f"ZIG_GLOBAL_CACHE_DIR={cache}", file=output)
+            print(f"ZIG_LOCAL_CACHE_DIR={cache}", file=output)
+    # Save the archive before the build, so a later failure does not cause another download.
+    - uses: actions/cache/save@v4
+      if: ${{ !env.ACT && steps.zig.outputs.archive != '' && steps.zig-archive.outputs.cache-hit != 'true' }}
+      continue-on-error: true
+      with:
+        key: ${{ steps.zig.outputs.key }}
+        path: ${{ steps.zig.outputs.archive }}
