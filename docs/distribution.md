@@ -731,7 +731,8 @@ Local, full and release checks retain optimized Swift builds.
 
 A routine SDK gate keeps its finished products for later routine gates of the same branch or PR, also after a failure.
 A Swift-only fix can therefore reuse the unchanged products of the other SDKs.
-Products that record the source commit are built again for each new commit.
+The gate also reuses passed behavior checks and replays while their inputs and tools are unchanged.
+The release packages record the source commit. Each new commit assembles, installs and verifies them again.
 Missing, damaged or outdated products cost only time. The gate then builds them.
 Full and release checks do not use these products.
 

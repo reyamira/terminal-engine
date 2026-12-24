@@ -243,7 +243,8 @@ jobs:
           unzip -q "$kotlin" -d "$tools"
           cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path crates/c/Cargo.toml
       # The key ends with the pin of the bundle. GitHub limits a cache to the branch or PR that wrote it.
-      # Only routine checks reuse products of earlier runs. Every reused product still gets its proofs and replays.
+      # Only routine checks reuse products of earlier runs. That includes passed behavior checks with unchanged inputs.
+      # The release packages name the commit, so every new commit assembles and verifies them again.
       - name: Look up finished SDK products of earlier routine checks
         id: sdk-record
         if: inputs.scope == 'clients' && !inputs.release_artifact && !github.event.repository.fork
