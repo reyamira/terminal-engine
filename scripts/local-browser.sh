@@ -14,34 +14,19 @@ output=$1/browser
 commit=$(git rev-parse HEAD)
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
 [[ -z $(git status --porcelain --untracked-files=all) ]] || { echo 'Browser release builds require a clean source checkout.' >&2; exit 1; }
-# Browser packaging always uses Gihon. These variables override the centrally prepared trusted program.
-gihon=()
-for option in '' _SHA256 _STORE _BASE _RESUME _RECOVER _CHECKPOINT_LOG; do
-    variable=TE_BROWSER_GIHON$option
-    [[ -n ${!variable:-} ]] || continue
-    option=${option,,}
-    gihon+=("--gihon${option//_/-}" "${!variable}")
-done
-pins=${TE_BROWSER_GIHON_BASE:+b}${TE_BROWSER_GIHON_RESUME:+s}${TE_BROWSER_GIHON_RECOVER:+r}
-if [[ -n ${TE_BROWSER_GIHON:-} && -z ${TE_BROWSER_GIHON_SHA256:-} ||
-      -z ${TE_BROWSER_GIHON:-} && -n ${TE_BROWSER_GIHON_SHA256:-} || ${#pins} -gt 1 ]]; then
-    echo 'Set TE_BROWSER_GIHON and _SHA256 together, and at most one of _BASE, _RESUME and _RECOVER.' >&2
-    exit 2
-fi
 jobs=${TE_LOCAL_JOBS:-$(python3 -c 'import os; print(min(8, max(1, len(os.sched_getaffinity(0)) // 2)))')}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo 'TE_LOCAL_JOBS must be a positive integer.' >&2; exit 2; }
-# Keep browser compilation independent of the concurrently running native container.
-export CARGO_TARGET_DIR=$root/target/local-browser-rust1.96.0-glibc2.28
+# Keep the Zig cache independent of the concurrently running native container. The shared graph selects its own Cargo caches.
 export ZIG_GLOBAL_CACHE_DIR=$root/target/local-browser-zig-cache
-export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=$jobs RUSTUP_TOOLCHAIN=1.96.0
+export CARGO_BUILD_JOBS=$jobs RUSTUP_TOOLCHAIN=1.96.0
 export TERMINAL_ENGINE_GLIBC=2.28 SOURCE_DATE_EPOCH=0
-unset DOCS_RS GHOSTTY_SOURCE_DIR CARGO_BUILD_TARGET TE_CI_VT TE_CI_VT_MANIFEST_SHA256
+unset DOCS_RS GHOSTTY_SOURCE_DIR CARGO_BUILD_TARGET CARGO_TARGET_DIR TE_CI_VT TE_CI_VT_MANIFEST_SHA256
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS LIBGHOSTTY_VT_SYS_CPU LIBGHOSTTY_VT_SYS_OPTIMIZE
 for variable in ${!CARGO_PROFILE_@}; do unset "$variable"; done
 cache=$root/target/local-browser-tools
 downloads=$cache/downloads
-mkdir -p "$downloads" "$CARGO_TARGET_DIR" "$ZIG_GLOBAL_CACHE_DIR"
-# Serialize this lane's generated WASM files and its persistent target cache.
+mkdir -p "$downloads" "$ZIG_GLOBAL_CACHE_DIR"
+# Serialize the installation of these tools. The shared graph has its own lock.
 exec 9>"$root/target/local-browser-build.lock"
 flock 9
 # Refuse existing output after taking the lock; only Gihon supplies reusable build products.
@@ -110,7 +95,7 @@ fetch "https://codeload.github.com/ghostty-org/ghostty/tar.gz/$source_commit" "$
 if [[ -z ${GHOSTTY_ZIG_SYSTEM_DIR:-} && -d $root/target/sources/deps ]]; then
     export GHOSTTY_ZIG_SYSTEM_DIR=$root/target/sources/deps
 fi
-# Keep compiler-tool builds separate from both product targets.
+# Keep compiler-tool builds separate from the products.
 export PATH=$node_bin:$rust_bin:$cache/bin:$root/target/browser-tools/bin:$root/target/linux-tools/bin:$PATH
 if [[ $(cargo-zigbuild --version 2>/dev/null || true) != 'cargo-zigbuild 0.25.0' ]]; then
     CARGO_TARGET_DIR=$root/target/local-browser-tool-build cargo install cargo-zigbuild \
@@ -129,7 +114,8 @@ fi
 mkdir -p -- "$1"
 stage=$(mktemp -d "$1/.browser.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-python3 scripts/package-browser.py artifacts --release-version "$version" --output "$stage" "${gihon[@]}"
+# The shared browser graph selects, reuses and resumes products. TE_GIHON and TE_GIHON_SHA256 select its program.
+python3 scripts/package-browser.py artifacts --release-version "$version" --output "$stage"
 [[ $(git rev-parse HEAD) == "$commit" && -z $(git status --porcelain --untracked-files=all) ]] || {
     echo 'Source changed during the browser build; refusing the release export.' >&2
     exit 1

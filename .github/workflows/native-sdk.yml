@@ -20,7 +20,7 @@ on:
         type: boolean
         default: false
       request:
-        description: Request of the CI plan job. A direct manual run schedules its checks itself.
+        description: Request of the CI plan job. A direct manual run pins its own plan.
         type: string
         default: ''
       vt:
@@ -54,8 +54,20 @@ on:
     outputs:
       package_id:
         value: ${{ jobs.seven-sdks.outputs.package_id }}
-      result:
-        value: ${{ jobs.seven-sdks.outputs.result }}
+      results:
+        description: Pinned results of the jobs that ran, for the fan-in of the caller.
+        value: >-
+          ${{ format('[{0},{1},{2},{3},{4},{5},{6},{7},{8},{9}]',
+              jobs.seven-sdks.outputs.result || 'null',
+              jobs.native-platform.outputs.result_native_linux_arm64 || 'null',
+              jobs.native-platform.outputs.result_native_macos_arm64 || 'null',
+              jobs.native-platform.outputs.result_native_macos_x64 || 'null',
+              jobs.musl.outputs.result || 'null',
+              jobs.node-platform.outputs.result_node_linux_arm64 || 'null',
+              jobs.node-platform.outputs.result_node_macos_arm64 || 'null',
+              jobs.node-platform.outputs.result_node_macos_x64 || 'null',
+              jobs.node-platform.outputs.result_node_musl_x64 || 'null',
+              jobs.node-platform.outputs.result_node_musl_arm64 || 'null') }}
   workflow_dispatch:
     inputs:
       scope:
@@ -73,7 +85,9 @@ on:
         type: boolean
         default: false
       release_sha:
-        description: 'Optional full commit SHA to check on Apple Silicon only.'
+        description: >-
+          Optional full commit SHA to check on Apple Silicon only. It must contain scripts/native_platforms.py.
+          For an older release, run this workflow from its tag instead.
         type: string
 
 permissions:
@@ -92,10 +106,40 @@ jobs:
           echo '::error::Choose a supported runner and scope. Node scopes require github or blacksmith. A pinned Apple SHA requires platforms or full.'
           exit 2
 
+  # A direct run pins one plan for all of its jobs. A caller supplies its own plan.
+  selection:
+    needs: invalid-request
+    if: ${{ !cancelled() && !failure() && inputs.request == '' && !inputs.release_sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      products: ${{ steps.select.outputs.products }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: select
+        env:
+          SCOPE: ${{ inputs.scope }}
+          INTEL: ${{ inputs.intel_macos }}
+        run: |
+          options=()
+          if [[ $INTEL == true ]]; then options+=(--intel); fi
+          products=$(python3 -B scripts/native_platforms.py products "$SCOPE" "${options[@]}")
+          echo "products=$products" >> "$GITHUB_OUTPUT"
+
+  plan:
+    needs: selection
+    if: ${{ !cancelled() && !failure() && inputs.request == '' && !inputs.release_sha }}
+    uses: ./.github/workflows/gihon-plan.yml
+    with:
+      products: ${{ needs.selection.outputs.products }}
+      context: ${{ inputs.scope == 'full' && '{"policy":"full","baseline":"none"}' || '' }}
+
   seven-sdks:
+    needs: plan
     if: >-
-      ${{ contains(fromJSON('["clients","full-clients","full"]'), inputs.scope) &&
-          contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) &&
+      ${{ !cancelled() && !failure() && contains(fromJSON('["clients","full-clients","full"]'), inputs.scope) &&
           !inputs.release_sha }}
     name: Seven installed SDKs / Linux x86_64 glibc
     runs-on: ubuntu-24.04
@@ -107,6 +151,8 @@ jobs:
       contents: read
       actions: read
     env:
+      REQUEST: ${{ inputs.request || needs.plan.outputs.request }}
+      SLOT: clients
       RUSTUP_TOOLCHAIN: '1.96.0'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
@@ -138,7 +184,7 @@ jobs:
           rustc --version
       - uses: ./.github/actions/gihon
         with:
-          request: ${{ inputs.request }}
+          request: ${{ env.REQUEST }}
           vt: ${{ inputs.vt }}
           zig: ${{ inputs.request == '' }}
       # scripts/ci.py repeats this check on main unless this step was skipped.
@@ -272,6 +318,14 @@ jobs:
       - name: Record runner before SDK gate
         continue-on-error: true
         run: python3 scripts/sdk-runner-metrics.py before-sdk-gate
+      - &restore-progress
+        name: Restore the finished products of a failed attempt
+        id: progress
+        uses: actions/cache/restore@v4
+        with:
+          path: target/gihon-ci/progress
+          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(env.REQUEST || '{}').artifact || 'direct' }}-${{ env.SLOT }}-${{ github.run_attempt }}
+          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(env.REQUEST || '{}').artifact || 'direct' }}-${{ env.SLOT }}-
       - name: Require trusted stable-release baseline inputs
         if: >-
           inputs.release_artifact && github.event_name == 'workflow_dispatch' &&
@@ -291,14 +345,26 @@ jobs:
         id: check
         shell: bash
         env:
-          CI_REQUEST: ${{ inputs.request }}
+          CI_REQUEST: ${{ env.REQUEST }}
           CI_VT: ${{ inputs.vt }}
+          CI_PROGRESS: ${{ steps.progress.outputs.cache-matched-key }}
+          DIRECT: ${{ inputs.request == '' }}
           TE_CI_LLD: ${{ inputs.scope == 'clients' && '1' || '0' }}
           TE_CI_KOTLIN_SINGLE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
           TE_CI_SWIFT_ONONE: ${{ inputs.scope == 'clients' && !inputs.release_artifact && '1' || '0' }}
         run: |
           mkdir -p target/native-sdk-ci
-          python3 -B scripts/ci.py run clients clients 2>&1 | tee target/native-sdk-ci/gate.log
+          # Without a VT job, this job also builds the pinned VT.
+          options=()
+          if [[ $DIRECT == true ]]; then options+=(--capability zig); fi
+          python3 -B scripts/ci.py run "$SLOT" clients "${options[@]}" 2>&1 | tee target/native-sdk-ci/gate.log
+      - &save-progress
+        name: Save the finished products for a rerun of this failed job
+        if: failure() && steps.check.outputs.progress != ''
+        uses: actions/cache/save@v4
+        with:
+          path: target/gihon-ci/progress
+          key: ${{ steps.check.outputs.progress }}
       - name: Record runner after SDK gate
         if: always() && steps.check.outcome != 'skipped'
         continue-on-error: true
@@ -338,18 +404,10 @@ jobs:
           github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork &&
           !inputs.release_sha
         shell: bash
-        env:
-          SOURCE_COMMIT: ${{ github.sha }}
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
-          name=$(python3 -B -c 'import sys; sys.path.insert(0, "scripts"); from native_package import sdk_archive_name; print(sdk_archive_name(sys.argv[1]))' "$version")
-          archive="$TE_SDK_OUTPUT/packages/$name"
-          mkdir target/native-sdk-ci/sdk
-          tar -xzf "$archive" --strip-components=1 -C target/native-sdk-ci/sdk
-          python3 -I scripts/native-sdk-baseline.py export-sdk "$archive" target/native-sdk-ci/sdk target/native-sdk-ci/release "$SOURCE_COMMIT" --baseline "$TE_SDK_OUTPUT/baseline.tar.gz"
-          cp "$TE_SDK_OUTPUT/runtime.json" target/native-sdk-ci/release/
-          python3 -B scripts/release.py seal-native target/native-sdk-ci/release
-          echo "package_name=$(basename "$archive")" >> "$GITHUB_OUTPUT"
+          python3 -B scripts/release.py seal-native "$TE_SDK_OUTPUT" --output target/native-sdk-ci/release
+          archive=(target/native-sdk-ci/release/terminal-engine-c-*.tar.gz)
+          echo "package_name=$(basename "${archive[0]}")" >> "$GITHUB_OUTPUT"
       - name: Upload public packages separately from the private upgrade baseline
         id: release-upload
         if: steps.release-package.outputs.package_name != ''
@@ -399,8 +457,9 @@ jobs:
             target/native-sdk-ci/output/baseline.tar.gz
             target/native-sdk-ci/output/baseline.tar.gz.sha256
             target/native-sdk-ci/output/runtime.json
-      - uses: actions/upload-artifact@v4
-        if: inputs.request != ''
+      - &upload-result
+        name: Upload the pinned result
+        uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.check.outputs.artifact }}
           path: target/gihon-ci/result/
@@ -426,11 +485,11 @@ jobs:
           echo 'The seven-language upgrade gate runs on Ubuntu 24.04 x86_64 glibc. Saved binaries require the capture host libc or newer. See the gate result; artifacts do not prove older Linux or other SDK platforms.' >> "$GITHUB_STEP_SUMMARY"
 
   node-platform:
+    needs: plan
     # A direct manual scope never allocates release, seven-language or other platform jobs.
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' &&
-          contains(fromJSON('["node-macos","node-macos-arm64","node-macos-intel","node-linux","node-platforms"]'), inputs.scope) &&
-          contains(fromJSON('["blacksmith","github"]'), inputs.apple_runner) && !inputs.release_sha }}
+      ${{ !cancelled() && !failure() && github.event_name == 'workflow_dispatch' &&
+          startsWith(inputs.scope, 'node-') && !inputs.release_sha }}
     name: Installed Node package / ${{ matrix.target }}
     runs-on: >-
       ${{ matrix.target == 'x86_64-apple-darwin' && 'macos-15-intel' ||
@@ -446,12 +505,21 @@ jobs:
             contains(fromJSON('["node-macos","node-macos-arm64"]'), inputs.scope) && '["aarch64-apple-darwin"]' ||
             inputs.scope == 'node-linux' && '["aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]' ||
             '["aarch64-apple-darwin","aarch64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]') }}
+    outputs:
+      result_node_linux_arm64: ${{ steps.publish.outputs.result_node_linux_arm64 }}
+      result_node_macos_arm64: ${{ steps.publish.outputs.result_node_macos_arm64 }}
+      result_node_macos_x64: ${{ steps.publish.outputs.result_node_macos_x64 }}
+      result_node_musl_x64: ${{ steps.publish.outputs.result_node_musl_x64 }}
+      result_node_musl_arm64: ${{ steps.publish.outputs.result_node_musl_arm64 }}
     defaults:
       run:
         shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+      REQUEST: ${{ inputs.request || needs.plan.outputs.request }}
+      SLOT: node-${{ matrix.target }}
+      CHECK: ${{ fromJSON('{"aarch64-apple-darwin":"node_macos_arm64","x86_64-apple-darwin":"node_macos_x64","aarch64-unknown-linux-gnu":"node_linux_arm64","x86_64-unknown-linux-musl":"node_musl_x64","aarch64-unknown-linux-musl":"node_musl_arm64"}')[matrix.target] }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -471,13 +539,12 @@ jobs:
               ;;
             *-linux-*) test "$(uname -s)" = Linux ;;
           esac
-          echo "NODE_PLATFORM_OUTPUT=$RUNNER_TEMP/node-platform-$TARGET" >> "$GITHUB_ENV"
+      - &prepare-gihon
+        uses: ./.github/actions/gihon
+        with:
+          request: ${{ env.REQUEST }}
       - uses: dtolnay/rust-toolchain@1.96.0
         if: ${{ !endsWith(matrix.target, '-musl') }}
-      - uses: actions/setup-python@v5
-        if: ${{ !endsWith(matrix.target, '-musl') }}
-        with:
-          python-version: '3.11'
       - uses: actions/setup-node@v4
         if: ${{ !endsWith(matrix.target, '-musl') }}
         with:
@@ -514,16 +581,32 @@ jobs:
           path: &node-cache-paths |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            target/node-platform/${{ matrix.target }}
-            .zig-cache
-          key: node-platform-v1-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-node22-release0-${{ hashFiles('crates/c/Cargo.lock', 'crates/**/Cargo.toml', 'Cargo.toml', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-node-platform.sh') }}
-          restore-keys: node-platform-v1-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-node22-release0-
+            target/native-platform/node-${{ matrix.target }}
+          key: node-platform-v2-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-node22-release0-${{ hashFiles('crates/c/Cargo.lock', 'crates/**/Cargo.toml', 'Cargo.toml', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-node-platform.sh') }}
+          restore-keys: node-platform-v2-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-node22-release0-
+      - *restore-progress
       - name: Build and validate both installed Node deliveries
+        id: check
+        env: &platform-check-env
+          CI_REQUEST: ${{ env.REQUEST }}
+          CI_PROGRESS: ${{ steps.progress.outputs.cache-matched-key }}
+        run: python3 -B scripts/ci.py run "$SLOT" "$CHECK"
+      - *save-progress
+      - &recover-tested
+        name: Recover the exact tested packages
         env:
-          TARGET: ${{ matrix.target }}
+          CI_RESULT: ${{ steps.check.outputs.result }}
         run: |
-          mkdir -p "$NODE_PLATFORM_OUTPUT"
-          bash scripts/check-node-platform.sh "$TARGET" "$NODE_PLATFORM_OUTPUT"
+          mkdir -p target/native-platform
+          python3 -B scripts/ci.py recover target/native-platform/recovered "$(python3 -B scripts/native_platforms.py deliveries "$CHECK")"
+          python3 -B scripts/native_platforms.py arrange "$CHECK" target/native-platform/recovered target/native-platform/result
+      - &publish-result
+        name: Publish the pin of this result
+        id: publish
+        env:
+          CI_RESULT: ${{ steps.check.outputs.result }}
+        run: echo "result_$CHECK=$CI_RESULT" >> "$GITHUB_OUTPUT"
+      - *upload-result
       - name: Save verified dependency cache
         if: github.ref == 'refs/heads/main' && steps.node-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -538,18 +621,19 @@ jobs:
           retention-days: 7
           compression-level: 0
           path: |
-            ${{ env.NODE_PLATFORM_OUTPUT }}/node/bundled/*.tgz
-            ${{ env.NODE_PLATFORM_OUTPUT }}/node/npm/*.tgz
+            target/native-platform/result/bundled/*.tgz
+            target/native-platform/result/npm/*.tgz
       - name: Report Node coverage limits
         if: always()
         run: |
           echo 'See the check result for bundled and npm-installed CJS, ESM, TypeScript, CLI, local PTY, cancellation and application conformance on Node 22. No older OS, other Node major, remote/device transport or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
 
   native-platform:
+    needs: plan
     # Reusable workflows inherit the caller's event. PRs must never allocate native hosts.
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' && contains(fromJSON('["platforms","full"]'), inputs.scope) &&
-          contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) }}
+      ${{ !cancelled() && !failure() && github.event_name == 'workflow_dispatch' &&
+          contains(fromJSON('["platforms","full"]'), inputs.scope) }}
     name: Native C and installed Python / ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -567,13 +651,25 @@ jobs:
             inputs.apple_runner == 'namespace-12x28' && 'nscloud-macos-sequoia-arm64-12x28' ||
             inputs.apple_runner == 'blacksmith-12vcpu' && 'blacksmith-12vcpu-macos-15' ||
             'blacksmith-6vcpu-macos-15')) }}
+    outputs:
+      result_native_linux_arm64: ${{ steps.publish.outputs.result_native_linux_arm64 }}
+      result_native_macos_arm64: ${{ steps.publish.outputs.result_native_macos_arm64 }}
+      result_native_macos_x64: ${{ steps.publish.outputs.result_native_macos_x64 }}
     defaults:
       run:
         shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
-      CARGO_TARGET_DIR: target/native-sdk-platform/cargo
+      # A pinned commit has its own sources, so its job pins and runs its own plan.
+      REQUEST: ${{ !inputs.release_sha && (inputs.request || needs.plan.outputs.request) || '' }}
+      SLOT: native-${{ matrix.runner }}
+      CHECK: >-
+        ${{ matrix.runner == 'ubuntu-24.04-arm' && 'native_linux_arm64' ||
+            matrix.runner == 'macos-15-intel' && 'native_macos_x64' || 'native_macos_arm64' }}
+      TARGET: >-
+        ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64-unknown-linux-gnu' ||
+            matrix.runner == 'macos-15-intel' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
     steps:
       - name: Validate pinned release input
         if: inputs.release_sha
@@ -591,21 +687,30 @@ jobs:
           RELEASE_SHA: ${{ inputs.release_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          if [[ ! -f scripts/native_platforms.py ]]; then
+            echo '::error::This commit has no Gihon platform checks. Run this workflow from the tag of that release instead.'
+            exit 1
+          fi
           echo "Validated source: $RELEASE_SHA" >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-          use-cache: false # .zig-cache is part of the compiled cache below.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+          use-cache: false # The compiled cache below holds Zig's own cache.
+      - *prepare-gihon
       - name: Verify Apple Silicon host
         if: matrix.runner != 'ubuntu-24.04-arm' && matrix.runner != 'macos-15-intel'
         run: |
           test "$(uname -m)" = arm64
           test "$(sw_vers -productVersion | cut -d. -f1)" = 15
           sysctl hw.ncpu hw.memsize
+      - name: Ensure the Linux application fixture
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v vim >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends vim
+          fi
       - uses: actions/cache/restore@v4
         id: platform-cache
         if: ${{ !inputs.release_sha }}
@@ -613,19 +718,26 @@ jobs:
           path: &platform-cache-paths |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            target/native-sdk-platform/cargo
-            .zig-cache
-          key: platform-sdk-v3-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh') }}
-          restore-keys: platform-sdk-v3-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-
+            target/native-platform/native-${{ env.TARGET }}
+          key: platform-sdk-v4-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh') }}
+          restore-keys: platform-sdk-v4-${{ matrix.runner }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-release0-
       - name: Install packaging tools
         run: python3 -m pip install build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
+      - *restore-progress
       - name: Build and run native consumers and installed wheel
-        shell: bash
+        id: check
+        env: *platform-check-env
         run: |
-          mkdir -p target/native-sdk-platform/result
-          bash scripts/check-native-platform.sh target/native-sdk-platform/result 2>&1 | tee target/native-sdk-platform/check.log
+          mkdir -p target/native-platform
+          python3 -B scripts/ci.py run "$SLOT" "$CHECK" 2>&1 | tee target/native-platform/check.log
+      - *save-progress
+      - *recover-tested
+      - *publish-result
+      - *upload-result
       - name: Remove workspace outputs from compiled cache
         if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
+        env:
+          CARGO_TARGET_DIR: target/native-platform/native-${{ env.TARGET }}/cargo
         run: *prune-compiled-cache
       - name: Save verified compiled cache
         if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.platform-cache.outcome == 'success' && steps.platform-cache.outputs.cache-hit != 'true'
@@ -640,58 +752,74 @@ jobs:
           name: native-sdk-platform-${{ matrix.runner }}
           if-no-files-found: warn
           path: |
-            target/native-sdk-platform/check.log
-            target/native-sdk-platform/result/runtime.json
-            target/native-sdk-platform/result/schema.json
-            target/native-sdk-platform/result/python/wheels/*.whl
+            target/native-platform/check.log
+            target/native-platform/result/runtime.json
+            target/native-platform/result/schema.json
+            target/native-platform/result/wheels/*.whl
       - name: Report coverage limits
         if: always()
         run: |
           echo 'Native C and installed Python local PTY checks only. See step results and runtime.json. No older OS, other language SDK, remote/device transport or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
 
   musl:
+    needs: plan
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' && contains(fromJSON('["platforms","full"]'), inputs.scope) &&
-          contains(fromJSON('["blacksmith","github","namespace-6x14","namespace-12x28","blacksmith-12vcpu"]'), inputs.apple_runner) &&
-          !inputs.release_sha }}
+      ${{ !cancelled() && !failure() && github.event_name == 'workflow_dispatch' &&
+          contains(fromJSON('["platforms","full"]'), inputs.scope) && !inputs.release_sha }}
     name: Native C and installed Python / Alpine x86_64 musl
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      result: ${{ steps.check.outputs.result }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+      REQUEST: ${{ inputs.request || needs.plan.outputs.request }}
+      SLOT: native-musl
+      CHECK: native_musl_x64
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - *prepare-gihon
       - uses: actions/cache/restore@v4
         id: musl-cache
         with:
           path: &musl-cache-paths |
-            target/native-sdk-musl/cache/cargo-home/registry/index
-            target/native-sdk-musl/cache/cargo-home/registry/cache
-            target/native-sdk-musl/cache/zig
-            target/native-sdk-musl/cargo
-          key: musl-sdk-v3-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-musl.sh') }}
-          restore-keys: musl-sdk-v3-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-
+            target/native-platform/native-x86_64-unknown-linux-musl/cargo-home/registry/index
+            target/native-platform/native-x86_64-unknown-linux-musl/cargo-home/registry/cache
+            target/native-platform/native-x86_64-unknown-linux-musl/zig
+            target/native-platform/native-x86_64-unknown-linux-musl/cargo
+          key: musl-sdk-v4-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-${{ hashFiles('crates/**/Cargo.toml', 'Cargo.toml', 'crates/c/Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/config.toml', 'crates/c/build-library.sh', 'scripts/native-build-env.sh', 'scripts/check-native-musl.sh') }}
+          restore-keys: musl-sdk-v4-${{ runner.os }}-${{ runner.arch }}-alpine3.23-rust1.96-zig0.17.1-release0-pic-
       # The pinned Zig and Ghostty archives. The check verifies both before use.
       - uses: actions/cache/restore@v4
         id: musl-downloads
         with:
-          path: target/native-sdk-musl/cache/downloads
-          key: musl-downloads-v1-${{ hashFiles('crates/native/libghostty-vt-sys/native/inputs.rs') }}
+          path: target/native-platform/native-x86_64-unknown-linux-musl/downloads
+          key: musl-downloads-v2-${{ hashFiles('crates/native/libghostty-vt-sys/native/inputs.rs') }}
+      - *restore-progress
       - name: Build and execute inside Alpine
-        shell: bash
+        id: check
+        env: *platform-check-env
         run: |
-          mkdir -p target/native-sdk-musl
-          TE_MUSL_CPUS=$(nproc) bash scripts/check-native-musl.sh 2>&1 | tee target/native-sdk-musl/check.log
+          mkdir -p target/native-platform
+          TE_MUSL_CPUS=$(nproc) python3 -B scripts/ci.py run "$SLOT" "$CHECK" 2>&1 | tee target/native-platform/check.log
+      - *save-progress
+      - *recover-tested
+      - *upload-result
       - name: Save verified tool downloads
         if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.musl-downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: target/native-sdk-musl/cache/downloads
+          path: target/native-platform/native-x86_64-unknown-linux-musl/downloads
           key: ${{ steps.musl-downloads.outputs.cache-primary-key }}
       - name: Remove workspace outputs from compiled cache
         if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.musl-cache.outputs.cache-hit != 'true'
         env:
-          CARGO_TARGET_DIR: target/native-sdk-musl/cargo
+          CARGO_TARGET_DIR: target/native-platform/native-x86_64-unknown-linux-musl/cargo
         run: *prune-compiled-cache
       - name: Save verified compiled cache
         if: github.ref == 'refs/heads/main' && !github.event.pull_request && steps.musl-cache.outputs.cache-hit != 'true'
@@ -706,11 +834,19 @@ jobs:
           name: native-sdk-platform-linux-x86_64-musl
           if-no-files-found: warn
           path: |
-            target/native-sdk-musl/check.log
-            target/native-sdk-musl/result/runtime.json
-            target/native-sdk-musl/result/schema.json
-            target/native-sdk-musl/result/python/wheels/*.whl
+            target/native-platform/check.log
+            target/native-platform/result/runtime.json
+            target/native-platform/result/schema.json
+            target/native-platform/result/wheels/*.whl
       - name: Report coverage limits
         if: always()
         run: |
           echo 'Alpine 3.23 x86_64 native C and installed Python local PTY checks only. No musllinux certification, older musl, arm64 musl, other language SDK or GPU runtime certification.' >> "$GITHUB_STEP_SUMMARY"
+
+  evidence:
+    needs: [plan, seven-sdks, node-platform, native-platform, musl]
+    if: ${{ !cancelled() && !failure() && inputs.request == '' && !inputs.release_sha }}
+    uses: ./.github/workflows/gihon-evidence.yml
+    with:
+      request: ${{ needs.plan.outputs.request }}
+      needs: ${{ toJSON(needs) }}

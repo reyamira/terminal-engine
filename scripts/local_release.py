@@ -34,14 +34,6 @@ def source(commit=None):
     return head
 
 
-def environment():
-    result = subprocess.check_output([
-        "bash", "-ec", 'source scripts/native-build-env.sh; te_native_build_env "$1"; env -0',
-        "local-release", str(driver.ROOT),
-    ], cwd=driver.ROOT)
-    os.environ.update(dict(item.decode().split("=", 1) for item in result.split(b"\0") if item))
-
-
 def inventory(directory):
     if directory.is_symlink() or not directory.is_dir():
         raise driver.ReleaseError(f"Missing or unsafe release directory: {directory}")
@@ -66,8 +58,12 @@ def native_inputs():
 def products(inputs):
     """Declare the artifact stages.
 
-    Each stage runs the graph of its own lane, which reuses compilation across commits. Here, only the exact
-    commit and the accepted baselines select a result.
+    Each stage runs products of another Gihon graph, which declares and reuses the compilation. Here, only the exact
+    commit and the accepted baselines select a result, and stage_artifacts validates its files.
+
+    Those products cannot move into this graph. Gihon gives all products of one run the same environment, but the
+    native build runs in a container without a network, and the browser build needs other tools on PATH than the host
+    checks. Hosted jobs run the same products, so their declarations exist only once.
     """
     def stage(name, priority, settings):
         return {"tracked": ["scripts/local-release-stage.sh", f"scripts/local-{name}.sh"], "commit_bound": True,
@@ -212,7 +208,6 @@ def local(baseline, output=None, commit=None):
     else:
         if directory.exists() and any(directory.iterdir()):
             raise driver.ReleaseError("Refusing to overwrite unrecorded local release output")
-        environment()
         os.environ["TE_LOCAL_JOBS"] = jobs
         inputs = native_inputs()
         release_checks.prepare()

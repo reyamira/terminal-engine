@@ -7,19 +7,26 @@ Keep hardware and network checks separate from compilation proof.
 
 ## Check CI changes locally
 
-From the repository root, run the reusable local check:
+Install `actionlint`, Python 3.11 or newer, and the tools for the selected checks.
+Prepare the pinned public Gihon CLI, then run the local command:
 
 ```sh
+python3 -B scripts/gihon.py --prepare-crate
 python3 -B scripts/ci-local.py
 ```
 
-This runs `actionlint` and the planner tests without network access or credentials.
-Install `actionlint` and Python 3.11 or newer first.
-The command then previews the tracked worktree diff with the shared CI planner.
+The command previews the tracked worktree diff with the shared CI planner.
 It includes staged edits, unstaged edits, deletions, and both sides of renames.
 It excludes untracked files.
 The default base is the merge base with local `main`, or `HEAD` when local `main` is unavailable.
 It does not fetch branches.
+
+Gihon runs the same preflight declarations as hosted CI, plus local workflow lint.
+Planning always runs when its inputs lack a matching receipt.
+Changed paths select release tooling, artifact privacy, C ABI declarations, browser metadata and source inventory checks.
+The command prints the resulting manifest pin.
+The shared store reuses matching receipts and completed work after a failed run.
+Preflight producers do not prepare Gihon or start another graph.
 
 To use another local base or preview explicit repository-relative paths:
 
@@ -30,6 +37,7 @@ python3 -B scripts/ci-local.py src/graphics/mod.rs
 
 For an explicit rename preview, pass both paths.
 Explicit paths select a preview only; they cannot be combined with `--act-plan` or `--browser`.
+Explicit-path previews do not prepare tools, write graph state or run checks.
 
 ### Run affected WASM and browser host checks
 
@@ -39,13 +47,7 @@ Use `--browser` to run the browser scopes selected from the tracked worktree dif
 python3 -B scripts/ci-local.py --browser --base origin/main
 ```
 
-This uses the same scoped command as routine CI:
-
-```sh
-bash scripts/check-browser.sh wasm
-bash scripts/check-browser.sh host
-bash scripts/check-browser.sh host,wasm
-```
+Gihon runs the same scoped WASM and host products as routine CI.
 
 The WASM scope builds development-profile base and WebGPU modules, then runs the existing Node checks.
 The host scope runs the existing Rust library and binary checks, including loopback WebSocket, PTY, and Iroh checks.
@@ -61,25 +63,24 @@ cargo install wasm-bindgen-cli --bin wasm-bindgen --version 0.2.130 --locked \
   --root target/wasm-bindgen-0.2.130
 ```
 
-The command does not install tools or change their defaults.
-Cargo and pinned native-source discovery can download missing inputs.
-Existing inputs and compiler results remain reusable under `target/browser-check/cargo` and the native build caches.
-Set `CARGO_TARGET_DIR` to use another compiler cache.
+Prepare the required tools before running the command.
+Cargo and pinned native-source discovery can download missing inputs during browser builds.
+The shared graph reuses matching check receipts and compiler caches.
 Without `--browser`, the local command does not start these builds.
 
 ### Run the Linux plan job with act
 
 Install [nektos/act](https://nektosact.com/installation/index.html) on `PATH` or in `target/ci-tools/bin/`.
 Use a local Docker engine.
-On first use, the command downloads and builds the pinned public Gihon crate. Later runs reuse that program offline.
-It copies the program into the temporary snapshot, and the plan job checks it.
+Prepare Gihon before running this diagnostic.
+The command copies the checked program into the temporary snapshot, and the plan job verifies it.
 Run only the shared workflow's `plan` job:
 
 ```sh
 python3 -B scripts/ci-local.py --act-plan --base HEAD
 ```
 
-The command first runs the same offline checks and preview.
+The command first runs the shared local preflight checks and routing preview.
 It then creates a temporary snapshot of tracked worktree files and a simulated pull request.
 Stage new files before this check so the snapshot includes them.
 The snapshot has its own Git metadata and commit; the source checkout stays unchanged.
@@ -104,7 +105,7 @@ The command uses act's [`--action-offline-mode`](https://nektosact.com/usage/run
 Cached actions and images stay reusable without forced refreshes.
 Missing actions or images can still download, and plan steps can access public services.
 This option is not a network sandbox.
-The default command without `--act-plan` remains offline.
+Without `--act-plan`, the command runs preflight checks through Gihon without starting act.
 See the official [event and job options](https://nektosact.com/usage/index.html) for act's simulation limits.
 Local success does not prove hosted permissions, attestations, cache trust, or publication behavior.
 

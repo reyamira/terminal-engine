@@ -16,8 +16,8 @@ on:
         type: string
         default: ''
     outputs:
-      result:
-        value: ${{ jobs.contracts.outputs.result }}
+      results:
+        value: ${{ format('[{0}]', jobs.contracts.outputs.result || 'null') }}
   workflow_dispatch:
 
 permissions:
@@ -60,12 +60,20 @@ jobs:
           key: behavior-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-test0-${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**', '.cargo/**') }}
           restore-keys: |
             behavior-v2-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-rust1.96.0-zig0.17.1-test0-
+      - uses: actions/cache/restore@v4
+        id: progress
+        if: inputs.request != ''
+        with:
+          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || '{}').artifact }}-contracts-${{ github.run_attempt }}
+          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || '{}').artifact }}-contracts-
+          path: target/gihon-ci/progress
       # scripts/ci.py reads the executed groups from this name after a merge.
       - name: 'Run the selected contracts: ${{ env.CONTRACT_GROUPS }}'
         id: check
         env:
           CI_REQUEST: ${{ inputs.request }}
           CI_VT: ${{ inputs.vt }}
+          CI_PROGRESS: ${{ steps.progress.outputs.cache-matched-key }}
         run: python3 -B scripts/ci.py run contracts "$CONTRACT_GROUPS"
       - uses: actions/upload-artifact@v4
         if: inputs.request != ''
@@ -75,6 +83,11 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
+      - uses: actions/cache/save@v4
+        if: failure() && steps.check.outputs.progress != ''
+        with:
+          key: ${{ steps.check.outputs.progress }}
+          path: target/gihon-ci/progress
       - name: Remove workspace artifacts before caching dependencies
         if: &save-cache >-
           github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&

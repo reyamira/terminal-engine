@@ -319,14 +319,18 @@ The default compiler comes from `out/package/node_modules/.bin/tsc`; a global `t
 Use `--tsc /absolute/path/to/typescript/bin/tsc` to select another compiler.
 If Vim is installed, the application check also verifies resize, quit and drained exit.
 
-To build and check one target on its own machine, use an empty output directory outside the checkout:
+To build and check the packages for this machine, name a new output directory:
 
 ```sh
-bash scripts/check-node-platform.sh aarch64-unknown-linux-gnu "$(mktemp -d)"
+python3 scripts/gihon.py --prepare-crate
+python3 scripts/native_platforms.py check node --output node-check
 ```
 
-The target must match the machine. GNU Linux and macOS use the installed Rust, Node.js, Python and C++ tools.
-The musl targets need Docker and the official Zig build. One Alpine container builds the packages.
+The command uses the same Gihon products as CI and never cross-compiles. The output contains `bundled/*.tgz` and `npm/*.tgz`.
+If a stage fails, run the command again. Gihon repeats only the unfinished stages.
+GNU Linux and macOS use the installed Rust, Zig, Node.js, Python, Vim and C++ tools.
+For the musl target of a Linux machine, add `--musl`. It needs Docker and the official Zig build.
+One Alpine container builds the packages.
 A second Alpine container has Vim but no build tools or network access. It runs the installed consumers.
 
 For the additional native lifecycle, remote, device and replacement checks, run:

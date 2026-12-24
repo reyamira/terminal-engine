@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run offline CI checks, preview routing, and optionally run selected browser checks or act's plan job."""
+"""Run shared Gihon preflight checks, preview routing, and optionally check browser products or act's plan job."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 import ci
+import ci_preflight
 from gihon import PREPARED, prepare_crate
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -146,11 +147,6 @@ def main():
     args = parser.parse_args()
     if args.paths and (args.act_plan or args.browser):
         parser.error("explicit paths preview routing only; use --base with --act-plan or --browser")
-    lint = shutil.which("actionlint")
-    if lint is None:
-        parser.error("Install actionlint first. The default checks require no network or credentials.")
-    run(lint, *(str(path) for path in sorted((ROOT / ".github/workflows").glob("*.yml"))))
-    run(sys.executable, "-B", "scripts/test-ci.py")
     base = resolve_base(args.base)
     paths = args.paths if args.paths else changed_paths(base)
     print(f"Diff base: {base}")
@@ -159,22 +155,16 @@ def main():
         print("  " + repr(path))
     selected = ci.affected(paths)
     print("Selected checks: " + (", ".join(sorted(selected)) or "none"), flush=True)
-    # The same build-free checks the CI plan job runs for this selection.
-    checks = []
-    if "privacy" in selected:
-        checks += [["scripts/test-artifact-sensitive.py"], ["scripts/test-artifact-privacy.py"]]
-    if "release" in selected:
-        checks.append(["scripts/test-release-tools.py"])
-    if "browser" in selected:
-        checks.append(["scripts/package-browser.py", "check"])
-    # The hosted source job runs this inventory before it packages and builds.
-    if "source" in selected:
-        checks.append(["scripts/source_inventory.py", "check"])
-    for check in checks:
-        run(sys.executable, "-B", *check)
-    browser_scopes = selected & ci.BROWSER_SCOPES
-    if args.browser and browser_scopes:
-        run("bash", "scripts/check-browser.sh", ",".join(sorted(browser_scopes)))
+    # Explicit paths are a pure routing preview: no tools, bootstrap, store writes or producers.
+    if not args.paths:
+        if shutil.which("actionlint") is None:
+            parser.error("Install actionlint first. Local preflight checks use the shared Gihon declarations.")
+        import ci_graph
+        products = ci_preflight.selection(selected, workflows=True)
+        if args.browser:
+            products.update(selected & ci.BROWSER_SCOPES)
+        result = ci_graph.run_local(sorted(products))
+        print("Gihon manifest: " + result["digest"], flush=True)
     if args.act_plan:
         act_plan(base, args.image, args.cache_dir.expanduser().resolve())
 

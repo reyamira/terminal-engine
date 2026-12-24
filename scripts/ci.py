@@ -1,15 +1,18 @@
-"""Select and run the Linux checks of a PR, push or manual run.
+"""Select and run the checks and archives of a PR, push or manual run.
 
-This file holds the policy: which checks an event requires, and when a merge accepts the checks of its PR.
-ci_graph.py runs the selected checks with Gihon and reuses receipts for unchanged inputs.
+This file holds the policy: which products an event requires, and when a merge accepts the checks of its PR.
+ci_graph.py runs the selected products with Gihon and reuses receipts for unchanged inputs.
 
 `select` applies the policy. It needs no Gihon program.
-`schedule` pins the graph and decides which selected checks still have to run.
-`run SLOT PRODUCT[,PRODUCT...]` runs products in one job. `vt-archive DIR` extracts the public VT archive.
-`fan-in` combines the receipts and fails if a selected check has none.
+`schedule` pins the graph and decides which selected products still have to run.
+`local PRODUCT[,PRODUCT...]` runs products on this machine and reuses its own finished work.
+`request PRODUCT[,PRODUCT...]` pins the graph for the jobs of a workflow that a person started directly.
+`run SLOT PRODUCT[,PRODUCT...]` runs products in one job. `recover DIR PRODUCT[,PRODUCT...]` extracts their files.
+`fan-in` combines the receipts and fails if a selected product has none.
 """
 
 import argparse
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -17,9 +20,14 @@ import re
 import subprocess
 
 from ci_evidence import LOOKUP_ERRORS, WORKFLOW, api, git, pr_runs
-from products import BROWSER_SCOPES, CHECKS, CONTRACTS, REUSABLE, ROUTINE, owner
+import ci_preflight
+import native_platforms
+from products import BROWSER_SCOPES, CHECKS, CONTRACTS, REUSABLE, ROUTINE, Context, owner
 
 SELECTION = Path("target/gihon-ci/selection.json")
+VT_PRODUCTS = frozenset({"vt", "vt_example"})
+METAL = "gpu_metal"  # A hosted compile and link. The physical GPU check has its own trusted dispatch.
+ARCHIVES = "browser_archives"
 
 
 def affected(paths):
@@ -137,7 +145,7 @@ def plan(event, payload, repo):
             if payload["ref"] not in ("main", "refs/heads/main") or payload["repository"]["fork"]:
                 raise ValueError(f"Mode {mode} requires the upstream main branch")
             if mode == "platform":
-                # privacy and release add only plan-job tests, never a build.
+                # privacy and release add only build-free tests in the plan job.
                 return {"platforms", "privacy", "release"}, "Platform-only companion to a local release"
             if mode == "prebuild-browser":
                 return BROWSER_SCOPES | {"browser"}, "Prepare only the browser compiler and tool caches"
@@ -146,7 +154,7 @@ def plan(event, payload, repo):
             return ROUTINE, "Manual validation"
         if mode == "release":
             # The release builds and checks the browser archives instead.
-            return ROUTINE - BROWSER_SCOPES - {"browser"} | {"platforms"}, "Release validation"
+            return ROUTINE - BROWSER_SCOPES - {"browser"} | {"platforms", "archives"}, "Release validation"
         return ROUTINE | {"platforms"}, "Manual validation"
     proof = None
     if event == "pull_request":
@@ -167,11 +175,13 @@ def plan(event, payload, repo):
     if not proof:
         return checks, f"{len(paths)} changed paths"
     # A successful run can contain skipped jobs. Require an executed result for each check.
-    # The remaining checks run in the plan job, so the successful run always executed them.
     number, branch, url = proof
     remaining = (checks & REUSABLE) - merge_evidence(checks, repo, number, branch)
     reason = f"Identical merge tree and parents: [successful PR validation]({url})"
-    if remaining:
+    repeated = bool(remaining)
+    # The PR can have reused its own receipts for the quick build-free checks. Main trusts only its own.
+    remaining |= checks - REUSABLE
+    if repeated:
         reason += "\n\nRepeating the checks that no executed PR job with trusted inputs proves."
     # Keep a current VT build in the record of main after a relevant merge. Never build for docs alone.
     if uses_vt(checks) and not uses_vt(remaining):
@@ -179,17 +189,32 @@ def plan(event, payload, repo):
     return remaining, reason
 
 
-def client_verification(event, payload):
-    """Name the policy and baselines of the SDK gate. They are part of its receipt."""
+def required(checks, intel=False):
+    """Return the products of the graph that prove these checks."""
+    wanted = set(checks & (REUSABLE | {"vt"}))
+    if "vt" in wanted or uses_vt(wanted):
+        wanted |= VT_PRODUCTS - {"vt"}  # No check can use a VT archive that an independent program cannot link.
+    # The source job makes the complete source archive, so the plan job does not repeat its inventory.
+    wanted |= ci_preflight.selection(checks - {"source"})
+    if "platforms" in checks:
+        wanted |= native_platforms.checks("platforms", intel) | {METAL}
+    if "archives" in checks:
+        wanted.add(ARCHIVES)
+    return wanted
+
+
+def graph_context(event, payload):
+    """Name the policy and baselines of the SDK gate and the archive settings. They are part of the receipts."""
     mode = manual_mode(payload) if event == "workflow_dispatch" else ""
-    if mode not in ("full", "release"):
-        return {"policy": "routine", "baseline": "none"}
     if mode == "full":
-        return {"policy": "full", "baseline": "none"}
+        return Context(policy="full")
+    if mode != "release":
+        return Context()
     inputs = payload["inputs"]
     baselines = {name: inputs.get(f"native_baseline_{name}_sha256") or "" for name in ("first", "latest")}
     bootstrap = str(inputs.get("native_bootstrap") or False).lower()
-    return {"policy": "release", "baseline": json.dumps(baselines | {"bootstrap": bootstrap}, sort_keys=True)}
+    return Context(policy="release", release=True,
+                   baseline=json.dumps(baselines | {"bootstrap": bootstrap}, sort_keys=True))
 
 
 def record_scope(event, payload, repo, ref):
@@ -217,56 +242,108 @@ def select():
     event, repo = env["GITHUB_EVENT_NAME"], env["GITHUB_REPOSITORY"]
     payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
     checks, reason = plan(event, payload, repo)
-    graph = checks & (REUSABLE | {"vt"})
+    intel = str((payload.get("inputs") or {}).get("intel_macos")).lower() == "true"
+    prebuild = event == "workflow_dispatch" and manual_mode(payload) == "prebuild-vt"
     SELECTION.parent.mkdir(parents=True, exist_ok=True)
     SELECTION.write_text(json.dumps({
-        "wanted": sorted(graph), "clients": client_verification(event, payload),
+        "wanted": sorted(required(checks, intel)), "context": asdict(graph_context(event, payload)),
         "scope": record_scope(event, payload, repo, env["GITHUB_REF"]), "image": env.get("ImageVersion", ""),
         # "Re-run all jobs" and manual runs are explicit requests for fresh results.
         "fresh": event == "workflow_dispatch" or env["GITHUB_RUN_ATTEMPT"] != "1",
-        "rebuild": ["vt"] if event == "workflow_dispatch" and manual_mode(payload) == "prebuild-vt" else []}))
-    outputs(graph=bool(graph), image=env.get("ImageVersion", ""), **{name: name in checks for name in ("browser", "clients", "platforms", "privacy", "release")})
+        "rebuild": sorted(VT_PRODUCTS) if prebuild else []}))
+    outputs(image=env.get("ImageVersion", ""))
     summarize(reason, "Selected: " + ", ".join(sorted(checks)) if checks else "No compilation needed.")
 
 
 def schedule():
-    import ci_graph
     selection = json.loads(SELECTION.read_text())
     keys = {"main": os.environ.get("RECORD_MAIN", ""),
             # Only a PR of this repository can use its own record.
             "pr": os.environ.get("RECORD_PR", "") if selection["scope"] == "pr" else ""}
-    request = ci_graph.schedule(selection, keys)
-    request["artifact"] = f"ci-plan-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    request = pin(selection, keys)
     run = set(request["run"])
-    outputs(request=request, groups=",".join(sorted(run & CONTRACTS)), browser_scope=",".join(sorted(run & BROWSER_SCOPES)),
-            **{name: name in run for name in ("clients", "gpu", "source", "vt")}, any=bool(run))
+    outputs(request=request, **jobs(run))
     reused = sorted(set(request["wanted"]) - run)
     summarize("Reused receipts for unchanged inputs: " + (", ".join(reused) or "none"),
               "To run: " + (", ".join(sorted(run)) or "none"))
 
 
-def run(slot, products):
+def pin(selection, keys):
+    import ci_graph
+    return ci_graph.schedule(selection, keys) | {"artifact": f"ci-plan-{os.environ['GITHUB_RUN_ATTEMPT']}"}
+
+
+def jobs(run):
+    """Return the workflow outputs that start the jobs of these products."""
+    def listed(products):
+        return ",".join(sorted(run & products))
+
+    # The plan job itself runs the build-free checks. If nothing else runs, its success is the complete proof.
+    preflight = {name for name in run if name.startswith(ci_preflight.PREFIX)}
+    return {"groups": listed(CONTRACTS), "browser_scope": listed(BROWSER_SCOPES), "vt": listed(VT_PRODUCTS),
+            "preflight": listed(preflight), **{name: name in run for name in ("clients", "gpu", "source")},
+            "platforms": bool(run & (native_platforms.CHECKS.keys() | {METAL})), "archives": ARCHIVES in run,
+            "any": bool(run - preflight)}
+
+
+def direct_context():
+    """Return the settings of a workflow that a person started directly."""
+    return Context(**json.loads(os.environ.get("CI_CONTEXT") or "{}"))
+
+
+def request(products):
+    """Pin the graph for the jobs of a direct manual run. It reuses and saves no receipts of other runs."""
+    outputs(request=pin({"wanted": products, "context": asdict(direct_context()), "scope": "",
+                         "image": os.environ.get("ImageVersion", ""), "fresh": True, "rebuild": []}, {}))
+
+
+def run(slot, products, capabilities):
     import ci_graph
     request = json.loads(os.environ.get("CI_REQUEST") or "null")
     vt = json.loads(os.environ.get("CI_VT") or "null")
-    result, decisions = ci_graph.run(products, slot, request, vt)
+    try:
+        result, decisions = ci_graph.run(products, slot, request, vt, os.environ.get("CI_PROGRESS", ""), capabilities,
+                                         direct_context())
+    except ci_graph.Incomplete as error:
+        outputs(progress=error.progress)
+        raise SystemExit(f"::error::{error}") from error
     outputs(result=result, artifact=result["artifact"])
     summarize("\n".join(f"- {name}: {decision['action']}" + (
         f", {decision['producer_ns'] / 1e9:.0f} s" if decision["producer_ns"] is not None else "")
         for name, decision in sorted(decisions.items())))
 
 
+def local(products):
+    import ci_graph
+    build = ci_graph.run_local(products, direct_context())
+    for name, decision in sorted(build["diagnostics"]["products"].items()):
+        print(f"{name}: {decision['action']}")
+
+
+def job_results(needs):
+    """Return the results in the `result*` outputs of all jobs. A called workflow passes a list with gaps."""
+    values = [json.loads(value) for job in needs.values() for name, value in job["outputs"].items()
+              if name.startswith("result") and value]
+    return [result for value in values for result in (value if isinstance(value, list) else [value]) if result]
+
+
 def fan_in():
     import ci_graph
-    # Each job passes its result as an output. GitHub keeps the outputs of jobs that a partial rerun skips.
-    needs = json.loads(os.environ["CI_NEEDS"])
-    results = [json.loads(job["outputs"]["result"]) for job in needs.values() if job["outputs"].get("result")]
-    request = json.loads(needs["plan"]["outputs"]["request"])
-    pin, missing = ci_graph.fan_in(request, results)
+    # GitHub keeps the outputs of jobs that a partial rerun skips.
+    request = json.loads(os.environ["CI_REQUEST"])
+    pin, missing = ci_graph.fan_in(request, job_results(json.loads(os.environ["CI_NEEDS"])))
     if pin:
         outputs(record=f"gihon-ci-{request['scope']}-{request['image']}-{pin}")
     if missing:
         raise SystemExit("::error::No receipt for: " + ", ".join(missing))
+
+
+def product_list(value):
+    """Workflows build these lists from conditions, which can leave empty entries."""
+    products = [name.strip() for name in value.split(",") if name.strip()]
+    if not products:
+        raise argparse.ArgumentTypeError("name at least one product")
+    return products
 
 
 def main():
@@ -276,15 +353,22 @@ def main():
     commands.add_parser("schedule")
     command = commands.add_parser("run")
     command.add_argument("slot")
-    command.add_argument("products", type=lambda value: value.split(","))
-    commands.add_parser("vt-archive").add_argument("output", type=Path)
+    command.add_argument("products", type=product_list)
+    command.add_argument("--capability", action="append", default=[], help="a fact about this runner, such as zig")
+    commands.add_parser("request").add_argument("products", type=product_list)
+    commands.add_parser("local").add_argument("products", type=product_list)
+    command = commands.add_parser("recover")
+    command.add_argument("output", type=Path)
+    command.add_argument("products", type=product_list)
     commands.add_parser("fan-in")
     args = parser.parse_args()
     if args.command == "run":
-        run(args.slot, args.products)
-    elif args.command == "vt-archive":
+        run(args.slot, args.products, args.capability)
+    elif args.command in ("request", "local"):
+        {"request": request, "local": local}[args.command](args.products)
+    elif args.command == "recover":
         import ci_graph
-        ci_graph.recover_vt(json.loads(os.environ["CI_RESULT"]), args.output)
+        ci_graph.recover(json.loads(os.environ["CI_RESULT"])["pin"], args.products, args.output)
     else:
         {"select": select, "schedule": schedule, "fan-in": fan_in}[args.command]()
 

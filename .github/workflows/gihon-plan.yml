@@ -1,0 +1,47 @@
+name: Pin a Gihon plan
+
+# A workflow with several jobs calls this if a person starts it directly. ci.yml has its own plan job.
+on:
+  workflow_call:
+    inputs:
+      products:
+        description: Comma-separated products of scripts/ci_graph.py. Empty entries are ignored.
+        required: true
+        type: string
+      context:
+        description: JSON values for Context in scripts/products.py. The defaults are the routine checks.
+        type: string
+        default: ''
+    outputs:
+      request:
+        description: The pinned request for the jobs and for gihon-evidence.yml
+        value: ${{ jobs.plan.outputs.request }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Pin the selected products
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10 # The first run after a pin change also builds Gihon.
+    outputs:
+      request: ${{ steps.graph.outputs.request }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gihon
+      - name: Pin the graph
+        id: graph
+        env:
+          CI_CONTEXT: ${{ inputs.context }}
+          PRODUCTS: ${{ inputs.products }}
+        run: python3 -B scripts/ci.py request "$PRODUCTS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ fromJSON(steps.graph.outputs.request).artifact }}
+          path: target/gihon-ci/plan/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

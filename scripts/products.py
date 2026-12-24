@@ -19,6 +19,28 @@ TARGET = "x86_64-unknown-linux-gnu"
 VERSIONED_CONSUMERS = ("crates/c", "crates/wasm", "crates/wasm/host")
 CONSUMERS = (*VERSIONED_CONSUMERS, "scripts/iroh-lab", "scripts/patchbay", "fuzz", "examples/gpu-terminal")
 
+
+
+@dataclass(frozen=True)
+class Context:
+    """The request-specific part of the shared Gihon declarations. Every job of a run uses the same values."""
+
+    policy: str = "routine"  # The policy and the baselines of the seven-SDK gate.
+    baseline: str = "none"
+    glibc: str = "2.28"  # The GNU/Linux baseline of the browser host archive.
+    release: bool = False  # Require release-prepared versions in the browser archives.
+
+
+# Workflows and CI scripts choose compilers and settings, so every hosted check also depends on them.
+_DEFINITION = (".github/", "scripts/ci.py", "scripts/ci_graph.py", "scripts/ci-check.sh", "scripts/products.py",
+               "scripts/gihon.py")
+
+
+def definition(files):
+    """Return the tracked files that define how CI runs a check."""
+    return [path for path in files if path.startswith(_DEFINITION)]
+
+
 # Every client that the SDK gate installs, checks and saves in a baseline. A saved
 # baseline names its clients with these words, so a new package name does not change them.
 CLIENTS = ("c", "csharp", "go", "kotlin", "python", "swift", "typescript")
@@ -78,7 +100,7 @@ PR_SDK_STEP = "Note SDK products cached only by this PR"
 
 @dataclass(frozen=True)
 class Check:
-    """One CI check. Without a job, it runs in the plan job every time."""
+    """One CI check. Without a job, it selects a build-free product of ci_preflight.py for the plan job."""
 
     job: str = ""  # The exact Actions job name. A merge of the same PR can accept its success.
     scopes: str = ""  # The job runs only selected checks. This step prefix precedes their names.
@@ -103,7 +125,7 @@ CHECKS = {
     # The seven installed SDKs, including the Node package, its CLI and its consumers.
     "clients": Check("native / Seven installed SDKs / Linux x86_64 glibc",
                      pr_caches=(PR_VT_STEP, PR_SDK_STEP), artifact=BASELINE_ARTIFACT),
-    # Plan job: npm and Cargo metadata of the browser packages, without a build.
+    # The build-free checks of ci_preflight.py. `browser` checks npm and Cargo metadata.
     "browser": Check(),
     "privacy": Check(),
     "release": Check(),
@@ -142,6 +164,10 @@ AREAS = (
     # CI configuration that every job depends on.
     _area(ROUTINE, "scripts/products.py", "scripts/ci.py", "scripts/ci_graph.py", "scripts/ci_evidence.py",
           "scripts/test-ci.py", "scripts/ci-check.sh", "scripts/ci-vt.py", "scripts/ci-vt-package.sh", "scripts/gihon.py"),
+
+    # Declarations and producers that no PR build runs. The planning tests validate every declaration.
+    _area({"browser", "privacy", "release"}, "scripts/ci_preflight.py"),
+    _area({"release"}, "scripts/native_platforms.py", "scripts/gpu_products.py", "scripts/gpu-producer.py"),
 
     # Tools with exactly known users. The release check is scripts/test-release-tools.py in the
     # plan job. No PR build runs the release driver, its trust checks or the local producers.
@@ -183,6 +209,7 @@ AREAS = (
     _area(CONTRACTS | BROWSER_SCOPES | {"source", "gpu"}, "src/", outdates=REUSABLE),
     _area({"source", "core"}, "tests/"),
     _area({"source", "gpu"}, "examples/gpu_portability/", "scripts/check-gpu-portability.sh",
+          "scripts/gpu-portability-producer.sh",
           ".github/workflows/gpu-portability.yml"),
     _area({"source"}, "examples/", "fuzz/"),
 

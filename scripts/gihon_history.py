@@ -10,11 +10,12 @@ import re
 import tempfile
 
 
-def build_recorded(gihon, record, products=(), jobs=None, extra_bases=(), keep_going=False):
+def build_recorded(gihon, record, products=(), jobs=None, extra_bases=(), keep_going=False, build=None):
     """Build the selected products from every known pin that can help. Return Gihon's own record.
 
     RECORD keeps the finished products of every build, also when it fails. The first failure stops the other
     producers, unless KEEP_GOING is set. EXTRA_BASES are more pins that the caller trusts.
+    BUILD replaces gihon.build, for example with the execution of a pinned plan.
     The caller holds a lock that covers RECORD and the store.
     """
     log = record.with_name(record.name + ".checkpoints")
@@ -23,21 +24,24 @@ def build_recorded(gihon, record, products=(), jobs=None, extra_bases=(), keep_g
     bases = [pin for pin in dict.fromkeys((*pins(record), *extra_bases))
              if any((gihon.store / kind / f"{pin}.json").is_file() for kind in ("manifests", "checkpoints"))]
     try:
-        build = gihon.build(base=bases, jobs=jobs, checkpoint_log=log, products=products,
-                            fail_fast=not keep_going, keep_going=keep_going)
+        result = (build or gihon.build)(base=bases, jobs=jobs, checkpoint_log=log, products=products,
+                                        fail_fast=not keep_going, keep_going=keep_going)
     except BaseException:
         absorb(log, record)
         raise
-    remember(record, build["digest"], build["manifest"]["artifacts"])
+    remember(record, result["digest"], result["manifest"]["artifacts"])
     log.unlink(missing_ok=True)
-    return build
+    return result
+
+
+def checkpoints(log):
+    """Return the checkpoints of a build log in order. A killed Gihon can leave an incomplete last line."""
+    return [json.loads(line) for line in log.read_text().split("\n")[:-1]] if log.exists() else []
 
 
 def absorb(log, record):
     """Record the finished products of a stopped build, then remove its checkpoint log."""
-    # A killed Gihon can leave an incomplete last line.
-    lines = log.read_text().split("\n")[:-1] if log.exists() else []
-    if events := [json.loads(line) for line in lines]:
+    if events := checkpoints(log):
         # Each checkpoint contains all earlier ones of the same build.
         remember(record, events[-1]["digest"], [event["product"] for event in events])
     log.unlink(missing_ok=True)

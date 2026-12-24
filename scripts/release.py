@@ -27,7 +27,6 @@ import zipfile
 sys.dont_write_bytecode = True  # Release helpers must not dirty the checkout.
 from release_versions import parse_version, prepare, workspace
 from browser_package import validate as validate_browser
-from build_lock import build_lock
 from gihon import Gihon
 from gihon_history import build_recorded
 import hosted_release
@@ -46,15 +45,10 @@ class ReleaseError(Exception):
     pass
 
 
-def run(*args, capture=False, env=None, build=False):
+def run(*args, capture=False, env=None):
     print("+ " + shlex.join(map(str, args)), flush=True)
-    lock = build_lock(ROOT, os.environ if env is None else env) if build else contextlib.nullcontext(None)
-    with lock as descriptor:
-        if descriptor is not None:
-            env = dict(os.environ if env is None else env, TE_BUILD_LOCK_FD=str(descriptor))
-        result = subprocess.run(list(map(str, args)), cwd=ROOT, env=env, check=True,
-                                stdout=subprocess.PIPE if capture else None,
-                                pass_fds=() if descriptor is None else (descriptor,))
+    result = subprocess.run(list(map(str, args)), cwd=ROOT, env=env, check=True,
+                            stdout=subprocess.PIPE if capture else None)
     return result.stdout if capture else None
 
 
@@ -543,13 +537,21 @@ def native_payload(directory, version, commit):
     }
 
 
-def seal_native(directory):
+def seal_native(gate, output):
+    """Export the packages of one completed SDK gate as the sealed public payload. Build nothing."""
+    from native_package import sdk_archive_name
     version, _ = packages()
     commit = git("rev-parse", "HEAD").decode().strip()
     if git("status", "--porcelain", "--untracked-files=all"):
         raise ReleaseError("Native release export requires a clean source checkout")
-    record = native_payload(directory, version, commit)
-    private_artifacts([directory])
+    archive = gate / "packages" / sdk_archive_name(version)
+    with tempfile.TemporaryDirectory(prefix="terminal-engine-seal-") as temporary:
+        run("tar", "-xzf", archive, "--strip-components=1", "-C", temporary)
+        run(sys.executable, "-I", "scripts/native-sdk-baseline.py", "export-sdk", archive, temporary, output, commit,
+            "--baseline", gate / "baseline.tar.gz")
+    shutil.copyfile(gate / "runtime.json", output / "runtime.json")
+    record = native_payload(output, version, commit)
+    private_artifacts([output])
     record["compatibility"] = {
         "initial_stable_bootstrap": os.environ.get("TE_SDK_BASELINE_BOOTSTRAP") == "1",
         "baseline_sha256": {
@@ -557,8 +559,8 @@ def seal_native(directory):
             for label in ("FIRST", "LATEST") if os.environ.get(f"TE_SDK_BASELINE_{label}")
         },
     }
-    save(directory / "release-manifest.json", record)
-    print(f"Sealed all seven exact tested native SDK packages: {directory}")
+    save(output / "release-manifest.json", record)
+    print(f"Sealed all seven exact tested native SDK packages: {output}")
 
 
 def hosted_run(run_id, *, completed=True):
@@ -673,7 +675,9 @@ def main():
     artifacts = commands.add_parser("artifacts", help="build local browser host, Iroh and npm archives; never upload")
     artifacts.add_argument("--output", type=Path, default=ROOT / "target/packages")
     commands.add_parser("native-baselines", help="prepare private digest-pinned CI baseline inputs; never upload").add_argument("--output", type=Path, required=True)
-    commands.add_parser("seal-native", help="seal the exact tested native CI export; never upload").add_argument("directory", type=Path)
+    seal = commands.add_parser("seal-native", help="export and seal the exact packages of a completed SDK gate; never upload")
+    seal.add_argument("gate", type=Path, help="the TE_SDK_OUTPUT directory of check-native-sdks.sh")
+    seal.add_argument("--output", type=Path, required=True, help="new directory for the public payload")
     evidence = commands.add_parser("release-evidence", help="select the exact tested package that this CI run may sign")
     evidence.add_argument("run", type=int)
     evidence.add_argument("package", type=int)
@@ -712,7 +716,7 @@ def main():
             elif args.command == "native-baselines":
                 native_baselines(args.output.resolve())
             elif args.command == "seal-native":
-                seal_native(args.directory.resolve())
+                seal_native(args.gate.resolve(), args.output.resolve())
             elif args.command == "release-evidence":
                 release_evidence(args.run, args.package)
             elif args.command == "native-artifacts":
@@ -721,10 +725,8 @@ def main():
                 browser_artifacts(args.run, args.output.resolve())
             elif args.command == "artifacts":
                 version, _ = packages()
-                # The WASM modules and native host otherwise each start a cold Zig cache.
-                env = {"ZIG_GLOBAL_CACHE_DIR": str(ROOT / "target/zig-global-cache"), **os.environ}
                 run(sys.executable, "scripts/package-browser.py", "artifacts",
-                    "--release-version", version, "--output", args.output.resolve(), env=env, build=True)
+                    "--release-version", version, "--output", args.output.resolve())
             elif args.command == "publish":
                 publish(args.version, args.baseline, args.resume)
             else:

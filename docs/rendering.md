@@ -267,9 +267,12 @@ do not label these CPU intervals as GPU execution time.
 
 Run `cargo run --release --locked --no-default-features --features render-cpu,render-gpu --example gpu_portability -- --backend vulkan`
 on a Vulkan host. Use `metal` on macOS or `dx12` on Windows. The probe requires
-a hardware adapter. The portable GPU workflow builds both targets on hosted
-runners. Only a manual dispatch with `hardware=true` runs the native GPU probes
-on trusted self-hosted runners.
+a hardware adapter. The portable GPU workflow uses Gihon to compile and link
+Vulkan, Metal and optional Windows DX12 consumers on native hosts.
+Standalone dispatches join the source, compile and requested hardware receipts.
+Only a trusted default-branch manual dispatch with `hardware=true` runs the physical Metal probe.
+The public `scripts/check-gpu-portability.sh` commands also use this graph locally.
+Prepare the pinned Gihon program with `python3 -B scripts/gihon.py --prepare-crate` before the first local check.
 
 For local compilation without linking or GPU access, run
 `scripts/check-gpu-portability.sh prepare --target aarch64-apple-darwin` once,

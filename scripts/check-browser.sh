@@ -3,6 +3,15 @@
 set -euo pipefail
 root=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
+if [[ ${1:-} != --producer ]]; then
+    scopes=${1:-}
+    if (($# != 1)); then
+        echo 'Usage: bash scripts/check-browser.sh wasm,host|wasm|host' >&2
+        exit 2
+    fi
+    exec python3 -B "$root/scripts/ci.py" local "$scopes"
+fi
+shift
 if (($# != 1)); then
     echo 'Usage: bash scripts/check-browser.sh wasm,host|wasm|host' >&2
     exit 2

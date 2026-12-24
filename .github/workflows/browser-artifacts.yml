@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       request:
-        description: 'Request of the CI plan job, which already prepared Gihon'
+        description: 'Pinned request of the shared Gihon plan'
         type: string
         default: ''
       release:
@@ -25,6 +25,9 @@ on:
       artifact-digest:
         description: 'SHA-256 digest of the uploaded artifact'
         value: ${{ jobs.package.outputs.artifact-digest }}
+      results:
+        description: 'Pinned completion receipts for the shared plan'
+        value: ${{ format('[{0}]', jobs.package.outputs.result || 'null') }}
   workflow_dispatch:
     inputs:
       release:
@@ -40,40 +43,41 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    if: inputs.request == ''
+    uses: ./.github/workflows/gihon-plan.yml
+    with:
+      products: browser_archives
+      context: ${{ format('{{"glibc":"{0}","release":{1}}}', inputs.glibc, inputs.release) }}
+
   package:
     name: Build verified browser and GNU/Linux archives
+    needs: plan
     # Calls retain the caller's event. Only explicit dispatches can use release caches.
-    if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/pull/')
-    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && !failure() && github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/pull/') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       artifact-id: ${{ steps.archives.outputs.artifact-id }}
       artifact-url: ${{ steps.archives.outputs.artifact-url }}
       artifact-digest: ${{ steps.archives.outputs.artifact-digest }}
+      result: ${{ steps.build.outputs.result }}
     env:
       WASM_BINDGEN_VERSION: '0.2.130'
       CARGO_ZIGBUILD_VERSION: '0.25.0'
       TERMINAL_ENGINE_GLIBC: ${{ inputs.glibc }}
-      RELEASE_PREPARED: ${{ inputs.release }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/gihon-ci/browser-build
+      CI_REQUEST: ${{ inputs.request || needs.plan.outputs.request }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Validate browser package inputs
-        run: |
-          [[ "$TERMINAL_ENGINE_GLIBC" =~ ^2\.[0-9]+$ ]] || { echo 'Expected glibc 2.MINOR' >&2; exit 2; }
-          if [[ "$RELEASE_PREPARED" == true ]]; then
-            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-            python3 scripts/package-browser.py check --version "$version"
-          else
-            python3 scripts/package-browser.py check
-          fi
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
           targets: wasm32-unknown-unknown
       - uses: ./.github/actions/gihon
         with:
-          request: ${{ inputs.request }}
+          request: ${{ env.CI_REQUEST }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -92,10 +96,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/git
             target/zig-global-cache
-            target/gihon-browser/build
-          key: browser-artifacts-v2-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-glibc${{ inputs.glibc }}-${{ hashFiles('crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
+            target/gihon-ci/browser-build
+          key: browser-artifacts-v3-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-glibc${{ inputs.glibc }}-${{ hashFiles('crates/wasm/**/Cargo.lock', 'crates/native/libghostty-vt-sys/**') }}
           restore-keys: |
-            browser-artifacts-v2-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-glibc${{ inputs.glibc }}-
+            browser-artifacts-v3-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-zig0.17.1-glibc${{ inputs.glibc }}-
       - name: Install pinned packaging tools
         if: steps.tools.outputs.cache-hit != 'true'
         env:
@@ -104,7 +108,9 @@ jobs:
           cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root target/browser-tools
           cargo install wasm-bindgen-cli --bin wasm-bindgen --version "$WASM_BINDGEN_VERSION" --locked --root "target/wasm-bindgen-$WASM_BINDGEN_VERSION"
       - name: Select packaging tools
-        run: echo "$PWD/target/browser-tools/bin" >> "$GITHUB_PATH"
+        run: |
+          echo "$PWD/target/browser-tools/bin" >> "$GITHUB_PATH"
+          echo "$PWD/target/wasm-bindgen-$WASM_BINDGEN_VERSION/bin" >> "$GITHUB_PATH"
       - name: Verify pinned packaging tools
         run: |
           test "$(target/browser-tools/bin/cargo-zigbuild --version)" = "cargo-zigbuild $CARGO_ZIGBUILD_VERSION"
@@ -113,43 +119,45 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-          # The Zig cache is already in the target-specific compilation cache.
           use-cache: false
+      - name: Restore finished products of this plan
+        uses: actions/cache/restore@v4
+        id: progress
+        with:
+          path: target/gihon-ci/progress/
+          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(env.CI_REQUEST).artifact }}-archives-${{ github.run_attempt }}
+          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(env.CI_REQUEST).artifact }}-archives-
       - name: Build privacy-checked archives without publishing
+        id: build
+        env:
+          CI_PROGRESS: ${{ steps.progress.outputs.cache-matched-key }}
+        run: python3 -B scripts/ci.py run archives browser_archives
+      - name: Preserve finished products after failure
+        if: ${{ failure() && steps.build.outputs.progress != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: target/gihon-ci/progress/
+          key: ${{ steps.build.outputs.progress }}
+      - name: Preserve pinned completion receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.artifact }}
+          path: target/gihon-ci/result/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - name: Recover verified archives
+        env:
+          CI_RESULT: ${{ steps.build.outputs.result }}
         run: |
-          if [[ "$RELEASE_PREPARED" == true ]]; then
-            python3 scripts/release.py artifacts
-          else
-            python3 scripts/package-browser.py artifacts
-          fi
-          # Both entry points enforce artifact_privacy before promoting the final npm and host archives.
-      - name: Verify archive checksums and source provenance
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-          import tarfile
-
-          output = Path("target/packages")
-          sums, = output.glob("terminal-engine-browser-host-*-SHA256SUMS")
-          subprocess.run(["sha256sum", "--check", sums.name], cwd=output, check=True)
-          host, = output.glob("terminal-engine-browser-host-*.tar.gz")
-          with tarfile.open(host, "r:gz") as archive:
-              build = json.load(archive.extractfile(f"{host.name.removesuffix('.tar.gz')}/BUILD.json"))
-          if build["source_commit"] != os.environ["GITHUB_SHA"] or build["source_dirty"]:
-              raise SystemExit("Browser archives do not match the clean workflow source commit")
-          if build["glibc_baseline"] != os.environ["TERMINAL_ENGINE_GLIBC"]:
-              raise SystemExit("Browser archive glibc baseline differs from the requested baseline")
-          PY
+          python3 -B scripts/ci.py recover target/browser-recovered browser_archives
+          mv target/browser-recovered/browser_archives target/packages
       - name: Preserve host, Iroh, SDK and checksums
         uses: actions/upload-artifact@v4
         id: archives
         with:
           name: browser-gnu-linux-${{ runner.arch }}-${{ github.run_attempt }}
           if-no-files-found: error
-          # Both payload archives are already compressed.
           compression-level: 0
           path: |
             target/packages/reyamira-terminal-engine-*.tgz
@@ -172,3 +180,11 @@ jobs:
             cat target/packages/terminal-engine-browser-host-*-SHA256SUMS
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  evidence:
+    needs: [plan, package]
+    if: ${{ !cancelled() && inputs.request == '' && needs.plan.result == 'success' }}
+    uses: ./.github/workflows/gihon-evidence.yml
+    with:
+      request: ${{ needs.plan.outputs.request }}
+      needs: ${{ toJSON(needs) }}

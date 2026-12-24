@@ -186,6 +186,10 @@ def preserved_baselines(environment):
 
 
 def closure(products, selected):
+    """Return the products to declare, so one SDK check needs no tools, new files or external inputs of the others.
+
+    Gihon still selects, orders and reuses the products of the declared graph itself.
+    """
     pending, found = list(selected), set()
     while pending:
         name = pending.pop()

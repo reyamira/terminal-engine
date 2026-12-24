@@ -69,6 +69,11 @@ def preflight(release_version=None):
     return BuildContext(validate(release_version), *build_environment())
 
 
+def metadata(output, release_version=None):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(validate(release_version), sort_keys=True) + "\n")
+
+
 def sdk_name(package):
     return f"{package['name'].lstrip('@').replace('/', '-')}-{package['version']}.tgz"
 
@@ -126,6 +131,7 @@ def pack_sdk(base_dir, webgpu_dir, out_file):
             checksums(destination)
         run("npm", "pack", "--silent", "--ignore-scripts", "--pack-destination", stage, cwd=workspace)
         archive = stage / sdk_name(package)
+        require_private([archive])
         validate_archive(archive)
         shutil.move(archive, out_file)
     return out_file
@@ -214,6 +220,24 @@ def pack_host(binaries_dir, out_file, commit, dirty):
     return out_file
 
 
+def require_record(archive, context, commit, dirty):
+    """Bind recovered archives to the source, SDK and platform requested by the caller."""
+    with tarfile.open(archive, "r:gz") as package:
+        name = f"{context.name}/BUILD.json"
+        if name not in package.getnames():
+            raise ValueError(f"The host archive is not {context.name}")
+        record = json.load(package.extractfile(name))
+    expected = {"source_commit": commit, "target": context.host,
+                "glibc_baseline": context.baseline or None}
+    if dirty is not None:
+        expected["source_dirty"] = dirty
+    wrong = [name for name, value in expected.items() if record.get(name) != value]
+    wrong += [f"sdk {name}" for name in ("name", "version")
+              if record.get("sdk", {}).get(name) != context.package[name]]
+    if wrong:
+        raise ValueError(f"The host archive does not belong to this source and request: {', '.join(wrong)}")
+
+
 def finish(sdk_file, host_file, output, release_version=None):
     context = preflight(release_version)
     output.mkdir(parents=True, exist_ok=True)
@@ -244,6 +268,9 @@ def finish(sdk_file, host_file, output, release_version=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    metadata_parser = commands.add_parser("metadata")
+    metadata_parser.add_argument("output", type=Path)
+    metadata_parser.add_argument("--release-version")
     wasm = commands.add_parser("wasm")
     wasm.add_argument("variant", choices=WASM_FILES)
     wasm.add_argument("output", type=Path)
@@ -259,16 +286,41 @@ def main():
     host.add_argument("commit")
     host.add_argument("dirty", choices=("true", "false"))
     host.add_argument("output", type=Path)
+    archives = commands.add_parser("archives")
+    archives.add_argument("sdk", type=Path)
+    archives.add_argument("host", type=Path)
+    archives.add_argument("commit")
+    archives.add_argument("dirty", choices=("true", "false"))
+    archives.add_argument("output", type=Path)
+    archives.add_argument("--release-version")
     args = parser.parse_args()
+    from browser_inputs import producer_environment
+    environment = producer_environment(os.environ)
+    os.environ.clear()
+    os.environ.update(environment)
     try:
-        if args.command == "wasm":
+        if args.command == "metadata":
+            metadata(args.output.resolve(), args.release_version)
+        elif args.command == "wasm":
             build_wasm(args.variant, args.output.resolve())
         elif args.command == "sdk":
             pack_sdk(args.base.resolve(), args.webgpu.resolve(), args.output.resolve())
         elif args.command == "host-binaries":
             build_host(args.base.resolve(), args.output.resolve())
-        else:
+        elif args.command == "host":
             pack_host(args.binaries.resolve(), args.output.resolve(), args.commit, args.dirty == "true")
+        else:
+            context = preflight(args.release_version)
+            require_record(args.host.resolve(), context, args.commit, args.dirty == "true")
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                if args.dirty != "false" or args.commit != os.environ.get("GITHUB_SHA"):
+                    raise ValueError("Browser archives do not match the clean workflow source commit")
+            output = args.output.resolve()
+            output.mkdir(parents=True, exist_ok=True)
+            sdk, host = output / sdk_name(context.package), output / (context.name + ".tar.gz")
+            shutil.copyfile(args.sdk.resolve(), sdk)
+            shutil.copyfile(args.host.resolve(), host)
+            finish(sdk, host, output, args.release_version)
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Browser stage failed: {error}\n")
 

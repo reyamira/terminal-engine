@@ -606,6 +606,8 @@ class GihonCrate(unittest.TestCase):
     def test_archive_must_stay_inside_its_source_tree_and_supply_a_lockfile(self):
         for files, symlink, message in (
                 ({"../../escaped": b"outside"}, False, "Unsafe Gihon crate member"),
+                ({"..\\..\\escaped": b"outside"}, False, "Unsafe Gihon crate member"),
+                ({"C:escaped": b"outside"}, False, "Unsafe Gihon crate member"),
                 (None, True, "Unsafe Gihon crate member"),
                 ({}, False, "does not contain Cargo.lock")):
             with self.subTest(files=files, symlink=symlink):
@@ -624,9 +626,41 @@ class GihonCrate(unittest.TestCase):
                     "CARGO_TARGET_DIR": "consumer-target", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "other-cc",
                     "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0", "CARGO_BUILD_RUSTFLAGS": "-Cprefer-dynamic"}
         with patch.dict(os.environ, settings, clear=True):
-            environment = gihon.build_environment()
-        self.assertEqual(environment, {"PATH": "/tools", "CARGO_HOME": "/cache/cargo",
-                                       "RUSTFLAGS": "-C target-feature=+crt-static"})
+            for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+                           "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"):
+                with self.subTest(target=target):
+                    expected = {"PATH": "/tools", "CARGO_HOME": "/cache/cargo"}
+                    if target.endswith("-linux-gnu"):
+                        expected["RUSTFLAGS"] = "-C target-feature=+crt-static"
+                    self.assertEqual(gihon.build_environment(target), expected)
+
+    def test_native_target_selection_never_falls_back_to_linux_x64(self):
+        for system, suffix in (("Linux", "unknown-linux-gnu"), ("Darwin", "apple-darwin"),
+                               ("Windows", "pc-windows-msvc")):
+            for machine, architecture in (("AMD64", "x86_64"), ("x86_64", "x86_64"),
+                                          ("arm64", "aarch64"), ("aarch64", "aarch64")):
+                with self.subTest(system=system, machine=machine):
+                    self.assertEqual(gihon.native_target(system, machine), f"{architecture}-{suffix}")
+        for system, machine in (("Linux", "riscv64"), ("FreeBSD", "x86_64")):
+            with self.subTest(system=system, machine=machine), self.assertRaisesRegex(ValueError, "no pinned native"):
+                gihon.native_target(system, machine)
+
+    def test_plan_transfer_requires_the_same_public_source_and_compiler(self):
+        gihon.verify_request({"bootstrap": dict(gihon.BOOTSTRAP_IDENTITY)})
+        for identity in (None, {}, {**gihon.BOOTSTRAP_IDENTITY, "crate_sha256": "0" * 64},
+                         {**gihon.BOOTSTRAP_IDENTITY, "rust_version": "1.0.0"}):
+            with self.subTest(identity=identity), self.assertRaisesRegex(ValueError, "pinned public bootstrap"):
+                gihon.verify_request({"bootstrap": identity})
+
+    def test_a_prepared_program_from_another_target_is_not_selected(self):
+        prepared = self.root / "prepared"
+        prepared.mkdir()
+        other = "aarch64-apple-darwin" if gihon.GIHON_TARGET != "aarch64-apple-darwin" else "x86_64-unknown-linux-gnu"
+        (prepared / "trust.json").write_text(json.dumps({**gihon.PREPARED_IDENTITY, "target": other,
+                                                        "sha256": "0" * 64}))
+        with patch.object(gihon, "PREPARED", prepared):
+            with self.assertRaisesRegex(ValueError, "does not match the pinned public crate and build"):
+                gihon.program_selection()
 
 
 class BuildHistory(unittest.TestCase):

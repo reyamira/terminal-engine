@@ -62,6 +62,7 @@ jobs:
       actions: read
     outputs:
       request: ${{ steps.graph.outputs.request }}
+      result: ${{ steps.preflight.outputs.result }}
       any: ${{ steps.graph.outputs.any }}
       vt: ${{ steps.graph.outputs.vt }}
       groups: ${{ steps.graph.outputs.groups }}
@@ -69,7 +70,8 @@ jobs:
       source: ${{ steps.graph.outputs.source }}
       gpu: ${{ steps.graph.outputs.gpu }}
       browser_scope: ${{ steps.graph.outputs.browser_scope }}
-      platforms: ${{ steps.select.outputs.platforms }}
+      platforms: ${{ steps.graph.outputs.platforms }}
+      archives: ${{ steps.graph.outputs.archives }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,47 +83,36 @@ jobs:
           # Only a merge reads earlier job results. PRs and forks get no token here.
           GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: python3 -B scripts/ci.py select
-      - name: Check planning rules
-        run: python3 -B scripts/test-ci.py
-      - name: Check release tooling behavior
-        if: steps.select.outputs.release == 'true'
-        run: python3 -B scripts/test-release-tools.py
-      - name: Check artifact privacy policy
-        if: steps.select.outputs.privacy == 'true'
-        run: |
-          python3 -B scripts/test-artifact-sensitive.py
-          python3 -B scripts/test-artifact-privacy.py
-      - name: Check C ABI declarations before installing SDKs
-        if: steps.select.outputs.clients == 'true'
-        run: cc -std=c11 -Icrates/c -fsyntax-only crates/c/abi-contract.c
-      - name: Check browser package metadata
-        if: steps.select.outputs.browser == 'true'
-        run: python3 -B scripts/package-browser.py check
-      # This job prepares the program once. The other jobs of this run get it with the plan.
       - uses: ./.github/actions/gihon
-        if: steps.select.outputs.graph == 'true'
       # A record key holds the runner image and the pin. GitHub limits a record to the branch or PR that wrote it.
       - uses: actions/cache/restore@v4
         id: main-record
-        if: steps.select.outputs.graph == 'true' && steps.select.outputs.image != '' && !env.ACT
+        if: steps.select.outputs.image != '' && !env.ACT
         with:
           key: gihon-ci-main-${{ steps.select.outputs.image }}-
           restore-keys: gihon-ci-main-${{ steps.select.outputs.image }}-
           path: target/gihon-ci/records/main
       - uses: actions/cache/restore@v4
         id: pr-record
-        if: steps.select.outputs.graph == 'true' && steps.select.outputs.image != '' && github.event_name == 'pull_request' && !env.ACT
+        if: steps.select.outputs.image != '' && github.event_name == 'pull_request' && !env.ACT
         with:
           key: gihon-ci-pr-${{ steps.select.outputs.image }}-
           restore-keys: gihon-ci-pr-${{ steps.select.outputs.image }}-
           path: target/gihon-ci/records/pr
       - name: Pin the graph and reuse receipts for unchanged inputs
         id: graph
-        if: steps.select.outputs.graph == 'true'
         env:
           RECORD_MAIN: ${{ steps.main-record.outputs.cache-matched-key }}
           RECORD_PR: ${{ steps.pr-record.outputs.cache-matched-key }}
         run: python3 -B scripts/ci.py schedule
+      # These checks need no compiler setup. A failure stops the run before it allocates another runner.
+      - name: Run the build-free checks of the graph
+        id: preflight
+        if: steps.graph.outputs.preflight != ''
+        env:
+          CI_REQUEST: ${{ steps.graph.outputs.request }}
+          PREFLIGHT: ${{ steps.graph.outputs.preflight }}
+        run: python3 -B scripts/ci.py run preflight "$PREFLIGHT"
       - uses: actions/upload-artifact@v4
         if: steps.graph.outputs.any == 'true' && !env.ACT
         with:
@@ -130,11 +121,19 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: steps.graph.outputs.any == 'true' && steps.preflight.outputs.artifact != '' && !env.ACT
+        with:
+          name: ${{ steps.preflight.outputs.artifact }}
+          path: target/gihon-ci/result/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
 
   vt:
     name: Build shared Linux Ghostty VT
     needs: plan
-    if: needs.plan.outputs.vt == 'true'
+    if: needs.plan.outputs.vt != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -150,19 +149,25 @@ jobs:
         with:
           request: ${{ needs.plan.outputs.request }}
           zig: 'true'
-      - name: Build VT once from pinned sources
+      - uses: actions/cache/restore@v4
+        id: progress
+        with:
+          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(needs.plan.outputs.request).artifact }}-vt-${{ github.run_attempt }}
+          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(needs.plan.outputs.request).artifact }}-vt-
+          path: target/gihon-ci/progress
+      # The example is an independent program. It links and runs with the exact archive.
+      - name: Build VT once from pinned sources and check it with the independent example
         id: check
         env:
           CI_REQUEST: ${{ needs.plan.outputs.request }}
-        run: python3 -B scripts/ci.py run vt vt
-      - name: Link and run the independent VT example with the exact archive
-        env:
-          CARGO_TARGET_DIR: target/ci-vt-build
-          CI_RESULT: ${{ steps.check.outputs.result }}
-        run: |
-          python3 -B scripts/ci.py vt-archive target/vt-archive
-          GIHON_DEP_vt=$PWD/target/vt-archive/vt bash scripts/ci-check.sh \
-            cargo run --locked -p terminal-engine-vt --features osc-context --example vt
+          CI_PROGRESS: ${{ steps.progress.outputs.cache-matched-key }}
+          PRODUCTS: ${{ needs.plan.outputs.vt }}
+        run: python3 -B scripts/ci.py run vt "$PRODUCTS"
+      - uses: actions/cache/save@v4
+        if: failure() && steps.check.outputs.progress != ''
+        with:
+          key: ${{ steps.check.outputs.progress }}
+          path: target/gihon-ci/progress
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.check.outputs.artifact }}
@@ -172,10 +177,15 @@ jobs:
           retention-days: 3
       - name: Package a new main build for the public registry
         id: package
+        # The job can also run only the example with a reused build, which main already published.
         if: >-
+          contains(format(',{0},', needs.plan.outputs.vt), ',vt,') &&
           github.ref == 'refs/heads/main' && !github.event.repository.fork &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.mode == 'prebuild-vt')
+        env:
+          CI_RESULT: ${{ steps.check.outputs.result }}
         run: |
+          python3 -B scripts/ci.py recover target/vt-archive vt
           mv target/vt-archive/vt ghostty-vt.tar.gz
           key=$(python3 -B scripts/ci-vt.py key)
           echo "key=$key" >> "$GITHUB_OUTPUT"
@@ -264,37 +274,16 @@ jobs:
       scope: platforms
       apple_runner: ${{ inputs.apple_runner }}
       intel_macos: ${{ inputs.intel_macos || false }}
+      request: ${{ needs.plan.outputs.request }}
 
-  # Successful receipts help later runs even if another check failed. Only main writes the record of main.
+  # If only the build-free checks run, the plan job is the complete proof and this job is not necessary.
   evidence:
-    name: Combine the check receipts
-    needs: [plan, vt, contracts, native, gpu, portable, browser]
-    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/gihon
-        with:
-          request: ${{ needs.plan.outputs.request }}
-      # A partial rerun keeps results of earlier attempts, so the names can differ in their attempt.
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: gihon-${{ github.run_id }}-*
-          path: target/gihon-ci/results
-      - name: Require a receipt for every selected check
-        id: fan-in
-        env:
-          CI_NEEDS: ${{ toJSON(needs) }}
-        run: python3 -B scripts/ci.py fan-in
-      - name: Save the record for later runs of this branch or PR
-        if: always() && steps.fan-in.outputs.record != ''
-        uses: actions/cache/save@v4
-        with:
-          key: ${{ steps.fan-in.outputs.record }}
-          path: target/gihon-ci/records/${{ fromJSON(needs.plan.outputs.request).scope }}
+    needs: [plan, vt, contracts, native, platforms, gpu, portable, browser, archives]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.any == 'true' }}
+    uses: ./.github/workflows/gihon-evidence.yml
+    with:
+      request: ${{ needs.plan.outputs.request }}
+      needs: ${{ toJSON(needs) }}
 
   # A partial rerun keeps successful jobs from earlier attempts. Read the results that GitHub recorded for
   # every required job, and select the package by the ID that its successful execution uploaded.
@@ -493,12 +482,24 @@ jobs:
       - uses: ./.github/actions/gihon
         with:
           request: ${{ needs.plan.outputs.request }}
+      - uses: actions/cache/restore@v4
+        id: progress
+        with:
+          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(needs.plan.outputs.request).artifact }}-browser-${{ github.run_attempt }}
+          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(needs.plan.outputs.request).artifact }}-browser-
+          path: target/gihon-ci/progress
       # scripts/ci.py reads the executed scopes from this name after a merge.
       - name: 'Run the selected browser checks: ${{ needs.plan.outputs.browser_scope }}'
         id: check
         env:
           CI_REQUEST: ${{ needs.plan.outputs.request }}
+          CI_PROGRESS: ${{ steps.progress.outputs.cache-matched-key }}
         run: python3 -B scripts/ci.py run browser "$BROWSER_SCOPE"
+      - uses: actions/cache/save@v4
+        if: failure() && steps.check.outputs.progress != ''
+        with:
+          key: ${{ steps.check.outputs.progress }}
+          path: target/gihon-ci/progress
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.check.outputs.artifact }}
@@ -539,7 +540,7 @@ jobs:
 
   archives:
     needs: plan
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'release'
+    if: needs.plan.outputs.archives == 'true'
     uses: ./.github/workflows/browser-artifacts.yml
     with:
       release: true

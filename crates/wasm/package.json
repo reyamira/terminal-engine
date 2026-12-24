@@ -71,8 +71,8 @@
     "subset-fonts.py"
   ],
   "scripts": {
-    "build": "./build.sh",
-    "prepack": "npm run build && python3 ../../scripts/package-browser.py notices",
+    "build": "python3 ../../scripts/package-browser.py build",
+    "prepack": "python3 ../../scripts/package-browser.py prepack",
     "check": "node checks/replay.mjs && node checks/input.mjs && node checks/local.mjs && node checks/delta.mjs && node checks/packed.mjs",
     "check:webgpu": "node checks/webgpu.mjs"
   }

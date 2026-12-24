@@ -6,11 +6,11 @@ Prepare the verified registry crate once with --prepare-crate. Builds never find
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import subprocess
 import re
 import shutil
@@ -23,12 +23,27 @@ import urllib.request
 GIHON_CRATE_VERSION = "0.1.0"
 GIHON_CRATE_SHA256 = "b2751e273093e004b15a784e1375211fac7bdb8388364e9a73b5321d8a7cf599"
 GIHON_RUST_VERSION = "1.96.0"
-GIHON_TARGET = "x86_64-unknown-linux-gnu"
+
+
+def native_target(system=None, machine=None):
+    """Select only native hosts supported by the public bootstrap."""
+    system, machine = system or platform.system(), (machine or platform.machine()).lower()
+    architecture = {"x86_64": "x86_64", "amd64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(machine)
+    suffix = {"Linux": "unknown-linux-gnu", "Darwin": "apple-darwin", "Windows": "pc-windows-msvc"}.get(system)
+    if architecture is None or suffix is None:
+        raise ValueError(f"Gihon has no pinned native bootstrap for {system} {machine}")
+    return f"{architecture}-{suffix}"
+
+
+GIHON_TARGET = native_target()
+PROGRAM_NAME = "gihon.exe" if GIHON_TARGET.endswith("-windows-msvc") else "gihon"
+STATIC = GIHON_TARGET.endswith("-linux-gnu")
 ROOT = Path(__file__).resolve().parents[1]
-PREPARED = ROOT / "target/tools/gihon" / GIHON_CRATE_VERSION / GIHON_CRATE_SHA256
-PREPARED_IDENTITY = {"schema": 2, "crate_version": GIHON_CRATE_VERSION,
-                     "crate_sha256": GIHON_CRATE_SHA256, "rust_version": GIHON_RUST_VERSION,
-                     "target": GIHON_TARGET, "static": True}
+PREPARED = (ROOT / "target/tools/gihon" / GIHON_CRATE_VERSION / GIHON_CRATE_SHA256
+            / GIHON_RUST_VERSION / GIHON_TARGET)
+BOOTSTRAP_IDENTITY = {"crate_version": GIHON_CRATE_VERSION, "crate_sha256": GIHON_CRATE_SHA256,
+                      "rust_version": GIHON_RUST_VERSION}
+PREPARED_IDENTITY = {"schema": 3, **BOOTSTRAP_IDENTITY, "target": GIHON_TARGET, "static": STATIC}
 # Gihon replaces this label with one digest of the declared tools.
 TOOLCHAIN = "declared tools"
 # Gihon allows 15 seconds for producers; leave time for its own durable cleanup.
@@ -60,7 +75,7 @@ def program_selection(program=None, digest=None):
         except FileNotFoundError:
             raise ValueError("Prepare Gihon with scripts/gihon.py --prepare-crate, "
                              "or supply --gihon and --gihon-sha256") from None
-        program, digest = PREPARED / "gihon", record.get("sha256")
+        program, digest = PREPARED / PROGRAM_NAME, record.get("sha256")
     if not program or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("Supply both a trusted Gihon path and its full lowercase SHA-256")
     return Path(program).absolute(), digest
@@ -87,7 +102,7 @@ def unpack_crate(archive, directory):
         for member in package.getmembers():
             path = PurePosixPath(member.name)
             if (path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != root
-                    or not (member.isfile() or member.isdir())):
+                    or "\\" in member.name or ":" in member.name or not (member.isfile() or member.isdir())):
                 raise ValueError(f"Unsafe Gihon crate member: {member.name}")
         package.extractall(directory, filter="data")
     source = directory / root
@@ -96,27 +111,37 @@ def unpack_crate(archive, directory):
     return source
 
 
-def build_environment():
+def build_environment(target=None):
     """Keep consumer compiler flags, wrappers and target directories out of the bootstrap build."""
     excluded = {"RUSTFLAGS", "RUSTUP_TOOLCHAIN", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER",
                 "RUSTC_WORKSPACE_WRAPPER", "RUSTC_BOOTSTRAP", "CARGO_INCREMENTAL", "CARGO_ENCODED_RUSTFLAGS"}
     environment = {name: value for name, value in os.environ.items()
                    if name not in excluded and not name.startswith(("CARGO_PROFILE_", "CARGO_BUILD_", "CARGO_TARGET_"))}
-    environment["RUSTFLAGS"] = "-C target-feature=+crt-static"
+    # The Linux program also runs in the release container. Darwin uses the system C runtime.
+    if (target or GIHON_TARGET).endswith("-linux-gnu"):
+        environment["RUSTFLAGS"] = "-C target-feature=+crt-static"
     return environment
+
+
+def verify_request(request):
+    """Require the same public source and compiler across hosts, not the same executable bytes."""
+    if not isinstance(request, dict) or request.get("bootstrap") != BOOTSTRAP_IDENTITY:
+        raise ValueError("The transferred Gihon plan does not match the pinned public bootstrap")
 
 
 def prepare_crate():
     """Reuse a checked public build offline, or build the checksum-pinned registry source."""
+    if PROGRAM_NAME.endswith(".exe") and GIHON_CRATE_VERSION == "0.1.0":
+        raise ValueError("Gihon 0.1.0 does not support native Windows; a verified public update is required")
     PREPARED.parent.mkdir(parents=True, exist_ok=True)
     with locked(PREPARED.parent / ".prepare.lock"):
         try:
             record = prepared_record()
-            trusted_program(PREPARED / "gihon", record.get("sha256"))
+            trusted_program(PREPARED / PROGRAM_NAME, record.get("sha256"))
         except (OSError, ValueError):
             pass
         else:
-            return {"program": str(PREPARED / "gihon"), **record}
+            return {"program": str(PREPARED / PROGRAM_NAME), **record}
         PREPARED.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="te-gihon-") as temporary:
             work = Path(temporary)
@@ -136,14 +161,14 @@ def prepare_crate():
             subprocess.run(["rustup", "run", GIHON_RUST_VERSION, "cargo", "install", "--path", source,
                             "--locked", "--target", GIHON_TARGET, "--target-dir", PREPARED / "build",
                             "--root", install], cwd=source, env=environment, check=True)
-            return publish_prepared(install / "bin/gihon")
+            return publish_prepared(install / "bin" / PROGRAM_NAME)
 
 
 def publish_prepared(source):
     """Check the built CLI before replacing the local program and its trust record."""
     with tempfile.TemporaryDirectory(prefix="prepare-", dir=PREPARED) as temporary:
         work = Path(temporary)
-        program = work / "gihon"
+        program = work / PROGRAM_NAME
         shutil.copyfile(source, program)
         program.chmod(0o700)
         with program.open("rb") as stream:
@@ -154,9 +179,9 @@ def publish_prepared(source):
         record = {**PREPARED_IDENTITY, "sha256": digest}
         trust = work / "trust.json"
         trust.write_text(json.dumps(record, indent=2) + "\n")
-        os.replace(program, PREPARED / "gihon")
+        os.replace(program, PREPARED / PROGRAM_NAME)
         os.replace(trust, PREPARED / "trust.json")
-    return {"program": str(PREPARED / "gihon"), **record}
+    return {"program": str(PREPARED / PROGRAM_NAME), **record}
 
 
 def toml(value):
@@ -178,16 +203,43 @@ def write_declarations(path, project, products):
 @contextlib.contextmanager
 def locked(path):
     """Serialize the users of inputs or caches at a stable path. Yield the descriptor of the lock file."""
-    with path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield lock.fileno()
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+
+            class Overlapped(ctypes.Structure):
+                _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                            ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            acquire = kernel.LockFileEx
+            release = kernel.UnlockFileEx
+            acquire.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped)]
+            release.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.DWORD, ctypes.POINTER(Overlapped)]
+            acquire.restype = release.restype = wintypes.BOOL
+            handle, overlapped = msvcrt.get_osfhandle(lock.fileno()), Overlapped()
+            if not acquire(handle, 2, 0, 1, 0, ctypes.byref(overlapped)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                yield lock.fileno()
+            finally:
+                if not release(handle, 0, 1, 0, ctypes.byref(overlapped)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield lock.fileno()
 
 
 @contextlib.contextmanager
 def interruptible():
     """Unwind default termination signals so Gihon can stop its producer groups before Python exits."""
-    handled = [number for number in (signal.SIGTERM, signal.SIGHUP)
-               if signal.getsignal(number) == signal.SIG_DFL]
+    handled = [number for name in ("SIGTERM", "SIGHUP") if (number := getattr(signal, name, None)) is not None
+               and signal.getsignal(number) == signal.SIG_DFL]
 
     def stop(number, _frame):
         for item in handled:
@@ -214,7 +266,7 @@ class Gihon:
             raise ValueError(f"Gihon is not the trusted program: expected SHA-256 {digest}, found {actual}")
         # Run the checked bytes, not a path that can change after the check.
         self.work = work
-        self.program = work / "gihon"
+        self.program = work / PROGRAM_NAME
         self.program.write_bytes(data)
         self.program.chmod(0o700)
         self.project = project
@@ -228,7 +280,12 @@ class Gihon:
         self.pass_fds = ()
         # Tool probes and producers get only this environment. Name a setting that can change a product
         # in the product's `environment` field.
-        self.environment = {"PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work), **(environment or {})}
+        runtime = {name: value for name, value in os.environ.items()
+                   if os.name == "nt" and name.upper() in {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+                                                          "USERPROFILE", "APPDATA", "LOCALAPPDATA"}}
+        self.environment = {**runtime, "PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work),
+                            **({"TEMP": str(work), "TMP": str(work)} if os.name == "nt" else {}),
+                            **(environment or {})}
 
     @classmethod
     def trusted(cls, project, store, work, environment=None):
@@ -251,12 +308,14 @@ class Gihon:
         return process.returncode, output
 
     def run(self, command, *arguments, config=None, input_root=None, commit=None):
+        if os.name == "nt" and self.pass_fds:
+            raise ValueError("Gihon cannot inherit POSIX lock descriptors on native Windows")
         returncode, stdout = self.launch(
             [self.program, "--config", config or self.config, "--store", self.store,
              *options(input_root=input_root or self.input_root, commit=commit or self.commit),
              command, *arguments],
             env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            pass_fds=self.pass_fds)
+            **({"pass_fds": self.pass_fds} if os.name != "nt" else {}))
         if returncode:
             raise ValueError(f"gihon {command} stopped with status {returncode}")
         return json.loads(stdout)
@@ -360,8 +419,11 @@ def main():
     add_arguments(parser)
     parser.add_argument("--prepare-crate", action="store_true",
                         help="prepare the checksum-pinned public crate, with offline reuse of a valid program")
+    parser.add_argument("--request", help="check a transferred plan request against the public bootstrap identity")
     args = parser.parse_args()
     try:
+        if args.request is not None:
+            verify_request(json.loads(args.request))
         if args.prepare_crate:
             if args.gihon is not None or args.gihon_sha256 is not None:
                 raise ValueError("Preparation cannot select another Gihon program")

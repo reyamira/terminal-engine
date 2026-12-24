@@ -11,7 +11,8 @@ For a standalone session on GNU/Linux, extract the host archive and run the bina
 Check `PLATFORM.txt` for the target architecture, required shared libraries and glibc version.
 The archive includes the browser assets inside the host. The Iroh companion is optional.
 
-Browser artifact packaging always uses the pinned Gihon CLI. There is no direct-build bypass.
+Browser artifact packaging, `npm run build` and `npm pack` use the repository's shared Gihon plan.
+The hosted browser workflow uses the same products and returns pinned completion receipts to the CI evidence job.
 Prepare the CLI as described under [local release setup](#local-first-build-and-resume).
 From a GNU/Linux checkout with native and WASM build tools, create preview artifacts:
 
@@ -35,8 +36,8 @@ Normal builds reuse matching products from this machine's recorded builds and ch
 After a failure or interruption, repeat the command with a fresh output directory.
 Gihon decides which products still match and builds the others.
 
-The default store is `target/gihon-browser/store`.
-Its pin history is `target/gihon-browser/history.json`, outside the store.
+The default store is `target/gihon-ci/store`.
+Its pin history is `target/gihon-ci/store-history.json`, outside the store.
 With `--gihon-store DIR`, the history file is the store's sibling, named `DIR-history.json`.
 These pins identify build results. They do not record release approval.
 
@@ -57,17 +58,20 @@ To select a trusted build explicitly:
 python3 scripts/package-browser.py artifacts --output target/browser-2 --gihon-base "$pin"
 ```
 
-The build has five outputs. Each one is built again only when its own inputs change:
+The browser build declares these outputs. Gihon repeats an output only when its own inputs change:
 
 | Output | Contents | Uses |
 |---|---|---|
-| `wasm_base` | Default WASM module | Sources and `crates/wasm/Cargo.lock` |
-| `wasm_webgpu` | WebGPU WASM module | Sources and `crates/wasm/Cargo.lock` |
-| `sdk` | npm package | Both modules, JavaScript files, notices |
-| `host_binaries` | Host and Iroh programs | `wasm_base`, page files, sources, `crates/wasm/host/Cargo.lock` |
-| `host` | Host archive | `host_binaries`, notices, source commit |
+| `browser_metadata` | Validated package metadata | SDK and release versions |
+| `browser_wasm_base` | Default WASM module | Metadata, sources and `crates/wasm/Cargo.lock` |
+| `browser_wasm_webgpu` | WebGPU WASM module | Metadata, sources and `crates/wasm/Cargo.lock` |
+| `browser_sdk` | Verified npm package | Both modules, JavaScript files, notices |
+| `browser_host_binaries` | Host and Iroh programs | Default module, page files, sources and host lockfile |
+| `browser_host` | Host archive | Host binaries, notices, source commit |
+| `browser_archives` | Verified archives and checksums | npm package, host archive, source and platform records |
 
-Only `host` records the source commit. A new commit without other changes repeats that archive, but compiles nothing.
+Only the host archive and final archive set record the source commit.
+A commit without other changes repeats packaging, but compiles nothing.
 The key of each output also includes its tools, the glibc baseline, Cargo configuration, and native dependency files.
 The npm package and host archive also include the license files that they copy from the Cargo registry.
 Compiled registry sources have the same trust as in a normal Cargo build. If you do not trust the Cargo cache, do not reuse a pin.
@@ -79,13 +83,14 @@ Relative paths in environment variables, such as `CARGO_HOME`, start at the repo
 Gihon runs each producer in a private copy that contains only the declared files of its output.
 These copies stay in the store, below `trees`. Do not put your own files there. Store cleanup does not remove the copies.
 The copies limit the inputs, but they are not a sandbox. Run only producers that you trust.
-If a producer needs a new file, declare it in `scripts/browser_inputs.py`. New files must be in the Git index.
-Each compiled output has its own Cargo cache below `target/gihon-browser/build`, so the first build compiles everything once.
+If a producer needs a new file, declare its input area in `scripts/browser_inputs.py`.
+Local builds include new, non-ignored source files in those areas. Hosted builds use the committed source.
+Each compiled output has its own Cargo cache below `target/gihon-ci/browser-build`.
 Another store or checkout directory changes the compiler paths, so the first build there also compiles everything.
 Producers do not receive your other environment settings, such as `RUSTFLAGS` or `CARGO_PROFILE_*`.
 Only one build runs at a time. After a killed command, the next build waits until the old producers stop.
 Do not edit declared files during a build. The build stops if its inputs change.
-When no build runs, you can delete `target/gihon-browser/build` to save space.
+When no build runs, you can delete `target/gihon-ci/browser-build` to save space.
 
 Every artifact export runs the normal archive, privacy and checksum steps, even when Gihon reuses all products.
 
@@ -97,7 +102,7 @@ Every artifact export runs the normal archive, privacy and checksum steps, even 
 | `--gihon-checkpoint-log FILE` | Write a pin to a new file after each output. |
 | `--gihon-resume CHECKPOINT` | Continue your own stopped build from the last pin in that log. Changed inputs stop it. |
 | `--gihon-recover PIN` | Extract the archives of a trusted build without building. If one archive is missing or damaged, you get neither. |
-| `--gihon-store DIR` | Select another store. The default is `target/gihon-browser/store`. |
+| `--gihon-store DIR` | Select another store. The default is `target/gihon-ci/store`. |
 
 If a version manager selects Node or Python by directory, use the default store. Then the checks and the producers use the same program.
 
@@ -113,24 +118,49 @@ To extract a trusted build without running producers:
 python3 scripts/package-browser.py artifacts --output target/browser-recovered --gihon-recover "$pin"
 ```
 
-For the [local release build](#local-first-build-and-resume), these variables override the same defaults in `scripts/local-browser.sh`.
-Set `TE_BROWSER_GIHON` and `TE_BROWSER_GIHON_SHA256` together when selecting another program.
-The other variables work with the centrally prepared CLI.
-The script requires a clean checkout and fresh browser output.
-It retains the pinned toolchain, glibc 2.28 and archive checks.
-It rejects existing output instead of accepting it through a validation-only bypass.
+`npm run build --prefix crates/wasm` builds and installs the two generated WASM modules.
+`npm pack --prefix crates/wasm` first recovers a verified SDK payload, including notices and checksums.
+The SDK producer uses `npm pack --ignore-scripts`, so packaging cannot call its own prepack hook.
+The npm commands do not build the GNU/Linux host.
+`crates/wasm/build.sh` remains a low-level producer for direct development work.
 
-| Variable | Option |
-|---|---|
-| `TE_BROWSER_GIHON` | `--gihon` |
-| `TE_BROWSER_GIHON_SHA256` | `--gihon-sha256` |
-| `TE_BROWSER_GIHON_STORE` | `--gihon-store` |
-| `TE_BROWSER_GIHON_BASE` | `--gihon-base` |
-| `TE_BROWSER_GIHON_RESUME` | `--gihon-resume` |
-| `TE_BROWSER_GIHON_RECOVER` | `--gihon-recover` |
-| `TE_BROWSER_GIHON_CHECKPOINT_LOG` | `--gihon-checkpoint-log` |
+The [local release build](#local-first-build-and-resume) runs the same graph through `scripts/local-browser.sh`, with the default store and pin history.
+The script accepts no pin or recovery option, because the release graph decides when this build runs.
+To select another trusted program for the whole release, set `TE_GIHON` and `TE_GIHON_SHA256`.
+The script requires a clean checkout and a fresh browser output. It retains the pinned toolchain, glibc 2.28 and archive checks.
 
 A pin identifies exact bytes. It does not approve a release.
+
+## Local CI checks
+
+Prepare the pinned Gihon CLI before running local checks.
+Install `actionlint` and the tools for the selected checks.
+
+```sh
+python3 -B scripts/gihon.py --prepare-crate
+python3 -B scripts/ci-local.py
+python3 -B scripts/ci-local.py --base main --browser
+```
+
+The local command uses the same preflight declarations as hosted CI.
+These include planning, release tooling, artifact privacy, C ABI declarations, browser metadata and source inventory checks.
+Only the checks selected by the changed paths run, plus planning and local workflow lint.
+With `--browser`, Gihon also runs the selected WASM and browser host products.
+The command prints the resulting manifest pin.
+The shared graph store keeps matching results and completed work after a failed run.
+
+Explicit paths preview routing only. They do not prepare tools, write graph state or run checks:
+
+```sh
+python3 -B scripts/ci-local.py src/lib.rs crates/wasm/example/client.js
+```
+
+Use `--act-plan` only for an isolated diagnostic of the PR plan job.
+It copies tracked worktree files into a temporary checkout and does not change the source index.
+It excludes host credentials, local Git settings, dotenv files and untracked files.
+It requires a local Unix Docker socket and does not allow a host runner.
+Cached actions and the selected container image must already be available.
+This diagnostic does not replace the shared graph's checks or approve a release.
 
 ## Source bundles and offline consumers
 
@@ -387,14 +417,35 @@ The seven packages, their installed-client checks and the release baseline come 
 The [seven-SDK check](client-interfaces.md#check-all-seven-sdks), CI and the local release run this graph.
 It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages for Linux x86_64 glibc.
 
-This repository pins the public Gihon crate and its registry checksum in `scripts/gihon.py`. Prepare it once:
+This repository pins the public [Gihon crate](https://crates.io/crates/gihon) and its registry checksum in `scripts/gihon.py`.
+The public source repository is [gihon-rs](https://github.com/reyamira/gihon-rs).
+Preparation checks the source archive before extraction and builds it with the pinned Rust compiler and locked dependencies.
+It records the executable's SHA-256 separately from the source archive checksum.
+Prepare it once:
 
 ```sh
 python3 scripts/gihon.py --prepare-crate
 ```
 
+Preparation needs network access unless the recorded executable already exists and passes its identity and checksum checks.
+Preparation selects the native Linux or macOS target for x86_64 or ARM64.
+Each target has a separate program, build directory and trust record under `target/tools/gihon/`.
+The path also includes the crate version, source checksum and Rust version.
+Linux programs use a static C runtime, including the program mounted into the local release container.
+macOS programs use the system C runtime.
+The pinned Gihon 0.1.0 does not support native Windows.
+Windows preparation stops with an error until a verified public release supplies that support.
+An isolated Linux producer also requires kernel support for `openat2`.
+
+Hosted jobs prepare and verify their own native program, including when they receive a plan from another host.
+The request pins the same public source and compiler across hosts; it does not select a foreign executable.
+Artifacts carry the plan and product bundles. Gihon checks them against the independent pins from job outputs.
+Preparation does not change runner, release, attestation or approval policy.
+
 To use another trusted program, set `TE_GIHON` to its path and `TE_GIHON_SHA256` to your recorded digest.
 You can also use `--gihon` and `--gihon-sha256`. Build commands check those exact bytes and never download a program.
+An executable pin selects exact bytes. It does not approve a release or establish support for another host.
+Selecting another executable does not change the seven-package graph's Linux x86_64 glibc target.
 
 Build from a Git checkout with the [offline native inputs](#source-bundles-and-offline-consumers).
 Programs come from your `PATH`. The engine needs Rust, Zig, a C compiler, GNU binutils, tar and `tic`. All packages need Bash and Python 3.11+.
@@ -576,16 +627,28 @@ The sanitizer build instruments the C client. It does not instrument Rust or Zig
 Run the resource checks without sanitizer overhead. Keep the results with the platform and package records.
 Do not infer support for another architecture, C library or operating system from a successful Linux run.
 
-Run `bash scripts/check-native-platform.sh target/native-sdk-platform/result` on each native validation host.
+To build and check the native C SDK and its installed Python wheel on one machine, run:
+
+```sh
+python3 scripts/gihon.py --prepare-crate
+python3 scripts/native_platforms.py check native --output native-check
+```
+
+The command uses the same Gihon products as CI. It needs Rust, Zig, a C compiler, Vim, Python 3.11 or newer and the wheel tools below.
+The new output directory contains the tested library, its schema, `runtime.json` and the wheel.
+If a stage fails, correct the cause and run the command again. Gihon then repeats only the unfinished stages.
 The standard CI matrix runs C and installed Python checks on Linux ARM64 and Apple Silicon macOS.
 Intel macOS is opt-in only. Set `intel_macos: true` for an additional native C and Python check.
-Use `bash scripts/check-native-musl.sh` on x86-64 Linux with Docker and network access for the Alpine check.
+Add `--musl` on x86-64 Linux with Docker and network access for the Alpine check.
 The Linux seven-client job checks the C ABI, wrappers, upgrades, ownership and decoder behavior.
 Automatic runs do not allocate Macs, Linux ARM64 or Alpine hosts.
 Run **Native SDK validation** with `scope: full` for that matrix alone.
 On the upstream repository, manual Apple Silicon jobs use Blacksmith by default. Forks use GitHub runners.
 If Blacksmith has no capacity, select `apple_runner: github` before starting the manual check.
 For an Apple Silicon SDK check alone, set `release_sha` to the full release commit.
+That commit must contain `scripts/native_platforms.py`. For an older release, run the workflow from the release tag.
+If another manual platform job fails, rerun the failed jobs. They reuse the stages that already passed in that run.
+A failed `release_sha` job starts again from its first stage.
 Do not use a provider change to dismiss a failed test.
 Inspect `runtime.json` for the linked dependencies and macOS deployment target. These jobs do not certify all seven SDKs on those hosts.
 For Node packages, `scope: node-macos` checks Apple Silicon; `scope: node-macos-intel` checks Intel only.
@@ -682,13 +745,21 @@ not every SDK installer. C and wrapper changes run all seven installed clients.
 For rendering changes, the portable job compiles and links the Linux Vulkan consumers.
 The run summary lists the selected checks.
 
-One Gihon graph contains the Linux x86_64 checks. Each check declares its source files, tools, settings and runner.
-A successful check leaves a receipt for exactly these inputs. The last job combines the receipts and fails if a selected check has none.
-The plan job builds Gihon from the published crate whose version and checksum `scripts/gihon.py` pins.
-It caches the program until a pin changes. The other jobs of the run get this program and check its SHA-256 before use.
+One Gihon graph contains the hosted checks and builds: Linux x86_64, ARM Linux, Alpine, macOS, the GPU backends and the browser archives.
+Each product declares its source files, tools, settings and host. The plan job pins this graph once for all jobs of the run.
+Each job compares the plan with its own checkout, then runs its products on their real host.
+A successful check leaves a receipt for exactly these inputs. The last job combines the receipts and fails if a selected product has none.
+The plan job also runs the build-free checks of the graph. If one fails, no other job starts.
+Each job builds Gihon from the published crate whose version and checksum `scripts/gihon.py` pins, and caches the program until a pin changes.
+
+If a job fails, it saves its finished products for a rerun of the failed jobs in the same run.
+The rerun repeats only the unfinished products. **Re-run all jobs** makes a new plan and does not use them.
+A direct run of the SDK or GPU workflow uses the same graph: it pins one plan and requires all receipts of that plan.
+A receipt does not approve a release. Signing still requires each job by its exact name.
 
 The contract, SDK and Vulkan jobs share one optimized static Ghostty VT build.
 A separate job builds it from pinned sources only if no usable build exists for the same native inputs.
+An independent example program must link and run with the exact archive before another job can use a new build.
 A new crate version alone keeps the build. Each job checks the native inputs and file checksums before use.
 
 After a merge that changes VT, `main` signs the build and stores it in `ghcr.io/reyamira/terminal-engine-ci-vt`.
@@ -708,6 +779,7 @@ A skipped job is not enough.
 CI repeats a check on `main` if its PR job used a VT build or SDK products that only the PR wrote.
 Missing evidence, different parents or a changed tree require fresh checks.
 `main` reads the job results that GitHub recorded. It never reads receipts, caches or artifacts of a PR.
+It therefore repeats the affected build-free checks, unless `main` itself has a receipt for them.
 This does not authorize publication or replace release checks. A new PR revision cancels its superseded run.
 
 A PR or a push to `main` can also reuse single receipts of earlier runs, even if such a run failed elsewhere.
@@ -715,6 +787,7 @@ A receipt is valid only while all inputs of its check are unchanged, including c
 For most engine sources and resources, a change affects every check that compiles them, including the SDKs.
 A change to the CI rules reuses nothing. Failed, skipped or cancelled checks leave no receipt.
 A receipt also requires the same runner image version, because the image supplies the system compiler and libraries.
+Platform checks and browser archives run only on explicit requests, which always repeat them.
 The SDK and WASM checks always run when selected, because their setup can download newer tool versions.
 A PR can use the receipts of `main` and its own. `main` uses only its own.
 A PR from a fork can use the receipts of `main`, but it saves none.
@@ -825,7 +898,7 @@ The local command runs these checks and builds:
 - the registry release checks;
 - all behavior contract groups, with `scripts/check-behavior.sh`;
 - the independent source consumer, with `scripts/check-source-consumer.sh`;
-- the Vulkan compile and link check, with `scripts/check-gpu-portability.sh`;
+- the Vulkan compile and link check, with `scripts/gpu-portability-producer.sh`;
 - the full Linux seven-client gate, with lifecycle and decoder checks;
 - the browser packages.
 
@@ -834,10 +907,12 @@ These three checks run on your host, not in an Ubuntu 24.04 image. They build Gh
 The command keeps the exact tested native and browser packages. It does not publish, upload or dispatch a workflow.
 It does not check ARM Linux, Alpine, macOS or physical GPU hardware.
 
-One Gihon graph contains all of these checks and builds.
+One Gihon graph schedules all of these checks and builds.
 Each host check depends only on its declared source files, tools, settings and baseline. A new commit repeats only the checks whose inputs changed.
 The registry archives and the native and browser packages record the commit, so each new commit creates them again.
-The native and browser builds reuse their own unchanged compilation results.
+The native build runs the hosted seven-SDK graph. The browser build runs the browser products of the shared CI graph. Both reuse unchanged compilation results.
+They run as separate stages because Gihon gives one environment to all products of a run.
+The native build needs its container, and the browser build needs other tools than the host checks.
 
 Rerun the same command after a failure or an interruption.
 The first failed product stops the unfinished ones, including the native container. An interruption does the same.
@@ -1016,7 +1091,7 @@ Its matching image is `terminal-engine-local-native:<dockerfile-sha256>`. These 
 Set `TE_LOCAL_NATIVE_CACHE_ROOT` to change the cache parent. The provision command prints the exact cache path and image tag.
 To recover disk space, remove only the selected cache version and matching image after preserving release records.
 When no browser build runs, its separate caches can also be removed:
-`target/local-browser-tools`, `target/local-browser-tool-build`, `target/local-browser-rust1.96.0-glibc2.28` and `target/local-browser-zig-cache`.
+`target/local-browser-tools`, `target/local-browser-tool-build`, `target/gihon-ci/browser-build` and `target/local-browser-zig-cache`.
 The pinned wasm-bindgen installation is `target/wasm-bindgen-0.2.130`. Keep it for reuse, or remove it to force reinstallation.
 There is no automatic cleanup of local candidate output.
 
@@ -1057,6 +1132,13 @@ Vulkan and Metal compilation, and the browser package build. It does not publish
 Use `mode=full` for the same validation without building distribution archives for the browser.
 A `full` run checks the WASM modules and the browser host directly instead.
 Use **Portable GPU backends** separately for Windows DX12 or the trusted default-branch physical Metal check.
+The source, Vulkan, Metal, DX12 and physical Metal jobs use the shared Gihon plan.
+Each job returns a pinned completion receipt. Standalone dispatches join these receipts before they finish.
+The public `scripts/check-gpu-portability.sh` commands use the same graph for local preparation, cross-checks, compilation and hardware checks.
+Local preparation and hardware requests always run again. Offline checks retain the existing source and Zig package overrides.
+Metal and DX12 build VT for their native host; neither consumes the Linux VT archive.
+The physical Metal job still requires a manual run on the trusted default branch and rejects software adapters.
+Windows execution requires a pinned Gihon release with native Windows support. Unsupported releases fail before the DX12 producer runs.
 Compilation alone does not verify hardware.
 
 #### Recover a failed release run

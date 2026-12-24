@@ -5,7 +5,7 @@ Use `check` for metadata or an existing npm archive, `notices` after a WASM buil
 and `artifacts` to build both archives. Requires the pinned native inputs, Zig,
 wasm32-unknown-unknown, wasm-bindgen 0.2.130, npm, GNU tar, gzip and readelf.
 TERMINAL_ENGINE_GLIBC=2.28 selects cargo-zigbuild for the native binaries.
-All artifact builds use Gihon. npm development builds and prepack hooks remain independent.
+Artifact builds, npm builds and prepack hooks use the shared Gihon plan.
 """
 
 import argparse
@@ -26,7 +26,7 @@ def add_gihon_arguments(command):
     """Declare the trusted program and the graph's build, reuse and recovery modes."""
     add_arguments(command)
     group = command.add_argument_group("Gihon build, reuse and recovery")
-    group.add_argument("--gihon-store", type=Path, metavar="DIR", help="local store (default: target/gihon-browser/store)")
+    group.add_argument("--gihon-store", type=Path, metavar="DIR", help="local store (default: target/gihon-ci/store)")
     group.add_argument("--gihon-checkpoint-log", type=Path, metavar="FILE",
                        help="new file for the pins of finished, unvalidated outputs")
     group.add_argument("--gihon-inventory", type=Path, metavar="FILE",
@@ -62,12 +62,15 @@ def main():
     check.add_argument("--version", help="require this release version across browser manifests")
     check.add_argument("--archive", type=Path)
     commands.add_parser("notices", help="prepare SDK notices and checksums after building WASM")
+    for name, description in (("build", "build and place browser WASM modules for development"),
+                              ("prepack", "prepare verified npm payload without running lifecycle scripts")):
+        add_gihon_arguments(commands.add_parser(name, help=description))
     package = commands.add_parser("artifacts", help="build host + Iroh archive and npm SDK tarball; never upload")
     package.add_argument("--release-version", help="require prepared release versions; omit for development previews")
     package.add_argument("--output", type=Path, default=ROOT / "target/packages")
     add_gihon_arguments(package)
     args = parser.parse_args()
-    if args.command == "artifacts":
+    if args.command in ("artifacts", "build", "prepack"):
         check_gihon_arguments(parser, args)
     try:
         if args.command == "check":
@@ -81,6 +84,9 @@ def main():
                     raise ValueError("Build browser WASM before collecting SDK notices")
                 notices(destination, [(BROWSER / "Cargo.toml", "wasm32-unknown-unknown", features)])
                 checksums(destination)
+        elif args.command in ("build", "prepack"):
+            import browser_gihon
+            print(json.dumps(browser_gihon.npm(args.command, args), indent=2))
         else:
             import browser_gihon
             print(json.dumps(browser_gihon.package(args.output.resolve(), args.release_version, args), indent=2))

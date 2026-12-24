@@ -46,9 +46,9 @@ def key():
     # release keeps its prebuild. Every other manifest setting stays an input.
     settings = tomllib.loads(regular(cargo).read_text(encoding="utf-8"))
     settings["package"].pop("version", None)
-    inputs = {str(PACKAGE / "Cargo.toml"): hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()}
+    inputs = {(PACKAGE / "Cargo.toml").as_posix(): hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()}
     for path in [SYS / "build.rs", *files(SYS / "native")]:
-        inputs[str(PACKAGE / path.relative_to(SYS))] = digest(path)
+        inputs[(PACKAGE / path.relative_to(SYS)).as_posix()] = digest(path)
     return "te-vt-ubuntu24.04-x64-v2-" + hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 

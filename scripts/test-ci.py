@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import ci
 import ci_evidence
@@ -81,6 +81,11 @@ class Routing(unittest.TestCase):
             ("scripts/ci-vt.py", ci.ROUTINE),
             ("scripts/ci_evidence.py", ci.ROUTINE),
             ("scripts/ci_graph.py", ci.ROUTINE),
+            ("scripts/ci_preflight.py", {"browser", "privacy", "release"}),
+            # No PR allocates the hosts of these checks.
+            ("scripts/native_platforms.py", {"release"}),
+            ("scripts/gpu_products.py", {"release"}),
+            (".github/workflows/gihon-plan.yml", ci.ROUTINE),
             (".github/actions/gihon/action.yml", ci.ROUTINE),
             ("scripts/products.py", ci.ROUTINE),
         ):
@@ -99,16 +104,18 @@ class Routing(unittest.TestCase):
         self.assertEqual(ci.outdated(paths), {"release"})
 
     def test_identical_merge_can_renew_vt_without_repeating_checks(self):
-        for path, expected in (("crates/native/libghostty-vt-sys/native/inputs.rs", {"vt"}),
-                               ("scripts/ci-vt.py", {"vt"}), ("src/lib.rs", {"vt"}),
-                               ("crates/wasm/package.json", set()), ("README.md", set())):
+        # The PR can have reused its own receipts of build-free checks, so main repeats those.
+        quick = {"browser", "privacy", "release"}
+        for path, expected in (("crates/native/libghostty-vt-sys/native/inputs.rs", {"vt"} | quick),
+                               ("scripts/ci-vt.py", {"vt"} | quick), ("src/lib.rs", {"vt"}),
+                               ("crates/wasm/package.json", {"browser"}), ("README.md", set())):
             with self.subTest(path=path):
                 self.assertEqual(self.merge(path, ci.REUSABLE), expected)
 
     def test_merge_repeats_checks_that_no_executed_pr_job_proves(self):
         for path, proven, expected in (("src/lib.rs", ci.REUSABLE - {"gpu"}, {"gpu"}),
                                        ("src/lib.rs", ci.REUSABLE - {"source"}, {"source", "vt"}),
-                                       ("crates/wasm/src/input.rs", ci.REUSABLE - {"wasm"}, {"wasm"}),
+                                       ("crates/wasm/src/input.rs", ci.REUSABLE - {"wasm"}, {"browser", "wasm"}),
                                        ("crates/c/ffi.rs", set(), {"source", "clients"})):
             with self.subTest(path=path, proven=proven):
                 self.assertEqual(self.merge(path, proven), expected)
@@ -132,7 +139,8 @@ class Routing(unittest.TestCase):
         full = ci.ROUTINE | {"platforms"}
         # A release builds and checks the browser archives instead of the browser checks.
         for payload, expected in (({}, full), ({"inputs": {"mode": "full"}}, full), ({"inputs": {"mode": "linux"}}, ci.ROUTINE),
-                                  ({"inputs": {"mode": "release"}}, full - {"browser", "host", "wasm"})):
+                                  ({"inputs": {"mode": "release"}},
+                                   full - {"browser", "host", "wasm"} | {"archives"})):
             with self.subTest(payload=payload), patch.object(ci, "api") as api:
                 checks, _ = ci.plan("workflow_dispatch", payload, "org/repo")
                 self.assertEqual(checks, expected)
@@ -150,6 +158,45 @@ class Routing(unittest.TestCase):
                             ci.plan("workflow_dispatch", event, "org/repo")
                     else:
                         self.assertEqual(ci.plan("workflow_dispatch", event, "org/repo")[0], expected)
+
+
+class Required(unittest.TestCase):
+    """Every check of an event becomes a product, so the fan-in can require it."""
+
+    def test_checks_select_their_products(self):
+        planning = "preflight_planning"
+        for checks, expected in (
+                (set(), {planning}),
+                ({"source"}, {planning, "source"}),
+                ({"vt"}, {planning, "vt", "vt_example"}),
+                ({"core", "privacy"}, {planning, "core", "vt_example", "preflight_privacy"}),
+                ({"clients"}, {planning, "clients", "vt_example", "preflight_c_abi"}),
+                ({"platforms"}, {planning, "native_linux_arm64", "native_macos_arm64", "native_musl_x64", "gpu_metal"}),
+                ({"archives"}, {planning, "browser_archives"})):
+            with self.subTest(checks=checks):
+                self.assertEqual(ci.required(checks), expected)
+
+    def test_intel_needs_an_explicit_request(self):
+        self.assertEqual(ci.required({"platforms"}, intel=True) - ci.required({"platforms"}), {"native_macos_x64"})
+        self.assertEqual(ci.required({"core"}, intel=True), ci.required({"core"}))
+
+    def test_every_product_that_must_run_starts_a_job(self):
+        def started(*products):
+            return {name for name, value in ci.jobs(set(products)).items() if value}
+        self.assertEqual(started("preflight_planning"), {"preflight"})
+        everything = ci.required(ci.ROUTINE | {"platforms", "archives"}, intel=True) | {"vt"}
+        self.assertEqual(started(*everything), set(ci.jobs(set())))
+        for product in everything - {name for name in everything if name.startswith("preflight_")}:
+            with self.subTest(product=product):
+                self.assertEqual(len(started(product) - {"any"}), 1)
+                self.assertIn("any", started(product))
+
+    def test_results_of_matrix_jobs_and_called_workflows_count(self):
+        a, b, c = ({"artifact": name} for name in "abc")
+        needs = {"plan": {"outputs": {"request": "{}", "result": json.dumps(a)}}, "skipped": {"outputs": {}},
+                 "matrix": {"outputs": {"result_linux": json.dumps(b), "result_macos": ""}},
+                 "called": {"outputs": {"results": json.dumps([None, c]), "package_id": "7"}}}
+        self.assertEqual(ci.job_results(needs), [a, b, c])
 
 
 class MergeProof(unittest.TestCase):
@@ -379,7 +426,7 @@ class FakeGihon:
             raise ValueError("wrong bundle")
         return {"digest": pin, "manifest": {"artifacts": {name: {"id": key} for name, key in self.stores[pin].items()}}}
 
-    def export(self, pin, products, _output):
+    def export(self, pin, products, _output, _checkpoint=False):
         self.exported = pin, list(products)
         return {"digest": "subset"}
 
@@ -390,8 +437,6 @@ class Reuse(unittest.TestCase):
     def request(self, records, wanted=("core", "gpu"), scope="pr", fresh=False, rebuild=()):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
-            program = work / "program"
-            program.touch()
             stores = {}
             for name, artifacts in records.items():
                 stores[f"pin{name}"] = artifacts
@@ -399,9 +444,9 @@ class Reuse(unittest.TestCase):
                 (work / name / "products.json").write_text(json.dumps(sorted(artifacts)))
             gihon = FakeGihon(work, "now", stores)
             selection = {"wanted": list(wanted), "fresh": fresh, "scope": scope, "rebuild": list(rebuild),
-                         "clients": ci_graph.ROUTINE_CLIENTS, "image": "image"}
-            with patch.multiple(ci_graph, PLAN=work / "plan", RECORDS=work, declarations=lambda *_: {},
-                                tracked_files=lambda: [], trusted_program=lambda: (program, "digest")), \
+                         "context": {}, "image": "image"}
+            declared = {"vt": {}, "source": {}, **{name: {"dependencies": ["vt"]} for name in ("core", "gpu")}}
+            with patch.multiple(ci_graph, PLAN=work / "plan", RECORDS=work, declarations=lambda *_: declared), \
                     patch.object(ci_graph, "session") as session:
                 session.return_value.__enter__.return_value = gihon
                 return ci_graph.schedule(selection, {name: f"gihon-ci-{name}-pin{name}" for name in records})
@@ -429,6 +474,10 @@ class Reuse(unittest.TestCase):
         self.assertTrue(self.request({"main": main, "pr": own})["vt_pr_only"])
         self.assertFalse(self.request({"main": main, "pr": {"vt": "now main", "core": "now"}})["vt_pr_only"])
 
+    def test_undeclared_product_stops_the_plan(self):
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            self.request({}, wanted=["unknown"])
+
     def test_damaged_record_costs_only_reuse(self):
         with patch.object(FakeGihon, "receive", side_effect=ValueError("damaged")):
             self.assertEqual(self.request({"main": {"core": "now"}})["run"], ["core", "gpu", "vt"])
@@ -437,18 +486,49 @@ class Reuse(unittest.TestCase):
     def test_record_keeps_only_receipts_with_tools_that_a_plan_job_knows(self):
         def kept(**images):
             results = [{"products": [name], "image": image} for name, image in images.items()]
-            return ci_graph.recordable({"image": "now"}, results, ["clients", "core", "source", "vt", "wasm"])
+            declared = {name: {"dependencies": ["vt"]} for name in ("clients", "core")} | {
+                name: {} for name in ("source", "vt", "wasm", "native_linux_arm64")}
+            return ci_graph.recordable({"image": "now"}, results, declared, declared)
         self.assertEqual(kept(core="now", source="now", vt="now", clients="now", wasm="now"), ["core", "source", "vt"])
         self.assertEqual(kept(core="other"), ["source", "vt"])
         # A receipt depends on its exact VT build, so it cannot stay without it.
         self.assertEqual(kept(vt="other"), ["source"])
+
+    def test_only_a_partial_rerun_of_the_same_plan_gets_unfinished_work(self):
+        request = {"artifact": "ci-plan-1"}
+        with tempfile.TemporaryDirectory() as temporary, patch.object(ci_graph, "PROGRESS", Path(temporary)), \
+                patch.dict(ci_graph.os.environ, GITHUB_RUN_ID="7"):
+            Path(temporary, "products.json").write_text('["core"]')
+            gihon = Mock()
+            gihon.receive.return_value = {"digest": "pin"}
+            key = ci_graph.progress_key(request, "contracts", "pin")
+            self.assertEqual(ci_graph.read_progress(gihon, key, request, "contracts"), ["pin"])
+            for other, slot in (({"artifact": "ci-plan-2"}, "contracts"), (request, "gpu"), (None, "contracts")):
+                with self.subTest(request=other, slot=slot):
+                    self.assertEqual(ci_graph.read_progress(gihon, key, other, slot), [])
+            gihon.receive.side_effect = ValueError("damaged")
+            self.assertEqual(ci_graph.read_progress(gihon, key, request, "contracts"), [])
+
+
+class LocalRun(unittest.TestCase):
+    def test_edit_during_a_run_refuses_the_result(self):
+        def check(**current):
+            gihon = Mock()
+            gihon.run.return_value = {"products": {name: {"key": key} for name, key in current.items()}}
+            build = {"manifest": {"artifacts": {"wasm": {"key": "1"}, "sdk": {"key": "2"}}}}
+            with patch.multiple(ci_graph, declarations=lambda *_: {}, local_files=list, git=lambda *_: "commit"):
+                ci_graph.require_current(gihon, products.Context(), ["sdk"], build)
+        check(wasm="1", sdk="2")
+        for current, changed in ((dict(wasm="3", sdk="4"), "sdk, wasm"), (dict(sdk="2"), "wasm")):
+            with self.subTest(current=current), self.assertRaisesRegex(ValueError, f"run: {changed}"):
+                check(**current)
 
 
 class Declarations(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.files = ci_graph.tracked_files()
-        cls.products = ci_graph.declarations(ci_graph.ROUTINE_CLIENTS, cls.files)
+        cls.products = ci_graph.declarations(files=cls.files)
 
     def test_every_check_depends_on_its_script_and_the_ci_definition(self):
         for name in ci.REUSABLE:
@@ -466,12 +546,30 @@ class Declarations(unittest.TestCase):
         # The VT key leaves out the crate version, so its manifest must not be a file input.
         self.assertNotIn("crates/native/libghostty-vt-sys/Cargo.toml", inputs("vt"))
 
+    def test_one_plan_declares_every_selectable_product(self):
+        selectable = ci.required(ci.ROUTINE | {"platforms", "archives"}, intel=True) | ci.native_platforms.CHECKS.keys()
+        self.assertLessEqual(selectable | {"vt", "gpu_dx12", "gpu_hardware_metal"}, self.products.keys())
+        for name, product in self.products.items():
+            with self.subTest(name=name):
+                # Gihon passes a dependency as GIHON_DEP_NAME, and Actions outputs use the same names.
+                self.assertRegex(name, r"\A[a-z0-9_]+\Z")
+                self.assertLessEqual(set(product.get("dependencies", ())), self.products.keys())
+                self.assertTrue(product["requires"])
+
+    def test_every_host_computes_the_same_declarations(self):
+        # A job on macOS, ARM or Windows validates the plan of the Linux job.
+        for system, machine in (("Darwin", "arm64"), ("Windows", "AMD64"), ("Linux", "aarch64")):
+            with self.subTest(system=system), patch("platform.system", return_value=system), \
+                    patch("platform.machine", return_value=machine):
+                self.assertEqual(ci_graph.declarations(files=self.files), self.products)
+        self.assertNotIn(str(ci_graph.ROOT), json.dumps(self.products))
+
     def test_release_baselines_change_the_sdk_receipt(self):
         def verification(mode, **inputs):
-            return ci.client_verification("workflow_dispatch", {"inputs": {"mode": mode, **inputs}})
+            return ci.graph_context("workflow_dispatch", {"inputs": {"mode": mode, **inputs}})
         records = [verification("linux"), verification("full"), verification("release", native_baseline_first_sha256="a"),
                    verification("release", native_baseline_first_sha256="b"), verification("release", native_bootstrap=True)]
-        self.assertEqual(len({json.dumps(record) for record in records}), len(records))
+        self.assertEqual(len(set(records)), len(records))
 
 
 class PreparedProgram(unittest.TestCase):

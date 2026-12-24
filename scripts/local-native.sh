@@ -61,21 +61,13 @@ export TE_SDK_SWIFT_RUNTIME_PATH
 bash scripts/check-native-sdks.sh 2>&1 | tee "$output/private/gate.log"
 
 gate=$TE_SDK_OUTPUT
-mv "$gate"/baseline.tar.gz{,.sha256} "$gate"/decoder{,-sanitized}-report.json "$output/private/"
-mv "$gate/result.json" "$output/private/gate.json"
 work=$(mktemp -d /tmp/terminal-engine-native.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
-version=$("$PYTHON" -c 'import tomllib; print(tomllib.load(open("crates/c/Cargo.toml", "rb"))["package"]["version"])')
-name=$("$PYTHON" -B -c 'import sys; sys.path.insert(0, "scripts"); from native_package import sdk_archive_name; print(sdk_archive_name(sys.argv[1]))' "$version")
-archive=$gate/packages/$name
-mkdir "$work/sdk"
-tar -xzf "$archive" --strip-components=1 -C "$work/sdk"
-
-# Export from the saved clients' exact packages. Nothing rebuilds during export or sealing.
-"$PYTHON" -I scripts/native-sdk-baseline.py export-sdk "$archive" "$work/sdk" "$work/native" "$(git rev-parse HEAD)" --baseline "$output/private/baseline.tar.gz"
-cp "$gate/runtime.json" "$work/native/runtime.json"
+# Seal the exact packages that the saved clients tested. Nothing rebuilds.
+"$PYTHON" -B scripts/release.py seal-native "$gate" --output "$work/native"
+mv "$gate"/baseline.tar.gz{,.sha256} "$gate"/decoder{,-sanitized}-report.json "$output/private/"
+mv "$gate/result.json" "$output/private/gate.json"
 rm -r -- "$gate"
-"$PYTHON" -B scripts/release.py seal-native "$work/native"
 # The public mount remains empty until every required native stage has passed.
 for file in "$work/native"/*; do
     cp "$file" "$output/native/"

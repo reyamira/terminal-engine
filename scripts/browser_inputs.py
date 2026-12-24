@@ -5,19 +5,23 @@ External settings contain digests, not private paths or configuration contents.
 """
 
 import json
+import os
+import sys
 from pathlib import Path
+import shutil
 import subprocess
 
-from cargo_inputs import configuration_digest, digest, manifests, settings_files, tracked, tree_digest
+from cargo_inputs import configuration_digest, digest, manifests, settings_files, tree_digest
 
-PRODUCTS = ("wasm_base", "wasm_webgpu", "sdk", "host_binaries", "host")
+PRODUCTS = ("metadata", "wasm_base", "wasm_webgpu", "sdk", "host_binaries", "host", "archives")
 COMPILE = ("wasm_base", "wasm_webgpu", "host_binaries")
 WASM_TARGET = "wasm32-unknown-unknown"
 HOST_TARGET = "x86_64-unknown-linux-gnu"
 _PYTHON = ("python3", "-I", "-c",
            "import sys, zlib; print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION)")
 _PRODUCER = ("scripts/browser_stages.py", "scripts/browser_package.py", "scripts/package_files.py",
-             "scripts/artifact_privacy.py", "scripts/artifact_sensitive.py")
+             "scripts/artifact_privacy.py", "scripts/artifact_sensitive.py",
+             "scripts/browser_inputs.py", "scripts/cargo_inputs.py")
 _NOTICES = ("LICENSE-MIT", "LICENSE-APACHE", "crates/native/libghostty-vt-sys/licenses",
             "resources/ghostty/licenses", "resources/ghostty/NOTICE.txt",
             "resources/ghostty/NOTICE-dependencies.txt", "crates/wasm/licenses/HARFRUST-MIT")
@@ -41,7 +45,7 @@ def _product(product):
         raise ValueError(f"Unknown browser product: {product}")
 
 
-def _package_files(root):
+def _package_files(root, files):
     package = json.loads((root / "crates/wasm/package.json").read_text())
     paths = ["crates/wasm/package.json"]
     for name in package["files"]:
@@ -53,24 +57,24 @@ def _package_files(root):
         if any(character in name for character in "*?["):
             raise ValueError(f"Non-generated browser package inputs must name exact files: {name}")
         paths.append("crates/wasm/" + name)
-    # npm includes these regardless of files[]. They are optional here.
-    tracked = set(subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--", "crates/wasm"], cwd=root).decode().split("\0"))
-    for entry in (root / "crates/wasm").iterdir():
-        if entry.is_file() and entry.name.lower().startswith(("readme", "license", "copying")):
-            name = "crates/wasm/" + entry.name
-            if name not in tracked:
-                raise ValueError("An untracked browser package auto-include file could expose private data")
+    # Stage only named source inputs, including npm's automatic top-level includes.
+    for name in files:
+        path = Path(name)
+        if (path.parent.as_posix() == "crates/wasm"
+                and path.name.lower().split(".", 1)[0] in ("readme", "license", "licence", "copying")):
             paths.append(name)
     return paths
 
 
-def source_files(root, product):
+def source_files(root, product, files):
     """Return exact repository-relative producer inputs, sorted for staging."""
     _product(product)
     root = Path(root).resolve()
     paths = list(_PRODUCER)
-    if product in _WASM_VARIANTS:
+    if product in ("metadata", "archives"):
+        paths += ["crates/wasm/package.json", "crates/wasm/Cargo.toml", "crates/wasm/Cargo.lock",
+                  "crates/wasm/host/Cargo.toml", "crates/wasm/host/Cargo.lock", "scripts/release_versions.py"]
+    elif product in _WASM_VARIANTS:
         paths += ["crates/wasm/Cargo.toml", "crates/wasm/Cargo.lock", "crates/wasm/build.sh",
                   *("crates/wasm/src/" + name for name in (*_WASM_COMMON, *_WASM_VARIANTS[product])),
                   *_NATIVE_SYS, "scripts/native-build-env.sh"]
@@ -91,23 +95,25 @@ def source_files(root, product):
     else:
         paths += [*_NOTICES, "crates/wasm/Cargo.lock", "scripts/release_versions.py"]
         if product == "sdk":
-            paths += _package_files(root)
+            paths += _package_files(root, files)
         else:
             paths += ["crates/wasm/package.json", "crates/wasm/host/Cargo.toml", "crates/wasm/host/Cargo.lock",
                       "crates/remote/Cargo.toml"]
     entries = ("crates/wasm/host/Cargo.toml",) if product == "host_binaries" else ("crates/wasm/Cargo.toml",)
-    if product == "host":
+    if product in ("host", "metadata", "archives"):
         entries += ("crates/wasm/host/Cargo.toml",)
     paths.extend(manifests(root, *entries))
     # Checkout configuration is a source input. External configuration is separately digested.
     paths.extend(settings_files(root, (name for name in paths if name.endswith("Cargo.toml"))))
-    return tuple(sorted(tracked(root, paths)))
+    names = set(paths)
+    prefixes = tuple(name.rstrip("/") + "/" for name in paths)
+    return tuple(sorted(name for name in files if name in names or name.startswith(prefixes)))
 
 
 def tools(product, baseline="2.28"):
     """Commands whose executable bytes and output Gihon binds into the key."""
     _product(product)
-    commands = {"python": _PYTHON}
+    commands = {"python": _PYTHON, "bash": ("bash", "--version")}
     if product in COMPILE:
         commands.update({"bash": ("bash", "--version"), "cargo": ("cargo", "--version"),
                          "rustc": ("rustc", "-vV"), "zig": ("zig", "version"), "tar": ("tar", "--version")})
@@ -123,7 +129,9 @@ def tools(product, baseline="2.28"):
             commands["cargo_zigbuild"] = ("cargo-zigbuild", "--version")
         else:
             commands.update({"cc": ("cc", "-v"), "ld": ("ld", "--version"), "libc": ("ldd", "--version")})
-    if product == "host":
+    if product != "metadata":
+        commands["external_inputs"] = ("python3", "-B", "scripts/browser_inputs.py", "--probe", product)
+    if product in ("host", "archives"):
         commands.update({"rustc": ("rustc", "-vV"), "gzip": ("gzip", "--version"),
                          "readelf": ("readelf", "--version"), "tar": ("tar", "--version")})
     return commands
@@ -132,8 +140,10 @@ def tools(product, baseline="2.28"):
 def environment(product):
     _product(product)
     variables = ["SOURCE_DATE_EPOCH"]
-    if product in ("host_binaries", "host"):
+    if product in ("host_binaries", "host", "archives"):
         variables.append("TERMINAL_ENGINE_GLIBC")
+    if product == "archives":
+        variables.extend(("GITHUB_ACTIONS", "GITHUB_SHA"))
     return tuple(variables)
 
 
@@ -181,10 +191,21 @@ def settings(product, environment, root, trees, cache=None):
     # Share this cache only within one complete fingerprint round. The graph
     # must start with a fresh dictionary for its post-build comparison.
     cache = {} if cache is None else cache
+    for tool in (("cargo", "rustc") if product in COMPILE else ("cargo",)):
+        program = Path(shutil.which(tool) or tool)
+        if program.name in ("cargo", "rustc") and program.resolve().name == "rustup":
+            program = Path(subprocess.check_output(["rustup", "which", tool], cwd=root,
+                                                   env=environment, text=True).strip())
+        values = cache.setdefault("resolved_tools", {})
+        if tool not in values:
+            values[tool] = digest(((tool, program),))
     values = {"locale": "C"}
+    values["resolved_tools"] = json.dumps(cache["resolved_tools"], sort_keys=True)
     if product in COMPILE:
         values.update({"cargo_locked": "true", "cargo_offline": "true", "profile": "release",
                        "incremental": "0", "native_cpu": "baseline", "native_optimize": "ReleaseFast"})
+        zig = Path(shutil.which(environment.get("ZIG") or "zig", path=environment["PATH"]) or "zig")
+        values["native_zig"] = digest((("zig", zig),))
         dependencies = environment.get("GHOSTTY_ZIG_SYSTEM_DIR")
         if dependencies:
             key = ("ghostty_dependencies", dependencies)
@@ -205,4 +226,63 @@ def settings(product, environment, root, trees, cache=None):
     values["cargo_configuration"] = cache["cargo_configuration"]
     if product in ("sdk", "host"):
         values["cargo_notices"] = _notice_inputs(product, environment, root)
+    if product in ("host", "archives"):
+        values["source_dirty"] = source_dirty(root)
     return values
+
+
+def producer_environment(environment):
+    """Use the same explicit compiler environment in probes and isolated producers."""
+    inherited = ("PATH", "HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+                 "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR", "SOURCE_DATE_EPOCH", "ZIG",
+                 "ZIG_GLOBAL_CACHE_DIR", "GHOSTTY_SOURCE_ARCHIVE", "GHOSTTY_ZIG_SYSTEM_DIR",
+                 "TERMINAL_ENGINE_GLIBC", "TE_GIHON_TREES", "GITHUB_ACTIONS", "GITHUB_SHA")
+    from package_files import ROOT
+    checkout = Path(environment.get("TE_NATIVE_CHECKOUT", ROOT))
+    selected = {name: environment[name] for name in inherited if environment.get(name)}
+    selected["PATH"] = os.pathsep.join(str(checkout / entry) for entry in environment["PATH"].split(os.pathsep))
+    if "/" in selected.get("ZIG", ""):
+        selected["ZIG"] = str((checkout / selected["ZIG"]).resolve())
+    sources = checkout / "target/sources"
+    for name, default in (("ZIG_GLOBAL_CACHE_DIR", checkout / "target/zig-global-cache"),
+                          ("GHOSTTY_SOURCE_ARCHIVE", sources / "ghostty.tar.gz"),
+                          ("GHOSTTY_ZIG_SYSTEM_DIR", sources / "deps")):
+        if name not in selected and (name == "ZIG_GLOBAL_CACHE_DIR" or default.exists()):
+            selected[name] = str(default)
+    for name in ("CARGO_TARGET_DIR", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR", "ZIG_GLOBAL_CACHE_DIR",
+                 "GHOSTTY_SOURCE_ARCHIVE", "GHOSTTY_ZIG_SYSTEM_DIR"):
+        if name in selected:
+            selected[name] = str((checkout / selected[name]).resolve())
+    return {**selected, "CARGO_NET_OFFLINE": "true", "CARGO_INCREMENTAL": "0", "LC_ALL": "C",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "WASM_BINDGEN": shutil.which("wasm-bindgen", path=selected["PATH"]) or "wasm-bindgen"}
+
+
+def source_dirty(root=None):
+    from package_files import ROOT
+    checkout = Path(os.environ.get("TE_NATIVE_CHECKOUT", root or ROOT))
+    return bool(subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"],
+                                        cwd=checkout, text=True).strip())
+
+
+def probe(product):
+    """Read external inputs only on the host that executes this product."""
+    from package_files import ROOT
+    environment = producer_environment(os.environ)
+    if product != "archives":
+        for manifest in (("crates/wasm/host/Cargo.toml",) if product in ("host_binaries", "host")
+                         else ("crates/wasm/Cargo.toml",)):
+            subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", str(ROOT / manifest)],
+                           cwd=ROOT, env={**environment, "CARGO_NET_OFFLINE": "false"},
+                           check=True, stdout=sys.stderr)
+    trees = Path(os.environ.get("TE_GIHON_TREES", ROOT / "target/gihon-ci/store/trees"))
+    print(json.dumps(settings(product, environment, ROOT, trees), sort_keys=True))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--dirty"]:
+        print(json.dumps(source_dirty()))
+        raise SystemExit(0)
+    if len(sys.argv) != 3 or sys.argv[1] != "--probe":
+        raise SystemExit("Usage: browser_inputs.py --probe PRODUCT")
+    probe(sys.argv[2])

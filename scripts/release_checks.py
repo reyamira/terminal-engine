@@ -4,6 +4,10 @@ release.py and local_release.py build these products. Gihon decides which ones s
 Each product declares only the files, tools, settings and baseline that can change its result.
 An isolated check runs in a private tree of its declared files, so a missing declaration fails instead of passing.
 Only `registry` depends on the commit. Every other result stays valid for a new commit with the same inputs.
+
+The hosted graph in ci_graph.py takes the inputs and commands of the shared checks from linux_check. Its products stay
+separate: they use a prebuilt VT, and the runner image identifies most of their tools. Here, checks build the pinned
+native source and probe each tool. The store can also hold private baselines, so no job exports it.
 """
 
 import os
@@ -93,29 +97,49 @@ def published_names(manifests):
     return [data["package"]["name"] for data in manifests.values() if data["package"].get("publish") not in (False, [])]
 
 
-def workspace_files(*paths):
+def input_files(paths, files):
+    """Expand PATHS. Without FILES, ask Git and refuse untracked files, because release evidence needs an exact source.
+
+    The CI graph supplies its tracked FILES. It declares all products for each local command, so an unrelated new
+    file must not stop it.
+    """
+    if files is None:
+        return tuple(sorted(tracked(ROOT, paths)))
+    found = set()
+    for path in paths:
+        selected = {name for name in files if name == path or name.startswith(path + "/")}
+        if not selected:
+            raise ValueError(f"No tracked producer inputs in {path}")
+        found |= selected
+    return tuple(sorted(found))
+
+
+def workspace_files(*paths, files=None):
     """Return the tracked files below PATHS with every manifest and Cargo setting of the workspace."""
     manifests = [path.relative_to(ROOT).as_posix() for path in workspace()]
-    return tuple(sorted(tracked(ROOT, {*paths, *manifests, *settings_files(ROOT, manifests)})))
+    return input_files({*paths, *manifests, *settings_files(ROOT, manifests)}, files)
 
 
-def source_files():
+def source_files(files=None):
     """Return every tracked file that a source archive can contain."""
-    listed = subprocess.check_output(["git", "ls-files", "-z", "--cached"], cwd=ROOT).decode().split("\0")
-    return tuple(sorted(tracked(ROOT, {name.partition("/")[0] for name in listed if name} - set(EXCLUDED))))
+    listed = files
+    if listed is None:
+        listed = subprocess.check_output(["git", "ls-files", "-z", "--cached"], cwd=ROOT).decode().split("\0")
+    return input_files({name.partition("/")[0] for name in listed if name} - set(EXCLUDED), files)
 
 
-def linux_check(name):
+def linux_check(name, files=None):
     """Return the tracked inputs and the command of a check that hosted CI also runs. Look up no tool or setting."""
     if name == "contracts":
         return (workspace_files(*LIBRARIES, "crates/remote", "crates/bindings/src", "tests/fixtures",
-                                "scripts/check-behavior.sh", NATIVE_SCRIPT),
+                                "scripts/check-behavior.sh", NATIVE_SCRIPT, files=files),
                 ("bash", "scripts/check-behavior.sh", "all"))
     if name == "vulkan":
-        return (workspace_files(*ENGINE, "examples/gpu_portability", "scripts/check-gpu-portability.sh"),
-                ("bash", "scripts/check-gpu-portability.sh", "build"))
+        # The public check-gpu-portability.sh starts a graph. This product runs its producer directly.
+        return (workspace_files(*ENGINE, "examples/gpu_portability", "scripts/gpu-portability-producer.sh", files=files),
+                ("bash", "scripts/gpu-portability-producer.sh", "build"))
     if name == "source":
-        return source_files(), ("bash", "scripts/check-source-consumer.sh")
+        return source_files(files), ("bash", "scripts/check-source-consumer.sh")
     raise ValueError(f"Unknown Linux check: {name}")
 
 
