@@ -26,6 +26,18 @@ def executable(name):
     return file_digest(path)
 
 
+def msvc_directory():
+    """Select the initialized native MSVC tools before Git Bash can shadow them."""
+    root = os.environ.get("VCToolsInstallDir")
+    if not root:
+        return None
+    directory = Path(root) / "bin/Hostx64/x64"
+    for name in ("cl.exe", "link.exe"):
+        if not (directory / name).is_file():
+            raise ValueError(f"The initialized MSVC tool is missing: {directory / name}")
+    return directory
+
+
 def tools(backend):
     """Keep only platform SDK facts here; the shared probe owns build settings and tools."""
     if backend == "metal":
@@ -42,9 +54,12 @@ def tools(backend):
         sdk = Path(os.environ["WindowsSdkDir"])
         version = os.environ["WindowsSDKVersion"].rstrip("\\/")
         kernel = sdk / "Lib" / version / "um/x64/kernel32.lib"
+        compiler_directory = msvc_directory()
+        compiler = str(compiler_directory / "cl.exe") if compiler_directory else "cl.exe"
+        default_linker = str(compiler_directory / "link.exe") if compiler_directory else "link.exe"
         return {"os": platform.version(), "machine": platform.machine(),
-                "cl": executable("cl.exe"),
-                "link": executable(os.environ.get("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "link.exe")),
+                "cl": executable(compiler),
+                "link": executable(os.environ.get("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", default_linker)),
                 "vc_tools": os.environ["VCToolsVersion"], "windows_sdk": version,
                 "kernel32": file_digest(kernel)}
     raise ValueError(f"Unknown GPU backend: {backend}")
@@ -65,6 +80,12 @@ def private_standard_library(target):
 
 
 def main():
+    if sys.argv[1:] == ["msvc-bin"]:
+        directory = msvc_directory()
+        if directory is None:
+            raise ValueError("The native MSVC environment is not initialized")
+        print(directory)
+        return
     mode, backend, *arguments = sys.argv[1:]
     if mode == "private-std" and not arguments:
         print(json.dumps(private_standard_library(backend)))

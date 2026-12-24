@@ -141,7 +141,13 @@ def numeric(version):
 
 def glibc_requirement(path):
     """Return the newest glibc symbol version an ELF file needs, or None for musl."""
-    versions = re.findall(r"Name: GLIBC_([0-9.]+)", output("readelf", "-VW", path.resolve()))
+    versions, provider = [], ""
+    for line in output("readelf", "-VW", path.resolve()).splitlines():
+        if match := re.search(r"\bFile: (\S+)", line):
+            provider = match[1]
+        # On ARM64, libgcc names some of its own symbols GLIBC_2.0, also in Alpine.
+        elif provider != "libgcc_s.so.1":
+            versions += re.findall(r"Name: GLIBC_([0-9.]+)", line)
     return max(versions, key=numeric, default=None)
 
 

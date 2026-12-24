@@ -57,8 +57,8 @@ case "$target" in
 esac
 # Git Bash puts its own link.exe first on startup. Restore initialized MSVC tools.
 if [[ ${OS:-} == Windows_NT && -n ${VCToolsInstallDir:-} ]]; then
-  msvc_bin="$(cygpath -u "$VCToolsInstallDir")/bin/Hostx64/x64"
-  [[ -f $msvc_bin/link.exe ]] || fail "the initialized MSVC linker is missing: $msvc_bin/link.exe"
+  msvc_bin=$(python3 -B scripts/gpu-producer.py msvc-bin)
+  msvc_bin=$(cygpath -u "$msvc_bin")
   export PATH="$msvc_bin:$PATH"
 fi
 

@@ -20,7 +20,9 @@ function elf(path, data, architecture) {
   }
   const dynamic = readelf('-dW', path);
   if (/\((RPATH|RUNPATH)\)/.test(dynamic)) throw new Error(`${path} must not set a library search path`);
-  const versions = readelf('-VW', path);
+  // On ARM64, libgcc names some of its own symbols GLIBC_2.0, also in Alpine.
+  const versions = readelf('-VW', path).split(/(?=\bFile: )/)
+    .filter(provider => !provider.startsWith('File: libgcc_s.so.1')).join('');
   const newest = library => [...versions.matchAll(new RegExp(`Name: ${library}_([0-9.]+)`, 'g'))]
     .map(match => match[1]).sort(compareVersions).at(-1);
   const minimumGlibc = newest('GLIBC');
