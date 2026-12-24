@@ -28,7 +28,7 @@ The packaging command checks the binaries' glibc requirements and collects licen
 
 For a release, prepare the workspace version first. Add `--release-version VERSION` to the artifact command.
 This checks the browser package versions before building. Packaging does not publish to npm or GitHub Releases.
-Before publishing `@reyamira/terminal-engine`, confirm that the npm account has publish access to the `@reyamira` scope.
+For the later npm publication, see [Publish the browser package to npm](#publish-the-browser-package-to-npm).
 
 ### Reuse browser packages with Gihon
 
@@ -1147,7 +1147,9 @@ Signing and staging do not authorize later publication.
 
 The signed output keeps packages under `native/` and `browser/`, with the attestation bundle and verification records at its root.
 These local-origin packages need explicit trust approval. Verify them as described in [release origin and verification](#release-origin-and-verification).
-After publication, attach `attestation.jsonl` and the unchanged packages to the release, and state the local origin in the release notes.
+When publication is approved, create a draft release for the tag `v<version>` on the signed commit.
+Attach `attestation.jsonl` and the unchanged packages before you publish it. State the local origin in the release notes.
+Publishing a stable release also [publishes the browser package to npm](#publish-the-browser-package-to-npm).
 To install the C SDK from the signed fetch output, use the installer opt-in:
 
 ```sh
@@ -1155,6 +1157,49 @@ archive=$(printf '%s\n' target/signed-local-release/native/terminal-engine-c-*-d
 bash scripts/install-native-sdk.sh --allow-local-origin "$commit" "$archive" \
   target/signed-local-release/attestation.jsonl "$PWD/terminal-engine-sdk"
 ```
+
+### Publish the browser package to npm
+
+When you publish a stable GitHub release, `publish-npm.yml` publishes its signed browser tarball to npm.
+After the [first activation](#activate-npm-publication), this needs no npm login or approval.
+Pushes, pull requests and prereleases do not start it. A release that a workflow creates with its `GITHUB_TOKEN` does not start it either.
+The release event only starts a second run of the workflow on `main`. That run does these steps:
+
+1. It requires a published stable release whose tag names a commit on `main`.
+2. It verifies `reyamira-terminal-engine-<version>.tgz` against the local-origin signature in `attestation.jsonl` for that exact commit.
+3. It checks the package name, version, npm settings and repository. It rejects a version older than `latest`.
+4. It publishes the same bytes with npm trusted publishing. It does not build the package or run its code.
+5. It waits up to 15 minutes until npm serves the same bytes, SHA-512 integrity and `latest` version.
+
+The workflow accepts only local-origin releases, because hosted browser archives have no signature.
+It disables npm provenance, because npm would name this workflow as the builder. Verify the [release signature](#release-origin-and-verification) instead.
+
+If the workflow fails, correct the cause. For example, attach a missing asset. Then start it again:
+
+```sh
+gh workflow run publish-npm.yml --ref main -f tag="v$version"
+```
+
+This is safe after an interrupted publication. If npm already has the same bytes, the workflow only confirms them.
+If npm has other bytes for this version, the workflow stops.
+
+#### Activate npm publication
+
+The GitHub environment `npm-production` must exist and allow deployments only from the branch `main`.
+Do not add required reviewers, because they stop the automatic publication.
+
+The first eligible release must contain `.github/workflows/publish-npm.yml` in its tagged commit, because GitHub reads the release event from there.
+Add the npm trusted publisher immediately before you publish that release.
+A new trusted publisher expires if its first publication does not succeed within 2 days.
+Use npm 12.2.3 or later and an npm account with write access to the package. npm asks for two-factor authentication:
+
+```sh
+npm trust github @reyamira/terminal-engine --repo reyamira/terminal-engine \
+  --file publish-npm.yml --env npm-production --allow-publish
+```
+
+Then publish the GitHub release and check the workflow run. Later releases need no npm action.
+If the trusted publisher expires, delete it in the npm package settings and add it again.
 
 ### Local cleanup
 

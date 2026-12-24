@@ -170,9 +170,9 @@ AREAS = (
     # Tools with exactly known users. The release check is scripts/test-release-tools.py in the
     # plan job. No PR build runs the release driver, its trust checks or the local producers.
     _area({"release"},
-          ".github/workflows/sign-local.yml",
+          ".github/workflows/sign-local.yml", ".github/workflows/publish-npm.yml",
           "scripts/release.py", "scripts/hosted_release.py", "scripts/local_release.py", "scripts/ci-local.py",
-          "scripts/local_handoff.py", "scripts/verify_local_release.py",
+          "scripts/local_handoff.py", "scripts/verify_local_release.py", "scripts/npm_release.py",
           "scripts/local_browser.py", "scripts/local-browser.sh",
           "scripts/browser_gihon.py", "scripts/browser_inputs.py",
           "scripts/local_native_inputs.py", "scripts/local_native_source.py", "scripts/local-native.sh",

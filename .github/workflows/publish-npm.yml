@@ -1,0 +1,140 @@
+name: Publish browser SDK to npm
+run-name: npm publication / ${{ github.event.release.tag_name || inputs.tag }}
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of a published stable release, for example v2.0.1
+        required: true
+        type: string
+
+permissions: {}
+
+# Publications run one at a time, because each one sets latest.
+concurrency:
+  group: publish-npm-${{ github.event_name == 'release' && github.run_id || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  request:
+    name: Request publication from main
+    # A release event runs the workflow file of its tag. This job therefore gets no npm access.
+    # Only a run on main can use the npm-production environment.
+    if: >-
+      github.event_name == 'release' && github.repository == 'reyamira/terminal-engine' &&
+      !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start this workflow on main for the published tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh workflow run publish-npm.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
+
+  verify:
+    name: Verify the signed release package
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'reyamira/terminal-engine' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.select.outputs.version }}
+      archive: ${{ steps.select.outputs.archive }}
+      sha256: ${{ steps.select.outputs.sha256 }}
+      integrity: ${{ steps.select.outputs.integrity }}
+      publish: ${{ steps.select.outputs.publish }}
+      artifact_id: ${{ steps.package.outputs.artifact-id }}
+    steps:
+      # Only trusted main code runs here. The release tag is never checked out.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the tag, signature and package without executing it
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/npm_release.py select "$TAG" --main "$GITHUB_SHA" --output "$RUNNER_TEMP/package" |
+            tee -a "$GITHUB_OUTPUT"
+      - name: Pass the unchanged package to publication
+        id: package
+        if: steps.select.outputs.publish == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-package-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package/${{ steps.select.outputs.archive }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the exact verified bytes
+    needs: verify
+    if: needs.verify.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: npm-production
+      url: https://www.npmjs.com/package/@reyamira/terminal-engine/v/${{ needs.verify.outputs.version }}
+    permissions:
+      id-token: write
+    steps:
+      # No checkout, build or package script here. npm gets a short-lived credential from this job's identity.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          merge-multiple: true
+          path: package
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          # Includes npm 11.21.3. Trusted publishing needs npm 11.5.1 or later.
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - name: Publish with the npm trusted publisher
+        env:
+          ARCHIVE: ${{ needs.verify.outputs.archive }}
+          SHA256: ${{ needs.verify.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$SHA256" "package/$ARCHIVE" | sha256sum --check --strict
+          # npm provenance would claim that this workflow built the package. The release signature states its local origin.
+          npm publish "./package/$ARCHIVE" --registry=https://registry.npmjs.org/ --access=public --tag=latest \
+            --ignore-scripts --provenance=false
+
+  confirm:
+    name: Confirm the public package
+    needs: [verify, publish]
+    # If npm already has these exact bytes, publication is skipped but still confirmed.
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      (needs.publish.result == 'success' || needs.verify.outputs.publish == 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require the exact public bytes, integrity and latest tag
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHA256: ${{ needs.verify.outputs.sha256 }}
+          INTEGRITY: ${{ needs.verify.outputs.integrity }}
+        run: |
+          set -euo pipefail
+          python3 scripts/npm_release.py confirm "$VERSION" --sha256 "$SHA256" --integrity "$INTEGRITY" |
+            tee -a "$GITHUB_STEP_SUMMARY"

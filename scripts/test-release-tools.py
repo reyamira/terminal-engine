@@ -25,6 +25,7 @@ import hosted_release as hosted
 import local_handoff as handoff
 import local_release
 from native_distributions import find_package
+import npm_release as npm
 import products
 import registry_packages
 import release
@@ -32,6 +33,17 @@ import release_checks
 import verify_local_release as verifier
 
 COMMIT = "c" * 40
+
+
+def local_statement(name, digest, commit=COMMIT, subject=None):
+    """Return the verified output of `gh attestation verify` for one local-origin file."""
+    return json.dumps([{"verificationResult": {"statement": {
+        "predicateType": verifier.PREDICATE_TYPE, "subject": [{"digest": {"sha256": subject or digest}}],
+        "predicate": {"schema": 1, "origin": "local-linux", "verification": "hosted-static",
+                      "source": {"repository": verifier.REPOSITORY, "commit": commit, "ref": "refs/heads/main"},
+                      "approval": {"method": "workflow_dispatch", "actor": "maintainer",
+                                   "asset_id": "1", "bundle_sha256": "a" * 64},
+                      "files": {name: digest}}}}}])
 
 
 def quiet(test):
@@ -982,21 +994,138 @@ class Installer(unittest.TestCase):
     def test_local_origin_requires_a_statement_for_these_bytes_and_commit(self):
         archive = self.package()
         digest = release.digest_file(archive)
-
-        def statement(commit=COMMIT, subject=digest):
-            return json.dumps([{"verificationResult": {"statement": {
-                "predicateType": verifier.PREDICATE_TYPE, "subject": [{"digest": {"sha256": subject}}],
-                "predicate": {"schema": 1, "origin": "local-linux", "verification": "hosted-static",
-                              "source": {"repository": verifier.REPOSITORY, "commit": commit,
-                                         "ref": "refs/heads/main"},
-                              "approval": {"method": "workflow_dispatch", "actor": "maintainer",
-                                           "asset_id": "1", "bundle_sha256": "a" * 64},
-                              "files": {"native/sdk.tar.gz": digest}}}}}])
-
-        for verified in ("[]", statement(commit="d" * 40), statement(subject="0" * 64)):
+        name = "native/sdk.tar.gz"
+        for verified in ("[]", local_statement(name, digest, commit="d" * 40),
+                         local_statement(name, digest, subject="0" * 64)):
             with self.subTest(verified=verified[:80]):
                 self.assertNotEqual(self.install(archive, "--allow-local-origin", verified=verified), 0)
-        self.assertEqual(self.install(archive, "--allow-local-origin", verified=statement()), 0)
+        self.assertEqual(self.install(archive, "--allow-local-origin", verified=local_statement(name, digest)), 0)
+
+
+class NpmRelease(unittest.TestCase):
+    """Only signed bytes of a stable release on main reach npm, and success needs those public bytes."""
+
+    TAG, VERSION, MAIN = "v2.1.0", "2.1.0", "e" * 40
+
+    def setUp(self):
+        self.archive = npm.archive_name(self.VERSION)
+        self.record = {"id": 5, "tag_name": self.TAG, "draft": False, "prerelease": False}
+        self.refs = {f"git/ref/tags/{self.TAG}": {"object": {"type": "tag", "sha": "b" * 40}},
+                     f"git/tags/{'b' * 40}": {"object": {"type": "commit", "sha": COMMIT}}}
+        self.merge_base = COMMIT
+        self.files = {self.archive: self.package(), npm.ATTESTATION: b"{}"}
+        self.statement = {}
+        self.metadata = {"dist-tags": {"latest": "2.0.0"}, "versions": {}}
+        self.public = self.files[self.archive]
+        patched(self, npm, "api", self.api)
+        patched(self, npm, "gh", self.download)
+        patched(self, npm, "fetch", lambda url, _limit: self.public if url == npm.tarball_url(self.VERSION)
+                else json.dumps(self.metadata).encode())
+        patched(self, verifier.subprocess, "run", self.attestation)
+
+    def package(self, **changes):
+        metadata = {"name": npm.PACKAGE, "version": self.VERSION, "publishConfig": {"access": "public"},
+                    "repository": {"type": "git", "url": "https://github.com/reyamira/terminal-engine.git"}} | changes
+        content = json.dumps(metadata).encode()
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+            entry = tarfile.TarInfo("package/package.json")
+            entry.size = len(content)
+            archive.addfile(entry, io.BytesIO(content))
+        return stream.getvalue()
+
+    def api(self, url):
+        path = url.removeprefix(handoff.endpoint(""))
+        if path == f"compare/{COMMIT}...{self.MAIN}":
+            return {"merge_base_commit": {"sha": self.merge_base}}
+        if path.startswith("releases/5/assets"):
+            return [{"id": name, "name": name, "state": "uploaded", "size": len(content),
+                     "digest": "sha256:" + hashlib.sha256(content).hexdigest()} for name, content in self.files.items()]
+        return {f"releases/tags/{self.TAG}": self.record, **self.refs}[path]
+
+    def download(self, _command, url, *_options, output):
+        output.write(self.files[url.rpartition("/")[2]])
+        output.flush()
+
+    def attestation(self, command, **_options):
+        """Replace only the signature service. The real verifier judges its statement."""
+        self.assertIn(verifier.WORKFLOW, command)
+        self.assertEqual(command.count(COMMIT), 2, "the signer and the source must be the release commit")
+        signed = self.statement.get("signed", self.public)
+        changes = {name: value for name, value in self.statement.items() if name != "signed"}
+        statement = local_statement("browser/" + self.archive, hashlib.sha256(signed).hexdigest(), **changes)
+        return subprocess.CompletedProcess(command, 0, stdout=statement)
+
+    def select(self):
+        return npm.select(self.TAG, self.MAIN, temporary(self) / "package")
+
+    def publish(self):
+        self.metadata = {"dist-tags": {"latest": self.VERSION}, "versions": {self.VERSION: {"dist": {
+            "integrity": npm.integrity(self.files[self.archive]), "tarball": npm.tarball_url(self.VERSION)}}}}
+
+    def confirm(self):
+        content = self.files[self.archive]
+        npm.confirm(self.VERSION, hashlib.sha256(content).hexdigest(), npm.integrity(content))
+
+    def test_selects_signed_bytes_and_never_repeats_a_publication(self):
+        selected = self.select()
+        self.assertEqual((selected["publish"], selected["commit"]), ("true", COMMIT))
+        self.assertEqual(selected["sha256"], hashlib.sha256(self.files[self.archive]).hexdigest())
+        self.publish()
+        self.assertEqual(self.select()["publish"], "false")
+
+    def test_rejects_releases_that_npm_must_not_receive(self):
+        def other_bytes_on_npm():
+            self.publish()
+            self.metadata["versions"][self.VERSION]["dist"]["integrity"] = "sha512-other"
+
+        for name, change, message in (
+                ("prerelease", lambda: self.record.update(prerelease=True), "not a published stable"),
+                ("draft", lambda: self.record.update(draft=True), "not a published stable"),
+                ("commit outside main", lambda: setattr(self, "merge_base", "d" * 40), "not on main"),
+                ("unsigned release", lambda: self.files.pop(npm.ATTESTATION), "exactly one asset"),
+                ("missing package", lambda: self.files.pop(self.archive), "exactly one asset"),
+                ("changed bytes", lambda: self.files.update({self.archive: self.package(description="x")}), "bind"),
+                ("signature of another commit", lambda: self.statement.update(commit="d" * 40), "source differs"),
+                ("signature of other bytes", lambda: self.statement.update(signed=b"other"), "bind"),
+                ("newer latest", lambda: self.metadata["dist-tags"].update(latest="2.1.1"), "newer version"),
+                ("same version with other bytes", other_bytes_on_npm, "already has a different")):
+            with self.subTest(name):
+                self.setUp()
+                change()
+                with self.assertRaisesRegex(ValueError, message):
+                    self.select()
+        for tag in ("v2.1.0-rc.1", "2.1.0", "v2.1", "v2.1.0/../v2.0.0"):
+            with self.subTest(tag), self.assertRaises(ValueError):
+                npm.select(tag, self.MAIN, temporary(self) / "package")
+
+    def test_package_identity_cannot_redirect_the_publication(self):
+        path = temporary(self) / "package.tgz"
+        for changes in (dict(name="@reyamira/other"), dict(version="2.1.1"), dict(private=True),
+                        dict(publishConfig={"access": "public", "registry": "https://example.com/"}),
+                        dict(publishConfig={"access": "public", "tag": "next"}),
+                        dict(repository={"type": "git", "url": "git+https://github.com/fork/terminal-engine.git"})):
+            path.write_bytes(self.package(**changes))
+            with self.subTest(changes), self.assertRaises(ValueError):
+                npm.require_identity(path, self.VERSION)
+
+    def test_confirmation_waits_for_npm_but_not_for_wrong_bytes(self):
+        quiet(self)
+        clock = patched(self, npm, "time")
+        clock.monotonic.side_effect = lambda: npm.POLL_SECONDS * clock.sleep.call_count
+        clock.sleep.side_effect = lambda _seconds: self.publish()
+        self.confirm()
+        self.assertEqual(clock.sleep.call_count, 1)
+
+        self.public = self.package(description="changed")
+        with self.assertRaisesRegex(ValueError, "differs"):
+            self.confirm()
+        self.assertEqual(clock.sleep.call_count, 1)
+
+        self.metadata["dist-tags"]["latest"] = "2.0.0"
+        clock.sleep.side_effect = None
+        with self.assertRaisesRegex(ValueError, "within 15 minutes: latest is still 2.0.0"):
+            self.confirm()
 
 
 class Syntax(unittest.TestCase):

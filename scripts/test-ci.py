@@ -52,6 +52,8 @@ class Routing(unittest.TestCase):
             ("scripts/local_handoff.py", {"release"}),
             ("scripts/verify_local_release.py", {"release"}),
             (".github/workflows/sign-local.yml", {"release"}),
+            ("scripts/npm_release.py", {"release"}),
+            (".github/workflows/publish-npm.yml", {"release"}),
             ("scripts/local-native.sh", {"release"}),
             ("scripts/local-browser.sh", {"release"}),
             ("scripts/browser_gihon.py", {"release"}),
