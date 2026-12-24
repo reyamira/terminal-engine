@@ -29,6 +29,16 @@ REQUIRED = {
 }
 # Each generated WASM module carries its own notices and checksums.
 MODULES = {"example/pkg/": (), "example/pkg-webgpu/": ("--features", "webgpu")}
+WASM_FILES = {
+    variant: tuple(stem + suffix for suffix in (".js", ".d.ts", "_bg.wasm", "_bg.wasm.d.ts"))
+    for variant, stem in (("base", "terminal_engine_wasm"), ("webgpu", "terminal_engine_webgpu"))
+}
+MODULE_PATHS = {"base": "example/pkg/", "webgpu": "example/pkg-webgpu/"}
+HOST_BINARIES = ("terminal-engine-browser-host", "terminal-engine-browser-iroh")
+
+
+def sdk_name(package):
+    return f"{package['name'].lstrip('@').replace('/', '-')}-{package['version']}.tgz"
 
 
 def validate(version=None):

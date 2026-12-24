@@ -16,8 +16,8 @@ import tempfile
 import tomllib
 
 import browser_inputs as inputs
-from browser_package import BROWSER, MODULES, validate_archive
-import browser_stages as stages
+from browser_package import (BROWSER, HOST_BINARIES, MODULE_PATHS, MODULES, WASM_FILES, sdk_name,
+                             validate_archive)
 from cargo_inputs import empty_files
 from package_files import ROOT
 from products import Context, definition
@@ -28,11 +28,11 @@ WASM = "wasm32-unknown-unknown"
 HOST = "x86_64-unknown-linux-gnu"
 PRODUCTS = {
     "metadata": ((), (), 'metadata "$GIHON_OUTPUT"'),
-    "wasm_base": (("metadata",), stages.WASM_FILES["base"], 'wasm base "$GIHON_OUTPUT"'),
-    "wasm_webgpu": (("metadata",), stages.WASM_FILES["webgpu"], 'wasm webgpu "$GIHON_OUTPUT"'),
+    "wasm_base": (("metadata",), WASM_FILES["base"], 'wasm base "$GIHON_OUTPUT"'),
+    "wasm_webgpu": (("metadata",), WASM_FILES["webgpu"], 'wasm webgpu "$GIHON_OUTPUT"'),
     "sdk": (("wasm_base", "wasm_webgpu"), (),
             'sdk "$GIHON_DEP_browser_wasm_base" "$GIHON_DEP_browser_wasm_webgpu" "$GIHON_OUTPUT"'),
-    "host_binaries": (("wasm_base",), stages.HOST_BINARIES,
+    "host_binaries": (("wasm_base",), HOST_BINARIES,
                       'host-binaries "$GIHON_DEP_browser_wasm_base" "$GIHON_OUTPUT"'),
     "host": (("host_binaries",), (),
              'host "$GIHON_DEP_browser_host_binaries" "$GIHON_COMMIT" '
@@ -57,7 +57,7 @@ def declarations(files, context):
         if release_version and name in ("metadata", "archives"):
             command += " --release-version " + shlex.quote(release_version)
         if name == "archives":
-            outputs = (stages.sdk_name(package), host_name + ".tar.gz", host_name + "-SHA256SUMS")
+            outputs = (sdk_name(package), host_name + ".tar.gz", host_name + "-SHA256SUMS")
         products["browser_" + name] = {
             "generated": selected, "isolated": True, "empty_files": empty_files(ROOT, selected),
             "dependencies": ["browser_" + dependency for dependency in dependencies], "outputs": outputs,
@@ -121,6 +121,8 @@ def recover(pin, products, output, options):
 
 def package(output, release_version, options):
     """Build or recover the checked archives, then deliver them as one directory."""
+    import browser_stages as stages
+
     context = Context(glibc=os.environ.get("TERMINAL_ENGINE_GLIBC", ""), release=bool(release_version))
     target = stages.preflight(release_version)
     commit, dirty = source_state()
@@ -140,7 +142,7 @@ def package(output, release_version, options):
             recovered = Path(temporary, "recovered")
             recover(result["digest"], ("browser_archives",), recovered, options)
             archives = recovered / "browser_archives"
-            sdk = archives / stages.sdk_name(target.package)
+            sdk = archives / sdk_name(target.package)
             host = archives / (target.name + ".tar.gz")
             expected_dirty = (False if release_version else None) if options.gihon_recover else dirty
             stages.require_record(host, target, commit, expected_dirty)
@@ -157,6 +159,8 @@ def package(output, release_version, options):
 
 def npm(command, options):
     """Build modules or prepare npm's generated payload without calling npm lifecycle scripts."""
+    import browser_stages as stages
+
     selected = ("browser_wasm_base", "browser_wasm_webgpu") if command == "build" else ("browser_sdk",)
     with tool_path():
         result = ({"digest": options.gihon_recover} if options.gihon_recover
@@ -169,7 +173,7 @@ def npm(command, options):
             if command == "build":
                 for variant in ("base", "webgpu"):
                     stages.place_module(recovered / ("browser_wasm_" + variant), variant,
-                                        BROWSER / stages.MODULE_PATHS[variant])
+                                        BROWSER / MODULE_PATHS[variant])
             else:
                 sdk = recovered / "browser_sdk"
                 validate_archive(sdk)

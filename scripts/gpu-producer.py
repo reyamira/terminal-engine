@@ -108,7 +108,10 @@ def main():
             raise ValueError(f"GPU graph producers do not accept unverified {name}")
     if os.environ.get("TE_CI_VT") or os.environ.get("TE_CI_VT_MANIFEST_SHA256"):
         raise ValueError("Portable native GPU producers must build their own target's VT")
-    command = ["bash", "scripts/gpu-portability-producer.sh", mode]
+    bash = shutil.which("bash")
+    if bash is None:
+        raise ValueError("Missing native GPU tool: bash")
+    command = [str(Path(bash).absolute()), "scripts/gpu-portability-producer.sh", mode]
     if mode == "hardware":
         command.extend(("--backend", backend))
     subprocess.run(command, cwd=ROOT, check=True)

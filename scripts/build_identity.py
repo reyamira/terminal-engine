@@ -69,13 +69,15 @@ def file_digest(path):
 def selected(command, *version, check=True):
     """Identify a command of one or more words, such as `ccache gcc`: its programs and its version output."""
     words = command_words(command, os.environ)
-    if not words or not shutil.which(words[0]):
+    program = shutil.which(words[0]) if words else None
+    if program is None:
         raise ValueError("A selected build program does not exist")
     # A wrapper has the real compiler as an argument, so identify every word that is a program.
     programs = [file_digest(path) for word in words if (path := shutil.which(word))]
     if not version:
         return {"programs": programs}
-    output = subprocess.run([*words, *version], stdin=subprocess.DEVNULL, capture_output=True, timeout=PROBE_TIMEOUT)
+    argv = [str(Path(program).absolute()), *words[1:]] if os.name == "nt" else words
+    output = subprocess.run([*argv, *version], stdin=subprocess.DEVNULL, capture_output=True, timeout=PROBE_TIMEOUT)
     if check and output.returncode:
         raise ValueError(f"Build program failed its version probe: {words[0]} (status {output.returncode})")
     return {"programs": programs, "status": output.returncode,

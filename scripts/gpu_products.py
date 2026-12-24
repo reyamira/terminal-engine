@@ -101,11 +101,16 @@ def main():
     import json
     import os
     from pathlib import Path
+    import shutil
     import subprocess
     import sys
 
     if len(sys.argv) == 1 or any(value in ("-h", "--help") for value in sys.argv[1:]):
-        subprocess.run(["bash", str(Path(__file__).with_name("gpu-portability-producer.sh")), "--help"], check=True)
+        bash = shutil.which("bash")
+        if bash is None:
+            raise ValueError("Missing native GPU tool: bash")
+        subprocess.run([str(Path(bash).absolute()), str(Path(__file__).with_name("gpu-portability-producer.sh")),
+                        "--help"], check=True)
         return
     parser = argparse.ArgumentParser(description="Run a portable GPU check through the shared Gihon graph.")
     parser.add_argument("mode", choices=("prepare", "check", "build", "hardware"))

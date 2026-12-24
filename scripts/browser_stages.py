@@ -4,7 +4,6 @@
 import argparse
 from dataclasses import dataclass
 import filecmp
-import fcntl
 import hashlib
 import json
 import os
@@ -19,15 +18,9 @@ import tempfile
 
 sys.dont_write_bytecode = True
 from artifact_privacy import require_private
-from browser_package import BROWSER, MODULES, notices, validate, validate_archive
+from browser_package import (BROWSER, HOST_BINARIES, MODULE_PATHS, MODULES, WASM_FILES, notices, sdk_name,
+                             validate, validate_archive)
 from package_files import ROOT, checksums
-
-WASM_FILES = {
-    variant: tuple(stem + suffix for suffix in (".js", ".d.ts", "_bg.wasm", "_bg.wasm.d.ts"))
-    for variant, stem in (("base", "terminal_engine_wasm"), ("webgpu", "terminal_engine_webgpu"))
-}
-MODULE_PATHS = {"base": "example/pkg/", "webgpu": "example/pkg-webgpu/"}
-HOST_BINARIES = ("terminal-engine-browser-host", "terminal-engine-browser-iroh")
 
 
 @dataclass(frozen=True)
@@ -72,10 +65,6 @@ def preflight(release_version=None):
 def metadata(output, release_version=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(validate(release_version), sort_keys=True) + "\n")
-
-
-def sdk_name(package):
-    return f"{package['name'].lstrip('@').replace('/', '-')}-{package['version']}.tgz"
 
 
 def host_name(context):
@@ -239,6 +228,8 @@ def require_record(archive, context, commit, dirty):
 
 
 def finish(sdk_file, host_file, output, release_version=None):
+    import fcntl
+
     context = preflight(release_version)
     output.mkdir(parents=True, exist_ok=True)
     # Keep in-place publishers together without leaving a lock file in the bundle.
