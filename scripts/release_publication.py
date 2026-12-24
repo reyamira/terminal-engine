@@ -185,6 +185,8 @@ def github_release(tag, commit, assets, *, state_directory, guard, read_only=Fal
             state["uploads"][name]["state"] = "verified"
             persist()
         if publish and release["draft"]:
+            if missing:
+                found = reconcile()
             require(found == set(paths), "Final release has incomplete assets")
             state["publish_started"] = True
             persist()

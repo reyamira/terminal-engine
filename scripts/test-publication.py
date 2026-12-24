@@ -124,9 +124,9 @@ class GithubPublication(unittest.TestCase):
             path = self.root / f"asset-{index:02d}.bin"
             path.write_bytes(f"approved public bytes {index}".encode())
             assets[path.name] = path
-        self.assertTrue(self.run_release(assets=assets, publish=True)["published"])
+        self.assertTrue(self.run_release(assets=assets)["complete"])
         self.assertEqual(len(self.downloads), 40)
-        self.assertTrue(self.run_release(assets=assets, read_only=True)["complete"])
+        self.assertTrue(self.run_release(assets=assets, publish=True)["published"])
         self.assertEqual(len(self.downloads), 80)
         self.assertEqual({name: self.downloads.count(name) for name in assets}, dict.fromkeys(assets, 4))
         self.assertEqual(self.uploads, 20)
@@ -163,6 +163,29 @@ class GithubPublication(unittest.TestCase):
             with self.assertRaisesRegex(ReleaseError, "Downloaded final asset bytes differ: asset.bin"):
                 self.run_release(assets={self.asset.name: self.asset, second.name: second})
         self.assertEqual(self.downloads.count(self.asset.name), 2)
+
+    def test_repaired_draft_rechecks_earlier_bytes_before_publication(self):
+        second = self.root / "second.bin"
+        second.write_bytes(b"second approved asset")
+        assets = {self.asset.name: self.asset, second.name: second}
+        self.assertTrue(self.run_release(assets=assets)["complete"])
+        del self.assets[second.name]
+
+        def download(*args, output=None):
+            name = args[1].split("/")[-1] if args[0] == "api" else None
+            if name == self.asset.name and self.uploads == 3:
+                self.downloads.append(name)
+                output.write(b"x" * self.asset.stat().st_size)
+                return
+            return self.gh(*args, output=output)
+
+        with patch.object(github, "gh", side_effect=download), \
+             patch.object(github, "request", side_effect=self.request) as request:
+            with self.assertRaisesRegex(ReleaseError, "Downloaded final asset bytes differ: asset.bin"):
+                self.run_release(assets=assets, publish=True)
+            request.assert_not_called()
+        self.assertTrue(self.release["draft"])
+        self.assertEqual(self.uploads, 3)
 
     def test_lost_upload_response_reconciles_actual_bytes_before_retry(self):
         self.lost_upload = True
