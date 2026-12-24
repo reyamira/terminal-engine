@@ -9,7 +9,8 @@ import shutil
 import subprocess
 import sys
 
-from build_identity import file_digest, tree
+from build_identity import file_digest
+from cargo_inputs import tree_digest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -59,7 +60,7 @@ def private_standard_library(target):
     cache = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target/gpu-portability"))
     libraries = (cache / "portability/rustup/toolchains" /
                  f"{fields['release']}-{fields['host']}" / "lib/rustlib" / target / "lib")
-    return tree(libraries) if libraries.is_dir() else "missing"
+    return tree_digest(libraries) if libraries.is_dir() else "missing"
 
 
 def main():

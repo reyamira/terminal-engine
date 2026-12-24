@@ -6,20 +6,20 @@ misses a compiler that CC selects, and a list of variables misses a new compiler
 Each argument is one part. A product names only the parts that can change it. The output holds names and digests,
 never values. A selected program that does not exist fails the probe.
 
-An isolated product runs this in its private tree, so it declares SOURCES. This file uses only the standard library.
+An isolated product runs this in its private tree, so it declares SOURCES. Both files use only the standard library.
 """
 
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import shlex
 import shutil
 import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+from cargo_inputs import PROGRAM_VARIABLES, command_words, configuration_digest, find_program, flag_linkers, tree_digest
+
 SOURCES = ("scripts/build_identity.py", "scripts/cargo_inputs.py")
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,15 +33,6 @@ SETTINGS = frozenset({
     "TERMINAL_ENGINE_GLIBC", "TE_BUILD_TARGET", "TE_NATIVE_CFLAGS", "TE_PRIVATE_BUILD", "TIC"})
 PREFIXES = ("CARGO_", "RUST", "ZIG", "PKG_CONFIG", "CC_", "CXX_", "AR_", "CFLAGS_", "CXXFLAGS_", "HOST_", "TARGET_",
             "LIBGHOSTTY_", "TE_CI_")
-# The build scripts of Cargo packages read these forms: CC, HOST_CC, TARGET_CC and CC_x86_64-unknown-linux-gnu.
-# The other names are options of the `cc` package, not programs.
-OVERRIDES = {
-    **{part: re.compile(rf"(HOST_|TARGET_)?{name}|{name}_(?!ENABLE_|FORCE_|KNOWN_|SHELL_).+") for part, name in
-       (("cc", "CC"), ("cxx", "CXX"), ("ar", "AR"))},
-    "ld": re.compile(r"LD|RUSTC_LINKER|CARGO_TARGET_.+_LINKER"),
-    "rust": re.compile(r"RUSTC|RUSTDOC|RUSTC_(WORKSPACE_)?WRAPPER|CARGO_BUILD_(RUSTC|RUSTDOC|RUSTC_(WORKSPACE_)?WRAPPER)"),
-    "zig": re.compile("ZIG"), "tic": re.compile("TIC"),
-}
 DARWIN = sys.platform == "darwin"
 DEFAULTS = {"cc": ("cc", "-v"), "cxx": ("c++", "-v"), "ar": ("ar", "-V" if DARWIN else "--version"),
             "ld": ("ld", "-v"), "zig": ("zig", "version"), "tic": ("tic", "-V")}
@@ -71,25 +62,9 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def tree(path):
-    """Return one digest of the names, links and contents below a directory. Do not follow links."""
-    root, result = Path(path), hashlib.sha256()
-    if not root.is_dir():
-        raise ValueError("A build input must name an existing directory")
-    for entry in sorted(root.rglob("*")):
-        if entry.is_symlink():
-            content = "link:" + text_digest(os.readlink(entry))
-        elif entry.is_file():
-            content = file_digest(entry)
-        else:
-            continue
-        result.update(json.dumps([entry.relative_to(root).as_posix(), content]).encode())
-    return result.hexdigest()
-
-
 def selected(command, *version):
     """Identify a command of one or more words, such as `ccache gcc`: its programs and its version output."""
-    words = shlex.split(command, posix=os.name != "nt")
+    words = command_words(command, os.environ)
     if not words or not shutil.which(words[0]):
         raise ValueError("A selected build program does not exist")
     # A wrapper has the real compiler as an argument, so identify every word that is a program.
@@ -103,7 +78,7 @@ def selected(command, *version):
 
 def overrides(part):
     """Return the variables that select a program of this kind, with their commands."""
-    return {name: value for name, value in sorted(os.environ.items()) if value and OVERRIDES[part].fullmatch(name)}
+    return {name: value for name, value in sorted(os.environ.items()) if value and PROGRAM_VARIABLES[part].fullmatch(name)}
 
 
 def programs(part):
@@ -116,7 +91,18 @@ def programs(part):
         # A later installation of such a program changes this identity.
         optional = (part == "tic" or os.name == "nt") and not shutil.which(default)
         chosen["default"] = "missing" if optional else selected(default, *version)
+    if part == "ld":
+        chosen["flags"] = [file_digest(find_program(names, ROOT, os.environ)) for names in flag_linkers(environment_flags())]
     return chosen
+
+
+def environment_flags():
+    """Return the rustc flags of all variables that Cargo reads. One of them can select another linker."""
+    flags = os.environ.get("CARGO_ENCODED_RUSTFLAGS", "").split("\x1f")
+    for name, value in sorted(os.environ.items()):
+        if name in ("RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS") or name.startswith("CARGO_TARGET_") and name.endswith("_RUSTFLAGS"):
+            flags += value.split()
+    return flags
 
 
 def rust(toolchain):
@@ -127,11 +113,11 @@ def rust(toolchain):
         return subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, check=True, text=True,
                               capture_output=True).stdout.strip()
 
-    compiler = shlex.split(environment.get("RUSTC") or environment.get("CARGO_BUILD_RUSTC") or "rustc",
-                           posix=os.name != "nt")
-    binaries = Path(output(*compiler, "--print", "sysroot"), "bin")
+    # Cargo starts this value as one path and never splits it.
+    compiler = environment.get("RUSTC") or environment.get("CARGO_BUILD_RUSTC") or "rustc"
+    binaries = Path(output(compiler, "--print", "sysroot"), "bin")
     suffix = ".exe" if os.name == "nt" else ""
-    return {"rustc": output(*compiler, "-vV"), "cargo": output("cargo", "-vV"),
+    return {"rustc": output(compiler, "-vV"), "cargo": output("cargo", "-vV"),
             "programs": {name: file_digest(path) for name in ("rustc", "cargo")
                          if (path := binaries / (name + suffix)).is_file()},
             "selected": {name: selected(value) for name, value in overrides("rust").items()}}
@@ -149,8 +135,7 @@ def settings():
 
 
 def cargo_configuration():
-    """Identify the Cargo configuration that applies outside the tracked files."""
-    from cargo_inputs import configuration_digest
+    """Identify the Cargo configuration outside the tracked files and the programs that Cargo configuration selects."""
     # Cargo reads the parents of the directory where a producer runs: this tree, or the private trees of a store.
     trees = os.environ.get("TE_GIHON_TREES")
     return [configuration_digest(os.environ, ROOT, directory) for directory in (ROOT, *([trees] if trees else ()))]
@@ -162,7 +147,8 @@ def native_sources():
     default = Path(os.environ.get("TE_NATIVE_SOURCE_DIR") or checkout / "target/sources") / "deps"
     source = os.environ.get("GHOSTTY_SOURCE_DIR")
     packages = os.environ.get("GHOSTTY_ZIG_SYSTEM_DIR") or (default if default.is_dir() else None)
-    return {"source": tree(source) if source else "pinned", "packages": tree(packages) if packages else "pinned"}
+    return {"source": tree_digest(source) if source else "pinned",
+            "packages": tree_digest(packages) if packages else "pinned"}
 
 
 def terminal():

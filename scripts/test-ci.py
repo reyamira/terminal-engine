@@ -3,12 +3,14 @@
 import hashlib
 import json
 from pathlib import Path
+import posixpath
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 import build_identity
+import cargo_inputs
 import ci
 import ci_graph
 import gihon
@@ -315,6 +317,26 @@ class LocalRun(unittest.TestCase):
                 ci_graph.local_declarations(products.Context(), ["bundle"])
 
 
+class CargoTargets(unittest.TestCase):
+    """An isolated tree gets an empty file for each Cargo target whose source is not an input."""
+
+    def empty(self, target, *files):
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest = Path(temporary, "fixtures/new/Cargo.toml")
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(f'[package]\nname = "new"\n[[bin]]\nname = "new"\npath = "{target}"\n')
+            return cargo_inputs.empty_files(temporary, ["fixtures/new/Cargo.toml", *files])
+
+    def test_target_beside_its_package_is_one_normal_path(self):
+        self.assertEqual(self.empty("../old/main.rs"), ("fixtures/old/main.rs",))
+        self.assertEqual(self.empty("../old/main.rs", "fixtures/old/main.rs"), ())
+
+    def test_target_outside_the_source_root_is_refused(self):
+        for target in ("../../../main.rs", "/main.rs"):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "leaves the source root"):
+                self.empty(target)
+
+
 class Declarations(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -346,6 +368,10 @@ class Declarations(unittest.TestCase):
                 self.assertRegex(name, r"\A[a-z0-9_]+\Z")
                 self.assertLessEqual(set(product.get("dependencies", ())), self.products.keys())
                 self.assertTrue(product["requires"])
+                # Gihon refuses the whole plan if one path of any product is not normal.
+                for path in (*product["generated"], *product.get("empty_files", ())):
+                    self.assertEqual(path, posixpath.normpath(path))
+                    self.assertFalse(path.startswith(("../", "/")), path)
 
     def test_every_linux_check_identifies_its_build(self):
         for name in (ci.REUSABLE - {"clients"}) | {"vt", "vt_example"}:
@@ -408,6 +434,16 @@ class BuildIdentity(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertNotEqual(self.identity("cc", CC=command), before)
 
+    def test_program_path_with_a_space_is_not_split(self):
+        self.program("my compiler", "one")
+        path = str(self.directory / "my compiler")
+        for value in (path, f"'{path}' -m64"):
+            self.program("my compiler", "one")
+            before = self.identity("cc", CC=value)
+            self.program("my compiler", "two")
+            with self.subTest(value=value):
+                self.assertNotEqual(self.identity("cc", CC=value), before)
+
     def test_missing_selected_program_fails(self):
         with self.assertRaises(ValueError):
             self.identity("cc", CC="absent")
@@ -421,6 +457,58 @@ class BuildIdentity(unittest.TestCase):
                 changed = self.identity("settings", **{name: "private-value"})
                 self.assertNotEqual(changed, plain)
                 self.assertNotIn("private-value", json.dumps(changed))
+
+
+    def configuration(self, text):
+        """Identify a Cargo configuration of the user, outside the checkout."""
+        home = self.directory / "home"
+        (home / ".cargo").mkdir(parents=True, exist_ok=True)
+        (home / ".cargo/config.toml").write_text(text)
+        environment = {"HOME": str(home), "PATH": f"{self.directory}:/usr/bin:/bin"}
+        return cargo_inputs.configuration_digest(environment, self.directory / "root", self.directory / "root")
+
+    def test_program_that_a_cargo_configuration_selects_changes_the_identity(self):
+        path = self.directory / "other"
+        (self.directory / "home").mkdir()
+        for text, changed in (
+                (f'[target.x86_64-unknown-linux-gnu]\nlinker = "{path}"', "other"),
+                ('[target."cfg(unix)"]\nrunner = "wrapper other"', "other"),
+                ('[build]\nrustc-wrapper = "other"', "other"),
+                ('[build]\nrustc-workspace-wrapper = "other"', "other"),
+                ('[build]\nrustflags = ["-C", "linker=other"]', "other"),
+                ('[target.x86_64-unknown-linux-gnu]\nrustflags = "-Clink-arg=-fuse-ld=fast"', "ld.fast"),
+                ('[env]\nCC = "wrapper other"', "other"),
+                ('[env]\nCC_x86_64-unknown-linux-gnu = { value = "other", force = true }', "other"),
+                # Cargo starts a relative path from the directory that holds .cargo.
+                ('[target.x86_64-unknown-linux-gnu]\nlinker = "./tool"', "home/tool")):
+            self.program(changed, "first")
+            before = self.configuration(text)
+            self.assertEqual(self.configuration(text), before)
+            self.program(changed, "second")
+            with self.subTest(text=text):
+                self.assertNotEqual(self.configuration(text), before)
+
+    def test_cargo_configuration_without_a_complete_identity_is_refused(self):
+        for text, message in (('[build]\nrustc-wrapper = "absent"', "does not exist"),
+                              ('[build]\nrustc = "other"', "RUSTC"), ('include = "more.toml"', "included"),
+                              ('[env]\nPATH = "/x"', "PATH"),
+                              ('[target.x86_64-unknown-linux-gnu.foo]\nrustc-link-lib = ["foo"]', "native library")):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, message):
+                self.configuration(text)
+
+    def test_linked_sources_cannot_change_unseen(self):
+        tree, outside = self.directory / "tree", self.directory / "outside"
+        tree.mkdir(), outside.mkdir()
+        (tree / "source").write_text("one")
+        (tree / "inside").symlink_to("source")
+        before = cargo_inputs.tree_digest(tree)
+        (tree / "source").write_text("two")
+        self.assertNotEqual(cargo_inputs.tree_digest(tree), before)
+        for target in (outside, "absent"):
+            (tree / "link").symlink_to(target)
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "links"):
+                cargo_inputs.tree_digest(tree)
+            (tree / "link").unlink()
 
 
 class PreparedProgram(unittest.TestCase):

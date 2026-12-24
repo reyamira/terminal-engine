@@ -15,7 +15,6 @@ also after a failure. Send a transfer pin separately from its file. A pin select
 
 import argparse
 import contextlib
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -125,16 +124,8 @@ def zig_packages(directory):
     """Identify the unpacked Zig packages. Zig reads them by name and does not check their content again."""
     if not directory:
         return "pinned downloads"
-    directory, digest, files = Path(directory), hashlib.sha256(), []
-    for path in sorted(directory.rglob("*")):
-        name = path.relative_to(directory).as_posix()
-        if path.is_symlink():
-            digest.update(json.dumps([name, os.readlink(path)]).encode())
-        # The archives beside the packages are only the cache of `zig build --fetch`.
-        elif path.is_file() and not (path.parent == directory and name.endswith(".tar.gz")):
-            files.append((name, path))
-    digest.update(cargo_inputs.digest(files).encode())
-    return digest.hexdigest()
+    # The archives beside the packages are only the cache of `zig build --fetch`.
+    return cargo_inputs.tree_digest(directory, skip=lambda name: "/" not in name and name.endswith(".tar.gz"))
 
 
 def external_settings(names, gihon):

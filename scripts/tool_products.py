@@ -99,13 +99,15 @@ def external_digest(source):
 
 def probe(kind, target, *arguments):
     """Probe real compilers, external source content and the native inputs they consume."""
-    result = {"python": sys.version}
-    result["bash"] = subprocess.check_output(["bash", "--version"], text=True).splitlines()[0]
+    result = {"python": {"version": sys.version, "program": build_identity.file_digest(sys.executable)},
+              "bash": build_identity.selected("bash", "--version")}
     if kind == "tools":
-        for tool, options in (("tar", ["--version"]), ("gzip", ["--version"]), ("readelf", ["--version"])):
-            result[tool] = subprocess.check_output([tool, *options], text=True).splitlines()[0]
+        for tool in ("tar", "gzip", "readelf"):
+            result[tool] = build_identity.selected(tool, "--version")
         if arguments[0]:
-            result["cargo_zigbuild"] = subprocess.check_output(["cargo", "zigbuild", "--version"], text=True).strip()
+            result["cargo_zigbuild"] = {
+                "program": build_identity.selected("cargo-zigbuild"),
+                "version": subprocess.check_output(["cargo", "zigbuild", "--version"], text=True).strip()}
     elif arguments[0]:
         result["source"] = external_digest(arguments[0])
     print(json.dumps(result, sort_keys=True))
