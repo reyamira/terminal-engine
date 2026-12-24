@@ -6,7 +6,7 @@ The full SDK profile includes local sessions, observers, documents, remote clien
 Node.js 18 or later is required. The bridge uses Node-API 8.
 Native waits and shutdown joins run outside the JavaScript event loop.
 
-This guide describes the unreleased 2.0.0 migration.
+This guide describes version 2.0.0, which replaces the 1.7.0 Node packages.
 Published 1.7.0 archives retain their original APIs, package names and signed records.
 For those archives, use the documentation from the matching release source.
 For a 1.7.0 application, start with [migration guidance](#migrate-existing-node-applications).
@@ -362,8 +362,8 @@ This is not a library-only upgrade. Update application code and its package lock
 No old runtime aliases or camel-case facade remain.
 
 Install the complete 2.0.0 bundled archive, or the JavaScript archive and matching host-native archive.
-Use the [build and install commands](#build-and-install) while 2.0.0 remains unreleased.
-After registry publication, pin `@terminal-engine/node` to `2.0.0` and keep optional dependencies enabled.
+Get the Linux x86-64 glibc archive from the [release files](distribution.md#javascript-and-typescript), or [build the packages](#build-and-install).
+If the packages are available in your npm registry, pin `@terminal-engine/node` to `2.0.0` and keep optional dependencies enabled.
 Remove a direct dependency on `@terminal-engine/native` or an old native package from the application.
 Replace any explicitly pinned native dependency with its exact 2.0.0 counterpart.
 Do not copy a 1.7.0 `.node` file into the new package.

@@ -312,12 +312,44 @@ gh release download "v$version" --repo reyamira/terminal-engine --dir native-dow
 ```
 
 Download the packages you need from the same release, including their `.sha256` sidecars.
-Before using any package, verify its GitHub attestation against that commit and the trusted `ci.yml` workflow:
+### Release origin and verification
+
+A release has one of two origins:
+
+| Origin | Releases | Signing workflow | What the signature shows |
+|---|---|---|---|
+| Hosted | `1.7.0` | `ci.yml` | GitHub built, tested and signed the native packages. Browser archives have no signature. |
+| Local | `2.0.0` | `sign-local.yml` | The maintainer built and checked the packages. GitHub checked them statically and signed them. |
+
+For another version, take the origin from its release notes or another trusted release record.
+Do not change the origin because verification fails.
+
+A local-origin signature does not prove that the packages were built from the source commit.
+You must trust the build host and the approving maintainer.
+The Linux x86_64 check results are claims of the maintainer.
+GitHub tested the other platforms from the same commit, not these package bytes.
+Use a local-origin release only if you accept this trust.
+
+For a hosted release, set these verification options in Bash:
+
+```sh
+trust=(--signer-workflow reyamira/terminal-engine/.github/workflows/ci.yml)
+```
+
+For a local-origin release, set these options instead:
+
+```sh
+trust=(--signer-workflow reyamira/terminal-engine/.github/workflows/sign-local.yml
+  --signer-digest "$commit"
+  --predicate-type https://terminal-engine.dev/attestations/local-release/v1)
+```
+
+Before using any package, verify its GitHub attestation against that commit and the selected workflow:
 
 ```sh
 gh attestation verify "$artifact" --bundle native-downloads/attestation.jsonl \
   --repo reyamira/terminal-engine --source-digest "$commit" --source-ref refs/heads/main \
-  --signer-workflow reyamira/terminal-engine/.github/workflows/ci.yml --deny-self-hosted-runners
+  "${trust[@]}" --deny-self-hosted-runners
 ```
 
 Set `artifact` to each downloaded package in turn. Verify `runtime.json` and `release-manifest.json` the same way.
@@ -371,7 +403,7 @@ JNA and the Kotlin standard library are separate requirements; `-include-runtime
 
 ### JavaScript and TypeScript
 
-The unreleased checkout produces one C-backed `@terminal-engine/node` package for JavaScript and TypeScript.
+Version `2.0.0` produces one C-backed `@terminal-engine/node` package for JavaScript and TypeScript.
 For its seven-SDK export, verify `terminal-engine-node-VERSION-x86_64-unknown-linux-gnu.tgz`.
 Set `archive` to its absolute path.
 From the application directory, install the self-contained package without network access or install scripts:
@@ -402,7 +434,7 @@ The six package target names do not widen the stable C ABI target contract.
 The historical signed 1.7.0 export remains `terminal-engine-native-1.7.0.tgz`, with import name `@terminal-engine/native`.
 That archive requires Node.js 20 or newer and the system C++ runtime.
 Use its matching release documentation and preserve its original manifest, attestations and client baseline.
-Do not rename or rebuild that historical payload to apply the checkout migration.
+Do not rename or rebuild that historical payload to apply the `2.0.0` migration.
 
 ### Go
 
@@ -603,11 +635,21 @@ curl --fail --location --proto '=https' --tlsv1.2 \
   --output native-downloads/install-native-sdk.sh
 archive=$(printf '%s\n' native-downloads/terminal-engine-c-*-directory.tar.gz)
 sdk="$PWD/terminal-engine-sdk"
+# Hosted release:
 bash native-downloads/install-native-sdk.sh "$commit" "$archive" native-downloads/attestation.jsonl "$sdk"
 "$sdk/bin/c-proof"
 ```
 
-The installer verifies the `ci.yml` attestation, exact source commit, archive contents, full features, library digest and host glibc.
+For a [local-origin release](#release-origin-and-verification), such as `2.0.0`, replace the installer command with this one:
+
+```sh
+bash native-downloads/install-native-sdk.sh --allow-local-origin \
+  "$commit" "$archive" native-downloads/attestation.jsonl "$sdk"
+```
+
+The `--allow-local-origin` option records your decision to trust the local build host.
+
+The installer verifies the attestation for the selected origin, the exact source commit, archive contents, full features, library digest and host glibc.
 It refuses to replace an existing installation. Do not bypass a failed verification.
 The bundled proof starts local PTYs under your account. It requires `/bin/sh` and `stty`.
 
@@ -691,7 +733,8 @@ For one Linux host, use `node-linux-arm64` (ARM64 glibc), `node-musl-x64` or `no
 
 The native release export includes the exact tested full-directory Python wheel from the same C library.
 It does not rebuild the wheel during release handoff. See the [Python guide](python.md) for installation and usage.
-Download the matching full-directory wheel from the same release. Verify its attestation against the trusted release commit before installation:
+Download the matching full-directory wheel from the same release. Verify its attestation against the trusted release commit before installation.
+First, set `commit` and `trust` for the [release origin](#release-origin-and-verification):
 
 ```sh
 gh release download "v$version" --repo reyamira/terminal-engine \
@@ -699,7 +742,7 @@ gh release download "v$version" --repo reyamira/terminal-engine \
 wheel=$(printf '%s\n' native-downloads/*+directory-py3-none-linux_x86_64.whl)
 gh attestation verify "$wheel" --bundle native-downloads/attestation.jsonl \
   --repo reyamira/terminal-engine --source-digest "$commit" --source-ref refs/heads/main \
-  --signer-workflow reyamira/terminal-engine/.github/workflows/ci.yml --deny-self-hosted-runners
+  "${trust[@]}" --deny-self-hosted-runners
 python3 -m venv terminal-engine-python
 terminal-engine-python/bin/python -m pip install --no-index "$wheel"
 terminal-engine-python/bin/python -m terminal_engine_bindings.example features
@@ -1103,8 +1146,9 @@ After any other index change, all handoff commands stop. The other commands requ
 Signing and staging do not authorize later publication.
 
 The signed output keeps packages under `native/` and `browser/`, with the attestation bundle and verification records at its root.
-These local-origin packages need explicit trust approval. The hosted `ci.yml` verification examples above do not accept them.
-For the C SDK, use the installer opt-in only after the signed fetch succeeds:
+These local-origin packages need explicit trust approval. Verify them as described in [release origin and verification](#release-origin-and-verification).
+After publication, attach `attestation.jsonl` and the unchanged packages to the release, and state the local origin in the release notes.
+To install the C SDK from the signed fetch output, use the installer opt-in:
 
 ```sh
 archive=$(printf '%s\n' target/signed-local-release/native/terminal-engine-c-*-directory.tar.gz)

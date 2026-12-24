@@ -19,10 +19,9 @@ The guides on `main` describe the current checkout and can include unreleased ad
 Use the matching release source for registry consumers.
 Use path dependencies when you need unreleased features.
 
-## 2.0.0 candidate
+## Version 2.0.0
 
-This checkout prepares 2.0.0. It does not declare a published release.
-The [Node.js migration](#changes-after-170-for-the-200-candidate) requires application changes.
+The [Node.js migration](#changes-after-170-in-200) requires application changes.
 The historical 1.x contract below does not promise source compatibility across the major boundary.
 The stable native C ABI remains family 1, with the existing supported target and forward contract.
 Package version 2.0.0 does not authorize an incompatible C ABI change.
@@ -248,14 +247,14 @@ A live process needs a live owner. Recovery files cannot replace the [supervisor
 
 ## Upgrade notes
 
-### Changes after `1.7.0` for the `2.0.0` candidate
+### Changes after `1.7.0` in `2.0.0`
 
-This checkout consolidates the generated API and CLI in `@terminal-engine/node`.
+Version 2.0.0 consolidates the generated API and CLI in `@terminal-engine/node`.
 The generated source API remains preview; the stable C ABI contract remains unchanged.
 Published 1.7.0 packages retain their original APIs, names and archive contents.
 Use the matching release documentation when maintaining those installed packages.
 
-For the current checkout, replace `@terminal-engine/native` imports with `@terminal-engine/node`.
+For 2.0.0, replace `@terminal-engine/native` imports with `@terminal-engine/node`.
 For the former direct Rust Node addon, migrate session creation, wait operations, receipts, typed errors and explicit disposal.
 No compatibility aliases retain the former camel-case API.
 See the [migration table](node.md#migrate-existing-node-applications) and installed examples before upgrading an application.
