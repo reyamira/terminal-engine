@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Run the pinned private Gihon CLI. Pins select bytes, not release approval.
+"""Run the pinned public Gihon CLI. Source and executable pins do not approve a release.
 
-Prepare a local CLI with --prepare-source PATH. No program is downloaded or found on PATH.
+Prepare the verified registry crate once with --prepare-crate. Builds never find a CLI on PATH.
 """
 
 import argparse
@@ -10,20 +10,25 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import re
 import shutil
 import signal
 import sys
 import tempfile
+import tarfile
+import urllib.request
 
-# The private Gihon revision whose command line and store format this repository supports.
-GIHON_REVISION = "7c59f81744b2f407bcf35a8f9214893a807ab4a3"
-# Set only after the public crate has been independently published and approved.
-GIHON_CRATE_VERSION = None
+GIHON_CRATE_VERSION = "0.1.0"
+GIHON_CRATE_SHA256 = "b2751e273093e004b15a784e1375211fac7bdb8388364e9a73b5321d8a7cf599"
+GIHON_RUST_VERSION = "1.96.0"
+GIHON_TARGET = "x86_64-unknown-linux-gnu"
 ROOT = Path(__file__).resolve().parents[1]
-PREPARED = ROOT / "target/tools/gihon" / GIHON_REVISION
+PREPARED = ROOT / "target/tools/gihon" / GIHON_CRATE_VERSION / GIHON_CRATE_SHA256
+PREPARED_IDENTITY = {"schema": 2, "crate_version": GIHON_CRATE_VERSION,
+                     "crate_sha256": GIHON_CRATE_SHA256, "rust_version": GIHON_RUST_VERSION,
+                     "target": GIHON_TARGET, "static": True}
 # Gihon replaces this label with one digest of the declared tools.
 TOOLCHAIN = "declared tools"
 # Gihon allows 15 seconds for producers; leave time for its own durable cleanup.
@@ -32,25 +37,29 @@ STOP_GRACE = 30
 
 def add_arguments(parser):
     parser.add_argument("--gihon", type=Path,
-                        help=f"trusted program from Gihon {GIHON_REVISION} (default: TE_GIHON or prepared CLI)")
+                        help=f"trusted Gihon {GIHON_CRATE_VERSION} program (default: TE_GIHON or prepared CLI)")
     parser.add_argument("--gihon-sha256",
                         help="independently trusted SHA-256 (default: TE_GIHON_SHA256 or prepared CLI record)")
 
 
+def prepared_record():
+    """Read the public source identity. The executable has its own independently checked digest."""
+    record = json.loads((PREPARED / "trust.json").read_text())
+    if not isinstance(record, dict) or any(record.get(key) != value for key, value in PREPARED_IDENTITY.items()):
+        raise ValueError("The prepared Gihon record does not match the pinned public crate and build")
+    return record
+
+
 def program_selection(program=None, digest=None):
-    """Resolve an explicit pair, an environment pair, or the locally prepared revision."""
+    """Resolve an explicit pair, an environment pair, or the locally prepared public crate."""
     if program is None and digest is None:
         program, digest = os.environ.get("TE_GIHON"), os.environ.get("TE_GIHON_SHA256")
     if program is None and digest is None:
         try:
-            record = json.loads((PREPARED / "trust.json").read_text())
+            record = prepared_record()
         except FileNotFoundError:
-            raise ValueError("Prepare Gihon with scripts/gihon.py --prepare-source PATH, "
+            raise ValueError("Prepare Gihon with scripts/gihon.py --prepare-crate, "
                              "or supply --gihon and --gihon-sha256") from None
-        if not isinstance(record, dict) or record.get("schema") != 1 or record.get("revision") != GIHON_REVISION:
-            raise ValueError("The prepared Gihon record does not match the pinned revision")
-        if record.get("crate_version") is not None and record["crate_version"] != GIHON_CRATE_VERSION:
-            raise ValueError("The prepared Gihon crate does not match the pinned public version")
         program, digest = PREPARED / "gihon", record.get("sha256")
     if not program or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("Supply both a trusted Gihon path and its full lowercase SHA-256")
@@ -67,44 +76,70 @@ def trusted_program(program=None, digest=None):
     return program, digest
 
 
-def prepare(source):
-    """Build the exact clean local revision as a static Linux CLI, then save its private trust record."""
-    source = source.resolve(strict=True)
-    def require_source():
-        revision = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
-        dirty = subprocess.check_output(["git", "-C", source, "status", "--porcelain", "--untracked-files=all"])
-        if revision != GIHON_REVISION or dirty:
-            raise ValueError(f"Gihon source must be clean at exact revision {GIHON_REVISION}")
+def unpack_crate(archive, directory):
+    """Check the registry source pin before reading archive members or extracting any source."""
+    with archive.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual != GIHON_CRATE_SHA256:
+        raise ValueError(f"Gihon crate SHA-256 mismatch: expected {GIHON_CRATE_SHA256}, found {actual}")
+    root = f"gihon-{GIHON_CRATE_VERSION}"
+    with tarfile.open(archive, "r:gz") as package:
+        for member in package.getmembers():
+            path = PurePosixPath(member.name)
+            if (path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != root
+                    or not (member.isfile() or member.isdir())):
+                raise ValueError(f"Unsafe Gihon crate member: {member.name}")
+        package.extractall(directory, filter="data")
+    source = directory / root
+    if not (source / "Cargo.lock").is_file():
+        raise ValueError("The pinned Gihon crate does not contain Cargo.lock")
+    return source
 
-    require_source()
-    PREPARED.parent.mkdir(parents=True, exist_ok=True)
-    with locked(PREPARED.parent / ".prepare.lock"):
-        PREPARED.mkdir(exist_ok=True)
-        target = "x86_64-unknown-linux-gnu"
-        environment = {**os.environ, "RUSTFLAGS": "-C target-feature=+crt-static",
-                       "RUSTC_WRAPPER": "", "RUSTC_WORKSPACE_WRAPPER": ""}
-        subprocess.run(["cargo", "build", "--locked", "--offline", "--bin", "gihon",
-                        "--target", target, "--target-dir", PREPARED / "build"],
-                       cwd=source, env=environment, check=True)
-        require_source()
-        return publish_prepared(PREPARED / "build" / target / "debug/gihon", target=target, static=True)
+
+def build_environment():
+    """Keep consumer compiler flags, wrappers and target directories out of the bootstrap build."""
+    excluded = {"RUSTFLAGS", "RUSTUP_TOOLCHAIN", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER", "RUSTC_BOOTSTRAP", "CARGO_INCREMENTAL", "CARGO_ENCODED_RUSTFLAGS"}
+    environment = {name: value for name, value in os.environ.items()
+                   if name not in excluded and not name.startswith(("CARGO_PROFILE_", "CARGO_BUILD_", "CARGO_TARGET_"))}
+    environment["RUSTFLAGS"] = "-C target-feature=+crt-static"
+    return environment
 
 
 def prepare_crate():
-    """Prepare only the centrally approved public crate; never use private Git in hosted CI."""
-    if GIHON_CRATE_VERSION is None:
-        raise ValueError("no published Gihon crate is pinned")
+    """Reuse a checked public build offline, or build the checksum-pinned registry source."""
     PREPARED.parent.mkdir(parents=True, exist_ok=True)
     with locked(PREPARED.parent / ".prepare.lock"):
+        try:
+            record = prepared_record()
+            trusted_program(PREPARED / "gihon", record.get("sha256"))
+        except (OSError, ValueError):
+            pass
+        else:
+            return {"program": str(PREPARED / "gihon"), **record}
         PREPARED.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="crate-", dir=PREPARED) as temporary:
-            install = Path(temporary, "install")
-            subprocess.run(["cargo", "install", "gihon", "--version", f"={GIHON_CRATE_VERSION}",
-                            "--locked", "--root", install], check=True)
-            return publish_prepared(install / "bin/gihon", crate_version=GIHON_CRATE_VERSION)
+        with tempfile.TemporaryDirectory(prefix="te-gihon-") as temporary:
+            work = Path(temporary)
+            archive = work / "gihon.crate"
+            url = (f"https://static.crates.io/crates/gihon/"
+                   f"gihon-{GIHON_CRATE_VERSION}.crate")
+            with urllib.request.urlopen(url, timeout=30) as response, archive.open("xb") as output:
+                shutil.copyfileobj(response, output)
+            source = unpack_crate(archive, work)
+            environment = build_environment()
+            available = subprocess.run(["rustup", "run", GIHON_RUST_VERSION, "rustc", "--version"],
+                                       env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if available.returncode:
+                subprocess.run(["rustup", "toolchain", "install", GIHON_RUST_VERSION,
+                                "--profile", "minimal", "--no-self-update"], env=environment, check=True)
+            install = work / "install"
+            subprocess.run(["rustup", "run", GIHON_RUST_VERSION, "cargo", "install", "--path", source,
+                            "--locked", "--target", GIHON_TARGET, "--target-dir", PREPARED / "build",
+                            "--root", install], cwd=source, env=environment, check=True)
+            return publish_prepared(install / "bin/gihon")
 
 
-def publish_prepared(source, **identity):
+def publish_prepared(source):
     """Check the built CLI before replacing the local program and its trust record."""
     with tempfile.TemporaryDirectory(prefix="prepare-", dir=PREPARED) as temporary:
         work = Path(temporary)
@@ -116,7 +151,7 @@ def publish_prepared(source, **identity):
         support = work / "support"
         support.mkdir()
         Gihon("support", program, digest, support / "store", support).require_support()
-        record = {"schema": 1, "revision": GIHON_REVISION, "sha256": digest, **identity}
+        record = {**PREPARED_IDENTITY, "sha256": digest}
         trust = work / "trust.json"
         trust.write_text(json.dumps(record, indent=2) + "\n")
         os.replace(program, PREPARED / "gihon")
@@ -241,7 +276,7 @@ class Gihon:
                 supported = False
         if not supported:
             raise ValueError("This Gihon program lacks required isolation, tool, or commit-bound support. "
-                             f"Use revision {GIHON_REVISION}")
+                             f"Use Gihon {GIHON_CRATE_VERSION}.")
 
     def declare(self, products):
         """Write the product graph. PRODUCTS maps each name to its Gihon fields, without the toolchain label."""
@@ -323,23 +358,19 @@ def bases(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_arguments(parser)
-    preparation = parser.add_mutually_exclusive_group()
-    preparation.add_argument("--prepare-source", type=Path,
-                             help="build the pinned revision from a clean local checkout into ignored target/")
-    preparation.add_argument("--prepare-crate", action="store_true",
-                             help="build the approved pinned public crate into ignored target/")
+    parser.add_argument("--prepare-crate", action="store_true",
+                        help="prepare the checksum-pinned public crate, with offline reuse of a valid program")
     args = parser.parse_args()
     try:
-        if args.prepare_source or args.prepare_crate:
+        if args.prepare_crate:
             if args.gihon is not None or args.gihon_sha256 is not None:
                 raise ValueError("Preparation cannot select another Gihon program")
-            result = prepare(args.prepare_source) if args.prepare_source else prepare_crate()
-            print(json.dumps(result, indent=2))
+            print(json.dumps(prepare_crate(), indent=2))
         else:
             with tempfile.TemporaryDirectory(prefix="terminal-engine-gihon-") as temporary:
                 work = Path(temporary).resolve()
                 Gihon("support", args.gihon, args.gihon_sha256, work / "store", work).require_support()
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Gihon check failed: {error}\n")
 
 

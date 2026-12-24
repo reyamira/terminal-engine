@@ -387,14 +387,14 @@ The seven packages, their installed-client checks and the release baseline come 
 The [seven-SDK check](client-interfaces.md#check-all-seven-sdks), CI and the local release run this graph.
 It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages for Linux x86_64 glibc.
 
-Gihon is a private tool. This repository supports the revision in `scripts/gihon.py`. Prepare it once from a clean local checkout of that revision:
+This repository pins the public Gihon crate and its registry checksum in `scripts/gihon.py`. Prepare it once:
 
 ```sh
-python3 scripts/gihon.py --prepare-source /path/to/gihon
+python3 scripts/gihon.py --prepare-crate
 ```
 
 To use another trusted program, set `TE_GIHON` to its path and `TE_GIHON_SHA256` to your recorded digest.
-You can also use `--gihon` and `--gihon-sha256`. The commands refuse a program with other bytes and never download one.
+You can also use `--gihon` and `--gihon-sha256`. Build commands check those exact bytes and never download a program.
 
 Build from a Git checkout with the [offline native inputs](#source-bundles-and-offline-consumers).
 Programs come from your `PATH`. The engine needs Rust, Zig, a C compiler, GNU binutils, tar and `tic`. All packages need Bash and Python 3.11+.
@@ -684,8 +684,8 @@ The run summary lists the selected checks.
 
 One Gihon graph contains the Linux x86_64 checks. Each check declares its source files, tools, settings and runner.
 A successful check leaves a receipt for exactly these inputs. The last job combines the receipts and fails if a selected check has none.
-Hosted jobs get Gihon from the published crate version that `scripts/gihon.py` pins.
-No version is pinned yet, so hosted runs of the graph currently stop before any download.
+The plan job builds Gihon from the published crate whose version and checksum `scripts/gihon.py` pins.
+It caches the program until a pin changes. The other jobs of the run get this program and check its SHA-256 before use.
 
 The contract, SDK and Vulkan jobs share one optimized static Ghostty VT build.
 A separate job builds it from pinned sources only if no usable build exists for the same native inputs.
@@ -763,15 +763,18 @@ Before starting, configure the pinned native Zig and source inputs for the host 
 Those checks also require the API tools listed below and access to the previous registry version.
 The browser launcher downloads missing pinned Zig 0.17.1 and Ghostty source inputs.
 
-The local release requires the private Gihon program at the revision that `scripts/gihon.py` names.
-Prepare it once from your own clean checkout of that exact revision:
+The local release requires the public Gihon crate and registry checksum that `scripts/gihon.py` pins.
+Prepare the static Linux x86_64 program once:
 
 ```sh
-python3 scripts/gihon.py --prepare-source /absolute/path/to/gihon
+python3 scripts/gihon.py --prepare-crate
 ```
 
-The result stays in the ignored `target/tools/` directory. Nothing is downloaded, and no program is taken from `PATH`.
-To use another trusted build of that revision, set `TE_GIHON` to its path and `TE_GIHON_SHA256` to its SHA-256.
+Preparation checks the downloaded crate against its registry checksum before unpacking it.
+It uses `Cargo.lock` and Rust 1.96.0, installing that compiler only if missing.
+The executable and its separate SHA-256 record stay in ignored `target/tools/`.
+A valid prepared program needs no network, Cargo or `rustup` to reuse.
+To select another trusted program, set `TE_GIHON` to its path and `TE_GIHON_SHA256` to its SHA-256.
 
 The native launcher provisions its Ubuntu 24.04 tool image and download cache automatically.
 To provision them before the release build, run:
@@ -1132,7 +1135,7 @@ Neither `prepare` nor `check` uploads crates.
 Use a Linux native-offscreen build host with the pinned native inputs above.
 By default, the command reads these inputs from `target/sources`.
 
-The checks require a prepared private Gihon program. Gihon runs two checks at a time and stops at the first failure.
+The checks require a prepared Gihon program. Gihon runs two checks at a time and stops at the first failure.
 Rerun the same command after a failure or an interruption. Finished checks stay valid until one of their own inputs changes.
 These inputs are the source files that the check uses, its tools, build settings, native inputs and registry baseline.
 For example, a documentation change does not repeat the API check.

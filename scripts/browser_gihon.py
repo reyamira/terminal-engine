@@ -1,4 +1,4 @@
-"""Build, reuse or recover the browser packages with a trusted private Gihon program.
+"""Build, reuse or recover the browser packages with a trusted Gihon program.
 
 package-browser.py always uses this graph. browser_stages.py owns the producers and browser_inputs.py their inputs.
 The graph compiles each WASM module and the host once, and packages them separately:

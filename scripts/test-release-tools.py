@@ -572,6 +572,63 @@ class LocalRelease(unittest.TestCase):
             read()
 
 
+class GihonCrate(unittest.TestCase):
+    def setUp(self):
+        self.root = temporary(self)
+
+    def crate(self, files=None, symlink=False):
+        archive = self.root / "source.crate"
+        with tarfile.open(archive, "w:gz") as package:
+            for name, data in ({"Cargo.lock": b"locked dependency bytes"} if files is None else files).items():
+                member = tarfile.TarInfo(f"gihon-{gihon.GIHON_CRATE_VERSION}/{name}")
+                member.size = len(data)
+                package.addfile(member, io.BytesIO(data))
+            if symlink:
+                member = tarfile.TarInfo(f"gihon-{gihon.GIHON_CRATE_VERSION}/link")
+                member.type, member.linkname = tarfile.SYMTYPE, "../../escaped"
+                package.addfile(member)
+        return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    def test_unverified_source_never_reaches_extraction_or_the_toolchain(self):
+        with (patch.object(gihon, "PREPARED", self.root / "prepared"),
+              patch.object(gihon.urllib.request, "urlopen", return_value=io.BytesIO(b"untrusted source")),
+              patch.object(gihon.tarfile, "open", side_effect=AssertionError("unverified archive was opened")),
+              patch.object(gihon.subprocess, "run", side_effect=AssertionError("unverified source reached a tool"))):
+            with self.assertRaisesRegex(ValueError, "crate SHA-256 mismatch"):
+                gihon.prepare_crate()
+
+    def test_pinned_source_preserves_its_lockfile(self):
+        archive, checksum = self.crate()
+        with patch.object(gihon, "GIHON_CRATE_SHA256", checksum):
+            source = gihon.unpack_crate(archive, self.root / "unpacked")
+        self.assertEqual((source / "Cargo.lock").read_bytes(), b"locked dependency bytes")
+
+    def test_archive_must_stay_inside_its_source_tree_and_supply_a_lockfile(self):
+        for files, symlink, message in (
+                ({"../../escaped": b"outside"}, False, "Unsafe Gihon crate member"),
+                (None, True, "Unsafe Gihon crate member"),
+                ({}, False, "does not contain Cargo.lock")):
+            with self.subTest(files=files, symlink=symlink):
+                archive, checksum = self.crate(files, symlink)
+                with patch.object(gihon, "GIHON_CRATE_SHA256", checksum):
+                    with self.assertRaisesRegex(ValueError, message):
+                        gihon.unpack_crate(archive, self.root / "unpacked")
+                self.assertFalse((self.root / "escaped").exists())
+
+    def test_consumer_settings_cannot_change_the_static_bootstrap_build(self):
+        settings = {"PATH": "/tools", "CARGO_HOME": "/cache/cargo",
+                    "RUSTFLAGS": "-C target-feature=-crt-static", "RUSTUP_TOOLCHAIN": "nightly",
+                    "RUSTC": "other-rustc", "RUSTDOC": "other-rustdoc", "RUSTC_WRAPPER": "wrapper",
+                    "RUSTC_WORKSPACE_WRAPPER": "workspace-wrapper", "RUSTC_BOOTSTRAP": "1",
+                    "CARGO_INCREMENTAL": "1", "CARGO_ENCODED_RUSTFLAGS": "-Copt-level=0",
+                    "CARGO_TARGET_DIR": "consumer-target", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "other-cc",
+                    "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0", "CARGO_BUILD_RUSTFLAGS": "-Cprefer-dynamic"}
+        with patch.dict(os.environ, settings, clear=True):
+            environment = gihon.build_environment()
+        self.assertEqual(environment, {"PATH": "/tools", "CARGO_HOME": "/cache/cargo",
+                                       "RUSTFLAGS": "-C target-feature=+crt-static"})
+
+
 class BuildHistory(unittest.TestCase):
     def setUp(self):
         self.root = temporary(self)

@@ -71,8 +71,8 @@ Without `--browser`, the local command does not start these builds.
 
 Install [nektos/act](https://nektosact.com/installation/index.html) on `PATH` or in `target/ci-tools/bin/`.
 Use a local Docker engine.
-Prepare the pinned Gihon program first with `python3 scripts/gihon.py --prepare-source PATH`.
-The command copies this program into the temporary snapshot, and the plan job checks it.
+On first use, the command downloads and builds the pinned public Gihon crate. Later runs reuse that program offline.
+It copies the program into the temporary snapshot, and the plan job checks it.
 Run only the shared workflow's `plan` job:
 
 ```sh

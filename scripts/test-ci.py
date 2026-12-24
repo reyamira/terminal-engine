@@ -1,5 +1,6 @@
 """Check that CI skips work only for changes and results that justify it."""
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import ci
 import ci_evidence
 import ci_graph
+import gihon
 import products
 
 
@@ -470,6 +472,32 @@ class Declarations(unittest.TestCase):
         records = [verification("linux"), verification("full"), verification("release", native_baseline_first_sha256="a"),
                    verification("release", native_baseline_first_sha256="b"), verification("release", native_bootstrap=True)]
         self.assertEqual(len({json.dumps(record) for record in records}), len(records))
+
+
+class PreparedProgram(unittest.TestCase):
+    """Hosted jobs restore the program from a cache, so its record and bytes must prove the pinned source."""
+
+    def prepare(self, content=b"program", **changes):
+        """Return the prepared record. Fail if the restored files cannot be used without a download."""
+        with tempfile.TemporaryDirectory() as temporary:
+            prepared = Path(temporary, "version", "checksum")
+            prepared.mkdir(parents=True)
+            (prepared / "gihon").write_bytes(content)
+            record = gihon.PREPARED_IDENTITY | {"sha256": hashlib.sha256(b"program").hexdigest()} | changes
+            (prepared / "trust.json").write_text(json.dumps(record))
+            with patch.object(gihon, "PREPARED", prepared), \
+                    patch.object(gihon.subprocess, "run", side_effect=AssertionError("started a build tool")), \
+                    patch.object(gihon.urllib.request, "urlopen", side_effect=ConnectionError("download")):
+                return gihon.prepare_crate()
+
+    def test_valid_program_needs_no_network_or_build_tool(self):
+        self.assertEqual(self.prepare()["sha256"], hashlib.sha256(b"program").hexdigest())
+
+    def test_other_source_build_or_bytes_are_prepared_again(self):
+        for changes in (dict(content=b"changed"), dict(sha256="0" * 64), dict(sha256=None), dict(crate_version="0.0.9"),
+                        dict(crate_sha256="0" * 64), dict(rust_version="1.0.0"), dict(static=False), dict(schema=1)):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ConnectionError, "download"):
+                self.prepare(**changes)
 
 
 class Scope(unittest.TestCase):
