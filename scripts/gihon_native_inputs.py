@@ -149,8 +149,8 @@ _PACKAGES = {
         {**_BASH, **_WHEEL}, ("c",), environment=_EPOCH, priority=20),
     "swift": Product(
         ("package", "swift"),
-        (*_STAGES, *_SCHEMA, *_in("crates/bindings", "generate-bindings.sh", "package-native.sh",
-                                 "swift/generate.py", "swift/runtime.swift")),
+        (*_STAGES, _HEADER, *_SCHEMA, *_in("crates/bindings", "generate-bindings.sh", "package-native.sh",
+                                          "swift/generate.py", "swift/runtime.swift")),
         {**_BASE, **_ELF, **_SWIFT}, ("c",), environment=_EPOCH, priority=30),
     "typescript": Product(
         ("package", "typescript"), (*_STAGES, *_NODE_PACKAGE), {**_BASE, **_ELF, **_NODE},
