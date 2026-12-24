@@ -1153,6 +1153,11 @@ Vulkan and Metal compilation, and the browser package build. It does not publish
 Use `mode=full` for the same validation without building distribution archives for the browser.
 A `full` run checks the WASM modules and the browser host directly instead.
 Use **Portable GPU backends** separately for Windows DX12 or the trusted default-branch physical Metal check.
+For a Windows-only compile and link check, dispatch **Portable GPU backends** with `dx12_only=true`.
+This option runs only DX12 with the shared plan and receipt fan-in.
+It skips source, Vulkan, Metal and physical hardware checks.
+Do not combine `dx12_only` with `windows`, `linux_only` or `hardware`.
+Default dispatches still select source, Vulkan and Metal.
 The source, Vulkan, Metal, DX12 and physical Metal jobs use the shared Gihon plan.
 Each job returns a pinned completion receipt. Standalone dispatches join these receipts before they finish.
 The public `scripts/check-gpu-portability.sh` commands use the same graph for local preparation, cross-checks, compilation and hardware checks.

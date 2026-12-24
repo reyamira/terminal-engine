@@ -41,6 +41,10 @@ on:
         description: 'Compile and link the Windows DX12 consumer'
         type: boolean
         default: false
+      dx12_only:
+        description: 'Compile and link only Windows DX12. Cannot combine with hardware, windows or linux_only.'
+        type: boolean
+        default: false
       linux_only:
         description: 'Build Linux source and Vulkan only. Cannot combine with hardware or windows.'
         type: boolean
@@ -51,25 +55,30 @@ permissions:
 
 jobs:
   invalid-request:
-    if: inputs.linux_only && (inputs.hardware || inputs.windows)
+    if: >-
+      (inputs.linux_only && (inputs.hardware || inputs.windows)) ||
+      (inputs.dx12_only && (inputs.hardware || inputs.windows || inputs.linux_only))
     runs-on: ubuntu-24.04
     steps:
       - run: |
-          echo '::error::linux_only cannot be combined with hardware or windows.'
+          echo '::error::Choose either dx12_only, linux_only, or the default hardware/windows options.'
           exit 2
 
   selection:
-    if: inputs.request == '' && !(inputs.linux_only && (inputs.hardware || inputs.windows))
+    needs: invalid-request
+    if: >-
+      !cancelled() && !failure() && inputs.request == '' &&
+      !(inputs.linux_only && (inputs.hardware || inputs.windows))
     runs-on: ubuntu-24.04
     outputs:
       products: ${{ steps.select.outputs.products }}
     steps:
       - id: select
         env:
-          SOURCE: ${{ inputs.source || !inputs.backends }}
-          BACKENDS: ${{ inputs.backends || inputs.linux_only && '["vulkan"]' || inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]' }}
+          SOURCE: ${{ !inputs.dx12_only && (inputs.source || !inputs.backends) }}
+          BACKENDS: ${{ inputs.dx12_only && '["dx12"]' || inputs.backends || inputs.linux_only && '["vulkan"]' || inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]' }}
           COMPILE: ${{ inputs.backends != '[]' && (github.event_name == 'workflow_dispatch' || inputs.backends == '["vulkan"]') }}
-          HARDWARE: ${{ github.event_name == 'workflow_dispatch' && inputs.hardware && !inputs.linux_only && !github.event.repository.fork && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          HARDWARE: ${{ github.event_name == 'workflow_dispatch' && inputs.hardware && !inputs.linux_only && !inputs.dx12_only && !github.event.repository.fork && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -96,7 +105,7 @@ jobs:
     # A direct dispatch has no backends input. Calls keep the event of their caller.
     if: >-
       !cancelled() && !failure() &&
-      (inputs.source || !inputs.backends) &&
+      !inputs.dx12_only && (inputs.source || !inputs.backends) &&
       !(inputs.linux_only && (inputs.hardware || inputs.windows))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -190,7 +199,8 @@ jobs:
       fail-fast: false
       matrix:
         backend: >-
-          ${{ fromJSON(inputs.backends || inputs.linux_only && '["vulkan"]' ||
+          ${{ fromJSON(inputs.dx12_only && '["dx12"]' || inputs.backends ||
+                       inputs.linux_only && '["vulkan"]' ||
                        inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]') }}
     defaults:
       run:
@@ -314,7 +324,7 @@ jobs:
     # Never expose trusted runners to pull requests or automatic push jobs.
     if: >-
       !cancelled() && !failure() && github.event_name == 'workflow_dispatch' &&
-      inputs.hardware && !inputs.linux_only && !github.event.repository.fork &&
+      inputs.hardware && !inputs.linux_only && !inputs.dx12_only && !github.event.repository.fork &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: [self-hosted, macOS, gpu]
     outputs:
