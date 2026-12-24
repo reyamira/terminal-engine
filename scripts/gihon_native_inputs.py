@@ -1,13 +1,13 @@
 """Declare every product of the native SDK graph for scripts/gihon_packages.py. This module only holds data.
 
-    compiled -> payload_c -> payload_* -> client_* -> check_* -> baseline
-                payload_* -> the seven release packages -> verify_* -> baseline
+    compiled -> payload_c -> payload_* -> client_* -> check_*
+                payload_* -> release packages -> verify_* -> routine
+    compiled -> compatibility + fixtures -> checks -> baseline
 
-`compiled` holds all Rust output. The payloads are complete packages whose build record names no commit.
-All clients and behavior checks use the payloads, so a new commit without source changes repeats none of them.
-A release package such as `go` is its payload with the commit added. `verify_go` proves that and uses its exact bytes.
-scripts/native_stages.py runs each producer in a private tree with only the sources that this file names.
-scripts/native_compile.py is the producer of `compiled`, so later stages can change without compiling the engine again.
+`compiled` holds only the canonical library, complete schema and build record.
+All clients and behavior checks use commit-free payloads, so an unrelated commit repeats none of them.
+A release package such as `go` adds the commit. `verify_go` proves that and uses its exact installed bytes.
+scripts/native_stages.py runs each producer in a private tree with only the sources named here.
 """
 
 from dataclasses import dataclass, replace
@@ -20,12 +20,13 @@ from products import CLIENTS, TARGET
 
 MANIFEST = "crates/c/Cargo.toml"
 LIBRARY = "libterminal_engine_interop.so.1"
-COMPILED = (LIBRARY, "schema.json", "record.tar", "next.so.1", "next-schema.json",
-            "remote_python", "terminal-engine-device", "decoder-properties")
+COMPILED = (LIBRARY, "schema.json", "record.tar")
+COMPATIBILITY = ("next.so.1", "next-schema.json")
+FIXTURES = ("remote_python", "terminal-engine-device", "decoder-properties")
 REPORTS = ("runtime.json", "decoder-report.json", "decoder-sanitized-report.json")
 BASELINE = ("baseline.tar.gz", "baseline.tar.gz.sha256")
 # Change this label when a pass gets a different meaning. Changed proof files need no new label.
-POLICY = "terminal-engine-native-v1"
+POLICY = "terminal-engine-native-v2"
 
 
 @dataclass(frozen=True)
@@ -80,22 +81,21 @@ def _in(directory, *names):
 
 
 def _compiled(root, imported_vt, files):
-    """Return the producer of all Rust output: the library, its compatibility build and the fixtures.
+    """Declare the canonical library producer, without compatibility or fixture work.
 
-    IMPORTED_VT: CI supplies an attested Ghostty VT build. TE_CI_VT_MANIFEST_SHA256 identifies it, so Zig is not used.
+    Imported VT is attested and identified by TE_CI_VT_MANIFEST_SHA256, so it does not need Zig.
     """
     manifests = cargo_inputs.manifests(root, MANIFEST)
     # The notices include the license files beside each local manifest.
     licenses = [name for name in files if Path(name).name.startswith(("LICENSE", "NOTICE", "UPSTREAM"))
                 and (Path(name).parent / "Cargo.toml").as_posix() in manifests]
     return Product(
-        (),
+        ("compiled",),
         (*_COMPILER, *manifests, *cargo_inputs.settings_files(root, manifests), *licenses,
          "crates/c/Cargo.lock", "LICENSE-APACHE", "LICENSE-MIT", *_COMPILER_PATHS, *_SCHEMA,
          *_in("crates/c", "build-library.sh", "build.rs", "dispatch.py", "exports.map", "ffi.rs",
-              "schema-compat.rs", "wait.rs", "sdk", "contract/next-sdk.py", "contract/next-sdk.rs"),
-         *_in("crates/bindings", "src", "examples/remote_python.rs", "licenses",
-              "python/generate.py", "python/native.py"),
+              "schema-compat.rs", "wait.rs", "sdk"),
+         *_in("crates/bindings", "src", "licenses", "python/generate.py", "python/native.py"),
          "crates/remote/src",
          *_in("crates/native/libghostty-vt-sys", "build.rs", "src", "native", "licenses"),
          *_in("crates/native/libghostty-vt", "build.rs", "src"),
@@ -111,6 +111,19 @@ def _compiled(root, imported_vt, files):
                      "LIBGHOSTTY_VT_SYS_OPTIMIZE", "TE_CI_LLD", "TE_CI_VT_MANIFEST_SHA256", "TE_NATIVE_BUILD_EPOCH"),
         external=("cargo_configuration", *(() if imported_vt else ("zig_packages",))), priority=100,
         program=_COMPILER[0])
+
+
+def _rust_products(root, imported_vt, files):
+    library = _compiled(root, imported_vt, files)
+    compatibility = replace(
+        library, stage=("compatibility",),
+        sources=(*library.sources, "crates/c/contract/next-sdk.py", "crates/c/contract/next-sdk.rs"),
+        dependencies=("compiled",), outputs=COMPATIBILITY, priority=0)
+    fixtures = replace(
+        library, stage=("fixtures",),
+        sources=(*library.sources, "crates/bindings/examples/remote_python.rs"),
+        dependencies=("compiled",), outputs=FIXTURES, priority=0)
+    return {"compiled": library, "compatibility": compatibility, "fixtures": fixtures}
 
 
 _KOTLIN_PACKAGE = (*_in("crates/bindings", "generate-bindings.sh", "package-native.sh", "kotlin/CONSUMING.txt",
@@ -169,9 +182,9 @@ _COMPILERS = {
         ("node-dependencies",), (*_STAGES, "crates/bindings/typescript/package.json"), {**_PYTHON, **_NODE},
         priority=50),
     "typescript_compiled": Product(
-        ("typescript-compiled",), (*_STAGES, _HEADER, *_NODE_PACKAGE, *_COMPILER_PATHS),
+        ("typescript-compiled",), (*_STAGES, _HEADER, *_NODE_PACKAGE, *_COMPILER_PATHS, "scripts/node_headers.py"),
         {**_BASE, **_NODE, **_LINK, **_CXX}, ("compiled", "node_dependencies"),
-        outputs=("dist.tar", "bridge.node"), environment=("CXX", "NODE_INCLUDE_DIR"), priority=30),
+        outputs=("dist.tar", "bridge.node"), environment=("CXX",), external=("node_headers",), priority=30),
 }
 
 
@@ -214,7 +227,7 @@ def _runs(stage, language, sources, dependencies, label, priority=0):
     """Return a check that runs one compiled client."""
     return Product((*stage, language), (*_REPLAY, *sources),
                    {**_BASE, **_ELF, "libc": ("ldd", "--version"), **_RUNTIMES[language]},
-                   tuple(dict.fromkeys(("payload_c", "compiled", *dependencies))),
+                   tuple(dict.fromkeys(("payload_c", "fixtures", *dependencies))),
                    external=("jna",) if language == "kotlin" else (),
                    environment=("TE_SDK_SWIFT_RUNTIME_PATH",) if language == "swift" else (),
                    verify=label, priority=priority)
@@ -234,16 +247,19 @@ def _release(language):
     return package, replace(check, commit_bound=True)
 
 
-def declarations(root, baselines, required, bootstrap, imported_vt, files=None):
+def declarations(root, baselines, required, bootstrap, imported_vt, files=None, languages=CLIENTS, stress=False):
     """Return every product by name.
 
     BASELINES maps each supplied role to the SHA-256 of its archive and to the languages that it preserves.
     Roles with the same archive share their replays, because these would run the same bytes twice.
     FILES are the source files of ROOT. An extracted source archive has no Git data and must supply them.
     """
+    languages = tuple(language for language in CLIENTS if language in languages)
+    if not languages:
+        raise ValueError("Select at least one SDK language")
     if files is None:
         files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, text=True).split("\0")[:-1]
-    products = {"compiled": _compiled(root, imported_vt, files), **_COMPILERS,
+    products = {**_rust_products(root, imported_vt, files), **_COMPILERS,
                 **{f"payload_{language}": payload for language, payload in _PAYLOADS.items()},
                 **{f"client_{language}": client for language, client in _CLIENTS.items()}}
     checks = {}
@@ -254,29 +270,35 @@ def declarations(root, baselines, required, bootstrap, imported_vt, files=None):
                                       "conformance.py", "contracts.py", "device-proof.py", "parity.py", "proof.py",
                                       "remote-proof.py", "verify-wheel.py")) if language == "python" else ()
         checks[f"check_{language}"] = _runs(("check",), language, sources,
-                                            (f"client_{language}", *extra), "replacement-sdk", 10)
+                                            ("compatibility", f"client_{language}", *extra), "replacement-sdk", 10)
     abi = Product(("abi",), (*_BASELINE, *_SCHEMA, *_in("crates/c", "exports.map", "run-proof.sh")),
                   {**_BASE, **_CC, **_ELF, "nm": ("nm", "--version"), "pkg_config": ("pkg-config", "--version")},
                   ("payload_c",), environment=("CC",), verify="current-sdk")
     checks["abi"] = abi
     checks["privacy"] = Product(("privacy",), _BASELINE, {**_PYTHON, **_ELF}, ("payload_c",), verify="artifact-privacy")
-    stress = Product(("stress",), (*_STAGES, *_in("crates/c", "stress.c", "stress.sh")), {**_BASE, **_CC},
-                     ("payload_c",), environment=("CC",), verify="lifecycles", priority=-10)
-    checks["stress"] = stress
-    checks["stress_sanitized"] = replace(stress, stage=("stress", "--sanitize"))
-    checks["decoder"] = Product(("decoder",), _STAGES, _PYTHON, ("compiled",), verify="decoder-properties")
+    lifecycle = Product(("stress",), (*_STAGES, *_in("crates/c", "stress.c", "stress.sh")), {**_BASE, **_CC},
+                        ("payload_c",), environment=("CC",), verify="lifecycles", priority=-10)
+    checks["stress"] = lifecycle
+    checks["stress_sanitized"] = replace(lifecycle, stage=("stress", "--sanitize"))
+    checks["decoder"] = Product(("decoder",), _STAGES, _PYTHON, ("fixtures",), verify="decoder-properties")
     replayed = set()
-    for role, (digest, languages) in baselines.items():
+    for role, (digest, baseline_languages) in baselines.items():
         if digest in replayed:
             continue
         replayed.add(digest)
         checks[f"abi_{role}"] = replace(abi, stage=("abi", role), verify=digest)
-        for language in languages:
+        for language in baseline_languages:
             checks[f"replay_{role}_{language}"] = _runs(("replay", role), language, _BASELINE, (), digest)
     products |= checks
     products["reports"] = Product(
         ("reports",), (*_STAGES, _HEADER, "crates/c/decoder", "scripts/report-native-runtime.py"),
         {**_BASE, **_CC, **_ELF}, ("payload_c",), outputs=REPORTS, environment=("CC",))
+    routine = ("abi", "privacy", "decoder", "reports",
+               *(item for language in dict.fromkeys(("c", *languages))
+                 for item in (language, f"check_{language}", f"verify_{language}")),
+               *(("stress", "stress_sanitized") if stress else ()))
+    products["routine"] = Product(("routine", *dict.fromkeys(("c", *languages))), (*_STAGES, *_DISTRIBUTIONS),
+                                  _PYTHON, tuple(dict.fromkeys(routine)), verify="routine-sdk")
     policy = [flag for flag, chosen in (("--required", required), ("--bootstrap", bootstrap)) if chosen]
     products["upgrades"] = Product(
         ("upgrades", *(f"--{role}={digest}" for role, (digest, _) in baselines.items()), *policy),

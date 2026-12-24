@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "repository": "reyamira/terminal-engine",
+  "default_branch": "main",
+  "gate": {
+    "workflow": ".github/workflows/ci.yml",
+    "job": "integration",
+    "name": "CI integration",
+    "integration_id": 15368
+  },
+  "settings": {
+    "actions/permissions": {"enabled": true, "sha_pinning_required": true},
+    "actions/permissions/workflow": {"default_workflow_permissions": "read", "can_approve_pull_request_reviews": false},
+    "immutable-releases": {"enabled": true}
+  },
+  "rulesets": [
+    {
+      "name": "terminal-engine-main",
+      "target": "branch",
+      "enforcement": "active",
+      "bypass_actors": [],
+      "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+      "rules": [
+        {"type": "deletion"},
+        {"type": "non_fast_forward"},
+        {"type": "pull_request", "parameters": {"required_approving_review_count": 0, "dismiss_stale_reviews_on_push": true, "require_code_owner_review": false, "require_last_push_approval": false, "required_review_thread_resolution": true}},
+        {"type": "required_status_checks", "parameters": {"strict_required_status_checks_policy": true, "do_not_enforce_on_create": false, "required_status_checks": [{"context": "CI integration", "integration_id": 15368}]}}
+      ]
+    },
+    {
+      "name": "terminal-engine-release-tags",
+      "target": "tag",
+      "enforcement": "active",
+      "bypass_actors": [],
+      "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+      "rules": [{"type": "deletion"}, {"type": "update"}]
+    }
+  ],
+  "limitations": [
+    "A required check binds the GitHub Actions app, not a specific workflow file. A trusted workflow change can redefine that check.",
+    "Public personal repositories cannot restrict policy file edits to selected maintainers with push rulesets. Repository write access remains a trust boundary.",
+    "No recurring review is required for the solo maintainer. A team can separately enable code-owner review after an eligible independent reviewer exists.",
+    "Immutable releases protect newly published releases. Existing published releases and historical artifacts need separate review; this tool never deletes them.",
+    "Tag protection prevents update and deletion, not creation. Release tooling must still validate the tag commit, actor and approved bytes."
+  ]
+}

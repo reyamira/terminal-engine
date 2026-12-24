@@ -8,9 +8,11 @@
 Each product needs its real host. No product cross-compiles, and Alpine products run in containers of that host.
 scripts/check-native-platform.sh, check-native-musl.sh and check-node-platform.sh are the producers.
 Each one runs in a private tree of its declared inputs, so a missing declaration fails instead of passing.
+Outside Alpine, node_HOST_sdk assembles native_HOST_library instead of compiling the same library again.
+The Alpine images of the two checks differ, so those libraries stay separate.
 
 `check native|node --output DIR` builds and checks the packages of this machine, or of its Alpine container with --musl.
-A later command reuses the finished products, also after a failure. `products SCOPE` prints the checks of a CI scope.
+A later command reuses the finished products, also after a failure.
 """
 
 import argparse
@@ -166,7 +168,7 @@ def _products(files):
                             "crates/c/abi-policy.json", "scripts/release_versions.py"),
                            tools(host, alpine={**build, **_ALPINE_ZIG_TOOL},
                                  native={**_COMPILE, **_PYTHON}),
-                           {"priority": 100}),
+                           {"priority": 100, **({} if host.musl else {"dependencies": (f"native_{name}_library",)})}),
             f"{key}_packages": (host, NODE, "packages", (*scripts, *_PACK, *node),
                                 tools(host, alpine=build, native={
                                     "build": build_identity.probe("settings", "cxx", "ld"), **_PYTHON, **_NODE}),
@@ -258,9 +260,6 @@ def main():
     command.add_argument("kind", choices=("native", "node"))
     command.add_argument("--musl", action="store_true", help="use an Alpine container of this Linux machine")
     command.add_argument("--output", type=Path, required=True, help="new directory for the tested packages")
-    command = commands.add_parser("products", help="print the checks of a scope of native-sdk.yml")
-    command.add_argument("scope", choices=(*GATE, *SCOPES))
-    command.add_argument("--intel", action="store_true")
     command = commands.add_parser("deliveries", help="print the products that a check keeps")
     command.add_argument("check")
     command = commands.add_parser("arrange", help="give recovered products their public file names")
@@ -273,9 +272,6 @@ def main():
             if args.output.exists():
                 raise ValueError(f"The output already exists: {args.output}")
             check(args.kind, args.musl, args.output.absolute())
-        elif args.command == "products":
-            gate = {"clients"} if args.scope in GATE else set()
-            print(",".join(sorted(gate | checks(args.scope, args.intel))))
         elif args.command == "deliveries":
             print(",".join(deliveries(args.check)))
         else:

@@ -69,10 +69,13 @@ def hosted_run(**changes):
             "head_branch": "main", "head_sha": COMMIT, "display_title": f"platform / {COMMIT}",
             "repository": {"full_name": verifier.REPOSITORY},
             "head_repository": {"full_name": verifier.REPOSITORY},
+            "actor": {"login": "maintainer"}, "triggering_actor": {"login": "maintainer"},
             "status": "completed", "conclusion": "success"} | changes
 
 
 def job(name, number=1, **changes):
+    if name in hosted.HISTORICAL_WORKERS:
+        name = f"A readable title / gihon-worker-{name}"
     return {"id": number, "name": name, "run_id": 7, "run_attempt": 1, "head_sha": COMMIT,
             "status": "completed", "conclusion": "success"} | changes
 
@@ -91,7 +94,10 @@ class HostedEvidence(unittest.TestCase):
         jobs[1]["conclusion"] = "failure"
         jobs.append(job(jobs[1]["name"], 99, run_attempt=2))
         record = verifier.platform_evidence(hosted_run(), pages(jobs), COMMIT)
-        self.assertEqual(record["jobs"][jobs[1]["name"]], 99)
+        worker = hosted.worker_id(jobs[1])
+        self.assertEqual(record["jobs"][worker], 99)
+        self.assertEqual(record["attempts"][worker], 2)
+        self.assertEqual(record["identity"], hosted.WORKER_IDENTITY)
         self.assertEqual((record["commit"], record["run_id"]), (COMMIT, 7))
 
     def test_intel_is_optional_but_historical_claims_require_real_success(self):
@@ -107,9 +113,10 @@ class HostedEvidence(unittest.TestCase):
                         dict(run_attempt=0), dict(id=0)):
             with self.subTest(changes), self.assertRaises(ValueError):
                 verifier.platform_evidence(hosted_run(), pages([*jobs[:-1], jobs[-1] | changes]), COMMIT)
-        apple = next(choices for choices in verifier.PLATFORM_JOBS if len(choices) > 1)
+        apple = "native-macos-arm64"
         with self.assertRaises(ValueError):
-            verifier.platform_evidence(hosted_run(), pages([item for item in jobs if item["name"] not in apple]), COMMIT)
+            verifier.platform_evidence(hosted_run(),
+                                      pages([item for item in jobs if hosted.worker_id(item) != apple]), COMMIT)
 
     def test_rejects_untrusted_runs(self):
         for changes in (dict(head_sha="d" * 40), dict(head_branch="topic"), dict(event="push"),
@@ -121,21 +128,93 @@ class HostedEvidence(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 verifier.platform_evidence(hosted_run(**changes), pages(hosted_jobs()), COMMIT)
 
+    def test_source_title_accepts_only_an_exact_commit_and_optional_request_uuid(self):
+        for request in ("a" * 32, "01234567-89ab-4cde-8fab-0123456789ab"):
+            run = hosted_run(display_title=f"platform / {COMMIT} / request {request}")
+            self.assertEqual(hosted.require_source(run, COMMIT, ("platform",)), "platform")
+        for suffix in (" / request ", " / request arbitrary", " / request " + "A" * 32,
+                       " / request " + "a" * 32 + " / extra", " / extra"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                hosted.require_source(hosted_run(display_title=f"platform / {COMMIT}{suffix}"),
+                                      COMMIT, ("platform",))
+
+    def test_platform_lookup_reuses_valid_request_titles_without_dispatch(self):
+        import local_handoff_runs
+
+        directory = temporary(self)
+        invalid = [hosted_run(id=number, display_title=f"platform / {COMMIT}{suffix}")
+                   for number, suffix in enumerate(
+                       (" / request ", " / request invalid", " / request " + "a" * 32 + " / extra"), 10)]
+
+        def github(endpoint, *_options):
+            run_id = int(endpoint.split("/runs/", 1)[1].split("/", 1)[0])
+            return pages([item | {"run_id": run_id} for item in hosted_jobs()])
+
+        for suffix in ("", " / request " + "a" * 32, " / request 01234567-89ab-4cde-8fab-0123456789ab"):
+            valid = hosted_run(display_title=f"platform / {COMMIT}{suffix}")
+            with self.subTest(suffix=suffix), \
+                    patch.object(local_handoff_runs, "trusted_context", return_value="maintainer"), \
+                    patch.object(local_handoff_runs, "runs", return_value=[*invalid, valid]), \
+                    patch.object(handoff, "api", side_effect=github), \
+                    patch.object(local_handoff_runs, "dispatch") as dispatch:
+                selected = local_handoff_runs.ensure_platform(directory, COMMIT, wait=False)
+            self.assertEqual(selected["id"], valid["id"])
+            dispatch.assert_not_called()
+
     def test_successful_run_does_not_hide_missing_coverage(self):
         jobs = hosted_jobs()
-        apple = next(choices for choices in verifier.PLATFORM_JOBS if len(choices) > 1)
+        apple = "native-macos-arm64"
         cases = {
             "skipped": pages([*jobs[:-1], job(jobs[-1]["name"], conclusion="skipped")]),
             "missing": pages(jobs[:-1]),
             "latest attempt failed": pages([*jobs, job(jobs[1]["name"], 99, run_attempt=2, conclusion="failure")]),
             "duplicate": pages([*jobs, job(jobs[1]["name"], 99)]),
-            "both providers": pages([*jobs, job(apple[1], 99)]),
+            "both providers": pages([*jobs, job(apple, 99)]),
             "foreign commit": pages([*jobs[:-1], job(jobs[-1]["name"], head_sha="d" * 40)]),
             "truncated pages": [{"total_count": len(jobs) + 1, "jobs": jobs}],
         }
         for name, listing in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 verifier.platform_evidence(hosted_run(), listing, COMMIT)
+
+    def test_stable_workers_survive_title_changes_but_not_skipped_latest_attempts(self):
+        jobs = hosted_jobs()
+        for item in jobs:
+            item["name"] = "Renamed parent / " + item["name"].replace("A readable title", "Renamed matrix child")
+        record = verifier.platform_evidence(hosted_run(), pages(jobs), COMMIT)
+        self.assertEqual(set(record["jobs"]), {choices[0] for choices in hosted.PLATFORM_JOBS})
+        for conclusion in ("skipped", "failure", "cancelled"):
+            latest = jobs[1] | {"id": 99, "run_attempt": 2, "conclusion": conclusion, "steps": []}
+            with self.subTest(conclusion), self.assertRaises(ValueError):
+                verifier.platform_evidence(hosted_run(), pages([*jobs, latest]), COMMIT)
+        # Human titles cannot substitute for a missing stable worker in a migrated run.
+        jobs[1]["name"] = hosted.HISTORICAL_WORKERS["native-linux-arm64"][0]
+        with self.assertRaises(ValueError):
+            verifier.platform_evidence(hosted_run(), pages(jobs), COMMIT)
+
+    def test_historical_coverage_preserves_its_original_names(self):
+        jobs = [job(hosted.HISTORICAL_WORKERS[choices[0]][0], number)
+                for number, choices in enumerate(hosted.PLATFORM_JOBS, 1)]
+        jobs.append(job(hosted.HISTORICAL_WORKERS["native-macos-x64"][0], 99))
+        record = verifier.platform_evidence(hosted_run(), pages(jobs), COMMIT)
+        self.assertNotIn("identity", record)
+        self.assertEqual(record["jobs"], {item["name"]: item["id"] for item in jobs})
+        evidence = {"local_linux": list(release.LOCAL_STAGES), "hosted_platforms": record}
+        verifier.check_evidence(evidence, {"local_checks": list(release.LOCAL_STAGES)}, COMMIT)
+        historical = {key: value for key, value in record.items() if key != "attempts"}
+        verifier.check_evidence(evidence | {"hosted_platforms": historical},
+                                {"local_checks": list(release.LOCAL_STAGES)}, COMMIT)
+        jobs[-1]["conclusion"] = "skipped"
+        with self.assertRaises(ValueError):
+            verifier.platform_evidence(hosted_run(), pages(jobs), COMMIT)
+
+    def test_platform_approval_binds_dispatch_and_rerun_actors(self):
+        verifier.platform_evidence(hosted_run(), pages(hosted_jobs()), COMMIT, expected_actor="maintainer")
+        for key in ("actor", "triggering_actor"):
+            for value in (None, {"login": "another"}):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    verifier.platform_evidence(hosted_run(**{key: value}), pages(hosted_jobs()), COMMIT,
+                                               expected_actor="maintainer")
 
     def test_signing_requires_local_claims_and_matching_hosted_source(self):
         hosted = verifier.platform_evidence(hosted_run(), pages(hosted_jobs()), COMMIT)
@@ -152,7 +231,9 @@ class HostedEvidence(unittest.TestCase):
         for changes in ({"run_id": 0}, {"run_attempt": 0},
                         {"jobs": hosted["jobs"] | {"invented platform": 99}},
                         {"jobs": hosted["jobs"] | {next(iter(hosted["jobs"])): 0}},
-                        {"jobs": dict.fromkeys(hosted["jobs"], 99)}):
+                        {"jobs": dict.fromkeys(hosted["jobs"], 99)},
+                        {"identity": "invented"}, {"attempts": {}},
+                        {"attempts": dict.fromkeys(hosted["jobs"], 3)}):
             with self.subTest(changes), self.assertRaises(ValueError):
                 verifier.check_evidence(evidence | {"hosted_platforms": hosted | changes},
                                         {"local_checks": claims}, COMMIT)
@@ -207,7 +288,8 @@ class HostedRecovery(unittest.TestCase):
         """Repeat these jobs in a new attempt and copy the others, as GitHub does."""
         self.record["run_attempt"] += 1
         attempt = self.record["run_attempt"]
-        for kept in [item for item in self.jobs if item["run_attempt"] == attempt - 1 and item["name"] not in names]:
+        for kept in [item for item in self.jobs if item["run_attempt"] == attempt - 1
+                     and item["name"] not in names and hosted.worker_id(item) not in names]:
             self.jobs.append(kept | {"id": len(self.jobs) + 1, "run_attempt": attempt})
         for name in names:
             self.execute(name, attempt)
@@ -218,7 +300,7 @@ class HostedRecovery(unittest.TestCase):
                     "workflow_run": {"id": 7, "head_sha": COMMIT}} | changes
         self.artifacts.append(artifact)
         for item in self.jobs:
-            if (item["name"], item["run_attempt"]) == (producer[0], attempt):
+            if (hosted.worker_id(item), item["run_attempt"]) == (producer[0], attempt):
                 item["steps"] = [*item["steps"], {"name": f"gihon-id-{artifact['id']}-ok", "conclusion": "success"}]
         return artifact
 
@@ -275,7 +357,7 @@ class HostedRecovery(unittest.TestCase):
             self.select(hosted.PACKAGE)
 
     def test_only_the_recorded_upload_id_selects_an_artifact(self):
-        package = next(item for item in self.jobs if item["name"] == hosted.PACKAGE[0])
+        package = next(item for item in self.jobs if hosted.worker_id(item) == hosted.PACKAGE[0])
         recorded, = package["steps"]
         for steps in ([], [recorded, recorded], [recorded | {"conclusion": "failure"}],
                       [recorded | {"name": "gihon-id-999-ok"}], [recorded | {"name": "gihon-id--ok"}]):
@@ -378,9 +460,10 @@ class Handoff(unittest.TestCase):
                         "check": {"completed": list(release.LOCAL_STAGES)}}
         self.bundle = handoff.bundle(self.directory, self.receipt)
         self.manifest = handoff.public_manifest(self.receipt, handoff.public_files(self.directory, self.receipt))
+        patched(self, handoff, "trusted_context", return_value="maintainer")
 
     def draft(self, **changes):
-        return handoff.staging_identity(COMMIT) | {"id": 3} | changes
+        return handoff.staging_identity(COMMIT) | {"id": 3, "author": {"login": "maintainer"}} | changes
 
     def github(self, releases, assets=()):
         calls = []
@@ -418,7 +501,8 @@ class Handoff(unittest.TestCase):
 
     def test_stage_never_clobbers_a_different_asset(self):
         asset = {"id": 4, "name": self.bundle.name, "state": "uploaded",
-                 "size": self.bundle.stat().st_size, "digest": "sha256:" + "0" * 64}
+                 "size": self.bundle.stat().st_size, "digest": "sha256:" + "0" * 64,
+                 "uploader": {"login": "maintainer"}}
         self.github([self.draft()], [asset])
         with self.assertRaises(release.ReleaseError):
             handoff.stage(self.directory, self.receipt, self.bundle)
@@ -428,7 +512,7 @@ class Handoff(unittest.TestCase):
         assets = [{"id": 4, "name": self.bundle.name, "state": "starter", "size": 0, "uploader": {"login": uploader}}]
         mutations = []
         uploaded = {"id": 5, "name": self.bundle.name, "state": "uploaded", "size": self.bundle.stat().st_size,
-                    "digest": "sha256:" + handoff.digest(self.bundle)}
+                    "digest": "sha256:" + handoff.digest(self.bundle), "uploader": {"login": "maintainer"}}
 
         def gh(*arguments, output=None):
             if arguments[:2] == ("release", "upload"):
@@ -764,8 +848,9 @@ class BuildHistory(unittest.TestCase):
         def run(*, base, checkpoint_log, **_options):
             self.bases = list(base)
             with checkpoint_log.open("x") as log:
-                for product, pin in finished:
-                    (self.root / f"store/checkpoints/{pin}.json").touch()
+                for index, (product, pin) in enumerate(finished, 1):
+                    (self.root / f"store/checkpoints/{pin}.json").write_text(
+                        json.dumps({"artifacts": dict(finished[:index])}))
                     log.write(json.dumps({"product": product, "digest": pin}) + "\n")
                 log.write('{"product": "la' if truncated else "")
             if failure:
@@ -783,14 +868,14 @@ class BuildHistory(unittest.TestCase):
             with self.subTest(failure), self.assertRaises(type(failure)):
                 self.build(("api", first), ("source", second), failure=failure, truncated=True)
             self.assertEqual(gihon_history.pins(self.record), [second, old])
-        # A complete build replaces every pin that it covers.
+        # New source pins must not discard reusable products from older source inputs.
         self.build(("api", first), ("contracts", first), ("source", new))
         self.assertEqual(self.bases, [second, old])
-        self.assertEqual(gihon_history.pins(self.record), [new])
+        self.assertEqual(gihon_history.pins(self.record), [new, second, old])
         (self.root / f"store/manifests/{new}.json").unlink()
         (self.root / f"store/checkpoints/{new}.json").unlink()
         self.build(("api", new))
-        self.assertEqual(self.bases, [], "a deleted store must allow a fresh build")
+        self.assertEqual(self.bases, [second, old], "deleted pins must not hide surviving reusable products")
 
     def test_interruption_lets_gihon_stop_its_producers(self):
         stopped = self.root / "stopped"
@@ -801,6 +886,19 @@ class BuildHistory(unittest.TestCase):
         with self.assertRaises(SystemExit):
             adapter.launch([sys.executable, "-c", child, stopped], stdout=subprocess.PIPE)
         self.assertTrue(stopped.exists(), "Gihon was killed before it could stop its producers")
+
+
+class ContractInputs(unittest.TestCase):
+    def test_linux_contract_receipt_covers_root_and_nested_host_tests(self):
+        files = (*release_checks.LIBRARIES, "crates/remote", "crates/bindings/src",
+                 "tests/host.rs", "tests/host/transport.rs", "tests/fixtures/data",
+                 "scripts/behavior-producer.sh", release_checks.NATIVE_SCRIPT, "unrelated/file")
+        with patch.object(release_checks, "workspace", return_value=[release_checks.ROOT / "Cargo.toml"]), \
+                patch.object(release_checks, "settings_files", return_value=()):
+            inputs, command = release_checks.linux_check("contracts", files=files)
+        self.assertTrue({"tests/host.rs", "tests/host/transport.rs"} <= set(inputs))
+        self.assertNotIn("unrelated/file", inputs)
+        self.assertEqual(command, ("bash", "scripts/behavior-producer.sh", "all"))
 
 
 class Driver(unittest.TestCase):
@@ -864,24 +962,21 @@ class Driver(unittest.TestCase):
             with self.subTest(receipt=receipt), self.assertRaises(release.ReleaseError):
                 release.check_receipt(receipt, "1.0.0", "0.9.0", COMMIT)
 
-    def test_ambiguous_upload_is_retried_only_on_request(self):
+    def test_publication_passes_exact_checked_archives_with_a_live_source_guard(self):
         release.save(self.state / "verified.json", self.receipt)
-        with self.assertRaises(OSError):
-            release.publish("1.0.0", "0.9.0", resume=False)
-        self.assertEqual(len(self.commands), 1)
-        with self.assertRaisesRegex(release.ReleaseError, "--resume"):
-            release.publish("1.0.0", "0.9.0", resume=False)
-        self.assertEqual(len(self.commands), 1)
-        with self.assertRaises(OSError):
-            release.publish("1.0.0", "0.9.0", resume=True)
-        self.assertEqual(len(self.commands), 2)
-        # Other crates of the same version must not continue this attempt.
-        crates = {"engine": {"path": "x", "sha256": "2"}}
-        release.save(self.state / "verified.json", self.receipt | {"archives": crates})
-        with patch.object(release, "checked_archives", return_value=crates), \
-                self.assertRaisesRegex(release.ReleaseError, "different inputs"):
-            release.publish("1.0.0", "0.9.0", resume=True)
-        self.assertEqual(len(self.commands), 2)
+        upload = patched(self, registry_packages, "publish_archives")
+        release.publish("1.0.0", "0.9.0", resume=False)
+        self.assertEqual(upload.call_args.args, ([Path("x")], "1.0.0", COMMIT))
+        self.assertEqual(upload.call_args.kwargs["state_directory"], self.state / "publications/1.0.0")
+        release.private_artifacts.assert_called_once_with([Path("x")])
+        guard = upload.call_args.kwargs["guard"]
+        guard()
+        with patch.object(release, "clean_pushed_main", return_value="d" * 40), \
+                self.assertRaisesRegex(release.ReleaseError, "source changed"):
+            guard()
+        self.stale = {"api"}
+        with self.assertRaisesRegex(release.ReleaseError, "api"):
+            guard()
 
     def test_checks_get_pinned_sources_but_no_prebuilt_vt_or_credentials(self):
         archive, dependencies = self.state / "ghostty.tar.gz", self.state / "deps"
@@ -1005,14 +1100,13 @@ class Installer(unittest.TestCase):
 class NpmRelease(unittest.TestCase):
     """Only signed bytes of a stable release on main reach npm, and success needs those public bytes."""
 
-    TAG, VERSION, MAIN = "v2.1.0", "2.1.0", "e" * 40
+    TAG, VERSION, MAIN = "v2.1.0", "2.1.0", COMMIT
 
     def setUp(self):
         self.archive = npm.archive_name(self.VERSION)
         self.record = {"id": 5, "tag_name": self.TAG, "draft": False, "prerelease": False}
         self.refs = {f"git/ref/tags/{self.TAG}": {"object": {"type": "tag", "sha": "b" * 40}},
                      f"git/tags/{'b' * 40}": {"object": {"type": "commit", "sha": COMMIT}}}
-        self.merge_base = COMMIT
         self.files = {self.archive: self.package(), npm.ATTESTATION: b"{}"}
         self.statement = {}
         self.metadata = {"dist-tags": {"latest": "2.0.0"}, "versions": {}}
@@ -1036,8 +1130,6 @@ class NpmRelease(unittest.TestCase):
 
     def api(self, url):
         path = url.removeprefix(handoff.endpoint(""))
-        if path == f"compare/{COMMIT}...{self.MAIN}":
-            return {"merge_base_commit": {"sha": self.merge_base}}
         if path.startswith("releases/5/assets"):
             return [{"id": name, "name": name, "state": "uploaded", "size": len(content),
                      "digest": "sha256:" + hashlib.sha256(content).hexdigest()} for name, content in self.files.items()]
@@ -1082,7 +1174,8 @@ class NpmRelease(unittest.TestCase):
         for name, change, message in (
                 ("prerelease", lambda: self.record.update(prerelease=True), "not a published stable"),
                 ("draft", lambda: self.record.update(draft=True), "not a published stable"),
-                ("commit outside main", lambda: setattr(self, "merge_base", "d" * 40), "not on main"),
+                ("commit differs from approved main",
+                 lambda: self.refs[f"git/tags/{'b' * 40}"]["object"].update(sha="d" * 40), "(?i)commit"),
                 ("unsigned release", lambda: self.files.pop(npm.ATTESTATION), "exactly one asset"),
                 ("missing package", lambda: self.files.pop(self.archive), "exactly one asset"),
                 ("changed bytes", lambda: self.files.update({self.archive: self.package(description="x")}), "bind"),

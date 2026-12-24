@@ -3,13 +3,11 @@
 
 import argparse
 from dataclasses import dataclass
-import filecmp
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -18,7 +16,8 @@ import tempfile
 
 sys.dont_write_bytecode = True
 from artifact_privacy import require_private
-from browser_package import (BROWSER, HOST_BINARIES, MODULE_PATHS, MODULES, WASM_FILES, notices, sdk_name,
+from browser_compile import build_environment, place_module, run
+from browser_package import (BROWSER, HOST_BINARIES, MODULE_PATHS, MODULES, notices, sdk_name,
                              validate, validate_archive)
 from package_files import ROOT, checksums
 
@@ -35,29 +34,6 @@ class BuildContext:
         return host_name(self)
 
 
-def run(*args, cwd=ROOT, capture=False, env=None):
-    print("+ " + shlex.join(map(str, args)), file=sys.stderr, flush=True)
-    return subprocess.run(list(map(str, args)), cwd=cwd, env=env, check=True, text=True,
-                          stdout=subprocess.PIPE if capture else sys.stderr).stdout
-
-
-def build_environment():
-    host = next(line.removeprefix("host: ") for line in run("rustc", "-vV", capture=True).splitlines()
-                if line.startswith("host: "))
-    if not host.endswith("-linux-gnu"):
-        raise ValueError(f"Browser host artifacts require GNU/Linux, got {host}")
-    if os.environ.get("CARGO_BUILD_TARGET", host) != host:
-        raise ValueError("Build browser host artifacts without a foreign CARGO_BUILD_TARGET")
-    if "DOCS_RS" in os.environ or os.environ.get("GHOSTTY_SOURCE_DIR"):
-        raise ValueError("Unset DOCS_RS and GHOSTTY_SOURCE_DIR; artifacts need pinned native inputs")
-    baseline = os.environ.get("TERMINAL_ENGINE_GLIBC", "")
-    if baseline and not re.fullmatch(r"2\.[0-9]+", baseline):
-        raise ValueError("TERMINAL_ENGINE_GLIBC must be 2.MINOR")
-    env = dict(os.environ)
-    env["CARGO_TARGET_DIR"] = str(Path(env.get("CARGO_TARGET_DIR", ROOT / "target/graphics")).resolve())
-    return host, baseline, env
-
-
 def preflight(release_version=None):
     return BuildContext(validate(release_version), *build_environment())
 
@@ -72,27 +48,8 @@ def host_name(context):
     return name + (f"-glibc{context.baseline}" if context.baseline else "")
 
 
-def copy_changed(source, destination):
-    """Keep Cargo's include_bytes! inputs fresh only when their bytes change."""
-    if destination.is_file() and filecmp.cmp(source, destination, shallow=False):
-        return
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination)
-
-
-def place_module(source, variant, destination):
-    for name in WASM_FILES[variant]:
-        copy_changed(source / name, destination / name)
-
-
-def build_wasm(variant, out_dir):
-    out_dir.mkdir(parents=True, exist_ok=True)
-    run("bash", BROWSER / "build.sh", f"--{variant}", "--output", out_dir)
-    if {path.name for path in out_dir.iterdir()} != set(WASM_FILES[variant]):
-        raise ValueError(f"Unexpected {variant} WASM producer output")
-
-
 def pack_sdk(base_dir, webgpu_dir, out_file):
+    from browser_release_checks import check_sdk
     package = validate()
     out_file.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".sdk-", dir=out_file.parent) as temporary:
@@ -122,37 +79,9 @@ def pack_sdk(base_dir, webgpu_dir, out_file):
         archive = stage / sdk_name(package)
         require_private([archive])
         validate_archive(archive)
+        check_sdk(archive)
         shutil.move(archive, out_file)
     return out_file
-
-
-def build_host(base_dir, out_dir):
-    host, baseline, env = build_environment()
-    place_module(base_dir, "base", BROWSER / "example/pkg")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    build = ["cargo", "build"]
-    if baseline:
-        build = ["cargo", "zigbuild", "--target", f"{host}.{baseline}"]
-    command = ["bash", str(ROOT / "scripts/native-build-env.sh"), "--cargo", str(ROOT),
-               *build, "--release", "--locked", "--manifest-path", str(BROWSER / "host/Cargo.toml"),
-               "--features", "bundled-assets,iroh", "--bins", "--message-format=json-render-diagnostics"]
-    print("+ " + shlex.join(command), file=sys.stderr, flush=True)
-    expected = set(HOST_BINARIES)
-    with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True) as process:
-        for line in process.stdout:
-            event = json.loads(line)
-            if event["reason"] == "compiler-artifact" and event.get("executable"):
-                target = event["target"]["name"]
-                if target in expected:
-                    shutil.copyfile(event["executable"], out_dir / target)
-                    (out_dir / target).chmod(0o755)
-                    expected.remove(target)
-            elif event["reason"] == "compiler-message":
-                print(event["message"].get("rendered", ""), file=sys.stderr, end="")
-        if process.wait():
-            raise subprocess.CalledProcessError(process.returncode, command)
-    if expected:
-        raise ValueError(f"Missing browser binaries: {sorted(expected)}")
 
 
 def platform_info(binaries, host, baseline):
@@ -175,6 +104,7 @@ def platform_info(binaries, host, baseline):
 
 
 def pack_host(binaries_dir, out_file, commit, dirty):
+    from browser_release_checks import check_host
     context = preflight()
     out_file.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".host-", dir=out_file.parent) as temporary:
@@ -186,6 +116,7 @@ def pack_host(binaries_dir, out_file, commit, dirty):
         for binary in HOST_BINARIES:
             shutil.copyfile(binaries_dir / binary, binaries / binary)
             (binaries / binary).chmod(0o755)
+        check_host(binaries / "terminal-engine-browser-host")
         (bundle / "PLATFORM.txt").write_text(platform_info(binaries.iterdir(), context.host, context.baseline))
         notices(bundle, [(BROWSER / "Cargo.toml", "wasm32-unknown-unknown", ()),
                          (BROWSER / "host/Cargo.toml", context.host)])
@@ -262,16 +193,10 @@ def main():
     metadata_parser = commands.add_parser("metadata")
     metadata_parser.add_argument("output", type=Path)
     metadata_parser.add_argument("--release-version")
-    wasm = commands.add_parser("wasm")
-    wasm.add_argument("variant", choices=WASM_FILES)
-    wasm.add_argument("output", type=Path)
     sdk = commands.add_parser("sdk")
     sdk.add_argument("base", type=Path)
     sdk.add_argument("webgpu", type=Path)
     sdk.add_argument("output", type=Path)
-    binaries = commands.add_parser("host-binaries")
-    binaries.add_argument("base", type=Path)
-    binaries.add_argument("output", type=Path)
     host = commands.add_parser("host")
     host.add_argument("binaries", type=Path)
     host.add_argument("commit")
@@ -292,12 +217,8 @@ def main():
     try:
         if args.command == "metadata":
             metadata(args.output.resolve(), args.release_version)
-        elif args.command == "wasm":
-            build_wasm(args.variant, args.output.resolve())
         elif args.command == "sdk":
             pack_sdk(args.base.resolve(), args.webgpu.resolve(), args.output.resolve())
-        elif args.command == "host-binaries":
-            build_host(args.base.resolve(), args.output.resolve())
         elif args.command == "host":
             pack_host(args.binaries.resolve(), args.output.resolve(), args.commit, args.dirty == "true")
         else:

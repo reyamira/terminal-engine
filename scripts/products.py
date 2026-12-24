@@ -27,6 +27,8 @@ class Context:
 
     policy: str = "routine"  # The policy and the baselines of the seven-SDK gate.
     baseline: str = "none"
+    clients: str = "all"  # Installed SDK languages; ABI or shared-native changes require all.
+    stress: bool = False  # Lifecycle changes and explicit full/release validation run long native stress.
     glibc: str = "2.28"  # The GNU/Linux baseline of the browser host archive.
     release: bool = False  # Require release-prepared versions in the browser archives.
     # Only local commands select the settings below. Hosted requests keep these values.
@@ -39,6 +41,7 @@ class Context:
 
 # Workflows and CI scripts choose compilers and settings, so every hosted check also depends on them.
 _DEFINITION = (".github/", "scripts/ci.py", "scripts/ci_graph.py", "scripts/ci-check.sh", "scripts/products.py",
+               "scripts/validation_policy.py", "scripts/repository_policy.py", "scripts/integration_proof.py",
                "scripts/gihon.py", "scripts/install_zig.py", "scripts/build_identity.py", "scripts/cargo_inputs.py")
 
 
@@ -159,6 +162,9 @@ AREAS = (
 
     # CI configuration that every job depends on.
     _area(ROUTINE, "scripts/products.py", "scripts/ci.py", "scripts/ci_graph.py", "scripts/test-ci.py",
+          "scripts/validation_policy.py", "scripts/test-validation-policy.py", "scripts/test-ci-graph.py",
+          "scripts/repository_policy.py", "scripts/test-repository-policy.py",
+          "scripts/integration_proof.py", "scripts/test-integration-proof.py",
           "scripts/ci-check.sh", "scripts/ci-vt.py", "scripts/ci-vt-package.sh", "scripts/gihon.py",
           "scripts/build_identity.py", "scripts/install_zig.py"),
 
@@ -183,15 +189,24 @@ AREAS = (
           "scripts/fixtures/registry-consumer/", "scripts/check-path-reproducibility.py",
           "scripts/package-tools.sh", "scripts/package-tools-producer.sh", "scripts/install-native-sdk.sh", "scripts/install-vt.sh",
           "scripts/test-release-tools.py"),
+    _area({"release"}, "scripts/release_publication.py", "scripts/crate_publication.py", "scripts/tool_compile.py",
+          "scripts/tool_probe.py",
+          "scripts/local_handoff_runs.py", "scripts/local_handoff_abandon.py", "scripts/local_release_state.py",
+          "scripts/release_coordinator.py", "scripts/test-publication.py", "scripts/test-release-coordinator.py",
+          "scripts/test-local-handoff.py", "scripts/local_recovery_tests.py", "scripts/test-native-graph.py",
+          "scripts/test-native-platforms.py",
+          "scripts/test-native-recovery.py", "scripts/test-browser-release.py"),
     # The product graph of the seven SDKs. The local browser and release graphs share its helpers.
     _area({"clients", "release"}, "scripts/gihon_packages.py", "scripts/gihon_native_inputs.py",
-          "scripts/gihon_history.py", "scripts/cargo_inputs.py"),
+          "scripts/gihon_history.py", "scripts/cargo_inputs.py", "scripts/node_headers.py",
+          "scripts/native_recovery.py"),
     # The hosted source job and the local release run the same package and consumer check.
     _area({"source"}, "scripts/check-source-consumer.sh", "scripts/package-source.sh",
           "scripts/check-external-consumer.sh", "scripts/check-external-consumer-producer.sh",
           "scripts/source_inventory.py"),
     _area({"browser", "clients", "release"}, "scripts/package_files.py"),
-    _area({"browser", "release"}, "scripts/browser_package.py", "scripts/browser_stages.py"),
+    _area({"browser", "release"}, "scripts/browser_package.py", "scripts/browser_stages.py",
+          "scripts/browser_compile.py", "scripts/browser_release_checks.py"),
     _area({"browser", "clients", "release", "source"}, "scripts/release_versions.py"),
     _area({"clients", "release"}, "scripts/build_lock.py", "scripts/native_distributions.py"),
     _area({"clients", "privacy", "release"}, "scripts/native_package.py"),
@@ -201,7 +216,7 @@ AREAS = (
     _area({"privacy"}, "scripts/test-artifact-privacy.py", "scripts/test-artifact-sensitive.py"),
 
     # Engine. A change does not select the slow SDK job, although that job compiles the engine.
-    _area({"source", "gpu", "wasm"}, "src/graphics/", "src/graphics.rs", "crates/vendor/glyphon/",
+    _area({"source", "core", "gpu", "wasm"}, "src/graphics/", "src/graphics.rs", "crates/vendor/glyphon/",
           outdates=REUSABLE),
     _area(CONTRACTS | {"source"}, "src/automation/", "src/document/", outdates=REUSABLE),
     _area(CONTRACTS | {"source", "host"}, "src/transport/pty/", "resources/", outdates=REUSABLE),
@@ -223,9 +238,10 @@ AREAS = (
           "scripts/native*", "scripts/check-native-*", "scripts/report-native-*",
           "scripts/replay-native-*", "scripts/sdk-*"),
 
-    # Browser products. Pages, fonts and package metadata reach no compiled check.
+    # Browser pages and fonts need no compilation. The WASM runtime checks read package.json.
     _area({"source", "browser", "host"}, "crates/wasm/host/"),
     _area({"source", "browser"}, "crates/wasm/example/bashkit/"),
+    _area({"source", "browser", "wasm"}, "crates/wasm/package.json"),
     _area({"source", "browser", "wasm"}, "crates/wasm/src/", "crates/wasm/Cargo.toml", "crates/wasm/Cargo.lock",
           *(f"crates/wasm/checks/{name}.mjs" for name in ("replay", "input", "local", "delta", "packed")),
           "crates/wasm/example/*.js"),

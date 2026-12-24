@@ -201,6 +201,8 @@ Exact sibling versions prevent accidental substitution. Rust import names stay u
 Consumers need no workspace `[patch]`.
 
 See [distribution and release preparation](https://github.com/reyamira/terminal-engine/blob/v2.0.0/docs/distribution.md) for source archives, Python wheels, consumer checks, and registry releases.
+Maintainers: use [`release.py ship` and `resume`](docs/distribution.md#ship-and-resume) for checked builds, signing and exact-byte publication.
+Use the [focused development guide](docs/development.md) for local checks and [manual diagnostics](docs/distribution.md#hosted-validation-and-export-diagnostics) for selected hosts.
 See [performance checks](https://github.com/reyamira/terminal-engine/blob/v2.0.0/docs/performance.md) for scoped measurements and their limits.
 See the [rendering parity audit](https://github.com/reyamira/terminal-engine/blob/v2.0.0/docs/rendering-parity.md) before replacing a native renderer.
 

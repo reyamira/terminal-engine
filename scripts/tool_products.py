@@ -16,7 +16,8 @@ import build_identity
 from cargo_inputs import empty_files
 from gihon import add_arguments
 from products import Context, definition
-from release_checks import source_files
+from release_checks import LIBRARIES, source_files, workspace_files
+from tool_compile import BINARIES
 
 ROOT = Path(__file__).resolve().parents[1]
 HOSTS = {
@@ -33,6 +34,9 @@ ENVIRONMENT = ("DEVELOPER_DIR", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "WGPU_BAC
                "WGPU_ADAPTER_NAME", "XDG_RUNTIME_DIR")
 
 
+PROBE = "scripts/tool_probe.py"  # Runs in isolated product trees, so it needs only build_identity.SOURCES.
+
+
 def name(kind, host):
     return kind + "_" + host.replace("-", "_")
 
@@ -45,7 +49,9 @@ def declarations(files, context):
     """Declare identical recipes on each host; only selected products probe tools."""
     if context.tools_glibc and not re.fullmatch(r"2\.[0-9]+", context.tools_glibc):
         raise ValueError("TERMINAL_ENGINE_GLIBC must be 2.MINOR")
-    inputs = sorted(set(source_files(files)) | set(definition(files)) | set(build_identity.SOURCES))
+    inputs = sorted(set(source_files(files)) | set(definition(files)) | set(build_identity.SOURCES) | {PROBE})
+    compilation = sorted({*workspace_files(*LIBRARIES, files=files), "scripts/tool_compile.py",
+                          "scripts/native-build-env.sh", PROBE, *build_identity.SOURCES})
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
     products = {}
     native = bool(NATIVE_FEATURES.intersection(context.external_features.split(","))) or context.external_acceptance != "none"
@@ -57,7 +63,7 @@ def declarations(files, context):
                 "--gpu", context.external_gpu]
         if context.external_source:
             args += ["--source", context.external_source]
-        probe = ["python3", "-B", "scripts/tool_products.py", "probe", "consumer", target,
+        probe = ["python3", "-B", PROBE, "consumer", target,
                  context.external_source, context.external_features, context.external_acceptance]
         products[consumer] = {
             "generated": inputs, "isolated": True, "empty_files": empty_files(ROOT, inputs),
@@ -75,42 +81,27 @@ def declarations(files, context):
             continue
         suffix = f"-glibc{context.tools_glibc}" if context.tools_glibc else ""
         archive = f"terminal-engine-tools-{version}-{target}{suffix}.tar.gz"
-        products[name("tools_archive", host)] = {
-            "generated": inputs, "isolated": True, "empty_files": empty_files(ROOT, inputs),
-            "requires": [host], "target": target, "outputs": [archive],
+        binary = name("tools_binaries", host)
+        products[binary] = {
+            "generated": compilation, "isolated": True, "empty_files": empty_files(ROOT, compilation),
+            "requires": [host], "target": target, "outputs": [*BINARIES, "PLATFORM.txt"],
             "tools": {"build": build_identity.probe(*compiler, f"std={target}", *native_inputs),
-                      "inputs": ["python3", "-B", "scripts/tool_products.py", "probe", "tools", target,
-                                 context.tools_glibc]}, "environment": ENVIRONMENT,
+                      "inputs": ["python3", "-B", PROBE, "tools", target, context.tools_glibc]},
+            "environment": ENVIRONMENT,
             "settings": {"glibc": context.tools_glibc},
             "command": ["env", f"TERMINAL_ENGINE_GLIBC={context.tools_glibc}",
-                        "bash", "scripts/package-tools-producer.sh"],
+                        "python3", "-B", "scripts/tool_compile.py"],
+        }
+        products[name("tools_archive", host)] = {
+            "generated": inputs, "isolated": True, "empty_files": empty_files(ROOT, inputs),
+            "requires": [host], "target": target, "outputs": [archive], "dependencies": [binary],
+            "tools": {"inputs": ["python3", "-B", PROBE, "archive", target]},
+            "environment": [*ENVIRONMENT, "SOURCE_DATE_EPOCH"],
+            "settings": {"glibc": context.tools_glibc},
+            "command": ["env", f"TERMINAL_ENGINE_GLIBC={context.tools_glibc}", f"TE_TOOLS_HOST={host}",
+                        f"TE_TOOLS_TARGET={target}", "bash", "scripts/package-tools-producer.sh"],
         }
     return products
-
-
-def external_digest(source):
-    """Identify external source bytes without hashing its compiler outputs or Git metadata."""
-    source = Path(source)
-    listing = subprocess.check_output([sys.executable, "-B", source / "scripts/source_inventory.py", "list"],
-                                      cwd=source, text=True).splitlines()
-    from cargo_inputs import digest
-    return digest((path, source / path) for path in listing)
-
-
-def probe(kind, target, *arguments):
-    """Probe real compilers, external source content and the native inputs they consume."""
-    result = {"python": {"version": sys.version, "program": build_identity.file_digest(sys.executable)},
-              "bash": build_identity.selected("bash", "--version")}
-    if kind == "tools":
-        for tool in ("tar", "gzip", "readelf"):
-            result[tool] = build_identity.selected(tool, "--version")
-        if arguments[0]:
-            result["cargo_zigbuild"] = {
-                "program": build_identity.selected("cargo-zigbuild"),
-                "version": subprocess.check_output(["cargo", "zigbuild", "--version"], text=True).strip()}
-    elif arguments[0]:
-        result["source"] = external_digest(arguments[0])
-    print(json.dumps(result, sort_keys=True))
 
 
 def controls(parser, recovery=False):
@@ -156,9 +147,6 @@ def deliver(product, pin, args):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "probe":
-        probe(*sys.argv[2:])
-        return
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     tools = sub.add_parser("tools", help="build or recover the GNU/Linux host tools archive")

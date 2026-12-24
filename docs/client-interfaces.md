@@ -464,7 +464,7 @@ The engine package version and C ABI version are independent. See [native distri
 Run the check on x86-64 Linux with glibc. Select a new output directory:
 
 ```sh
-TE_SDK_OUTPUT=target/sdk-check bash scripts/check-native-sdks.sh
+TE_SDK_FULL=1 TE_SDK_OUTPUT=target/sdk-check bash scripts/check-native-sdks.sh
 ```
 
 Prepare the pinned Gihon program first. See [Build and reuse SDK packages with Gihon](distribution.md#build-and-reuse-sdk-packages-with-gihon).
@@ -477,6 +477,12 @@ Set `JNA_JAR` to the JNA runtime jar.
 The check installs clients outside the checkout and exercises local PTYs, private remote hosts and approved device applications.
 It runs the same installed clients against a replacement library. No language is optional.
 The gate also tests a simulated newer ABI minor with extra declarations and different Rust optimization settings.
+`TE_SDK_FULL=1` selects every language, lifecycle checks and private baseline capture.
+Without it, the routine gate checks the selected current clients without saving a private baseline.
+Set `TE_SDK_PRODUCTS` to distinct comma-separated names for a focused routine check.
+The names are `c`, `python`, `swift`, `kotlin`, `typescript`, `go` and `csharp`.
+Use `all` for every language. Add `TE_SDK_STRESS=1` for lifecycle stress in a routine check.
+Routine checks do not establish first/latest stable upgrade compatibility.
 To run one check, name its product. This also builds the packages that the check needs:
 
 ```sh
@@ -507,7 +513,7 @@ Use only trusted baselines: the archive contains executable code. A checksum doe
 For each later candidate on the same target, run:
 
 ```sh
-TE_SDK_OUTPUT=target/sdk-check TE_SDK_BASELINE=/path/to/baseline.tar.gz bash scripts/check-native-sdks.sh
+TE_SDK_FULL=1 TE_SDK_OUTPUT=target/sdk-check TE_SDK_BASELINE=/path/to/baseline.tar.gz bash scripts/check-native-sdks.sh
 ```
 
 This checks the current clients and replays the saved clients without regenerating or relinking them.
@@ -517,6 +523,7 @@ Neither check publishes packages or certifies other platforms.
 For stable release validation, select the preserved first and latest stable baselines:
 
 ```sh
+TE_SDK_FULL=1 \
 TE_SDK_REQUIRE_BASELINES=1 \
 TE_SDK_BASELINE_FIRST=/trusted/first/baseline.tar.gz \
 TE_SDK_BASELINE_LATEST=/trusted/latest/baseline.tar.gz \
@@ -532,13 +539,9 @@ Use the release workflow's explicit bootstrap option only for the first stable d
 `TE_SDK_BASELINE_BOOTSTRAP=1` implements that decision in the gate; it does not authorize repeating bootstrap.
 Later releases must not replace missing baselines with current clients.
 
-For preview-to-candidate checks, an independent 1.6.0 baseline exists in successful main run
-[`51136584684`](https://github.com/reyamira/terminal-engine/actions/runs/51136584684).
-Its source commit is `0f5c8c2a418885750811494fde91b2e767eb807c`.
-Artifact `17581575969` contains all seven clients and the full SDK.
-Its `baseline.tar.gz` SHA-256 is `e136bc4bba188a097916a68214021186766a0c59d866a942ac5b630106eb4ab5`.
-This is preview evidence, not a stable release baseline. CI artifact retention can expire.
-Retain a verified offline copy before relying on it.
+Keep accepted baselines and independently recorded digests in private durable storage.
+New hosted runs do not publish compiled client baselines as downloadable artifacts.
+Historical preview clients cannot replace the accepted first and latest stable baselines.
 
 ### Build JavaScript/TypeScript, Go and C# packages
 

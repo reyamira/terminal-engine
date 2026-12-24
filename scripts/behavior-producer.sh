@@ -44,12 +44,25 @@ run_modules() {
 # Keep one feature graph per group. Cargo merges the features of packages built together:
 # with bindings, remote tests would use sharded PTY I/O instead of their dedicated workers.
 if selected core; then
-    # Input, transport, service lifetime, views and durable replay.
-    run_modules core -p terminal-engine --lib --features history-store,automation -- \
+    core=(-p terminal-engine --features "history-store,automation,render-cpu")
+    # Build the library and the real external-host target together. Filters belong
+    # only to the library: applying them to host would silently skip its contracts.
+    te_native_timed 'core build' cargo test --locked --no-run "${core[@]}" --lib --test host
+    # Input, transport, service lifetime, views, durable replay and CPU raster output.
+    run_modules core "${core[@]}" --lib -- \
         interaction:: transport::pty::group:: runtime::attachment:: \
         runtime::scheduler::service:: runtime::session::transport:: runtime::session::view:: \
         runtime::session::resources:: automation::sequence:: fresh_prompt primary_prompt_state \
-        program_timeline_captures document:: observation::recording::
+        program_timeline_captures document:: observation::recording:: \
+        cpu_renders_independent_view_and_rejects_texture \
+        cpu_only_auto_falls_back_but_explicit_gpu_fails \
+        cpu_pixels_apply_faint_over_color_and_replace_transparent_retained_rows \
+        typography_cpu_pixels_follow_baseline_offset_and_cell_spacing \
+        detached_cpu_output_matches_live_search_and_images_after_source_drop
+    te_native_timed 'host integration' cargo test --locked "${core[@]}" --test host
+    # Exercise the safe wrapper itself, not just engine callers of that wrapper.
+    run_modules 'VT wrapper' -p terminal-engine-vt --features osc-context,auto-png --lib -- \
+        terminal::tests:: effect::tests:: render::tests:: snapshot::tests:: paste::tests::
 fi
 
 if selected remote; then

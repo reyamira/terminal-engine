@@ -507,9 +507,16 @@ def main(argv=None):
     add_arguments(parser)
     parser.add_argument("--prepare-crate", action="store_true",
                         help="prepare the checksum-pinned public crate, with offline reuse of a valid program")
+    parser.add_argument("--prepare-key", action="store_true",
+                        help="print the bootstrap cache identity without preparing or running a program")
     parser.add_argument("--request", help="check a transferred plan request against the public bootstrap identity")
     args = parser.parse_args(argv)
     try:
+        if args.prepare_key:
+            if args.prepare_crate or args.request or args.gihon or args.gihon_sha256:
+                raise ValueError("--prepare-key cannot prepare or select a program")
+            print(PREPARED_KEY)
+            return
         if args.request is not None:
             verify_request(json.loads(args.request))
         program, digest, record = args.gihon, args.gihon_sha256, None

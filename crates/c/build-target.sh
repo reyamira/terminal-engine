@@ -3,11 +3,12 @@
 set -euo pipefail
 here=$(cd -P "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-if (( $# != 2 )) || [[ $2 != /* || -L $2 || ( -e $2 && ! -d $2 ) ]]; then
-    echo 'Usage: bash crates/c/build-target.sh RUST_TARGET EMPTY_ABSOLUTE_PREFIX' >&2
+if ! { (( $# == 2 )) || { (( $# == 4 )) && [[ $3 == --library && -f $4 ]]; }; } ||
+    [[ $2 != /* || -L $2 || ( -e $2 && ! -d $2 ) ]]; then
+    echo 'Usage: bash crates/c/build-target.sh RUST_TARGET EMPTY_ABSOLUTE_PREFIX [--library BUILT_LIBRARY]' >&2
     exit 2
 fi
-target=$1 prefix=$2
+target=$1 prefix=$2 built=${4:-}
 case $target in
     x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|\
     x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)
@@ -26,7 +27,12 @@ export LC_ALL=C
 umask 022
 python=${PYTHON:-python3}
 mkdir -p "$prefix/lib/pkgconfig" "$prefix/include"
-bash "$here/build-library.sh" release directory "$prefix/lib/$library" --target "$target"
+# A prebuilt library must come from the same release and directory build of this target.
+if [[ -n $built ]]; then
+    install -m755 "$built" "$prefix/lib/$library"
+else
+    bash "$here/build-library.sh" release directory "$prefix/lib/$library" --target "$target"
+fi
 if [[ $target == *-linux-* ]]; then
     ln -s "$library" "$prefix/lib/libterminal_engine_interop.so"
 fi

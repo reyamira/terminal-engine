@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stage accepted private native baselines and validate local native outputs."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -11,10 +12,12 @@ import shutil
 import sys
 import tarfile
 import tomllib
+import tempfile
 
 sys.dont_write_bytecode = True
 from products import CLIENTS, DISTRIBUTIONS, package_name
 from release_versions import parse_version
+from local_release_state import private_directory, save, save_bytes, sync_directory
 
 REPOSITORY = "reyamira/terminal-engine"
 TARGET = "linux-x86_64-glibc"
@@ -28,7 +31,9 @@ def sha256(path):
 
 
 def _selection(index=None):
-    index = Path(index or os.environ.get("TE_STABLE_BASELINE_INDEX", DEFAULT_INDEX)).expanduser().resolve(strict=True)
+    index = Path(index or os.environ.get("TE_STABLE_BASELINE_INDEX", DEFAULT_INDEX)).expanduser().absolute()
+    if index.is_symlink() or index.resolve(strict=True) != index:
+        raise ValueError("The accepted baseline index must not use symlinks")
     record = json.loads(index.read_text())
     if record.get("schema") != 1 or record.get("repository") != REPOSITORY:
         raise ValueError("Invalid accepted native baseline index")
@@ -45,7 +50,10 @@ def _selection(index=None):
             relative = Path(item[key])
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError(f"The {role} baseline {key} must stay inside its private index directory")
-            path = (index.parent / relative).resolve(strict=True)
+            unresolved = index.parent / relative
+            path = unresolved.resolve(strict=True)
+            if unresolved.is_symlink() or unresolved.absolute() != path:
+                raise ValueError(f"The {role} baseline {key} must not use symlinks")
             if not path.is_relative_to(index.parent) or not path.is_file():
                 raise ValueError(f"The {role} baseline {key} leaves its private index directory")
             paths[key] = path
@@ -170,8 +178,8 @@ def validate_output(root, commit, version):
     archive = private / "baseline.tar.gz"
     if archive.is_symlink() or not archive.is_file():
         raise ValueError("Missing private seven-client baseline")
-    digest = sha256(archive)
-    if archive.with_name(archive.name + ".sha256").read_text() != f"{digest}  {archive.name}\n":
+    archive_digest = sha256(archive)
+    if archive.with_name(archive.name + ".sha256").read_text() != f"{archive_digest}  {archive.name}\n":
         raise ValueError("Private candidate baseline checksum mismatch")
     hashes, records, links = _baseline_contents(archive)
     baseline, sdk, upgrades = (records[name] for name in ("baseline.json", "sdk/BUILD.json", "upgrade-baselines.json"))
@@ -243,7 +251,74 @@ def validate_output(root, commit, version):
         for name in ("replay.sh", "schema.json"):
             if f"clients/{language}/{name}" not in hashes:
                 raise ValueError(f"Private baseline lacks the {language} replay client")
-    return {"sha256": digest, "version": version, "commit": commit, "glibc": baseline["glibc"], "languages": LANGUAGES}
+    return {"sha256": archive_digest, "version": version, "commit": commit,
+            "glibc": baseline["glibc"], "languages": LANGUAGES}
+
+
+def accept_release(directory, receipt, index=None, *, archives=None):
+    """Retain exact tested private bytes and advance stable baselines after verified publication.
+
+    The publication coordinator calls this only after every public destination verifies the same candidate.
+    The index commit is last, so a crash can leave an unused object but never an incomplete accepted baseline.
+    """
+    from local_release import validate_receipt
+
+    directory = Path(directory).absolute()
+    if validate_receipt(directory, receipt["commit"], accepted=True, archives=archives) != receipt:
+        raise ValueError("The published release differs from its local receipt")
+    candidate = validate_output(directory, receipt["commit"], receipt["version"])
+    checksum = receipt["artifacts"]["private"]["baseline.tar.gz"]
+    if candidate["sha256"] != checksum:
+        raise ValueError("The private baseline differs from the published candidate receipt")
+    index_path = Path(index or os.environ.get("TE_STABLE_BASELINE_INDEX", DEFAULT_INDEX)).expanduser().absolute()
+    private_directory(index_path.parent)
+    with (index_path.parent / ".baseline-lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current_index, selected = _selection(index_path)
+        current = fingerprint(current_index)
+        identity = {key: candidate[key] for key in ("version", "commit", "sha256")}
+        built = receipt["native_inputs"]
+        accepted = current["first"] == built["first"] and current["latest"] == identity
+        if current != built and not accepted:
+            raise ValueError("Accepted baselines changed; refusing to advance a different release")
+        destination = private_directory(current_index.parent / "baselines" / checksum)
+        archive = destination / "baseline.tar.gz"
+        if archive.exists():
+            if archive.is_symlink() or sha256(archive) != checksum:
+                raise ValueError("Retained private baseline bytes changed")
+        else:
+            with tempfile.NamedTemporaryFile(dir=destination, delete=False) as stream:
+                temporary = Path(stream.name)
+                try:
+                    with (directory / "private/baseline.tar.gz").open("rb") as source:
+                        shutil.copyfileobj(source, stream, 1024 * 1024)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    if sha256(temporary) != checksum:
+                        raise ValueError("Private baseline changed during durable retention")
+                    os.replace(temporary, archive)
+                    sync_directory(destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        sidecar = archive.with_name(archive.name + ".sha256")
+        save_bytes(sidecar, f"{checksum}  {archive.name}\n".encode())
+        save(destination / "acceptance.json", {
+            "schema": 1, "repository": REPOSITORY, "target": TARGET, **identity,
+            "native_manifest_sha256": receipt["artifacts"]["native"]["release-manifest.json"],
+            "baseline_inputs": built,
+        })
+        stable = parse_version(receipt["version"])[3] is None
+        if stable and not accepted:
+            if parse_version(identity["version"])[:3] <= parse_version(selected["latest"]["version"])[:3]:
+                raise ValueError("Refusing to replace a stable baseline with an older or same-version release")
+            record = json.loads(current_index.read_text())
+            record["targets"][TARGET]["latest"] = {
+                **identity, "archive": archive.relative_to(current_index.parent).as_posix(),
+                "sidecar": sidecar.relative_to(current_index.parent).as_posix(),
+            }
+            save(current_index, record)
+        return {"retained": True, "stable": stable, "index": str(current_index),
+                "archive": str(archive), **identity}
 
 
 def main():

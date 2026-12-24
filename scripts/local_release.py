@@ -17,6 +17,7 @@ import tempfile
 import release as driver
 import release_checks
 from gihon_history import build_recorded
+from local_release_state import private_directory, sync_directory
 
 # The archive of each artifact product contains these directories.
 DIRECTORIES = {"native": ("native", "private"), "browser": ("browser",)}
@@ -117,7 +118,7 @@ def accepted_candidate(receipt, current):
                                       "sha256": private["baseline.tar.gz"]})
 
 
-def validate_receipt(directory, commit=None, accepted=False):
+def validate_receipt(directory, commit=None, accepted=False, *, archives=None):
     """Validate all recorded output bytes and source identity without building or networking.
 
     With accepted, the trusted baseline index can already name this release as its latest baseline.
@@ -144,7 +145,10 @@ def validate_receipt(directory, commit=None, accepted=False):
     inputs = native_inputs()
     if receipt.get("native_inputs") != inputs and not (accepted and accepted_candidate(receipt, inputs)):
         raise driver.ReleaseError("Trusted native baseline inputs changed")
-    driver.check_receipt(receipt.get("check"), version, receipt["baseline"], head)
+    if archives is None:
+        driver.check_receipt(receipt.get("check"), version, receipt["baseline"], head)
+    else:
+        driver.check_receipt(receipt.get("check"), version, receipt["baseline"], head, archives=archives)
     if validate_artifacts(directory, receipt) != artifacts:
         raise driver.ReleaseError("Completed release artifacts changed")
     return receipt
@@ -156,15 +160,20 @@ def publish(gihon, pin, directory, receipt):
     with tempfile.TemporaryDirectory(prefix=f".{directory.name}.", dir=directory.parent) as temporary:
         archives, staged = Path(temporary, "archives"), Path(temporary, "release")
         gihon.recover(pin, tuple(DIRECTORIES), archives)
-        staged.mkdir()
+        staged.mkdir(mode=0o700)
         for stage, names in DIRECTORIES.items():
             with tarfile.open(archives / stage, "r:") as archive:
                 if {name.split("/", 1)[0] for name in archive.getnames()} != set(names):
                     raise driver.ReleaseError(f"Unexpected {stage} producer output")
                 archive.extractall(staged, filter="tar")
         receipt["artifacts"] = validate_artifacts(staged, receipt)
+        for path in (staged / "private").rglob("*"):
+            if not path.is_symlink():
+                path.chmod(0o700 if path.is_dir() else 0o600)
+        (staged / "private").chmod(0o700)
         driver.save(staged / "receipt.json", receipt)
         staged.rename(directory)
+        sync_directory(directory.parent)
 
 
 @contextlib.contextmanager
@@ -204,7 +213,8 @@ def local(baseline, output=None, commit=None):
         if subprocess.run(["git", "check-ignore", "-q", str(directory)], cwd=driver.ROOT).returncode:
             raise driver.ReleaseError("Local release output inside the checkout must be Git-ignored")
     if (directory / "receipt.json").exists():
-        if validate_receipt(directory, head)["baseline"] != baseline:
+        private_directory(directory)
+        if validate_receipt(directory, head, accepted=True)["baseline"] != baseline:
             raise driver.ReleaseError("Local release output belongs to a different registry baseline")
     else:
         if directory.exists() and any(directory.iterdir()):
@@ -223,3 +233,9 @@ def local(baseline, output=None, commit=None):
                 "schema": 2, "kind": "local-release", "commit": head, "version": version, "baseline": baseline,
                 "native_inputs": inputs, "check": check})
     print(f"Completed local release: {version}, {head}\nReceipt: {directory / 'receipt.json'}")
+    return {"directory": str(directory), "receipt": driver.load(directory / "receipt.json")}
+
+
+def prepare(baseline, output=None, commit=None):
+    """Prepare or recover the exact local candidate without uploading or dispatching."""
+    return local(baseline, output, commit)

@@ -13,6 +13,7 @@ import subprocess
 import build_identity
 
 from cargo_inputs import configuration_digest, digest, manifests, settings_files, tree_digest
+ROOT = Path(__file__).resolve().parents[1]
 
 PRODUCTS = ("metadata", "wasm_base", "wasm_webgpu", "sdk", "host_binaries", "host", "archives")
 COMPILE = ("wasm_base", "wasm_webgpu", "host_binaries")
@@ -20,9 +21,9 @@ WASM_TARGET = "wasm32-unknown-unknown"
 HOST_TARGET = "x86_64-unknown-linux-gnu"
 _PYTHON = ("python3", "-I", "-c",
            "import sys, zlib; print(sys.version, 'zlib', zlib.ZLIB_RUNTIME_VERSION)")
-_PRODUCER = ("scripts/browser_stages.py", "scripts/browser_package.py", "scripts/package_files.py",
-             "scripts/artifact_privacy.py", "scripts/artifact_sensitive.py",
-             "scripts/browser_inputs.py", *build_identity.SOURCES)
+_PROBE = ("scripts/browser_inputs.py", *build_identity.SOURCES)
+_PRODUCER = ("scripts/browser_stages.py", "scripts/browser_compile.py", "scripts/browser_package.py",
+             "scripts/package_files.py", "scripts/artifact_privacy.py", "scripts/artifact_sensitive.py", *_PROBE)
 _NOTICES = ("LICENSE-MIT", "LICENSE-APACHE", "crates/native/libghostty-vt-sys/licenses",
             "resources/ghostty/licenses", "resources/ghostty/NOTICE.txt",
             "resources/ghostty/NOTICE-dependencies.txt", "crates/wasm/licenses/HARFRUST-MIT")
@@ -71,7 +72,7 @@ def source_files(root, product, files):
     """Return exact repository-relative producer inputs, sorted for staging."""
     _product(product)
     root = Path(root).resolve()
-    paths = list(_PRODUCER)
+    paths = list(("scripts/browser_compile.py", *_PROBE) if product in COMPILE else _PRODUCER)
     if product in ("metadata", "archives"):
         paths += ["crates/wasm/package.json", "crates/wasm/Cargo.toml", "crates/wasm/Cargo.lock",
                   "crates/wasm/host/Cargo.toml", "crates/wasm/host/Cargo.lock", "scripts/release_versions.py"]
@@ -97,9 +98,14 @@ def source_files(root, product, files):
         paths += [*_NOTICES, "crates/wasm/Cargo.lock", "scripts/release_versions.py"]
         if product == "sdk":
             paths += _package_files(root, files)
+            paths += ["scripts/browser_release_checks.py",
+                      *("crates/wasm/checks/" + name for name in
+                        ("replay.mjs", "input.mjs", "local.mjs", "delta.mjs", "packed.mjs"))]
         else:
             paths += ["crates/wasm/package.json", "crates/wasm/host/Cargo.toml", "crates/wasm/host/Cargo.lock",
                       "crates/remote/Cargo.toml"]
+            if product == "host":
+                paths += ["scripts/browser_release_checks.py"]
     entries = ("crates/wasm/host/Cargo.toml",) if product == "host_binaries" else ("crates/wasm/Cargo.toml",)
     if product in ("host", "metadata", "archives"):
         entries += ("crates/wasm/host/Cargo.toml",)
@@ -124,6 +130,10 @@ def tools(product, baseline="2.28"):
         commands["cargo"] = ("cargo", "--version")
     if product == "sdk":
         commands.update({"node": ("node", "-p", "JSON.stringify(process.versions)"), "npm": ("npm", "--version")})
+    if product == "host":
+        commands["shell"] = ("/bin/sh", "-c", "printf '%s\\n' browser-host-protocol")
+        commands["stty"] = ("stty", "--version")
+        commands["libc"] = ("ldd", "--version")
     if product == "host_binaries":
         commands["tic"] = ("tic", "-V")
         if baseline:
@@ -203,14 +213,14 @@ def settings(product, environment, root, trees, cache=None):
     # Share this cache only within one complete fingerprint round. The graph
     # must start with a fresh dictionary for its post-build comparison.
     cache = {} if cache is None else cache
-    parts = ("rust",)
+    values = {"locale": "C"}
     if product in COMPILE:
         target = WASM_TARGET if product in _WASM_VARIANTS else HOST_TARGET
-        parts += (f"std={target}", "zig")
-    if parts not in cache:
-        cache[parts] = json.loads(probe_output(
-            build_identity.probe(*parts), cwd=root, env=environment))
-    values = {"locale": "C", "toolchain": cache[parts]}
+        parts = ("rust", f"std={target}", "zig")
+        if parts not in cache:
+            cache[parts] = json.loads(probe_output(
+                build_identity.probe(*parts), cwd=root, env=environment))
+        values["toolchain"] = cache[parts]
     if product in COMPILE:
         values.update({"cargo_locked": "true", "cargo_offline": "true", "profile": "release",
                        "incremental": "0", "native_cpu": "baseline", "native_optimize": "ReleaseFast"})
@@ -229,9 +239,10 @@ def settings(product, environment, root, trees, cache=None):
         values["npm_ignore_scripts"] = "true"
     elif product == "host_binaries":
         values["features"] = "bundled-assets,iroh"
-    if "cargo_configuration" not in cache:
-        cache["cargo_configuration"] = configuration_digest(environment, root, Path(trees))
-    values["cargo_configuration"] = cache["cargo_configuration"]
+    if product in (*COMPILE, "sdk", "host"):
+        if "cargo_configuration" not in cache:
+            cache["cargo_configuration"] = configuration_digest(environment, root, Path(trees))
+        values["cargo_configuration"] = cache["cargo_configuration"]
     if product in ("sdk", "host"):
         values["cargo_notices"] = _notice_inputs(product, environment, root)
     if product in ("host", "archives"):
@@ -245,7 +256,6 @@ def producer_environment(environment):
                  "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR", "SOURCE_DATE_EPOCH", "ZIG",
                  "ZIG_GLOBAL_CACHE_DIR", "GHOSTTY_SOURCE_ARCHIVE", "GHOSTTY_ZIG_SYSTEM_DIR",
                  "TERMINAL_ENGINE_GLIBC", "TE_GIHON_TREES", "TE_COMMAND_ID", "GITHUB_ACTIONS", "GITHUB_SHA")
-    from package_files import ROOT
     checkout = Path(environment.get("TE_NATIVE_CHECKOUT", ROOT))
     selected = {name: environment[name] for name in inherited if environment.get(name)}
     selected["PATH"] = os.pathsep.join(str(checkout / entry) for entry in environment["PATH"].split(os.pathsep))
@@ -267,7 +277,6 @@ def producer_environment(environment):
 
 
 def source_dirty(root=None):
-    from package_files import ROOT
     checkout = Path(os.environ.get("TE_NATIVE_CHECKOUT", root or ROOT))
     return bool(probe_output(["git", "status", "--porcelain", "--untracked-files=all"],
                              cwd=checkout).strip())
@@ -275,18 +284,26 @@ def source_dirty(root=None):
 
 def probe(product):
     """Read external inputs only on the host that executes this product."""
-    from package_files import ROOT
     environment = producer_environment(os.environ)
-    if product != "archives":
-        for manifest in (("crates/wasm/host/Cargo.toml",) if product in ("host_binaries", "host")
-                         else ("crates/wasm/Cargo.toml",)):
-            probe_output(["cargo", "fetch", "--locked", "--manifest-path", str(ROOT / manifest)],
-                         cwd=ROOT, env={**environment, "CARGO_NET_OFFLINE": "false"})
     trees = Path(os.environ.get("TE_GIHON_TREES", ROOT / "target/gihon-ci/store/trees"))
     print(json.dumps(settings(product, environment, ROOT, trees), sort_keys=True))
 
 
+def prepare(scopes):
+    """Download locked Cargo inputs explicitly, never from an identity probe."""
+    if not scopes or set(scopes) - {"wasm", "host"}:
+        raise ValueError("Select browser preparation scopes: wasm,host, wasm or host")
+    environment = {**producer_environment(os.environ), "CARGO_NET_OFFLINE": "false"}
+    for scope in dict.fromkeys(scopes):
+        manifest = "crates/wasm/" + ("host/" if scope == "host" else "") + "Cargo.toml"
+        target = HOST_TARGET if scope == "host" else WASM_TARGET
+        subprocess.run(["cargo", "fetch", "--locked", "--target", target, "--manifest-path",
+                        str(ROOT / manifest)], cwd=ROOT, env=environment, check=True)
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--prepare":
+        prepare(sys.argv[2].split(","))
+        raise SystemExit(0)
     if sys.argv[1:] == ["--dirty"]:
         print(json.dumps(source_dirty()))
         raise SystemExit(0)

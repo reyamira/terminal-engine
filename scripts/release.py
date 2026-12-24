@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Resumable release preparation, checks, explicit publication and registry verification.
+"""Durable release preparation, verification, shipping and read-only reconciliation.
 
-Requires Python 3.11+, Unix flock, and the tools used by the existing release gates.
-No command commits or pushes. Publication and signing handoff require explicit commands.
+Requires Python 3.11+, Unix flock, and the tools used by the release gates.
+No command commits or pushes. Ship and resume preserve exact candidate approval.
 """
 import argparse
 import contextlib
@@ -32,7 +32,6 @@ from gihon import Gihon
 from gihon_history import build_recorded
 import hosted_release
 from hosted_release import REPOSITORY
-from products import BASELINE_ARTIFACT
 import release_checks
 from release_checks import LOCAL_STAGES, STAGES
 
@@ -66,14 +65,16 @@ def save(path, value):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)
-    # Persist the rename and any new directory links before an upload can start.
+    # Persist the rename before an upload can start, including receipts outside the checkout.
     directory = path.parent
-    while directory.is_relative_to(STATE):
+    while True:
         descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        if directory.parent == directory:
+            break
         directory = directory.parent
 
 
@@ -254,7 +255,7 @@ def record_checks(gihon, pin, version, baseline, commit, linux):
     return receipt
 
 
-def check_receipt(record, version, baseline, commit, linux=True):
+def check_receipt(record, version, baseline, commit, linux=True, *, archives=None):
     """Return the recorded crates of a check receipt after checking their bytes. Plan and build nothing."""
     stages = list(LOCAL_STAGES if linux else STAGES)
     if (not isinstance(record, dict) or record.get("schema") != 2
@@ -264,10 +265,30 @@ def check_receipt(record, version, baseline, commit, linux=True):
             or record.get("completed") not in (stages, list(LOCAL_STAGES))):
         raise ReleaseError("Incomplete or mismatched release check receipt")
     _, manifests = packages(version)
-    archives = checked_archives(archive_directory(record["manifest"]), version, manifests, commit, clean=True)
-    if archives != record.get("archives"):
-        raise ReleaseError("Verified registry archives changed")
-    return archives
+    if archives is None:
+        checked = checked_archives(archive_directory(record["manifest"]), version, manifests, commit, clean=True)
+        if checked != record.get("archives"):
+            raise ReleaseError("Verified registry archives changed")
+        return checked
+    names = set(release_checks.published_names(manifests))
+    original = record.get("archives")
+    if not isinstance(archives, dict) or not isinstance(original, dict) or set(archives) != names or set(original) != names:
+        raise ReleaseError("Frozen registry archives do not cover every checked package")
+    checked = {}
+    for name in sorted(names):
+        item, prior = archives[name], original[name]
+        if not isinstance(item, dict) or not isinstance(prior, dict):
+            raise ReleaseError("Invalid frozen registry archive record")
+        checksum = prior.get("sha256")
+        if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum) or item.get("sha256") != checksum:
+            raise ReleaseError("Frozen registry archive digest differs from the checked receipt")
+        path = Path(item["path"]).absolute()
+        if (path.resolve(strict=True) != path or not path.is_file() or path.name != f"{name}-{version}.crate"
+                or digest_file(path) != checksum):
+            raise ReleaseError(f"Frozen registry archive changed: {name}")
+        archive_info(path, name, version, commit)
+        checked[name] = {"path": str(path), "sha256": checksum}
+    return checked
 
 
 def check(baseline):
@@ -341,7 +362,7 @@ def published(name, version, commit, expected=None):
     checksum = matches[0]["cksum"]
     if expected is not None and checksum != expected:
         raise ReleaseError(f"{name} {version}: registry checksum differs from the checked archive")
-    with tempfile.TemporaryDirectory(dir=STATE) as directory:
+    with tempfile.TemporaryDirectory(prefix="terminal-engine-registry-") as directory:
         path = Path(directory) / f"{name}-{version}.crate"
         download(f"https://static.crates.io/crates/{name}/{name}-{version}.crate", path)
         if digest_file(path) != checksum:
@@ -351,6 +372,8 @@ def published(name, version, commit, expected=None):
 
 
 def publish(version, baseline, resume):
+    """Publish only the exact checked archives; reconcile uncertain uploads without retrying them."""
+    import registry_packages
     require_identified_inputs()
     _, manifests = packages(version)
     commit = clean_pushed_main()
@@ -358,39 +381,15 @@ def publish(version, baseline, resume):
     archives = check_receipt(receipt, version, baseline, commit, linux=False)
     require_current(receipt["manifest"], version, manifests, baseline, commit, linux=False)
     private_artifacts([Path(record["path"]) for record in archives.values()])
-    # The exact crates identify an attempt. A repeated check can have another pin for the same crates.
-    identity = {"commit": commit, "archives": {name: record["sha256"] for name, record in archives.items()}}
-    path = STATE / "publications" / f"{version}.json"
-    publication = load(path) if path.exists() else {**identity, "packages": {}}
-    if any(publication.get(key) != value for key, value in identity.items()):
-        raise ReleaseError("This version has a publication attempt with different inputs; inspect its receipt")
-    missing = []
-    # Reconcile the exact staged archives before asking Cargo to order and upload
-    # the remaining dependency graph. Never retry an ambiguous upload implicitly.
-    for name in archives:
-        if published(name, version, commit, archives[name]["sha256"]):
-            publication["packages"][name] = "verified"
-        elif name in publication["packages"] and (
-            publication["packages"][name] == "verified" or not resume
-        ):
-            raise ReleaseError(f"{name}: previous attempt is not visible; confirm the registry state before --resume")
-        else:
-            missing.append(name)
-    save(path, publication)
-    if missing:
-        require_current(receipt["manifest"], version, manifests, baseline, commit, linux=False)
+
+    def guard():
         if clean_pushed_main() != commit:
-            raise ReleaseError("Release inputs or pushed main changed before upload")
-        publication["packages"].update(dict.fromkeys(missing, "upload-started"))
-        save(path, publication)
-        args = [flag for name in missing for flag in ("-p", name)]
-        run("cargo", "publish", "--registry", "crates-io", "--locked", "--no-verify", *args,
-            env=dict(os.environ, CARGO_NET_OFFLINE="false"))
-        for name in missing:
-            if not published(name, version, commit, archives[name]["sha256"]):
-                raise ReleaseError(f"{name}: upload is not visible yet; rerun publish to reconcile")
-            publication["packages"][name] = "verified"
-            save(path, publication)
+            raise ReleaseError("Release source changed before registry upload")
+        require_current(receipt["manifest"], version, manifests, baseline, commit, linux=False)
+
+    registry_packages.publish_archives(
+        [Path(record["path"]) for record in archives.values()], version, commit,
+        state_directory=STATE / "publications" / version, guard=guard)
     print(f"Published and verified {version} at {commit}")
 
 
@@ -432,18 +431,17 @@ def native_baselines(output):
     bootstrap = os.environ.get("TE_SDK_BASELINE_BOOTSTRAP") == "1"
     selected = {}
     for label in ("FIRST", "LATEST"):
-        artifact = os.environ.get(f"NATIVE_BASELINE_{label}_ID", "")
+        if os.environ.get(f"NATIVE_BASELINE_{label}_ID"):
+            raise ReleaseError(f"{label}: public repository artifacts cannot hold private baseline clients")
         url = os.environ.get(f"NATIVE_BASELINE_{label}_URL", "")
         checksum = os.environ.get(f"NATIVE_BASELINE_{label}_SHA256", "")
-        if artifact or url or checksum:
-            if bool(artifact) == bool(url) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
-                raise ReleaseError(f"{label}: supply one private artifact ID or secret HTTPS URL and trusted baseline SHA256")
-            if artifact and not re.fullmatch(r"[1-9][0-9]*", artifact):
-                raise ReleaseError(f"{label}: invalid private artifact ID")
+        if url or checksum:
+            if not url or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                raise ReleaseError(f"{label}: supply a secret HTTPS URL and independently trusted baseline SHA256")
             parsed = urllib.parse.urlsplit(url)
-            if url and (parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password or parsed.fragment):
+            if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password or parsed.fragment:
                 raise ReleaseError(f"{label}: private baseline URL must use HTTPS without credentials or a fragment")
-            selected[label] = (artifact, url, checksum)
+            selected[label] = (url, checksum)
     if bootstrap:
         if not sdk_is_stable(version) or selected:
             raise ReleaseError("Bootstrap requires the first stable SDK and no previous baseline inputs")
@@ -462,22 +460,11 @@ def native_baselines(output):
         raise ReleaseError(f"Refusing to replace baseline inputs: {output}")
     output.mkdir(parents=True)
     environment = {"TE_SDK_REQUIRE_BASELINES": "1", "TE_SDK_BASELINE_BOOTSTRAP": "1" if bootstrap else "0"}
-    for label, (artifact, url, checksum) in selected.items():
+    for label, (url, checksum) in selected.items():
         destination = output / label.lower()
         destination.mkdir()
         archive = destination / "baseline.tar.gz"
-        if url:
-            download_private_baseline(url, archive)
-        else:
-            metadata = github_json(f"repos/{REPOSITORY}/actions/artifacts/{artifact}")
-            if metadata["expired"] or not metadata["name"].startswith(BASELINE_ARTIFACT):
-                raise ReleaseError(f"{label}: artifact is expired or is not a private Linux client baseline")
-            with tempfile.TemporaryFile() as stream:
-                subprocess.run(["gh", "api", f"repos/{REPOSITORY}/actions/artifacts/{artifact}/zip"],
-                               cwd=ROOT, stdout=stream, check=True)
-                stream.seek(0)
-                with zipfile.ZipFile(stream) as bundle, bundle.open("baseline.tar.gz") as source, archive.open("wb") as target:
-                    shutil.copyfileobj(source, target)
+        download_private_baseline(url, archive)
         if digest_file(archive) != checksum:
             raise ReleaseError(f"{label}: baseline differs from its trusted SHA256")
         archive.with_name(archive.name + ".sha256").write_text(f"{checksum}  {archive.name}\n")
@@ -596,7 +583,7 @@ def release_evidence(run_id, package):
     """
     record, jobs, artifacts = hosted_run(run_id, completed=False)
     for choices in (*hosted_release.RELEASE_JOBS,
-                    *hosted_release.optional_platform_jobs({job["name"] for job in jobs})):
+                    *hosted_release.optional_platform_jobs(jobs)):
         hosted_release.successful_job(jobs, choices, record)
     artifact = hosted_release.job_artifact(record, jobs, artifacts, hosted_release.PACKAGE)
     if artifact["id"] != package:
@@ -683,7 +670,7 @@ def main():
     publication = commands.add_parser("publish", help="UPLOAD to crates.io from verified, clean, pushed main only")
     publication.add_argument("version", type=version_argument)
     publication.add_argument("baseline", type=version_argument)
-    publication.add_argument("--resume", action="store_true", help="retry missing uploads after manually confirming their absence")
+    publication.add_argument("--resume", action="store_true", help="reconcile previous uploads; ambiguous missing uploads remain blocked")
     commands.add_parser("verify", help="read crates.io archives and validate checksums and embedded HEAD").add_argument("version", type=version_argument)
     artifacts = commands.add_parser("artifacts", help="build local browser host, Iroh and npm archives; never upload")
     artifacts.add_argument("--output", type=Path, default=ROOT / "target/packages")
@@ -708,6 +695,8 @@ def main():
     handoff = commands.add_parser("handoff", add_help=False, help="explicit separate signing handoff commands")
     handoff.add_argument("arguments", nargs=argparse.REMAINDER)
     handoff.add_argument("-h", "--help", action="store_true", dest="handoff_help")
+    from release_coordinator import add_commands
+    add_commands(commands, version_argument)
     args = parser.parse_args()
     try:
         with locked():
@@ -716,6 +705,9 @@ def main():
                 packages(args.version)
             elif args.command == "check":
                 check(args.baseline)
+            elif args.command in ("ship", "resume", "abandon"):
+                from release_coordinator import execute
+                execute(args)
             elif args.command in ("local", "receipt"):
                 import local_release
                 if args.command == "local":

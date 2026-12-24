@@ -17,34 +17,64 @@ import subprocess
 import tempfile
 import zipfile
 
-from products import ATTESTATION_ARTIFACT, CHECKS, SDK_ARTIFACT
+from products import ATTESTATION_ARTIFACT, SDK_ARTIFACT
 
 REPOSITORY = "reyamira/terminal-engine"
 CI_WORKFLOW = ".github/workflows/ci.yml"
+WORKER_IDENTITY = "gihon-worker-v1"
+WORKER_TOKEN = re.compile(r"gihon-worker-([a-z0-9]+(?:-[a-z0-9]+)*)")
+# Machine identities are part of the trusted workflow, including matrix children and skipped jobs.
+PLATFORM_JOBS = tuple((worker,) for worker in (
+    "preflight", "native-linux-arm64", "native-macos-arm64", "native-linux-musl-x64", "gpu-metal"))
+OPTIONAL_PLATFORM_JOBS = (("native-macos-x64",),)
+RELEASE_JOBS = (*PLATFORM_JOBS, *( (worker,) for worker in (
+    "contracts", "native-linux-x64", "source", "gpu-vulkan")))
+
+# Existing signed records and hosted runs retain their original identities. Never rewrite their claims.
 NATIVE_PLATFORM = "platforms / Native C and installed Python / "
-# Exact Actions job names. Each entry needs one successful job; the Apple provider is a dispatch choice.
-PLATFORM_JOBS = (
-    ("Select checks and validate inputs",),
-    (NATIVE_PLATFORM + "ubuntu-24.04-arm",),
-    (NATIVE_PLATFORM + "blacksmith-6vcpu-macos-15", NATIVE_PLATFORM + "macos-15"),
-    (NATIVE_PLATFORM + "Alpine x86_64 musl",),
-    ("portable / metal / native compile and link",),
-)
-OPTIONAL_PLATFORM_JOBS = ((NATIVE_PLATFORM + "macos-15-intel",),)
-# Signing also requires the Linux x86_64 jobs. The browser archives are a separate, unsigned output.
-RELEASE_JOBS = (*PLATFORM_JOBS, *((CHECKS[name].job,) for name in ("core", "clients", "source", "gpu")))
+HISTORICAL_WORKERS = {
+    "preflight": ("Select checks and validate inputs",),
+    "native-linux-arm64": (NATIVE_PLATFORM + "ubuntu-24.04-arm",),
+    "native-macos-arm64": (NATIVE_PLATFORM + "blacksmith-6vcpu-macos-15", NATIVE_PLATFORM + "macos-15"),
+    "native-linux-musl-x64": (NATIVE_PLATFORM + "Alpine x86_64 musl",),
+    "native-macos-x64": (NATIVE_PLATFORM + "macos-15-intel",),
+    "gpu-metal": ("portable / metal / native compile and link",),
+    "contracts": ("contracts / Selected engine, remote, binding and operation contracts",),
+    "native-linux-x64": ("native / Seven installed SDKs / Linux x86_64 glibc",),
+    "source": ("portable / Independent source consumer",),
+    "gpu-vulkan": ("gpu / vulkan / native compile and link",),
+    "attest-native": ("Sign the seven exact tested Linux SDK packages",),
+    "archives": ("archives / Build verified browser and GNU/Linux archives",),
+}
 
 
-def optional_platform_jobs(names):
-    """Judge Intel only when the run actually selected it, including historical runs."""
-    return tuple(choices for choices in OPTIONAL_PLATFORM_JOBS if any(name in names for name in choices))
+def worker_id(job):
+    """Read one stable identity, independent of human titles and reusable workflow prefixes."""
+    tokens = [match[1] for part in job["name"].split(" / ")
+              if (match := WORKER_TOKEN.fullmatch(part))]
+    require(len(tokens) <= 1, "Ambiguous hosted worker identity")
+    return tokens[0] if tokens else None
+
+
+def worker_protocol(jobs):
+    return any(worker_id(job) is not None for job in jobs)
+
+
+def optional_platform_jobs(jobs):
+    """A selected Intel worker must succeed, even if skipped or absent from the latest rerun."""
+    if worker_protocol(jobs):
+        selected = {worker_id(job) for job in jobs}
+    else:
+        selected = {worker for worker, names in HISTORICAL_WORKERS.items()
+                    if any(job["name"] in names for job in jobs)}
+    return tuple(choices for choices in OPTIONAL_PLATFORM_JOBS if any(worker in selected for worker in choices))
 
 
 MIB = 1024 * 1024
-# Producer job, artifact name before the attempt number, and the largest accepted download or contents.
-PACKAGE = (CHECKS["clients"].job, SDK_ARTIFACT, 1024 * MIB)
-ATTESTATION = ("Sign the seven exact tested Linux SDK packages", ATTESTATION_ARTIFACT, 16 * MIB)
-BROWSER = ("archives / Build verified browser and GNU/Linux archives", "browser-gnu-linux-X64-", 256 * MIB)
+# Stable producer identity, artifact name prefix, maximum download and extracted size.
+PACKAGE = ("native-linux-x64", SDK_ARTIFACT, 1024 * MIB)
+ATTESTATION = ("attest-native", ATTESTATION_ARTIFACT, 16 * MIB)
+BROWSER = ("archives", "browser-gnu-linux-X64-", 256 * MIB)
 MAX_FILES = 64
 UPLOAD_STEP = re.compile(r"gihon-id-([1-9][0-9]*)-ok")
 DOWNLOAD_SECONDS = 900
@@ -62,8 +92,11 @@ def require_source(run, commit, modes):
             and type(run["run_attempt"]) is int and run["run_attempt"] > 0,
             "Expected a positive hosted run ID and attempt")
     mode, _, tested = run["display_title"].partition(" / ")
+    tested, request_marker, request = tested.partition(" / request ")
+    request_valid = not request_marker or re.fullmatch(
+        r"(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", request)
     require(run["path"] == CI_WORKFLOW and run["event"] == "workflow_dispatch"
-            and run["head_branch"] == "main" and run["head_sha"] == commit and tested == commit
+            and run["head_branch"] == "main" and run["head_sha"] == commit and tested == commit and request_valid
             and run["repository"]["full_name"] == REPOSITORY
             and (run["head_repository"] or {}).get("full_name") == REPOSITORY and mode in modes,
             f"Require a ci.yml {' or '.join(modes)} dispatch on main at this exact commit")
@@ -82,10 +115,14 @@ def listed(pages, key):
 
 
 def successful_job(jobs, choices, run):
-    """Return the latest attempt of one job. Only that attempt counts, and it must have succeeded."""
+    """Select the latest execution of one authenticated worker, never an older successful execution."""
     label = " or ".join(choices)
-    attempts = [job for job in jobs if job["name"] in choices]
-    require(attempts, f"Missing hosted job: {label}")
+    if worker_protocol(jobs):
+        attempts = [job for job in jobs if worker_id(job) in choices]
+    else:
+        historical = {name for worker in choices for name in HISTORICAL_WORKERS.get(worker, ())}
+        attempts = [job for job in jobs if job["name"] in historical]
+    require(attempts, f"Missing hosted worker: {label}")
     require(all(type(job["run_attempt"]) is int and job["run_attempt"] > 0 for job in attempts),
             f"Invalid hosted job attempt: {label}")
     latest = max(job["run_attempt"] for job in attempts)

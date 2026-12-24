@@ -16,108 +16,50 @@ on:
         type: string
         default: blacksmith
       request:
-        description: Request of the CI plan job. A direct manual run schedules its checks itself.
+        description: Pinned request from the CI plan job.
         type: string
         required: true
       vt:
         description: Result of the VT job, if this run built VT.
         type: string
         default: ''
+      hardware:
+        description: Run the trusted physical Metal probe.
+        type: boolean
+        default: false
     outputs:
       results:
         value: ${{ format('[{0},{1},{2},{3},{4}]', jobs.source.outputs.result || 'null', jobs.compile.outputs.result_gpu || 'null', jobs.compile.outputs.result_gpu_metal || 'null', jobs.compile.outputs.result_gpu_dx12 || 'null', jobs.hardware.outputs.result || 'null') }}
-  workflow_dispatch:
-    inputs:
-      apple_runner:
-        description: 'Metal compile provider. Use GitHub if Blacksmith is unavailable. Third-party charges may apply.'
-        type: choice
-        default: blacksmith
-        options: [blacksmith, github]
-      hardware:
-        description: 'Run the real Metal probe on a trusted macOS GPU runner'
-        type: boolean
-        default: false
-      windows:
-        description: 'Compile and link the Windows DX12 consumer'
-        type: boolean
-        default: false
-      dx12_only:
-        description: 'Compile and link only Windows DX12. Cannot combine with hardware, windows or linux_only.'
-        type: boolean
-        default: false
-      linux_only:
-        description: 'Build Linux source and Vulkan only. Cannot combine with hardware or windows.'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
-  # The input conflicts apply to direct runs. A call must bring the pinned request of its plan job.
   invalid-request:
-    if: >-
-      (inputs.linux_only && (inputs.hardware || inputs.windows)) ||
-      (inputs.dx12_only && (inputs.hardware || inputs.windows || inputs.linux_only)) ||
-      (!contains(github.workflow_ref, '/.github/workflows/gpu-portability.yml@') &&
-       fromJSON(inputs.request || '{}').artifact == '')
+    if: fromJSON(inputs.request || '{}').artifact == ''
     runs-on: ubuntu-24.04
+    timeout-minutes: 1
     steps:
       - run: |
-          echo '::error::Choose either dx12_only, linux_only, or the default hardware/windows options. A call requires the pinned request of its plan job.'
+          echo '::error::A reusable worker requires the pinned request of the CI plan.'
           exit 2
 
-  selection:
-    needs: invalid-request
-    if: ${{ !cancelled() && !failure() && inputs.request == '' }}
-    runs-on: ubuntu-24.04
-    outputs:
-      products: ${{ steps.select.outputs.products }}
-    steps:
-      - id: select
-        env:
-          SOURCE: ${{ !inputs.dx12_only && (inputs.source || !inputs.backends) }}
-          BACKENDS: ${{ inputs.dx12_only && '["dx12"]' || inputs.backends || inputs.linux_only && '["vulkan"]' || inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]' }}
-          COMPILE: ${{ inputs.backends != '[]' && (github.event_name == 'workflow_dispatch' || inputs.backends == '["vulkan"]') }}
-          HARDWARE: ${{ github.event_name == 'workflow_dispatch' && inputs.hardware && !inputs.linux_only && !inputs.dx12_only && !github.event.repository.fork && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          products = ["source"] if os.environ["SOURCE"] == "true" else []
-          if os.environ["COMPILE"] == "true":
-              names = {"vulkan": "gpu", "metal": "gpu_metal", "dx12": "gpu_dx12"}
-              products.extend(names[name] for name in json.loads(os.environ["BACKENDS"]))
-          if os.environ["HARDWARE"] == "true":
-              products.append("gpu_hardware_metal")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
-              print("products=" + ",".join(products), file=stream)
-          PY
-
-  plan:
-    needs: selection
-    # A valid run skips invalid-request. Do not inherit its implicit success() gate.
-    if: ${{ !cancelled() && !failure() && inputs.request == '' }}
-    uses: ./.github/workflows/gihon-plan.yml
-    with:
-      products: ${{ needs.selection.outputs.products }}
-
   source:
-    name: Independent source consumer
-    needs: plan
+    name: Independent source consumer / gihon-worker-source
     # A direct dispatch has no backends input. Calls keep the event of their caller.
     if: >-
       !cancelled() && !failure() &&
-      fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' &&
-      !inputs.dx12_only && (inputs.source || !inputs.backends)
+      fromJSON(inputs.request || '{}').artifact != '' &&
+      inputs.source
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       result: ${{ steps.check.outputs.result }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         timeout-minutes: 5
       - &dependency-cache-scope
         name: Select dependency cache scope
@@ -125,8 +67,7 @@ jobs:
         shell: python
         env:
           VALIDATION_DISPATCH: >-
-            ${{ github.event_name == 'workflow_dispatch' && inputs.request == '' &&
-                github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork &&
+            ${{ github.event_name == 'workflow_dispatch' && github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork &&
                 startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' }}
           MAIN_CACHE_WRITE: >-
             ${{ github.ref == 'refs/heads/main' && !github.event.pull_request &&
@@ -141,7 +82,7 @@ jobs:
               print("prefix=" + prefix, file=output)
               print("writable=" + str(validation or os.environ["MAIN_CACHE_WRITE"] == "true").lower(), file=output)
       - name: Restore source consumer dependencies
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: source-cache
         with:
           path: &source-cache-paths |
@@ -153,34 +94,34 @@ jobs:
           restore-keys: ${{ steps.dependency-cache-scope.outputs.prefix }}gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-
       - uses: ./.github/actions/gihon
         with:
-          request: ${{ inputs.request || needs.plan.outputs.request }}
+          request: ${{ inputs.request }}
       - name: Restore interrupted source progress
         id: progress
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/gihon-ci/progress/
-          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || needs.plan.outputs.request).artifact }}-source-${{ github.run_attempt }}
-          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || needs.plan.outputs.request).artifact }}-source-
+          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request).artifact }}-source-${{ github.run_attempt }}
+          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request).artifact }}-source-
       - name: Verify the complete source archive and build a packaged pure Rust consumer
         id: check
         env:
-          CI_REQUEST: ${{ inputs.request || needs.plan.outputs.request }}
+          CI_REQUEST: ${{ inputs.request }}
           CI_PROGRESS: ${{ steps.progress.outputs.cache-matched-key }}
         run: python3 -B scripts/ci.py run source source
       - name: Save interrupted source progress
         if: failure() && steps.check.outputs.progress != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/gihon-ci/progress/
           key: ${{ steps.check.outputs.progress }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.check.outputs.result != ''
         with:
           name: ${{ steps.check.outputs.artifact }}
           path: target/gihon-ci/result/
           if-no-files-found: error
           compression-level: 0
-          retention-days: 3
+          retention-days: 90
       - name: Remove workspace outputs before caching source dependencies
         if: &save-source-cache >-
           steps.dependency-cache-scope.outputs.writable == 'true' &&
@@ -195,18 +136,17 @@ jobs:
           rm -rf target/external-consumer/release/.fingerprint/terminal-engine-external-check-*
       - name: Save verified source consumer dependencies
         if: *save-source-cache
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: *source-cache-paths
           key: ${{ steps.source-cache.outputs.cache-primary-key }}
 
   compile:
-    name: ${{ matrix.backend }} / native compile and link
-    needs: plan
+    name: ${{ matrix.backend }} / native compile and link / gihon-worker-gpu-${{ matrix.backend }}
     # A caller cannot request a macOS runner from a pull request.
     if: >-
       !cancelled() && !failure() &&
-      fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' &&
+      fromJSON(inputs.request || '{}').artifact != '' &&
       inputs.backends != '[]' &&
       (github.event_name == 'workflow_dispatch' || inputs.backends == '["vulkan"]')
     # Hosted runners prove compilation and linking, not GPU hardware support.
@@ -222,10 +162,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: >-
-          ${{ fromJSON(inputs.dx12_only && '["dx12"]' || inputs.backends ||
-                       inputs.linux_only && '["vulkan"]' ||
-                       inputs.windows && '["vulkan","metal","dx12"]' || '["vulkan","metal"]') }}
+        backend: ${{ fromJSON(inputs.backends) }}
     defaults:
       run:
         shell: bash
@@ -240,12 +177,12 @@ jobs:
       - name: Preserve pinned source bytes on Windows
         if: matrix.backend == 'dx12'
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         timeout-minutes: 5
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         timeout-minutes: 5
         if: matrix.backend == 'dx12'
         with:
@@ -265,9 +202,9 @@ jobs:
       - uses: ./.github/actions/gihon
         # Each host prepares its own trusted program; plans never transfer executable trust.
         with:
-          request: ${{ inputs.request || needs.plan.outputs.request }}
+          request: ${{ inputs.request }}
           vt: ${{ matrix.backend == 'vulkan' && inputs.vt || '' }}
-          zig: ${{ matrix.backend != 'vulkan' || inputs.request == '' }}
+          zig: ${{ matrix.backend != 'vulkan' }}
       - *dependency-cache-scope
       - name: Select compilation cache
         run: |
@@ -277,7 +214,7 @@ jobs:
           BACKEND: ${{ matrix.backend }}
           PROVIDER: ${{ matrix.backend == 'metal' && (!github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'macos-15') || 'github' }}
       - name: Restore Rust and native dependency cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: compile-cache
         with:
           path: &compile-cache-paths |
@@ -285,6 +222,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/git/db
             target/gpu-portability
+            target/zig-global-cache
             .zig-cache
           # Validation refs, providers, backends and build profiles stay separate; PRs only restore main.
           key: ${{ env.CACHE_PREFIX }}${{ hashFiles('Cargo.lock', 'crates/native/libghostty-vt-sys/**', 'build.rs') }}
@@ -295,26 +233,22 @@ jobs:
           if command -v zig >/dev/null; then zig version; fi
       - name: Restore interrupted GPU progress
         id: progress
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/gihon-ci/progress/
-          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || needs.plan.outputs.request).artifact }}-gpu-${{ matrix.backend }}-${{ github.run_attempt }}
-          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || needs.plan.outputs.request).artifact }}-gpu-${{ matrix.backend }}-
+          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request).artifact }}-gpu-${{ matrix.backend }}-${{ github.run_attempt }}
+          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request).artifact }}-gpu-${{ matrix.backend }}-
       - name: Compile and link the selected GPU consumers
         id: check
         env:
-          CI_REQUEST: ${{ inputs.request || needs.plan.outputs.request }}
+          CI_REQUEST: ${{ inputs.request }}
           CI_VT: ${{ matrix.backend == 'vulkan' && inputs.vt || '' }}
           CI_PROGRESS: ${{ steps.progress.outputs.cache-matched-key }}
           GPU_PRODUCT: ${{ fromJSON('{"vulkan":"gpu","metal":"gpu_metal","dx12":"gpu_dx12"}')[matrix.backend] }}
-          DIRECT: ${{ inputs.request == '' }}
-        run: |
-          capabilities=()
-          if [[ $GPU_PRODUCT == gpu && $DIRECT == true ]]; then capabilities+=(--capability zig); fi
-          python3 -B scripts/ci.py run "gpu-${{ matrix.backend }}" "$GPU_PRODUCT" "${capabilities[@]}"
+        run: python3 -B scripts/ci.py run "gpu-${{ matrix.backend }}" "$GPU_PRODUCT"
       - name: Save interrupted GPU progress
         if: failure() && steps.check.outputs.progress != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/gihon-ci/progress/
           key: ${{ steps.check.outputs.progress }}
@@ -323,13 +257,13 @@ jobs:
           CI_RESULT: ${{ steps.check.outputs.result }}
           GPU_PRODUCT: ${{ fromJSON('{"vulkan":"gpu","metal":"gpu_metal","dx12":"gpu_dx12"}')[matrix.backend] }}
         run: echo "result_$GPU_PRODUCT=$CI_RESULT" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.check.outputs.artifact }}
           path: target/gihon-ci/result/
           if-no-files-found: error
           compression-level: 0
-          retention-days: 3
+          retention-days: 90
       - name: Remove workspace outputs before caching compiled dependencies
         if: &save-compile-cache >-
           steps.dependency-cache-scope.outputs.writable == 'true' &&
@@ -338,7 +272,7 @@ jobs:
         run: cargo clean --release --locked --offline -p terminal-engine
       - name: Save verified compilation cache
         if: *save-compile-cache
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: *compile-cache-paths
           key: ${{ steps.compile-cache.outputs.cache-primary-key }}
@@ -347,13 +281,12 @@ jobs:
         run: echo 'Compilation job only. See its build result. No GPU hardware was verified.' >> "$GITHUB_STEP_SUMMARY"
 
   hardware:
-    name: metal / physical GPU execution and readback
-    needs: [source, plan]
+    name: metal / physical GPU execution and readback / gihon-worker-hardware
     # Never expose trusted runners to pull requests or automatic push jobs.
     if: >-
       !cancelled() && !failure() && github.event_name == 'workflow_dispatch' &&
-      fromJSON(inputs.request || needs.plan.outputs.request || '{}').artifact != '' &&
-      inputs.hardware && !inputs.linux_only && !inputs.dx12_only && !github.event.repository.fork &&
+      fromJSON(inputs.request || '{}').artifact != '' &&
+      inputs.hardware && github.repository == 'reyamira/terminal-engine' && !github.event.repository.fork &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: [self-hosted, macOS, gpu]
     outputs:
@@ -366,50 +299,43 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: target/gpu-portability
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         timeout-minutes: 5
       - uses: ./.github/actions/gihon
         with:
-          request: ${{ inputs.request || needs.plan.outputs.request }}
+          request: ${{ inputs.request }}
           zig: true
       - name: Restore interrupted hardware progress
         id: progress
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/gihon-ci/progress/
-          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || needs.plan.outputs.request).artifact }}-hardware-${{ github.run_attempt }}
-          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request || needs.plan.outputs.request).artifact }}-hardware-
+          key: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request).artifact }}-hardware-${{ github.run_attempt }}
+          restore-keys: gihon-progress-${{ github.run_id }}-${{ fromJSON(inputs.request).artifact }}-hardware-
       - name: Check real hardware backend
         id: check
         # The smoke rejects software adapters and checks readback and rebind.
         env:
-          CI_REQUEST: ${{ inputs.request || needs.plan.outputs.request }}
+          CI_REQUEST: ${{ inputs.request }}
           CI_PROGRESS: ${{ steps.progress.outputs.cache-matched-key }}
         run: python3 -B scripts/ci.py run hardware gpu_hardware_metal --capability trusted-metal-gpu
       - name: Save interrupted hardware progress
         if: failure() && steps.check.outputs.progress != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/gihon-ci/progress/
           key: ${{ steps.check.outputs.progress }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.check.outputs.artifact }}
           path: target/gihon-ci/result/
           if-no-files-found: error
           compression-level: 0
-          retention-days: 3
+          retention-days: 90
       - name: Report hardware coverage
         if: always()
         run: echo 'Hardware smoke requested. Check the hardware step result and adapter output.' >> "$GITHUB_STEP_SUMMARY"
 
-  evidence:
-    needs: [plan, source, compile, hardware]
-    if: inputs.request == '' && !cancelled() && !failure()
-    uses: ./.github/workflows/gihon-evidence.yml
-    with:
-      request: ${{ needs.plan.outputs.request }}
-      needs: ${{ toJSON(needs) }}

@@ -42,6 +42,12 @@ if [[ $wasm == true ]]; then
         echo 'Install wasm-bindgen-cli 0.2.130 into target/wasm-bindgen-0.2.130 first.' >&2
         exit 2
     fi
+    workspace=$(mktemp -d "${TMPDIR:-/tmp}/terminal-engine-browser-contracts.XXXXXXXX")
+    trap 'rm -rf -- "$workspace"' EXIT
+    mkdir -p "$workspace/example"
+    cp "$root/crates/wasm/package.json" "$workspace/package.json"
+    cp "$root/crates/wasm/example/"*.js "$workspace/example/"
+    cp -R "$root/crates/wasm/checks" "$workspace/checks"
     (
         te_native_rustflags "$root" wasm32-unknown-unknown
         module=(cargo build --locked --target wasm32-unknown-unknown --manifest-path "$root/crates/wasm/Cargo.toml" "${TE_NATIVE_CARGO_FLAGS[@]}")
@@ -55,11 +61,11 @@ if [[ $wasm == true ]]; then
                 name=terminal_engine_webgpu
             fi
             te_native_timed "browser $variant build" "${module[@]}" "${features[@]}"
-            te_native_timed "browser $variant bindings" "$bindgen" --target web --remove-name-section --out-dir "$root/crates/wasm/example/$output" --out-name "$name" \
+            te_native_timed "browser $variant bindings" "$bindgen" --target web --remove-name-section --out-dir "$workspace/example/$output" --out-name "$name" \
                 "$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug/terminal_engine_wasm.wasm"
         done
     )
-    te_native_timed 'browser JavaScript contracts' npm --prefix crates/wasm run check
+    te_native_timed 'browser JavaScript contracts' npm --prefix "$workspace" run check
 fi
 if [[ $host == true ]]; then
     te_native_rustflags "$root"

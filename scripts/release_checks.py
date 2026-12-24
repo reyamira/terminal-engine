@@ -38,6 +38,7 @@ REGISTRY = ("registry_contents", "registry_consumer", "registry", "registry_pref
 ENGINE = ("Cargo.toml", "Cargo.lock", "build.rs", "README.md", "src", "resources", "crates/native", "crates/vendor")
 LIBRARIES = (*ENGINE, "crates/operations/src", "crates/remote/src")
 NATIVE_SCRIPT = "scripts/native-build-env.sh"
+REGISTRY_SCRIPTS = ("scripts/registry_packages.py", "scripts/release_versions.py")
 # The programs that a native compilation can run, also when an environment variable selects another one.
 COMPILERS = ("cc", "cxx", "ar", "ld", "zig", "tic")
 
@@ -108,6 +109,12 @@ def input_files(paths, files):
     return tuple(sorted(found))
 
 
+def registry_consumer_files(files=None):
+    """Return the consumer's source closure without probing tools or declaring unrelated release products."""
+    return input_files((*REGISTRY_SCRIPTS, "Cargo.lock", "scripts/fixtures/registry-consumer",
+                        "crates/native/libghostty-vt-sys/native/inputs.rs"), files)
+
+
 def workspace_files(*paths, files=None):
     """Return the tracked files below PATHS with every manifest and Cargo setting of the workspace."""
     manifests = [path.relative_to(ROOT).as_posix() for path in workspace()]
@@ -126,7 +133,7 @@ def linux_check(name, files=None):
     """Return the tracked inputs and the command of a check that hosted CI also runs. Look up no tool or setting."""
     # The public check-behavior.sh and check-gpu-portability.sh start a graph. Products run their producers directly.
     if name == "contracts":
-        return (workspace_files(*LIBRARIES, "crates/remote", "crates/bindings/src", "tests/fixtures",
+        return (workspace_files(*LIBRARIES, "crates/remote", "crates/bindings/src", "tests",
                                 "scripts/behavior-producer.sh", NATIVE_SCRIPT, files=files),
                 ("bash", "scripts/behavior-producer.sh", "all"))
     if name == "vulkan":
@@ -170,11 +177,10 @@ def products(version, manifests, baseline):
         return ["bash", "-c", f"exec python3 -B scripts/registry_packages.py {command}"]
 
     release_script = ("scripts/check-release.sh", "scripts/release_versions.py", NATIVE_SCRIPT)
-    registry_script = ("scripts/registry_packages.py", "scripts/release_versions.py")
     crates = [f"{name}-{version}.crate" for name in published_names(manifests)]
     # Cargo lists package files with Git, so packaging uses the checkout.
     packaged = workspace_files(*ENGINE, "LICENSE-APACHE", "LICENSE-MIT", "examples", "tests", "crates/operations",
-                               "crates/remote", *registry_script)
+                               "crates/remote", *REGISTRY_SCRIPTS)
     packaging = {**build_tools(), **shell, "git": ("git", "--version")}
     hosted = {"RUSTUP_TOOLCHAIN": LINUX_RUST}
     return {
@@ -214,15 +220,13 @@ def products(version, manifests, baseline):
                         cache="target/external-consumer", isolated=False, variables=hosted),
         "registry_contents": product(packaged, registry('contents "$GIHON_OUTPUT"'), packaging,
                                      isolated=False, outputs=[*crates, "index.json"]),
-        "registry_consumer": check("registry-consumer", tuple(sorted(tracked(ROOT, (
-            *registry_script, "Cargo.lock", "scripts/fixtures/registry-consumer",
-            "crates/native/libghostty-vt-sys/native/inputs.rs")))),
+        "registry_consumer": check("registry-consumer", registry_consumer_files(),
             # Cargo identifies the local registry by its path, which must therefore stay the same.
             registry(f'consumer "$GIHON_DEP_registry_contents" {shlex.quote(str(ROOT / "target/registry-consumer"))}'),
             {**build_tools(*COMPILERS), **native_tools}, compiles=True, dependencies=["registry_contents"]),
         "registry": product(packaged, registry(
             'archives "$GIHON_DEP_registry_contents" "$GIHON_COMMIT" "$GIHON_OUTPUT"'), packaging,
             isolated=False, commit_bound=True, dependencies=["registry_contents"], outputs=[*crates, "SHA256SUMS"]),
-        "registry_preflight": check("registry-preflight", tuple(sorted(registry_script)), registry("preflight"),
+        "registry_preflight": check("registry-preflight", REGISTRY_SCRIPTS, registry("preflight"),
                                     packaging, isolated=False, against="crates.io", dependencies=["registry"]),
     }

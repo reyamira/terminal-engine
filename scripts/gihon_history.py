@@ -11,6 +11,10 @@ import re
 import tempfile
 
 
+# Gihon reads every base of each build, so bound the history.
+HISTORY_LIMIT = 32
+
+
 def build_recorded(gihon, record, products=(), jobs=None, extra_bases=(), keep_going=False, build=None):
     """Build the selected products from every known pin that can help. Return Gihon's own record.
 
@@ -20,31 +24,46 @@ def build_recorded(gihon, record, products=(), jobs=None, extra_bases=(), keep_g
     The caller holds a lock that covers RECORD and the store.
     """
     log = record.with_name(record.name + ".checkpoints")
-    absorb(log, record)  # A killed process leaves its log.
-    # A store can be new, or the user can delete it to free space. Pins without a manifest there cannot help.
-    bases = [pin for pin in dict.fromkeys((*pins(record), *extra_bases))
-             if any((gihon.store / kind / f"{pin}.json").is_file() for kind in ("manifests", "checkpoints"))]
+    absorb(log, record, gihon.store)  # A killed process leaves its log.
+    bases = available_pins(gihon, record, extra_bases)
     try:
         result = (build or gihon.build)(base=bases, jobs=jobs, checkpoint_log=log, products=products,
                                         fail_fast=not keep_going, keep_going=keep_going)
     except BaseException:
-        absorb(log, record)
+        absorb(log, record, gihon.store)
         raise
     remember(record, result["digest"], result["manifest"]["artifacts"])
     log.unlink(missing_ok=True)
     return result
 
 
+def available_pins(gihon, record, extra_bases=()):
+    """Return trusted history pins that still have a manifest or checkpoint in this store."""
+    return [pin for pin in dict.fromkeys((*pins(record), *extra_bases))
+            if any((gihon.store / kind / f"{pin}.json").is_file() for kind in ("manifests", "checkpoints"))]
+
+
 def checkpoints(log):
-    """Return the checkpoints of a build log in order. A killed Gihon can leave an incomplete last line."""
-    return [json.loads(line) for line in log.read_text().split("\n")[:-1]] if log.exists() else []
+    """Read complete log events. A killed writer can leave an incomplete last line."""
+    events = []
+    if log.exists():
+        for line in log.read_text().splitlines(keepends=True):
+            if not line.endswith("\n"):
+                break
+            events.append(json.loads(line))
+    return events
 
 
-def absorb(log, record):
-    """Record the finished products of a stopped build, then remove its checkpoint log."""
+def absorb(log, record, store=None):
+    """Record the full checkpoint, including reused products absent from the event log."""
     if events := checkpoints(log):
-        # Each checkpoint contains all earlier ones of the same build.
-        remember(record, events[-1]["digest"], [event["product"] for event in events])
+        pin = events[-1]["digest"]
+        products = [event["product"] for event in events]
+        if store is not None:
+            path = store / "checkpoints" / f"{pin}.json"
+            if path.is_file():
+                products = json.loads(path.read_text())["artifacts"]
+        remember(record, pin, products)
     log.unlink(missing_ok=True)
 
 
@@ -61,12 +80,12 @@ def pins(record):
 
 
 def remember(record, pin, products):
-    """Put PIN before the older pins and forget each one that it replaces completely."""
+    """Put PIN first. Keep earlier distinct pins, which can hold results of earlier inputs, up to HISTORY_LIMIT."""
     if not re.fullmatch(r"[0-9a-f]{64}", pin):
         raise ValueError("Gihon returned an invalid pin")
     history = load(record)
     history["builds"] = [{"pin": pin, "products": sorted(products)},
-                         *(build for build in history["builds"] if not set(build["products"]) <= set(products))]
+                         *(build for build in history["builds"] if build["pin"] != pin)][:HISTORY_LIMIT]
     save(record, history)
 
 

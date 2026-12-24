@@ -70,7 +70,7 @@ def named_package(language, package, build, directory):
 
 def fixtures():
     """Return the environment of the client runs, with the compiled fixture programs."""
-    compiled = dependency("compiled")
+    compiled = dependency("fixtures")
     for name in ("remote_python", "terminal-engine-device"):
         (compiled / name).chmod(0o755)
     return {**os.environ, "PYTHON": sys.executable, "REMOTE_FIXTURE": str(compiled / "remote_python"),
@@ -109,8 +109,10 @@ def typescript_compiled(_args, work):
     shutil.copyfile(compiled / "schema.json", prefix / "schema.json")
     output = work / "output"
     output.mkdir()
+    import node_headers
     run("bash", BINDINGS / "typescript/package.sh", "--compile-only", prefix, output,
-        env={**os.environ, "TE_NODE_DEPENDENCIES": str(unpack(dependency("node_dependencies"), work / "npm"))})
+        env={**os.environ, "NODE_INCLUDE_DIR": str(node_headers.resolve(os.environ)),
+             "TE_NODE_DEPENDENCIES": str(unpack(dependency("node_dependencies"), work / "npm"))})
     pack(output / "package/dist", product() / "dist.tar")
     shutil.copyfile(output / "package/native/bridge.node", product() / "bridge.node")
 
@@ -201,8 +203,8 @@ def check(args, work):
     consumer = unpack(dependency(f"client_{language}"), work / "client")
     later = work / "next"
     (later / "lib").mkdir(parents=True)
-    shutil.copyfile(dependency("compiled") / "next.so.1", later / "lib" / LIBRARY)
-    shutil.copyfile(dependency("compiled") / "next-schema.json", later / "schema.json")
+    shutil.copyfile(dependency("compatibility") / "next.so.1", later / "lib" / LIBRARY)
+    shutil.copyfile(dependency("compatibility") / "next-schema.json", later / "schema.json")
     if language == "python":
         verify_wheel(named_package(language, "payload_python", record(sdk), work / "package"), environment,
                      "--remote-proof", environment["REMOTE_FIXTURE"], "--device-proof", environment["DEVICE_BIN"])
@@ -338,7 +340,7 @@ def stress(args, work):
 
 
 def decoder(_args, _work):
-    program = dependency("compiled") / "decoder-properties"
+    program = dependency("fixtures") / "decoder-properties"
     program.chmod(0o755)
     result = subprocess.run([program, "sdk::properties"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
     print(result.stdout, end="")
@@ -370,6 +372,17 @@ def upgrades(args, work):
             policy += [f"--{role}", trees[digest]]
     policy += [f"--{name}" for name in ("required", "bootstrap") if getattr(args, name)]
     python(BASELINE_TOOL, "upgrade-policy", installed_sdk(work, "c"), product(), *policy)
+
+
+def routine(args, _work):
+    """Record the exact packages whose installed and replacement clients passed."""
+    from native_distributions import package_format
+    packages = {}
+    for language in args.languages:
+        _name, read_record, _validate = package_format(language)
+        package = dependency(language)
+        packages[language] = {"sha256": native_package.sha256(package), "build": read_record(package)}
+    product().write_text(json.dumps({"packages": packages}, sort_keys=True) + "\n")
 
 
 def baseline(_args, work):
@@ -441,6 +454,9 @@ def main():
         command.set_defaults(action=action)
         if action in languages:
             command.add_argument("language", choices=languages[action])
+    command = commands.add_parser("routine")
+    command.set_defaults(action=routine)
+    command.add_argument("languages", nargs="+", choices=languages[package])
     command = commands.add_parser("abi")
     command.set_defaults(action=abi)
     command.add_argument("role", nargs="?")

@@ -105,7 +105,16 @@ case $stage in
     sdk)
         mkdir "$work/sdk"
         cargo fetch --locked --manifest-path crates/c/Cargo.toml --target "$target"
-        bash crates/c/build-target.sh "$target" "$work/sdk"
+        options=()
+        if [[ $target != *-linux-musl ]]; then
+            # The native check of this host declares the same library. Alpine images differ between the checks.
+            name=GIHON_DEP_native_${host}_library
+            case $target in
+                *-darwin) options=(--library "${!name:?}/libterminal_engine_interop.dylib") ;;
+                *) options=(--library "${!name:?}/libterminal_engine_interop.so.1") ;;
+            esac
+        fi
+        bash crates/c/build-target.sh "$target" "$work/sdk" ${options[@]+"${options[@]}"}
         pack "$work/sdk" "$GIHON_OUTPUT"
         ;;
     packages)

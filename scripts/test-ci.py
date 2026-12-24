@@ -32,8 +32,8 @@ class Routing(unittest.TestCase):
             ("crates/bindings/typescript/cli.cjs", {"source", "clients"}),
             ("crates/bindings/typescript/targets.json", {"source", "clients"}),
             ("crates/bindings/typescript/tests/consumer.cjs", {"source", "clients"}),
-            # Browser metadata, documentation pages and packaging never compile a module.
-            ("crates/wasm/package.json", {"source", "browser"}),
+            # Browser runtime metadata reaches WASM checks; pages and packaging need no compilation.
+            ("crates/wasm/package.json", {"source", "browser", "wasm"}),
             ("crates/wasm/example/bashkit/main.js", {"source", "browser"}),
             ("crates/wasm/example/live.html", {"source", "browser"}),
             ("scripts/package-browser.py", {"source", "browser"}),
@@ -44,7 +44,7 @@ class Routing(unittest.TestCase):
             ("crates/wasm/host/build.rs", {"source", "browser", "host"}),
             ("scripts/check-browser.sh", {"wasm", "host"}),
             ("src/transport/pty/mod.rs", ci.CONTRACTS | {"source", "host"}),
-            ("src/graphics/mod.rs", {"source", "gpu", "wasm"}),
+            ("src/graphics/mod.rs", {"source", "core", "gpu", "wasm"}),
             ("src/observability/mod.rs", ci.CONTRACTS | ci.BROWSER_SCOPES | {"gpu", "source"}),
             ("scripts/sdk-runner-metrics.py", {"source", "clients"}),
             ("scripts/release.py", {"release"}),
@@ -92,7 +92,6 @@ class Routing(unittest.TestCase):
             # No PR allocates the hosts of these checks.
             ("scripts/native_platforms.py", {"release"}),
             ("scripts/gpu_products.py", {"release"}),
-            (".github/workflows/gihon-plan.yml", ci.ROUTINE),
             (".github/actions/gihon/action.yml", ci.ROUTINE),
             ("scripts/products.py", ci.ROUTINE),
         ):
@@ -106,7 +105,7 @@ class Routing(unittest.TestCase):
     def test_merge_requires_every_check_that_its_pr_required(self):
         # A merge once dropped checks that its PR had passed, so the fan-in on main never required their receipts.
         for paths, expected in ((["src/lib.rs"], ci.CONTRACTS | ci.BROWSER_SCOPES | {"gpu", "source"}),
-                                (["crates/wasm/package.json", "crates/c/ffi.rs"], {"browser", "clients", "source"}),
+                                (["crates/wasm/package.json", "crates/c/ffi.rs"], {"browser", "clients", "source", "wasm"}),
                                 (["scripts/browser_gihon.py", "scripts/local-native.sh"], {"release"}),
                                 (["README.md"], set())):
             diff = b"".join(path.encode() + b"\0" for path in paths)
@@ -122,7 +121,7 @@ class Routing(unittest.TestCase):
     def test_missing_diff_base_runs_all_linux_checks(self):
         with patch.object(ci, "git", side_effect=subprocess.CalledProcessError(128, "git diff")):
             checks, _ = ci.plan("pull_request", {"pull_request": {"base": {"sha": "missing"}}})
-        self.assertEqual(checks, ci.ROUTINE)
+        self.assertEqual(checks, ci.ROUTINE | {"workflows"})
 
     def test_manual_validation_selects_its_whole_mode(self):
         full = ci.ROUTINE | {"platforms"}
@@ -133,18 +132,16 @@ class Routing(unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertEqual(ci.plan("workflow_dispatch", payload)[0], expected)
 
-    def test_privileged_modes_only_on_upstream_main(self):
-        # The platform companion must never repeat a Linux x64 build.
-        for mode, expected in (("prebuild-vt", {"vt"}), ("platform", {"platforms", "privacy", "release"}),
-                               ("prebuild-browser", {"browser", "host", "wasm"})):
-            for ref, fork in (("refs/heads/main", False), ("refs/heads/main", True), ("refs/heads/topic", False)):
-                event = {"inputs": {"mode": mode}, "ref": ref, "repository": {"fork": fork}}
-                with self.subTest(mode=mode, ref=ref, fork=fork):
-                    if fork or ref != "refs/heads/main":
-                        with self.assertRaises(ValueError):
-                            ci.plan("workflow_dispatch", event)
-                    else:
-                        self.assertEqual(ci.plan("workflow_dispatch", event)[0], expected)
+    def test_platform_companion_requires_trusted_main(self):
+        for ref, fork in (("refs/heads/main", False), ("refs/heads/main", True), ("refs/heads/topic", False)):
+            event = {"inputs": {"mode": "platform"}, "ref": ref,
+                     "repository": {"fork": fork, "full_name": "reyamira/terminal-engine"}}
+            with self.subTest(ref=ref, fork=fork):
+                if fork or ref != "refs/heads/main":
+                    with self.assertRaises(ValueError):
+                        ci.plan("workflow_dispatch", event)
+                else:
+                    self.assertEqual(ci.plan("workflow_dispatch", event)[0], {"platforms", "privacy", "release"})
 
 
 class Required(unittest.TestCase):
@@ -153,7 +150,7 @@ class Required(unittest.TestCase):
     def test_checks_select_their_products(self):
         planning = "preflight_planning"
         for checks, expected in (
-                (set(), {planning}),
+                (set(), set()),
                 ({"source"}, {planning, "source"}),
                 ({"vt"}, {planning, "vt", "vt_example"}),
                 ({"core", "privacy"}, {planning, "core", "vt_example", "preflight_privacy"}),
@@ -171,12 +168,14 @@ class Required(unittest.TestCase):
         self.assertEqual(ci.required({"core"}, intel=True), ci.required({"core"}))
 
     def test_every_product_that_must_run_starts_a_job(self):
+        slots = {"preflight", "groups", "browser_scope", "vt", "clients", "gpu", "source", "platforms", "archives",
+                 "portable_backends", "hardware"}
         def started(*products):
-            return {name for name, value in ci.jobs(set(products)).items() if value}
+            return {name for name, value in ci.jobs(set(products)).items() if name in slots and value}
         self.assertEqual(started("preflight_planning"), {"preflight"})
-        everything = ci.required(ci.ROUTINE | {"platforms", "archives"}, intel=True) | {"vt"}
-        self.assertEqual(started(*everything), set(ci.jobs(set())))
-        for product in everything - {name for name in everything if name.startswith("preflight_")}:
+        everything = ci.required(ci.ROUTINE | {"platforms", "archives"}, intel=True) | {"vt", "gpu_dx12", "gpu_hardware_metal"}
+        self.assertEqual(started(*everything), slots)
+        for product in everything:
             with self.subTest(product=product):
                 self.assertEqual(len(started(product)), 1)
 
@@ -205,74 +204,6 @@ class RecordTrust(unittest.TestCase):
         with patch.object(ci_graph, "session", side_effect=AssertionError("started incompatible graph")):
             with self.assertRaisesRegex(ValueError, "pinned public bootstrap"):
                 ci_graph.run(["vt"], "vt", {"bootstrap": {**gihon.BOOTSTRAP_IDENTITY, "crate_sha256": "0" * 64}})
-
-
-class FakeGihon:
-    """Hold named artifacts by pin. Report the products whose artifact equals the current one as reusable."""
-
-    def __init__(self, work, current, stores):
-        self.work, self.current, self.stores = work, current, stores
-
-    def declare(self, products):
-        self.products = products
-
-    def schedule(self, output, products=(), base=()):
-        reusable = [name for pin in base for name, key in self.stores[pin].items() if key.split()[0] == self.current]
-        return {"digest": "plan", "reusable": reusable}
-
-    def receive(self, pin, products, _bundle):
-        if pin not in self.stores or set(products) != self.stores[pin].keys():
-            raise ValueError("wrong bundle")
-        return {"digest": pin, "manifest": {"artifacts": {name: {"id": key} for name, key in self.stores[pin].items()}}}
-
-    def export(self, pin, products, _output, _checkpoint=False):
-        self.exported = pin, list(products)
-        return {"digest": "subset"}
-
-
-class Reuse(unittest.TestCase):
-    """The hosted plan decides from receipts, never from job names or logs."""
-
-    def request(self, records, wanted=("core", "gpu"), scope="pr", fresh=False, rebuild=()):
-        with tempfile.TemporaryDirectory() as temporary:
-            work = Path(temporary)
-            stores = {}
-            for name, artifacts in records.items():
-                stores[f"pin{name}"] = artifacts
-                (work / name).mkdir()
-                (work / name / "products.json").write_text(json.dumps(sorted(artifacts)))
-            gihon = FakeGihon(work, "now", stores)
-            selection = {"wanted": list(wanted), "fresh": fresh, "scope": scope, "rebuild": list(rebuild),
-                         "context": {}, "image": "image"}
-            declared = {"vt": {}, "source": {}, **{name: {"dependencies": ["vt"]} for name in ("core", "gpu")}}
-            with patch.multiple(ci_graph, PLAN=work / "plan", RECORDS=work, declarations=lambda *_: declared), \
-                    patch.object(ci_graph, "session") as session:
-                session.return_value.__enter__.return_value = gihon
-                return ci_graph.schedule(selection, {name: f"gihon-ci-{name}-pin{name}" for name in records})
-
-    def test_receipts_for_unchanged_inputs_replace_their_checks(self):
-        request = self.request({"main": {"vt": "now", "core": "now", "gpu": "old"}})
-        self.assertEqual((request["run"], request["base"]["products"]), (["gpu"], ["core", "vt"]))
-
-    def test_missing_vt_is_built_only_for_a_check_that_uses_it(self):
-        self.assertEqual(self.request({})["run"], ["core", "gpu", "vt"])
-        self.assertEqual(self.request({}, wanted=["source"])["run"], ["source"])
-        self.assertIsNone(self.request({})["base"])
-
-    def test_explicit_fresh_run_repeats_checks_with_the_vt_of_main_only(self):
-        proven = {"vt": "now", "core": "now", "gpu": "now"}
-        request = self.request({"main": proven}, fresh=True)
-        self.assertEqual((request["run"], request["base"]["products"]), (["core", "gpu"], ["vt"]))
-        self.assertEqual(self.request({"pr": proven}, fresh=True)["run"], ["core", "gpu", "vt"])
-        self.assertEqual(self.request({"main": proven}, wanted=["vt"], fresh=True, rebuild=["vt"])["run"], ["vt"])
-
-    def test_undeclared_product_stops_the_plan(self):
-        with self.assertRaisesRegex(ValueError, "unknown"):
-            self.request({}, wanted=["unknown"])
-
-    def test_damaged_record_costs_only_reuse(self):
-        with patch.object(FakeGihon, "receive", side_effect=ValueError("damaged")):
-            self.assertEqual(self.request({"main": {"core": "now"}})["run"], ["core", "gpu", "vt"])
 
 
     def test_record_keeps_only_receipts_with_tools_that_a_plan_job_knows(self):
@@ -356,7 +287,7 @@ class Declarations(unittest.TestCase):
     def test_every_check_depends_on_its_script_and_the_ci_definition(self):
         for name in ci.REUSABLE:
             inputs = self.products[name]["generated"]
-            script = next(word for word in self.products[name]["command"][2:] if word.endswith(".sh"))
+            script = next(word for word in self.products[name]["command"][2:] if word.endswith((".sh", ".py")))
             with self.subTest(name=name):
                 self.assertLessEqual({script, "scripts/ci-check.sh", "scripts/products.py", ".github/workflows/ci.yml",
                                       "Cargo.lock"}, set(inputs))

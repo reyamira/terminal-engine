@@ -23,7 +23,7 @@ Platform checks and archives run only on explicit requests, which always repeat 
 """
 
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 import json
 import os
@@ -39,7 +39,7 @@ import browser_gihon
 from build_identity import probe
 import ci_preflight
 from gihon import BOOTSTRAP_IDENTITY, Gihon, locked, repeated, verify_request
-from gihon_history import build_recorded, checkpoints
+from gihon_history import available_pins, build_recorded, checkpoints
 import gpu_products
 import native_platforms
 from products import BROWSER_SCOPES, CHECKS, CONTRACTS, REUSABLE, TARGET, Context, definition, owner
@@ -107,7 +107,8 @@ TOOLS = {
 # Only a rerun of the same Actions run can use its receipt. Every other run starts the gate, which reuses its products.
 RUN = "TE_RUN_ID"
 # A producer never needs a token or the Actions runtime credentials.
-PRIVATE = ("GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+PRIVATE = ("GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+           "ACTIONS_ID_TOKEN_REQUEST_URL", "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STEP_SUMMARY")
 
 
 def git(*arguments):
@@ -184,6 +185,11 @@ def linux_declarations(files, context):
             declared = defining.union(declared)
             inputs = [path for path in inputs if path in declared]
             command = command or common
+        if name == "clients":
+            # The selected SDKs are part of the recipe identity. This check declares no outputs, so the private
+            # state of the inner gate never enters the bundles of this graph.
+            command = ["env", f"TE_SDK_PRODUCTS={context.clients}", f"TE_SDK_STRESS={int(context.stress)}",
+                       f"TE_SDK_FULL={int(context.policy in ('full', 'release'))}", *command]
         products[name] = {
             "generated": inputs,
             "settings": {"runner": "ubuntu-24.04"}, "environment": [RUN] if name == "clients" else [],
@@ -228,7 +234,8 @@ def session(program=None, digest=None, store=None):
     """Yield the trusted program with this checkout as its input root. Producers get no credentials."""
     WORK.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="te-ci-") as temporary:
-        environment = {name: value for name, value in os.environ.items() if name not in PRIVATE}
+        environment = {name: value for name, value in os.environ.items() if name not in PRIVATE
+                       and not any(secret in name.upper() for secret in ("TOKEN", "PASSWORD", "SECRET"))}
         # The checks create sockets below TMPDIR. A longer path could exceed the socket path limit.
         environment.setdefault("TMPDIR", tempfile.gettempdir())
         store = (store or STORE).absolute()
@@ -259,8 +266,23 @@ class Record:
     reusable: frozenset
 
 
+def dependency_closure(products, selected):
+    """Return selected products and every transitive dependency."""
+    closure = set(selected)
+    pending = list(closure)
+    while pending:
+        name = pending.pop()
+        if name not in products:
+            raise ValueError(f"No product declares: {name}")
+        for dependency in products[name].get("dependencies", ()):
+            if dependency not in closure:
+                closure.add(dependency)
+                pending.append(dependency)
+    return closure
+
+
 def read_records(gihon, keys, plan):
-    """Return the usable records, `main` first. A missing or damaged record costs only reuse."""
+    """Return usable records in trust order. A damaged record costs only reuse."""
     records = []
     for scope in ("main", "pr"):
         pin = keys.get(scope, "").rpartition("-")[2]
@@ -291,21 +313,24 @@ def schedule(selection, keys):
             raise ValueError(f"No product declares: {', '.join(sorted(unknown))}")
         gihon.declare(products)
         pin = gihon.schedule(PLAN / "plan.json")["digest"]
+        required = dependency_closure(products, wanted)
         records = read_records(gihon, keys, gihon.work / "plan.json")
+        rebuild = set(selection["rebuild"])
         if selection["fresh"]:
-            # An explicit run repeats every check. It can still use the VT build that `main` proved.
-            records = [replace(record, reusable=record.reusable & {VT, VT_EXAMPLE})
-                       for record in records if record.scope == "main"]
-        # Two records can hold different builds of VT, and a receipt fits only its own. So use one record.
-        # On equal value the first record wins, so `main` precedes the pull request.
-        best = max(records, key=lambda record: len(record.reusable), default=None)
-        reusable = set(best.reusable) if best else set()
-        reusable -= set(selection["rebuild"])
+            rebuild |= required - {VT}
+        # Score useful work, not unrelated receipts. Keep one record: receipts from separate runs
+        # can depend on different bytes. A rebuilt dependency also invalidates its dependents.
+        candidates = []
+        for record in records:
+            clean = set(record.reusable) - rebuild
+            candidates.append((record, {name for name in clean if dependency_closure(products, [name]) <= clean}))
+        best, reusable = max(candidates, key=lambda candidate: (
+            len(candidate[1] & required), len(candidate[1])), default=(None, set()))
         base = None
         if reusable:
             base = {"pin": bundle(gihon, best.pin, sorted(reusable), PLAN), "products": sorted(reusable)}
-    run = wanted - reusable
-    if VT not in reusable and any(VT in products[name].get("dependencies", ()) for name in run):
+    run = required - reusable
+    if selection.get("routing", {}).get("publish_vt"):
         run.add(VT)
     return {"bootstrap": BOOTSTRAP_IDENTITY, "plan": pin, "context": selection["context"], "scope": selection["scope"],
             "image": selection["image"],
@@ -369,10 +394,10 @@ def run(products, slot, request=None, vt=None, progress="", capabilities=(), con
         labels, bases = {host(), ANY_HOST, *capabilities}, []
         if request:
             plan, pin = PLAN / "plan.json", request["plan"]
+            if request["base"]:
+                bases.append(gihon.receive(request["base"]["pin"], request["base"]["products"], PLAN / BUNDLE)["digest"])
             if vt:
-                bases = [receive_result(gihon, vt)["digest"]]
-            elif request["base"]:
-                bases = [gihon.receive(request["base"]["pin"], request["base"]["products"], PLAN / BUNDLE)["digest"]]
+                bases.append(receive_result(gihon, vt)["digest"])
         else:
             plan = gihon.work / "plan.json"
             pin = gihon.schedule(plan, products)["digest"]
@@ -446,14 +471,14 @@ def run_local(products, context=Context(), *, program=None, digest=None, store=N
         if os.name != "nt":
             gihon.pass_fds = (lock,)
         gihon.declare(local_declarations(context, products))
+        history = store.with_name(store.name + "-history.json")
         if explain:
-            return gihon.plan(base, prior_inventory, products)
+            return gihon.plan(base if base is not None else available_pins(gihon, history), prior_inventory, products)
         execute = partial(execute_local, gihon, capabilities=capabilities)
         if fresh or base or resume or checkpoint_log:
             build = execute(products=products, base=base, resume=resume, jobs=jobs, checkpoint_log=checkpoint_log)
         else:
-            build = build_recorded(gihon, store.with_name(store.name + "-history.json"), products, jobs,
-                                   build=execute)
+            build = build_recorded(gihon, history, products, jobs, build=execute)
         if build["built"]:
             require_current(gihon, context, products, build)
         if inventory:
@@ -465,7 +490,9 @@ def recordable(request, results, available, products):
     """Return the available products whose tools a later plan job on this runner image can know."""
     foreign = {name for result in results if result["image"] != request["image"] for name in result["products"]}
     kept = set(available) & RECORDED - foreign
-    return sorted(name for name in kept if VT in kept or VT not in products[name].get("dependencies", ()))
+    while unavailable := {name for name in kept if not set(products[name].get("dependencies", ())) <= kept}:
+        kept -= unavailable
+    return sorted(kept)
 
 
 def fan_in(request, results):

@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -14,8 +15,9 @@ import tarfile
 import zipfile
 
 sys.dont_write_bytecode = True
-from hosted_release import (CI_WORKFLOW, OPTIONAL_PLATFORM_JOBS, PLATFORM_JOBS, REPOSITORY, listed,
-                            optional_platform_jobs, require, require_source, require_success, successful_job)
+from hosted_release import (CI_WORKFLOW, HISTORICAL_WORKERS, OPTIONAL_PLATFORM_JOBS, PLATFORM_JOBS,
+                            REPOSITORY, WORKER_IDENTITY, listed, optional_platform_jobs, require,
+                            require_source, require_success, successful_job, worker_id, worker_protocol)
 from release import LOCAL_STAGES, ReleaseError
 
 WORKFLOW = f"{REPOSITORY}/.github/workflows/sign-local.yml"
@@ -44,6 +46,8 @@ def verification_record(predicate):
                    "native package identities and shared library", "browser archive metadata and static ELF target"],
         "local_validation_claims": "Not independently repeated by the hosted verifier",
     }
+    if "signing_run" in predicate:
+        record["signing_run"] = predicate["signing_run"]
     if "artifact_privacy" in predicate:
         from artifact_privacy import POLICY_ID
         require(predicate["artifact_privacy"] == {"policy": POLICY_ID}, "Unknown artifact privacy policy")
@@ -112,33 +116,43 @@ def preflight(path):
                         "ZIP exceeds import resource limits")
 
 
-def platform_coverage(names):
-    """Require mandatory coverage; optional and historical Intel claims must remain authentic."""
-    allowed = {name for choices in (*PLATFORM_JOBS, *OPTIONAL_PLATFORM_JOBS) for name in choices}
+def platform_coverage(names, identity=None):
+    """Keep original signed claims intact; new claims identify workers, not their displayed titles."""
+    require(identity in (None, WORKER_IDENTITY), "Unknown hosted worker identity protocol")
+    groups = (*PLATFORM_JOBS, *OPTIONAL_PLATFORM_JOBS)
+    if identity is None:
+        groups = tuple(tuple(name for worker in choices for name in HISTORICAL_WORKERS[worker])
+                       for choices in groups)
+    allowed = {name for choices in groups for name in choices}
     require(set(names) <= allowed, "Unexpected hosted platform evidence")
-    for choices in PLATFORM_JOBS:
+    for choices in groups[:len(PLATFORM_JOBS)]:
         require(sum(name in names for name in choices) == 1,
-                f"Expected one hosted platform job: {' or '.join(choices)}")
+                f"Expected one hosted platform worker: {' or '.join(choices)}")
     require(all(type(number) is int and number > 0 for number in names.values())
             and len(set(names.values())) == len(names), "Invalid hosted platform job IDs")
 
 
-def platform_evidence(run, pages, commit):
-    """Accept only successful exact-commit platform jobs from a trusted main dispatch.
-
-    A run can succeed with skipped jobs, so its conclusion alone proves no coverage.
-    """
+def platform_evidence(run, pages, commit, *, expected_actor=None):
+    """Accept exact-source authenticated coverage, including skipped jobs and partial reruns."""
     mode = require_source(run, commit, PLATFORM_MODES)
     require_success(run)
+    if expected_actor is not None:
+        require(bool(expected_actor) and all((run.get(key) or {}).get("login") == expected_actor
+                                           for key in ("actor", "triggering_actor")),
+                "Hosted platform dispatch or rerun has a different approving actor")
     jobs = listed(pages, "jobs")
-    selected = {}
-    for choices in (*PLATFORM_JOBS, *optional_platform_jobs({job["name"] for job in jobs})):
-        # A rerun can repeat only failed jobs. This judges the latest attempt of each job.
+    identity = WORKER_IDENTITY if worker_protocol(jobs) else None
+    selected, attempts = {}, {}
+    for choices in (*PLATFORM_JOBS, *optional_platform_jobs(jobs)):
         job = successful_job(jobs, choices, run)
-        selected[job["name"]] = job["id"]
-    platform_coverage(selected)
-    return {"repository": REPOSITORY, "workflow": CI_WORKFLOW, "commit": commit, "mode": mode,
-            "run_id": run["id"], "run_attempt": run["run_attempt"], "jobs": selected}
+        worker = worker_id(job) if identity else job["name"]
+        selected[worker], attempts[worker] = job["id"], job["run_attempt"]
+    platform_coverage(selected, identity)
+    record = {"repository": REPOSITORY, "workflow": CI_WORKFLOW, "commit": commit, "mode": mode,
+              "run_id": run["id"], "run_attempt": run["run_attempt"], "jobs": selected, "attempts": attempts}
+    if identity:
+        record["identity"] = identity
+    return record
 
 
 def check_evidence(evidence, manifest, commit):
@@ -149,10 +163,17 @@ def check_evidence(evidence, manifest, commit):
     require(hosted["repository"] == REPOSITORY and hosted["workflow"] == CI_WORKFLOW
             and hosted["commit"] == commit and hosted["mode"] in PLATFORM_MODES,
             "Hosted platform evidence has a different source")
-    platform_coverage(hosted["jobs"])
+    identity = hosted.get("identity")
+    platform_coverage(hosted["jobs"], identity)
     require(type(hosted["run_id"]) is int and hosted["run_id"] > 0
             and type(hosted["run_attempt"]) is int and hosted["run_attempt"] > 0,
             "Invalid hosted platform run identity")
+    if identity or "attempts" in hosted:
+        attempts = hosted.get("attempts", {})
+        require(set(attempts) == set(hosted["jobs"])
+                and all(type(attempt) is int and 0 < attempt <= hosted["run_attempt"]
+                        for attempt in attempts.values()),
+                "Invalid hosted platform worker attempt origins")
 
 
 def public_payload(directory, commit):
@@ -201,7 +222,12 @@ def import_bundle(archive, digest, commit, output, asset_id, approver, platform_
     require(re.fullmatch(r"[1-9][0-9]*", asset_id), "Expected immutable release asset ID")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", approver), "Expected trusted approving actor")
     require(not output.exists(), "Refusing to replace verifier output")
-    hosted = platform_evidence(platform_run, platform_jobs, commit)
+    hosted = platform_evidence(platform_run, platform_jobs, commit, expected_actor=approver)
+    signing_run = {}
+    for field, variable in (("id", "GITHUB_RUN_ID"), ("attempt", "GITHUB_RUN_ATTEMPT")):
+        value = os.environ.get(variable, "")
+        require(re.fullmatch(r"[1-9][0-9]*", value), f"Expected hosted signing identity: {variable}")
+        signing_run[field] = int(value)
     output.mkdir(parents=True)
     with tarfile.open(archive, "r:gz") as bundle:
         for item in members(bundle, public=True):
@@ -230,6 +256,7 @@ def import_bundle(archive, digest, commit, output, asset_id, approver, platform_
         "files": subjects,
         "artifact_privacy": {"policy": POLICY_ID},
         "release_evidence": evidence,
+        "signing_run": signing_run,
         "limitations": ["Local build host and maintainer are trusted; source-to-binary correspondence is not independently proven.",
                         "Local Linux checks are maintainer claims from the local host, not hosted results.",
                         "Hosted platform jobs tested the same source commit, not these package bytes.",
@@ -258,6 +285,11 @@ def verify_attestation(path, bundle, commit):
                 and predicate.get("source") == {"repository": REPOSITORY, "commit": commit, "ref": "refs/heads/main"},
                 "Local attestation type, origin or source differs")
         approval = predicate["approval"]
+        if "signing_run" in predicate:
+            signing_run = predicate["signing_run"]
+            require(isinstance(signing_run, dict) and set(signing_run) == {"id", "attempt"}
+                    and all(type(number) is int and number > 0 for number in signing_run.values()),
+                    "Invalid hosted signing run identity")
         require(approval.get("method") == "workflow_dispatch"
                 and isinstance(approval.get("actor"), str) and bool(approval["actor"])
                 and re.fullmatch(r"[1-9][0-9]*", approval.get("asset_id", ""))

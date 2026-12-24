@@ -14,6 +14,7 @@ import tempfile
 sys.dont_write_bytecode = True
 import ci
 import ci_preflight
+import validation_policy
 from gihon import PREPARED, prepare_crate
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -157,13 +158,16 @@ def main():
     print("Selected checks: " + (", ".join(sorted(selected)) or "none"), flush=True)
     # Explicit paths are a pure routing preview: no tools, bootstrap, store writes or producers.
     if not args.paths:
-        if shutil.which("actionlint") is None:
-            parser.error("Install actionlint first. Local preflight checks use the shared Gihon declarations.")
-        import ci_graph
-        products = ci_preflight.selection(selected, workflows=True)
+        products = ci_preflight.selection(selected, workflows=validation_policy.workflow_checks(paths))
         if args.browser:
             products.update(selected & ci.BROWSER_SCOPES)
-        result = ci_graph.run_local(sorted(products))
+        if not products:
+            print("No validation products selected.", flush=True)
+            return
+        if "preflight_workflows" in products and shutil.which("actionlint") is None:
+            parser.error("Install actionlint first. Workflow policy changes require actionlint.")
+        import ci_graph
+        result = ci_graph.run_local(sorted(products), ci.graph_context("local", {}, paths))
         print("Gihon manifest: " + result["digest"], flush=True)
     if args.act_plan:
         act_plan(base, args.image, args.cache_dir.expanduser().resolve())

@@ -13,7 +13,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: '3.11'
     # This Python finds its own library without these settings. The files in a search directory have no identity,
@@ -26,12 +26,12 @@ runs:
             print("LD_LIBRARY_PATH=", file=output)
             print("PKG_CONFIG_PATH=", file=output)
     # The artifacts carry bytes only. Their trusted pins are in the job outputs of this run.
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       if: inputs.request != ''
       with:
         name: ${{ fromJSON(inputs.request || '{}').artifact }}
         path: target/gihon-ci/plan
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       if: inputs.vt != ''
       with:
         name: ${{ fromJSON(inputs.vt || '{}').artifact }}
@@ -54,16 +54,16 @@ runs:
     # scripts/gihon.py holds every pin: the crate, its checksum and its compiler. The key covers the pins, the host
     # and the build code, not the rest of that file.
     # GitHub keeps the caches of a PR apart from those of main.
-    - uses: actions/cache/restore@v4
+    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       id: program
       if: ${{ !env.ACT }}
       continue-on-error: true
       with:
-        key: gihon-cli-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.location.outputs.key }}
+        key: gihon-cli-v5-${{ runner.os }}-${{ runner.arch }}-${{ runner.os == 'Linux' && 'static' || env.ImageOS || runner.environment }}-${{ steps.location.outputs.key }}
         path: |
           ${{ steps.location.outputs.path }}/${{ steps.location.outputs.program }}
           ${{ steps.location.outputs.path }}/trust.json
-    - uses: actions/cache/restore@v4
+    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       id: source
       if: ${{ !env.ACT }}
       continue-on-error: true
@@ -90,15 +90,15 @@ runs:
             print("program=" + record["program"], file=output)
             print("sha256=" + record["sha256"], file=output)
     # Keep checked source even when installing the compiler or building the CLI fails.
-    - uses: actions/cache/save@v4
-      if: ${{ !cancelled() && !env.ACT && steps.source.outputs.cache-hit != 'true' && hashFiles(steps.location.outputs.source) != '' }}
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      if: ${{ !cancelled() && !env.ACT && github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !github.event.repository.fork && steps.source.outputs.cache-hit != 'true' && hashFiles(steps.location.outputs.source) != '' }}
       continue-on-error: true
       with:
         key: gihon-source-v1-${{ steps.location.outputs.source-key }}
         path: ${{ steps.location.outputs.source }}
     # The verified build is cached before the support check. A fix of that check can then reuse it.
-    - uses: actions/cache/save@v4
-      if: ${{ !env.ACT && steps.program.outputs.cache-hit != 'true' }}
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      if: ${{ !env.ACT && github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !github.event.repository.fork && steps.program.outputs.cache-hit != 'true' }}
       continue-on-error: true
       with:
         key: ${{ steps.program.outputs.cache-primary-key }}
@@ -138,7 +138,7 @@ runs:
                 print(f"archive={archive_path()}", file=output)
                 print(f"key=setup-zig-tarball-{NAME}", file=output)
     # This key and path also match the archives that mlugg/setup-zig saved. The next step verifies every archive.
-    - uses: actions/cache/restore@v4
+    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       id: zig-archive
       if: ${{ !env.ACT && steps.zig.outputs.archive != '' }}
       continue-on-error: true
@@ -161,13 +161,14 @@ runs:
                 print(program.parent, file=output)
         print(f"Zig: {program}")
         # The compiled caches of the jobs hold this directory.
-        cache = os.path.join(os.environ["GITHUB_WORKSPACE"], ".zig-cache")
+        global_cache = os.path.join(os.environ["GITHUB_WORKSPACE"], "target", "zig-global-cache")
+        local_cache = os.path.join(os.environ["GITHUB_WORKSPACE"], ".zig-cache")
         with open(os.environ["GITHUB_ENV"], "a") as output:
-            print(f"ZIG_GLOBAL_CACHE_DIR={cache}", file=output)
-            print(f"ZIG_LOCAL_CACHE_DIR={cache}", file=output)
+            print(f"ZIG_GLOBAL_CACHE_DIR={global_cache}", file=output)
+            print(f"ZIG_LOCAL_CACHE_DIR={local_cache}", file=output)
     # Save the archive before the build, so a later failure does not cause another download.
-    - uses: actions/cache/save@v4
-      if: ${{ !env.ACT && steps.zig.outputs.archive != '' && steps.zig-archive.outputs.cache-hit != 'true' }}
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      if: ${{ !env.ACT && github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !github.event.repository.fork && steps.zig.outputs.archive != '' && steps.zig-archive.outputs.cache-hit != 'true' }}
       continue-on-error: true
       with:
         key: ${{ steps.zig.outputs.key }}

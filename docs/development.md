@@ -7,8 +7,8 @@ Keep hardware and network checks separate from compilation proof.
 
 ## Check CI changes locally
 
-Install `actionlint`, Python 3.11 or newer, and the tools for the selected checks.
-Prepare the pinned public Gihon CLI, then run the local command:
+Install Python 3.11 or newer.
+If changes select validation products, prepare Gihon and install their tools:
 
 ```sh
 python3 -B scripts/gihon.py --prepare-crate
@@ -21,8 +21,10 @@ It excludes untracked files.
 The default base is the merge base with local `main`, or `HEAD` when local `main` is unavailable.
 It does not fetch branches.
 
-Gihon runs the same preflight declarations as hosted CI, plus local workflow lint.
-Planning always runs when its inputs lack a matching receipt.
+Documentation-only changes return without preparing tools or writing graph state.
+Selected changes use the same preflight declarations as hosted CI.
+Planning runs when selected products lack a matching receipt.
+Only workflow or policy changes require `actionlint` and `PyYAML==6.0.3`.
 Changed paths select release tooling, artifact privacy, C ABI declarations, browser metadata and source inventory checks.
 The command prints the resulting manifest pin.
 The shared store reuses matching receipts and completed work after a failed run.
@@ -38,6 +40,14 @@ python3 -B scripts/ci-local.py src/graphics/mod.rs
 For an explicit rename preview, pass both paths.
 Explicit paths select a preview only; they cannot be combined with `--act-plan` or `--browser`.
 Explicit-path previews do not prepare tools, write graph state or run checks.
+
+To run a known local product through the shared graph, use:
+
+```sh
+python3 -B scripts/ci.py local core,remote
+```
+
+This executes the named products. An explicit-path `ci-local.py` command only previews routing.
 
 ### Run affected WASM and browser host checks
 
@@ -112,142 +122,33 @@ Without `--act-plan`, the command runs preflight checks through Gihon without st
 See the official [event and job options](https://nektosact.com/usage/index.html) for act's simulation limits.
 Local success does not prove hosted permissions, attestations, cache trust, or publication behavior.
 
-### Compare seven-SDK CI timings
+### Inspect SDK build costs
 
-Use only `native-sdk.yml` with `scope=clients` on GitHub's `ubuntu-24.04` x86_64 runners.
-Do not use a release workflow, `scope=full`, or another runner provider for this comparison.
-Timing is diagnostic evidence, not an automatic performance gate.
-Keep all existing correctness checks enabled.
+Use existing Gihon diagnostics before starting another build.
+`result.json` records each product's decision, reuse reason and producer time.
+`producer_ns` is `null` for a reused product.
+Concurrent producer times overlap. Do not add them to estimate wall time.
 
-Before scheduling runs, define A, B, the intended change, and the expected affected phase.
-Pin both revisions and use the same profiling code on each.
-Read the measured time of each product from `result.json` in the log artifact.
-For an authorized comparison, dispatch each selected ref with:
+Keep build, setup, cache restore, test execution and upload costs separate.
+Compare only the changed products with matching inputs, tools, runner images and cache conditions.
+Shared hosted runners can differ in load and CPU frequency.
+Unmatched runs cannot establish that a change caused a slowdown.
 
-```sh
-gh workflow run native-sdk.yml --ref "$REF" \
-  -f scope=clients -f apple_runner=github
-```
+The `native-sdk-seven-language-log` artifact retains `gate.log` and `runner.jsonl`.
+When profiling is enabled, `PROFILE` records identify package, preparation, client and replay phases.
+Each record includes `phase`, `started_s`, `wall_s`, `user_s`, `sys_s`, `max_rss_kb` and `exit`.
+Client checks include packaging, compilation and replacement checks; they are not compiler-only measurements.
+Maximum RSS describes the largest measured process, not total concurrent memory.
+Use phase intervals to inspect overlap. Buffered log order does not establish execution order.
 
-Run five matched pairs, alternating A/B and B/A order.
-Schedule one comparison job at a time, close together, without overlapping repository builds.
-Each job must use a fresh hosted runner; do not substitute repeated commands in one warm checkout.
-Record every run ID, attempt, source SHA, order, and exclusion reason.
-Do not discard slow successful runs after seeing their timings.
+Runner records bracket cache restore and SDK execution.
+They include CPU capacity, pressure, throttling, memory and I/O counters where available.
+Unavailable or reset counters remain unknown, not zero.
+These records can explain conditions; they do not make hosted runners controlled hardware.
 
-Match the runner image version, CPU model, available CPU count, CPU quota, tool versions, features, and stress settings.
-Match the restored VT, compiled dependency, and language-tool cache keys, not only the requested cache key.
-Separate exact hits, fallback hits, and misses.
-Keep cold-cache measurements separate from warm-cache measurements.
-Do not delete shared caches to create a cold sample.
-If an image or cache changes during collection, start a separate group.
-If these conditions cannot be matched, report the comparison as inconclusive.
-Hosted runners can still differ in host load and CPU frequency under matched labels.
-
-Collect existing evidence without starting another run:
-
-```sh
-run=51181810507
-attempt=1
-mkdir -p "target/sdk-comparison/$run-$attempt"
-gh run view "$run" --attempt "$attempt" \
-  --json databaseId,attempt,headSha,event,createdAt,startedAt,conclusion,url,jobs \
-  > "target/sdk-comparison/$run-$attempt/run.json"
-gh run view "$run" --attempt "$attempt" --log \
-  > "target/sdk-comparison/$run-$attempt/run.log"
-gh run download "$run" \
-  --name native-sdk-seven-language-log \
-  --dir "target/sdk-comparison/$run-$attempt/artifact"
-```
-
-Artifact selection is run-scoped, not attempt-scoped; match record timestamps to the chosen attempt.
-If artifacts have expired, report missing evidence rather than treating it as a zero measurement.
-
-Use the named seven-SDK job, not the entire workflow duration.
-Record job wall time, the SDK step interval, and `diagnostics.total_ns` from `result.json` separately.
-The gate duration excludes workflow setup, cache restore, and artifact uploads. It includes the decoder checks.
-Compare only runs that built the same products. A reused product has no producer time.
-The API step interval also includes shell startup and uses second-resolution timestamps.
-Record setup and cache durations separately so a faster gate cannot hide slower preparation.
-Creation-to-job-start time includes dependencies and scheduling; it is not pure runner queue time.
-Compare job time with the sum of non-skipped step intervals to locate unattributed overhead.
-Do not use skipped-job timestamps; GitHub can report their completion before their start.
-
-For each matched pair, report `B - A` seconds and `100 * (B / A - 1)` percent.
-Report each group's median, minimum, maximum, and median absolute deviation (MAD).
-MAD is the median absolute distance from that group's median.
-Report the median paired change; do not compare only the fastest runs.
-Choose a practical threshold before collecting results: by default, both 5 seconds and 5% of the baseline gate median.
-Treat that threshold as a review trigger, not a CI failure condition or a statistical confidence bound.
-For a candidate improvement, all five paired gate changes must favor B.
-The median saving must exceed both thresholds.
-The absolute median paired change must also exceed twice the larger group MAD.
-Require the affected phase to support the explanation and job wall time to show no material offsetting regression.
-Apply the same rules in reverse for a candidate regression.
-Call smaller, stable changes “no material change.”
-Call mixed directions, large spread, missing samples, or unmatched conditions “inconclusive.”
-Add matched pairs only under a stated collection limit; do not rerun until a preferred result appears.
-Keep correctness failures separate and investigate them before drawing performance conclusions.
-
-#### Read the profile and runner evidence
-
-The `native-sdk-seven-language-log` artifact contains `gate.log` and `runner.jsonl`.
-Profiling adds `PROFILE` records to `gate.log`; normal validation does not require profiling.
-Records identify package, compatibility-library, preparation, client-check, and replay phases.
-Each record includes `phase`, `started_s`, `wall_s`, `user_s`, `sys_s`, `max_rss_kb`, and `exit`.
-Client checks include packaging, compilation, and candidate/replacement checks; they are not pure compiler measurements.
-User and system CPU include waited-for descendants.
-Maximum RSS describes the largest process measurement, not total concurrent memory.
-Compare `[started_s, started_s + wall_s]` intervals to see overlap.
-Do not add overlapping wall times or infer completion order from log order.
-Buffered task output appears in task order.
-The existing `PASS` and `DURATION` values have integer-second resolution.
-
-Runner records bracket `before-cache-restore`, `after-cache-restore`, `before-sdk-gate`, and `after-sdk-gate`.
-Use each after-record's `interval` with its matching before-record.
-Compare CPU identity and capacity before comparing elapsed time.
-Inspect CPU busy, I/O wait, steal, pressure stalls, cgroup throttling, memory, and I/O deltas where available.
-High CPU time with high wall time can indicate more work or less parallel progress.
-Similar task CPU time with higher wall time can indicate waiting or contention.
-Neither pattern proves a cause without matching phase and runner evidence.
-Host counters cover all VM work; cgroup counters cover all work in their scope.
-Snapshots can miss bursts and CPU-frequency effects.
-Virtual machines can hide steal and pressure information.
-Treat unavailable or reset counters as unknown, not zero.
-Do not sum I/O counters across stacked disk devices.
-These records explain conditions; they do not turn shared runners into controlled hardware.
-
-#### Historical evidence and limits
-
-The following successful PR runs used image `ubuntu-24.04` version `20261129.29.1`:
-[51181810507](https://github.com/reyamira/terminal-engine/actions/runs/51181810507) and
-[51183159887](https://github.com/reyamira/terminal-engine/actions/runs/51183159887).
-Both restored the same VT key, compiled-cache fallback key, and language-tool key.
-
-| Measurement | 51181810507 | 51183159887 |
-| --- | ---: | ---: |
-| Seven-SDK job wall | 186 s | 229 s |
-| Creation to job start, including dependencies | 13 s | 18 s |
-| Job start after planner completion | 3 s | 2 s |
-| Rust/Python setup step | 18 s | 10 s |
-| Compiled-cache restore step | 16 s | 19 s |
-| SDK step interval | 121 s | 170 s |
-| `DURATION SDK gate` | 121 s | 169 s |
-| Initial Cargo compilation, Cargo's timer | 17.73 s | 25.22 s |
-| Fixture Cargo compilation, Cargo's timer | 20.44 s | 29.91 s |
-| Swift client check | 64 s | 91 s |
-| Kotlin client check | 63 s | 90 s |
-| Unattributed job time beyond step intervals | 5 s | 5 s |
-
-The gate increased by 48 seconds, or 39.7%; total job time increased by 43 seconds.
-The six non-C client checks increased by approximately 42–51%.
-This broad slowdown is consistent with a runner-wide effect, but does not establish its cause.
-The API intervals show no inter-step scheduling gap that explains the increase.
-Unattributed job overhead remained 5 seconds in both runs.
-Buffered parallel-task logs cannot establish internal idle gaps; use profile intervals for that question.
-The setup change and different revisions prevent a controlled A/B conclusion.
-Two unmatched samples show spread, not a reliable variance estimate or evidence that the change caused a regression.
-Neither run contains the new CPU-time and runner snapshots needed to distinguish extra work from slower execution.
+Use a seconds-long local check for the changed product when possible.
+Do not schedule a fixed hosted timing campaign or delete shared caches for a cold sample.
+Timing evidence never replaces correctness, compatibility, lifecycle, decoder or unchanged-client replay checks.
 
 ## Run the behavior contracts locally
 
@@ -262,6 +163,9 @@ The command uses the shared Gihon graph, including its verified VT dependency an
 It runs the same Linux contract groups, filters, features and Rust 1.96.0 compiler as hosted CI.
 For a focused change, name the groups, for example `bash scripts/check-behavior.sh remote,bindings`.
 The groups are `core`, `remote`, `bindings` and `operations`. Each group keeps its own feature set.
+The core group includes the real external-host integration target, CPU raster behavior and the safe VT wrapper.
+Library filters never apply to the complete host integration target.
+Remote and binding groups keep separate Cargo feature sets, so feature unification cannot hide dedicated-transport coverage.
 Gihon reuses matching check receipts and completed work after a failed run.
 Compiled files stay in `target/behavior/cargo`.
 Executed checks print build and test durations; the command prints each product's decision.

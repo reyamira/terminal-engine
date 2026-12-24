@@ -39,6 +39,12 @@ FIXTURE = ROOT / "scripts/fixtures/registry-consumer"
 NATIVE_PINS = ROOT / "crates/native/libghostty-vt-sys/native/inputs.rs"
 
 
+def publish_archives(paths, version, commit, *, state_directory, guard, read_only=False):
+    """Load publication orchestration only for an explicit publication, never for isolated consumers."""
+    from crate_publication import publish_archives as publish
+    return publish(paths, version, commit, state_directory=state_directory, guard=guard, read_only=read_only)
+
+
 @dataclass(frozen=True)
 class Crate:
     archive: Path
@@ -60,10 +66,10 @@ def run(*args, cwd=ROOT, offline=True, target=None, capture=False):
     return subprocess.run(args, cwd=cwd, env=env, check=True, stdout=subprocess.PIPE if capture else None).stdout
 
 
-def publishable():
+def publishable(root=ROOT):
     """Return Cargo's metadata of each publishable crate. Reject mixed versions and inexact sibling pins."""
     metadata = json.loads(run("cargo", "metadata", "--offline", "--locked", "--no-deps", "--format-version", "1",
-                              capture=True))
+                              capture=True, cwd=root))
     members = [package for package in metadata["packages"] if package["id"] in metadata["workspace_members"]]
     versions = {package["version"] for package in members}
     if len(versions) != 1:
@@ -90,12 +96,12 @@ def selection(packages):
     return [part for package in packages for part in ("-p", package["name"])]
 
 
-def package(target):
-    """Package this checkout below TARGET, a new directory. Check each crate against its registry record."""
-    packages = publishable()
+def package(target, root=ROOT):
+    """Package ROOT below TARGET, a new directory. Check each crate against its registry record."""
+    packages = publishable(root)
     # Cargo's multi-package staging registry resolves unpublished sibling versions.
     run("cargo", "package", "--offline", "--locked", "--allow-dirty", "--no-verify", *selection(packages),
-        target=target)
+        target=target, cwd=root)
     names = {package["name"] for package in packages}
     index = target / "package/tmp-registry/index"
     if not index.is_dir():

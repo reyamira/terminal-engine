@@ -3,9 +3,11 @@
 
 `plan` explains which products would be built, without running a producer.
 `build` compiles the engine if necessary and makes the packages, without the client checks.
-`check` also compiles and runs the clients of all seven SDKs, and saves them as a baseline for later releases.
+`check` also compiles and runs the clients of the seven SDKs. With --full it runs every check, replays earlier
+releases and saves the clients as a private baseline; without it, only the SDKs that TE_SDK_PRODUCTS selects.
 `recover` extracts packages that an earlier build made. It needs no source or producer tool.
-`export` and `receive` move the packages of one manifest, or with --completed all finished work, to another store.
+`export` and `receive` move the packages of one manifest to another store. With --completed they move finished work:
+only public build products, or everything with --private.
 
 gihon_native_inputs.py declares the products and native_stages.py produces them. Gihon schedules them, runs each one
 in a private tree of its declared inputs, and reuses it while its inputs, tools and dependencies stay the same.
@@ -48,6 +50,18 @@ INHERITED = (
     "TE_CI_KOTLIN_SINGLE", "TE_CI_LLD", "TE_CI_SWIFT_ONONE", "TE_CI_VT_MANIFEST_SHA256", "TE_SDK_SWIFT_RUNTIME_PATH",
     "npm_config_offline")
 BASELINES = {"saved": "TE_SDK_BASELINE", "first": "TE_SDK_BASELINE_FIRST", "latest": "TE_SDK_BASELINE_LATEST"}
+# Public recovery holds only build products of public sources. Receipts and captured clients stay private.
+PUBLIC_PRODUCTS = frozenset({
+    "compiled", "compatibility", "fixtures", "kotlin_classes", "node_dependencies", "typescript_compiled",
+    *(f"payload_{language}" for language in CLIENTS)})
+
+
+def selected_languages():
+    value = os.environ.get("TE_SDK_PRODUCTS", "all")
+    languages = tuple(CLIENTS) if value == "all" else tuple(value.split(","))
+    if not languages or len(set(languages)) != len(languages) or not set(languages) <= set(CLIENTS):
+        raise ValueError("TE_SDK_PRODUCTS must be all or distinct comma-separated SDK names")
+    return languages
 
 
 def source_state():
@@ -72,7 +86,7 @@ def producer_environment(state):
     # These defaults are the ones of native-build-env.sh for the checkout.
     sources = absolute(os.environ.get("TE_NATIVE_SOURCE_DIR") or "target/sources")
     paths = {
-        "CARGO_HOME": None, "RUSTUP_HOME": None, "TE_CI_VT": None,
+        "CARGO_HOME": None, "RUSTUP_HOME": None, "TE_CI_VT": None, "NODE_INCLUDE_DIR": None,
         "npm_config_cache": Path.home() / ".npm",
         "DOTNET_ROOT": TOOLCHAIN / "dotnet", "JAVA_HOME": TOOLCHAIN / "jdk",
         "JNA_JAR": TOOLCHAIN / "downloads/jna-5.18.1.jar"}
@@ -141,6 +155,9 @@ def external_settings(names, gihon):
             if "JNA_JAR" not in environment:
                 raise ValueError("Set JNA_JAR to a JNA runtime jar")
             settings[name] = sha256(Path(environment["JNA_JAR"]))
+        elif name == "node_headers":
+            import node_headers
+            settings[name] = node_headers.digest(environment)
     return settings
 
 
@@ -203,7 +220,8 @@ def graph(args, selected, work):
     with build_lock(ROOT, target) as target_lock, locked(state / "lock") as state_lock:
         environment = producer_environment(state)
         products = inputs.declarations(ROOT, preserved_baselines(environment), flag("TE_SDK_REQUIRE_BASELINES"),
-                                       flag("TE_SDK_BASELINE_BOOTSTRAP"), "TE_CI_VT" in environment)
+                                       flag("TE_SDK_BASELINE_BOOTSTRAP"), "TE_CI_VT" in environment,
+                                       languages=selected_languages(), stress=flag("TE_SDK_STRESS"))
         names = closure(products, selected)
         gihon = Gihon(PROJECT, args.gihon, args.gihon_sha256, args.store, work, environment)
         # Producers inherit both locks, so these also cover producers that outlive a killed command.
@@ -260,15 +278,16 @@ def extract(gihon, pin, languages, output):
         return name_packages(work / "recovered", languages, directory)
 
 
-def deliver(gihon, build, output):
-    """Publish the packages, reports and baseline of one completely checked build."""
+def deliver(gihon, build, output, languages=CLIENTS, full=True):
+    """Publish the selected packages and reports. Only a full gate captures private baseline clients."""
     pin = build["digest"]
     with published(output) as (directory, work):
         recovered = work / "recovered"
-        gihon.recover(pin, (*CLIENTS, "reports", "baseline"), recovered)
+        gihon.recover(pin, (*languages, "reports", *(("baseline",) if full else ())), recovered)
         directory.mkdir()
-        packages = name_packages(recovered, CLIENTS, directory / "packages")
-        for product, names in (("reports", inputs.REPORTS), ("baseline", inputs.BASELINE)):
+        packages = name_packages(recovered, languages, directory / "packages")
+        for product, names in (("reports", inputs.REPORTS), *((
+                ("baseline", inputs.BASELINE),) if full else ())):
             for name in names:
                 (recovered / product / name).rename(directory / name)
                 (directory / name).chmod(0o600 if product == "baseline" else 0o644)
@@ -293,27 +312,48 @@ def send(gihon, pin, languages, output):
     return transfer["digest"], packages
 
 
-def send_completed(gihon, output):
-    """Export the finished work of the newest build. After a success, only the part that every commit can reuse.
+def send_completed(gihon, output, private=False):
+    """Export the finished work of the newest build for another run of the same checks.
 
-    This is private build state for another run of the same checks, not a package transfer.
+    Private transfers hold everything, also after a failure; keep them out of public storage. A public transfer holds
+    only the allowlisted build products of a completely passed build that every commit can reuse. Their bytes are
+    checked for private content first.
     """
+    empty = {"transfer": None, "products": []}
     builds = gihon_history.pins(history(gihon.store))
-    for pin in builds[:1]:
-        manifests = gihon.store / "manifests" / f"{pin}.json"
-        failed = not manifests.is_file()
-        record = gihon.store / "checkpoints" / f"{pin}.json" if failed else manifests
-        artifacts = json.loads(record.read_text())["artifacts"]
-
+    if not builds:
+        return empty
+    pin = builds[0]
+    manifest = gihon.store / "manifests" / f"{pin}.json"
+    failed = not manifest.is_file()
+    if failed and not private:
+        return empty  # Products of a failed gate did not all pass their checks.
+    record = gihon.store / "checkpoints" / f"{pin}.json" if failed else manifest
+    artifacts = json.loads(record.read_text())["artifacts"]
+    if private:
+        products = sorted(artifacts)
+    else:
         def bound(name):
             artifact = artifacts[name]
             return "commit" in artifact["fingerprint"] or any(map(bound, artifact["dependencies"]))
 
-        products = sorted(name for name in artifacts if failed or not bound(name))
-        if products:
-            transfer = gihon.export(pin, products, output, checkpoint=failed)
-            return {"transfer": transfer["digest"], "products": products}
-    return {"transfer": None, "products": []}
+        def public(name):
+            return name in PUBLIC_PRODUCTS and all(map(public, artifacts[name]["dependencies"]))
+
+        products = sorted(name for name in artifacts if public(name) and not bound(name))
+    if not products:
+        return empty
+    if private:
+        transfer = gihon.export(pin, products, output, checkpoint=failed)
+    else:
+        with tempfile.TemporaryDirectory(prefix=f".{output.name}.", dir=output.parent) as temporary:
+            recovered, bundle, metadata = (Path(temporary, name) for name in ("products", "bundle", "manifest.txt"))
+            gihon.recover(pin, products, recovered)
+            transfer = gihon.export(pin, products, bundle)
+            metadata.write_text(json.dumps(transfer["manifest"]))
+            require_private([metadata, recovered])
+            os.link(bundle, output)
+    return {"transfer": transfer["digest"], "products": products}
 
 
 def parse_arguments():
@@ -338,9 +378,14 @@ def parse_arguments():
             command.add_argument("--jobs", type=int, default=JOBS, help="producers that can run together (default: 8)")
             command.add_argument("--inventory", type=Path, metavar="FILE",
                                  help="save the input file records of this build to this new file")
+        if name == "check":
+            command.add_argument("--full", action="store_true", default=flag("TE_SDK_FULL"),
+                                 help="run the full gate and capture its private upgrade baseline")
         if name in ("export", "receive"):
             command.add_argument("--completed", action="store_true",
                                  help="move all finished work instead of checked packages")
+            command.add_argument("--private", action="store_true",
+                                 help="allow exact private checkpoint state; never put this transfer in public storage")
         if name in ("recover", "export"):
             command.add_argument("--manifest", required=name == "recover", help="pin that a trusted build printed")
         if name == "receive":
@@ -353,6 +398,8 @@ def parse_arguments():
             command.add_argument("--output", type=Path, required=name in ("build", "recover"),
                                  help="new directory for the results")
     args = parser.parse_args()
+    if getattr(args, "private", False) and not args.completed:
+        parser.error("--private requires --completed")
     if args.command == "check":
         if bool(args.product) == bool(args.output):
             parser.error("check needs --output for all SDKs, or --product for single checks")
@@ -370,7 +417,7 @@ def parse_arguments():
 def execute(args, work):
     if args.command in ("plan", "build", "check"):
         whole = args.command == "check" and not args.product
-        selected = ("baseline",) if whole else tuple(args.product or CLIENTS)
+        selected = (("baseline" if args.full else "routine"),) if whole else tuple(args.product or CLIENTS)
         with graph(args, selected, work) as (gihon, require_unchanged):
             record = history(args.store)
             if args.command == "plan":
@@ -386,21 +433,25 @@ def execute(args, work):
             if args.inventory:
                 gihon.inventory(args.inventory, selected)
             if whole:
-                return deliver(gihon, build, args.output)
+                return deliver(gihon, build, args.output, CLIENTS if args.full else selected_languages(), args.full)
             result = {"manifest": build["digest"], "built": build["built"], "diagnostics": build["diagnostics"]}
             if args.command == "build":
                 result["packages"] = extract(gihon, build["digest"], selected, args.output)
             return result
     gihon = Gihon(PROJECT, args.gihon, args.gihon_sha256, args.store, work)
+    if getattr(args, "private", False):
+        gihon.commit = source_state()[0]  # Private state includes products that name this commit.
     languages = tuple(language for language in CLIENTS if not args.product or language in args.product)
     if args.command == "recover":
         return {"manifest": args.manifest, "packages": extract(gihon, args.manifest, languages, args.output)}
     if args.command == "export":
         if args.completed:
-            return send_completed(gihon, args.output.absolute())
+            return send_completed(gihon, args.output.absolute(), args.private)
         transfer, packages = send(gihon, args.manifest, languages, args.output.absolute())
         return {"manifest": args.manifest, "transfer": transfer, "packages": packages}
     if args.completed:
+        if not args.private and not set(args.product) <= PUBLIC_PRODUCTS:
+            raise ValueError("Public recovery cannot receive clients, checks or baseline products")
         state = gihon.store.parent
         state.mkdir(parents=True, exist_ok=True)
         with locked(state / "lock"):

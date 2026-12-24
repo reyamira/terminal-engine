@@ -18,9 +18,10 @@ import tomllib
 import browser_inputs as inputs
 from browser_package import (BROWSER, HOST_BINARIES, MODULE_PATHS, MODULES, WASM_FILES, sdk_name,
                              validate_archive)
+from browser_compile import place_module
 from cargo_inputs import empty_files
 from package_files import ROOT
-from products import Context, definition
+from products import Context
 
 WORK = ROOT / "target/gihon-ci"
 STORE = WORK / "store"
@@ -28,8 +29,8 @@ WASM = "wasm32-unknown-unknown"
 HOST = "x86_64-unknown-linux-gnu"
 PRODUCTS = {
     "metadata": ((), (), 'metadata "$GIHON_OUTPUT"'),
-    "wasm_base": (("metadata",), WASM_FILES["base"], 'wasm base "$GIHON_OUTPUT"'),
-    "wasm_webgpu": (("metadata",), WASM_FILES["webgpu"], 'wasm webgpu "$GIHON_OUTPUT"'),
+    "wasm_base": ((), WASM_FILES["base"], 'wasm base "$GIHON_OUTPUT"'),
+    "wasm_webgpu": ((), WASM_FILES["webgpu"], 'wasm webgpu "$GIHON_OUTPUT"'),
     "sdk": (("wasm_base", "wasm_webgpu"), (),
             'sdk "$GIHON_DEP_browser_wasm_base" "$GIHON_DEP_browser_wasm_webgpu" "$GIHON_OUTPUT"'),
     "host_binaries": (("wasm_base",), HOST_BINARIES,
@@ -53,11 +54,12 @@ def declarations(files, context):
     host_name = f"terminal-engine-browser-host-{package['version']}-{HOST}{suffix}"
     products = {}
     for name, (dependencies, outputs, command) in PRODUCTS.items():
-        selected = sorted(set(inputs.source_files(ROOT, name, files)) | set(definition(files)))
+        selected = inputs.source_files(ROOT, name, files)
         if release_version and name in ("metadata", "archives"):
             command += " --release-version " + shlex.quote(release_version)
         if name == "archives":
             outputs = (sdk_name(package), host_name + ".tar.gz", host_name + "-SHA256SUMS")
+        producer = "browser_compile.py" if name in inputs.COMPILE else "browser_stages.py"
         products["browser_" + name] = {
             "generated": selected, "isolated": True, "empty_files": empty_files(ROOT, selected),
             "dependencies": ["browser_" + dependency for dependency in dependencies], "outputs": outputs,
@@ -65,10 +67,10 @@ def declarations(files, context):
             "target": WASM if name in ("metadata", "wasm_base", "wasm_webgpu", "sdk") else HOST,
             "tools": inputs.tools(name, context.glibc), "environment": inputs.environment(name),
             "settings": {"glibc": context.glibc if name in ("host_binaries", "host", "archives") else "",
-                         "release_version": release_version or ""},
+                         "release_version": (release_version or "") if name in ("metadata", "archives") else ""},
             "command": ["bash", "-c", f'CARGO_TARGET_DIR="${{CARGO_TARGET_DIR:-$PWD/target/build}}/browser_{name}" '
                         f'TERMINAL_ENGINE_GLIBC={shlex.quote(context.glibc)} '
-                        f"exec python3 -B scripts/browser_stages.py {command}"]}
+                        f"exec python3 -B scripts/{producer} {command}"]}
     for name in ("host", "archives"):
         products["browser_" + name]["commit_bound"] = True
     return products
@@ -107,6 +109,8 @@ def tool_path():
 def execute(products, context, options):
     """Use the shared runner for normal builds and all explicit build/recovery controls."""
     import ci_graph
+    if not options.gihon_plan:
+        inputs.prepare(("wasm", "host") if "browser_archives" in products else ("wasm",))
     return ci_graph.run_local(products, context=context, program=options.gihon, digest=options.gihon_sha256,
                               store=options.gihon_store, base=options.gihon_base, resume=options.gihon_resume,
                               checkpoint_log=options.gihon_checkpoint_log, inventory=options.gihon_inventory,
@@ -124,10 +128,12 @@ def package(output, release_version, options):
     import browser_stages as stages
 
     context = Context(glibc=os.environ.get("TERMINAL_ENGINE_GLIBC", ""), release=bool(release_version))
+    if options.gihon_plan:
+        with tool_path():
+            return execute(("browser_archives",), context, options)
     target = stages.preflight(release_version)
     commit, dirty = source_state()
-    if not options.gihon_plan:
-        require_fresh(output)
+    require_fresh(output)
     if options.gihon_recover and release_version and dirty:
         raise ValueError("Recovery of a release needs a clean source checkout")
     with tool_path():
@@ -135,8 +141,6 @@ def package(output, release_version, options):
             result = {"digest": options.gihon_recover}
         else:
             result = execute(("browser_archives",), context, options)
-            if options.gihon_plan:
-                return result
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f".{output.name}.", dir=output.parent) as temporary:
             recovered = Path(temporary, "recovered")
@@ -172,8 +176,8 @@ def npm(command, options):
             recover(result["digest"], selected, recovered, options)
             if command == "build":
                 for variant in ("base", "webgpu"):
-                    stages.place_module(recovered / ("browser_wasm_" + variant), variant,
-                                        BROWSER / MODULE_PATHS[variant])
+                    place_module(recovered / ("browser_wasm_" + variant), variant,
+                                 BROWSER / MODULE_PATHS[variant])
             else:
                 sdk = recovered / "browser_sdk"
                 validate_archive(sdk)

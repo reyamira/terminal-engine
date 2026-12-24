@@ -5,6 +5,7 @@ This is a separate program, so a change to a later stage in native_stages.py com
 That module uses the helpers here, never the other way around.
 """
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -80,7 +81,7 @@ def test_program(cargo, options):
 
 
 def compile_native(output, work):
-    """Compile the library, a later compatible library for replacement checks, the fixtures and the decoder tests."""
+    """Publish the canonical library, complete schema and commit-free build record before any later checks."""
     library, schema = output / LIBRARY, output / "schema.json"
     build = ("bash", C / "build-library.sh", "release", "directory")
     run(*build, library)
@@ -96,14 +97,20 @@ def compile_native(output, work):
     native_package.prepare(library, work / "record")
     pack(work / "record", output / "record.tar")
 
-    # Simulate a later compatible SDK: other code generation, a newer ABI minor and more declarations.
-    # Today's clients must accept it, or their baseline is useless.
+
+def compile_compatibility(output, _work):
+    """Build a later compatible SDK without blocking packages of the canonical library."""
+    schema = Path(os.environ["GIHON_DEP_compiled"]) / "schema.json"
     later, later_schema = output / "next.so.1", output / "next-schema.json"
-    run(*build, later, env={**os.environ, "TE_SDK_COMPAT_BUILD": "1"})
+    run("bash", C / "build-library.sh", "release", "directory", later,
+        env={**os.environ, "TE_SDK_COMPAT_BUILD": "1"})
     shutil.copyfile(schema, later_schema)
     python(C / "contract/next-sdk.py", later_schema)
     python(C / "schema.py", "check", later, later_schema, "--baseline", schema)
 
+
+def compile_fixtures(output, _work):
+    """Compile remote and device fixtures and the decoder properties independently of package production."""
     cargo = ("bash", SCRIPTS / "native-build-env.sh", "--cargo", ROOT, "cargo")
     options = ("--offline", "--locked", "--release", "--manifest-path", C / "Cargo.toml", "--features", "directory")
     run(*cargo, "build", *options, "-p", "terminal-engine-c", "-p", "terminal-engine-bindings",
@@ -118,6 +125,10 @@ def compile_native(output, work):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("compiled", "compatibility", "fixtures"), nargs="?", default="compiled")
+    args = parser.parse_args()
+    action = {"compiled": compile_native, "compatibility": compile_compatibility, "fixtures": compile_fixtures}[args.stage]
     os.umask(0o022)
     unwind_on_signals()
     os.environ["LC_ALL"] = "C"
@@ -125,10 +136,10 @@ def main():
     try:
         # Compiler flags contain TMPDIR, so keep the stable directory of the caller.
         with tempfile.TemporaryDirectory(prefix="terminal-engine-") as temporary:
-            compile_native(product(), Path(temporary))
+            action(product(), Path(temporary))
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
         sys.exit(f"Native compilation failed: {error}")
-    print(usage("compile", started), file=sys.stderr)
+    print(usage(args.stage, started), file=sys.stderr)
 
 
 if __name__ == "__main__":
