@@ -43,7 +43,8 @@ def tools(backend):
         version = os.environ["WindowsSDKVersion"].rstrip("\\/")
         kernel = sdk / "Lib" / version / "um/x64/kernel32.lib"
         return {"os": platform.version(), "machine": platform.machine(),
-                "cl": executable("cl.exe"), "link": executable("link.exe"),
+                "cl": executable("cl.exe"),
+                "link": executable(os.environ.get("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "link.exe")),
                 "vc_tools": os.environ["VCToolsVersion"], "windows_sdk": version,
                 "kernel32": file_digest(kernel)}
     raise ValueError(f"Unknown GPU backend: {backend}")

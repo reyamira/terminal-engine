@@ -214,9 +214,18 @@ jobs:
         if: matrix.backend == 'dx12'
         with:
           arch: x64
-      - name: Select Git Bash before Windows system tools
+      - name: Select native Windows linker and Git Bash
         if: matrix.backend == 'dx12'
-        run: printf '%s\n' 'C:\Program Files\Git\bin' >> "$GITHUB_PATH"
+        shell: pwsh
+        run: |
+          $compiler = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64'
+          $linker = Join-Path $compiler 'link.exe'
+          if (-not (Test-Path -LiteralPath $linker -PathType Leaf)) {
+            throw "The initialized MSVC linker is missing: $linker"
+          }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
+          'C:\Program Files\Git\bin' >> $env:GITHUB_PATH
+          $compiler >> $env:GITHUB_PATH
       - uses: ./.github/actions/gihon
         # Each host prepares its own trusted program; plans never transfer executable trust.
         with:

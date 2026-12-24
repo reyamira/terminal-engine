@@ -148,6 +148,17 @@ def environment(product):
     return tuple(variables)
 
 
+def probe_output(command, **options):
+    """Keep successful diagnostics out of tool identities, but retain all failure output."""
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, **options)
+    if result.returncode:
+        sys.stderr.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        result.check_returncode()
+    return result.stdout
+
+
 def _notice_inputs(product, env, root):
     # Match the feature/platform selections used by browser_stages.notices().
     selections = [("crates/wasm/Cargo.toml", WASM_TARGET, ())]
@@ -157,10 +168,10 @@ def _notice_inputs(product, env, root):
         selections.append(("crates/wasm/host/Cargo.toml", HOST_TARGET, ("--all-features",)))
     packages = {}
     for manifest, platform, features in selections:
-        output = subprocess.check_output(
+        output = probe_output(
             ["cargo", "metadata", "--locked", "--offline", *features, "--format-version=1",
              "--filter-platform", platform, "--manifest-path", str(root / manifest)],
-            cwd=root, env=env, stderr=subprocess.PIPE)
+            cwd=root, env=env)
         for package in json.loads(output)["packages"]:
             if not package.get("source") and not Path(package["manifest_path"]).resolve().is_relative_to(root):
                 raise ValueError("Browser Cargo metadata contains a local package outside the source checkout")
@@ -197,8 +208,8 @@ def settings(product, environment, root, trees, cache=None):
         target = WASM_TARGET if product in _WASM_VARIANTS else HOST_TARGET
         parts += (f"std={target}", "zig")
     if parts not in cache:
-        cache[parts] = json.loads(subprocess.check_output(
-            build_identity.probe(*parts), cwd=root, env=environment, text=True))
+        cache[parts] = json.loads(probe_output(
+            build_identity.probe(*parts), cwd=root, env=environment))
     values = {"locale": "C", "toolchain": cache[parts]}
     if product in COMPILE:
         values.update({"cargo_locked": "true", "cargo_offline": "true", "profile": "release",
@@ -258,8 +269,8 @@ def producer_environment(environment):
 def source_dirty(root=None):
     from package_files import ROOT
     checkout = Path(os.environ.get("TE_NATIVE_CHECKOUT", root or ROOT))
-    return bool(subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"],
-                                        cwd=checkout, text=True).strip())
+    return bool(probe_output(["git", "status", "--porcelain", "--untracked-files=all"],
+                             cwd=checkout).strip())
 
 
 def probe(product):
@@ -269,9 +280,8 @@ def probe(product):
     if product != "archives":
         for manifest in (("crates/wasm/host/Cargo.toml",) if product in ("host_binaries", "host")
                          else ("crates/wasm/Cargo.toml",)):
-            subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", str(ROOT / manifest)],
-                           cwd=ROOT, env={**environment, "CARGO_NET_OFFLINE": "false"},
-                           check=True, stdout=sys.stderr)
+            probe_output(["cargo", "fetch", "--locked", "--manifest-path", str(ROOT / manifest)],
+                         cwd=ROOT, env={**environment, "CARGO_NET_OFFLINE": "false"})
     trees = Path(os.environ.get("TE_GIHON_TREES", ROOT / "target/gihon-ci/store/trees"))
     print(json.dumps(settings(product, environment, ROOT, trees), sort_keys=True))
 

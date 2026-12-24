@@ -19,8 +19,12 @@ runs:
     # This Python finds its own library without these settings. The files in a search directory have no identity,
     # so results that are built with such a setting could not pass between jobs.
     - name: Remove the search directories of the installed Python
-      shell: bash
-      run: printf '%s\n' LD_LIBRARY_PATH= PKG_CONFIG_PATH= >> "$GITHUB_ENV"
+      shell: python
+      run: |
+        import os
+        with open(os.environ["GITHUB_ENV"], "a") as output:
+            print("LD_LIBRARY_PATH=", file=output)
+            print("PKG_CONFIG_PATH=", file=output)
     # The artifacts carry bytes only. Their trusted pins are in the job outputs of this run.
     - uses: actions/download-artifact@v4
       if: inputs.request != ''
@@ -34,15 +38,16 @@ runs:
         path: target/gihon-ci/results/${{ fromJSON(inputs.vt || '{}').artifact }}
     - name: Locate the pinned Gihon program
       id: location
-      shell: bash
+      shell: python
       run: |
-        PYTHONPATH=scripts python3 -B - <<'PY'
         import os
+        import sys
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, "scripts")
         from gihon import PREPARED, PROGRAM_NAME, ROOT
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("path=" + PREPARED.relative_to(ROOT).as_posix(), file=output)
             print("program=" + PROGRAM_NAME, file=output)
-        PY
     # scripts/gihon.py holds every pin: the crate, its checksum and its compiler.
     # GitHub keeps the caches of a PR apart from those of main.
     - uses: actions/cache/restore@v4
@@ -55,13 +60,15 @@ runs:
           ${{ steps.location.outputs.path }}/trust.json
     # This checks a restored program and returns without a download. Otherwise it builds the published crate.
     - name: Prepare the pinned Gihon program
-      shell: bash
+      shell: python
       env:
         REQUEST: ${{ inputs.request }}
       run: |
-        PYTHONPATH=scripts python3 -B - <<'PY'
         import json
         import os
+        import sys
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, "scripts")
         from gihon import prepare_crate, verify_request
         if os.environ["REQUEST"]:
             verify_request(json.loads(os.environ["REQUEST"]))
@@ -69,7 +76,6 @@ runs:
         with open(os.environ["GITHUB_ENV"], "a") as output:
             print("TE_GIHON=" + record["program"], file=output)
             print("TE_GIHON_SHA256=" + record["sha256"], file=output)
-        PY
     - uses: actions/cache/save@v4
       if: ${{ !env.ACT && steps.program.outputs.cache-hit != 'true' }}
       with:
@@ -79,8 +85,13 @@ runs:
           ${{ steps.location.outputs.path }}/trust.json
     # Each host checks its own executable. Gihon checks transferred plans and bundles against job-output pins.
     - name: Check the native Gihon program
-      shell: bash
-      run: python3 -B scripts/gihon.py
+      shell: python
+      run: |
+        import sys
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, "scripts")
+        from gihon import main
+        main()
     - uses: mlugg/setup-zig@v2
       if: inputs.zig == 'true'
       with:

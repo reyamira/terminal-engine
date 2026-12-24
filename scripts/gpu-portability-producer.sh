@@ -55,6 +55,12 @@ case "$target" in
   ''|x86_64-pc-windows-gnu|x86_64-pc-windows-msvc|aarch64-pc-windows-msvc|x86_64-apple-darwin|aarch64-apple-darwin) ;;
   *) fail "unsupported portable target: $target" ;;
 esac
+# Git Bash puts its own link.exe first on startup. Restore initialized MSVC tools.
+if [[ ${OS:-} == Windows_NT && -n ${VCToolsInstallDir:-} ]]; then
+  msvc_bin="$(cygpath -u "$VCToolsInstallDir")/bin/Hostx64/x64"
+  [[ -f $msvc_bin/link.exe ]] || fail "the initialized MSVC linker is missing: $msvc_bin/link.exe"
+  export PATH="$msvc_bin:$PATH"
+fi
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$root/target/gpu-portability"}
 mkdir -p "$CARGO_TARGET_DIR"
