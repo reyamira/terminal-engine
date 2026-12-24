@@ -323,20 +323,28 @@ class Gihon:
         return json.loads(stdout)
 
     def require_support(self):
-        """Require isolated trees, tool identities, empty files, and commit-bound declarations."""
+        """Check native tool and commit support; require runtime isolation only on supported hosts."""
         with tempfile.TemporaryDirectory(prefix="support-", dir=self.work) as temporary:
             config = Path(temporary, "Gihon.toml")
-            write_declarations(config, "support", {"probe": {
+            isolated = sys.platform != "win32"
+            products = {"probe": {
                 "generated": [config.name], "tools": {"gihon": [str(self.program), "--version"]},
-                "isolated": True, "empty_files": ["empty"], "commit_bound": True,
-                "target": "any", "command": ["false"]}})
+                "isolated": isolated, "empty_files": ["empty"] if isolated else [], "commit_bound": True,
+                "target": "any", "command": ["false"]}}
+            if not isolated:
+                # Windows parses these declarations but cannot execute them. DX12 does not require isolation.
+                products["isolated_declaration"] = {
+                    "generated": [config.name], "isolated": True, "empty_files": ["empty"],
+                    "target": "any", "command": ["false"]}
+            write_declarations(config, "support", products)
             try:
-                probe = self.run("plan", "--explain", config=config, input_root=temporary, commit="1" * 40)
+                probe = self.run("plan", "--explain", "--product", "probe",
+                                 config=config, input_root=temporary, commit="1" * 40)
                 supported = probe["products"]["probe"]["fingerprint"]["toolchain"] != TOOLCHAIN
             except (ValueError, KeyError):
                 supported = False
         if not supported:
-            raise ValueError("This Gihon program lacks required isolation, tool, or commit-bound support. "
+            raise ValueError("This Gihon program lacks required tool, commit-bound, or isolation declaration support. "
                              f"Use Gihon {GIHON_CRATE_VERSION}.")
 
     def declare(self, products):
