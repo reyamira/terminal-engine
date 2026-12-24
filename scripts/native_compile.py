@@ -92,7 +92,7 @@ def compile_native(output, work):
         raise ValueError("Incomplete or duplicate SDK declarations")
     if json.loads(schema.read_text()) != contract:
         raise ValueError("The compiled SDK does not have the full contract")
-    # This tree has no Git data, so the record names no commit. The C package adds it.
+    # This tree has no Git data, so the record names no commit. scripts/native_provenance.py adds it to the packages.
     native_package.prepare(library, work / "record")
     pack(work / "record", output / "record.tar")
 
@@ -121,8 +121,6 @@ def main():
     os.umask(0o022)
     unwind_on_signals()
     os.environ["LC_ALL"] = "C"
-    # The commit time must not reach compiled files. TE_NATIVE_BUILD_EPOCH replaces it for the build.
-    os.environ.pop("SOURCE_DATE_EPOCH", None)
     started = os.times().elapsed
     try:
         # Compiler flags contain TMPDIR, so keep the stable directory of the caller.

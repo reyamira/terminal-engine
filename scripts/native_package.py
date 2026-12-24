@@ -2,7 +2,6 @@
 """Record native SDK identity and collect the notices for one shared library.
 
 `prepare` writes BUILD.json, project licenses and notices/ for one library.
-`stamp` adds the source commit to the record of a library that a build without Git data made.
 `version` checks an SDK prefix against this checkout and prints its version.
 `finish` checks the glibc requirement and writes SHA256SUMS for an SDK prefix.
 `checksum` writes FILE.sha256 beside each package.
@@ -499,22 +498,6 @@ def sdk_record(prefix, library=None):
     return record
 
 
-def stamp(prefix, commit, dirty):
-    """Record the revision whose sources produced the library. The build itself knows no commit.
-
-    The caller must know that the sources of this revision and of the build are the same.
-    """
-    path = prefix / "BUILD.json"
-    record = json.loads(path.read_text())
-    source = record["source"]
-    if not source or source["commit"] is not None or source["dirty"] is not None:
-        raise ValueError("Only a fresh build record without a commit can be stamped")
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise ValueError("Expected a full lowercase commit ID")
-    source["commit"], source["dirty"] = commit, dirty
-    path.write_text(json.dumps(record, indent=2) + "\n")
-
-
 def finish(prefix):
     for path in sorted([*(prefix / "bin").iterdir(), *(prefix / "lib").glob("*.so.*")]):
         required = glibc_requirement(path)
@@ -556,10 +539,6 @@ def main():
     command.add_argument("--features", help="comma-separated full feature list for a new target build")
     for name in ("version", "finish"):
         commands.add_parser(name).add_argument("prefix", type=Path)
-    command = commands.add_parser("stamp")
-    command.add_argument("prefix", type=Path)
-    command.add_argument("commit")
-    command.add_argument("dirty", choices=("true", "false"))
     commands.add_parser("checksum").add_argument("files", nargs="+", type=Path)
     commands.add_parser("normalize").add_argument("file", type=Path)
     args = parser.parse_args()
@@ -569,8 +548,6 @@ def main():
             prepare(args.library, args.destination, args.origin, args.profile, args.target, features)
         elif args.command == "version":
             print(sdk_record(args.prefix)["version"])
-        elif args.command == "stamp":
-            stamp(args.prefix, args.commit, args.dirty == "true")
         elif args.command == "finish":
             finish(args.prefix)
         elif args.command == "checksum":

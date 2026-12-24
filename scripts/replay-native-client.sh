@@ -39,28 +39,57 @@ unset TERMINAL_ENGINE_LIBRARY TERMINAL_ENGINE_SDK_PREFIX
 library=lib/libterminal_engine_interop.so.1
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+[[ ! -L $client/lib ]] || fail 'lib must be a directory, not a link'
+mkdir -p "$client/lib"
+# Everything except the replaced library: types, modes and link targets, then the content of the files.
 manifest() {
-    (cd "$client" && find . -type f ! -path "./$library" -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
+    (cd "$client" && find . ! -path "./$library" -printf '%y %m %p -> %l\n' | LC_ALL=C sort &&
+        find . -type f ! -path "./$library" -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
 }
+# The client loads the library directly or through its own links. Each link must lead to the replaced file.
+require_library() {
+    local link
+    [[ -n $(find "$client/$library" -type f -perm 0755) ]] || fail 'the library is not a regular executable file'
+    cmp "$1/$library" "$client/$library"
+    while IFS= read -r -d '' link; do
+        [[ $link -ef $client/$library ]] || fail "$link does not lead to the replaced library"
+    done < <(find "$client" -type l -lname '*libterminal_engine_interop.so.1' -print0)
+    # The Python module loads exactly this name.
+    [[ ! -d $client/module || $client/module/libterminal_engine_bindings.so -ef $client/$library ]] ||
+        fail 'the Python module does not load the replaced library'
+}
+# The wrapper of the 1.7.0 clients has no runtime option. It runs the same three proofs and loader checks as
+# swift/replay.sh. An adapter must not skip a check of an archived wrapper, so other wrappers without it fail.
+swift_1_7_wrapper=8c4469eed1f1818a8e2dae34c4bf062b25413ff15f0d238c63cf9ded3ff5aa04
+swift_adapter() {
+    if grep -qF -- '--runtime-path' "$client/replay.sh"; then
+        printf '%s\n' "$client/replay.sh"
+    elif [[ $(sha256sum < "$client/replay.sh") == "$swift_1_7_wrapper  -" ]]; then
+        printf '%s\n' "$root/crates/bindings/swift/replay.sh"
+    else
+        fail 'no reviewed runtime adapter covers this archived Swift wrapper'
+    fi
+}
+
 manifest > "$work/client.sha256"
 for prefix in "$@"; do
     sdk=$(cd "$prefix" && pwd -P)
     echo "SDK client: $client with $sdk"
     "$PYTHON" -I "$root/crates/c/schema.py" check "$sdk/$library" "$sdk/schema.json" \
         --baseline "$client/schema.json" >/dev/null
-    mkdir -p "$client/lib"
     install -m755 "$sdk/$library" "$client/$library.new"
     mv -f "$client/$library.new" "$client/$library"
+    require_library "$sdk"
     scratch=$(mktemp -d "$work/run.XXXXXXXX")
     if [[ -n ${TE_SDK_SWIFT_RUNTIME_PATH:-} && -f $client/bin/LocalProof ]] &&
         LC_ALL=C ldd "$client/bin/LocalProof" | grep -E 'libswift[^[:space:]]* => not found' >/dev/null; then
         # Keep archived binaries and scripts unchanged; adapt only runtime discovery.
         echo 'SDK client: using the installed Swift runtime for archived binaries'
-        (cd "$scratch" && bash "$root/crates/bindings/swift/replay.sh" \
-            --client "$client" --runtime-path "$TE_SDK_SWIFT_RUNTIME_PATH")
+        adapter=$(swift_adapter)
+        (cd "$scratch" && bash "$adapter" --client "$client" --runtime-path "$TE_SDK_SWIFT_RUNTIME_PATH")
     else
         (cd "$scratch" && bash "$client/replay.sh" "$sdk" "$scratch")
     fi
-    cmp "$sdk/$library" "$client/$library"
+    require_library "$sdk"
+    manifest | diff -u "$work/client.sha256" - || fail 'the client changed during its run'
 done
-manifest | diff -u "$work/client.sha256" - || fail 'the client changed during its run'

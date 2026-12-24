@@ -417,15 +417,29 @@ python3 scripts/gihon_packages.py build --output target/packages-1
 ```
 
 This command compiles the engine if necessary and makes all seven packages. It does not run the client checks.
+Its packages are not approved for a release. A release needs the complete check, which alone saves a baseline.
+Release export refuses packages without that baseline.
 Use `--product NAME` to select one package, and repeat the option for more. The names are the ones in the table.
 A selected package needs only its own tools and those of the engine and the C package.
 
-The graph separates compilation from provenance:
+The graph separates the checked content from provenance:
 
-- `compiled` contains all Rust output and no commit. The compiled Kotlin and Node.js files are separate products too.
-- `c` adds the exact commit and the state of the checkout to `BUILD.json`. Every package copies that record.
+- `compiled` contains all Rust output. The compiled Kotlin and Node.js files are separate products too.
+- `payload_c`, `payload_go` and the other payloads are complete packages. Their build record names no commit.
+- The clients and all behavior, compatibility and replay checks use the payloads.
+- `c`, `go` and the other release packages are copies of the payloads with the exact commit and the state of the checkout.
+- `verify_c`, `verify_go` and the others compare each release package with its payload, install it and use it.
 
-Thus, a new commit without engine changes does not compile the engine again. It repeats the packages, their clients and all checks.
+The comparison covers the complete archive content, byte for byte: all files, metadata, links, their order and unused space.
+Only the build record and the checksum file that covers it, `SHA256SUMS` or the wheel's `RECORD`, can differ.
+In the record, only the commit fields can differ, and they must name the commit of this build.
+Each check then installs the exact release package and runs the client that was compiled with the payload.
+This is the same code and library, so the client is not compiled again. The C# check restores the package with NuGet.
+The saved Kotlin and Node.js clients contain the release package, not the payload.
+
+Thus, a new commit without source changes repeats only the release packages, their comparison, the upgrade record and the saved baseline.
+It does not repeat a compilation, a client or a behavior check.
+Payloads are private build products. Never distribute them, because they do not name their source.
 A checkout with uncommitted changes can build packages. Their record contains `"dirty": true`, and the release checks refuse them.
 
 Gihon runs a product again when its sources, command, tools, settings or dependencies change.
@@ -779,7 +793,7 @@ Native and browser builds keep separate persistent compilation caches.
 The native cache also keeps an isolated mirror of the candidate source. Each run compares file contents and modes, then replaces only changed files.
 Unchanged files keep their modification times, so Cargo can reuse earlier results. Commit times never set file times in the mirror.
 Native compilation uses the fixed `SOURCE_DATE_EPOCH` value `315532800`. A new commit time alone does not cause recompilation.
-Archive timestamps still use the candidate commit time, and `BUILD.json` still records the exact commit.
+Archive timestamps are also fixed. `BUILD.json` still records the exact commit.
 The native launcher repeats its download step only when dependency inputs, pinned source inputs or the download script change.
 A changed launcher keeps the tool image and the native cache. A changed tool image starts a new cache, so the next native build is a full build.
 Browser host binaries target glibc 2.28. Native SDK binaries retain the Ubuntu 24.04 gate and their recorded glibc requirements.

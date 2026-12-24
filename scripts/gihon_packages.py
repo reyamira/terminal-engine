@@ -35,7 +35,7 @@ from build_lock import build_lock
 from gihon import Gihon, add_arguments, locked
 from native_package import sha256, write_checksum
 from package_files import ROOT
-from products import CLIENTS, DISTRIBUTIONS, package_name
+from products import CLIENTS
 
 PROJECT = "terminal-engine-native-sdk"
 STORE = ROOT / "target/gihon-native/store"
@@ -45,7 +45,7 @@ JOBS = 8
 # Every other caller setting stays outside the producers. The ones that can change a product are in its identity.
 INHERITED = (
     "HOME", "RUSTUP_TOOLCHAIN", "CARGO_BUILD_JOBS", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CC", "CXX",
-    "GO_LICENSE_FILE", "LIBGHOSTTY_VT_SYS_CPU", "LIBGHOSTTY_VT_SYS_OPTIMIZE", "NODE_INCLUDE_DIR", "SOURCE_DATE_EPOCH",
+    "GO_LICENSE_FILE", "LIBGHOSTTY_VT_SYS_CPU", "LIBGHOSTTY_VT_SYS_OPTIMIZE", "NODE_INCLUDE_DIR",
     "TE_CI_KOTLIN_SINGLE", "TE_CI_LLD", "TE_CI_SWIFT_ONONE", "TE_CI_VT_MANIFEST_SHA256", "TE_SDK_SWIFT_RUNTIME_PATH",
     "npm_config_offline")
 BASELINES = {"saved": "TE_SDK_BASELINE", "first": "TE_SDK_BASELINE_FIRST", "latest": "TE_SDK_BASELINE_LATEST"}
@@ -229,24 +229,12 @@ def history(store):
     return store.absolute().parent / "pins.json"
 
 
-def package_format(language):
-    """Return the functions that name a package, read its build record and check it."""
-    if language == "c":
-        return distributions.c_archive_name, distributions.c_archive_record, distributions.validate_c_archive
-    if language == "python":
-        return distributions.wheel_name, distributions.wheel_record, distributions.validate_wheel
-    build = DISTRIBUTIONS[language].metadata + "BUILD.json"
-    return (lambda record: package_name(language, record["version"]),
-            lambda path: json.loads(distributions.package_entries(path, language)[build]),
-            lambda path, record: distributions.validate_package(path, language, record))
-
-
 def name_packages(recovered, languages, directory):
     """Give the recovered packages their file names and check them. With the C package, all must have its record."""
     directory.mkdir()
     packages, record = {}, None
     for language in sorted(languages, key=lambda language: language != "c"):
-        name, own_record, validate = package_format(language)
+        name, own_record, validate = distributions.package_format(language)
         expected = record or own_record(recovered / language)
         if language == "c":
             record = expected

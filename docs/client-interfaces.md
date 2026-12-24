@@ -484,16 +484,18 @@ python3 scripts/gihon_packages.py check --product check_go
 ```
 
 The names are `check_c`, `check_csharp`, `check_go`, `check_kotlin`, `check_python`, `check_swift` and `check_typescript`.
+These checks use packages without a commit. `verify_go` and the others prove that a release package adds only the commit.
+See [the native package graph](distribution.md#build-and-reuse-sdk-packages-with-gihon).
 
 After all checks pass, the output directory appears with these files:
 
-- `packages/`: the exact tested packages with their checksums;
+- `packages/`: the release packages with their checksums. Each is an exact checked package plus the source commit;
 - `baseline.tar.gz` and `baseline.tar.gz.sha256`: the private set of compiled clients;
 - `runtime.json` and the two decoder reports;
 - `result.json`: the manifest pin and the result of each product.
 
 Keep the baseline archive and its `.sha256` file together in durable release storage outside expiring CI artifacts.
-The private archive preserves all seven clients, the SDK, C header checks, upgrade evidence and the exact tested packages.
+The private archive preserves all seven clients, the SDK, C header checks, upgrade evidence and the exact release packages.
 Never attach this baseline or its compiled test clients to a public release.
 For replay, keep the matching Swift runtime and JNA jar installed. Set `JNA_JAR` to its absolute path.
 New baselines record Swift shared-library names and embedded loader paths in `baseline.json` under `runtime_requirements.swift`.

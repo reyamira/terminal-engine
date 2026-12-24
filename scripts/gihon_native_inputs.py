@@ -1,9 +1,11 @@
 """Declare every product of the native SDK graph for scripts/gihon_packages.py. This module only holds data.
 
-    compiled -> c -> six language packages -> client_* -> check_* -> baseline
+    compiled -> payload_c -> payload_* -> client_* -> check_* -> baseline
+                payload_* -> the seven release packages -> verify_* -> baseline
 
-`compiled` holds all Rust output and no commit. A new commit without source changes repeats only what follows it.
-`c` records the commit in BUILD.json, and every package copies that record.
+`compiled` holds all Rust output. The payloads are complete packages whose build record names no commit.
+All clients and behavior checks use the payloads, so a new commit without source changes repeats none of them.
+A release package such as `go` is its payload with the commit added. `verify_go` proves that and uses its exact bytes.
 scripts/native_stages.py runs each producer in a private tree with only the sources that this file names.
 scripts/native_compile.py is the producer of `compiled`, so later stages can change without compiling the engine again.
 """
@@ -61,7 +63,7 @@ _BASE = {**_BASH, **_PYTHON}
 
 _COMPILER = ("scripts/native_compile.py", "scripts/native_package.py", "scripts/package_files.py")
 _STAGES = ("scripts/native_stages.py", *_COMPILER, "scripts/release_versions.py", MANIFEST, "crates/c/abi-policy.json")
-_DISTRIBUTIONS = ("scripts/native_distributions.py", "scripts/products.py")
+_DISTRIBUTIONS = ("scripts/native_archive.py", "scripts/native_distributions.py", "scripts/products.py")
 _BASELINE = (*_STAGES, *_DISTRIBUTIONS, "scripts/native-sdk-baseline.py",
              "scripts/artifact_privacy.py", "scripts/artifact_sensitive.py")
 _HEADER = "crates/c/terminal-engine-interop.h"
@@ -115,48 +117,48 @@ _NODE_PACKAGE = _in("crates/bindings/typescript", "build-native.mjs", "cli.cjs",
                     "native-target.mjs", "native/bridge.cc", "native/exports.map", "package.json", "package.mjs",
                     "package.sh", "src/index.ts", "src/lifecycle.ts", "src/platform.ts", "src/runtime.ts",
                     "targets.json", "tsconfig.json")
-_EPOCH = ("SOURCE_DATE_EPOCH",)
 
-_PACKAGES = {
+# These packages name no commit. Their archive times are fixed too.
+_PAYLOADS = {
     "c": Product(
         ("package", "c"),
         (*_STAGES, _HEADER, *_SCHEMA,
          *_in("crates/c", "abi-contract.c", "c-proof.c", "package.sh", "python-proof.py", "scenario.c",
               "scenario.h", "sdk-proof.c")),
         {**_BASE, **_CC, **_ELF, "gzip": ("gzip", "--version"), "tar": ("tar", "--version")},
-        ("compiled",), environment=("CC", *_EPOCH), commit_bound=True, priority=100),
+        ("compiled",), environment=("CC",), priority=100),
     "csharp": Product(
         ("package", "csharp"),
         (*_STAGES, *_SCHEMA, *_in("crates/bindings/csharp", "generate.py", "package.sh", *_in(
             "package", "Errors.cs", "IEventListener.cs", "Native.cs", "SdkObject.cs", "TerminalEngine.csproj",
             "WireReader.cs", "WireWriter.cs"))),
-        {**_BASE, "dotnet": ("dotnet", "--version")}, ("c",), environment=_EPOCH, priority=20),
+        {**_BASE, "dotnet": ("dotnet", "--version")}, ("payload_c",), priority=20),
     "go": Product(
         ("package", "go"),
         (*_STAGES, "crates/bindings/LICENSE-APACHE", "crates/bindings/LICENSE-MIT",
          *_in("crates/bindings/go", "bridge.c", "bridge.h", "generate.py", "native.go", "native_test.go",
               "package.py", "wire.go")),
         # Without files, gofmt formats its empty input. It has no version command.
-        {**_BASE, "gofmt": ("gofmt",)}, ("c",), priority=10),
+        {**_BASE, "gofmt": ("gofmt",)}, ("payload_c",), priority=10),
     "kotlin": Product(
         ("package", "kotlin"), (*_STAGES, *_KOTLIN_PACKAGE), _BASE,
-        ("c", "kotlin_classes"), environment=_EPOCH, priority=30),
+        ("payload_c", "kotlin_classes"), priority=30),
     "python": Product(
         ("package", "python"),
         (*_STAGES, *_SCHEMA, *_in("crates/bindings", "generate-bindings.sh", "package-python.sh"),
          *_in("crates/bindings/python", "generate.py", "native.py", "prepare-package.py", "reference.py",
               "runtime.py")),
-        {**_BASH, **_WHEEL}, ("c",), environment=_EPOCH, priority=20),
+        {**_BASH, **_WHEEL}, ("payload_c",), priority=20),
     "swift": Product(
         ("package", "swift"),
         (*_STAGES, _HEADER, *_SCHEMA, *_in("crates/bindings", "generate-bindings.sh", "package-native.sh",
                                           "swift/generate.py", "swift/runtime.swift")),
-        {**_BASE, **_ELF, **_SWIFT}, ("c",), environment=_EPOCH, priority=30),
+        {**_BASE, **_ELF, **_SWIFT}, ("payload_c",), priority=30),
     "typescript": Product(
         ("package", "typescript"), (*_STAGES, *_NODE_PACKAGE), {**_BASE, **_ELF, **_NODE},
-        ("c", "typescript_compiled"), priority=20),
+        ("payload_c", "typescript_compiled"), priority=20),
 }
-# Compiler output that no commit changes.
+# Compiler output that the payloads contain.
 _COMPILERS = {
     "kotlin_classes": Product(
         ("kotlin-classes",), (*_STAGES, *_KOTLIN_PACKAGE), {**_BASE, **_KOTLIN}, ("compiled",),
@@ -172,9 +174,9 @@ _COMPILERS = {
 
 
 def _client(language, sources, tools, dependencies=(), environment=(), external=(), priority=0):
-    package = () if language == "c" else (language,)
+    package = () if language == "c" else (f"payload_{language}",)
     return Product(("client", language), (*_BASELINE, *sources), {**_BASE, **_ELF, **tools},
-                   ("c", *package, *dependencies), environment=environment, external=external, priority=priority)
+                   ("payload_c", *package, *dependencies), environment=environment, external=external, priority=priority)
 
 
 _BINDINGS = "crates/bindings"
@@ -210,9 +212,24 @@ def _runs(stage, language, sources, dependencies, label, priority=0):
     """Return a check that runs one compiled client."""
     return Product((*stage, language), (*_REPLAY, *sources),
                    {**_BASE, **_ELF, "libc": ("ldd", "--version"), **_RUNTIMES[language]},
-                   ("c", "compiled", *dependencies), external=("jna",) if language == "kotlin" else (),
+                   tuple(dict.fromkeys(("payload_c", "compiled", *dependencies))),
+                   external=("jna",) if language == "kotlin" else (),
                    environment=("TE_SDK_SWIFT_RUNTIME_PATH",) if language == "swift" else (),
                    verify=label, priority=priority)
+
+
+def _release(language):
+    """Return the package that names the commit, and the check that compares it with its payload and uses it."""
+    package = Product(("assemble", language), (*_STAGES, *_DISTRIBUTIONS, "scripts/native_provenance.py"), _PYTHON,
+                      (f"payload_{language}",), commit_bound=True, priority=80)
+    sources = {
+        # The C validator compares the archive with the licenses of this checkout.
+        "c": ("LICENSE-APACHE", "LICENSE-MIT", "resources/ghostty/licenses"),
+        "csharp": (f"{_BINDINGS}/csharp/proof/Proof.csproj",),
+        "python": (f"{_BINDINGS}/python/verify-wheel.py",)}
+    check = _runs(("verify",), language, (*_DISTRIBUTIONS, *sources.get(language, ())),
+                  (language, f"payload_{language}", f"client_{language}"), "release-package", 70)
+    return package, replace(check, commit_bound=True)
 
 
 def declarations(root, baselines, required, bootstrap, imported_vt):
@@ -221,11 +238,13 @@ def declarations(root, baselines, required, bootstrap, imported_vt):
     BASELINES maps each supplied role to the SHA-256 of its archive and to the languages that it preserves.
     Roles with the same archive share their replays, because these would run the same bytes twice.
     """
-    products = {"compiled": _compiled(root, imported_vt), **_COMPILERS, **_PACKAGES,
+    products = {"compiled": _compiled(root, imported_vt), **_COMPILERS,
+                **{f"payload_{language}": payload for language, payload in _PAYLOADS.items()},
                 **{f"client_{language}": client for language, client in _CLIENTS.items()}}
     checks = {}
     for language in CLIENTS:
-        extra = ("python",) if language == "python" else ()
+        products[language], checks[f"verify_{language}"] = _release(language)
+        extra = ("payload_python",) if language == "python" else ()
         sources = (_CONFORMANCE, *_DISTRIBUTIONS, *_in(f"{_BINDINGS}/python", "applications.py", "bulk-buffer-proof.py",
                                       "conformance.py", "contracts.py", "device-proof.py", "parity.py", "proof.py",
                                       "remote-proof.py", "verify-wheel.py")) if language == "python" else ()
@@ -233,11 +252,11 @@ def declarations(root, baselines, required, bootstrap, imported_vt):
                                             (f"client_{language}", *extra), "replacement-sdk", 10)
     abi = Product(("abi",), (*_BASELINE, *_SCHEMA, *_in("crates/c", "exports.map", "run-proof.sh")),
                   {**_BASE, **_CC, **_ELF, "nm": ("nm", "--version"), "pkg_config": ("pkg-config", "--version")},
-                  ("c",), environment=("CC",), verify="current-sdk")
+                  ("payload_c",), environment=("CC",), verify="current-sdk")
     checks["abi"] = abi
-    checks["privacy"] = Product(("privacy",), _BASELINE, {**_PYTHON, **_ELF}, ("c",), verify="artifact-privacy")
-    stress = Product(("stress",), (*_STAGES, *_in("crates/c", "stress.c", "stress.sh")), {**_BASE, **_CC}, ("c",),
-                     environment=("CC",), verify="lifecycles", priority=-10)
+    checks["privacy"] = Product(("privacy",), _BASELINE, {**_PYTHON, **_ELF}, ("payload_c",), verify="artifact-privacy")
+    stress = Product(("stress",), (*_STAGES, *_in("crates/c", "stress.c", "stress.sh")), {**_BASE, **_CC},
+                     ("payload_c",), environment=("CC",), verify="lifecycles", priority=-10)
     checks["stress"] = stress
     checks["stress_sanitized"] = replace(stress, stage=("stress", "--sanitize"))
     checks["decoder"] = Product(("decoder",), _STAGES, _PYTHON, ("compiled",), verify="decoder-properties")
@@ -252,15 +271,15 @@ def declarations(root, baselines, required, bootstrap, imported_vt):
     products |= checks
     products["reports"] = Product(
         ("reports",), (*_STAGES, _HEADER, "crates/c/decoder", "scripts/report-native-runtime.py"),
-        {**_BASE, **_CC, **_ELF}, ("c",), outputs=REPORTS, environment=("CC",))
+        {**_BASE, **_CC, **_ELF}, ("payload_c",), outputs=REPORTS, environment=("CC",))
     policy = [flag for flag, chosen in (("--required", required), ("--bootstrap", bootstrap)) if chosen]
     products["upgrades"] = Product(
         ("upgrades", *(f"--{role}={digest}" for role, (digest, _) in baselines.items()), *policy),
         _BASELINE, {**_PYTHON, **_ELF, "libc": ("ldd", "--version")}, ("c",), priority=90)
     # The saved baseline exists only if every check passed.
     products["baseline"] = Product(
-        ("baseline",), _BASELINE, {**_PYTHON, **_ELF, "libc": ("ldd", "--version")},
-        (*_PACKAGES, *(f"client_{language}" for language in CLIENTS), "upgrades", "reports", *checks),
+        ("baseline",), _BASELINE, {**_PYTHON, **_ELF, **_NODE, "libc": ("ldd", "--version")},
+        (*CLIENTS, *(f"client_{language}" for language in CLIENTS), "upgrades", "reports", *checks),
         outputs=BASELINE)
     return products
 

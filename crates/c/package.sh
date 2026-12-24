@@ -5,9 +5,10 @@ root=$(cd "$here/../.." && pwd)
 usage() {
     cat <<'HELP'
 Usage: bash crates/c/package.sh [--remote|--device|--directory] [--out-dir DIRECTORY]
-       bash crates/c/package.sh --compiled DIRECTORY --commit ID --dirty true|false [--out-dir DIRECTORY]
+       bash crates/c/package.sh --compiled DIRECTORY [--out-dir DIRECTORY]
 Build a Linux x86-64 SDK, or package the compiled output of the native SDK graph without Rust.
 DIRECTORY holds the library, its schema.json and the record.tar of scripts/native_compile.py.
+The record of such a package names no commit. scripts/native_provenance.py adds it after the checks.
 Print the archive path. --out-dir selects its directory.
 The default SDK contains local sessions. --remote adds direct remote clients.
 --device adds approved application clients. --directory adds directory lookup.
@@ -21,16 +22,14 @@ Cargo never uses the network. Offline builds also need the pinned native inputs
 in target/sources, or GHOSTTY_SOURCE_ARCHIVE and GHOSTTY_ZIG_SYSTEM_DIR.
 HELP
 }
-feature='' compiled='' commit='' dirty='' out_dir=''
+feature='' compiled='' out_dir=''
 while (( $# )); do
     case $1 in
         --remote|--device|--directory) feature=${1#--}; shift ;;
-        --compiled|--commit|--dirty|--out-dir)
+        --compiled|--out-dir)
             (( $# >= 2 )) || { usage >&2; exit 2; }
             case $1 in
                 --compiled) compiled=$2 ;;
-                --commit) commit=$2 ;;
-                --dirty) dirty=$2 ;;
                 --out-dir) out_dir=$2 ;;
             esac
             shift 2 ;;
@@ -38,11 +37,7 @@ while (( $# )); do
         *) usage >&2; exit 2 ;;
     esac
 done
-if [[ -n $compiled ]]; then
-    [[ -z $feature && -n $commit && -n $dirty ]] || { usage >&2; exit 2; }
-else
-    [[ -z $commit$dirty ]] || { usage >&2; exit 2; }
-fi
+[[ -z $compiled || -z $feature ]] || { usage >&2; exit 2; }
 export LC_ALL=C
 umask 022
 python=${PYTHON:-python3}
@@ -75,7 +70,6 @@ if [[ -n $compiled ]]; then
     install -m755 "$compiled/$lib.1" "$sdk/lib/$lib.1"
     install -m644 "$compiled/schema.json" "$sdk/schema.json"
     tar -xf "$compiled/record.tar" -C "$sdk"
-    "$python" "$root/scripts/native_package.py" stamp "$sdk" "$commit" "$dirty"
 else
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/graphics}"
     [[ $CARGO_TARGET_DIR == /* ]] || export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"

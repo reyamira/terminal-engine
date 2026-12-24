@@ -20,7 +20,6 @@ if [[ ${1:-} == --run ]]; then
     export GHOSTTY_SOURCE_ARCHIVE=/cache/sources/ghostty-$commit.tar.gz
     export GHOSTTY_ZIG_SYSTEM_DIR=$ZIG_GLOBAL_CACHE_DIR/p
     export CARGO_NET_OFFLINE=true npm_config_offline=true
-    export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
     exec bash scripts/local-native.sh --container /release
 fi
 

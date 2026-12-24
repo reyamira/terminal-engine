@@ -29,9 +29,6 @@ output=$2
 [[ -z $(find "$output/native" -mindepth 1 -maxdepth 1 -print -quit) ]] || { echo 'Native public output must be empty.' >&2; exit 2; }
 [[ -z $(git status --porcelain --untracked-files=all) ]] || { echo 'Container source checkout is not clean.' >&2; exit 2; }
 export PYTHON=${PYTHON:-python3} PYTHONDONTWRITEBYTECODE=1
-export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
-# Keep archive timestamps tied to the candidate, but do not rebuild C/C++
-# dependencies just because its commit time changed.
 export TE_NATIVE_BUILD_EPOCH=315532800
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=0 LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast
 export CARGO_TARGET_DIR=/cache/cargo ZIG_GLOBAL_CACHE_DIR=/cache/zig

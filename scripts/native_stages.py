@@ -8,6 +8,7 @@ GIHON_DEP_NAME holds the exact output of another product. native_compile.py runs
 import argparse
 import contextlib
 import fcntl
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -47,9 +48,9 @@ def unpack(archive, directory):
     return directory
 
 
-def installed_sdk(work):
+def installed_sdk(work, package="payload_c"):
     """Install the C archive as a user does, and check every file of it."""
-    root = unpack(dependency("c"), work / "archive")
+    root = unpack(dependency(package), work / "archive")
     sdk, = root.iterdir()
     run("sha256sum", "--check", "--quiet", "SHA256SUMS", cwd=sdk)
     return sdk
@@ -59,13 +60,12 @@ def record(sdk):
     return json.loads((sdk / "BUILD.json").read_text())
 
 
-def named_package(language, sdk, directory):
+def named_package(language, package, build, directory):
     """Give a package product the file name that its installers and validators require."""
-    from native_distributions import package_name, wheel_name
-    build = record(sdk)
-    name = wheel_name(build) if language == "python" else package_name(language, build["version"])
+    from native_distributions import package_format
+    name, _read, _validate = package_format(language)
     directory.mkdir(parents=True, exist_ok=True)
-    return Path(shutil.copyfile(dependency(language), directory / name))
+    return Path(shutil.copyfile(dependency(package), directory / name(build)))
 
 
 def fixtures():
@@ -116,12 +116,14 @@ def typescript_compiled(_args, work):
 
 
 def package(args, work):
-    """Run the normal producer of one package. It leaves one package, and can add checksums and directories."""
+    """Run the normal producer of one package. It leaves one package, and can add checksums and directories.
+
+    The build record names no commit yet, so this package and its checks stay valid after a new commit.
+    """
     language, output = args.language, work / "packages"
     output.mkdir()
     if language == "c":
-        run("bash", C / "package.sh", "--compiled", dependency("compiled"), "--commit", os.environ["GIHON_COMMIT"],
-            "--dirty", os.environ["GIHON_SETTING_source_dirty"], "--out-dir", output)
+        run("bash", C / "package.sh", "--compiled", dependency("compiled"), "--out-dir", output)
     else:
         sdk = installed_sdk(work)
         library = sdk / "lib" / LIBRARY
@@ -158,39 +160,142 @@ def client(args, work):
     environment = {**os.environ, "PYTHON": sys.executable,
                    "TE_SDK_VERIFIED_LIBRARY_SHA256": record(sdk)["target"]["library_sha256"]}
     source = C if language == "c" else BINDINGS / language
-    packages = [] if language == "c" else [named_package(language, sdk, work / "package")]
+    packages = [] if language == "c" else [
+        named_package(language, f"payload_{language}", record(sdk), work / "package")]
     if language == "typescript":
         environment["TE_NODE_DEPENDENCIES"] = str(unpack(dependency("node_dependencies"), work / "npm"))
     run("bash", source / "client.sh", sdk, output, *packages, env=environment)
     pack(output / "client", product())
 
 
-def check(args, work):
-    """Run a compiled client with its own package, then with the current library and a later compatible one."""
-    language, sdk, environment = args.language, installed_sdk(work), fixtures()
-    consumer = unpack(dependency(f"client_{language}"), work / "client")
-    later = work / "next"
-    (later / "lib").mkdir(parents=True)
-    shutil.copyfile(dependency("compiled") / "next.so.1", later / "lib" / LIBRARY)
-    shutil.copyfile(dependency("compiled") / "next-schema.json", later / "schema.json")
-    if language == "python":
-        python(BINDINGS / "python/verify-wheel.py", named_package(language, sdk, work / "package"),
-               "--remote-proof", environment["REMOTE_FIXTURE"], "--device-proof", environment["DEVICE_BIN"],
-               env={**environment, "LC_ALL": "C", "TZ": "UTC", "PYTHONHASHSEED": "0"})
+def client_environment(language, work):
+    """Return the environment of a compiled client. A consumer of the Node package gets no compiler."""
+    environment = fixtures()
     if language == "typescript":
         runtime = work / "runtime"
         runtime.mkdir()
         for tool in NODE_RUNTIME:
             (runtime / tool).symlink_to(shutil.which(tool))
         environment["PATH"] = str(runtime)
+    return environment
+
+
+def run_installed(language, consumer, environment, work):
+    """Run a compiled client with the library that its own package installed."""
+    scratch = work / "scratch"
+    scratch.mkdir()
+    clean = {name: value for name, value in environment.items() if name not in (
+        "LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONPATH", "PYTHONHOME", "TERMINAL_ENGINE_LIBRARY",
+        "TERMINAL_ENGINE_SDK_PREFIX", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH")}
+    run("bash", consumer / "replay.sh", *INSTALLED_RUN[language], cwd=scratch, env=clean)
+
+
+def verify_wheel(wheel, environment, *options):
+    python(BINDINGS / "python/verify-wheel.py", wheel, *options,
+           env={**environment, "LC_ALL": "C", "TZ": "UTC", "PYTHONHASHSEED": "0"})
+
+
+def check(args, work):
+    """Run a compiled client with its own package, then with the current library and a later compatible one."""
+    language, sdk, environment = args.language, installed_sdk(work), client_environment(args.language, work)
+    consumer = unpack(dependency(f"client_{language}"), work / "client")
+    later = work / "next"
+    (later / "lib").mkdir(parents=True)
+    shutil.copyfile(dependency("compiled") / "next.so.1", later / "lib" / LIBRARY)
+    shutil.copyfile(dependency("compiled") / "next-schema.json", later / "schema.json")
+    if language == "python":
+        verify_wheel(named_package(language, "payload_python", record(sdk), work / "package"), environment,
+                     "--remote-proof", environment["REMOTE_FIXTURE"], "--device-proof", environment["DEVICE_BIN"])
     if language in INSTALLED_RUN:
-        scratch = work / "scratch"
-        scratch.mkdir()
-        clean = {name: value for name, value in environment.items() if name not in (
-            "LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONPATH", "PYTHONHOME", "TERMINAL_ENGINE_LIBRARY",
-            "TERMINAL_ENGINE_SDK_PREFIX", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH")}
-        run("bash", consumer / "replay.sh", *INSTALLED_RUN[language], cwd=scratch, env=clean)
+        run_installed(language, consumer, environment, work)
     run("bash", SCRIPTS / "replay-native-client.sh", consumer, sdk, later, env=environment)
+
+
+def source_dirty():
+    return os.environ["GIHON_SETTING_source_dirty"] == "true"
+
+
+def assemble(args, _work):
+    """Add the commit to one checked package. Only this step and its followers repeat for a new commit."""
+    from native_provenance import assemble as add_commit
+    add_commit(args.language, dependency(f"payload_{args.language}"), product(),
+               os.environ["GIHON_COMMIT"], source_dirty())
+
+
+def restore_package(package, version, consumer, work):
+    """Restore the exact C# package with NuGet. The compiled client must contain its assembly."""
+    project, packages = work / "restore", work / "nuget"
+    project.mkdir()
+    shutil.copyfile(BINDINGS / "csharp/proof/Proof.csproj", project / "Proof.csproj")
+    # NuGet can restore only from this package.
+    (project / "nuget.config").write_text(
+        '<configuration><packageSources><clear />'
+        f'<add key="terminal-engine" value="{package.parent}" /></packageSources></configuration>\n')
+    run("dotnet", "restore", project / "Proof.csproj", "--configfile", project / "nuget.config",
+        f"-p:TerminalEngineVersion={version}",
+        env={**os.environ, "NUGET_PACKAGES": str(packages), "DOTNET_CLI_HOME": os.environ["HOME"],
+             "MSBUILDDISABLENODEREUSE": "1", "NuGetAudit": "false"})
+    installed, = (packages / "terminalengine").iterdir()
+    restored, = installed.glob("*.nupkg")
+    for expected, found in ((package, restored),
+                            (installed / "lib/net10.0/TerminalEngine.dll", consumer / "TerminalEngine.dll")):
+        if not filecmp.cmp(expected, found, shallow=False):
+            raise ValueError(f"{found.name} differs from the exact release package")
+    return installed
+
+
+def embed_release(language, package, consumer, environment):
+    """Install the exact release package in a Kotlin or Node.js client. These clients keep their package."""
+    if language == "kotlin":
+        shutil.copyfile(package, consumer / "terminal-engine.jar")
+    else:
+        shutil.rmtree(consumer / "node_modules")
+        run("npm", "install", "--prefix", consumer, "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+            "--no-save", "--package-lock=false", package, env=environment)
+
+
+def install_release(language, package, build, consumer, work):
+    """Install the exact release package as a user does. Return a directory with its library and the client's schema."""
+    from products import DISTRIBUTIONS
+    if language == "c":
+        sdk = installed_sdk(work, "c")
+        run(sdk / "bin/c-proof")
+        run(sdk / "bin/sdk-proof", "--directory")
+        return sdk
+    if language == "python":
+        verify_wheel(package, os.environ, "--install-only")
+        shutil.unpack_archive(package, work / "installed", "zip")
+        library = work / "installed/terminal_engine_bindings/libterminal_engine_bindings.so"
+    elif language == "csharp":
+        library = restore_package(package, build["version"], consumer, work) / DISTRIBUTIONS[language].library
+    else:
+        library = unpack(package, work / "installed") / DISTRIBUTIONS[language].library
+    release = work / "release"
+    (release / "lib").mkdir(parents=True)
+    shutil.copyfile(library, release / "lib" / LIBRARY)
+    shutil.copyfile(consumer / "schema.json", release / "schema.json")
+    return release
+
+
+def verify(args, work):
+    """Prove that a release package is the checked package with only its commit added. Then install and use it.
+
+    The comparison covers all code and the library, so the client that was compiled with the checked package can run.
+    """
+    from native_distributions import package_format, require_checked_payload
+    language, environment = args.language, client_environment(args.language, work)
+    _name, read_record, _validate = package_format(language)
+    build = read_record(dependency(language))
+    package = named_package(language, language, build, work / "package")
+    require_checked_payload(language, package, dependency(f"payload_{language}"),
+                            os.environ["GIHON_COMMIT"], source_dirty())
+    consumer = unpack(dependency(f"client_{language}"), work / "client")
+    if language in ("kotlin", "typescript"):
+        embed_release(language, package, consumer, environment)
+        run_installed(language, consumer, environment, work)
+    else:
+        run("bash", SCRIPTS / "replay-native-client.sh", consumer,
+            install_release(language, package, build, consumer, work), env=environment)
 
 
 def baseline_archive(role):
@@ -210,7 +315,7 @@ def abi(args, work):
     if args.role:
         tree = open_baseline(args.role, os.environ["GIHON_BASELINE"], work / "baseline", "--only", "sdk")
         saved = ["--baseline", tree / "sdk"]
-    run("bash", C / "run-proof.sh", "--archive", dependency("c"), *saved)
+    run("bash", C / "run-proof.sh", "--archive", dependency("payload_c"), *saved)
 
 
 def replay(args, work):
@@ -264,22 +369,25 @@ def upgrades(args, work):
         if role != "saved":
             policy += [f"--{role}", trees[digest]]
     policy += [f"--{name}" for name in ("required", "bootstrap") if getattr(args, name)]
-    python(BASELINE_TOOL, "upgrade-policy", installed_sdk(work), product(), *policy)
+    python(BASELINE_TOOL, "upgrade-policy", installed_sdk(work, "c"), product(), *policy)
 
 
 def baseline(_args, work):
-    """Save the SDK, its exact packages and its compiled clients for later releases."""
+    """Save the release SDK, its exact packages and the compiled clients for later releases."""
     from native_distributions import LANGUAGES
     from products import CLIENTS
-    sdk, checks = installed_sdk(work), work / "checks"
+    sdk, checks = installed_sdk(work, "c"), work / "checks"
     for language in CLIENTS:
         consumer = unpack(dependency(f"client_{language}"), checks / language / "client")
         # Every replay installs its library here first. The archive keeps only the empty directory.
         (consumer / "lib").mkdir(exist_ok=True)
         shutil.copyfile(sdk / "lib" / LIBRARY, consumer / "lib" / LIBRARY)
         if language in LANGUAGES:
-            named_package(language, sdk, checks / language / "packages")
-    native_package.write_checksum(named_package("python", sdk, checks / "python/wheels"))
+            release = named_package(language, language, record(sdk), checks / language / "packages")
+            # `verify` ran these clients with the same package.
+            if language in ("kotlin", "typescript"):
+                embed_release(language, release, consumer, os.environ)
+    native_package.write_checksum(named_package("python", "python", record(sdk), checks / "python/wheels"))
     shutil.copyfile(dependency("upgrades"), checks / "upgrade-baselines.json")
     python(BASELINE_TOOL, "save", sdk, checks, product() / "baseline.tar.gz", *CLIENTS)
 
@@ -322,11 +430,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="stage", required=True)
     languages = {package: ("c", "csharp", "go", "kotlin", "python", "swift", "typescript")}
-    languages[client] = languages[check] = languages[package]
+    for action in (client, check, assemble, verify):
+        languages[action] = languages[package]
     for name, action in (("kotlin-classes", kotlin_classes),
                          ("node-dependencies", node_dependencies), ("typescript-compiled", typescript_compiled),
-                         ("package", package), ("client", client), ("check", check), ("privacy", privacy),
-                         ("decoder", decoder), ("reports", reports), ("baseline", baseline)):
+                         ("package", package), ("client", client), ("check", check), ("assemble", assemble),
+                         ("verify", verify), ("privacy", privacy), ("decoder", decoder), ("reports", reports),
+                         ("baseline", baseline)):
         command = commands.add_parser(name)
         command.set_defaults(action=action)
         if action in languages:
@@ -368,7 +478,7 @@ def main():
             if args.action in (package, kotlin_classes, typescript_compiled):
                 os.environ["LC_ALL"] = "C"
             signal.signal(signal.SIGALRM, expire)
-            if args.action in (package, kotlin_classes, typescript_compiled, client, check, replay):
+            if args.action in (package, kotlin_classes, typescript_compiled, client, check, replay, assemble, verify):
                 signal.alarm(DEADLINE)
             try:
                 args.action(args, work)
