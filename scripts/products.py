@@ -71,16 +71,16 @@ BASELINE_ARTIFACT = "native-sdk-baseline-linux-x86_64-glibc-"
 SDK_ARTIFACT = "native-sdk-package-linux-x86_64-glibc-"
 ATTESTATION_ARTIFACT = "native-sdk-attestations-linux-x86_64-glibc-"
 
-# Each of these steps runs only if its job used a cache that only the PR wrote.
+# Each of these steps runs only if its job used products that only the PR wrote.
 PR_VT_STEP = "Note a VT build cached only by this PR"
-PR_SDK_STEP = "Restore PR SDK compiler cache"
+PR_SDK_STEP = "Note SDK products cached only by this PR"
 
 
 @dataclass(frozen=True)
 class Check:
     """One CI check. Without a job, it runs in the plan job every time."""
 
-    job: str = ""  # The exact Actions job name. A later run of the same PR can reuse its success.
+    job: str = ""  # The exact Actions job name. A merge of the same PR can accept its success.
     scopes: str = ""  # The job runs only selected checks. This step prefix precedes their names.
     pr_caches: tuple[str, ...] = ()
     artifact: str = ""  # Reuse also needs this artifact, followed by the tested commit.
@@ -117,8 +117,9 @@ class Area:
     """Tracked paths with one owner.
 
     A path is exact, a directory with a final "/", or a pattern whose "*" also matches "/".
-    `checks` run when the area changes. `outdates` names other jobs that compile or run
+    `checks` run when the area changes. `outdates` names other checks that compile or run
     the area: a change does not select them, but it prevents reuse of their old results.
+    Both together limit the Gihon inputs of a check in scripts/ci_graph.py.
     """
 
     paths: tuple[str, ...]
@@ -139,8 +140,8 @@ AREAS = (
     _area((), "docs/", "website/", "README.md", ".gitignore"),
 
     # CI configuration that every job depends on.
-    _area(ROUTINE, "scripts/products.py", "scripts/ci.py", "scripts/ci_evidence.py", "scripts/test-ci.py",
-          "scripts/ci-vt.py", "scripts/install-vt.sh"),
+    _area(ROUTINE, "scripts/products.py", "scripts/ci.py", "scripts/ci_graph.py", "scripts/ci_evidence.py",
+          "scripts/test-ci.py", "scripts/ci-check.sh", "scripts/ci-vt.py", "scripts/ci-vt-package.sh", "scripts/gihon.py"),
 
     # Tools with exactly known users. The release check is scripts/test-release-tools.py in the
     # plan job. No PR build runs the release driver, its trust checks or the local producers.
@@ -151,12 +152,15 @@ AREAS = (
           "scripts/local_browser.py", "scripts/local-browser.sh",
           "scripts/browser_gihon.py", "scripts/browser_inputs.py",
           "scripts/local_native_inputs.py", "scripts/local_native_source.py", "scripts/local-native.sh",
-          "scripts/local-native-container.sh", "scripts/local-native.Dockerfile",
+          "scripts/local-native-container.sh", "scripts/local-native.Dockerfile", "scripts/local-release-stage.sh",
           "scripts/check-release.sh", "scripts/check-api.py", "scripts/check-api-test.py",
-          "scripts/api_surface.py", "scripts/prepare-registry.sh", "scripts/check-path-reproducibility.py",
-          "scripts/package-tools.sh", "scripts/install-native-sdk.sh", "scripts/test-release-tools.py",
-          "scripts/gihon.py", "scripts/gihon_packages.py", "scripts/gihon-produce.sh",
-          "scripts/gihon_native_inputs.py", "scripts/local_native_gihon.py"),
+          "scripts/api_surface.py", "scripts/release_checks.py", "scripts/registry_packages.py",
+          "scripts/fixtures/registry-consumer/", "scripts/check-path-reproducibility.py",
+          "scripts/package-tools.sh", "scripts/install-native-sdk.sh", "scripts/install-vt.sh",
+          "scripts/test-release-tools.py"),
+    # The product graph of the seven SDKs. The local browser and release graphs share its helpers.
+    _area({"clients", "release"}, "scripts/gihon_packages.py", "scripts/gihon_native_inputs.py",
+          "scripts/gihon_history.py", "scripts/cargo_inputs.py"),
     # The hosted source job and the local release run the same package and consumer check.
     _area({"source"}, "scripts/check-source-consumer.sh", "scripts/package-source.sh",
           "scripts/source_inventory.py"),

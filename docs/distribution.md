@@ -11,6 +11,8 @@ For a standalone session on GNU/Linux, extract the host archive and run the bina
 Check `PLATFORM.txt` for the target architecture, required shared libraries and glibc version.
 The archive includes the browser assets inside the host. The Iroh companion is optional.
 
+Browser artifact packaging always uses the pinned Gihon CLI. There is no direct-build bypass.
+Prepare the CLI as described under [local release setup](#local-first-build-and-resume).
 From a GNU/Linux checkout with native and WASM build tools, create preview artifacts:
 
 ```sh
@@ -29,23 +31,30 @@ Before publishing `@reyamira/terminal-engine`, confirm that the npm account has 
 
 ### Reuse browser packages with Gihon
 
-This path is optional and local. By default, packaging does not use Gihon, and the hosted workflows never do.
-Use it to repeat browser packaging without compiling unchanged parts again. It makes the same two archives and checksum file.
-Compiled bytes depend on the source directory, so they can differ from the bytes of a default build. The checks are the same.
+Normal builds reuse matching products from this machine's recorded builds and checkpoints.
+After a failure or interruption, repeat the command with a fresh output directory.
+Gihon decides which products still match and builds the others.
 
-Prepare the trusted private program and its digest as for the [SDK packages](#reuse-local-sdk-packages-with-gihon). Then add both to the normal command:
+The default store is `target/gihon-browser/store`.
+Its pin history is `target/gihon-browser/history.json`, outside the store.
+With `--gihon-store DIR`, the history file is the store's sibling, named `DIR-history.json`.
+These pins identify build results. They do not record release approval.
+
+The command uses the centrally prepared CLI unless you select another trusted program.
+Set `TE_GIHON` and `TE_GIHON_SHA256`, or pass both options:
 
 ```sh
 python3 scripts/package-browser.py artifacts --output target/browser-1 \
   --gihon "$gihon" --gihon-sha256 "$gihon_sha256"
 ```
 
-The build prints a JSON report with a `manifest` pin. Save the pin outside the store, for example in your build record.
-To reuse unchanged outputs, supply the pin of a trusted build:
+Use the SHA-256 from your independent trust record, not from an untrusted program.
+The build prints a JSON report with a `manifest` pin.
+Keep important pins outside the store, separately from release approval.
+To select a trusted build explicitly:
 
 ```sh
-python3 scripts/package-browser.py artifacts --output target/browser-2 --gihon-base "$pin" \
-  --gihon "$gihon" --gihon-sha256 "$gihon_sha256"
+python3 scripts/package-browser.py artifacts --output target/browser-2 --gihon-base "$pin"
 ```
 
 The build has five outputs. Each one is built again only when its own inputs change:
@@ -64,7 +73,7 @@ The npm package and host archive also include the license files that they copy f
 Compiled registry sources have the same trust as in a normal Cargo build. If you do not trust the Cargo cache, do not reuse a pin.
 Cargo configuration that replaces sources with local files, such as `paths` or a path patch, stops the command.
 
-With `--gihon`, the output directory must be new or empty. All files appear there in one step.
+The output directory must be new or empty. All files appear there in one step.
 Relative paths in environment variables, such as `CARGO_HOME`, start at the repository root.
 
 Gihon runs each producer in a private copy that contains only the declared files of its output.
@@ -78,10 +87,11 @@ Only one build runs at a time. After a killed command, the next build waits unti
 Do not edit declared files during a build. The build stops if its inputs change.
 When no build runs, you can delete `target/gihon-browser/build` to save space.
 
-Every request ends with the normal archive, privacy and checksum steps, even if nothing was built.
+Every artifact export runs the normal archive, privacy and checksum steps, even when Gihon reuses all products.
 
 | Option | Use |
 |---|---|
+| `--gihon-base PIN` | Reuse matching products from a trusted manifest or checkpoint; rebuild changed products. |
 | `--gihon-plan` | Explain which outputs would be built and why. Combine it with `--gihon-base`. |
 | `--gihon-inventory FILE` | Save the input records of a build. Later, `--gihon-prior-inventory FILE` names the changed files in a plan. |
 | `--gihon-checkpoint-log FILE` | Write a pin to a new file after each output. |
@@ -95,8 +105,20 @@ Recovery accepts only a host archive that records the current commit, version, t
 With `--release-version`, the archive must also record a clean source, and the checkout must be clean.
 Recovery does not compare tools or files outside Git. To compare them, use `--gihon-base` instead.
 
-For the [local release build](#local-first-build-and-resume), set these variables before you run `scripts/local-browser.sh`.
-The clean source, toolchain, glibc 2.28 and archive checks do not change:
+Explicit `--gihon-base`, `--gihon-resume` or `--gihon-checkpoint-log` options do not read or update the automatic pin history.
+
+To extract a trusted build without running producers:
+
+```sh
+python3 scripts/package-browser.py artifacts --output target/browser-recovered --gihon-recover "$pin"
+```
+
+For the [local release build](#local-first-build-and-resume), these variables override the same defaults in `scripts/local-browser.sh`.
+Set `TE_BROWSER_GIHON` and `TE_BROWSER_GIHON_SHA256` together when selecting another program.
+The other variables work with the centrally prepared CLI.
+The script requires a clean checkout and fresh browser output.
+It retains the pinned toolchain, glibc 2.28 and archive checks.
+It rejects existing output instead of accepting it through a validation-only bypass.
 
 | Variable | Option |
 |---|---|
@@ -359,23 +381,24 @@ dotnet run --project consumer/consumer.csproj --no-restore
 
 The package includes its native library. It does not need a separate C SDK or native search-path setting.
 
-### Reuse local SDK packages with Gihon
+### Build and reuse SDK packages with Gihon
 
-This path is optional and local. By default, the normal producers, CI and releases do not use Gihon.
-Use it to repeat packaging without rebuilding unchanged packages. It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages.
-It runs the normal producers with an installed native SDK. It never compiles the engine.
+The seven packages, their installed-client checks and the release baseline come from one Gihon graph.
+The [seven-SDK check](client-interfaces.md#check-all-seven-sdks), CI and the local release run this graph.
+It covers the C archive, Python wheel, Swift, Kotlin, Node.js, Go and C# packages for Linux x86_64 glibc.
 
-Gihon is a private tool. This repository supports revision `8839e704ca2ed524db41cb5c3728f38765a8a456`.
-Build that revision yourself with `cargo build --locked --release`, then record the SHA-256 of the program.
-Set `gihon` to its path and `gihon_sha256` to your recorded digest. The command refuses any other program and does not download it.
-`plan` and `build` also refuse a program that cannot track tools or isolate producers, before a producer runs.
-To check a program without an SDK, run `python3 scripts/gihon.py --gihon "$gihon" --gihon-sha256 "$gihon_sha256"`.
-Set `sdk` to an installed native SDK for Linux x86_64 glibc with all features, at the same version as this source.
-Use an SDK that you trust. The command checks its library, schema and notices against its own records, but not its origin.
+Gihon is a private tool. This repository supports the revision in `scripts/gihon.py`. Prepare it once from a clean local checkout of that revision:
 
-Use a complete SDK, such as an extracted C SDK archive. The Python package requires its `SHA256SUMS`.
+```sh
+python3 scripts/gihon.py --prepare-source /path/to/gihon
+```
 
-Programs come from your `PATH`. All packages need Bash and Python 3.11+. Each package also needs its own tools:
+To use another trusted program, set `TE_GIHON` to its path and `TE_GIHON_SHA256` to your recorded digest.
+You can also use `--gihon` and `--gihon-sha256`. The commands refuse a program with other bytes and never download one.
+
+Build from a Git checkout with the [offline native inputs](#source-bundles-and-offline-consumers).
+Programs come from your `PATH`. The engine needs Rust, Zig, a C compiler, GNU binutils, tar and `tic`. All packages need Bash and Python 3.11+.
+Each package also needs its own tools:
 
 | Package | Tools |
 |---|---|
@@ -385,122 +408,81 @@ Programs come from your `PATH`. All packages need Bash and Python 3.11+. Each pa
 | `kotlin` | JDK, `kotlinc`, and `JNA_JAR` set to the path of JNA 5.18.1 |
 | `python` | `python3` with `build`, `setuptools`, `wheel` and `packaging` |
 | `swift` | Swift, `readelf` |
-| `typescript` | Node.js with its development headers, npm, C++ compiler, GNU binutils, and `TE_NODE_DEPENDENCIES` |
+| `typescript` | Node.js with its development headers, npm, C++ compiler, GNU binutils |
 
-`TE_NODE_DEPENDENCIES` is a directory with the npm archives of the build dependencies. Create it once, with network access or an npm cache:
-
-```sh
-npm pack --prefer-offline --pack-destination "$TE_NODE_DEPENDENCIES" \
-  typescript@5.7.3 @types/node@22.10.5 undici-types@6.20.0
-```
-
-After this step, packaging does not use the network.
+The first Node.js build needs network access or an npm cache for its pinned compiler. The graph then keeps these npm archives.
 
 ```sh
-python3 scripts/gihon_packages.py build --sdk "$sdk" \
-  --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/packages-1
+python3 scripts/gihon_packages.py build --output target/packages-1
 ```
 
-Without `--product`, each command handles all seven packages.
-Use `--product NAME` to select one package, and repeat the option for more. The names are `c`, `csharp`, `go`, `kotlin`, `python`, `swift` and `typescript`.
-A selected package needs only its own tools. The new manifest contains only the selected packages.
+This command compiles the engine if necessary and makes all seven packages. It does not run the client checks.
+Use `--product NAME` to select one package, and repeat the option for more. The names are the ones in the table.
+A selected package needs only its own tools and those of the engine and the C package.
 
-A successful build prints a `manifest` pin. Save the pin outside the package store, for example in your build record.
-The command never selects a pin for you. To reuse unchanged packages, supply the pin of a trusted build:
+The graph separates compilation from provenance:
 
-```sh
-python3 scripts/gihon_packages.py build --sdk "$sdk" --base "$pin" \
-  --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/packages-2
-```
+- `compiled` contains all Rust output and no commit. The compiled Kotlin and Node.js files are separate products too.
+- `c` adds the exact commit and the state of the checkout to `BUILD.json`. Every package copies that record.
 
-The build also prints `diagnostics`: the action and reasons for each package, and the elapsed time of its producer in nanoseconds.
-`producer_ns` is `null` for a reused package. Producers can run at the same time, so do not add their times.
+Thus, a new commit without engine changes does not compile the engine again. It repeats the packages, their clients and all checks.
+A checkout with uncommitted changes can build packages. Their record contains `"dirty": true`, and the release checks refuse them.
 
-Use `plan` with the same options, but without `--output`, to see the reasons and guidance without building.
-To also name the changed files, save the input records of the original build with `--inventory FILE`. Then compare them:
-
-```sh
-python3 scripts/gihon_packages.py plan --sdk "$sdk" --base "$pin" --prior-inventory "$inventory" \
-  --gihon "$gihon" --gihon-sha256 "$gihon_sha256"
-```
-
-A package is built again when its sources, producer command, SDK files or tools change.
-Gihon identifies each tool by its program bytes and by the output of its version command. It checks the tools again after each producer.
-A manifest contains only one digest of all tools for each package. Thus, `toolchain_changed` does not name the changed tool.
+Gihon runs a product again when its sources, command, tools, settings or dependencies change.
+It identifies each tool by its program bytes and by the output of its version command. It checks the tools again after each producer.
 Tools that a declared program starts, and shared libraries, are not checked separately.
-A new SDK commit changes `BUILD.json`, so all packages are built again.
-Gihon runs each producer in a private tree with only the inputs that `PACKAGES` in `scripts/gihon_native_inputs.py` declares.
-If a producer needs a new file or tool, declare it there. An undeclared file is missing in the private tree, but an undeclared tool is not detected.
+Each producer runs in a private tree with only the inputs that `scripts/gihon_native_inputs.py` declares.
+If a producer needs a new file, tool or setting, declare it there. An undeclared file is missing in the private tree, but an undeclared tool is not detected.
 The private tree is not a sandbox. Declared source files must be regular files, not symbolic links.
-`plan` and `build` copy the SDK, JNA and npm archives to `target/gihon-native`, check the SDK copy, and delete the directory at the end.
+Producers receive only the settings that `scripts/gihon_packages.py` names. Other compiler flags, such as `RUSTFLAGS`, do not reach them.
 In one checkout, only one of these commands runs at a time. Another command waits.
-Producers do not receive your other environment settings, such as `SOURCE_DATE_EPOCH`.
-Every build checks the exported packages again, including reused packages.
-The commands also work from an extracted source archive without Git.
 
-If a later step fails, recover the exact packages by their pin. Recovery needs no SDK or packaging tools:
+Use `plan` without `--output` to see which products would be built and why. It does not run a producer.
+To also name the changed files, save the input records of a build with `--inventory FILE`. Then compare them:
 
 ```sh
-python3 scripts/gihon_packages.py recover --manifest "$pin" \
-  --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/recovered
+python3 scripts/gihon_packages.py plan --base "$pin" --prior-inventory "$inventory"
 ```
 
-Add `--product` to recover only some packages of the manifest, and repeat it for more. If the manifest contains fewer than seven packages, select them.
-Recovery checks all selected packages before the output directory appears. If one package is damaged or missing, there is no output.
-Pins and transfer files from revisions `cbcb27cf46088ef958f292f9e04c96358fc3f9e5` and `536b7e483066c9151abf696d7ee34277b5ae0afe` remain valid for recovery.
-As a `--base`, such a pin builds each package again once, because isolated producers have another identity.
-The store is `target/gihon`. Use `--store` to select another directory. Nothing removes old packages automatically.
-The store also keeps one private tree for each checkout and package under `trees/`. Each tree contains a copy of the SDK library.
-To save space when no build runs, delete `trees/`. Do not put your own files there.
-If a stored file is damaged, the command stops and does not replace it.
-To repair a damaged package, delete its file from `objects/` in the store, then build with the same `--base`.
-If the manifest is damaged, build without `--base` into a new store.
-A pin identifies exact bytes. It does not approve a release or replace the [release checks](#native-sdk-release-checks).
+A build prints its `manifest` pin and `diagnostics`: the action and reasons for each product, and the elapsed time of its producer in nanoseconds.
+`producer_ns` is `null` for a reused product. Producers can run at the same time, so do not add their times.
+
+The store is `target/gihon-native/store`. Use `--store` or `TE_SDK_GIHON_STORE` to select another directory.
+The file `pins.json` beside the store contains the pins of this store's own builds. Later commands reuse their matching products.
+Add `--base PIN` to also reuse another trusted manifest or checkpoint in the store.
+Nothing removes old products automatically. When no build runs, you can delete the directory `target/gihon-native`. The next build then compiles everything.
 
 #### Continue a stopped build
 
-A failed build prints no manifest pin, even if some packages were complete. Use checkpoints to keep the complete packages:
+If a producer or check fails, the others continue when they do not depend on it. The command then reports the failure.
+Correct the problem and run the same command again. It reuses all finished products that still match, also after an interruption.
+A finished check counts only for the exact packages, tools and inputs that it used.
+A failed or interrupted check never counts as finished.
 
-- `--jobs 4` lets four producers run at the same time.
-- `--checkpoint-log FILE` writes a pin to a new file after each producer finishes.
-- `--resume CHECKPOINT` continues a stopped build and runs only the unfinished producers.
+#### Recover or move packages
 
-```sh
-python3 scripts/gihon_packages.py build --sdk "$sdk" --jobs 4 --checkpoint-log target/checkpoints.jsonl \
-  --gihon "$gihon" --gihon-sha256 "$gihon_sha256" --output target/packages-3
-```
-
-If the build stops, read the log and choose the `digest` of its last line. The command never reads this log or chooses a checkpoint.
-Use only a log that your own build wrote. Run the same command with `--resume "$checkpoint"`, a new log file, the same store and the same `--product` options.
-
-A checkpoint pin is not a manifest pin. Its packages are complete, but this repository's package checks did not run on them.
-`--base` and `recover` refuse a checkpoint pin. You cannot use `--resume` together with `--base`.
-A resumed build stops if an input or tool of a finished package changed, or if a stored file is damaged.
-When it succeeds, it checks all packages and prints a normal `manifest` pin.
-
-#### Use Gihon in the seven-SDK check
-
-By default, the [seven-SDK check](client-interfaces.md#check-all-seven-sdks) makes each client package in its own client check.
-With the options below, Gihon makes the six packages other than C in one step, from the C SDK that the check has just built.
-Each client check then validates, installs and tests its exact package. All proofs, replacement checks and baseline replays still run.
+If a later step fails, recover the exact packages by their manifest pin. Recovery needs no packaging tools:
 
 ```sh
-TE_SDK_GIHON="$gihon" TE_SDK_GIHON_SHA256="$gihon_sha256" TE_SDK_GIHON_STORE=target/gihon \
-  bash scripts/check-native-sdks.sh
+python3 scripts/gihon_packages.py recover --manifest "$pin" --output target/recovered
 ```
 
-`TE_SDK_GIHON` requires the digest, the store and `TE_NODE_DEPENDENCIES`.
-The check prints the `manifest` pin of the six packages. The other options are the same as in the commands above:
+Add `--product` to recover only some packages. If the manifest contains fewer than seven packages, select them.
+Recovery checks all selected packages before the output directory appears. If one package is damaged or missing, there is no output.
+If a stored file is damaged, the command stops and does not replace it.
+To repair it, delete that file from `objects/` in the store and build again.
+Pins of packages that earlier revisions built with `scripts/gihon_packages.py` belong to another project. Recover these with that revision.
 
-| Variable | Option |
-|---|---|
-| `TE_SDK_GIHON_BASE` | `--base` |
-| `TE_SDK_GIHON_CHECKPOINT_LOG` | `--checkpoint-log` |
-| `TE_SDK_GIHON_RESUME` | `--resume` |
+To move checked packages to another store, export them and send the printed `transfer` pin separately from the file:
 
-For `TE_SDK_GIHON_RESUME`, use only a checkpoint of an earlier run of this check. Use the same store.
-A resumed run needs the same C SDK. If its files changed, packaging stops. Then omit `TE_SDK_GIHON_RESUME`.
-To test one supplied package without the complete check, add its absolute path as the fourth argument of that client's `check.sh`.
+```sh
+python3 scripts/gihon_packages.py export --manifest "$pin" --output packages.gihon
+python3 scripts/gihon_packages.py receive --transfer "$transfer" --input packages.gihon --output target/received
+```
+
+`export --completed` and `receive --completed` move unfinished work between runs of the same check. CI uses them for retries.
+This file is private build state. It can contain compiled test clients. Never attach it to a release.
+A pin identifies exact bytes. It does not approve a release or replace the [release checks](#native-sdk-release-checks).
 
 ## Precompiled full Linux C SDK
 
@@ -630,14 +612,20 @@ Review native dependencies and their redistribution terms before sharing a binar
 
 ## Registry archives
 
-Run `bash scripts/prepare-registry.sh --package-only` to assemble the registry
-archives offline. Omit `--package-only` to build an independent consumer from
-the local registry with the native inputs above. Neither command uploads crates.
-The script rejects mixed workspace versions and non-exact local dependencies.
-The rehearsal runs a real replay session from packaged crates. It checks device,
+Run `python3 scripts/registry_packages.py assemble` to package the crates offline.
+It creates a local registry and an independent consumer project below `target/registry`.
+To build that project with the native inputs above, run:
+
+```sh
+python3 scripts/registry_packages.py consumer target/registry/contents target/registry
+```
+
+Neither command uploads crates. Packaging rejects mixed workspace versions and non-exact local dependencies.
+The consumer check runs a real replay session from packaged crates. It checks device,
 discovery, relay, tailnet, directory, blob transfer, history, GPU and interop APIs
 together. The workspace feature matrix checks individual features separately.
 It does not verify registry ownership or publish permissions.
+These crates have no commit record. Use only the crates of a release check for publication.
 
 Run `python3 scripts/check-licenses.py` with Python 3.11+ and cached Cargo
 sources. Review changes with `--inventory`. A matching inventory detects
@@ -679,17 +667,18 @@ not every SDK installer. C and wrapper changes run all seven installed clients.
 For rendering changes, the portable job compiles and links the Linux Vulkan consumers.
 The run summary lists the selected checks.
 
-The Linux x86_64 contract, SDK and Vulkan jobs share one optimized static Ghostty VT build.
-On a cache miss, CI looks for the matching build in `ghcr.io/reyamira/terminal-engine-ci-vt`.
-It verifies the archive's GitHub attestation from `ci.yml` on `main` before extraction.
-It then checks the native inputs and file checksums. A failed verification stops the job.
-If CI cannot find or access the package, it builds from pinned sources.
+One Gihon graph contains the Linux x86_64 checks. Each check declares its source files, tools, settings and runner.
+A successful check leaves a receipt for exactly these inputs. The last job combines the receipts and fails if a selected check has none.
+Hosted jobs get Gihon from the published crate version that `scripts/gihon.py` pins.
+No version is pinned yet, so hosted runs of the graph currently stop before any download.
 
-Only `main` saves the trusted VT cache and registry package.
-Same-repository, nonfork PRs can also save source-built VT under a separate PR-only cache key.
-Later runs of that PR try the trusted cache, signed registry package, PR cache, then pinned sources.
-Native input and checksum checks still apply. Forks, `main` and release runs do not read the PR cache.
-To seed the registry from an existing trusted cache, run `gh workflow run ci.yml --ref main -f mode=prebuild-vt`.
+The contract, SDK and Vulkan jobs share one optimized static Ghostty VT build.
+A separate job builds it from pinned sources only if no usable build exists for the same native inputs.
+A new crate version alone keeps the build. Each job checks the native inputs and file checksums before use.
+
+After a merge that changes VT, `main` signs the build and stores it in `ghcr.io/reyamira/terminal-engine-ci-vt`.
+CI does not read this package. It serves the [signed Linux prebuild](#use-a-signed-linux-prebuild).
+To build and publish it again, run `gh workflow run ci.yml --ref main -f mode=prebuild-vt`.
 This signs and stores a CI dependency, not a release or an SDK.
 GitHub creates new container packages as private. Review the notices and access settings before enabling public downloads.
 
@@ -701,20 +690,22 @@ This runs both WASM modules and the host contracts. It does not create release a
 On a merge, CI reuses successful same-repository PR validation only for the same source tree and both parents.
 Each affected check also needs an executed, successful job from that run or an earlier PR run with no relevant difference.
 A skipped job is not enough.
-CI repeats a check on `main` if its PR job used a cache that only the PR wrote.
+CI repeats a check on `main` if its PR job used a VT build or SDK products that only the PR wrote.
 Missing evidence, different parents or a changed tree require fresh checks.
+`main` reads the job results that GitHub recorded. It never reads receipts, caches or artifacts of a PR.
 This does not authorize publication or replace release checks. A new PR revision cancels its superseded run.
 
-A new PR revision can also reuse single checks that passed in an earlier run of the same PR, even if that run failed elsewhere.
-This covers each contract group, the source consumer, the Vulkan build and the complete SDK job.
-CI compares the exact merge that the earlier job tested with the new merge, including changes from the base branch.
-It reuses a check only if no difference can affect that check.
-For reuse, any change to the engine sources or resources affects every check, including the SDKs.
-A change to the CI rules reuses nothing.
-Skipped or cancelled jobs prove nothing, and a newer failure on equivalent content blocks an older success.
-CI considers the ten newest runs of the branch. The run summary links each reused result.
-Forks and manual runs never reuse checks. A push reuses them only under the merge rule above.
-To force fresh check results, use **Re-run all jobs**.
+A PR or a push to `main` can also reuse single receipts of earlier runs, even if such a run failed elsewhere.
+A receipt is valid only while all inputs of its check are unchanged, including changes from the base branch.
+For most engine sources and resources, a change affects every check that compiles them, including the SDKs.
+A change to the CI rules reuses nothing. Failed, skipped or cancelled checks leave no receipt.
+A receipt also requires the same runner image version, because the image supplies the system compiler and libraries.
+The SDK and WASM checks always run when selected, because their setup can download newer tool versions.
+A PR can use the receipts of `main` and its own. `main` uses only its own.
+A PR from a fork can use the receipts of `main`, but it saves none.
+GitHub keeps the caches of each branch and PR apart, and each cache key contains the pin of its content.
+The run summary lists the reused receipts and the checks to run.
+Manual runs never reuse a check. To force fresh check results, use **Re-run all jobs**.
 
 To populate the Linux Rust dependency caches without requesting macOS runners, use
 `gh workflow run ci.yml --ref main -f mode=linux`. This runs the Linux PR checks, not ARM or Alpine.
@@ -723,18 +714,11 @@ Full and release checks use Go 1.24.0 and Swift 6.2. All three use Node.js 22 an
 Routine installed Swift checks disable Swift optimization without reducing consumer, API parity or replay coverage.
 Local, full and release checks retain optimized Swift builds.
 
-Failed routine SDK gates can preserve successful clients' compiler outputs for three days.
-Later runs or attempts of the same nonfork PR can restore them from an immutable Actions artifact.
-CI validates the source workflow, PR identity, upload step, artifact identity and digest before extraction.
-Content keys include the client sources, native inputs, toolchains and compiler settings.
-Swift, Kotlin, Go and TypeScript can reuse compiler output across commits.
-C, Python and C# reuse build output only when the same run and commit retries.
-A new commit rebuilds those three clients because their build output records package provenance.
-Each run builds fresh packages with the current source record and runs every proof and replay again.
-A Swift-only fix can therefore reuse unchanged Go, Kotlin and TypeScript compiler outputs without accepting old check results.
-Missing, expired, oversized, corrupt or mismatched data requires fresh compilation.
-Green gates upload no additional compiler-cache artifact. Their existing independent-consumer baseline remains available.
-Main, manual and release checks do not use this PR compiler cache.
+A routine SDK gate keeps its finished products for later routine gates of the same branch or PR, also after a failure.
+A Swift-only fix can therefore reuse the unchanged products of the other SDKs.
+Products that record the source commit are built again for each new commit.
+Missing, damaged or outdated products cost only time. The gate then builds them.
+Full and release checks do not use these products.
 
 ### Local-first build and resume
 
@@ -763,6 +747,16 @@ Before starting, configure the pinned native Zig and source inputs for the host 
 Those checks also require the API tools listed below and access to the previous registry version.
 The browser launcher downloads missing pinned Zig 0.17.1 and Ghostty source inputs.
 
+The local release requires the private Gihon program at the revision that `scripts/gihon.py` names.
+Prepare it once from your own clean checkout of that exact revision:
+
+```sh
+python3 scripts/gihon.py --prepare-source /absolute/path/to/gihon
+```
+
+The result stays in the ignored `target/tools/` directory. Nothing is downloaded, and no program is taken from `PATH`.
+To use another trusted build of that revision, set `TE_GIHON` to its path and `TE_GIHON_SHA256` to its SHA-256.
+
 The native launcher provisions its Ubuntu 24.04 tool image and download cache automatically.
 To provision them before the release build, run:
 
@@ -773,8 +767,8 @@ bash scripts/local-native-container.sh --prepare
 The native gate uses an isolated container and a 16 GiB memory limit by default.
 During a local release, `TE_LOCAL_JOBS` defaults to half the detected CPUs, with a minimum of one and maximum of eight.
 Set `TE_LOCAL_JOBS` to control the host checks and both build stages.
-The native build runs at the same time as the host checks. The browser build starts after those checks pass.
-After the registry checks, the contract checks overlap the source and Vulkan checks. Each side gets half of the host job limit.
+Up to three products run together. The native build starts beside the first host checks. The browser build has the lowest priority.
+The native build uses the full job limit. Each host check and the browser build use half of it.
 Thus, at most two full job limits are active together. Zig compilation does not follow this Cargo limit.
 Set `TE_LOCAL_NATIVE_CPUS` and `TE_LOCAL_NATIVE_MEMORY` to change the native limits separately.
 Standalone provisioning uses two CPUs when neither CPU setting exists.
@@ -821,95 +815,26 @@ These three checks run on your host, not in an Ubuntu 24.04 image. They build Gh
 The command keeps the exact tested native and browser packages. It does not publish, upload or dispatch a workflow.
 It does not check ARM Linux, Alpine, macOS or physical GPU hardware.
 
-Rerun the same command after an interruption.
-An interruption or a failed host check stops the unfinished builds, including the native container.
-If the interruption occurs while Docker creates the container, a container that never started can remain. The next run with the same output removes it.
-A build that finished before the interruption keeps its checkpoint. The driver does not record it as complete until the host checks pass.
-Each host check that passed is also kept for the same commit, tools and inputs.
-The driver validates completed stages and their files before reuse, then runs only incomplete producers.
-After a producer succeeds, the driver records its exact output digests before host validation.
-If host validation fails, the same command retries validation without rebuilding that producer.
-This checkpoint does not approve the output. Reuse still requires full source, baseline and artifact validation.
-Missing, stale or damaged checkpoints cannot establish producer success.
-Changed or damaged completed output fails validation. Do not edit a receipt to make it pass.
+One Gihon graph contains all of these checks and builds.
+Each host check depends only on its declared source files, tools, settings and baseline. A new commit repeats only the checks whose inputs changed.
+The registry archives and the native and browser packages record the commit, so each new commit creates them again.
+The native and browser builds reuse their own unchanged compilation results.
+
+Rerun the same command after a failure or an interruption.
+The first failed product stops the unfinished ones, including the native container. An interruption does the same.
+If the driver itself is killed, the next local release in the same checkout removes a remaining container.
+Every product that finished is kept and reused while its inputs still match.
+If only the validation of the packages failed, the same command validates them again without a rebuild.
+
+The store and its trusted pins are in `target/release-driver/`. The store can contain private client baselines.
+Do not copy it to shared or public storage. It grows with each release.
+To free the space, delete `target/release-driver/store`. The next release then runs every check and build again.
+
+The driver creates the output directory and its receipt in one step, after all checks pass and all package bytes are valid.
+A stored result does not approve a release. The receipt still requires the exact source, baseline and artifact validation.
+Changed or damaged output fails validation. Do not edit a receipt to make it pass. Delete that output and rerun the command.
 The `receipt` command revalidates source and artifact identities without rebuilding.
 Keep `private/`, retained baselines and receipts out of public release files.
-
-#### Optional portable native package recovery
-
-The public local release path does not require Gihon.
-For private package recovery, explicitly provide a trusted Gihon binary.
-Use the Gihon revision that the [SDK package section](#reuse-local-sdk-packages-with-gihon) supports.
-Build a Linux x86_64 binary that runs in the Ubuntu 24.04 native image.
-Read its SHA-256 from your own trusted build record.
-The launcher does not download or install Gihon.
-
-For a first private build, set these variables before the normal local release command:
-
-```sh
-export TE_SDK_GIHON=/absolute/path/to/trusted/gihon
-export TE_SDK_GIHON_SHA256=the_sha256_from_your_trusted_build_record
-python3 scripts/release.py local "$baseline" --commit "$commit" --output "$candidate"
-```
-
-The launcher snapshots the verified binary under `private/gihon/`.
-Inside the isolated container, it verifies the copied bytes again and checks that the binary runs and can track tools.
-It prepares Node build dependency archives offline from the existing warmed npm cache.
-This includes transitive dependencies. Missing cached dependencies stop recovery; no network fallback applies.
-The existing native preparation command warms that cache.
-Private recovery does not change the native tool-image or download-cache keys.
-
-After package validation, the gate writes `private/gihon/packages.gihon`.
-It prints an export record with `manifest`, `transfer` and package hashes in `private/gate.log`.
-The export contains the six wrapper packages, not the C SDK or compiled compatibility clients.
-It can exist even if a later client check fails. It is not release approval.
-After the gate succeeds, the launcher removes its working store.
-The private export, binary, request and checkpoint log remain under the receipt's normal file checks.
-
-For recovery, obtain the `transfer` pin from your trusted producer record through a separate trusted channel.
-Do not use the archive's SHA-256 or a pin supplied only with an untrusted archive.
-Copy the private transfer outside the candidate output before retrying a failed native stage.
-The local driver removes incomplete stage output on retry.
-Then provide both the transfer and its trusted pin:
-
-```sh
-export TE_SDK_GIHON_TRANSFER=/absolute/path/to/private/packages.gihon
-export TE_SDK_GIHON_TRANSFER_PIN=the_transfer_pin_from_your_trusted_producer_record
-python3 scripts/release.py local "$baseline" --commit "$commit" --output "$candidate"
-```
-
-The launcher copies the transfer into the private mount and imports it into a new isolated store.
-It does not mount the host store or pass host paths into the container.
-The gate then plans a normal build against the current SDK, source inputs and exact tool identities.
-It rebuilds changed products and reports them as `built`; it never silently accepts mismatched packages.
-Every recovered package must pass validation against the current SDK build record.
-A different host or tool image can therefore require fresh packaging.
-A corrupt transfer or wrong pin stops the gate instead of falling back.
-
-The normal ABI, compatibility-library, installed-client, stress and first/latest baseline checks still run.
-Decoder checks, exact package export, receipt validation, approval and signing requirements remain unchanged.
-Transfers contain private build evidence. Never add them to public release files or accepted baseline records.
-The local path accepts only the binary, binary hash, transfer and transfer pin settings above.
-It owns its store, checkpoint log and export paths; standalone gate settings are not forwarded.
-Unset the four variables to return to the public default.
-
-For standalone SDK gates, also set `TE_SDK_GIHON_STORE` and `TE_NODE_DEPENDENCIES`.
-Use `TE_SDK_GIHON_TRANSFER` and `TE_SDK_GIHON_TRANSFER_PIN` for the same receive-then-build path.
-They cannot be combined with `TE_SDK_GIHON_BASE` or `TE_SDK_GIHON_RESUME`.
-Set `TE_SDK_GIHON_EXPORT` to a new private file to retain a portable six-wrapper transfer.
-To export an existing trusted gate manifest without rebuilding:
-
-```sh
-python3 scripts/gihon_packages.py export \
-  --gihon "$TE_SDK_GIHON" --gihon-sha256 "$TE_SDK_GIHON_SHA256" \
-  --store "$TE_SDK_GIHON_STORE" --manifest "$manifest_pin" \
-  --wrappers --output /absolute/path/to/new-private-transfer.gihon
-```
-
-Record the printed `transfer` pin separately.
-For a selected subset, that pin can differ from the original manifest pin.
-Use `--product NAME` instead of `--wrappers` to select individual packages.
-An immutable transfer is not a checkpoint; receive it, then use its pin with `build --base`, never `--resume`.
 
 ### Artifact privacy
 
@@ -1186,9 +1111,30 @@ python3 scripts/release.py check 1.7.0
 
 The argument to `check` is the **previous** registry version. The command
 checks formatting, licenses, API compatibility and individual features. It
-then runs `bash scripts/prepare-registry.sh --dry-run` once. Rerun the same
-command to resume after a failure. Neither `prepare` nor `check` uploads crates.
+also packages the crates, builds an independent consumer and checks publication without an upload.
+Neither `prepare` nor `check` uploads crates.
 Use a Linux native-offscreen build host with the pinned native inputs above.
+By default, the command reads these inputs from `target/sources`.
+
+The checks require a prepared private Gihon program. Gihon runs two checks at a time and stops at the first failure.
+Rerun the same command after a failure or an interruption. Finished checks stay valid until one of their own inputs changes.
+These inputs are the source files that the check uses, its tools, build settings, native inputs and registry baseline.
+For example, a documentation change does not repeat the API check.
+
+| Check | Repeats after a change to |
+|---|---|
+| `fmt` | Rust sources, manifests or the default toolchain |
+| `licenses` | Sources and notices below `crates` and `resources`, the lockfile or the reviewed inventory |
+| `api` | Library sources, the API tools, the nightly toolchain or the baseline version |
+| `features` | Library sources, the compilers, native inputs or the baseline version |
+| `registry_contents` | Any packaged file |
+| `registry_consumer` | The packaged contents, compilers or native inputs |
+| `registry` and `registry_preflight` | Any packaged file or the commit |
+
+Only the final crates contain the commit. The driver accepts them only if all other contents equal the checked ones.
+A [local release](#local-first-build-and-resume) uses the same results and adds the Linux checks and artifacts.
+If a check needs a new source file, declare it in `scripts/release_checks.py`.
+Before an upload, `publish` compares every check with the current inputs again. It builds nothing.
 
 For just the compatibility and feature checks, run
 `bash scripts/check-release.sh 1.7.0`. Append `--api-only` or `--features-only`

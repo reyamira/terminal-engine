@@ -1,6 +1,6 @@
 """Build, reuse or recover the browser packages with a trusted private Gihon program.
 
-package-browser.py calls this optional path. browser_stages.py owns the producers and browser_inputs.py their inputs.
+package-browser.py always uses this graph. browser_stages.py owns the producers and browser_inputs.py their inputs.
 The graph compiles each WASM module and the host once, and packages them separately:
 
     wasm_base, wasm_webgpu -> sdk
@@ -23,7 +23,9 @@ import tempfile
 import browser_inputs as inputs
 from browser_package import BROWSER
 import browser_stages as stages
+from cargo_inputs import empty_files
 from gihon import Gihon, locked
+from gihon_history import build_recorded
 from package_files import ROOT
 
 PROJECT = "terminal-engine-browser-packages"
@@ -40,7 +42,7 @@ PRODUCTS = {
     "host_binaries": (("wasm_base",), stages.HOST_BINARIES,
                       'host-binaries "$GIHON_DEP_wasm_base" "$GIHON_OUTPUT"'),
     "host": (("host_binaries",), (),
-             'host "$GIHON_DEP_host_binaries" "$GIHON_SETTING_source_commit" "$GIHON_SETTING_source_dirty" "$GIHON_OUTPUT"'),
+             'host "$GIHON_DEP_host_binaries" "$GIHON_COMMIT" "$GIHON_SETTING_source_dirty" "$GIHON_OUTPUT"'),
 }
 # Paths are resolved separately. Every other caller setting stays outside the producers.
 INHERITED = ("HOME", "RUSTUP_TOOLCHAIN", "CARGO_BUILD_JOBS", "SOURCE_DATE_EPOCH")
@@ -108,14 +110,17 @@ def declare(gihon, target, commit, dirty):
     settings = external_settings(gihon)
     products = {}
     for name, (dependencies, outputs, command) in PRODUCTS.items():
+        files = inputs.source_files(ROOT, name)
         products[name] = {
-            "generated": inputs.source_files(ROOT, name), "isolated": True,
+            "generated": files, "isolated": True, "empty_files": empty_files(ROOT, files),
             "dependencies": dependencies, "outputs": outputs,
             "tools": inputs.tools(name, target.baseline), "environment": inputs.environment(name),
             "settings": dict(settings[name]), "target": WASM if name.startswith("wasm") else target.host,
             "command": ["bash", "-c", f'CARGO_TARGET_DIR="$CARGO_TARGET_DIR/{name}" '
                                       f"exec python3 -B scripts/browser_stages.py {command}"]}
-    products["host"]["settings"] |= {"source_commit": commit, "source_dirty": json.dumps(dirty)}
+    products["host"]["commit_bound"] = True
+    products["host"]["settings"]["source_dirty"] = json.dumps(dirty)
+    gihon.commit = commit
     gihon.input_root = ROOT
     gihon.declare(products)
     return settings
@@ -198,9 +203,16 @@ def package(output, release_version, options):
             if options.gihon_plan:
                 return gihon.plan(options.gihon_base, options.gihon_prior_inventory)
             keys = input_keys(gihon, commit, dirty)
-            build = gihon.build(options.gihon_base, options.gihon_resume, checkpoint_log=options.gihon_checkpoint_log)
+            if options.gihon_base or options.gihon_resume or options.gihon_checkpoint_log:
+                build = gihon.build(options.gihon_base, options.gihon_resume, checkpoint_log=options.gihon_checkpoint_log)
+            else:
+                history = (gihon.store.with_name(gihon.store.name + "-history.json")
+                           if options.gihon_store else WORK / "history.json")
+                build = build_recorded(gihon, history)
             if keys != {name: artifact["key"] for name, artifact in build["manifest"]["artifacts"].items()}:
                 raise ValueError("The source changed before the build read it. Start the command again")
+            if source_state() != (commit, dirty):
+                raise ValueError("The source changed during the build. Start the command again")
             if settings != external_settings(gihon):
                 raise ValueError("Dependency sources or build settings changed during the build")
             checksums = deliver(gihon, build["digest"], target, output, release_version, commit, dirty)

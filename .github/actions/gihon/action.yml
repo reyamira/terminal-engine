@@ -1,0 +1,64 @@
+name: Set up Gihon for the CI graph
+description: Use the program, plan and VT build of this run, or prepare the pinned program for a direct manual run.
+inputs:
+  request:
+    description: Request of the plan job. Without it, this job prepares Gihon itself.
+    default: ''
+  vt:
+    description: Result of the VT job, if this run built VT.
+    default: ''
+  zig:
+    description: Whether this job can build VT.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    # The artifacts carry bytes only. Their trusted pins are in the job outputs of this run.
+    - uses: actions/download-artifact@v4
+      if: inputs.request != ''
+      with:
+        name: ${{ fromJSON(inputs.request || '{}').artifact }}
+        path: target/gihon-ci/plan
+    - uses: actions/download-artifact@v4
+      if: inputs.vt != ''
+      with:
+        name: ${{ fromJSON(inputs.vt || '{}').artifact }}
+        path: target/gihon-ci/results/${{ fromJSON(inputs.vt || '{}').artifact }}
+    # GitHub keeps the caches of a PR apart from those of main.
+    - uses: actions/cache/restore@v4
+      id: program
+      if: inputs.request == '' && !env.ACT
+      with:
+        key: gihon-cli-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/gihon.py') }}
+        path: |
+          target/tools/gihon/*/gihon
+          target/tools/gihon/*/trust.json
+    # scripts/gihon.py pins the published crate. Without a pinned crate, this step fails before any download.
+    - name: Prepare the pinned Gihon program
+      if: inputs.request == ''
+      shell: bash
+      run: compgen -G 'target/tools/gihon/*/trust.json' >/dev/null || python3 -B scripts/gihon.py --prepare-crate
+    - uses: actions/cache/save@v4
+      if: inputs.request == '' && !env.ACT && steps.program.outputs.cache-hit != 'true'
+      with:
+        key: ${{ steps.program.outputs.cache-primary-key }}
+        path: |
+          target/tools/gihon/*/gihon
+          target/tools/gihon/*/trust.json
+    - name: Select and check the Gihon program
+      shell: bash
+      env:
+        REQUEST: ${{ inputs.request }}
+      run: |
+        if [[ -n $REQUEST ]]; then
+          export TE_GIHON=$PWD/target/gihon-ci/plan/gihon
+          TE_GIHON_SHA256=$(jq -er .program <<< "$REQUEST")
+          export TE_GIHON_SHA256
+          printf 'TE_GIHON=%s\nTE_GIHON_SHA256=%s\n' "$TE_GIHON" "$TE_GIHON_SHA256" >> "$GITHUB_ENV"
+        fi
+        python3 -B scripts/gihon.py
+    - uses: mlugg/setup-zig@v2
+      if: inputs.zig == 'true'
+      with:
+        version: 0.17.1
+        use-cache: false

@@ -14,10 +14,7 @@ output=$1/browser
 commit=$(git rev-parse HEAD)
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
 [[ -z $(git status --porcelain --untracked-files=all) ]] || { echo 'Browser release builds require a clean source checkout.' >&2; exit 1; }
-if [[ -e $output || -L $output ]]; then
-    exec python3 scripts/local_browser.py validate "$output" --commit "$commit" --version "$version"
-fi
-# Optional reuse of unchanged outputs with your own trusted private Gihon program. The release checks stay the same.
+# Browser packaging always uses Gihon. These variables override the centrally prepared trusted program.
 gihon=()
 for option in '' _SHA256 _STORE _BASE _RESUME _RECOVER _CHECKPOINT_LOG; do
     variable=TE_BROWSER_GIHON$option
@@ -26,8 +23,9 @@ for option in '' _SHA256 _STORE _BASE _RESUME _RECOVER _CHECKPOINT_LOG; do
     gihon+=("--gihon${option//_/-}" "${!variable}")
 done
 pins=${TE_BROWSER_GIHON_BASE:+b}${TE_BROWSER_GIHON_RESUME:+s}${TE_BROWSER_GIHON_RECOVER:+r}
-if ((${#gihon[@]})) && [[ -z ${TE_BROWSER_GIHON:-} || -z ${TE_BROWSER_GIHON_SHA256:-} || ${#pins} -gt 1 ]]; then
-    echo 'The TE_BROWSER_GIHON_* options need TE_BROWSER_GIHON and _SHA256, and at most one of _BASE, _RESUME and _RECOVER.' >&2
+if [[ -n ${TE_BROWSER_GIHON:-} && -z ${TE_BROWSER_GIHON_SHA256:-} ||
+      -z ${TE_BROWSER_GIHON:-} && -n ${TE_BROWSER_GIHON_SHA256:-} || ${#pins} -gt 1 ]]; then
+    echo 'Set TE_BROWSER_GIHON and _SHA256 together, and at most one of _BASE, _RESUME and _RECOVER.' >&2
     exit 2
 fi
 jobs=${TE_LOCAL_JOBS:-$(python3 -c 'import os; print(min(8, max(1, len(os.sched_getaffinity(0)) // 2)))')}
@@ -46,9 +44,10 @@ mkdir -p "$downloads" "$CARGO_TARGET_DIR" "$ZIG_GLOBAL_CACHE_DIR"
 # Serialize this lane's generated WASM files and its persistent target cache.
 exec 9>"$root/target/local-browser-build.lock"
 flock 9
-# Recheck after taking the lock: another local invocation may have completed.
+# Refuse existing output after taking the lock; only Gihon supplies reusable build products.
 if [[ -e $output || -L $output ]]; then
-    exec python3 scripts/local_browser.py validate "$output" --commit "$commit" --version "$version"
+    echo "Select a new browser output directory: $output" >&2
+    exit 1
 fi
 if ! rustup run 1.96.0 rustc --version >/dev/null 2>&1; then
     rustup toolchain install 1.96.0 --profile minimal --no-self-update

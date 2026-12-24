@@ -20,7 +20,8 @@ usage() {
         'Requires Docker on Linux x86_64. --prepare installs tools and downloads only.' \
         'ABS_TEMP_ROOT must contain native/ and private/ from local-native.sh.' \
         'TE_LOCAL_NATIVE_CACHE_ROOT overrides ~/.cache/terminal-engine/local-native.' \
-        'TE_LOCAL_NATIVE_CPUS falls back to TE_LOCAL_JOBS, then 2; TE_LOCAL_NATIVE_MEMORY defaults to 16g.'
+        'TE_LOCAL_NATIVE_CPUS falls back to TE_LOCAL_JOBS, then 2; TE_LOCAL_NATIVE_MEMORY defaults to 16g.' \
+        'A build also needs the Gihon program that scripts/gihon.py selects. It must be static for the image.'
 }
 
 if [[ ${1:-} == --warm ]]; then
@@ -82,6 +83,14 @@ elif [[ $1 != /* || ! -d $1/native || ! -d $1/private ]]; then
     exit 2
 else
     release=$(realpath -- "$1")
+    # Check the program before any long step. The container checks the same digest again.
+    selection=$(python3 -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from gihon import trusted_program
+print(*trusted_program(), sep="\t")
+' "$(dirname -- "${BASH_SOURCE[0]}")")
+    IFS=$'\t' read -r gihon gihon_sha256 <<< "$selection"
 fi
 [[ $(uname -s):$(uname -m) == Linux:x86_64 ]] || { echo 'Native releases require Linux x86_64.' >&2; exit 2; }
 command -v docker >/dev/null || { echo 'Install Docker before preparing native release tools.' >&2; exit 2; }
@@ -104,7 +113,36 @@ memory=${TE_LOCAL_NATIVE_MEMORY:-16g}
 [[ $memory =~ ^[1-9][0-9]*[mMgG]$ ]] || { echo 'TE_LOCAL_NATIVE_MEMORY must use an integer m or g suffix.' >&2; exit 2; }
 
 snapshot=$(mktemp -d)
-trap 'rm -rf -- "$snapshot"' EXIT
+client=''
+# The Docker daemon owns the container, so ending this process group does not stop it.
+remove_container() {
+    if [[ -s $snapshot/container ]]; then docker rm --force "$(<"$snapshot/container")" >/dev/null 2>&1 || true; fi
+}
+cleanup() {
+    trap '' HUP INT TERM
+    if [[ -n $client ]]; then
+        remove_container
+        kill "$client" 2>/dev/null || true
+        wait "$client" || true
+        # The client can write the container ID while it stops.
+        remove_container
+    fi
+    rm -rf -- "$snapshot"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Bash runs a trap during `wait`, but not while a foreground command runs.
+run_container() {
+    local status=0
+    rm -f -- "$snapshot/container"
+    "${runner[@]}" --cidfile "$snapshot/container" "$@" &
+    client=$!
+    wait "$client" || status=$?
+    client=''
+    return "$status"
+}
 mkdir "$snapshot/context" "$snapshot/work"
 if ! docker image inspect "$image" >/dev/null 2>&1; then
     # An empty build context prevents source, private records and credentials entering image layers.
@@ -149,13 +187,16 @@ runner=(docker run --rm --init --platform linux/amd64 --read-only --cap-drop ALL
     --mount "type=bind,src=$cache,dst=/cache"
     --mount "type=bind,src=$root/scripts/local-native-container.sh,dst=/runner.sh,readonly"
     --env "CARGO_BUILD_JOBS=$cpus" --env "TE_LOCAL_JOBS=$cpus" --workdir /work)
+if [[ -n ${TE_RELEASE_RUN:-} ]]; then runner+=(--label "terminal-engine.release-run=$TE_RELEASE_RUN"); fi
 if [[ ! -f $cache/prepared-inputs || $(<"$cache/prepared-inputs") != "$prepared_inputs" ]]; then
     # This networked phase sees no private baselines, output directories or host credentials.
-    "${runner[@]}" --network bridge "$image" bash /runner.sh --warm
+    run_container --network bridge "$image" bash /runner.sh --warm
 fi
 printf 'Native tool image: %s\nNative cache: %s\n' "$image" "$cache" >&2
 if [[ $prepare == true ]]; then exit 0; fi
-"${runner[@]}" --network none \
+run_container --network none \
+    --mount "type=bind,src=$gihon,dst=/opt/gihon/gihon,readonly" \
+    --env TE_GIHON=/opt/gihon/gihon --env "TE_GIHON_SHA256=$gihon_sha256" \
     --mount "type=bind,src=$release/private,dst=/release/private" \
     --mount "type=bind,src=$release/native,dst=/release/native" \
     "$image" bash /runner.sh --run

@@ -15,9 +15,18 @@ on:
         description: 'Metal compile provider: blacksmith or github'
         type: string
         default: blacksmith
-      vt_artifact:
+      request:
+        description: Request of the CI plan job. A direct manual run schedules its checks itself.
         type: string
         default: ''
+      vt:
+        description: Result of the VT job, if this run built VT.
+        type: string
+        default: ''
+    outputs:
+      # A call runs either the source consumer or Vulkan in the CI graph, never both.
+      result:
+        value: ${{ jobs.source.outputs.result || jobs.compile.outputs.result }}
   workflow_dispatch:
     inputs:
       apple_runner:
@@ -56,8 +65,10 @@ jobs:
     if: >-
       (inputs.source || !inputs.backends) &&
       !(inputs.linux_only && (inputs.hardware || inputs.windows))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      result: ${{ steps.check.outputs.result }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,8 +86,22 @@ jobs:
           key: gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             gpu-source-v1-${{ runner.os }}-${{ runner.arch }}-rust1.96.0-
+      - uses: ./.github/actions/gihon
+        with:
+          request: ${{ inputs.request }}
       - name: Verify the complete source archive and build a packaged pure Rust consumer
-        run: bash scripts/check-source-consumer.sh
+        id: check
+        env:
+          CI_REQUEST: ${{ inputs.request }}
+        run: python3 -B scripts/ci.py run source source
+      - uses: actions/upload-artifact@v4
+        if: inputs.request != ''
+        with:
+          name: ${{ steps.check.outputs.artifact }}
+          path: target/gihon-ci/result/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
       - name: Remove workspace outputs before caching source dependencies
         if: &save-source-cache >-
           github.ref == 'refs/heads/main' && !github.event.pull_request &&
@@ -103,16 +128,15 @@ jobs:
       inputs.backends != '[]' &&
       (github.event_name == 'workflow_dispatch' || inputs.backends == '["vulkan"]') &&
       !(inputs.linux_only && (inputs.hardware || inputs.windows))
-    permissions:
-      contents: read
-      packages: read
-      attestations: read
     # Hosted runners prove compilation and linking, not GPU hardware support.
     runs-on: >-
       ${{ matrix.backend == 'metal' &&
           (!github.event.repository.fork && inputs.apple_runner == 'blacksmith' && 'blacksmith-6vcpu-macos-15' || 'macos-15') ||
           fromJSON('{"vulkan":"ubuntu-24.04","dx12":"windows-2025"}')[matrix.backend] }}
     timeout-minutes: 20
+    outputs:
+      # Only the Vulkan job is part of the CI graph. The Metal and DX12 jobs always run their check.
+      result: ${{ steps.check.outputs.result }}
     strategy:
       fail-fast: false
       matrix:
@@ -134,14 +158,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: ./.github/actions/ghostty-vt
-        id: vt
+      - uses: ./.github/actions/gihon
         if: matrix.backend == 'vulkan'
         with:
-          artifact: ${{ inputs.vt_artifact }}
+          request: ${{ inputs.request }}
+          vt: ${{ inputs.vt }}
+          zig: ${{ inputs.request == '' }}
       # scripts/ci.py repeats this check on main unless this step was skipped.
       - name: Note a VT build cached only by this PR
-        if: steps.vt.outputs.pr_cached == 'true'
+        if: matrix.backend == 'vulkan' && fromJSON(inputs.request || '{}').vt_pr_only == true
         run: echo 'This check used a VT build that only this PR wrote. A merge repeats it on main.' >> "$GITHUB_STEP_SUMMARY"
       - uses: mlugg/setup-zig@v2
         if: matrix.backend != 'vulkan'
@@ -171,9 +196,25 @@ jobs:
       - name: Report build environment
         run: |
           rustc --version
-          if [[ -z ${TE_CI_VT:-} ]]; then zig version; fi
+          if command -v zig >/dev/null; then zig version; fi
+      - name: Compile and link the Vulkan consumers
+        id: check
+        if: matrix.backend == 'vulkan'
+        env:
+          CI_REQUEST: ${{ inputs.request }}
+          CI_VT: ${{ inputs.vt }}
+        run: python3 -B scripts/ci.py run gpu gpu
       - name: Compile and link portable consumers
+        if: matrix.backend != 'vulkan'
         run: bash scripts/check-gpu-portability.sh build
+      - uses: actions/upload-artifact@v4
+        if: matrix.backend == 'vulkan' && inputs.request != ''
+        with:
+          name: ${{ steps.check.outputs.artifact }}
+          path: target/gihon-ci/result/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
       - name: Remove workspace outputs before caching compiled dependencies
         if: &save-compile-cache >-
           github.ref == 'refs/heads/main' && !github.event.pull_request &&

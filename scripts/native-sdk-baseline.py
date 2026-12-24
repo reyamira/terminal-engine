@@ -23,7 +23,6 @@ import tempfile
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from artifact_privacy import Scanner
-from native_client_cache import neutralize
 from products import CLIENTS
 
 # Increase this when a saved replay.sh needs a different environment.
@@ -33,11 +32,20 @@ NAME = "terminal-engine-sdk-baseline"
 SLOT = Path("lib/libterminal_engine_interop.so.1")
 CLIENT_FILES = ("replay.sh", "schema.json")
 CHECKOUT = Path(__file__).resolve().parents[1]
+# A Gihon producer runs in a private copy of its inputs. The caller's checkout is private too.
+CHECKOUTS = (CHECKOUT, *map(Path, filter(None, [os.environ.get("TE_NATIVE_CHECKOUT")])))
 SWIFT_PROOFS = {f"bin/{name}" for name in ("LocalProof", "RemoteProof", "DeviceProof")}
 SWIFT_RUNTIME = re.compile(
     rb"(?:/usr/lib/swift/linux|/usr/lib/swift/usr/lib/swift/linux|/usr/share/swift/usr/lib/swift/linux"
     rb"|/opt/hostedtoolcache/swift-Ubuntu/[0-9]+\.[0-9]+(?:\.[0-9]+)?/x64/usr/lib/swift/linux)")
 
+
+def neutralize(data, build):
+    """Replace a build directory in an ELF file. Keep the length, so that no offset changes."""
+    local = os.fsencode(build)
+    if data.startswith(b"\x7fELF") and local in data:
+        return data.replace(local, b"$ORIGIN".ljust(len(local), b"/"))
+    return data
 
 
 def files(tree):
@@ -80,7 +88,7 @@ def inspect(tree, *local_paths, verified_library_sha256="", private_language=Non
             if name in SWIFT_PROOFS:
                 private_loader_paths[name] = tuple(
                     os.fsencode(path) for path in requirements["search_paths"] if SWIFT_RUNTIME.fullmatch(os.fsencode(path)))
-    scanner = Scanner(forbidden_prefixes=[Path(path).absolute() for path in (CHECKOUT, *local_paths)],
+    scanner = Scanner(forbidden_prefixes=[Path(path).absolute() for path in (*CHECKOUTS, *local_paths)],
                       verified_digests=verified, private_loader_paths=private_loader_paths)
     for path in sorted(tree.rglob("*")):
         name = path.relative_to(tree).as_posix()
@@ -297,18 +305,31 @@ def save(sdk, checks, output, languages):
     print(line, end="")
 
 
-def open_baseline(archive, destination):
-    """Verify ARCHIVE, extract it to the new DESTINATION and print the baseline directory."""
+def open_baseline(archive, destination, expected="", only=""):
+    """Verify ARCHIVE, extract it to the new DESTINATION and print the baseline directory.
+
+    EXPECTED is an independently trusted SHA-256. With it, ONLY can select one directory of the archive:
+    that digest covers all bytes, so the files are not compared with SHA256SUMS again.
+    """
+    if only and not expected:
+        raise SystemExit("Extracting a part of a baseline needs its trusted digest")
     if not archive.is_file() or not sidecar(archive).is_file():
         raise SystemExit(f"A baseline needs both {archive} and {sidecar(archive)}")
     fields = sidecar(archive).read_text().split()
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if fields != [digest, archive.name]:
-        raise SystemExit(f"Baseline checksum mismatch: {archive}")
-    destination.mkdir()
-    with tarfile.open(archive, "r:gz") as tar:
-        tar.extractall(destination, filter="data")
+        if fields != [digest, archive.name] or (expected and digest != expected):
+            raise SystemExit(f"Baseline checksum mismatch: {archive}")
+        destination.mkdir()
+        # Extract the bytes that were hashed, not a path that can change.
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r:gz") as tar:
+            def selected(member, path):
+                name = member.name
+                if only and name != f"{NAME}/baseline.json" and not f"{name}/".startswith(f"{NAME}/{only}/"):
+                    return None
+                return tarfile.data_filter(member, path)
+            tar.extractall(destination, filter=selected)
     tree = destination / NAME
     if not (tree / "baseline.json").is_file():
         raise SystemExit(
@@ -322,6 +343,10 @@ def open_baseline(archive, destination):
         raise SystemExit(f"Baseline clients need {info['host']}, not {host()}")
     if tuple(map(int, glibc().split("."))) < tuple(map(int, info["glibc"].split("."))):
         raise SystemExit(f"Baseline clients need glibc {info['glibc']} or newer, not {glibc()}")
+    if only:
+        if not (tree / only).is_dir():
+            raise SystemExit(f"{archive} does not contain {only}")
+        return tree
     if checksums(tree) != (tree / "SHA256SUMS").read_text():
         raise SystemExit(f"Baseline files do not match SHA256SUMS: {archive}")
     saved = sorted(path.name for path in (tree / "clients").iterdir())
@@ -457,6 +482,9 @@ def main():
     command = commands.add_parser("open", help="verify and extract ARCHIVE")
     command.add_argument("archive", type=Path)
     command.add_argument("destination", type=Path)
+    command.add_argument("--expected", default="", metavar="SHA256", help="independently trusted digest of ARCHIVE")
+    command.add_argument("--only", default="", metavar="DIRECTORY",
+                         help="with --expected: extract only this directory, for example sdk or clients/go")
     command = commands.add_parser("upgrade-policy", help="validate preserved release baseline identities")
     command.add_argument("sdk", type=Path)
     command.add_argument("output", type=Path)
@@ -485,7 +513,7 @@ def main():
     elif args.command == "export-sdk":
         export_sdk(args.archive, args.sdk.resolve(), args.destination, args.commit, args.baseline)
     else:
-        print(open_baseline(args.archive, args.destination))
+        print(open_baseline(args.archive, args.destination, args.expected, args.only))
 
 
 if __name__ == "__main__":

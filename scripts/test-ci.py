@@ -1,11 +1,15 @@
 """Check that CI skips work only for changes and results that justify it."""
 
+import json
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import ci
 import ci_evidence
+import ci_graph
 import products
 
 
@@ -37,7 +41,6 @@ class Routing(unittest.TestCase):
             ("src/graphics/mod.rs", {"source", "gpu", "wasm"}),
             ("src/observability/mod.rs", ci.CONTRACTS | ci.BROWSER_SCOPES | {"gpu", "source"}),
             ("scripts/sdk-runner-metrics.py", {"source", "clients"}),
-            ("scripts/sdk-pr-artifacts.py", {"source", "clients"}),
             ("scripts/release.py", {"release"}),
             ("scripts/local_release.py", {"release"}),
             ("scripts/local_handoff.py", {"release"}),
@@ -48,10 +51,11 @@ class Routing(unittest.TestCase):
             ("scripts/browser_gihon.py", {"release"}),
             ("scripts/browser_inputs.py", {"release"}),
             ("scripts/browser_stages.py", {"browser", "release"}),
-            ("scripts/gihon.py", {"release"}),
-            ("scripts/gihon_native_inputs.py", {"release"}),
-            ("scripts/gihon_packages.py", {"release"}),
-            ("scripts/local_native_gihon.py", {"release"}),
+            ("scripts/gihon.py", ci.ROUTINE),
+            ("scripts/gihon_native_inputs.py", {"clients", "release"}),
+            ("scripts/gihon_packages.py", {"clients", "release"}),
+            ("scripts/gihon_history.py", {"clients", "release"}),
+            ("scripts/release_checks.py", {"release"}),
             ("scripts/check-source-consumer.sh", {"source"}),
             ("scripts/package-source.sh", {"source"}),
             ("scripts/source_inventory.py", {"source"}),
@@ -74,6 +78,8 @@ class Routing(unittest.TestCase):
             ("crates/native/libghostty-vt-sys/native/inputs.rs", ci.ROUTINE),
             ("scripts/ci-vt.py", ci.ROUTINE),
             ("scripts/ci_evidence.py", ci.ROUTINE),
+            ("scripts/ci_graph.py", ci.ROUTINE),
+            (".github/actions/gihon/action.yml", ci.ROUTINE),
             ("scripts/products.py", ci.ROUTINE),
         ):
             with self.subTest(path=path):
@@ -83,31 +89,23 @@ class Routing(unittest.TestCase):
         self.assertEqual(ci.affected(["scripts/release.py", "crates/remote/src/lib.rs"]),
                          {"release", "source", "remote", "bindings", "host"})
 
-    def test_private_packaging_change_does_not_build_browser_products(self):
-        paths = ["scripts/gihon.py", "scripts/gihon_native_inputs.py", "scripts/gihon_packages.py",
-                 "scripts/local_native_gihon.py", "scripts/local-native.sh"]
+    def test_local_packaging_change_builds_nothing(self):
+        paths = ["scripts/browser_gihon.py", "scripts/local_release.py", "scripts/local-native.sh"]
         with patch.object(ci, "git", return_value=b"\0".join(path.encode() for path in paths) + b"\0"):
             checks, _ = ci.plan("pull_request", {"pull_request": {"base": {"sha": "base"}}}, "org/repo")
         self.assertEqual(checks, {"release"})
         self.assertEqual(ci.outdated(paths), {"release"})
 
-    def test_vt_sharing_counts_jobs_not_contract_groups(self):
-        self.assertEqual(ci.vt_mode(ci.CONTRACTS | {"source"}), "")
-        self.assertEqual(ci.vt_mode({"clients", "source"}), "")
-        self.assertEqual(ci.vt_mode({"gpu", "core"}), "share")
-        self.assertEqual(ci.vt_mode({"gpu", "clients"}), "share")
-        self.assertEqual(ci.vt_mode(ci.ROUTINE), "share")
-
-    def test_identical_merge_can_seed_vt_without_repeating_checks(self):
-        for path, expected in (("crates/native/libghostty-vt-sys/native/inputs.rs", {"seed-vt"}),
-                               ("scripts/ci-vt.py", {"seed-vt"}), ("src/lib.rs", {"seed-vt"}),
+    def test_identical_merge_can_renew_vt_without_repeating_checks(self):
+        for path, expected in (("crates/native/libghostty-vt-sys/native/inputs.rs", {"vt"}),
+                               ("scripts/ci-vt.py", {"vt"}), ("src/lib.rs", {"vt"}),
                                ("crates/wasm/package.json", set()), ("README.md", set())):
             with self.subTest(path=path):
                 self.assertEqual(self.merge(path, ci.REUSABLE), expected)
 
     def test_merge_repeats_checks_that_no_executed_pr_job_proves(self):
         for path, proven, expected in (("src/lib.rs", ci.REUSABLE - {"gpu"}, {"gpu"}),
-                                       ("src/lib.rs", ci.REUSABLE - {"source"}, {"source", "seed-vt"}),
+                                       ("src/lib.rs", ci.REUSABLE - {"source"}, {"source", "vt"}),
                                        ("crates/wasm/src/input.rs", ci.REUSABLE - {"wasm"}, {"wasm"}),
                                        ("crates/c/ffi.rs", set(), {"source", "clients"})):
             with self.subTest(path=path, proven=proven):
@@ -115,7 +113,7 @@ class Routing(unittest.TestCase):
 
     def merge(self, path, proven):
         with patch.object(ci, "verified_merge", return_value=(9, "topic", "url")), \
-                patch.object(ci, "reusable", return_value=dict.fromkeys(proven)), \
+                patch.object(ci, "merge_evidence", return_value=set(proven)), \
                 patch.object(ci, "git", side_effect=[b"tree base head", path.encode() + b"\0"]):
             return ci.plan("push", {"before": "base"}, "org/repo")[0]
 
@@ -129,16 +127,18 @@ class Routing(unittest.TestCase):
         self.assertEqual(checks, ci.ROUTINE)
 
     def test_manual_validation_never_consults_pr_results(self):
-        for payload, platforms in (({}, True), ({"inputs": {"mode": "full"}}, True),
-                                   ({"inputs": {"mode": "release"}}, True), ({"inputs": {"mode": "linux"}}, False)):
+        full = ci.ROUTINE | {"platforms"}
+        # A release builds and checks the browser archives instead of the browser checks.
+        for payload, expected in (({}, full), ({"inputs": {"mode": "full"}}, full), ({"inputs": {"mode": "linux"}}, ci.ROUTINE),
+                                  ({"inputs": {"mode": "release"}}, full - {"browser", "host", "wasm"})):
             with self.subTest(payload=payload), patch.object(ci, "api") as api:
                 checks, _ = ci.plan("workflow_dispatch", payload, "org/repo")
-                self.assertEqual(checks, ci.ROUTINE | ({"platforms"} if platforms else set()))
+                self.assertEqual(checks, expected)
                 api.assert_not_called()
 
     def test_privileged_modes_only_on_upstream_main(self):
         # The platform companion must never repeat a Linux x64 build.
-        for mode, expected in (("prebuild-vt", {"seed-vt"}), ("platform", {"platforms", "privacy", "release"}),
+        for mode, expected in (("prebuild-vt", {"vt"}), ("platform", {"platforms", "privacy", "release"}),
                                ("prebuild-browser", {"browser", "host", "wasm"})):
             for ref, fork in (("refs/heads/main", False), ("refs/heads/main", True), ("refs/heads/topic", False)):
                 event = {"inputs": {"mode": mode}, "ref": ref, "repository": {"fork": fork}}
@@ -252,59 +252,58 @@ def job(check, result, **options):
     return {products.CHECKS[check].job: (result, steps(**options))}
 
 
-class PriorResults(unittest.TestCase):
+class MergeEvidence(unittest.TestCase):
     TREE = {"src/lib.rs": ("100644", "1"), "crates/remote/src/lib.rs": ("100644", "1"),
             "crates/bindings/swift/Client.swift": ("100644", "1")}
     CHECKS = ci.CONTRACTS | {"source", "gpu", "clients"}
 
-    def reused(self, *runs, tree=TREE, checks=CHECKS, **options):
+    def reused(self, *runs, tree=TREE, checks=CHECKS):
         with patch.object(ci_evidence, "api", side_effect=GitHub(*runs)), \
                 patch.object(ci_evidence, "current_files", return_value=tree):
-            proven = ci.reusable(checks, REPO, 9, "topic", current_run=99, **options)
-            return {check: run.id for check, run in proven.items()}
+            return ci.merge_evidence(checks, REPO, 9, "topic")
 
     def test_failed_run_keeps_its_unaffected_successes(self):
         before = self.TREE | {"crates/bindings/swift/Client.swift": ("100644", "0")}
         failed = dict(tree=before, jobs=contracts("success") | job("gpu", "success")
                       | job("source", "success") | job("clients", "failure"))
-        self.assertEqual(self.reused(failed), dict.fromkeys(ci.CONTRACTS | {"gpu"}, 1))
+        self.assertEqual(self.reused(failed), ci.CONTRACTS | {"gpu"})
 
     def test_change_since_the_executed_merge_counts_across_skipping_runs(self):
         # Run 2 skipped the SDK job. Its tree equals the current one, but only run 1 tested clients.
         skipped = dict(tree=self.TREE, jobs=job("clients", "skipped") | job("gpu", "cancelled"))
         tested = dict(tree=self.TREE | {"crates/c/ffi.rs": ("100644", "0")},
                       jobs=job("clients", "success") | job("gpu", "success"))
-        self.assertEqual(self.reused(skipped, tested), {"gpu": 1})
+        self.assertEqual(self.reused(skipped, tested), {"gpu"})
 
     def test_only_the_executed_contract_groups_are_proven(self):
         self.assertEqual(self.reused(dict(tree=self.TREE, jobs=contracts("success", "bindings,remote"))),
-                         {"bindings": 1, "remote": 1})
+                         {"bindings", "remote"})
         unnamed = {products.CHECKS["core"].job:
                    ("success", [{"name": "Run the selected contracts", "conclusion": "success"}])}
-        self.assertEqual(self.reused(dict(tree=self.TREE, jobs=unnamed)), {})
+        self.assertEqual(self.reused(dict(tree=self.TREE, jobs=unnamed)), set())
 
     def test_browser_scopes_are_proven_separately(self):
         checks = {"browser", "wasm", "host"}
-        self.assertEqual(self.reused(dict(tree=self.TREE, jobs=scoped("success", "wasm")), checks=checks), {"wasm": 1})
+        self.assertEqual(self.reused(dict(tree=self.TREE, jobs=scoped("success", "wasm")), checks=checks), {"wasm"})
         changed = self.TREE | {"crates/wasm/host/src/lib.rs": ("100644", "0")}
         self.assertEqual(self.reused(dict(tree=changed, jobs=scoped("success", "host,wasm")), checks=checks),
-                         {"wasm": 1})
+                         {"wasm"})
 
     def test_newer_failure_on_equivalent_content_blocks_an_older_success(self):
         success = dict(tree=self.TREE, jobs=job("gpu", "success"))
         for result in ("failure", "timed_out", None):
             with self.subTest(result=result):
-                self.assertEqual(self.reused(dict(tree=self.TREE, jobs=job("gpu", result)), success), {})
+                self.assertEqual(self.reused(dict(tree=self.TREE, jobs=job("gpu", result)), success), set())
         # A failure on other content does not contradict the older result.
         other = dict(tree=self.TREE | {"src/lib.rs": ("100644", "0")}, jobs=job("gpu", "failure"))
-        self.assertEqual(self.reused(other, success), {"gpu": 1})
+        self.assertEqual(self.reused(other, success), {"gpu"})
 
     def test_changed_ci_rules_reuse_nothing(self):
         for path in ("scripts/ci.py", "scripts/products.py", ".github/workflows/ci.yml",
-                     ".github/actions/ghostty-vt/action.yml"):
+                     ".github/actions/gihon/action.yml"):
             with self.subTest(path=path):
                 run = dict(tree=self.TREE | {path: ("100644", "0")}, jobs=contracts("success") | job("gpu", "success"))
-                self.assertEqual(self.reused(run), {})
+                self.assertEqual(self.reused(run), set())
 
     def test_changed_compiled_inputs_outdate_results_that_selection_ignores(self):
         for path, kept in (("src/lib.rs", set()), ("src/graphics/mod.rs", set()), ("resources/ghostty/NOTICE.txt", set()),
@@ -322,74 +321,167 @@ class PriorResults(unittest.TestCase):
     def test_slow_lookup_costs_reuse_only(self):
         success = dict(tree=self.TREE, jobs=job("gpu", "success"))
         with patch.object(ci_evidence, "LOOKUP_SECONDS", -1):
-            self.assertEqual(self.reused(success), {})
+            self.assertEqual(self.reused(success), set())
 
     def test_unproven_provenance_is_not_evidence(self):
         success = dict(tree=self.TREE, jobs=job("gpu", "success"))
-        self.assertEqual(self.reused(success), {"gpu": 1})
+        self.assertEqual(self.reused(success), {"gpu"})
         commit = f"{1:040}"
         for change in (dict(run=dict(head_repository={"full_name": "fork/repo"})), dict(run=dict(head_repository=None)),
                        dict(run=dict(event="push")), dict(run=dict(path="other.yml")),
-                       dict(run=dict(head_branch="other")), dict(run=dict(id=99)),
+                       dict(run=dict(head_branch="other")),
                        dict(run=dict(display_title=f"PR #8 / {commit}")),
                        dict(run=dict(referenced_workflows=[])),
                        dict(run=dict(referenced_workflows=[{"sha": "f" * 40, "ref": "refs/pull/9/merge"}])),
                        dict(run=dict(referenced_workflows=[{"sha": commit, "ref": "refs/pull/8/merge"}])),
                        dict(merged="other head"), dict(truncated=True), dict(missing_jobs=1)):
             with self.subTest(change=change):
-                self.assertEqual(self.reused(success | change), {})
+                self.assertEqual(self.reused(success | change), set())
 
     def test_clients_need_the_baseline_of_their_run(self):
         success = dict(tree=self.TREE, jobs=job("clients", "success"))
-        self.assertEqual(self.reused(success), {"clients": 1})
+        self.assertEqual(self.reused(success), {"clients"})
         for change in (dict(artifacts=[]), dict(artifact={"expired": True})):
             with self.subTest(change=change):
-                self.assertEqual(self.reused(success | change), {})
+                self.assertEqual(self.reused(success | change), set())
 
-    def test_merge_refuses_results_that_used_pr_only_caches(self):
-        def run(vt=(), jobs=None, **options):
-            producer = {ci.VT_JOB: ("success", steps(pr_only=vt))}
-            return dict(tree=self.TREE, jobs=producer | (jobs or contracts("success", **options)
-                        | job("clients", "success", **options) | job("source", "success", **options)))
+    def test_results_that_used_pr_only_products_prove_nothing(self):
+        def run(jobs=None, **options):
+            return dict(tree=self.TREE, jobs=jobs or contracts("success", **options)
+                        | job("clients", "success", **options) | job("source", "success", **options))
 
         everything = ci.CONTRACTS | {"clients", "source"}
         unmarked = {name: (result, []) for name, (result, _) in job("clients", "success").items()}
-        for case, expected in ((run(), everything), (run(vt=[products.PR_VT_STEP]), {"source"}),
-                               (run(pr_only=[products.PR_VT_STEP]), {"source"}),
+        for case, expected in ((run(), everything), (run(pr_only=[products.PR_VT_STEP]), {"source"}),
                                (run(pr_only=[products.PR_SDK_STEP]), everything - {"clients"}),
                                (run(jobs=unmarked), set())):
             with self.subTest(expected=expected):
-                self.assertEqual(self.reused(case, merged=True).keys(), expected)
-                self.assertEqual(self.reused(case).keys(), everything if len(case["jobs"]) > 2 else {"clients"})
+                self.assertEqual(self.reused(case), expected)
 
 
-class SDKArtifact(unittest.TestCase):
-    TREE = {"src/lib.rs": ("100644", "1")}
-    SDK_JOB = products.CHECKS["clients"].job
-    UPLOADED = {SDK_JOB: ("failure", [{"name": ci_evidence.SDK_UPLOAD_STEP, "conclusion": "success"}])}
-    NOT_UPLOADED = {SDK_JOB: ("failure", [{"name": ci_evidence.SDK_UPLOAD_STEP, "conclusion": "skipped"}])}
+class FakeGihon:
+    """Hold named artifacts by pin. Report the products whose artifact equals the current one as reusable."""
 
-    def found(self, *runs, run_id=99, attempt=1):
-        with patch.object(ci_evidence, "api", side_effect=GitHub(*runs)), \
-                patch.object(ci_evidence, "current_files", return_value=self.TREE):
-            return ci_evidence.sdk_artifact(REPO, 9, "topic", run_id, attempt).get("artifact_id")
+    def __init__(self, work, current, stores):
+        self.work, self.current, self.stores = work, current, stores
 
-    def test_failed_gate_supplies_only_its_successful_upload(self):
-        run = dict(tree=self.TREE, jobs=self.UPLOADED, artifacts=["sdk-pr-resume-1-1"])
-        self.assertEqual(self.found(run), 71)
-        for change in (dict(jobs=self.NOT_UPLOADED), dict(artifacts=[]), dict(artifact={"expired": True}),
-                       dict(artifact={"digest": None}),
-                       dict(artifact={"workflow_run": {"id": 5, "head_sha": "head1"}}),
-                       dict(tree=self.TREE | {".github/workflows/native-sdk.yml": ("100644", "0")}),
-                       dict(tree=self.TREE | {"scripts/check-native-sdks.sh": ("100644", "0")})):
-            with self.subTest(change=change):
-                self.assertIsNone(self.found(run | change))
+    def declare(self, products):
+        self.products = products
 
-    def test_rerun_resumes_from_its_own_earlier_attempt(self):
-        run = dict(tree=self.TREE, attempt=2, jobs=self.NOT_UPLOADED, earlier=self.UPLOADED,
-                   artifacts=["sdk-pr-resume-1-1"])
-        self.assertEqual(self.found(run, run_id=1, attempt=2), 71)
-        self.assertIsNone(self.found(run, run_id=1, attempt=1))
+    def schedule(self, output, products=(), base=()):
+        reusable = [name for pin in base for name, key in self.stores[pin].items() if key.split()[0] == self.current]
+        return {"digest": "plan", "reusable": reusable}
+
+    def receive(self, pin, products, _bundle):
+        if pin not in self.stores or set(products) != self.stores[pin].keys():
+            raise ValueError("wrong bundle")
+        return {"digest": pin, "manifest": {"artifacts": {name: {"id": key} for name, key in self.stores[pin].items()}}}
+
+    def export(self, pin, products, _output):
+        self.exported = pin, list(products)
+        return {"digest": "subset"}
+
+
+class Reuse(unittest.TestCase):
+    """The hosted plan decides from receipts, never from job names or logs."""
+
+    def request(self, records, wanted=("core", "gpu"), scope="pr", fresh=False, rebuild=()):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            program = work / "program"
+            program.touch()
+            stores = {}
+            for name, artifacts in records.items():
+                stores[f"pin{name}"] = artifacts
+                (work / name).mkdir()
+                (work / name / "products.json").write_text(json.dumps(sorted(artifacts)))
+            gihon = FakeGihon(work, "now", stores)
+            selection = {"wanted": list(wanted), "fresh": fresh, "scope": scope, "rebuild": list(rebuild),
+                         "clients": ci_graph.ROUTINE_CLIENTS, "image": "image"}
+            with patch.multiple(ci_graph, PLAN=work / "plan", RECORDS=work, declarations=lambda *_: {},
+                                tracked_files=lambda: [], trusted_program=lambda: (program, "digest")), \
+                    patch.object(ci_graph, "session") as session:
+                session.return_value.__enter__.return_value = gihon
+                return ci_graph.schedule(selection, {name: f"gihon-ci-{name}-pin{name}" for name in records})
+
+    def test_receipts_for_unchanged_inputs_replace_their_checks(self):
+        request = self.request({"main": {"vt": "now", "core": "now", "gpu": "old"}})
+        self.assertEqual((request["run"], request["base"]["products"]), (["gpu"], ["core", "vt"]))
+        self.assertFalse(request["vt_pr_only"])
+
+    def test_missing_vt_is_built_only_for_a_check_that_uses_it(self):
+        self.assertEqual(self.request({})["run"], ["core", "gpu", "vt"])
+        self.assertEqual(self.request({}, wanted=["source"])["run"], ["source"])
+        self.assertIsNone(self.request({})["base"])
+
+    def test_explicit_fresh_run_repeats_checks_with_the_vt_of_main_only(self):
+        proven = {"vt": "now", "core": "now", "gpu": "now"}
+        request = self.request({"main": proven}, fresh=True)
+        self.assertEqual((request["run"], request["base"]["products"]), (["core", "gpu"], ["vt"]))
+        self.assertEqual(self.request({"pr": proven}, fresh=True)["run"], ["core", "gpu", "vt"])
+        self.assertEqual(self.request({"main": proven}, wanted=["vt"], fresh=True, rebuild=["vt"])["run"], ["vt"])
+
+    def test_vt_that_only_the_pr_built_is_marked_for_the_merge(self):
+        main, own = {"vt": "now main"}, {"vt": "now own", "core": "now"}
+        self.assertTrue(self.request({"main": {"vt": "old"}, "pr": own})["vt_pr_only"])
+        self.assertTrue(self.request({"main": main, "pr": own})["vt_pr_only"])
+        self.assertFalse(self.request({"main": main, "pr": {"vt": "now main", "core": "now"}})["vt_pr_only"])
+
+    def test_damaged_record_costs_only_reuse(self):
+        with patch.object(FakeGihon, "receive", side_effect=ValueError("damaged")):
+            self.assertEqual(self.request({"main": {"core": "now"}})["run"], ["core", "gpu", "vt"])
+
+
+    def test_record_keeps_only_receipts_with_tools_that_a_plan_job_knows(self):
+        def kept(**images):
+            results = [{"products": [name], "image": image} for name, image in images.items()]
+            return ci_graph.recordable({"image": "now"}, results, ["clients", "core", "source", "vt", "wasm"])
+        self.assertEqual(kept(core="now", source="now", vt="now", clients="now", wasm="now"), ["core", "source", "vt"])
+        self.assertEqual(kept(core="other"), ["source", "vt"])
+        # A receipt depends on its exact VT build, so it cannot stay without it.
+        self.assertEqual(kept(vt="other"), ["source"])
+
+
+class Declarations(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.files = ci_graph.tracked_files()
+        cls.products = ci_graph.declarations(ci_graph.ROUTINE_CLIENTS, cls.files)
+
+    def test_every_check_depends_on_its_script_and_the_ci_definition(self):
+        for name in ci.REUSABLE:
+            inputs = self.products[name]["generated"]
+            script = next(word for word in self.products[name]["command"][2:] if word.endswith(".sh"))
+            with self.subTest(name=name):
+                self.assertLessEqual({script, "scripts/ci-check.sh", "scripts/products.py", ".github/workflows/ci.yml",
+                                      "Cargo.lock"}, set(inputs))
+
+    def test_inputs_separate_the_contract_groups_and_the_vt_build(self):
+        def inputs(name):
+            return set(self.products[name]["generated"])
+        self.assertIn("crates/remote/src/lib.rs", inputs("remote") - inputs("core") - inputs("gpu"))
+        self.assertIn("src/lib.rs", inputs("core") & inputs("gpu") & inputs("clients"))
+        # The VT key leaves out the crate version, so its manifest must not be a file input.
+        self.assertNotIn("crates/native/libghostty-vt-sys/Cargo.toml", inputs("vt"))
+
+    def test_release_baselines_change_the_sdk_receipt(self):
+        def verification(mode, **inputs):
+            return ci.client_verification("workflow_dispatch", {"inputs": {"mode": mode, **inputs}})
+        records = [verification("linux"), verification("full"), verification("release", native_baseline_first_sha256="a"),
+                   verification("release", native_baseline_first_sha256="b"), verification("release", native_bootstrap=True)]
+        self.assertEqual(len({json.dumps(record) for record in records}), len(records))
+
+
+class Scope(unittest.TestCase):
+    def test_only_the_own_branch_or_pr_can_write_a_record(self):
+        def scope(event="push", ref="refs/heads/main", head="org/repo", fork=False):
+            return ci.record_scope(event, {"repository": {"fork": fork}, "pull_request": {
+                "head": {"repo": head and {"full_name": head}}}}, "org/repo", ref)
+        self.assertEqual((scope(), scope(event="workflow_dispatch")), ("main", "main"))
+        self.assertEqual((scope(ref="refs/heads/topic"), scope(fork=True)), ("", ""))
+        merge = "refs/pull/9/merge"
+        self.assertEqual(scope("pull_request", merge), "pr")
+        self.assertEqual((scope("pull_request", merge, "fork/repo"), scope("pull_request", merge, None)), ("", ""))
 
 
 if __name__ == "__main__":

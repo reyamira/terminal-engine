@@ -4,9 +4,10 @@ here=$(cd -P "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 usage() {
     cat <<'HELP'
-Usage: bash crates/c/package.sh [--remote|--device|--directory] [--prefix SDK] [--out-dir DIRECTORY]
-Build a Linux x86-64 SDK, or package an existing prefix without rebuilding Rust.
-An existing prefix selects its own features unless an explicit option is given.
+Usage: bash crates/c/package.sh [--remote|--device|--directory] [--out-dir DIRECTORY]
+       bash crates/c/package.sh --compiled DIRECTORY --commit ID --dirty true|false [--out-dir DIRECTORY]
+Build a Linux x86-64 SDK, or package the compiled output of the native SDK graph without Rust.
+DIRECTORY holds the library, its schema.json and the record.tar of scripts/native_stages.py.
 Print the archive path. --out-dir selects its directory.
 The default SDK contains local sessions. --remote adds direct remote clients.
 --device adds approved application clients. --directory adds directory lookup.
@@ -20,42 +21,37 @@ Cargo never uses the network. Offline builds also need the pinned native inputs
 in target/sources, or GHOSTTY_SOURCE_ARCHIVE and GHOSTTY_ZIG_SYSTEM_DIR.
 HELP
 }
-feature='' prefix='' out_dir='' feature_given=false
+feature='' compiled='' commit='' dirty='' out_dir=''
 while (( $# )); do
     case $1 in
-        --remote|--device|--directory) feature=${1#--}; feature_given=true; shift ;;
-        --prefix|--out-dir)
+        --remote|--device|--directory) feature=${1#--}; shift ;;
+        --compiled|--commit|--dirty|--out-dir)
             (( $# >= 2 )) || { usage >&2; exit 2; }
-            if [[ $1 == --prefix ]]; then prefix=$2; else out_dir=$2; fi
+            case $1 in
+                --compiled) compiled=$2 ;;
+                --commit) commit=$2 ;;
+                --dirty) dirty=$2 ;;
+                --out-dir) out_dir=$2 ;;
+            esac
             shift 2 ;;
         --help|-h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
+if [[ -n $compiled ]]; then
+    [[ -z $feature && -n $commit && -n $dirty ]] || { usage >&2; exit 2; }
+else
+    [[ -z $commit$dirty ]] || { usage >&2; exit 2; }
+fi
 export LC_ALL=C
 umask 022
 python=${PYTHON:-python3}
-if [[ -n $prefix ]]; then
-    prefix=$(cd "$prefix" && pwd)
-    installed_feature=$("$python" -I "$here/schema.py" check "$prefix/lib/libterminal_engine_interop.so.1" "$prefix/schema.json")
-    if [[ $feature_given == true && ${installed_feature#--} != "$feature" ]]; then
-        echo 'The prebuilt SDK does not match the requested features.' >&2; exit 2
-    fi
-    feature=${installed_feature#--}
-    version=$("$python" -B -c '
-import json, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from native_package import cross_target, sdk_record
-prefix = Path(sys.argv[2])
-record = sdk_record(prefix)
-target = cross_target(prefix / "lib/libterminal_engine_interop.so.1", "x86_64-unknown-linux-gnu")
-if any(record["target"].get(key) != target[key] for key in ("os", "architecture", "library_sha256", "minimum_glibc")):
-    raise ValueError("The prebuilt SDK target does not match its library")
-if record["features"] != json.loads((prefix / "schema.json").read_text())["features"]:
-    raise ValueError("The prebuilt SDK features do not match its schema")
-print(record["version"])
-' "$root/scripts" "$prefix")
+version=$("$python" -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$here/Cargo.toml")
+if [[ -n $compiled ]]; then
+    compiled=$(cd "$compiled" && pwd)
+    # The schema check prints the option for the highest enabled feature, if any.
+    feature=$("$python" -I "$here/schema.py" check "$compiled/libterminal_engine_interop.so.1" "$compiled/schema.json")
+    feature=${feature#--}
 else
     host=$(rustc -vV | sed -n 's/^host: //p')
     [[ $host == x86_64-unknown-linux-gnu ]] || { echo 'Requires x86_64 Linux with glibc.' >&2; exit 2; }
@@ -63,7 +59,6 @@ else
     [[ ${TE_BUILD_TARGET:-$host} == "$host" && ${CARGO_BUILD_TARGET:-$host} == "$host" ]] || {
         echo 'Build the stable C SDK without a foreign build target.' >&2; exit 2;
     }
-    version=$("$python" -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$here/Cargo.toml")
 fi
 out_dir=${out_dir:-${CARGO_TARGET_DIR:-$root/target/graphics}/packages}
 mkdir -p "$out_dir"
@@ -76,16 +71,11 @@ sdk=$stage/$name
 mkdir -p "$sdk"/{include,lib/pkgconfig,examples,bin}
 
 lib=libterminal_engine_interop.so
-if [[ -n $prefix ]]; then
-    cp "$prefix/lib/$lib.1" "$sdk/lib/$lib.1"
-    cp "$prefix/schema.json" "$sdk/schema.json"
-    "$python" "$root/scripts/native_package.py" prepare "$sdk/lib/$lib.1" "$sdk" --from "$prefix/lib/$lib.1" >&2
-    "$python" -B -c '
-import sys
-from pathlib import Path
-if Path(sys.argv[1]).read_bytes() != Path(sys.argv[2]).read_bytes():
-    raise ValueError("The prebuilt SDK header differs from this checkout")
-' "$prefix/include/terminal-engine-interop.h" "$here/terminal-engine-interop.h"
+if [[ -n $compiled ]]; then
+    install -m755 "$compiled/$lib.1" "$sdk/lib/$lib.1"
+    install -m644 "$compiled/schema.json" "$sdk/schema.json"
+    tar -xf "$compiled/record.tar" -C "$sdk"
+    "$python" "$root/scripts/native_package.py" stamp "$sdk" "$commit" "$dirty"
 else
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/graphics}"
     [[ $CARGO_TARGET_DIR == /* ]] || export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"

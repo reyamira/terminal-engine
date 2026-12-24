@@ -13,6 +13,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 import ci
+from gihon import PREPARED, trusted_program
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -48,6 +49,9 @@ def act_plan(base, image, cache):
     docker_host = os.environ.get("DOCKER_HOST", "")
     if docker_host and not docker_host.startswith("unix://"):
         raise ValueError("--act-plan permits only a local Unix Docker socket.")
+    if not (PREPARED / "trust.json").is_file():
+        raise ValueError("Prepare Gihon with scripts/gihon.py --prepare-source PATH before using --act-plan.")
+    record = json.loads((PREPARED / "trust.json").read_text())
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="terminal-engine-ci-") as temporary:
         temporary = Path(temporary)
@@ -94,6 +98,11 @@ def act_plan(base, image, cache):
         run("git", "symbolic-ref", "HEAD", "refs/heads/local-ci", cwd=workspace, env=env)
         run("git", "remote", "add", "origin", "https://github.com/local/terminal-engine.git",
             cwd=workspace, env=env)
+        # Give the plan job the program that this checkout prepared. The job never builds or downloads one here.
+        prepared = workspace / PREPARED.relative_to(ROOT)
+        prepared.mkdir(parents=True)
+        shutil.copy2(trusted_program(PREPARED / "gihon", record["sha256"])[0], prepared / "gihon")
+        shutil.copy2(PREPARED / "trust.json", prepared / "trust.json")
         repository = {"full_name": "local/terminal-engine", "name": "terminal-engine",
                       "owner": {"login": "local"}, "fork": True, "default_branch": "main"}
         event = temporary / "pull-request.json"
@@ -112,6 +121,8 @@ def act_plan(base, image, cache):
             "--network", "bridge", "--action-offline-mode", "--pull=false", "--rm",
             "--action-cache-path", str(cache / "actions"),
             "--no-cache-server",
+            # The snapshot has no other ignored file than the prepared program.
+            "--use-gitignore=false",
             "--secret-file", os.devnull, "--var-file", os.devnull,
             "--env-file", os.devnull, "--input-file", os.devnull,
             "--secret", "GITHUB_TOKEN=", "--env", "GH_TOKEN=",

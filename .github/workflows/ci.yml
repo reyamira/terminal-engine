@@ -45,8 +45,6 @@ on:
 
 permissions:
   contents: read
-  packages: read
-  attestations: read
   actions: read
 
 # Only superseded PR checks are disposable. An unrelated push must not cancel a release.
@@ -58,72 +56,89 @@ jobs:
   plan:
     name: Select checks and validate inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 6
     permissions:
       contents: read
       actions: read
     outputs:
-      groups: ${{ steps.plan.outputs.groups }}
-      clients: ${{ steps.plan.outputs.clients }}
-      source: ${{ steps.plan.outputs.source }}
-      browser_scope: ${{ steps.plan.outputs.browser_scope }}
-      gpu: ${{ steps.plan.outputs.gpu }}
-      platforms: ${{ steps.plan.outputs.platforms }}
-      vt: ${{ steps.plan.outputs.vt }}
-      vt_hit: ${{ steps.vt.outputs.cache-hit }}
+      request: ${{ steps.graph.outputs.request }}
+      any: ${{ steps.graph.outputs.any }}
+      vt: ${{ steps.graph.outputs.vt }}
+      groups: ${{ steps.graph.outputs.groups }}
+      clients: ${{ steps.graph.outputs.clients }}
+      source: ${{ steps.graph.outputs.source }}
+      gpu: ${{ steps.graph.outputs.gpu }}
+      browser_scope: ${{ steps.graph.outputs.browser_scope }}
+      platforms: ${{ steps.select.outputs.platforms }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Resolve changes and reuse earlier validation of the same content
-        id: plan
+      - name: Select the checks that this event requires
+        id: select
         env:
-          # Forks get no token here, so they always run every selected check.
-          GH_TOKEN: >-
-            ${{ (github.event_name == 'push' ||
-                 github.event_name == 'pull_request' &&
-                 github.event.pull_request.head.repo.full_name == github.repository) && github.token || '' }}
-        run: python3 -B scripts/ci.py
+          # Only a merge reads earlier job results. PRs and forks get no token here.
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: python3 -B scripts/ci.py select
       - name: Check planning rules
         run: python3 -B scripts/test-ci.py
       - name: Check release tooling behavior
-        if: steps.plan.outputs.release == 'true'
+        if: steps.select.outputs.release == 'true'
         run: python3 -B scripts/test-release-tools.py
       - name: Check artifact privacy policy
-        if: steps.plan.outputs.privacy == 'true'
+        if: steps.select.outputs.privacy == 'true'
         run: |
           python3 -B scripts/test-artifact-sensitive.py
           python3 -B scripts/test-artifact-privacy.py
       - name: Check C ABI declarations before installing SDKs
-        if: steps.plan.outputs.clients == 'true'
+        if: steps.select.outputs.clients == 'true'
         run: cc -std=c11 -Icrates/c -fsyntax-only crates/c/abi-contract.c
       - name: Check browser package metadata
-        if: steps.plan.outputs.browser == 'true' && inputs.mode != 'release'
+        if: steps.select.outputs.browser == 'true'
         run: python3 -B scripts/package-browser.py check
-      - name: Identify the shared Linux VT build
-        if: steps.plan.outputs.vt != ''
-        id: identity
-        run: |
-          key=$(python3 -B scripts/ci-vt.py key)
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-      - name: Check for a trusted VT installation without downloading it
-        if: steps.plan.outputs.vt != '' && inputs.mode != 'prebuild-vt' && !env.ACT
-        id: vt
-        uses: actions/cache/restore@v4
+      # This job prepares the program once. The other jobs of this run get it with the plan.
+      - uses: ./.github/actions/gihon
+        if: steps.select.outputs.graph == 'true'
+      # A record key holds the runner image and the pin. GitHub limits a record to the branch or PR that wrote it.
+      - uses: actions/cache/restore@v4
+        id: main-record
+        if: steps.select.outputs.graph == 'true' && steps.select.outputs.image != '' && !env.ACT
         with:
-          key: ${{ steps.identity.outputs.key }}
-          path: target/ci-vt
-          lookup-only: true
+          key: gihon-ci-main-${{ steps.select.outputs.image }}-
+          restore-keys: gihon-ci-main-${{ steps.select.outputs.image }}-
+          path: target/gihon-ci/records/main
+      - uses: actions/cache/restore@v4
+        id: pr-record
+        if: steps.select.outputs.graph == 'true' && steps.select.outputs.image != '' && github.event_name == 'pull_request' && !env.ACT
+        with:
+          key: gihon-ci-pr-${{ steps.select.outputs.image }}-
+          restore-keys: gihon-ci-pr-${{ steps.select.outputs.image }}-
+          path: target/gihon-ci/records/pr
+      - name: Pin the graph and reuse receipts for unchanged inputs
+        id: graph
+        if: steps.select.outputs.graph == 'true'
+        env:
+          RECORD_MAIN: ${{ steps.main-record.outputs.cache-matched-key }}
+          RECORD_PR: ${{ steps.pr-record.outputs.cache-matched-key }}
+        run: python3 -B scripts/ci.py schedule
+      - uses: actions/upload-artifact@v4
+        if: steps.graph.outputs.any == 'true' && !env.ACT
+        with:
+          name: ci-plan-${{ github.run_attempt }}
+          path: target/gihon-ci/plan/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
 
   vt:
     name: Build shared Linux Ghostty VT
     needs: plan
-    if: needs.plan.outputs.vt != '' && needs.plan.outputs.vt_hit != 'true'
+    if: needs.plan.outputs.vt == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
-      artifact: ${{ steps.share.outputs.artifact-id && format('ghostty-vt-{0}', github.run_attempt) || '' }}
+      result: ${{ steps.check.outputs.result }}
       package: ${{ steps.package.outputs.key }}
       package_id: ${{ steps.bundle.outputs.artifact-id }}
     steps:
@@ -131,32 +146,37 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: ./.github/actions/ghostty-vt
-        id: setup
-      # scripts/ci.py repeats the VT consumers on main unless this step was skipped.
-      - name: Note a VT build cached only by this PR
-        if: steps.setup.outputs.pr_cached == 'true'
-        run: echo 'This run used a VT build that only this PR wrote. A merge repeats its consumers on main.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Share VT with this run only
-        if: needs.plan.outputs.vt == 'share'
-        id: share
-        uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/gihon
         with:
-          name: ghostty-vt-${{ github.run_attempt }}
-          path: target/ci-vt
+          request: ${{ needs.plan.outputs.request }}
+          zig: 'true'
+      - name: Build VT once from pinned sources
+        id: check
+        env:
+          CI_REQUEST: ${{ needs.plan.outputs.request }}
+        run: python3 -B scripts/ci.py run vt vt
+      - name: Link and run the independent VT example with the exact archive
+        env:
+          CARGO_TARGET_DIR: target/ci-vt-build
+          CI_RESULT: ${{ steps.check.outputs.result }}
+        run: |
+          python3 -B scripts/ci.py vt-archive target/vt-archive
+          GIHON_DEP_vt=$PWD/target/vt-archive/vt bash scripts/ci-check.sh \
+            cargo run --locked -p terminal-engine-vt --features osc-context --example vt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.check.outputs.artifact }}
+          path: target/gihon-ci/result/
           if-no-files-found: error
-          retention-days: 1
-      - name: Package a new main build or explicitly seed the registry
+          compression-level: 0
+          retention-days: 3
+      - name: Package a new main build for the public registry
         id: package
         if: >-
           github.ref == 'refs/heads/main' && !github.event.repository.fork &&
-          ((github.event_name == 'push' && steps.setup.outputs.built == 'true') ||
-           (github.event_name == 'workflow_dispatch' && inputs.mode == 'prebuild-vt'))
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.mode == 'prebuild-vt')
         run: |
-          python3 -B scripts/ci-vt.py verify
-          tar -czf ghostty-vt.tar.gz LICENSE-APACHE LICENSE-MIT \
-            crates/native/libghostty-vt-sys/{LICENSE,LICENSE-APACHE,UPSTREAM,licenses} crates/bindings/licenses \
-            -C target ci-vt
+          mv target/vt-archive/vt ghostty-vt.tar.gz
           key=$(python3 -B scripts/ci-vt.py key)
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
@@ -206,13 +226,14 @@ jobs:
             "ghcr.io/${GITHUB_REPOSITORY,,}-ci-vt:$KEY" ghostty-vt.tar.gz:application/gzip <<< "$GH_TOKEN"
 
   contracts:
-    # A cache hit skips the producer. A failed producer must still stop its consumers.
+    # A reused VT build skips its producer. A failed producer must still stop its consumers.
     needs: [plan, vt]
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.groups != '' }}
     uses: ./.github/workflows/behavior.yml
     with:
       groups: ${{ needs.plan.outputs.groups }}
-      vt_artifact: ${{ needs.vt.outputs.artifact }}
+      request: ${{ needs.plan.outputs.request }}
+      vt: ${{ needs.vt.outputs.result }}
 
   native:
     needs: [plan, vt]
@@ -223,7 +244,8 @@ jobs:
       # The platforms job runs the native hosts of a full validation without waiting for VT.
       scope: ${{ needs.plan.outputs.platforms == 'true' && 'full-clients' || 'clients' }}
       apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
-      vt_artifact: ${{ needs.vt.outputs.artifact }}
+      request: ${{ needs.plan.outputs.request }}
+      vt: ${{ needs.vt.outputs.result }}
       baseline_first_id: ${{ inputs.native_baseline_first_id || '' }}
       baseline_first_sha256: ${{ inputs.native_baseline_first_sha256 || '' }}
       baseline_latest_id: ${{ inputs.native_baseline_latest_id || '' }}
@@ -243,12 +265,43 @@ jobs:
       apple_runner: ${{ inputs.apple_runner }}
       intel_macos: ${{ inputs.intel_macos || false }}
 
+  # Successful receipts help later runs even if another check failed. Only main writes the record of main.
+  evidence:
+    name: Combine the check receipts
+    needs: [plan, vt, contracts, native, gpu, portable, browser]
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gihon
+        with:
+          request: ${{ needs.plan.outputs.request }}
+      # A partial rerun keeps results of earlier attempts, so the names can differ in their attempt.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gihon-${{ github.run_id }}-*
+          path: target/gihon-ci/results
+      - name: Require a receipt for every selected check
+        id: fan-in
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: python3 -B scripts/ci.py fan-in
+      - name: Save the record for later runs of this branch or PR
+        if: always() && steps.fan-in.outputs.record != ''
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.fan-in.outputs.record }}
+          path: target/gihon-ci/records/${{ fromJSON(needs.plan.outputs.request).scope }}
+
   # A partial rerun keeps successful jobs from earlier attempts. Read the results that GitHub recorded for
   # every required job, and select the package by the ID that its successful execution uploaded.
   release-evidence:
     name: Require every release check and select the tested package
-    needs: [contracts, native, platforms, gpu, portable]
-    # A cached VT producer is skipped. Do not inherit its implicit success() gate.
+    needs: [contracts, native, platforms, gpu, portable, evidence]
+    # A reused VT build skips its producer. Do not inherit its implicit success() gate.
     if: &release-dispatch >-
       !cancelled() && github.event_name == 'workflow_dispatch' && inputs.mode == 'release' &&
       github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main' &&
@@ -269,6 +322,7 @@ jobs:
             platforms=${{ needs.platforms.result }}
             gpu=${{ needs.gpu.result }}
             portable=${{ needs.portable.result }}
+            evidence=${{ needs.evidence.result }}
         run: |
           status=0
           for check in $CHECKS; do
@@ -330,22 +384,29 @@ jobs:
           subject-path: native-release/*
           create-storage-record: false
       - name: Preserve the offline attestation bundle
+        id: upload
         uses: actions/upload-artifact@v4
         with:
           name: native-sdk-attestations-linux-x86_64-glibc-${{ github.run_attempt }}
           path: ${{ steps.attest-native.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30
+      # Recovery reads the immutable ID from this step name. See scripts/hosted_release.py.
+      - name: gihon-id-${{ steps.upload.outputs.artifact-id }}-ok
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
 
   browser:
     name: Selected WASM and browser host checks
     needs: plan
-    # A release dispatch builds and checks the browser archives instead.
-    if: needs.plan.outputs.browser_scope != '' && inputs.mode != 'release'
+    if: needs.plan.outputs.browser_scope != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      result: ${{ steps.check.outputs.result }}
     env:
       BROWSER_SCOPE: ${{ needs.plan.outputs.browser_scope }}
       BROWSER_CACHE_SCOPE: ${{ contains(needs.plan.outputs.browser_scope, 'host') && contains(needs.plan.outputs.browser_scope, 'wasm') && 'host-wasm' || needs.plan.outputs.browser_scope }}
@@ -429,8 +490,22 @@ jobs:
         run: |
           [[ -x target/wasm-bindgen-0.2.130/bin/wasm-bindgen ]] ||
             cargo install wasm-bindgen-cli --bin wasm-bindgen --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
+      - uses: ./.github/actions/gihon
+        with:
+          request: ${{ needs.plan.outputs.request }}
+      # scripts/ci.py reads the executed scopes from this name after a merge.
       - name: 'Run the selected browser checks: ${{ needs.plan.outputs.browser_scope }}'
-        run: bash scripts/check-browser.sh "$BROWSER_SCOPE"
+        id: check
+        env:
+          CI_REQUEST: ${{ needs.plan.outputs.request }}
+        run: python3 -B scripts/ci.py run browser "$BROWSER_SCOPE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.check.outputs.artifact }}
+          path: target/gihon-ci/result/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
       # Partial main runs can warm their own scope; a manual browser run warms both.
       - name: Save verified browser dependencies
         if: >-
@@ -448,7 +523,8 @@ jobs:
     with:
       source: false
       backends: '["vulkan"]'
-      vt_artifact: ${{ needs.vt.outputs.artifact }}
+      request: ${{ needs.plan.outputs.request }}
+      vt: ${{ needs.vt.outputs.result }}
 
   # Neither the source consumer nor Metal uses the Linux VT build.
   portable:
@@ -458,6 +534,7 @@ jobs:
     with:
       source: ${{ needs.plan.outputs.source == 'true' }}
       backends: ${{ needs.plan.outputs.platforms == 'true' && '["metal"]' || '[]' }}
+      request: ${{ needs.plan.outputs.request }}
       apple_runner: ${{ inputs.apple_runner || 'blacksmith' }}
 
   archives:
@@ -466,3 +543,4 @@ jobs:
     uses: ./.github/workflows/browser-artifacts.yml
     with:
       release: true
+      request: ${{ needs.plan.outputs.request }}

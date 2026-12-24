@@ -14,7 +14,7 @@ python3 -B scripts/ci-local.py
 ```
 
 This runs `actionlint` and the planner tests without network access or credentials.
-Install `actionlint` and Python 3.9 or newer first.
+Install `actionlint` and Python 3.11 or newer first.
 The command then previews the tracked worktree diff with the shared CI planner.
 It includes staged edits, unstaged edits, deletions, and both sides of renames.
 It excludes untracked files.
@@ -71,6 +71,8 @@ Without `--browser`, the local command does not start these builds.
 
 Install [nektos/act](https://nektosact.com/installation/index.html) on `PATH` or in `target/ci-tools/bin/`.
 Use a local Docker engine.
+Prepare the pinned Gihon program first with `python3 scripts/gihon.py --prepare-source PATH`.
+The command copies this program into the temporary snapshot, and the plan job checks it.
 Run only the shared workflow's `plan` job:
 
 ```sh
@@ -86,14 +88,14 @@ The event marks the repository as a fork and selects only `plan`.
 It cannot select publication jobs, dispatch a remote workflow, or run dependent builds.
 
 The command ignores host `.actrc` files, credentials, and default dotenv files.
-It copies no untracked files or source Git configuration.
+It copies no other untracked files and no source Git configuration.
 It provides an empty GitHub token and does not mount the Docker socket into the job.
 Only local Unix Docker sockets are supported.
 Trust the checked-out workflow code before running it; a container is not a security sandbox.
 
 Downloaded actions persist under `${XDG_CACHE_HOME:-$HOME/.cache}/terminal-engine/ci-local/`.
 Use `--cache-dir` to select another local directory.
-The local plan skips GitHub's trusted VT cache lookup and starts no cache server.
+The local plan skips GitHub's cache lookups and artifact uploads, and starts no cache server.
 The default runner image is `ghcr.io/catthehacker/ubuntu:act-24.04`.
 For a fixed runner, use `--image` with a reviewed image digest.
 The image must provide Python, Git, Node.js, and the tools used by the selected plan steps.
@@ -115,12 +117,12 @@ Keep all existing correctness checks enabled.
 
 Before scheduling runs, define A, B, the intended change, and the expected affected phase.
 Pin both revisions and use the same profiling code on each.
-Set `sdk_profile=true` for both revisions to enable `TE_SDK_PROFILE=1`.
+Read the measured time of each product from `result.json` in the log artifact.
 For an authorized comparison, dispatch each selected ref with:
 
 ```sh
 gh workflow run native-sdk.yml --ref "$REF" \
-  -f scope=clients -f apple_runner=github -f sdk_profile=true
+  -f scope=clients -f apple_runner=github
 ```
 
 Run five matched pairs, alternating A/B and B/A order.
@@ -158,8 +160,9 @@ Artifact selection is run-scoped, not attempt-scoped; match record timestamps to
 If artifacts have expired, report missing evidence rather than treating it as a zero measurement.
 
 Use the named seven-SDK job, not the entire workflow duration.
-Record job wall time, the SDK step interval, and `DURATION SDK gate` separately.
-The gate duration starts after tool checks and excludes workflow setup, cache restore, decoder checks, and artifact uploads.
+Record job wall time, the SDK step interval, and `diagnostics.total_ns` from `result.json` separately.
+The gate duration excludes workflow setup, cache restore, and artifact uploads. It includes the decoder checks.
+Compare only runs that built the same products. A reused product has no producer time.
 The API step interval also includes shell startup and uses second-resolution timestamps.
 Record setup and cache durations separately so a faster gate cannot hide slower preparation.
 Creation-to-job-start time includes dependencies and scheduling; it is not pure runner queue time.

@@ -329,17 +329,15 @@ The target must match the machine. GNU Linux and macOS use the installed Rust, N
 The musl targets need Docker and the official Zig build. One Alpine container builds the packages.
 A second Alpine container has Vim but no build tools or network access. It runs the installed consumers.
 
-For the additional native lifecycle, remote, device and replacement checks, use a trusted full SDK and compatible replacement SDK.
-These checks target Linux x86-64 glibc.
-Set `PYTHON`, `REMOTE_FIXTURE` and `DEVICE_BIN` to the fixture tools described in [native SDK checks](client-interfaces.md#check-all-seven-sdks).
-Run:
+For the additional native lifecycle, remote, device and replacement checks, run:
 
 ```sh
-bash crates/bindings/typescript/check.sh "$sdk" "$(mktemp -d)" "$replacement_sdk"
+python3 scripts/gihon_packages.py check --product check_typescript
 ```
 
-All three paths must be absolute. The output directory must be empty and outside the checkout.
-The check installs an archive outside the checkout with consumer build tools unavailable.
+This check targets Linux x86-64 glibc. It builds the SDK, the package and its consumer from the checkout.
+See [native SDK checks](client-interfaces.md#check-all-seven-sdks) for the required tools.
+It installs the archive outside the checkout and runs the consumer with build tools unavailable.
 It covers generated API parity, native event overflow, saturated finalizers, worker teardown and unchanged-client library replacement.
 No display server or GPU is required.
 See [all-seven-SDK checks](client-interfaces.md#check-all-seven-sdks) for preserved release baselines.

@@ -1,5 +1,15 @@
-"""Select Linux checks for a PR or push. Manual validation never reuses a PR."""
+"""Select and run the Linux checks of a PR, push or manual run.
 
+This file holds the policy: which checks an event requires, and when a merge accepts the checks of its PR.
+ci_graph.py runs the selected checks with Gihon and reuses receipts for unchanged inputs.
+
+`select` applies the policy. It needs no Gihon program.
+`schedule` pins the graph and decides which selected checks still have to run.
+`run SLOT PRODUCT[,PRODUCT...]` runs products in one job. `vt-archive DIR` extracts the public VT archive.
+`fan-in` combines the receipts and fails if a selected check has none.
+"""
+
+import argparse
 import json
 import os
 from pathlib import Path
@@ -7,10 +17,9 @@ import re
 import subprocess
 
 from ci_evidence import LOOKUP_ERRORS, WORKFLOW, api, git, pr_runs
-from products import BROWSER_SCOPES, CHECKS, CONTRACTS, PR_VT_STEP, REUSABLE, ROUTINE, owner
+from products import BROWSER_SCOPES, CHECKS, CONTRACTS, REUSABLE, ROUTINE, owner
 
-
-VT_JOB = "Build shared Linux Ghostty VT"
+SELECTION = Path("target/gihon-ci/selection.json")
 
 
 def affected(paths):
@@ -23,19 +32,13 @@ def outdated(paths):
 
     Selection skips some checks although their job compiles the changed path, such as the SDKs for src/.
     Reuse is stricter, so an old result never stands in for a job that would compile newer sources.
+    The Gihon inputs of each check come from the same areas.
     """
     return affected(paths).union(*(owner(path).outdates for path in paths))
 
 
-def vt_consumers(checks):
-    # Every selected contract group runs in one job.
-    return len({CHECKS[name].job for name in checks & ROUTINE if CHECKS[name].uses_vt})
-
-
-def vt_mode(checks):
-    if "seed-vt" in checks:
-        return "seed"
-    return "share" if vt_consumers(checks) > 1 else ""
+def uses_vt(checks):
+    return any(CHECKS[name].uses_vt for name in checks & ROUTINE)
 
 
 def verified_merge(repo, before, parents, tree):
@@ -86,40 +89,34 @@ def executed(run):
 def used_main_inputs(run, check):
     """Whether the job shows that it used no cache that only the PR wrote. A missing step shows nothing."""
     declared = CHECKS[check]
-    jobs = [(run.jobs[declared.job], declared.pr_caches)]
-    producer = run.jobs.get(VT_JOB)
-    if declared.uses_vt and producer and producer["conclusion"] != "skipped":
-        jobs.append((producer, (PR_VT_STEP,)))
-    return all(set(required) <= {step["name"] for step in job["steps"] if step["conclusion"] == "skipped"}
-               for job, required in jobs)
+    skipped = {step["name"] for step in run.jobs[declared.job]["steps"] if step["conclusion"] == "skipped"}
+    return set(declared.pr_caches) <= skipped
 
 
-def reusable(checks, repo, number, branch, current_run=None, merged=False):
-    """Map checks to the PR run that already passed them on content equivalent to this checkout.
+def merge_evidence(checks, repo, number, branch):
+    """Return the checks that executed jobs of this merged PR already passed on content equivalent to this checkout.
 
+    `main` never reads Gihon receipts, caches or artifacts of a PR. It relies only on job results that GitHub recorded.
     Compare this checkout directly with the merge that executed the job, never through a run that skipped it.
     The rest of that run can have failed. A change to CI itself selects every check, so it reuses nothing.
-    A merge also refuses results that depend on a cache only the PR wrote.
     """
     pending = set(checks & REUSABLE)
-    proven = {}
+    proven = set()
     try:
         for run in pr_runs(repo, number, branch) if pending else ():
-            if run.id == current_run:
-                continue
             results = {check: result for check, result in executed(run).items() if check in pending}
             if not results:
                 continue
             for check in results.keys() - outdated(run.changed):
                 # The newest result on equivalent content decides. Don't search past a failure.
                 pending.remove(check)
-                if results[check] != "success" or merged and not used_main_inputs(run, check):
+                if results[check] != "success" or not used_main_inputs(run, check):
                     continue
                 # Independent consumers use the client baseline, so it must remain available.
                 artifact = CHECKS[check].artifact
                 if artifact and not run.artifact(artifact + run.commit):
                     continue
-                proven[check] = run
+                proven.add(check)
             if not pending:
                 break
     except LOOKUP_ERRORS as error:
@@ -127,10 +124,15 @@ def reusable(checks, repo, number, branch, current_run=None, merged=False):
     return proven
 
 
+def manual_mode(payload):
+    # A dispatch without inputs uses the declared default, full.
+    return payload.get("inputs", {}).get("mode") or "full"
+
+
 def plan(event, payload, repo):
+    """Return the checks that this event requires and the reason. `vt` only makes the shared build available."""
     if event == "workflow_dispatch":
-        # A dispatch without inputs uses the declared default, full.
-        mode = payload.get("inputs", {}).get("mode") or "full"
+        mode = manual_mode(payload)
         if mode in ("prebuild-vt", "prebuild-browser", "platform"):
             if payload["ref"] not in ("main", "refs/heads/main") or payload["repository"]["fork"]:
                 raise ValueError(f"Mode {mode} requires the upstream main branch")
@@ -139,9 +141,12 @@ def plan(event, payload, repo):
                 return {"platforms", "privacy", "release"}, "Platform-only companion to a local release"
             if mode == "prebuild-browser":
                 return BROWSER_SCOPES | {"browser"}, "Prepare only the browser compiler and tool caches"
-            return {"seed-vt"}, "Prepare only the Linux CI dependency"
+            return {"vt"}, "Prepare only the Linux CI dependency"
         if mode == "linux":
             return ROUTINE, "Manual validation"
+        if mode == "release":
+            # The release builds and checks the browser archives instead.
+            return ROUTINE - BROWSER_SCOPES - {"browser"} | {"platforms"}, "Release validation"
         return ROUTINE | {"platforms"}, "Manual validation"
     proof = None
     if event == "pull_request":
@@ -164,43 +169,124 @@ def plan(event, payload, repo):
     # A successful run can contain skipped jobs. Require an executed result for each check.
     # The remaining checks run in the plan job, so the successful run always executed them.
     number, branch, url = proof
-    remaining = (checks & REUSABLE) - reusable(checks, repo, number, branch, merged=True).keys()
+    remaining = (checks & REUSABLE) - merge_evidence(checks, repo, number, branch)
     reason = f"Identical merge tree and parents: [successful PR validation]({url})"
     if remaining:
         reason += "\n\nRepeating the checks that no executed PR job with trusted inputs proves."
-    # Check for an evicted VT cache after a relevant merge. Never build for docs alone.
-    if vt_consumers(checks) and not vt_consumers(remaining):
-        remaining.add("seed-vt")
+    # Keep a current VT build in the record of main after a relevant merge. Never build for docs alone.
+    if uses_vt(checks) and not uses_vt(remaining):
+        remaining.add("vt")
     return remaining, reason
 
 
-def main():
+def client_verification(event, payload):
+    """Name the policy and baselines of the SDK gate. They are part of its receipt."""
+    mode = manual_mode(payload) if event == "workflow_dispatch" else ""
+    if mode not in ("full", "release"):
+        return {"policy": "routine", "baseline": "none"}
+    if mode == "full":
+        return {"policy": "full", "baseline": "none"}
+    inputs = payload["inputs"]
+    baselines = {name: inputs.get(f"native_baseline_{name}_sha256") or "" for name in ("first", "latest")}
+    bootstrap = str(inputs.get("native_bootstrap") or False).lower()
+    return {"policy": "release", "baseline": json.dumps(baselines | {"bootstrap": bootstrap}, sort_keys=True)}
+
+
+def record_scope(event, payload, repo, ref):
+    """Return the cache scope whose record this run can replace. A fork writes none."""
+    if event == "pull_request":
+        head = payload["pull_request"]["head"]["repo"] or {}
+        return "pr" if head.get("full_name") == repo and not payload["repository"]["fork"] else ""
+    return "main" if ref == "refs/heads/main" and not payload["repository"]["fork"] else ""
+
+
+def outputs(**values):
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        for name, value in values.items():
+            text = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+            print(f"{name}={text}", file=output)
+
+
+def summarize(*lines):
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+        print("\n\n".join(lines) + "\n", file=summary)
+
+
+def select():
     env = os.environ
     event, repo = env["GITHUB_EVENT_NAME"], env["GITHUB_REPOSITORY"]
     payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
     checks, reason = plan(event, payload, repo)
-    proven = {}
-    # "Re-run all jobs" is an explicit request for fresh results. Forks have no token and reuse nothing.
-    if (event == "pull_request" and env["GITHUB_RUN_ATTEMPT"] == "1"
-            and (payload["pull_request"]["head"]["repo"] or {}).get("full_name") == repo):
-        proven = reusable(checks, repo, payload["number"], payload["pull_request"]["head"]["ref"],
-                          current_run=int(env["GITHUB_RUN_ID"]))
-        checks = checks - proven.keys()
-    with open(env["GITHUB_OUTPUT"], "a") as output:
-        print("groups=" + ",".join(sorted(checks & CONTRACTS)), file=output)
-        print("browser_scope=" + ",".join(sorted(checks & BROWSER_SCOPES)), file=output)
-        print(f"vt={vt_mode(checks)}", file=output)
-        for name in sorted(ROUTINE - CONTRACTS - BROWSER_SCOPES | {"platforms"}):
-            print(f"{name}={str(name in checks).lower()}", file=output)
-    with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
-        print(reason, file=summary)
-        for check, run in sorted(proven.items()):
-            print(f"\nReused {check}: passed in [run {run.id}, attempt {run.attempt}]({run.url}); "
-                  "no later change affects it.", file=summary)
-        if checks:
-            print("\nSelected: " + ", ".join(sorted(checks)), file=summary)
-        else:
-            print("\nNo compilation needed.", file=summary)
+    graph = checks & (REUSABLE | {"vt"})
+    SELECTION.parent.mkdir(parents=True, exist_ok=True)
+    SELECTION.write_text(json.dumps({
+        "wanted": sorted(graph), "clients": client_verification(event, payload),
+        "scope": record_scope(event, payload, repo, env["GITHUB_REF"]), "image": env.get("ImageVersion", ""),
+        # "Re-run all jobs" and manual runs are explicit requests for fresh results.
+        "fresh": event == "workflow_dispatch" or env["GITHUB_RUN_ATTEMPT"] != "1",
+        "rebuild": ["vt"] if event == "workflow_dispatch" and manual_mode(payload) == "prebuild-vt" else []}))
+    outputs(graph=bool(graph), image=env.get("ImageVersion", ""), **{name: name in checks for name in ("browser", "clients", "platforms", "privacy", "release")})
+    summarize(reason, "Selected: " + ", ".join(sorted(checks)) if checks else "No compilation needed.")
+
+
+def schedule():
+    import ci_graph
+    selection = json.loads(SELECTION.read_text())
+    keys = {"main": os.environ.get("RECORD_MAIN", ""),
+            # Only a PR of this repository can use its own record.
+            "pr": os.environ.get("RECORD_PR", "") if selection["scope"] == "pr" else ""}
+    request = ci_graph.schedule(selection, keys)
+    request["artifact"] = f"ci-plan-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    run = set(request["run"])
+    outputs(request=request, groups=",".join(sorted(run & CONTRACTS)), browser_scope=",".join(sorted(run & BROWSER_SCOPES)),
+            **{name: name in run for name in ("clients", "gpu", "source", "vt")}, any=bool(run))
+    reused = sorted(set(request["wanted"]) - run)
+    summarize("Reused receipts for unchanged inputs: " + (", ".join(reused) or "none"),
+              "To run: " + (", ".join(sorted(run)) or "none"))
+
+
+def run(slot, products):
+    import ci_graph
+    request = json.loads(os.environ.get("CI_REQUEST") or "null")
+    vt = json.loads(os.environ.get("CI_VT") or "null")
+    result, decisions = ci_graph.run(products, slot, request, vt)
+    outputs(result=result, artifact=result["artifact"])
+    summarize("\n".join(f"- {name}: {decision['action']}" + (
+        f", {decision['producer_ns'] / 1e9:.0f} s" if decision["producer_ns"] is not None else "")
+        for name, decision in sorted(decisions.items())))
+
+
+def fan_in():
+    import ci_graph
+    # Each job passes its result as an output. GitHub keeps the outputs of jobs that a partial rerun skips.
+    needs = json.loads(os.environ["CI_NEEDS"])
+    results = [json.loads(job["outputs"]["result"]) for job in needs.values() if job["outputs"].get("result")]
+    request = json.loads(needs["plan"]["outputs"]["request"])
+    pin, missing = ci_graph.fan_in(request, results)
+    if pin:
+        outputs(record=f"gihon-ci-{request['scope']}-{request['image']}-{pin}")
+    if missing:
+        raise SystemExit("::error::No receipt for: " + ", ".join(missing))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("select")
+    commands.add_parser("schedule")
+    command = commands.add_parser("run")
+    command.add_argument("slot")
+    command.add_argument("products", type=lambda value: value.split(","))
+    commands.add_parser("vt-archive").add_argument("output", type=Path)
+    commands.add_parser("fan-in")
+    args = parser.parse_args()
+    if args.command == "run":
+        run(args.slot, args.products)
+    elif args.command == "vt-archive":
+        import ci_graph
+        ci_graph.recover_vt(json.loads(os.environ["CI_RESULT"]), args.output)
+    else:
+        {"select": select, "schedule": schedule, "fan-in": fan_in}[args.command]()
 
 
 if __name__ == "__main__":
