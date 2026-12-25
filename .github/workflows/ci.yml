@@ -30,7 +30,7 @@ jobs:
         run: |
           examples() {
             git show "$1:README.md" |
-              awk '/^ *```/ { open = !open; if (open) test = !/```(toml|sh)$/ } open ? test : /^(    |\t)/'
+              awk '/^[ >]*(```|~~~)/ { open = !open; if (open) test = !/(```|~~~)(toml|sh)$/ } open ? test : /^(    |\t)/'
           }
           files=$(git diff --no-renames --name-only HEAD^ HEAD)
           if ! grep -qvE '^(docs/|website/|README\.md$)' <<< "$files" && [[ $(examples HEAD^) == "$(examples HEAD)" ]]; then
