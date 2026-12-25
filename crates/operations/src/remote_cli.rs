@@ -9,9 +9,20 @@ use terminal_engine_remote::{EndpointAddr, Network, read_key};
 use tokio_util::sync::CancellationToken;
 
 pub fn command() -> Command {
-    let cli = Cli::new(RemoteContract::registry()).expect("valid remote CLI schema");
-    let command = Command::new("remote")
+    Command::new("remote")
         .about("Connect to an explicitly authorized remote terminal host")
+        .defer(configure)
+}
+
+fn cli() -> &'static Cli {
+    static CLI: std::sync::LazyLock<Cli> = std::sync::LazyLock::new(|| {
+        Cli::new(RemoteContract::registry()).expect("valid remote CLI schema")
+    });
+    &CLI
+}
+
+fn configure(command: Command) -> Command {
+    let command = command
         .after_help("The key file contains exactly 32 raw secret bytes. The endpoint file contains the host's JSON EndpointAddr.\nOnly direct addresses and explicitly supplied self-hosted relays are used. No public discovery is enabled.\nUse --attach UUID to select a session. --claim explicitly claims input and requires --allow claim.\nUse batch or repl to keep one connection and its input ownership. EOF closes the connection, not the remote session.\nInput requires an explicit UUID. After uncertain delivery, query receipt; never resend with a new UUID.")
         .arg(Arg::new("key-file").long("key-file").value_name("PATH")
             .help("Private identity file, required for connections; never supply secret key bytes as an argument"))
@@ -22,7 +33,7 @@ pub fn command() -> Command {
         .arg(Arg::new("attach").long("attach").value_name("UUID"))
         .arg(Arg::new("claim").long("claim").action(ArgAction::SetTrue).requires("attach"))
         .subcommand_required(true)
-        .subcommands(cli.commands())
+        .subcommands(cli().commands())
         .subcommand(Command::new("batch").about("Exchange projected JSON-line calls on one remote connection"))
         .subcommand(Command::new("repl").about("Run remote commands, one shell-quoted line at a time"))
         .subcommand(Command::new("schema").about("Print remote Opcon tool definitions")
@@ -128,18 +139,16 @@ pub async fn run(
             };
             return server.serve_stdio().await;
         }
-        let cli = Cli::new(RemoteContract::try_registry()?)?;
         if matches!(mode, "batch" | "repl") {
             super::lines(
                 &mut super::Target::Network(remote.clone()),
-                &cli,
-                mode == "repl",
+                (mode == "repl").then(cli),
                 pin.as_ref(),
                 cancellation.clone(),
             )
             .await
         } else {
-            let (tool, arguments) = super::invocation(&cli, options)?;
+            let (tool, arguments) = super::invocation(cli(), options)?;
             let result = remote
                 .call_pinned(
                     Surface::Cli,
