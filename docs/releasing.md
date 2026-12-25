@@ -21,13 +21,17 @@ The packages include their license notices and required source notices.
 On GitHub, open Actions, select **Release**, then **Run workflow** on `main`. Enter a version such as `2.1.0`.
 Use a stable `X.Y.Z` version that is newer than the newest `v*` tag and npm `latest`.
 
+Choose **Local** (default) or **GitHub-hosted** for `build` and `verify`. Preparation and publishing always use GitHub-hosted runners.
+For **Local**, check that `te-build` and `te-verify` are online. If either is offline, its job waits without automatic fallback.
+To switch, cancel the waiting run and start a new run with the same version and **GitHub-hosted**.
+
 `.github/workflows/release.yml` runs six jobs:
 
 1. `prepare` sets the version in the manifests, lock files and documentation, in one commit on top of `main`.
    It pushes this commit as branch `release/vVERSION`.
    `main` does not change: it keeps the old version number and install examples. The tags carry the released version.
 2. `build` builds the six packages and `SHA256SUMS` in the container. No package is published yet.
-3. `verify` compiles the seven packaged crates at the same time, without any publishing credential.
+3. `verify` runs alongside `build`. It compiles the seven packaged crates without any publishing credential.
 4. `crates` publishes the missing crates to crates.io. It compiles nothing.
 5. `github` uploads the files to a draft, compares their names and digests, then publishes the release.
    This creates the tag `vVERSION`. The release and the tag cannot change later.
