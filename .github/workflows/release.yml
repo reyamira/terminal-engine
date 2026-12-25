@@ -13,10 +13,10 @@ on:
       runner:
         description: Build and verification runners
         type: choice
-        default: GitHub-hosted
+        default: Local
         options:
-          - GitHub-hosted
           - Local
+          - GitHub-hosted
 
 permissions: {}
 

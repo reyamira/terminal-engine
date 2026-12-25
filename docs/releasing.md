@@ -21,7 +21,7 @@ The packages include their license notices and required source notices.
 On GitHub, open Actions, select **Release**, then **Run workflow** on `main`. Enter a version such as `2.1.0`.
 Use a stable `X.Y.Z` version that is newer than the newest `v*` tag and npm `latest`.
 
-Choose **GitHub-hosted** (default) or **Local** for `build` and `verify`. Preparation and publishing always use GitHub-hosted runners.
+Choose **Local** (default) or **GitHub-hosted** for `build` and `verify`. Preparation and publishing always use GitHub-hosted runners.
 For **Local**, check that `te-build` and `te-verify` are online. If either is offline, its job waits without automatic fallback.
 To switch, cancel the waiting run and start a new run with the same version and **GitHub-hosted**.
 
