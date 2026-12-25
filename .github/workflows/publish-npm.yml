@@ -1,177 +1,53 @@
-name: Publish browser SDK to npm
-run-name: npm publication / ${{ inputs.tag }} / request ${{ inputs.request_id }}
+# scripts/release.sh starts this workflow. npm trusts this file name and the npm-production environment.
+name: Publish npm
+run-name: npm ${{ inputs.tag }}
 
-# Ship dispatches this workflow after final publication. GITHUB_TOKEN release events are suppressed;
-# a second release-event dispatcher would duplicate publications made with another credential type.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag of a published stable release, for example v2.0.1
+        description: Tag of a published release, for example v2.1.0
         required: true
         type: string
-      commit:
-        description: Full approved candidate commit; it must still be current main
-        required: true
-        type: string
-      request_id:
-        description: Durable coordinator request identity for lost-response recovery
-        required: false
-        type: string
-      recover_latest:
-        description: Repair stale latest for an existing exact immutable version without republishing
-        default: false
-        type: boolean
 
-permissions: {}
 concurrency:
-  group: publish-npm-main
-  cancel-in-progress: false
+  group: publish-npm
 
 jobs:
-  verify:
-    name: Verify the signed release package
-    if: github.repository == 'reyamira/terminal-engine' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      commit: ${{ steps.select.outputs.commit }}
-      version: ${{ steps.select.outputs.version }}
-      archive: ${{ steps.select.outputs.archive }}
-      sha256: ${{ steps.select.outputs.sha256 }}
-      integrity: ${{ steps.select.outputs.integrity }}
-      publish: ${{ steps.select.outputs.publish }}
-      recover_latest: ${{ steps.select.outputs.recover_latest }}
-      artifact_id: ${{ steps.package.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Verify the tag, signature and package without executing it
-        id: select
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-          RECOVER_LATEST: ${{ inputs.recover_latest }}
-          APPROVED_COMMIT: ${{ inputs.commit }}
-        run: |
-          set -euo pipefail
-          [[ "$APPROVED_COMMIT" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "$APPROVED_COMMIT" ]]
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$APPROVED_COMMIT" ]]
-          extra=()
-          if [[ "$RECOVER_LATEST" == true ]]; then extra+=(--recover-latest); fi
-          python3 scripts/npm_release.py select "$TAG" --main "$APPROVED_COMMIT" --output "$RUNNER_TEMP/package" "${extra[@]}" |
-            tee -a "$GITHUB_OUTPUT"
-      - name: Pass the unchanged package to publication
-        id: package
-        if: steps.select.outputs.publish == 'true' || steps.select.outputs.recover_latest == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: npm-package-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/package/${{ steps.select.outputs.archive }}
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
-
   publish:
-    name: Publish the exact verified bytes
-    needs: verify
-    if: needs.verify.outputs.publish == 'true' || needs.verify.outputs.recover_latest == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    environment:
-      name: npm-production
-      url: https://www.npmjs.com/package/@reyamira/terminal-engine/v/${{ needs.verify.outputs.version }}
+    timeout-minutes: 15
+    environment: npm-production
     permissions:
-      id-token: write
       contents: read
+      id-token: write
     steps:
-      # No checkout, build, package script, GitHub write token or permanent npm credential.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
-          merge-multiple: true
-          path: package
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: '26.15.1'
+          node-version: 26.15.1
           package-manager-cache: false
-      - name: Publish through the official npm trusted publisher
-        id: npm_mutation
+      - name: Publish the release archive
         env:
-          ARCHIVE: ${{ needs.verify.outputs.archive }}
-          VERSION: ${{ needs.verify.outputs.version }}
-          SHA256: ${{ needs.verify.outputs.sha256 }}
-          INTEGRITY: ${{ needs.verify.outputs.integrity }}
-          RECOVER_LATEST: ${{ needs.verify.outputs.recover_latest }}
           GH_TOKEN: ${{ github.token }}
-          APPROVED_COMMIT: ${{ needs.verify.outputs.commit }}
-          NPM_CONFIG_USERCONFIG: /tmp/terminal-engine-publish/user.npmrc
-          NPM_CONFIG_GLOBALCONFIG: /tmp/terminal-engine-publish/global.npmrc
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          require_current_main() {
-            [[ "$APPROVED_COMMIT" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "$APPROVED_COMMIT" ]]
-            [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$APPROVED_COMMIT" ]] || {
-              echo "Approved npm candidate is no longer current main" >&2
-              exit 1
-            }
-          }
-          [[ "$(npm --version)" == 11.21.3 ]]
-          printf '%s  %s\n' "$SHA256" "package/$ARCHIVE" | sha256sum --check --strict
-          # npm adds _from/_resolved. Fixed public paths contain no runner or workstation identifiers.
-          mkdir -m 700 /tmp/terminal-engine-publish
-          touch /tmp/terminal-engine-publish/{user,global}.npmrc
-          cp "package/$ARCHIVE" /tmp/terminal-engine-publish/terminal-engine.tgz
-          cd /tmp/terminal-engine-publish
-          if [[ "$RECOVER_LATEST" == true ]]; then
-            # Recheck immutable bytes and latest immediately before the explicit tag repair.
-            curl --fail --silent --show-error --location \
-              "https://registry.npmjs.org/@reyamira/terminal-engine/-/terminal-engine-$VERSION.tgz" -o public.tgz
-            printf '%s  public.tgz\n' "$SHA256" | sha256sum --check --strict
-            actual="$(npm view "@reyamira/terminal-engine@$VERSION" dist.integrity --json --registry=https://registry.npmjs.org/)"
-            [[ "$actual" == "\"$INTEGRITY\"" ]]
-            latest="$(npm view @reyamira/terminal-engine dist-tags.latest --json --registry=https://registry.npmjs.org/)"
-            node -e '
-              const latest=JSON.parse(process.argv[1]), version=process.argv[2];
-              if(!/^\d+\.\d+\.\d+$/.test(latest)) process.exit(1);
-              const a=latest.split(".").map(Number),b=version.split(".").map(Number);
-              for(let i=0;i<3;i++){if(a[i]>b[i])process.exit(1);if(a[i]<b[i])break}
-            ' "$latest" "$VERSION"
-            # The pinned CLI exchanges OIDC for dist-tag. A denied grant fails closed; no token fallback.
-            require_current_main
-            npm dist-tag add "@reyamira/terminal-engine@$VERSION" latest --registry=https://registry.npmjs.org/
-          else
-            require_current_main
-            npm publish ./terminal-engine.tgz --registry=https://registry.npmjs.org/ --access=public --tag=latest \
-              --ignore-scripts --provenance=false
-          fi
-
-  confirm:
-    name: Confirm the public package
-    needs: [verify, publish]
-    if: >-
-      !cancelled() && needs.verify.result == 'success' &&
-      (needs.publish.result == 'success' ||
-       (needs.verify.outputs.publish == 'false' && needs.verify.outputs.recover_latest == 'false'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Require the exact public bytes, integrity and latest tag
-        env:
-          VERSION: ${{ needs.verify.outputs.version }}
-          SHA256: ${{ needs.verify.outputs.sha256 }}
-          INTEGRITY: ${{ needs.verify.outputs.integrity }}
-        run: |
-          set -euo pipefail
-          python3 scripts/npm_release.py confirm "$VERSION" --sha256 "$SHA256" --integrity "$INTEGRITY" |
-            tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a stable release tag: $TAG" >&2; exit 1; }
+          version=${TAG#v}
+          archive=reyamira-terminal-engine-$version.tgz
+          [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == false ]] || { echo "$TAG is a draft" >&2; exit 1; }
+          gh release download "$TAG" --pattern "$archive"
+          tar -xzOf "$archive" package/package.json |
+            jq --exit-status --arg version "$version" '.name == "@reyamira/terminal-engine" and .version == $version'
+          status=$(curl --silent --show-error --retry 3 --output published.json --write-out '%{http_code}' \
+            "https://registry.npmjs.org/@reyamira%2fterminal-engine/$version")
+          case $status in
+            200)
+              integrity=sha512-$(openssl dgst -sha512 -binary "$archive" | base64 --wrap=0)
+              [[ $(jq --raw-output .dist.integrity published.json) == "$integrity" ]] ||
+                { echo "npm already has $version with other contents" >&2; exit 1; }
+              echo "npm already has this archive" ;;
+            404) npm publish "./$archive" --ignore-scripts --provenance=false --access public ;;
+            *) echo "npm returned HTTP $status" >&2; exit 1 ;;
+          esac

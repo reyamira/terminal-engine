@@ -42,10 +42,9 @@ _no_callback = _Callback()
 
 
 def _load_library():
-    extension = {"linux": "so", "darwin": "dylib"}.get(_sys.platform)
-    if not extension or _ct.sizeof(_ct.c_void_p) != 8:
-        raise ImportError("Terminal Engine requires 64-bit Linux or macOS")
-    path = _Path(__file__).resolve().with_name(f"libterminal_engine_bindings.{extension}")
+    if _sys.platform != "linux" or _ct.sizeof(_ct.c_void_p) != 8:
+        raise ImportError("Terminal Engine requires 64-bit Linux")
+    path = _Path(__file__).resolve().with_name("libterminal_engine_bindings.so")
     lib = _ct.CDLL(str(path))
     lib.te_interop_abi_version.argtypes = []
     lib.te_interop_abi_version.restype = _ct.c_uint32

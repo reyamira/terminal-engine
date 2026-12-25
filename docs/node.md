@@ -7,29 +7,30 @@ Node.js 18 or later is required. The bridge uses Node-API 8.
 Native waits and shutdown joins run outside the JavaScript event loop.
 
 This guide describes version 2.0.0, which replaces the 1.7.0 Node packages.
-Published 1.7.0 archives retain their original APIs, package names and signed records.
+Published 1.7.0 archives retain their original APIs and package names.
 For those archives, use the documentation from the matching release source.
 For a 1.7.0 application, start with [migration guidance](#migrate-existing-node-applications).
 
 ## Build and install
 
-The package has two deliveries of the same runtime:
-
-- The seven-SDK export contains one self-contained Linux x86-64 glibc tarball.
-- Multi-platform npm installation uses the JavaScript package and one matching optional native package.
-
+Each release has one self-contained Linux x86_64 glibc tarball:
+`terminal-engine-node-VERSION-x86_64-unknown-linux-gnu.tgz`.
 The installed application needs no Rust, Zig, C++ compiler or source checkout.
-Native packages include the bridge, C library, schema, build metadata and redistribution notices.
+The package includes the bridge, C library, schema, build metadata and redistribution notices.
 Keep the packaged native files together.
 Self-contained packaging includes the engine and bridge, not every system library.
-Linux bridges built with the host compiler use the system `libstdc++.so.6`.
-Check `PLATFORM.json` field `bridge.minimumGlibcxx` for the required GLIBCXX version.
-The producer rejects requirements above `GLIBCXX_3.4.32`; a package can have a lower recorded minimum.
-Zig-built bridges, including builds with `TERMINAL_ENGINE_GLIBC`, include their C++ runtime.
-Packages built with GCC on Alpine need the `libstdc++` and `libgcc` packages at run time.
+The bridge uses the system `libstdc++.so.6`.
+The bridge needs at most `GLIBCXX_3.4.32`, which Ubuntu 24.04 provides. Packaging enforces this limit.
+`BUILD.json` field `target.minimum_glibc` records the glibc version.
 
-For a Linux x86-64 glibc source build, configure the [native build inputs](development.md).
-The producer needs Rust, Zig, Python, Node headers, a C++17 compiler, npm and cached build dependencies.
+Set `archive` to the absolute path of the downloaded tarball. From the application directory, run:
+
+```sh
+npm install --offline --ignore-scripts --omit=optional "$archive"
+```
+
+For a source build, configure the [native build inputs](development.md#build-and-examples).
+The build needs Rust, Zig, Python, Node headers, a C++17 compiler, npm and cached build dependencies.
 Run these commands from the checkout:
 
 ```sh
@@ -37,7 +38,7 @@ archive=$(bash crates/c/package.sh --directory)
 sdk=$(mktemp -d)
 tar -xzf "$archive" --strip-components=1 -C "$sdk"
 out=$(mktemp -d)
-js=$(bash crates/bindings/typescript/package.sh "$sdk" "$out")
+js=$(bash crates/bindings/typescript/package.sh --bundle "$sdk" "$out")
 app=$(mktemp -d)
 cd "$app"
 printf '{"private":true}\n' > package.json
@@ -47,18 +48,11 @@ npm install --offline --ignore-scripts --omit=optional --no-audit --no-fund "$js
 ```
 
 `package.sh` requires an SDK prefix and an empty output directory outside the checkout.
-It prints the self-contained archive path and writes both deliveries under `out/bundled` and `out/npm`.
-The bundled archive is named `terminal-engine-node-VERSION-x86_64-unknown-linux-gnu.tgz`.
-It includes its Linux native payload; runtime SDK path settings are not required.
-Use `--bundle` before the SDK prefix to build only this archive and write it directly to the output directory.
-For a build without network access or an npm cache, set `TE_NODE_DEPENDENCIES` to a directory with the npm archives of the build dependencies.
+It prints the archive path.
+npm uses its cache first. Set `npm_config_cache` to select a cache.
 These commands build local packages. They do not publish packages.
+Without `--bundle`, the script also installs the archive and checks it.
 
-For a multi-platform registry installation, pin the JavaScript package version and keep optional dependencies enabled.
-For offline npm-layout installation, explicitly install the JavaScript tarball and the host's native tarball from `out/npm`.
-Use the native package for the application host, not the build host.
-The optional dependency version must match the JavaScript package exactly.
-See [platform boundaries](#platform-and-verification-boundaries) before distributing another target.
 
 The packaged `local` example exchanges input with a real shell.
 The `run` command executes a literal program with separate arguments.
@@ -242,15 +236,13 @@ These settings do not enable raw event capture or grant remote access.
 
 ## Versions and library replacement
 
-Install the JavaScript package and any optional native package from the same release.
-For an offline upgrade, replace the complete bundled tarball or both npm-layout tarballs.
+For an offline upgrade, replace the complete bundled tarball.
 Restart Node.js processes after replacement.
 Do not copy only a `.node` file or only a C library into an older bundled installation.
 
 The bundled loader validates package identity, engine version, features, target metadata, C ABI and expected schema.
-A missing optional dependency reports the selected platform.
 These checks detect accidental mismatches; they do not authenticate an untrusted package.
-Review signed package provenance and notices before installation.
+Check the release `SHA256SUMS` and the notices before installation.
 
 For an explicit compatible-library check, set `TERMINAL_ENGINE_LIBRARY` to the replacement library's absolute path.
 Alternatively, set `TERMINAL_ENGINE_SDK_PREFIX` to a replacement SDK prefix.
@@ -262,90 +254,12 @@ Keep the original generated client and schema when testing an unchanged client.
 
 ## Platform and verification boundaries
 
-| Native package | Rust target |
-| --- | --- |
-| `@terminal-engine/node-linux-x64-gnu` | `x86_64-unknown-linux-gnu` |
-| `@terminal-engine/node-linux-arm64-gnu` | `aarch64-unknown-linux-gnu` |
-| `@terminal-engine/node-linux-x64-musl` | `x86_64-unknown-linux-musl` |
-| `@terminal-engine/node-linux-arm64-musl` | `aarch64-unknown-linux-musl` |
-| `@terminal-engine/node-darwin-x64` | `x86_64-apple-darwin` |
-| `@terminal-engine/node-darwin-arm64` | `aarch64-apple-darwin` |
-
-For a target-specific source build, create a full SDK prefix first:
-
-```sh
-target=x86_64-unknown-linux-gnu
-sdk=$(mktemp -d)
-bash crates/c/build-target.sh "$target" "$sdk"
-js=$(bash crates/bindings/typescript/package.sh "$sdk" "$(mktemp -d)")
-```
-
-Choose `target` from the table. The prefix determines the package target; `package.sh` has no target flag.
-For an explicit GNU Linux baseline, set `TERMINAL_ENGINE_GLIBC=2.28` when building the prefix.
-That path requires cargo-zigbuild and Zig for both Rust and C linking.
-Foreign Linux builds use Zig cross-compilation by default.
-macOS cross-builds require a configured Cargo linker and macOS SDK.
-The producer records actual deployment metadata; it does not certify a release by compilation alone.
-
-Each native tarball contains one target with `BUILD.json`, `PLATFORM.json` and notices.
+The package targets Linux x86_64 with glibc 2.39 or newer. Other platforms are not tested or packaged.
+Each tarball includes `BUILD.json` and notices.
 Inspect both the bridge and C library's linked dependencies and runtime requirements.
-The seven-SDK tarball targets Linux x86-64 glibc only.
-Its C SDK build rejects glibc requirements above 2.39; inspect the effective requirement in the packaged metadata.
-macOS load commands and deployment metadata do not prove execution on an older macOS release.
-No package target implies Windows, browser, mobile, Electron-specific packaging or GPU-rendering support.
-
-A cross-build establishes build evidence, not native execution.
-Linux x86-64 glibc checks do not prove ARM64, musl or macOS execution.
+No package implies Windows, browser, mobile, Electron-specific packaging or GPU-rendering support.
 Node 18 support needs installed-consumer execution on Node 18; Node-API version alone is not that evidence.
-Do not expand a platform claim without its installed-package checks.
 
-## Verify packaged consumers
-
-After building the packages, run the focused consumer check from the checkout:
-
-```sh
-node crates/bindings/typescript/check-package.mjs "$out"
-```
-
-Pass the same output directory used by `package.sh`.
-The check installs both the bundled archive and npm package pair outside the checkout.
-It covers CJS, ESM, CLI, TypeScript, PTY contracts, cancellation, bounded events and shared conformance.
-Add `--node /absolute/path/to/node` to select the consumer runtime, including Node 18.
-The native SDK CI job selects Node.js 22; its result does not establish Node 18 execution.
-Local Linux x86-64 glibc installed-consumer checks passed on Node 18.0.0, 18.20.8 and 26.15.1.
-They covered both package deliveries, native lifecycle, remote and device APIs, and unchanged-client library replacement.
-These local results do not establish execution on another native target.
-The default compiler comes from `out/package/node_modules/.bin/tsc`; a global `tsc` is not required.
-Use `--tsc /absolute/path/to/typescript/bin/tsc` to select another compiler.
-If Vim is installed, the application check also verifies resize, quit and drained exit.
-
-To build and check the packages for this machine, name a new output directory:
-
-```sh
-python3 scripts/gihon.py --prepare-crate
-python3 scripts/native_platforms.py check node --output node-check
-```
-
-The command uses the same Gihon products as CI and never cross-compiles. The output contains `bundled/*.tgz` and `npm/*.tgz`.
-If a stage fails, run the command again. Gihon repeats only the unfinished stages.
-GNU Linux and macOS use the installed Rust, Zig, Node.js, Python, Vim and C++ tools.
-For the musl target of a Linux machine, add `--musl`. It needs Docker and a static Zig program.
-Zig packages of Linux distributions are usually not static. The check then installs the pinned official build below `target/zig`.
-One Alpine container builds the packages.
-A second Alpine container has Vim but no build tools or network access. It runs the installed consumers.
-
-For the additional native lifecycle, remote, device and replacement checks, run:
-
-```sh
-python3 scripts/gihon_packages.py check --product check_typescript
-```
-
-This check targets Linux x86-64 glibc. It builds the SDK, the package and its consumer from the checkout.
-See [native SDK checks](client-interfaces.md#check-all-seven-sdks) for the required tools.
-It installs the archive outside the checkout and runs the consumer with build tools unavailable.
-It covers generated API parity, native event overflow, saturated finalizers, worker teardown and unchanged-client library replacement.
-No display server or GPU is required.
-See [all-seven-SDK checks](client-interfaces.md#check-all-seven-sdks) for preserved release baselines.
 
 ## Migrate existing Node applications
 
@@ -361,11 +275,9 @@ The name stays the same for direct-addon users, but its source API changes.
 This is not a library-only upgrade. Update application code and its package lock together.
 No old runtime aliases or camel-case facade remain.
 
-Install the complete 2.0.0 bundled archive, or the JavaScript archive and matching host-native archive.
-Get the Linux x86-64 glibc archive from the [release files](distribution.md#javascript-and-typescript), or [build the packages](#build-and-install).
-If the packages are available in your npm registry, pin `@terminal-engine/node` to `2.0.0` and keep optional dependencies enabled.
+Download the Linux x86_64 glibc archive from the release files, or [build the package](#build-and-install).
+Set the dependency to that archive and keep the lock file with it.
 Remove a direct dependency on `@terminal-engine/native` or an old native package from the application.
-Replace any explicitly pinned native dependency with its exact 2.0.0 counterpart.
 Do not copy a 1.7.0 `.node` file into the new package.
 Restart the application after installation.
 
@@ -527,16 +439,6 @@ The output event count can vary. Do not use that count as a success condition.
 For ESM, replace the `require` line with `import * as te from '@terminal-engine/node'` and use `.mjs`.
 For TypeScript, use the same import and type the helper parameter as `te.WaitOperation`.
 
-After a source package build, check the example against its included generated declarations:
-
-```sh
-"$out/package/node_modules/.bin/tsc" --allowJs --checkJs --noEmit --strict \
-  --skipLibCheck --target es2022 --module node16 --moduleResolution node16 \
-  --typeRoots "$out/package/node_modules/@types" migrate-2.cjs
-```
-
-Use the absolute `out` path from [build and install](#build-and-install).
-This checks application calls without rebuilding the native SDK.
 Run the packaged-consumer check before deployment, and test on the application's actual Node version and native target.
 Exercise cancellation, overflow handling and application-specific permissions as well as a successful shell exchange.
 The [cancellation example](#ownership-waits-and-cancellation) shows the new `AbortSignal` contract.

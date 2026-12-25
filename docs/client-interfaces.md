@@ -102,12 +102,20 @@ connectButton.onclick = () => {
 ```
 
 Serve the application and `/attach` from the same trusted origin. The bundled host is a loopback example, not a public file server.
+
 Each mount owns its viewport, input and paste dialog unless the application supplies those controls.
 Use `disconnect()` for a temporary interruption and `dispose()` when removing the pane.
 Disposal is final, including when a state callback tries to reconnect.
 The host releases disconnected views even when the ordinary command queue is full.
 On SIGINT or SIGTERM, the host shuts down the session before it finishes draining HTTP connections.
 The client retains unresolved input IDs until disposal. It never persists them across page reloads.
+
+### Browser host archive
+
+For a standalone session, download the `terminal-engine-browser-host-*.tar.gz` release archive.
+Extract it and run the binaries under `bin/`. Check `PLATFORM.txt` for the required shared libraries and glibc version.
+The archive includes the browser assets inside the host. The Iroh companion is optional.
+From a checkout, `bash crates/wasm/host/package.sh DIR` builds the same archive.
 
 ### Choose browser limits
 
@@ -404,7 +412,7 @@ The offline player renders portable recording JSON and asciicast v2.
 It does not start a PTY, restore native checkpoints, or connect to the interactive host.
 The Canvas replay example supports seeking and resize events, not images or scrollback.
 
-With the [native inputs](distribution.md#source-bundles-and-offline-consumers) available, run:
+With the [native build inputs](development.md#build-and-examples) available, run:
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -416,16 +424,6 @@ python3 -m http.server 8179 --bind 127.0.0.1 --directory crates/wasm
 
 Open `http://127.0.0.1:8179/example/` and select a recording.
 
-## Host-native Swift and Kotlin
-
-The generated clients use the [native C ABI](#native-c-sdk). Packaging requires Python 3.11+ and `packaging`.
-Run `bash crates/bindings/package-native.sh swift --remote` for a local SwiftPM dependency.
-Keep the generated `lib` directory with the package.
-For Kotlin/JVM, set `JNA_JAR` and run `bash crates/bindings/package-native.sh kotlin --remote`.
-Include the generated jar, JNA and Kotlin standard library on the classpath.
-Kotlin keeps the `uniffi.terminal_engine_bindings` package name for source compatibility.
-These local builds target the build host, not iOS or Android. For verified release packages, see [native distribution](distribution.md#seven-native-sdk-packages).
-
 ## Native Node.js
 
 Use `@terminal-engine/node` for the generated JavaScript and TypeScript API over the [shared C SDK](#native-c-sdk).
@@ -435,149 +433,85 @@ Available APIs do not grant remote access, writer ownership or device approval.
 Only load trusted native packages.
 See the [Node.js guide](node.md) for build commands, offline installation, migration and lifecycle rules.
 
-The seven-SDK export contains one self-contained Linux x86-64 glibc npm tarball.
-Multi-platform npm installation uses the same runtime with a matching optional native package.
-The six Node package targets do not expand the stable C ABI's supported-target contract.
-Verify installed consumers on each target before claiming execution support.
-
-After building the packages, compare the same PTY scenarios across the four native clients:
-
-```sh
-python3 crates/bindings/conformance/run.py --languages python swift kotlin node
-```
-
-The checks compare UTF-8 input, accepted byte ranges, delivery, resize, errors and child exit status.
-
 ## Native C SDK
 
-The seven prebuilt SDKs target Linux x86-64 with glibc. Read the signed `runtime.json` and package build records for host requirements.
+The C, Python, Node.js and Go SDKs target Linux x86_64 with glibc 2.39 or newer. Other targets are not tested or packaged.
 Version 1.7.0 starts the [forward C ABI contract](compatibility.md#forward-native-c-abi-contract).
 Version 1.6.0 and prereleases remain preview. No earlier binary guarantee is implied.
-The stable distribution uses `libterminal_engine_interop.so.1` and includes local, remote, device and directory clients.
+The library is `libterminal_engine_interop.so.1`. The released SDK includes local, remote, device and directory clients.
 The [C header](../crates/c/terminal-engine-interop.h) preserves direct ABI 1.1 functions and layouts for local PTYs.
-Python, Swift, Kotlin, JavaScript/TypeScript, Go and C# use the `te_sdk_*` extension in the same library.
+Python, JavaScript/TypeScript and Go use the `te_sdk_*` extension in the same library.
 Generated language APIs remain preview. Their unchanged clients can use compatible stable family 1 libraries.
-The engine package version and C ABI version are independent. See [native distribution](distribution.md#seven-native-sdk-packages) for verification and installation.
+The engine package version and C ABI version are independent.
 
-### Check all seven SDKs
+### Install the C SDK
 
-Run the check on x86-64 Linux with glibc. Select a new output directory:
-
-```sh
-TE_SDK_FULL=1 TE_SDK_OUTPUT=target/sdk-check bash scripts/check-native-sdks.sh
-```
-
-Prepare the pinned Gihon program first. See [Build and reuse SDK packages with Gihon](distribution.md#build-and-reuse-sdk-packages-with-gihon).
-Use the [offline native inputs](distribution.md#source-bundles-and-offline-consumers) and the [Python wheel tools](python.md#install-an-independent-package).
-Set `PYTHON` to that environment's interpreter if it is not under `target/python-tools`.
-Install a C compiler, `pkg-config`, GNU binutils and coreutils, Vim, Swift, Kotlin/JVM, a JDK, Node.js, npm, Go and the .NET 10 SDK.
-The TypeScript package installs its pinned compiler locally.
-Set `JNA_JAR` to the JNA runtime jar.
-
-The check installs clients outside the checkout and exercises local PTYs, private remote hosts and approved device applications.
-It runs the same installed clients against a replacement library. No language is optional.
-The gate also tests a simulated newer ABI minor with extra declarations and different Rust optimization settings.
-`TE_SDK_FULL=1` selects every language, lifecycle checks and private baseline capture.
-Without it, the routine gate checks the selected current clients without saving a private baseline.
-Set `TE_SDK_PRODUCTS` to distinct comma-separated names for a focused routine check.
-The names are `c`, `python`, `swift`, `kotlin`, `typescript`, `go` and `csharp`.
-Use `all` for every language. Add `TE_SDK_STRESS=1` for lifecycle stress in a routine check.
-Routine checks do not establish first/latest stable upgrade compatibility.
-To run one check, name its product. This also builds the packages that the check needs:
+Download `terminal-engine-c-*-directory.tar.gz` and `SHA256SUMS` from the same release.
+Installation needs no source checkout, Rust, Zig or Python.
 
 ```sh
-python3 scripts/gihon_packages.py check --product check_go
+sha256sum --check --ignore-missing SHA256SUMS
+mkdir terminal-engine-sdk
+tar -xzf terminal-engine-c-*-directory.tar.gz --strip-components=1 -C terminal-engine-sdk
+sdk="$PWD/terminal-engine-sdk"
 ```
 
-The names are `check_c`, `check_csharp`, `check_go`, `check_kotlin`, `check_python`, `check_swift` and `check_typescript`.
-These checks use packages without a commit. `verify_go` and the others prove that a release package adds only the commit.
-See [the native package graph](distribution.md#build-and-reuse-sdk-packages-with-gihon).
-
-After all checks pass, the output directory appears with these files:
-
-- `packages/`: the release packages with their checksums. Each is an exact checked package plus the source commit;
-- `baseline.tar.gz` and `baseline.tar.gz.sha256`: the private set of compiled clients;
-- `runtime.json` and the two decoder reports;
-- `result.json`: the manifest pin and the result of each product.
-
-Keep the baseline archive and its `.sha256` file together in durable release storage outside expiring CI artifacts.
-The private archive preserves all seven clients, the SDK, C header checks, upgrade evidence and the exact release packages.
-Never attach this baseline or its compiled test clients to a public release.
-For replay, keep the matching Swift runtime and JNA jar installed. Set `JNA_JAR` to its absolute path.
-New baselines record Swift shared-library names and embedded loader paths in `baseline.json` under `runtime_requirements.swift`.
-Keep the matching Swift runtime available at those paths. The baseline does not redistribute that runtime.
-A newer Swift installation can lack symbols that an older compiled client requires.
-For example, the 1.6.0 CI clients require the Swift 6.2.1 runtime, not this host's latest Swift version.
-For older baselines without this metadata, inspect the saved binaries' `DT_NEEDED` and `DT_RUNPATH` entries before replay.
-Use only trusted baselines: the archive contains executable code. A checksum does not authenticate its source.
-For each later candidate on the same target, run:
+The archive includes headers, the shared library, pkg-config metadata, examples and license notices.
+To compile and run the bundled example, install a C compiler and `pkg-config`.
+The example starts local PTYs under your account and requires `/bin/sh` and `stty`.
 
 ```sh
-TE_SDK_FULL=1 TE_SDK_OUTPUT=target/sdk-check TE_SDK_BASELINE=/path/to/baseline.tar.gz bash scripts/check-native-sdks.sh
+export PKG_CONFIG_PATH="$sdk/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cc -std=c11 -pthread "$sdk/examples/c-proof.c" "$sdk/examples/scenario.c" \
+  $(pkg-config --cflags --libs terminal-engine) -Wl,-rpath,"$sdk/lib" -o native-client
+./native-client
 ```
 
-This checks the current clients and replays the saved clients without regenerating or relinking them.
-An ordinary `--directory` SDK archive contains only the C clients. Use `crates/c/run-proof.sh --baseline` with its extracted prefix instead.
-Neither check publishes packages or certifies other platforms.
+Rebuild your application's runtime path after you move the SDK. Keep the notices with redistributed libraries.
 
-For stable release validation, select the preserved first and latest stable baselines:
+### Go SDK
+
+Download `terminal-engine-go-VERSION-x86_64-unknown-linux-gnu.tar.gz` from the release.
+From a consumer directory, set `archive` to its absolute path:
 
 ```sh
-TE_SDK_FULL=1 \
-TE_SDK_REQUIRE_BASELINES=1 \
-TE_SDK_BASELINE_FIRST=/trusted/first/baseline.tar.gz \
-TE_SDK_BASELINE_LATEST=/trusted/latest/baseline.tar.gz \
-TE_SDK_OUTPUT=/new/release/native \
-bash scripts/check-native-sdks.sh
+mkdir -p sdk
+tar -xzf "$archive" -C sdk
+go mod init example.com/consumer
+go mod edit -require=github.com/reyamira/terminal-engine/sdk/go@v0.0.0
+go mod edit -replace=github.com/reyamira/terminal-engine/sdk/go="$PWD/sdk/terminal-engine-go"
+CGO_ENABLED=1 go build -o app .
+LD_LIBRARY_PATH="$PWD/sdk/terminal-engine-go/lib" ./app
 ```
 
-Both baselines must identify earlier stable releases and clean source commits distinct from the candidate.
-The first baseline cannot change after the first stable distribution.
-If only one stable release exists, use its baseline for both roles. The check then replays its clients once.
-Record each trusted archive digest with its release identity before selecting it.
-Use the release workflow's explicit bootstrap option only for the first stable distribution.
-`TE_SDK_BASELINE_BOOTSTRAP=1` implements that decision in the gate; it does not authorize repeating bootstrap.
-Later releases must not replace missing baselines with current clients.
-
-Keep accepted baselines and independently recorded digests in private durable storage.
-New hosted runs do not publish compiled client baselines as downloadable artifacts.
-Historical preview clients cannot replace the accepted first and latest stable baselines.
-
-### Build JavaScript/TypeScript, Go and C# packages
-
-The Node bridge queues up to 4,096 events or 8 MiB per session.
-If JavaScript falls behind, `EventListener.on_overflow` reports the missing sequence range, event count and output bytes.
-Without that handler, Node emits `TERMINAL_ENGINE_EVENT_OVERFLOW`. Exit and drain notifications remain available.
-Events emitted before a native call returns reach JavaScript before that call's promise settles, including shutdown.
-See [bounded event capture](node.md#bounded-event-capture) before retaining raw output.
+Use an existing module instead of `go mod init` if the application already has one.
+Import `github.com/reyamira/terminal-engine/sdk/go`. Go 1.23 or newer and a C compiler are required.
 In Go, `Close` prevents new work without waiting for active calls. You can still cancel or shut down an active operation.
-In Swift, call `try validateNativeSDK()` before nonthrowing operations to handle a mismatched library.
+Close owned handles after use.
+
+### Build the Node and Go packages
+
 For a source build, use a trusted full SDK on x86-64 Linux with glibc. Run these commands from the checkout:
 
 ```sh
 archive=$(bash crates/c/package.sh --directory)
 sdk=$(mktemp -d)
 tar -xzf "$archive" --strip-components=1 -C "$sdk"
-export TERMINAL_ENGINE_SDK_PREFIX="$sdk"
-js=$(bash crates/bindings/typescript/package.sh "$sdk" "$(mktemp -d)")
-python3 crates/bindings/go/generate.py "$sdk/schema.json" "$sdk/go"
-feed=$(mktemp -d)
-bash crates/bindings/csharp/package.sh "$sdk" "$feed"
+bash crates/bindings/typescript/package.sh --bundle "$sdk" "$(mktemp -d)"
+python3 crates/bindings/go/package.py "$sdk" "$(mktemp -d)"
 ```
 
-- **Node.js 18+:** Install the self-contained tarball with `npm install --ignore-scripts --offline --omit=optional "$js"`.
-  Import `@terminal-engine/node` for the asynchronous API and included TypeScript declarations.
-  The tarball includes the bridge, C library, schema, metadata and notices. No SDK path override is required.
-  Await `shutdown()` before `dispose()`. See the [Node.js guide](node.md) for ownership and library replacement.
-- **Go 1.23+:** Use a local `replace` directive for `github.com/reyamira/terminal-engine/sdk/go` pointing to `$sdk/go`.
-  Enable cgo. Set `CGO_CFLAGS="-I$sdk/include"` and `CGO_LDFLAGS="-L$sdk/lib"` when building.
-  Set `LD_LIBRARY_PATH="$sdk/lib"` when running. Close owned handles after use.
-- **C# on .NET 10:** Use `dotnet add PROJECT package TerminalEngine --source "$feed"` with the path to your project.
-  The NuGet package includes the native library. Use `using` for owned objects. Keep blocking calls off the UI thread.
+Neither package step compiles the engine again.
 
-### Build and check an archive
+The Node bridge queues up to 4,096 events or 8 MiB per session.
+If JavaScript falls behind, `EventListener.on_overflow` reports the missing sequence range, event count and output bytes.
+Without that handler, Node emits `TERMINAL_ENGINE_EVENT_OVERFLOW`. Exit and drain notifications remain available.
+Events emitted before a native call returns reach JavaScript before that call's promise settles, including shutdown.
+See [bounded event capture](node.md#bounded-event-capture) before retaining raw output.
 
-Build from a checkout with the [offline build inputs](distribution.md), a C11 compiler, GNU binutils, Python 3.11+ and `packaging`.
+### Build an archive
+
+Build from a checkout with the [native build inputs](development.md#build-and-examples), a C11 compiler, GNU binutils and Python 3.11+.
 The proof also requires `pkg-config`, `/proc`, `/bin/sh`, `/bin/cat`, `stty`, `dd` and `od`.
 By default the library includes local sessions. Add `--remote`, `--device` or `--directory` to `package.sh` for the corresponding client APIs.
 
@@ -586,22 +520,22 @@ archive=$(bash crates/c/package.sh)
 bash crates/c/run-proof.sh --archive "$archive"
 ```
 
-The proof checks schema upgrades and runs both the direct and extended C clients.
-To compare against a previous build, keep its entire extracted SDK directory:
-
-```sh
-bash crates/c/run-proof.sh --archive "$archive" --baseline /path/to/old-sdk
-```
-
-The baseline check runs saved executables without relinking and compiles saved sources against the old header and new library.
-It also checks those sources against the new header.
-For new baselines, it compiles the saved declaration assertions against the candidate header.
-This provides evidence for the selected builds on this host, not for other platforms or every application.
+The proof runs both the direct and extended C clients on this host, not other platforms.
 Use trusted archives only. Review `notices/REDISTRIBUTION.txt` before distribution.
-Verify the archive's `.sha256` file. Inspect `BUILD.json` for the library hash and glibc requirement before installation.
+Inspect `BUILD.json` for the source commit, library hash and glibc requirement before installation.
 The archive build rejects glibc requirements above 2.39.
 
-### Generate clients from the same library
+For lifecycle checks, extract the SDK into an empty directory and set `sdk` to its absolute path:
+
+```sh
+bash crates/c/stress.sh "$sdk" 10000
+TE_STRESS_SANITIZE=1 bash crates/c/stress.sh "$sdk" 32
+bash crates/c/decoder/run.sh --library "$sdk/lib/libterminal_engine_interop.so.1" --sanitize --rounds 32
+```
+
+The sanitizer build instruments the C client. It does not instrument Rust or Zig code in a prebuilt library.
+
+### Generate a Python client from the same library
 
 From the checkout, extract the archive and use its library without rebuilding it:
 
@@ -609,13 +543,13 @@ From the checkout, extract the archive and use its library without rebuilding it
 sdk=$(mktemp -d)
 tar -xzf "$archive" --strip-components=1 -C "$sdk"
 bash crates/bindings/generate-bindings.sh \
-  --library "$sdk/lib/libterminal_engine_interop.so.1" python swift kotlin
+  --library "$sdk/lib/libterminal_engine_interop.so.1" python
 ```
 
 Generation uses the Python 3.11+ standard library. The generator loads the library to discover its features.
 Use a trusted library built for this host. Keep each new module with its library and expected schema.
-An unchanged stable client can use a newer compatible family 1 library after schema validation and preserved-client checks.
-Without `--library`, the generator builds the library first. For example, use `bash crates/bindings/generate-bindings.sh --remote python swift kotlin`.
+An unchanged stable client can use a newer compatible family 1 library after schema validation.
+Without `--library`, the generator builds the library first. For example, use `bash crates/bindings/generate-bindings.sh --remote python`.
 
 ### Direct local PTY interface
 
@@ -722,7 +656,7 @@ Use `terminalCall` for pinned CLI or socket requests and `terminalMcpCall` for M
 `terminalUnwrap<T>` returns the typed payload or throws an error with its native code.
 These types do not validate transport responses at runtime.
 Use `encodeWire` and `decodeWire` from `crates/operations/typescript/wire-codec.ts`
-before any other JSON conversion. The host tools archive includes this file beside the generated clients.
+before any other JSON conversion. Keep this file beside the generated clients.
 The codec requires `JSON.rawJSON` and JSON reviver source text, available in Node 22+.
 It preserves wide integer tokens as `bigint` and rejects unsafe integer `number` inputs.
 `decodeWire` returns `unknown`; check the envelope and payload before unwrapping.

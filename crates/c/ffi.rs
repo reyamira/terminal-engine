@@ -133,7 +133,7 @@ unsafe fn borrow_session<'a>(value: *const InteropSession) -> Result<&'a Session
 /// Runtime ABI revision: direct ABI 1.1 plus the SDK extension introduced in 1.2.
 #[unsafe(no_mangle)]
 pub extern "C" fn te_interop_abi_version() -> u32 {
-    0x0001_0002 + u32::from(cfg!(next_sdk))
+    0x0001_0002
 }
 
 /// # Safety

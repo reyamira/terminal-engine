@@ -8,8 +8,7 @@ A matching version does not grant terminal access or prove command success.
 Incompatible public API changes require a new major version.
 Minor and patch releases preserve the public API contract.
 Additive features must preserve existing behavior and feature-only builds.
-Release checks compare the candidate with a published baseline and review public API changes.
-See [release preparation](distribution.md#verification-and-release) for the commands and limits.
+Releases do not compare public APIs automatically. See [releasing](releasing.md#checks).
 
 Keep all engine packages on the same version, including exact native dependency pins.
 Cargo permits only one `links = "ghostty-vt"` source in a dependency graph.
@@ -69,12 +68,6 @@ Use the engine's re-exports when possible. Do not assume that two installed vers
 | Remote access | Use the remote crate's `EndpointAddr`, `EndpointId`, `RelayUrl` and `SecretKey`. Iroh, Tokio and cancellation types belong to the remote and service interfaces, not the core. |
 | Operations | Use `terminal_engine_operations::Surface` for Opcon. MCP handlers and asynchronous adapters carry additional runtime dependencies. Use the process protocol when Rust dependency versions must vary independently. |
 
-The API gate checks the defining crates of public types against the reviewed minimal, default and all-feature boundaries in `scripts/api_surface.py`.
-Review `changed_requirements` in each `.surface.json` report even when the Rust type paths did not change.
-This compares direct Cargo requirements, not every resolved transitive version. Check the resolved graph before changing a public dependency.
-When a new dependency crosses a boundary, first consider an existing engine type or a narrower feature.
-Only extend the reviewed boundary when consumers need the foreign type. Do not add a wrapper solely to disguise a version change.
-
 ## Client support tiers
 
 | Tier | Interfaces | Upgrade rule |
@@ -83,28 +76,25 @@ Only extend the reviewed boundary when consumers need the foreign type. Do not a
 | Source and generated integrations | Python and Node.js/TypeScript | Generated language APIs remain preview. Check the application before regenerating a wrapper. Node uses its matching C SDK and Node-API bridge. |
 | Preview | WASM recording replay | Use the matching JavaScript glue and WASM binary. No browser PTY or remote host guarantee. |
 | Stable from 1.7.0 | [Native C SDK](client-interfaces.md#native-c-sdk) | Version 1.7.0 starts the family 1 contract on Linux x86-64 with glibc. Earlier builds remain preview. |
-| Generated integrations | Swift, Kotlin, Go and C# | Their generated APIs remain preview. Unchanged clients use the stable C ABI only on the supported native target. No mobile SDK promise. |
+| Generated integrations | Go | The generated API remains preview. Unchanged clients use the stable C ABI only on the supported native target. |
 
-Support does not imply publication to PyPI or npm. See [client interfaces](client-interfaces.md) and [packaging](distribution.md).
+Support does not imply publication to PyPI or npm. See [client interfaces](client-interfaces.md).
 
 ### Forward native C ABI contract
 
 Version 1.6.0 introduced preview SDK checks. It did not promise cross-release binary compatibility.
 Version 1.7.0 is the first stable native SDK release and starts this contract.
 Prerelease SDKs remain preview. This policy does not declare any previous archive stable.
-The version boundary and supported target are recorded in `crates/c/abi-policy.json`.
 
 The initial target is Linux x86-64, glibc, LP64, System V C calling conventions and default C packing.
 Distributed libraries require glibc 2.39 or newer. Check `BUILD.json` for other system dependencies.
 This contract does not cover musl, ARM, macOS, Windows or hardware behavior.
-The Node package's six target identities do not expand this stable target contract.
-Cross-compilation and package inspection do not establish native execution.
 
 Within stable ABI family 1, a newer library must accept unchanged clients built against an earlier stable SDK.
 This includes saved C headers and generated clients that use the earlier SDK's schema.
 Preserve exported signatures, C layouts, numeric status values, ownership, callbacks, cancellation and documented error behavior.
 Preserve the `libterminal_engine_interop.so.1` library identity.
-The full distribution keeps `local`, `remote`, `device` and `directory` features.
+The released SDK keeps `local`, `remote`, `device` and `directory` features.
 New optional features do not change existing behavior.
 
 For schema methods, preserve argument order, record field order, result types and variant tags.
@@ -119,16 +109,7 @@ Regeneration can require application changes while an unchanged earlier client r
 Keep the client's expected schema when replacing its library.
 Language runtimes and external system dependencies must still meet the saved client's requirements.
 
-Before distribution, replay the first and latest stable client baselines against the candidate.
-The release check must retain all seven compiled clients, old headers, schemas, source identity and checksums.
-Do not regenerate or relink those clients.
-The saved C declaration checker must also compile against the candidate header.
-The first stable distribution requires an explicit bootstrap decision because no stable baseline exists yet.
-Keep its baseline as the permanent first baseline. Each later release also retains its own baseline.
-Keep trusted copies and their recorded digests outside expiring CI artifact storage.
-Never substitute a newly built candidate for a missing released baseline.
-Checksums detect changes; they do not establish provenance.
-These checks provide release evidence, not proof of every application behavior.
+Releases do not replay earlier clients or compare the ABI. Check compatibility yourself before you change the C interface.
 
 ## Rust contracts and errors
 
@@ -208,13 +189,12 @@ See [recording and recovery](recording-recovery.md) and [terminal intelligence](
 
 ## Generated bindings and Python wheels
 
-Python, Swift, Kotlin, Node.js/TypeScript, Go and C# use the same C ABI in this checkout.
+Python, Node.js/TypeScript and Go use the same C ABI in this checkout.
 `@terminal-engine/node` provides the generated Node API through one Node-API 8 bridge.
 It replaces the independent `@terminal-engine/native` package and the direct Rust Node addon.
-This source migration does not alter historical packages or signed release payloads.
+This source migration does not alter historical packages.
 The included Node engine library does not remove system-runtime requirements.
-Host-compiler Linux bridges use system `libstdc++.so.6`; check `PLATFORM.json` field `bridge.minimumGlibcxx`.
-Zig-built bridges include their C++ runtime. Runtime packaging does not expand the stable native target contract.
+Linux bridges use system `libstdc++.so.6`; the bridge needs at most `GLIBCXX_3.4.32`.
 The direct C functions retain their ABI 1.1 layouts. The `te_sdk_*` extension requires ABI 1.2 or newer within family 1.
 These numbers describe the library contract, not the engine package version.
 Before passing handles, compare the runtime with the minimum for the interface.
@@ -227,15 +207,15 @@ Distribute the module with that library and its expected schema.
 For an unchanged stable client, a compatible newer family 1 library can replace the original library.
 Run the preserved client checks before replacement.
 When migrating from UniFFI, replace both the generated code and library.
-Kotlin retains the `uniffi.terminal_engine_bindings` namespace.
+The generated Python module keeps the `terminal_engine_bindings` name.
 
 A wheel's platform tag does not certify binary portability.
 Review `BUILD.json`, system libraries, fonts, native notices and redistribution terms before sharing a binary.
-See [Python](python.md) and [distribution](distribution.md#python-wheels).
+See [Python](python.md).
 
 ## Platform and hardware evidence
 
-Native sessions target Linux and macOS.
+Native sessions target Linux and macOS. macOS is not tested or packaged.
 Pure Rust intelligence needs neither Ghostty nor a PTY.
 CPU screenshots need no display or WGPU device.
 Portable GPU rendering uses a caller-supplied WGPU device.
@@ -248,6 +228,12 @@ Process-group shutdown does not stop descendants that detach into other sessions
 A live process needs a live owner. Recovery files cannot replace the [supervisor](supervisor.md).
 
 ## Upgrade notes
+
+### Changes after `2.0.1`
+
+Swift, Kotlin and C# are no longer provided. Older releases still contain them.
+Releases provide no optional Node native packages.
+Packaging supports Linux x86_64 GNU only.
 
 ### Changes after `1.7.0` in `2.0.0`
 
@@ -262,15 +248,12 @@ No compatibility aliases retain the former camel-case API.
 See the [migration table](node.md#migrate-existing-node-applications) and installed examples before upgrading an application.
 
 Node.js 18 is the runtime floor for the unified package.
-The self-contained seven-SDK tarball targets Linux x86-64 with glibc.
-The same runtime supports six optional native package targets; each target still needs its own installed-consumer evidence.
+The self-contained tarball targets Linux x86_64 with glibc.
 
 ### Changes after `1.6.0`
 
 - Version 1.7.0 starts the stable native C ABI family 1 contract on Linux x86-64 with glibc.
   Earlier SDKs and prereleases remain preview. Generated language source APIs remain preview.
-- The release bundle adds independently installable Swift, Kotlin, JavaScript/TypeScript, Go and C# packages beside the C SDK and Python wheel.
-  Use packages from the same release and verify their signed provenance. See [native distribution](distribution.md#seven-native-sdk-packages).
 
 ### Changes after `1.3.1`
 
@@ -373,14 +356,9 @@ Do not retry a command merely because an engine error reports I/O failure. It is
 Use `Error::kind()` for GPU recovery decisions. Device loss, recovery required, out-of-memory and timeout are distinct.
 Inspect `std::error::Error::source()` for diagnostic causes when available.
 Regenerate bindings with the native library to receive the new categories.
-At that time, Python, Kotlin and Swift used UniFFI 0.33. Python generation required a patched generator.
-For current builds, use the [shared C library](client-interfaces.md#generate-clients-from-the-same-library).
+At that time, the generated bindings used UniFFI 0.33. Python generation required a patched generator.
+For current builds, use the [shared C library](client-interfaces.md#generate-a-python-client-from-the-same-library).
 For existing `JournalOptions` literals, set `durability` to `JournalDurability::EveryFrame` to preserve per-frame synchronization.
-
-Review `<crate>.surface.json` beside each release API diff for open and closed enums and external type references.
-The report uses public rustdoc signatures and re-exports, not private implementation dependencies.
-It can miss macro-generated references and indirect bounds. It does not replace semver checks.
-Treat WGPU, Cosmic Text, Iroh and Opcon upgrades as API reviews when their types cross public boundaries.
 
 ### Historical migration from `0.3.0` to `0.4.0`
 
@@ -419,7 +397,7 @@ Keep using existing terminal observation APIs when semantic support is absent.
 Wire negotiation does not remove Rust source incompatibility.
 Generated `RemoteClient` and `DeviceClient` do not expose the new semantic subscription.
 
-Python, Swift, and Kotlin retain the existing session method signatures.
+Python retains the existing session method signatures.
 Added record fields have constructor defaults and follow the old fields.
 Python wait failures raise exceptions; observations have no `failure` field.
 See [Python contracts](python.md) for receipts, cancellation, and generated-client migration.

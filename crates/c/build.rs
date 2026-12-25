@@ -14,18 +14,6 @@ fn main() {
         .status()
         .expect("Python 3 is required to generate the native contract");
     assert!(status.success(), "cannot select native SDK features");
-    println!("cargo:rustc-check-cfg=cfg(next_sdk)");
-    println!("cargo:rerun-if-env-changed=TE_SDK_COMPAT_BUILD");
-    if env::var("TE_SDK_COMPAT_BUILD").as_deref() == Ok("1") {
-        println!("cargo:rustc-cfg=next_sdk");
-        println!("cargo:rerun-if-changed=contract/next-sdk.py");
-        let status = Command::new(&python)
-            .args(["-I", "contract/next-sdk.py"])
-            .arg(&schema)
-            .status()
-            .expect("cannot generate the upgrade fixture");
-        assert!(status.success(), "cannot extend the test schema");
-    }
     let status = Command::new(python)
         .args(["-I", "dispatch.py"])
         .arg(schema)

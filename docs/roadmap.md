@@ -88,7 +88,7 @@ Evaluate Iroh Docs, Gossip, Blobs and related tools against these needs. Adoptio
 **Make the engine easier to embed and distribute beyond its current environments.**
 
 - Explore a WebAssembly-compatible subset for browser rendering and replay. Prioritize this before Windows support.
-- Expand Python distribution. Evaluate native Node.js bindings and extend Swift and Kotlin validation.
+- Expand Python distribution. Evaluate native Node.js bindings.
 - Consider a stable C interface if consumers need one.
 - Improve platform-specific rendering and validate additional GPU backends.
 - Provide prebuilt native artifacts, developer SDKs, reference integrations and comprehensive documentation.

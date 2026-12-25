@@ -9,9 +9,13 @@
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
     "./package.json": "./package.json"
   },
-  "files": ["dist", "cli.cjs", "LICENSE-MIT", "LICENSE-APACHE"],
-  "os": ["linux", "darwin"],
-  "cpu": ["x64", "arm64"],
+  "files": [
+    "dist", "cli.cjs", "LICENSE-MIT", "LICENSE-APACHE", "BUILD.json", "notices",
+    "native/bridge.node", "native/libterminal_engine_interop.so.1"
+  ],
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "libc": ["glibc"],
   "engines": { "node": ">=18" },
   "repository": {
     "type": "git",

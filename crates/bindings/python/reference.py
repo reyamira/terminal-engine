@@ -4,9 +4,8 @@ Install a wheel with: python -m pip install /path/to/terminal_engine_bindings-*.
 Distributed wheels require Python 3.10 or later on Linux x86_64 with glibc. No Python runtime
 dependencies or build tools are needed to install the wheel. Each wheel contains
 the generated Python API and its native C library. The linux_x86_64 platform tag
-is host-specific; it does not promise manylinux or musllinux compatibility.
-The bundled _build.json records the minimum glibc version and preview/stable status.
-Source verification wheels on other native hosts do not extend distributed support.
+does not promise manylinux or musllinux compatibility.
+The bundled _build.json records the minimum glibc version.
 
 Run the local PTY reference: python -m terminal_engine_bindings.example local
 Show installed features: python -m terminal_engine_bindings.example features

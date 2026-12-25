@@ -42,9 +42,6 @@ hooks, the engine uses them instead of reporting duplicate contexts.
 To check all three shells, run `cargo test --features pty --test shell_integration -- --ignored`.
 Set `shell_integration` to `false` for unmodified login-shell startup.
 Use `ShellIntegration::for_executable` to discover the bundled hook selection without launching a child. This does not verify its version. `sh` and other unmatched executables receive no bundled hook.
-The native-input bundle includes upstream Ghostty source, not just the files
-compiled into the engine. Review that archive separately before redistribution.
-
 The hooks use OSC 3008 to delimit shell and command contexts. Bash and Zsh
 also report continuation prompts. Fish closes a command scope at the next
 prompt. Remote identity and nested activity require explicit reports.
@@ -179,7 +176,7 @@ a snapshot: a safety timeout is not an explicit release by the application.
 
 Opcon defines the command contracts, including connection-local socket
 commands. Inspect them with `schema --surface cli`, `schema --surface mcp`
-or `schema --surface socket`. Python, Swift and Kotlin call the engine
+or `schema --surface socket`. Python, Node.js and Go clients call the engine
 through the [native C ABI](client-interfaces.md#native-c-sdk), not through Opcon.
 
 Use `manifest --surface cli` (or `mcp` or `socket`) to obtain a projected

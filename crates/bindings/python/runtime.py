@@ -13,22 +13,19 @@ def validate_library():
     root = Path(__file__).resolve().parent
     info = json.loads((root / "_build.json").read_text())
     target = info["target"]
-    architecture = platform.machine().lower()
-    architecture = {"amd64": "x86_64", "arm64": "aarch64"}.get(architecture, architecture)
-    if (target["os"] != sys.platform or target["architecture"] != architecture
+    if (sys.platform != "linux" or platform.machine() != target["architecture"]
             or struct.calcsize("P") != 8):
         raise ImportError("Terminal Engine wheel does not match this operating system and architecture")
-    if sys.platform == "linux" and (minimum := target["minimum_glibc"]):
-        try:
-            libc = os.confstr("CS_GNU_LIBC_VERSION")
-        except (OSError, ValueError):
-            libc = None
-        if (not libc or tuple(map(int, libc.split()[1].split(".")))
-                < tuple(map(int, minimum.split(".")))):
-            raise ImportError(f"Terminal Engine wheel requires Linux with glibc {minimum} or newer")
-    name = {"linux": "libterminal_engine_bindings.so", "darwin": "libterminal_engine_bindings.dylib"}[sys.platform]
+    minimum = target["minimum_glibc"]
     try:
-        with (root / name).open("rb") as library:
+        libc = os.confstr("CS_GNU_LIBC_VERSION")
+    except (OSError, ValueError):
+        libc = None
+    if (not libc or tuple(map(int, libc.split()[1].split(".")))
+            < tuple(map(int, minimum.split(".")))):
+        raise ImportError(f"Terminal Engine wheel requires Linux with glibc {minimum} or newer")
+    try:
+        with (root / "libterminal_engine_bindings.so").open("rb") as library:
             hasher = hashlib.sha256()
             buffer = bytearray(128 * 1024)
             view = memoryview(buffer)

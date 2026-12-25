@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare real generated native clients and the installed Node SDK on one PTY fixture.
+"""Compare the generated Python client and the installed Node SDK on one PTY fixture.
 
-Example (reuse a release library and the repository-local Kotlin toolchain):
-  python3 crates/bindings/conformance/run.py --languages python swift kotlin \
+Example (reuse a release library):
+  python3 crates/bindings/conformance/run.py \
       --library target/bindings/python/libterminal_engine_bindings.so
 
 Add node to --languages with --node-package pointing to an installed @terminal-engine/node.
@@ -55,8 +55,7 @@ def fixture_expectations(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--languages", nargs="+", choices=("python", "swift", "kotlin", "node"),
-                        default=["python", "swift", "kotlin"])
+    parser.add_argument("--languages", nargs="+", choices=("python", "node"), default=["python"])
     parser.add_argument("--fixture", type=Path, default=Path(__file__).with_name("local-pty.tsv"))
     parser.add_argument("--library", type=Path, help="reuse an existing native SDK library")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "target/conformance")
@@ -73,33 +72,12 @@ def main():
     if args.node_package:
         environment["TERMINAL_ENGINE_NODE_PACKAGE"] = str(args.node_package.resolve())
     environment.setdefault("PYTHON", sys.executable)
-    environment.setdefault("CARGO_TARGET_DIR", str(ROOT / "target/graphics"))
-    archive = ROOT / "target/sources/ghostty.tar.gz"
-    dependencies = ROOT / "target/sources/deps"
-    if archive.is_file() and not environment.get("GHOSTTY_SOURCE_DIR"):
-        environment.setdefault("GHOSTTY_SOURCE_ARCHIVE", str(archive))
-    if dependencies.is_dir():
-        environment.setdefault("GHOSTTY_ZIG_SYSTEM_DIR", str(dependencies))
-    # Use local toolchains only when callers have not selected their own tools.
-    toolchain = ROOT / "target/native-language-toolchain"
-    if "kotlin" in args.languages and toolchain.is_dir():
-        environment.setdefault("JAVA_HOME", str(toolchain / "jdk"))
-        environment.setdefault("JNA_JAR", str(toolchain / "downloads/jna-5.18.1.jar"))
-        environment["PATH"] = os.pathsep.join([
-            str(toolchain / "kotlinc/bin"), str(Path(environment["JAVA_HOME"]) / "bin"),
-            environment.get("PATH", ""),
-        ])
-    native = [language for language in args.languages if language != "node"]
     generated = args.out_dir.resolve()
-    library = args.library.resolve() if args.library else None
-    if native:
+    if "python" in args.languages:
         command = [BINDINGS / "generate-bindings.sh", "--out-dir", generated]
-        if library:
-            command.extend(["--library", library])
-        generated = Path(execute(command + native, environment, args.timeout).strip())
-        if library is None:
-            extension = "dylib" if sys.platform == "darwin" else "so"
-            library = generated / native[0] / f"libterminal_engine_bindings.{extension}"
+        if args.library:
+            command.extend(["--library", args.library.resolve()])
+        generated = Path(execute([*command, "python"], environment, args.timeout).strip())
     results = {}
     for language in args.languages:
         if language == "python":
@@ -109,11 +87,8 @@ def main():
             ]))
             output = execute([environment["PYTHON"], BINDINGS / "python/conformance.py"],
                              client_environment, args.timeout)
-        elif language == "node":
-            output = execute(shlex.split(args.node_command), environment, args.timeout)
         else:
-            output = execute([BINDINGS / "run-language-proof.sh", language,
-                              "--library", library, "--out-dir", generated], environment, args.timeout)
+            output = execute(shlex.split(args.node_command), environment, args.timeout)
         markers = [line.removeprefix("CONFORMANCE_JSON=") for line in output.splitlines()
                    if line.startswith("CONFORMANCE_JSON=")]
         if len(markers) != 1:

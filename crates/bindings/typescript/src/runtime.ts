@@ -1,5 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
-import { loadBridge, target } from './platform';
+import { loadBridge } from './platform';
 
 interface Field { name: string; type: string; default?: unknown }
 interface Spec { kind: string; fields?: Field[]; variants?: { name: string; fields: Field[] }[] }
@@ -9,8 +9,6 @@ interface NativeResult { status: number; data: Buffer }
 // An undefined buffer reports a gap: the range, event count and output bytes that were discarded.
 type EventCallback = (sequence: bigint, bytes: Buffer | undefined, last: bigint, events: bigint, outputBytes: bigint) => void;
 interface Bridge {
-  /** The npm target that this bridge was compiled for. */
-  readonly target: string;
   /** False when an environment variable selected a replacement library. */
   readonly bundled: boolean;
   validate(schema: Buffer): NativeResult;
@@ -52,13 +50,12 @@ function checkBundledLibrary(features: string[]): void {
   const info = record(JSON.parse(new Reader(result.data).decode('String') as string));
   const same = Array.isArray(info.features) && info.features.length === features.length && features.every(name => (info.features as unknown[]).includes(name));
   if (info.engine_version !== version || !same) {
-    throw new InternalError(`The bundled Terminal Engine library ${info.engine_version} (${info.features}) does not match @terminal-engine/node ${version} (${features}). Reinstall matching packages.`);
+    throw new InternalError(`The bundled Terminal Engine library ${info.engine_version} (${info.features}) does not match @terminal-engine/node ${version} (${features}). Reinstall the package.`);
   }
 }
 /** Check the loaded library before any typed call. A replacement library can have another engine
  * version and additional methods, but must keep every feature, type and method of this package. */
 export function configure(expected: Schema): void {
-  if (bridge.target !== target) throw new InternalError(`The native bridge for ${bridge.target} does not match this ${target} runtime`);
   if (bridge.bundled) checkBundledLibrary(expected.features);
   const compatible = bridge.validate(Buffer.from(JSON.stringify(expected)));
   if (compatible.status) throw new InternalError(`Incompatible Terminal Engine library: ${compatible.data.toString('utf8')}`);

@@ -1,4 +1,7 @@
-"""Check every generated declaration against the loaded native SDK and baseline."""
+"""Check every generated declaration against the loaded native SDK.
+
+Usage: parity.py SCHEMA_JSON CLIENT_ROOT
+"""
 
 import ctypes
 import dataclasses
@@ -10,10 +13,9 @@ import re
 import sys
 import terminal_engine_bindings as te
 
-baseline = json.loads(Path(sys.argv[1]).read_text())
-installed = json.loads(Path(sys.argv[2]).read_text())
-assert set(baseline['features']).issubset(json.loads(te.native_build_info())['features'])
-assert Path(te.__file__).resolve().is_relative_to(Path(sys.argv[3]).resolve()), te.__file__
+schema = json.loads(Path(sys.argv[1]).read_text())
+assert schema['features'] == json.loads(te.native_build_info())['features']
+assert Path(te.__file__).resolve().is_relative_to(Path(sys.argv[2]).resolve()), te.__file__
 buffer = te._Buffer()
 try:
     status = te._lib.te_sdk_schema(ctypes.byref(buffer))
@@ -21,11 +23,11 @@ try:
     native = json.loads(ctypes.string_at(buffer.data, buffer.len))
 finally:
     te._lib.te_interop_buffer_free(buffer)
-assert native == installed, 'Loaded library differs from its installed schema'
-assert te._types == baseline['types'], 'Generated client omitted or changed SDK types'
+assert native == schema, 'Loaded library differs from its installed schema'
+assert te._types == schema['types'], 'Generated client omitted or changed SDK types'
 assert set(te._methods) == {
     ((method['owner'] + '.' if method['owner'] else '') + method['name']).encode('ascii')
-    for method in baseline['methods']
+    for method in schema['methods']
 }, 'Generated client omitted or added method bindings'
 
 primitives = {
@@ -58,7 +60,7 @@ def fields_match(cls, fields):
         assert actual_field.default == field.get('default', dataclasses.MISSING), (cls, field)
 
 
-for name, descriptor in baseline['types'].items():
+for name, descriptor in schema['types'].items():
     assert name in te.__all__, name
     cls = getattr(te, name)
     assert isinstance(cls, type), name
@@ -89,7 +91,7 @@ for name, descriptor in baseline['types'].items():
         raise AssertionError(('Unknown schema type kind', name, kind))
 
 available = {(m['owner'], m['name']): m for m in native['methods']}
-for method in baseline['methods']:
+for method in schema['methods']:
     owner, name = method['owner'], method['name']
     assert available[owner, name] == method, (owner, name)
     target = getattr(te, owner) if owner else te
@@ -106,4 +108,4 @@ for method in baseline['methods']:
     key = ((owner + '.' if owner else '') + name).encode('ascii')
     arguments = ([] if method['static'] else [owner]) + [a['type'] for a in method['args']]
     assert te._methods[key] == (arguments, method['return'], method['error']), key
-print(f"Python loaded API parity: {len(baseline['methods'])} methods, {len(baseline['types'])} types")
+print(f"Python loaded API parity: {len(schema['methods'])} methods, {len(schema['types'])} types")

@@ -266,21 +266,8 @@ do not label these CPU intervals as GPU execution time.
 ## Rendering checks
 
 Run `cargo run --release --locked --no-default-features --features render-cpu,render-gpu --example gpu_portability -- --backend vulkan`
-on a Vulkan host. Use `metal` on macOS or `dx12` on Windows. The probe requires
-a hardware adapter. The shared CI entry point compiles and links native Vulkan, Metal and optional DX12 consumers.
-For a hosted diagnostic, use `gh workflow run ci.yml --ref main -f mode=gpu -f gpu_scope=portable`.
-Add `-f windows=true` for DX12, or select `gpu_scope=dx12` for DX12 only.
-Only trusted upstream `main` with `hardware=true` can run the physical Metal probe.
-The final integration check requires each selected receipt.
-The public `scripts/check-gpu-portability.sh` commands use the same graph locally.
-Prepare the pinned Gihon program with `python3 -B scripts/gihon.py --prepare-crate` before the first local check.
-
-For local compilation without linking or GPU access, run
-`scripts/check-gpu-portability.sh prepare --target aarch64-apple-darwin` once,
-then `scripts/check-gpu-portability.sh check --target aarch64-apple-darwin`.
-Use `x86_64-pc-windows-gnu` for Windows. Preparation uses a private Rust toolchain
-under the Cargo target directory. For offline checks, cache the source archive
-and set `GHOSTTY_ZIG_SYSTEM_DIR` to the populated Zig package directory.
+on a Vulkan host. The probe requires a hardware adapter. The example also accepts `metal` on macOS and `dx12` on Windows.
+Releases do not run these checks. macOS and Windows are not tested or packaged.
 
 Run `cargo run --release --no-default-features --features render-cpu,render-gpu --example render_scale -- gpu scale`
 for eight active sessions, scrolling, alternate-screen updates and a 3840 × 2156

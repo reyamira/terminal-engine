@@ -224,12 +224,6 @@ It also requires no child or PTY descriptor retention.
 RSS limits include allocator caches; they do not prove live-object growth or hours-long stability.
 Captures record the binary hash, CPU affinity, allocator settings, and selected resource budgets.
 
-Check the comparators without engine workloads:
-
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-perf.py
-```
-
 
 ## On-demand fault and endurance checks
 

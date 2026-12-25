@@ -68,7 +68,6 @@ def main():
     check = commands.add_parser('check')
     check.add_argument('library', type=Path)
     check.add_argument('schema', type=Path)
-    check.add_argument('--baseline', type=Path)
     args = parser.parse_args()
     if args.command == 'build':
         features = ['local', *(name.lower() for name in ('REMOTE', 'DEVICE', 'DIRECTORY')
@@ -79,8 +78,6 @@ def main():
         if args.command == 'check':
             if schema != json.loads(args.schema.read_text()):
                 raise ValueError('installed schema does not match the shared library')
-            if args.baseline:
-                compatible(json.loads(args.baseline.read_text()), schema)
             print('--' + schema['features'][-1] if len(schema['features']) > 1 else '')
             return
         for feature in filter(None, args.features.split(',')):

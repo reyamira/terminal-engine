@@ -1,0 +1,81 @@
+# Release files. scripts/release.sh builds them in the container of scripts/release.Dockerfile.
+project = "terminal-engine"
+
+[defaults]
+toolchain = "release-container"
+target = "x86_64-unknown-linux-gnu"
+isolated = true
+environment = ["TOOL_IMAGE", "VERSION"]
+
+[files]
+engine = [
+    "Cargo.toml", "Cargo.lock", "README.md", "LICENSE-APACHE", "LICENSE-MIT", "build.rs", "src", "examples", "tests",
+    "resources", "crates/native", "crates/vendor", "crates/remote", "scripts/native-build-env.sh",
+]
+sdk = ["crates/c", "crates/bindings"]
+browser = ["crates/wasm", "crates/c/native_package.py", "crates/bindings/licenses"]
+
+[products.c]
+tracked_groups = ["engine", "sdk"]
+filename = "terminal-engine-c-${VERSION}-x86_64-unknown-linux-gnu-directory.tar.gz"
+command = ["bash", "-euc", '''
+export CARGO_TARGET_DIR=/cache/cargo/c
+out=$(mktemp -d)
+bash crates/c/package.sh --directory --out-dir "$out"
+mv "$out"/*.tar.gz "$GIHON_OUTPUT"
+''']
+
+[products.python]
+dependencies = ["c"]
+tracked_groups = ["sdk"]
+# release.sh restores the + of the local version, which Gihon does not accept in a file name.
+filename = "terminal_engine_bindings-${VERSION}_directory-py3-none-linux_x86_64.whl"
+command = ["bash", "-euc", '''
+sdk=$(mktemp -d) out=$(mktemp -d)
+tar -xzf "$GIHON_DEP_c" -C "$sdk" --strip-components=1
+bash crates/bindings/package-python.sh --directory --library "$sdk/lib/libterminal_engine_interop.so.1" \
+    --skip-verification --out-dir "$out/work" --wheel-dir "$out"
+mv "$out"/*.whl "$GIHON_OUTPUT"
+''']
+
+[products.node]
+dependencies = ["c"]
+tracked_groups = ["sdk"]
+filename = "terminal-engine-node-${VERSION}-x86_64-unknown-linux-gnu.tgz"
+command = ["bash", "-euc", '''
+sdk=$(mktemp -d) out=$(mktemp -d)
+tar -xzf "$GIHON_DEP_c" -C "$sdk" --strip-components=1
+bash crates/bindings/typescript/package.sh --bundle "$sdk" "$out"
+mv "$out"/*.tgz "$GIHON_OUTPUT"
+''']
+
+[products.go]
+dependencies = ["c"]
+tracked_groups = ["sdk"]
+filename = "terminal-engine-go-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+command = ["bash", "-euc", '''
+sdk=$(mktemp -d) out=$(mktemp -d)
+tar -xzf "$GIHON_DEP_c" -C "$sdk" --strip-components=1
+python3 crates/bindings/go/package.py "$sdk" "$out"
+mv "$out"/*.tar.gz "$GIHON_OUTPUT"
+''']
+
+[products.npm]
+tracked_groups = ["engine", "browser"]
+filename = "reyamira-terminal-engine-${VERSION}.tgz"
+command = ["bash", "-euc", '''
+export CARGO_TARGET_DIR=/cache/cargo/npm
+out=$(mktemp -d)
+bash crates/wasm/package.sh "$out"
+mv "$out"/*.tgz "$GIHON_OUTPUT"
+''']
+
+[products.host]
+tracked_groups = ["engine", "browser"]
+filename = "terminal-engine-browser-host-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+command = ["bash", "-euc", '''
+export CARGO_TARGET_DIR=/cache/cargo/host
+out=$(mktemp -d)
+bash crates/wasm/host/package.sh "$out"
+mv "$out"/*.tar.gz "$GIHON_OUTPUT"
+''']

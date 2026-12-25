@@ -216,8 +216,8 @@ Claim explicitly before writing. After a cancelled or failed write, query
 the receipt and reclaim or release. `close` releases the writer without
 closing other targets. Never automatically retry uncertain input.
 
-For Python, Swift and Kotlin, use
-`crates/bindings/generate-bindings.sh --device python swift kotlin`.
+For Python, use
+`crates/bindings/generate-bindings.sh --device python`.
 
 ## Private session directory
 
