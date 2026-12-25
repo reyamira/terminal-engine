@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only # Half the disk use. Backtraces keep file names and lines.
+      CI_TEST_ARGS: --locked --workspace
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,23 +37,29 @@ jobs:
         uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           components: rustfmt
-      - if: steps.changes.outputs.docs != 'true'
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-          use-cache: false # It would save one more cache in every run. rust-cache keeps the built library.
-      # The Git tree ID changes with each name, mode or content in the Ghostty crate.
+      # The tree ID covers every file name, mode and content in the Ghostty crate.
       - id: ghostty
         if: steps.changes.outputs.docs != 'true'
         run: |
-          tree=$(git rev-parse --verify HEAD:crates/native/libghostty-vt-sys)
+          crate=crates/native/libghostty-vt-sys
+          tree=$(git rev-parse --verify "HEAD:$crate")
+          zig=$(sed -nE 's/^pub const ZIG_VERSION: &str = "([0-9]+\.[0-9]+\.[0-9]+)";$/\1/p' "$crate/native/inputs.rs")
+          : "${zig:?Missing Zig version in $crate/native/inputs.rs}"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "zig=$zig" >> "$GITHUB_OUTPUT"
+      - if: steps.changes.outputs.docs != 'true'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.ghostty.outputs.zig }}
+          use-cache: false # It would save one more cache in every run. rust-cache keeps the built library.
       - id: cache
         if: steps.changes.outputs.docs != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The action adds the job, Rust version, manifests and Cargo.lock to this key.
-          key: ${{ steps.ghostty.outputs.tree }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          # rust-cache includes Rust, OS, architecture and CARGO_* (including the debug profile)
+          # in the restore key. Cargo config, manifests and dependencies refine the exact key.
+          key: ${{ steps.ghostty.outputs.tree }}-zig-${{ steps.ghostty.outputs.zig }}
+          env-vars: CI_TEST_ARGS LIBGHOSTTY_VT_SYS_ GHOSTTY_ TERMINAL_ENGINE_GLIBC TE_NATIVE_CFLAGS TE_PRIVATE_BUILD ZIG
           cache-workspace-crates: true
           lookup-only: ${{ github.event_name == 'push' }}
           save-if: ${{ github.event_name == 'push' }}
@@ -61,8 +68,13 @@ jobs:
       - if: steps.changes.outputs.docs != 'true'
         run: find crates/native/libghostty-vt-sys -exec touch -h -d @1 {} +
       - if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
-        run: cargo test --locked --workspace --no-run
+        run: cargo test ${{ env.CI_TEST_ARGS }} --no-run
       - if: github.event_name == 'pull_request' && steps.changes.outputs.docs != 'true'
         run: cargo fmt --all --check
       - if: github.event_name == 'pull_request' && steps.changes.outputs.docs != 'true'
-        run: cargo test --locked --workspace
+        run: |
+          # Include partial restores, but avoid logging every missing fingerprint on cold builds.
+          if [[ -d target/debug/.fingerprint || -d target/debug/build ]]; then
+            export CARGO_LOG=cargo::core::compiler::fingerprint=info,cargo::compiler::fingerprint=info
+          fi
+          cargo test ${{ env.CI_TEST_ARGS }}

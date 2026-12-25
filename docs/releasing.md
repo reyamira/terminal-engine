@@ -73,6 +73,10 @@ bash scripts/build-release.sh
 
 This needs Linux x86_64, Git and Docker. It works on any branch and publishes nothing.
 The files are in `target/release-files/VERSION`, where VERSION is the version of the checkout.
+The container uses `target/release-cache` by default. The local build runner sets `TE_RELEASE_CACHE` outside the checkout.
+Local SDK and browser scripts use `target/packaging` unless you set `CARGO_TARGET_DIR`.
+For a local crates.io dry run, use `cargo verify-release` from the repository root.
+It uses `target/verify-release` and publishes nothing. The verification runner uses its own `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR`.
 
 ## One-time setup
 

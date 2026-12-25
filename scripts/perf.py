@@ -2,9 +2,9 @@
 """Capture real release workloads and compare repeated measurements, without builds.
 
 Examples (use the same release profile, features and idle host for both captures):
-  scripts/perf.py record --workload session --label release,recording --output before.jsonl -- target/graphics/release/examples/session_perf 2 64 4
-  scripts/perf.py record --workload remote --label release --output remote.jsonl -- target/graphics/release/examples/remote_perf --quick
-  scripts/perf.py record --workload rendering --label release,render-cpu --output render.jsonl -- target/graphics/release/examples/render_scale cpu scale
+  scripts/perf.py record --workload session --label release,recording --output before.jsonl -- target/bench/release/examples/session_perf 2 64 4
+  scripts/perf.py record --workload remote --label release --output remote.jsonl -- target/bench/release/examples/remote_perf --quick
+  scripts/perf.py record --workload rendering --label release,render-cpu --output render.jsonl -- target/bench/release/examples/render_scale cpu scale
   scripts/perf.py compare before.jsonl after.jsonl
 
 Use import to normalize existing stdout files. Imported files have unrecorded host

@@ -3,8 +3,8 @@
 
 Build pty_scale in release mode with shared-io first. Use the same build profile,
 features, host, CPU settings and idle system for both captures. Example:
-  python3 scripts/pty-perf.py record --binary target/graphics/release/examples/pty_scale --output before.jsonl
-  python3 scripts/pty-perf.py record --binary target/graphics/release/examples/pty_scale --output after.jsonl
+  python3 scripts/pty-perf.py record --binary target/bench/release/examples/pty_scale --output before.jsonl
+  python3 scripts/pty-perf.py record --binary target/bench/release/examples/pty_scale --output after.jsonl
   python3 scripts/pty-perf.py compare before.jsonl after.jsonl
 
 Existing flat pty_scale JSONL files also work. Their host/build compatibility is

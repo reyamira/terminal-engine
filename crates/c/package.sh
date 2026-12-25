@@ -28,7 +28,9 @@ done
 export LC_ALL=C
 umask 022
 python=${PYTHON:-python3}
-out_dir=${out_dir:-${CARGO_TARGET_DIR:-$root/target/graphics}/packages}
+source "$root/scripts/native-build-env.sh"
+te_native_build_env "$root"
+out_dir=${out_dir:-$CARGO_TARGET_DIR/packages}
 mkdir -p "$out_dir"
 out_dir=$(cd "$out_dir" && pwd)
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$here/Cargo.toml")

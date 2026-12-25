@@ -18,16 +18,35 @@ For releases, see [releasing](releasing.md).
 ## Build and examples
 
 Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.1, `curl` and `tar`. macOS is not tested or packaged. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
-Set `ZIG_GLOBAL_CACHE_DIR` to an absolute path to reuse Zig's cache across
-workspaces. Keep this cache separate from the pinned release inputs.
+Cargo uses the baseline CPU and shares `target/zig-global-cache` across local builds.
+The first build after changing these defaults can rebuild Ghostty. Explicit environment
+variables override the defaults. Set experimental options on one command, not in the shell profile.
+
+From the repository root, use `cargo perf-run` for release-mode benchmarks and
+`cargo verify-release` for the crates.io dry run. They use `target/bench` and
+`target/verify-release` respectively, separate from normal development builds.
+
+### Why did Cargo rebuild?
+
+Add `-v` to the focused command before running it. Cargo prints `Dirty` and the
+reason before compilation starts. For more detail, enable fingerprint logging:
+
+```sh
+CARGO_LOG=cargo::core::compiler::fingerprint=info,cargo::compiler::fingerprint=info cargo test --locked -p terminal-engine-operations --test persistent
+```
+
+This runs the test, not a simulation. Check the first changed dependency before
+clearing any cache. A missing artifact is different from a changed build input.
+
+### Examples
 
 ```sh
 cargo run -p terminal-engine --example replay
 cargo run -p terminal-engine --example live
 cargo run -p terminal-engine --no-default-features --features render-cpu --example headless
-cargo run --release --locked -p terminal-engine --features recording,recognition,persistence,automation --example ingest
-cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- dedicated 32
-cargo run --release --locked -p terminal-engine --features shared-io --example pty_scale -- sharded 32
+cargo perf-run -p terminal-engine --features recording,recognition,persistence,automation --example ingest
+cargo perf-run -p terminal-engine --features shared-io --example pty_scale -- dedicated 32
+cargo perf-run -p terminal-engine --features shared-io --example pty_scale -- sharded 32
 EGL_PLATFORM=surfaceless cargo run -p terminal-engine --features native-offscreen --example gpu
 ```
 
