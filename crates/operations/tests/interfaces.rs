@@ -100,8 +100,16 @@ impl Drop for Process {
 }
 
 #[test]
-fn cli_batch_runs_all_six_operations() {
+fn cli_batch_rejects_contract_drift_before_running_session_operations() {
+    use terminal_engine_operations::{Surface, contract::TerminalContract};
     let mut process = Process::new(&["--allow-control", "batch"]);
+    let mut pin =
+        serde_json::to_value(TerminalContract::registry().identity(Surface::Cli)).unwrap();
+    pin["fingerprint"] = json!("drift");
+    process.send(json!({"tool":"spawn","arguments":{"executable":"/bin/sh"},"contract":pin}));
+    assert_eq!(process.read()["error"]["code"], "contract_mismatch");
+    process.send(json!({"tool":"observe"}));
+    assert_eq!(process.read()["error"]["code"], "missing_session");
     let spawned = process.call("spawn", json!({"executable":"/bin/sh","args":["-c","read value; printf 'cli:%s\\n' \"$value\"; read hold"]}));
     let id = spawned["session"]["id"].clone();
     process.call("send", json!({"text":"ready\n"}));
@@ -192,7 +200,7 @@ fn mcp_enforces_host_permissions() {
 
 #[cfg(feature = "mcp")]
 #[test]
-fn mcp_stdio_runs_operations_and_cancels_wait() {
+fn mcp_stdio_checks_pins_runs_operations_and_cancels_wait() {
     let mut process = Process::new(&["--allow-control", "mcp"]);
     process.initialize();
     let tools = process.rpc(2, "tools/list", json!({}));
@@ -219,6 +227,7 @@ fn mcp_stdio_runs_operations_and_cancels_wait() {
     assert_eq!(captured["snapshot"]["session"]["id"], id);
     assert_eq!(captured["evidence"]["condition_matched"], true);
     assert_eq!(captured["evidence"]["input_delivery"], Value::Null);
+    check_mcp_resize_pins(&mut process, &tools, &spawned);
     process.send(
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait","arguments":{
             "id":id,"condition":{"visible_text":"never-produced"},"timeout_ms":30_000
@@ -286,33 +295,11 @@ fn socket_schema_is_explicit_and_connect_help_uses_its_projection() {
     assert!(help.contains("attach"));
 }
 
-#[test]
-fn cli_pin_mismatch_prevents_mutation() {
-    use terminal_engine_operations::{Surface, contract::TerminalContract};
-    let mut process = Process::new(&["--allow-control", "batch"]);
-    let mut pin =
-        serde_json::to_value(TerminalContract::registry().identity(Surface::Cli)).unwrap();
-    pin["fingerprint"] = json!("drift");
-    process.send(json!({"tool":"spawn","arguments":{"executable":"/bin/sh"},"contract":pin}));
-    assert_eq!(process.read()["error"]["code"], "contract_mismatch");
-    process.send(json!({"tool":"observe"}));
-    assert_eq!(process.read()["error"]["code"], "missing_session");
-}
-
 #[cfg(feature = "mcp")]
-#[test]
-fn mcp_pins_prevent_resize_and_preserve_legacy_calls() {
+fn check_mcp_resize_pins(process: &mut Process, tools: &Value, spawned: &Value) {
     use opcon::rmcp::CONTRACT_META;
-    let mut process = Process::new(&["--allow-control", "mcp"]);
-    process.initialize();
-    let tools = process.rpc(2, "tools/list", json!({}));
     let pin = tools["tools"][0]["_meta"][CONTRACT_META].clone();
-    let spawned = process.tool(
-        3,
-        "spawn",
-        json!({"program":"/bin/sh","args":["-c","read hold"]}),
-    );
-    let id = spawned["session"]["id"].clone();
+    let id = &spawned["session"]["id"];
     for (index, field) in ["version", "surface", "fingerprint"]
         .into_iter()
         .enumerate()
@@ -355,7 +342,6 @@ fn mcp_pins_prevent_resize_and_preserve_legacy_calls() {
     );
     assert_ne!(resized["isError"], true, "{resized}");
     assert_eq!(resized["structuredContent"]["session"]["columns"], 91);
-    process.tool(23, "terminate", json!({"id":id}));
 }
 
 #[cfg(feature = "mcp")]

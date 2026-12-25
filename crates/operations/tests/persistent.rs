@@ -287,13 +287,6 @@ fn host_permissions_apply_after_a_client_claims_input() {
     connection.call("observe", json!({}));
     host.stop();
     child_gone(&spawned);
-    let mut read_only = Host::start(&[]);
-    Connection::new(&read_only.socket).denied(
-        "spawn",
-        json!({"executable":"/bin/sh"}),
-        "permission_denied",
-    );
-    read_only.stop();
 }
 
 #[test]
@@ -341,8 +334,10 @@ fn cli_connection_modes_preserve_sessions_and_use_cli_projection() {
     host.stop();
 }
 
-#[test]
-fn socket_paths_are_private_and_never_overwrite_existing_entries() {
+#[tokio::test]
+async fn socket_paths_are_private_and_never_overwrite_existing_entries() {
+    use terminal_engine_operations::local_socket::SocketGuard;
+
     let directory = tempfile::tempdir().unwrap();
     let directory = directory.path().canonicalize().unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
@@ -359,14 +354,11 @@ fn socket_paths_are_private_and_never_overwrite_existing_entries() {
         public.join("host.sock"),
         PathBuf::from("relative.sock"),
     ] {
-        let status = Command::new(env!("CARGO_BIN_EXE_terminal-engine-operations"))
-            .args(["serve", "--socket", path.to_str().unwrap()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(!status.success(), "must reject {}", path.display());
+        assert!(
+            SocketGuard::bind(&path).is_err(),
+            "must reject {}",
+            path.display()
+        );
     }
     assert_eq!(fs::read_to_string(existing).unwrap(), "preserve");
     assert!(!directory.join("host.sock").exists());
@@ -378,7 +370,13 @@ fn socket_paths_are_private_and_never_overwrite_existing_entries() {
         .status()
         .unwrap();
     assert!(!status.success());
-    Connection::new(&host.socket).call("list", json!({}));
+    let mut client = Connection::new(&host.socket);
+    client.call("list", json!({}));
+    client.denied(
+        "spawn",
+        json!({"executable":"/bin/sh"}),
+        "permission_denied",
+    );
     host.stop();
 }
 
@@ -637,6 +635,7 @@ fn socket_cli_discovers_drift_without_unpinning_mutations() {
     let mismatch = json!({"ok":false,"error":{
         "code":"contract_mismatch","message":"The operation contract does not match."
     }});
+    let wrong = json!({"version":0});
     assert_eq!(
         exchange(
             &["manifest"],
@@ -648,16 +647,24 @@ fn socket_cli_discovers_drift_without_unpinning_mutations() {
     assert_eq!(
         exchange(
             &["batch"],
-            &[discovery.clone(), json!({"tool":"claim"})],
+            &[
+                discovery.clone(),
+                json!({"tool":"claim"}),
+                json!({"tool":"manifest","contract":wrong}),
+            ],
             vec![
                 (discovery.clone(), discovered.clone()),
                 (
                     json!({"tool":"claim","arguments":{},"contract":identity}),
                     mismatch.clone(),
                 ),
+                (
+                    json!({"tool":"manifest","arguments":{},"contract":wrong}),
+                    mismatch.clone(),
+                ),
             ],
         ),
-        vec![discovered.clone(), mismatch.clone()]
+        vec![discovered.clone(), mismatch.clone(), mismatch]
     );
     // The peer, not the compiled client, validates an explicit contract pin.
     let mut explicit = identity.clone();
@@ -690,18 +697,6 @@ fn socket_cli_discovers_drift_without_unpinning_mutations() {
             ],
         ),
         vec![discovered]
-    );
-    let wrong = json!({"version":0});
-    assert_eq!(
-        exchange(
-            &["batch"],
-            &[json!({"tool":"manifest","contract":wrong})],
-            vec![(
-                json!({"tool":"manifest","arguments":{},"contract":wrong}),
-                mismatch.clone(),
-            )],
-        ),
-        vec![mismatch]
     );
 }
 

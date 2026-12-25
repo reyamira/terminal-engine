@@ -10,6 +10,13 @@ on:
         description: New stable version, for example 2.1.0
         required: true
         type: string
+      runner:
+        description: Build and verification runners
+        type: choice
+        default: Local
+        options:
+          - Local
+          - GitHub-hosted
 
 permissions: {}
 
@@ -42,7 +49,7 @@ jobs:
 
   build:
     needs: prepare
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner == 'Local' && 'te-build' || 'ubuntu-24.04' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -75,7 +82,7 @@ jobs:
   # Compile the packaged crates here, where no publishing credential exists.
   verify:
     needs: prepare
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner == 'Local' && 'te-verify' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     permissions:
       contents: read

@@ -29,16 +29,6 @@ enum Target {
 }
 
 impl Target {
-    fn is_remote(&self) -> bool {
-        match self {
-            Self::Local(_) => false,
-            #[cfg(all(feature = "persistent", unix))]
-            Self::Remote(_) => true,
-            #[cfg(feature = "remote")]
-            Self::Network(_) => false,
-        }
-    }
-
     async fn call(
         &mut self,
         tool: &str,
@@ -64,7 +54,7 @@ impl Target {
     }
 }
 
-fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli) -> Command {
+fn parse() -> Result<(clap::ArgMatches, Option<Cli>), Box<dyn std::error::Error>> {
     let allowed = vec![
         "spawn",
         "send",
@@ -108,14 +98,57 @@ fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli
         .arg(Arg::new("pending-limit").long("pending-limit").global(true)
             .value_parser(clap::value_parser!(std::num::NonZeroUsize))
             .help("Maximum concurrent pending operations; default 128"))
-        .subcommand_required(true)
-        .subcommands(cli.commands())
-        .subcommand(Command::new("batch").about("Run CLI-projected JSON-line calls in one session owner"))
-        .subcommand(Command::new("repl").about("Run generated CLI commands, one shell-quoted line at a time; quit exits"))
-        .subcommand(Command::new("schema").about("Print independent projected tool definitions")
-            .arg(Arg::new("surface").long("surface").value_parser(surfaces.clone()).default_value("mcp")))
-        .subcommand(Command::new("manifest").about("Print a surface manifest and fingerprint")
-            .arg(Arg::new("surface").long("surface").value_parser(surfaces.clone()).default_value("mcp")));
+        .subcommand_required(true);
+
+    // Let clap consume global options and their values first. The real parse below
+    // still owns validation, suggestions and help, including `help connect ...`.
+    let probe = command
+        .clone()
+        .allow_external_subcommands(true)
+        .try_get_matches()
+        .ok();
+    let mode = probe.as_ref().and_then(clap::ArgMatches::subcommand_name);
+    let cli = match mode {
+        #[cfg(all(feature = "persistent", unix))]
+        Some("serve" | "connect") => None,
+        #[cfg(feature = "remote")]
+        Some("remote") => None,
+        #[cfg(feature = "mcp")]
+        Some("mcp") => None,
+        #[cfg(feature = "typescript")]
+        Some("typescript") => None,
+        Some("batch" | "schema" | "manifest") => None,
+        _ => Some(Cli::new(TerminalContract::try_registry()?)?),
+    };
+    let command = command
+        .subcommands(cli.iter().flat_map(Cli::commands))
+        .subcommand(
+            Command::new("batch").about("Run CLI-projected JSON-line calls in one session owner"),
+        )
+        .subcommand(
+            Command::new("repl")
+                .about("Run generated CLI commands, one shell-quoted line at a time; quit exits"),
+        )
+        .subcommand(
+            Command::new("schema")
+                .about("Print independent projected tool definitions")
+                .arg(
+                    Arg::new("surface")
+                        .long("surface")
+                        .value_parser(surfaces.clone())
+                        .default_value("mcp"),
+                ),
+        )
+        .subcommand(
+            Command::new("manifest")
+                .about("Print a surface manifest and fingerprint")
+                .arg(
+                    Arg::new("surface")
+                        .long("surface")
+                        .value_parser(surfaces.clone())
+                        .default_value("mcp"),
+                ),
+        );
     #[cfg(feature = "mcp")]
     let command = command.subcommand(
         Command::new("mcp")
@@ -126,6 +159,17 @@ fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli
                     .action(ArgAction::SetTrue),
             ),
     );
+    #[cfg(all(feature = "persistent", unix))]
+    let socket_cli = if matches!(mode, Some("connect" | "help") | None) {
+        let registry = persistent::contract::SocketContract::try_registry()?;
+        let surface = persistent::contract::surface();
+        Some(Cli::from_metadata(
+            registry.operations(surface.clone()),
+            registry.tools(surface),
+        )?)
+    } else {
+        None
+    };
     #[cfg(all(feature = "persistent", unix))]
     let command = command
         .after_help("serve keeps sessions after clients disconnect. Use serve --socket /absolute/private-dir/host.sock.\nUse connect --socket PATH batch or repl. Spawn attaches but does not claim input.\nClaim input before changing the session or document capture. EOF does not end hosted sessions.\nDocument commands require --allow document. Starting capture also requires explicit consent and retention limits.\nCapture continues until document_stop, document_clear, or termination. Use schema --surface socket for socket definitions.")
@@ -139,7 +183,7 @@ fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli
             .arg(Arg::new("input").long("input").action(ArgAction::SetTrue).requires("attach")
                 .help("Explicitly claim input for this connection"))
             .subcommand_required(true)
-            .subcommands(socket_cli.commands())
+            .subcommands(socket_cli.iter().flat_map(Cli::commands))
             .subcommand(Command::new("batch").about("Exchange socket-projected JSON lines with the host"))
             .subcommand(Command::new("repl").about("Run generated socket commands; quit disconnects")));
     #[cfg(feature = "typescript")]
@@ -155,7 +199,9 @@ fn command(cli: &Cli, #[cfg(all(feature = "persistent", unix))] socket_cli: &Cli
     );
     #[cfg(feature = "remote")]
     let command = command.subcommand(remote_cli::command());
-    command
+    #[cfg(all(feature = "persistent", unix))]
+    let cli = cli.or(socket_cli);
+    Ok((command.get_matches(), cli))
 }
 
 fn permissions(matches: &clap::ArgMatches) -> Result<Permissions, Failure> {
@@ -251,20 +297,20 @@ fn contract_pin(matches: &clap::ArgMatches) -> Result<Option<Value>, Failure> {
         })
         .transpose()
 }
+#[cfg(all(feature = "persistent", unix))]
 fn empty_arguments() -> Value {
     json!({})
 }
 
 async fn lines(
     client: &mut Target,
-    cli: &Cli,
-    repl: bool,
+    repl: Option<&Cli>,
     pin: Option<&Value>,
     cancellation: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
-        if repl {
+        if repl.is_some() {
             eprint!("terminal> ");
         }
         let line = tokio::select! {
@@ -274,10 +320,10 @@ async fn lines(
         if line.trim().is_empty() {
             continue;
         }
-        if repl && matches!(line.trim(), "quit" | "exit") {
+        if repl.is_some() && matches!(line.trim(), "quit" | "exit") {
             break;
         }
-        let call: Result<ProjectedCall, Box<dyn std::error::Error>> = if repl {
+        let call: Result<ProjectedCall, Box<dyn std::error::Error>> = if let Some(cli) = repl {
             match shlex::split(&line) {
                 Some(arguments) => match Command::new("terminal")
                     .subcommands(cli.commands())
@@ -325,20 +371,7 @@ async fn lines(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::new(TerminalContract::try_registry()?)?;
-    #[cfg(all(feature = "persistent", unix))]
-    let socket_cli = {
-        let registry = persistent::contract::SocketContract::try_registry()?;
-        let manifest = registry.manifest(persistent::contract::surface());
-        Cli::from_metadata(
-            Value::Array(manifest.operations),
-            Value::Array(manifest.tools),
-        )?
-    };
-    #[cfg(all(feature = "persistent", unix))]
-    let matches = command(&cli, &socket_cli).get_matches();
-    #[cfg(not(all(feature = "persistent", unix)))]
-    let matches = command(&cli).get_matches();
+    let (matches, cli) = parse()?;
     let (mode, options) = matches.subcommand().expect("required subcommand");
     if matches!(mode, "schema" | "manifest") {
         let manifest = projection::manifest(surface(options))?;
@@ -457,19 +490,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         #[cfg(not(all(feature = "persistent", unix)))]
         let (mut target, mode) = (Target::Local(local_client(&matches)?), mode);
-        #[cfg(all(feature = "persistent", unix))]
-        let cli = if target.is_remote() {
-            &socket_cli
-        } else {
-            &cli
-        };
-        #[cfg(not(all(feature = "persistent", unix)))]
-        let cli = &cli;
+        let cli = || cli.as_ref().expect("generated CLI for this command");
         if matches!(mode, "batch" | "repl") {
             lines(
                 &mut target,
-                cli,
-                mode == "repl",
+                (mode == "repl").then(cli),
                 pin.as_ref(),
                 cancellation.clone(),
             )
@@ -482,7 +507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 &matches
             };
-            let (tool, arguments) = invocation(cli, parent)?;
+            let (tool, arguments) = invocation(cli(), parent)?;
             let result = target
                 .call(&tool, arguments, pin.as_ref(), cancellation.clone())
                 .await;
