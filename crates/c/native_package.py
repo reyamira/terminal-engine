@@ -101,7 +101,9 @@ def source_record(profile):
     """Describe the inputs of a library that this checkout just built."""
     pins = dict(re.findall(r'^pub const (\w+): &str = "([^"]*)";',
                            (NATIVE / "native/inputs.rs").read_text(), re.M))
-    commit = dirty = None
+    # A release build runs in a copy without .git. scripts/build-release.sh names its commit, which has no changes.
+    commit = os.environ.get("RELEASE_COMMIT") or None
+    dirty = False if commit else None
     # A source bundle has no revision, even when it is inside another repository.
     if (ROOT / ".git").exists():
         # A container can run as another user than the owner of the checkout.

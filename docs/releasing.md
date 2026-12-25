@@ -1,7 +1,7 @@
 # Releasing
 
-Maintainers release from Linux x86_64 GNU with one script.
-Packaging, CI and releases support this target only.
+Maintainers release with one GitHub Actions workflow.
+Packaging, CI and releases support Linux x86_64 GNU only.
 
 ## What a release ships
 
@@ -18,43 +18,66 @@ The packages include their license notices and required source notices.
 
 ## Release a version
 
-You need Git with push access to `main`, Docker, Cargo, a recent `gh` that prints the workflow run URL, `curl`, `jq`, OpenSSL and Python 3.11 or newer.
-Log in once with `cargo login` and `gh auth login`.
-npm uses trusted publishing from the `npm-production` environment, so no local npm login is necessary.
+On GitHub, open Actions, select **Release**, then **Run workflow** on `main`. Enter a version such as `2.1.0`.
+Use a stable `X.Y.Z` version that is newer than the newest `v*` tag and npm `latest`.
 
-Start from a clean checkout where `HEAD` equals `origin/main`. Use a stable `X.Y.Z` version that is not published and is newer than the latest release.
+`.github/workflows/release.yml` runs six jobs:
+
+1. `prepare` sets the version in the manifests, lock files and documentation, in one commit on top of `main`.
+   It pushes this commit as branch `release/vVERSION`.
+   `main` does not change: it keeps the old version number and install examples. The tags carry the released version.
+2. `build` builds the six packages and `SHA256SUMS` in the container. No package is published yet.
+3. `verify` compiles the seven packaged crates at the same time, without any publishing credential.
+4. `crates` publishes the missing crates to crates.io. It compiles nothing.
+5. `github` uploads the files to a draft, compares their names and digests, then publishes the release.
+   This creates the tag `vVERSION`. The release and the tag cannot change later.
+6. `npm` publishes the same `.tgz` and checks the npm integrity and `latest`.
+
+Every publishing job first checks the live state of crates.io, npm and GitHub with `scripts/release-state.sh`.
+It stops if someone other than `arimxyer` started or re-ran it, if a crate of this version is yanked,
+or if a public crate comes from another commit.
+
+You can delete the branch `release/vVERSION` after the release is complete. If it is deleted earlier, run
+**Re-run all jobs**: the public crates name their commit, and the workflow makes the branch again.
+
+## When a job fails
+
+| Situation | What to do |
+| --- | --- |
+| A network or service error | **Re-run failed jobs**. Finished steps are not repeated or are recognized. |
+| A bug, and no crate is public | Merge the fix, then run the workflow again with the same version. |
+| A bug in the workflow, and a crate is public | Merge the fix, then run the workflow again with the same version. |
+| A bug in the packages, and a crate is public | Merge the fix, then release a newer version. |
+
+After the first crate is public, the release commit is final. A new run with the same version continues that commit
+and shows a warning. It does not contain later changes from `main`.
+**Re-run all jobs** is also safe, but it can build the files again.
+If a newer run already prepared the same version from a newer `main`, the older run stops and changes nothing.
+
+After a newer release is public, an old one can finish only if it has public crates. It then never becomes `latest`:
+GitHub marks it as not latest, and npm gives it the tag `previous`.
+
+Releases run one at a time. Up to 100 more runs wait. GitHub does not promise their order.
+
+If npm `latest` is older than VERSION at the end, check that npm shows the integrity from the message,
+then run `npm dist-tag add @reyamira/terminal-engine@VERSION latest`. Never move `latest` to an older version.
+
+## Build the packages by hand
 
 ```sh
-bash scripts/release.sh VERSION
+bash scripts/build-release.sh
 ```
 
-The script does these steps in order:
+This needs Linux x86_64, Git and Docker. It works on any branch and publishes nothing.
+The files are in `target/release-files/VERSION`, where VERSION is the version of the checkout.
 
-1. Sets the version in the manifests, lock files and documentation, then commits `Release vVERSION` locally.
-2. Packages the crates and builds the release files in the container, below `target/release-files/VERSION`.
-3. Pushes the commit to `main` and the tag `vVERSION` in one atomic push.
-4. Publishes the crates to crates.io.
-5. Creates the GitHub release and uploads all files.
-6. Starts `publish-npm.yml`, waits for it and checks the npm version, integrity and `latest`.
+## One-time setup
 
-## Try a release
-
-```sh
-bash scripts/release.sh --dry-run VERSION
-```
-
-A dry run checks the version, builds in a temporary worktree and publishes nothing.
-Its files are below `target/release-files/VERSION-dry-run`. A later real run reuses the build results.
-
-## When the script stops
-
-Correct the problem and run the same command again with the same version.
-
-Before the push, nothing is public. To abandon the release, undo the local commit with `git reset --keep origin/main`.
-
-After the push, run the command from the tagged commit. If `HEAD` moved, first run
-`git fetch origin tag vVERSION && git switch --detach vVERSION`.
-The script keeps the built files and skips crates that are already published.
+- GitHub: environments `crates-io` and `npm-production`, both limited to the branch `main`.
+- crates.io, for each of the seven crates: a trusted publisher with repository `reyamira/terminal-engine`,
+  workflow `release.yml` and environment `crates-io`.
+- npm: a trusted publisher with repository `reyamira/terminal-engine`, workflow `release.yml`,
+  environment `npm-production` and permission to publish. npm removes it after two days without a publication.
 
 ## Checks
 

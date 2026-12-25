@@ -1,5 +1,5 @@
 # The one build environment for release files: Ubuntu 24.04, glibc 2.39, Linux x86-64.
-# scripts/release.sh sends no build context, so this file alone selects the tools.
+# scripts/build-release.sh sends no build context, so this file alone selects the tools.
 FROM rust:1.96.0-slim-bookworm@sha256:4732ca96fd086cb9be682050c3f0176288eebaac2b80aa2bcefccfaf198e1950 AS rust
 RUN rustup target add wasm32-unknown-unknown
 RUN cargo install wasm-bindgen-cli --version 0.2.130 --locked --root /tools
@@ -35,7 +35,7 @@ COPY --from=rust /usr/local/rustup /opt/rustup
 COPY --from=rust /usr/local/cargo/bin /opt/cargo/bin
 COPY --from=rust /tools/bin /usr/local/bin
 
-# release.sh mounts the caches at /cache and runs as the calling user.
+# build-release.sh mounts the caches at /cache and runs as the calling user.
 ENV PATH=/opt/python/bin:/opt/cargo/bin:/opt/zig:/usr/local/bin:/usr/bin:/bin \
     RUSTUP_HOME=/opt/rustup RUSTUP_TOOLCHAIN=1.96.0 HOME=/cache/home \
     CARGO_HOME=/cache/cargo-home CARGO_TARGET_DIR=/cache/cargo CARGO_INCREMENTAL=0 \

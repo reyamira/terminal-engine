@@ -1,4 +1,4 @@
-# Release files. scripts/release.sh builds them in the container of scripts/release.Dockerfile.
+# Release files. scripts/build-release.sh builds them in the container of scripts/release.Dockerfile.
 project = "terminal-engine"
 
 [defaults]
@@ -17,6 +17,7 @@ browser = ["crates/wasm", "crates/c/native_package.py", "crates/bindings/license
 
 [products.c]
 tracked_groups = ["engine", "sdk"]
+environment = ["RELEASE_COMMIT"] # For BUILD.json.
 filename = "terminal-engine-c-${VERSION}-x86_64-unknown-linux-gnu-directory.tar.gz"
 command = ["bash", "-euc", '''
 export CARGO_TARGET_DIR=/cache/cargo/c
@@ -28,7 +29,7 @@ mv "$out"/*.tar.gz "$GIHON_OUTPUT"
 [products.python]
 dependencies = ["c"]
 tracked_groups = ["sdk"]
-# release.sh restores the + of the local version, which Gihon does not accept in a file name.
+# build-release.sh restores the + of the local version, which Gihon does not accept in a file name.
 filename = "terminal_engine_bindings-${VERSION}_directory-py3-none-linux_x86_64.whl"
 command = ["bash", "-euc", '''
 sdk=$(mktemp -d) out=$(mktemp -d)
