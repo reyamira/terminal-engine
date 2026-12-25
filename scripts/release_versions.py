@@ -25,11 +25,62 @@ def workspace():
     return {path: tomllib.loads(path.read_text()) for path in paths}
 
 
-def prepare(version):
+def checkout_documentation(version):
+    """Update checkout descriptions, never published installs or historical examples."""
+    paths = ("README.md", "docs/distribution.md", "docs/rendering.md",
+             "crates/native/libghostty-vt/README.md", "crates/native/libghostty-vt-sys/README.md")
+    edits = {}
+    for relative in paths:
+        path = ROOT / relative
+        text = re.sub(r'(?m)^(All eight workspace packages target `)' + VERSION_PATTERN + r'(?=`)',
+                      lambda match: match[1] + version, path.read_text())
+        text = re.sub(
+            r'(?m)^((?:The engine uses|This is|Package) `terminal-engine-(?:glyphon|vt|vt-sys)` )'
+            + VERSION_PATTERN + r'(?=[\s,]|$)', lambda match: match[1] + version, text)
+        if relative == "crates/native/libghostty-vt/README.md":
+            text = re.sub(
+                r'(?m)^(libghostty-vt = \{ package = "terminal-engine-vt", path = "[^"]+", version = "=)'
+                + VERSION_PATTERN + '"', lambda match: match[1] + version + '"', text)
+        edits[path] = text
+    return edits
+
+
+def published_documentation(version, edits=None):
+    """Advance current install examples after publication, preserving older examples."""
+    if parse_version(version)[3] is not None:
+        raise ValueError("Public install examples require a stable published version")
+    if edits is None:
+        edits = {}
+    readme = ROOT / "README.md"
+    text = edits[readme] if readme in edits else readme.read_text()
+    current = re.search(r'^Registry examples and release links below use published version `('
+                        + VERSION_PATTERN + r')`\.', text, re.MULTILINE)
+    if current is None:
+        raise ValueError("README.md must identify its published example version")
+    previous = re.escape(current[1])
+    for relative in ("README.md", "docs/embedding.md", "docs/remote.md",
+                     "crates/native/libghostty-vt-sys/README.md"):
+        path = ROOT / relative
+        text = edits[path] if path in edits else path.read_text()
+        text = re.sub(r'(published version `)' + previous + r'(?=`)',
+                      lambda match: match[1] + version, text)
+        text = re.sub(
+            r'(?m)^(terminal-engine(?:-remote|-vt-sys)?\s*=\s*(?:\{ version = )?"=)'
+            + previous + '"', lambda match: match[1] + version + '"', text)
+        if relative == "README.md":
+            text = re.sub(r'(github\.com/reyamira/terminal-engine/blob/v)' + previous + r'(?=/)',
+                          lambda match: match[1] + version, text)
+        edits[path] = text
+    return edits
+
+
+def prepare(version, published=None):
     # Package producers import only parse_version. Product declarations are not their input.
-    from products import CONSUMERS, TARGET, VERSIONED_CONSUMERS
+    from products import CONSUMERS, VERSIONED_CONSUMERS
 
     parse_version(version)
+    if published is not None and parse_version(published)[3] is not None:
+        raise ValueError("Public install examples require a stable published version")
     # Use a preserving TOML editor, not substitutions across unrelated pins.
     try:
         import tomlkit
@@ -57,27 +108,11 @@ def prepare(version):
     browser_sdk["version"] = version
     edits[browser_npm] = json.dumps(browser_sdk, indent=2) + "\n"
 
-    # Change only the current engine version, not historical or upstream versions.
-    documentation = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md")),
-                     ROOT / "crates/native/libghostty-vt/README.md",
-                     ROOT / "crates/native/libghostty-vt-sys/README.md"]
-    for path in documentation:
-        text = re.sub(r'All eight workspace packages target `' + VERSION_PATTERN + r'`',
-                      f'All eight workspace packages target `{version}`', path.read_text())
-        if path == ROOT / "README.md":
-            text = re.sub(r'(github\.com/reyamira/terminal-engine/blob/v)' + VERSION_PATTERN + r'(?=/)',
-                          lambda match: match[1] + version, text)
-        text = re.sub(r'(`terminal-engine-(?:glyphon|vt|vt-sys)` )' + VERSION_PATTERN + r'(?=[\s,`]|$)',
-                      lambda match: match[1] + version, text)
-        text = re.sub(r'(?m)^(.*terminal-engine.*?"=)' + VERSION_PATTERN + '"',
-                      lambda match: match[1] + version + '"', text)
-        text = re.sub(r'(terminal-engine-node(?:-[a-z0-9]+)*-)' + VERSION_PATTERN
-                      + rf'(?=(?:-{re.escape(TARGET)})?\.tgz)',
-                      lambda match: match[1] + version, text)
-        # Release examples name the candidate first. Keep historical baselines intact.
-        edits[path] = re.sub(
-            r'(python3 scripts/release\.py (?:prepare|publish|verify) )' + VERSION_PATTERN + r'(?=\s|`|$)',
-            lambda match: match[1] + version, text)
+    # Public examples and release links stay on a reviewed, published version.
+    # Preparing a checkout is not evidence that its packages or tag exist publicly.
+    edits.update(checkout_documentation(version))
+    if published is not None:
+        published_documentation(published, edits)
 
     # The reviewed inventory changes only for local versions, never new licenses or notices.
     path = ROOT / "scripts/license-inventory.json"

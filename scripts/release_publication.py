@@ -46,12 +46,17 @@ def remote_assets(release_id):
     return [asset for page in pages for asset in page]
 
 
-def verify_asset(asset, checksum, size):
-    """API metadata alone is not proof: hash the actual authenticated download."""
+def verify_asset_metadata(asset, checksum, size):
     name = asset["name"]
     require(asset.get("state") == "uploaded" and asset.get("size") == size,
             f"Incomplete or changed final release asset: {name}")
     require(asset.get("digest") in (None, "sha256:" + checksum), f"Final asset metadata differs: {name}")
+
+
+def verify_asset(asset, checksum, size):
+    """API metadata alone is not proof: hash the actual authenticated download."""
+    verify_asset_metadata(asset, checksum, size)
+    name = asset["name"]
     with tempfile.TemporaryFile() as stream:
         gh("api", endpoint(f"releases/assets/{asset['id']}"),
            "--header", "Accept: application/octet-stream", output=stream)
@@ -136,7 +141,7 @@ def github_release(tag, commit, assets, *, state_directory, guard, read_only=Fal
                 f"Unowned or nonempty interrupted final upload: {name}; refusing replacement")
         return intent
 
-    def reconcile():
+    def reconcile(verify_name=None):
         found = remote_assets(release["id"])
         names = [asset["name"] for asset in found]
         require(len(names) == len(set(names)) and set(names) <= set(paths),
@@ -160,7 +165,8 @@ def github_release(tag, commit, assets, *, state_directory, guard, read_only=Fal
                     gh("api", endpoint(f"releases/assets/{asset['id']}"), "--method", "DELETE")
                     continue
                 asset = current
-            verify_asset(asset, checksum=frozen[name]["sha256"], size=frozen[name]["size"])
+            verify = verify_asset if verify_name is None or name == verify_name else verify_asset_metadata
+            verify(asset, checksum=frozen[name]["sha256"], size=frozen[name]["size"])
             complete.add(name)
         return complete
 
@@ -174,11 +180,13 @@ def github_release(tag, commit, assets, *, state_directory, guard, read_only=Fal
             persist()
             mutation()
             gh("release", "upload", tag, f"{paths[name]}#{name}", "--repo", "reyamira/terminal-engine")
-            found = reconcile()
+            found = reconcile(verify_name=name)
             require(name in found, f"Final upload is not visible: {name}; resume to reconcile")
             state["uploads"][name]["state"] = "verified"
             persist()
         if publish and release["draft"]:
+            if missing:
+                found = reconcile()
             require(found == set(paths), "Final release has incomplete assets")
             state["publish_started"] = True
             persist()

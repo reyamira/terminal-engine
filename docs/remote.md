@@ -124,8 +124,8 @@ If neither estimate is available, it compresses the payload and sends the smalle
 Both compressed and uncompressed images use the same negotiated protocol.
 If an update exceeds the image transfer budget, the host uses a checkpoint instead of incomplete deltas.
 
-The following registry pins cover the RC.2 observation API. For newer features such as
-`driver` and structured pointer input, use matching packages built from this checkout.
+The registry pins below use published version `2.0.0`.
+For unreleased features, use matching path dependencies from this checkout.
 
 ```toml
 [dependencies]

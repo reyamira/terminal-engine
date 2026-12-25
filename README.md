@@ -3,9 +3,9 @@
 `terminal-engine` combines Ghostty terminal sessions, process transport, independent views, and terminal intelligence in one Rust crate.
 Use it inside an application, without a window, or across authenticated remote connections.
 
-This checkout prepares 2.0.0 and does not mark it as published.
-Registry pins and versioned links below target the planned release.
-Before publication, use path dependencies and read `docs/` in this checkout.
+Registry examples and release links below use published version `2.0.0`.
+The package version in this checkout can differ from that release.
+For unreleased changes, use path dependencies and read `docs/` in this checkout.
 
 ## First terminal from crates.io
 
@@ -80,7 +80,7 @@ The [roadmap to 1.0](https://github.com/reyamira/terminal-engine/blob/v2.0.0/doc
 | Record, retain command results, or recover state | [Recording and recovery](https://github.com/reyamira/terminal-engine/blob/v2.0.0/docs/recording-recovery.md) | `recording`, `document`, `persistence` |
 | Read explicit terminal activity reports | [Terminal intelligence](https://github.com/reyamira/terminal-engine/blob/v2.0.0/docs/intelligence.md) | Pure Rust core, or automatic session tracking |
 
-These links target the matching release. For unreleased changes, read `docs/` in your checkout.
+These links target published version `2.0.0`. For unreleased changes, read `docs/` in your checkout.
 See [runnable examples](https://github.com/reyamira/terminal-engine/blob/v2.0.0/docs/examples.md) and the [client support tiers](https://github.com/reyamira/terminal-engine/blob/v2.0.0/docs/compatibility.md#client-support-tiers).
 Use path dependencies for unreleased features.
 Commands that use `scripts/`, `crates/`, or examples require a checkout or extracted source bundle.
@@ -194,7 +194,7 @@ See the [compatibility policy](https://github.com/reyamira/terminal-engine/blob/
 
 ## Source distribution and releases
 
-All eight workspace packages target `2.0.0`. Source bundles support offline builds.
+All eight workspace packages target `2.0.1`. Source bundles support offline builds.
 The native packages use `terminal-engine-vt` and `terminal-engine-vt-sys`.
 The patched renderer uses `terminal-engine-glyphon`; the optional Linux transport uses `terminal-engine-render-interop`.
 Exact sibling versions prevent accidental substitution. Rust import names stay unchanged.

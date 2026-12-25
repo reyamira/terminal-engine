@@ -2,7 +2,8 @@
 """Durable release preparation, verification, shipping and read-only reconciliation.
 
 Requires Python 3.11+, Unix flock, and the tools used by the release gates.
-No command commits or pushes. Ship and resume preserve exact candidate approval.
+Only ship and resume push: a pull request for the next version, after a verified stable release.
+Ship and resume preserve exact candidate approval.
 """
 import argparse
 import contextlib
@@ -665,7 +666,10 @@ def version_argument(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("prepare", help="update versions, exact pins, current references and consumer lockfiles").add_argument("version", type=version_argument)
+    preparation = commands.add_parser("prepare", help="update checkout versions, exact pins and consumer lockfiles")
+    preparation.add_argument("version", type=version_argument)
+    preparation.add_argument("--published", type=version_argument,
+                             help="advance public install examples to this verified stable release")
     commands.add_parser("check", help="run or reuse the checks and registry crates that publication needs").add_argument("baseline", type=version_argument)
     publication = commands.add_parser("publish", help="UPLOAD to crates.io from verified, clean, pushed main only")
     publication.add_argument("version", type=version_argument)
@@ -701,7 +705,7 @@ def main():
     try:
         with locked():
             if args.command == "prepare":
-                prepare(args.version)
+                prepare(args.version, published=args.published)
                 packages(args.version)
             elif args.command == "check":
                 check(args.baseline)

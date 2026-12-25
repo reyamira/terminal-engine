@@ -34,8 +34,8 @@ See [terminal intelligence](intelligence.md#clipboard-and-hyperlinks), [device a
 
 ## Embedding
 
-The fluent configuration examples require RC.2 or later. Until the matching crates are published,
-use `path = "../terminal-engine"` instead of the registry version below.
+The registry examples use published version `2.0.0`.
+For unreleased features, use `path = "../terminal-engine"` instead of the registry version below.
 
 For example, a tool that only processes shell events needs no native toolchain:
 

@@ -3562,7 +3562,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "asciicast-rs",
  "base64 0.23.1",
@@ -3585,7 +3585,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-bindings"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde_json",
  "terminal-engine",
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-c"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde_json",
  "terminal-engine-bindings",
@@ -3604,7 +3604,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-remote"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -3632,7 +3632,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bitflags",
  "int-enum",
@@ -3643,7 +3643,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-engine-vt-sys"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "sha2",
 ]

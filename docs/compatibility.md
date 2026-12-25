@@ -18,6 +18,8 @@ Do not mix a registry release with an incompatible path dependency or upstream n
 The guides on `main` describe the current checkout and can include unreleased additions.
 Use the matching release source for registry consumers.
 Use path dependencies when you need unreleased features.
+Public registry examples and README release links use a published stable version.
+Preparing an unreleased checkout does not advance those examples or links.
 
 ## Version 2.0.0
 
