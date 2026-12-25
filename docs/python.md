@@ -125,20 +125,18 @@ Building these fixtures requires the native prerequisites in [development](devel
 Pass the tested SDK library to avoid rebuilding the wheel's native code:
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/graphics"
-cargo build --release --locked --manifest-path crates/c/Cargo.toml \
+cargo build --target-dir target/packaging --release --locked --manifest-path crates/c/Cargo.toml \
   -p terminal-engine-bindings -p terminal-engine-remote \
   --features directory --example remote_python --bin terminal-engine-device
 PYTHON="$PWD/target/python-tools/bin/python" \
   bash crates/bindings/package-python.sh --directory \
   --out-dir target/python-directory \
   --library /path/to/tested-sdk/lib/libterminal_engine_interop.so.1 \
-  --remote-proof "$PWD/target/graphics/release/examples/remote_python" \
-  --device-proof "$PWD/target/graphics/release/terminal-engine-device"
+  --remote-proof "$PWD/target/packaging/release/examples/remote_python" \
+  --device-proof "$PWD/target/packaging/release/terminal-engine-device"
 ```
 
-These commands use the default `CARGO_TARGET_DIR` of `target/graphics`.
-If you set another target directory, use its fixture path.
+If you change `--target-dir`, use the matching fixture paths.
 The fixture creates private host credentials and runs a real terminal on the same machine.
 It does not use an external network peer or relay.
 The installed wheel exercises authenticated input, observations, semantic subscriptions, cancellation, and permission checks.

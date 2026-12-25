@@ -1,5 +1,5 @@
 //! Release microbenchmarks, not PTY throughput or presentation latency.
-//! Run with `cargo run --release --no-default-features --features session --example ingest`.
+//! Run with `cargo perf-run --no-default-features --features session --example ingest`.
 //! Add `recording,recognition,persistence` to enable the optional cases.
 //! `--timing` skips memory cases; `--memory` runs only fresh-process memory cases.
 //! `--memory-case idle|loaded|view|views4|recording` runs one memory sample directly.

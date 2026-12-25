@@ -382,7 +382,7 @@ Use `Client::key(id, event)` for physical keyboard events. The host encodes
 `KeyInput` against the live terminal modes. Keep `Input` for pre-encoded bytes.
 Both use the same writer lease, UUID namespace and receipt lookup.
 
-Run `cargo run --release -p terminal-engine-remote --example remote_perf`
+Run `cargo perf-run -p terminal-engine-remote --example remote_perf`
 for a local QUIC echo and reconnect measurement. It does not measure WAN latency.
 Add `-- --quick` for a small workload. On Linux, `-- --quick --route-change`
 compares normal and opt-in fast failover through a local relay. Each mode runs
@@ -410,8 +410,8 @@ Add `--sustained` to keep input, output watches, and receipt checks active durin
 the route change:
 
 ```sh
-cargo run --release -p terminal-engine-remote --example remote_perf -- --quick --route-change --sustained
-cargo run --release -p terminal-engine-remote --example remote_perf -- --quick --route-change --sustained --notified-only --restore-secs 70 --idle-ms 7000
+cargo perf-run -p terminal-engine-remote --example remote_perf -- --quick --route-change --sustained
+cargo perf-run -p terminal-engine-remote --example remote_perf -- --quick --route-change --sustained --notified-only --restore-secs 70 --idle-ms 7000
 cargo run --manifest-path scripts/patchbay/Cargo.toml -- --require controlled --quick --rounds 2
 ```
 

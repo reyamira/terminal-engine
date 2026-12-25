@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run bounded PTY lifecycle workloads and check released-owner resource budgets.
 
-Build pty_scale with --release --locked --features shared-io first. Example:
-  python3 scripts/pty-endurance.py --binary target/graphics/release/examples/pty_scale
+Build pty_scale first. Example:
+  cargo build --target-dir target/bench --release --locked --example pty_scale --features shared-io
   python3 scripts/pty-endurance.py --sessions 64 256 --cycles 100 --timeout 300 --output endurance.jsonl
 
 Nothing runs automatically in CI. Each case keeps one engine process alive across
@@ -150,7 +150,7 @@ def check_record(record, args, backend, count, cycle):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--binary", default="target/graphics/release/examples/pty_scale")
+    parser.add_argument("--binary", default="target/bench/release/examples/pty_scale")
     parser.add_argument("--backend", choices=("default", "dedicated", "sharded"), action="append")
     parser.add_argument("--sessions", type=positive, nargs="+", default=[8])
     parser.add_argument("--cycles", type=positive, default=10)

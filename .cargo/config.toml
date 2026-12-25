@@ -1,0 +1,8 @@
+[env]
+# Match the SDK builds. Explicit environment settings still take precedence.
+ZIG_GLOBAL_CACHE_DIR = { value = "target/zig-global-cache", relative = true }
+LIBGHOSTTY_VT_SYS_CPU = "baseline"
+
+[alias]
+perf-run = "run --target-dir target/bench --release --locked"
+verify-release = "publish --target-dir target/verify-release --locked --dry-run --workspace --exclude terminal-engine-bindings"

@@ -2,6 +2,9 @@
 
 The PTY and session commands below do not measure GPU rendering or remote network transport.
 
+Run benchmarks from the repository root. `cargo perf-run` runs a locked release example under `target/bench`.
+For scripts that need a binary, use `cargo build --target-dir target/bench --release --locked` with the same features.
+
 ## Stabilization reference workloads
 
 Use these as local investigation thresholds, not portable guarantees.
@@ -34,8 +37,9 @@ Compare pooled workers after warmup. Stable retained workers are different from 
 Build both revisions with matching features. Capture each on the same idle machine, using different output files:
 
 ```sh
+cargo build --target-dir target/bench --release --locked --example session_perf --features recording
 python3 scripts/perf.py record --workload session --label release,recording \
-  --output before.jsonl -- target/graphics/release/examples/session_perf 2 64 4
+  --output before.jsonl -- target/bench/release/examples/session_perf 2 64 4
 python3 scripts/perf.py compare before.jsonl after.jsonl
 ```
 
@@ -230,7 +234,8 @@ Captures record the binary hash, CPU affinity, allocator settings, and selected 
 On Linux, build `pty_scale` with `shared-io` and run:
 
 ```sh
-python3 scripts/pty-endurance.py --binary target/graphics/release/examples/pty_scale --sessions 4 16 --cycles 3
+cargo build --target-dir target/bench --release --locked --example pty_scale --features shared-io
+python3 scripts/pty-endurance.py --sessions 4 16 --cycles 3
 ```
 
 The runner tests slow readers, cancellation under pressure and cancellation before first service.
@@ -245,26 +250,24 @@ Keep extended campaigns separate from normal push checks.
 ## Reproduce
 
 Use Linux, an idle host, and the same compiler, features, CPU settings, and build profile for comparisons.
+For offline runs, prepare the Cargo cache and native inputs first.
+Prefix the build command with `CARGO_NET_OFFLINE=true GHOSTTY_SOURCE_ARCHIVE="$PWD/target/sources/ghostty.tar.gz" GHOSTTY_ZIG_SYSTEM_DIR="$PWD/target/sources/deps"`.
 
 ```sh
-export CARGO_TARGET_DIR=$PWD/target/graphics
-export GHOSTTY_SOURCE_ARCHIVE=$PWD/target/sources/ghostty.tar.gz
-export GHOSTTY_ZIG_SYSTEM_DIR=$PWD/target/sources/deps
-export CARGO_NET_OFFLINE=true
-cargo build --release --locked --example pty_scale --example session_perf --features recording
+cargo build --target-dir target/bench --release --locked --example pty_scale --example session_perf --features recording
 
 python3 scripts/pty-perf.py record \
-  --binary target/graphics/release/examples/pty_scale \
+  --binary target/bench/release/examples/pty_scale \
   --output target/pty-baseline.jsonl \
   --sessions 1 4 16 64 --runs 3 --warmups 0
 
 python3 scripts/pty-perf.py record \
-  --binary target/graphics/release/examples/pty_scale \
+  --binary target/bench/release/examples/pty_scale \
   --output target/pty-endurance.jsonl \
   --sessions 16 64 --runs 1 --warmups 0 --cycles 3
 
 for views in 1 4 64; do
-  target/graphics/release/examples/session_perf 3 512 "$views" \
+  target/bench/release/examples/session_perf 3 512 "$views" \
     > "target/session-views-${views}.json"
 done
 ```
@@ -297,20 +300,20 @@ For released-memory attribution, use glibc without a replacement `LD_PRELOAD` al
 
 ```sh
 python3 scripts/pty-perf.py record \
-  --binary target/graphics/release/examples/pty_scale \
+  --binary target/bench/release/examples/pty_scale \
   --output target/pty-retention-normal.jsonl \
   --sessions 16 64 --runs 1 --warmups 0 --cycles 24
 
 GLIBC_TUNABLES=glibc.malloc.tcache_count=0 \
 python3 scripts/pty-perf.py record \
-  --binary target/graphics/release/examples/pty_scale \
+  --binary target/bench/release/examples/pty_scale \
   --output target/pty-retention-trim.jsonl \
   --sessions 16 64 --runs 1 --warmups 0 --cycles 24 --malloc-trim
 
-target/graphics/release/examples/session_perf 64 2048 64 --per-cycle \
+target/bench/release/examples/session_perf 64 2048 64 --per-cycle \
   > target/session-retention-normal.jsonl
 GLIBC_TUNABLES=glibc.malloc.tcache_count=0 PERF_MALLOC_TRIM=1 \
-  target/graphics/release/examples/session_perf 64 2048 64 --per-cycle \
+  target/bench/release/examples/session_perf 64 2048 64 --per-cycle \
   > target/session-retention-trim.jsonl
 
 python3 scripts/pty-perf.py retention target/pty-retention-normal.jsonl

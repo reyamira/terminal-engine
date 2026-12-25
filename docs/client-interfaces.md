@@ -11,7 +11,7 @@ umask 077
 token=$(mktemp)
 openssl rand -hex 32 > "$token"
 printf 'Access token file: %s\n' "$token"
-"${CARGO_TARGET_DIR:-target/graphics}/release/terminal-engine-browser-host" --token-file "$token" -- /bin/cat
+"${CARGO_TARGET_DIR:-target/packaging}/release/terminal-engine-browser-host" --token-file "$token" -- /bin/cat
 ```
 
 Open the printed loopback URL. Copy the token from the private file into **Access token**.
@@ -695,7 +695,7 @@ Keep all receipts when deciding whether to retry.
 
 Run `crates/bindings/run-language-proof.sh python --remote` for local PTY and document contracts.
 After generation, set `PYTHONPATH` to the generated Python directory.
-Run `cargo run --release -p terminal-engine-bindings --features remote --example remote_python` for direct remote semantic contracts.
+Run `cargo run --target-dir target/packaging --release -p terminal-engine-bindings --features remote --example remote_python` for direct remote semantic contracts.
 The proof starts a private local host and does not use public discovery or relays.
 Run `crates/operations/run-typescript-proof.sh target/graphics/release/terminal-engine-operations` after building operations with `remote`.
 This check compiles CLI, socket, MCP, and remote bindings and runs a real local PTY client.

@@ -265,11 +265,11 @@ do not label these CPU intervals as GPU execution time.
 
 ## Rendering checks
 
-Run `cargo run --release --locked --no-default-features --features render-cpu,render-gpu --example gpu_portability -- --backend vulkan`
+Run `cargo perf-run --no-default-features --features render-cpu,render-gpu --example gpu_portability -- --backend vulkan`
 on a Vulkan host. The probe requires a hardware adapter. The example also accepts `metal` on macOS and `dx12` on Windows.
 Releases do not run these checks. macOS and Windows are not tested or packaged.
 
-Run `cargo run --release --no-default-features --features render-cpu,render-gpu --example render_scale -- gpu scale`
+Run `cargo perf-run --no-default-features --features render-cpu,render-gpu --example render_scale -- gpu scale`
 for eight active sessions, scrolling, alternate-screen updates and a 3840 × 2156
 repaint. Replace `gpu` with `cpu` for software rendering. Replace `scale` with
 `fidelity` for block and Kitty image checks, or a PNG path for the small benchmark.
@@ -279,7 +279,7 @@ Draw time ends at submission. Total time includes RGBA readback. Linux DRM
 memory counters, when available, are separate from process RSS.
 
 For a matched comparison on Linux, run
-`cargo run --release --locked --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_compare -- --frames 41 --warmup 5 --drm-node /dev/dri/renderD128 --output target/gpu-compare`.
+`cargo perf-run --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_compare -- --frames 41 --warmup 5 --drm-node /dev/dri/renderD128 --output target/gpu-compare`.
 The harness uses separate processes on one GPU. It measures from terminal input
 through CPU-owned RGBA readback, not presentation. It saves PNG pairs, raw samples,
 process CPU time and per-client DRM memory snapshots. VRAM samples are not peaks.
@@ -294,7 +294,7 @@ It reads back the final targets outside the timed region. These measurements
 exclude window scheduling, display refresh and scanout.
 
 For image-heavy workloads, run
-`cargo run --release --locked --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_images -- --output target/gpu-images`.
+`cargo perf-run --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_images -- --output target/gpu-images`.
 This compares overlapping placements, sparse updates, movement and replacement
 with two generated RGBA images. The report separates terminal input from rendering
 and GPU completion. Pixel checks and readback run outside the timed region.
@@ -303,18 +303,18 @@ WGPU devices, `gpu_commands` measures the encoded rendering and presentation
 interval with GPU timestamps. It excludes preceding queue uploads.
 
 For visual comparisons, run
-`cargo run --release --locked --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_parity -- --output target/gpu-parity`.
+`cargo perf-run --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_parity -- --output target/gpu-parity`.
 Compare the native EGL, WGPU and CPU PNGs and inspect `metrics.json` by region.
 The checks distinguish missing or stale content from differences in color and
 rasterization. A successful run does not mean the images are identical.
 
 To compare 64 visible terminals with one visible terminal on Linux, run
-`cargo run --release --locked --no-default-features --features render-gpu,vulkan-interop --example gpu_managed`.
+`cargo perf-run --no-default-features --features render-gpu,vulkan-interop --example gpu_managed`.
 All 64 sessions receive output in both cases. The example checks restored
 pixels outside the timed region. Set `-- --budget-bytes N` to vary retention.
 
 To check repeated resizing, view destruction, device replacement and pool pressure, run
-`cargo run --release --locked --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_stability`.
+`cargo perf-run --no-default-features --features render-cpu,render-gpu,native-offscreen,vulkan-interop --example gpu_stability`.
 Add `-- --extended` for 100 batches. The JSONL report records file descriptors,
 resident memory and DRM allocations after each batch. Use `-- --help` to adjust
 the duration, workload or resource limits.
