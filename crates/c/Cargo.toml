@@ -1,6 +1,6 @@
 [package]
 name = "terminal-engine-c"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
@@ -22,4 +22,4 @@ directory = ["device", "terminal-engine-bindings/directory"]
 
 [dependencies]
 serde_json = "1.0"
-terminal-engine-bindings = { path = "../bindings", version = "=2.0.1" }
+terminal-engine-bindings = { path = "../bindings", version = "=2.0.2" }

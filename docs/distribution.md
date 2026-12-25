@@ -214,7 +214,7 @@ GPU modes `auto` and `required` always run fresh for Gizmo acceptance, including
 They cannot reuse a base, resume pin or checkpoint.
 The source archive check calls the consumer producer directly inside its existing Gihon product, without another scheduler.
 
-All eight workspace packages target `2.0.1`, with exact local dependency versions.
+All eight workspace packages target `2.0.2`, with exact local dependency versions.
 Seven packages support registry publication. `terminal-engine-bindings` is not a registry crate.
 See the [native SDK guide](client-interfaces.md#native-c-sdk) for all seven language clients.
 
