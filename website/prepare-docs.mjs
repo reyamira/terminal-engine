@@ -9,7 +9,7 @@ const sections = {
   'Automation': ['automation', 'operations', 'workflows', 'reproduction'],
   'Clients': ['client-interfaces', 'python', 'node'],
   'Remote sessions': ['remote', 'supervisor', 'device', 'relay', 'execution', 'collaboration', 'session-mobility', 'workspaces'],
-  'Reference': ['diagnostics', 'observability', 'compatibility', 'development', 'distribution', 'performance', 'rendering-parity'],
+  'Reference': ['diagnostics', 'observability', 'compatibility', 'development', 'releasing', 'performance', 'rendering-parity'],
 };
 
 // Preserve links and labels when copying the site-only MDX tutorials.

@@ -10,8 +10,7 @@ The optional renderer modifies private staged sources only. UPSTREAM lists the c
 The package downloads pinned native dependencies instead of shipping their source trees.
 Ghostty's build.zig.zon and pkg/*/build.zig.zon retain exact source URLs and Zig hashes.
 These notices are not a complete binary distribution bundle. Preserve the exact source
-and applicable licenses when distributing binaries. scripts/package-source.sh --native-inputs
-can preserve the pinned native source and dependency trees; it is not a binary notice collector.
+and applicable licenses when distributing binaries.
 Compiler, C/C++ runtimes, system libraries, and installed fonts have separate terms.
 No font files or system library binaries ship in this crate.
 

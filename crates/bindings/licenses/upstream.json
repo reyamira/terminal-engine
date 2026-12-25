@@ -30,10 +30,6 @@
       "source": "https://git.musl-libc.org/cgit/musl/tree/src/math?h=v1.1.18"
     },
     {
-      "file": "OBJC2-MIT",
-      "source": "https://raw.githubusercontent.com/madsmtm/objc2/9961247c1a82027d6edbe6c516011b1363b9354c/LICENSE.txt"
-    },
-    {
       "file": "SIMDUTF-ISADETECTION-BSD3",
       "source": "https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/pkg/simdutf/vendor/simdutf.h"
     },

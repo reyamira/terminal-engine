@@ -9,17 +9,15 @@ Installing a wheel does not require Rust, Zig, a C compiler, or Python build too
 
 ## Install an independent package
 
-Use the tested wheel and its `.whl.sha256` file from the [distribution bundle](distribution.md#python-wheels).
-Keep both files in one directory and verify the checksum before installation.
-The checksum detects changed bytes; use the distribution's provenance to authenticate the source.
-Version 1.6.0 distributions remain previews.
-The embedded `_build.json` reports `distribution_status` for each wheel.
+Download the wheel and `SHA256SUMS` from the same release. Verify the checksum before installation.
+The checksum detects changed bytes, not their origin.
+Version 1.6.0 wheels remain previews.
 Version 1.7.0 starts the documented stable native C ABI contract on Linux x86_64 with glibc.
-This status describes the native SDK distribution, not a new stability guarantee for Python source APIs.
+This contract is not a new stability guarantee for Python source APIs.
 
 ```sh
 cd /path/to/tested-wheels
-sha256sum --check terminal_engine_bindings-*.whl.sha256
+sha256sum --check --ignore-missing SHA256SUMS
 python3 -m venv /tmp/terminal-engine-app
 /tmp/terminal-engine-app/bin/python -m pip install --no-index --no-deps \
   --only-binary=:all: terminal_engine_bindings-*+directory-py3-none-linux_x86_64.whl
@@ -96,11 +94,11 @@ Review the wheel's redistribution notices before distributing it.
 The source builder also supports host-native verification wheels for existing platform checks.
 Those checks do not extend the distributed binary support contract.
 
-### Build from a tested native SDK
+### Build from a native SDK
 
 Wheel producers need Python 3.11+, `venv` with `ensurepip`, and the following packaging tools.
 Consumers need only Python and pip.
-Use a verified, extracted full-directory SDK from the same source revision.
+Use an extracted full-directory SDK from the same source revision. `--library` accepts only a library inside such an SDK.
 The builder checks its `SHA256SUMS`, native identity, schema, and library digest.
 It copies the SDK library and notices without rebuilding the native code.
 
@@ -113,7 +111,6 @@ PYTHON="$PWD/target/python-tools/bin/python" \
   --out-dir /tmp/python-directory
 ```
 
-The wheel and its checksum appear in `/tmp/python-directory/wheels`.
 Use an empty output directory.
 The package includes `_schema.json` and its digest alongside the native library and build record.
 The script installs the wheel offline outside the checkout, without Python build tools.
@@ -146,9 +143,6 @@ The fixture creates private host credentials and runs a real terminal on the sam
 It does not use an external network peer or relay.
 The installed wheel exercises authenticated input, observations, semantic subscriptions, cancellation, and permission checks.
 Its feature manifest must contain `local`, `remote`, `device`, and `directory`, in that order.
-The seven-client SDK gate requires both fixtures.
-It retains the exact installed wheel and checksum for distribution.
-It also replays the unchanged generated Python client against the compatible replacement SDK.
 The wheel itself rejects a library-only replacement; upgrade the complete wheel instead.
 
 ## Start with a local session
@@ -163,7 +157,7 @@ The default output directory is `target/bindings/python`.
 Keep its generated module and shared library together on `PYTHONPATH`.
 Generation copies the native library into that output directory.
 Later builds for another feature variant do not replace that copy.
-If you already have a [native SDK archive](client-interfaces.md#generate-clients-from-the-same-library), use `--library FILE` with its extracted shared library.
+If you already have a [native SDK archive](client-interfaces.md#generate-a-python-client-from-the-same-library), use `--library FILE` with its extracted shared library.
 The generator reads the enabled features from that library.
 Use the [Python proof](../crates/bindings/python/proof.py) as a complete PTY example.
 Its basic session lifecycle is:
@@ -182,7 +176,7 @@ finally:
 The text wait observes content. It does not prove process exit or final drainage.
 Use `wait_exit(timeout_ms).result()` for process exit and drained output.
 Keep the final observation before calling `shutdown()`.
-For a distributable wheel, follow the [distribution guide](distribution.md#python-wheels).
+To build a wheel, see [build from a native SDK](#build-from-a-native-sdk).
 
 ## Local host policies
 
@@ -337,7 +331,7 @@ Use `semantic_snapshot()` or `subscribe_semantic(since)` for [host evidence](cli
 For bindings after 0.7.0, replace subscription `close()` with `cancel()`.
 Replace `DeviceClient.close()` and `DeviceTarget.close()` with `shutdown()`.
 For `BindingError` and `RemoteError` variants with a `message` field, read `detail` instead.
-This keeps the native error text separate from Kotlin's `Throwable.message`.
+This keeps the native error text separate from the exception message.
 With `--device`, `DeviceClient.target()` binds calls to one host and session.
 Use that target for all lease operations.
 For remote exports, retain the `ArtifactManifest` and verify chunks with `artifact_range`.
@@ -345,11 +339,9 @@ An export still requires host history permission.
 
 ## Generated clients and language proofs
 
-Generate a language module with `bash crates/bindings/generate-bindings.sh python`
-from a source checkout. Substitute `swift` or `kotlin` for other languages.
-Run `bash crates/bindings/run-language-proof.sh swift` with `swiftc` installed.
-The `kotlin` proof requires `kotlinc`, Java and `JNA_JAR` pointing to JNA.
-Use `shutdown()` for terminal shutdown. Kotlin's `close()` releases the binding object.
+Generate the Python module with `bash crates/bindings/generate-bindings.sh python`
+from a source checkout.
+Use `shutdown()` for terminal shutdown.
 
 Run `bash crates/bindings/run-python-proof.sh` to generate the module and run both
 the real PTY example and [Python contracts](../crates/bindings/python/contracts.py).
@@ -368,7 +360,7 @@ Do not mix generated modules or libraries from different releases.
 Added record fields have binding constructor defaults:
 `CommandInfo.parent_id`, `ProgressSignal.context_id`, and `TerminalIntelligence.application` default to `None`.
 `AgentMetadata.status_revision` defaults to zero when a caller constructs a record.
-New fields follow the existing fields, preserving old Kotlin positional arguments.
+New fields follow the existing fields, preserving old positional arguments.
 These defaults preserve source-level construction, not the old native ABI.
 See the [upgrade notes](compatibility.md#upgrade-notes) for Rust changes.
 

@@ -2,14 +2,16 @@
 """Package a complete, relocatable Go module from an installed Linux native SDK."""
 import argparse
 import gzip
-import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "c"))
+from native_package import LIBRARY, TARGET, check_sdk
 
 
 def normalize(info):
@@ -25,15 +27,12 @@ def main():
     parser.add_argument("output", type=Path, help="Directory for the module archive")
     args = parser.parse_args()
     sdk, output = args.sdk.resolve(), args.output.resolve()
-    identity = json.loads((sdk / "BUILD.json").read_text())
-    target = identity["target"]
-    if target["os"] != "linux" or target["architecture"] != "x86_64" or not target.get("minimum_glibc"):
-        parser.error("The Go module archive requires a Linux x86_64 glibc SDK")
-    version = identity["version"]
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
-        parser.error("The SDK version is not a semantic version")
+    try:
+        version = check_sdk(sdk)["version"]
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / f"terminal-engine-go-{version}-x86_64-unknown-linux-gnu.tar.gz"
+    archive = output / f"terminal-engine-go-{version}-{TARGET}.tar.gz"
     with tempfile.TemporaryDirectory(prefix="terminal-engine-go-package-") as temporary:
         module = Path(temporary) / "terminal-engine-go"
         subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("generate.py")),
@@ -43,11 +42,10 @@ def main():
         for name in ("BUILD.json", "LICENSE-MIT", "LICENSE-APACHE"):
             shutil.copyfile(sdk / name, module / name)
         (module / "lib").mkdir()
-        library = "libterminal_engine_interop.so.1"
-        shutil.copyfile(sdk / "lib" / library, module / "lib" / library)
-        (module / "lib/libterminal_engine_interop.so").symlink_to(library)
+        shutil.copyfile(sdk / "lib" / LIBRARY, module / "lib" / LIBRARY)
+        (module / "lib/libterminal_engine_interop.so").symlink_to(LIBRARY)
         # Normalize metadata without recording the staging path or gzip timestamp.
-        with archive.open("xb") as stream:
+        with archive.open("wb") as stream:
             with gzip.GzipFile(filename="", mode="wb", fileobj=stream, mtime=0) as compressed:
                 with tarfile.open(fileobj=compressed, mode="w") as package:
                     package.add(module, arcname=module.name, filter=normalize)

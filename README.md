@@ -9,7 +9,7 @@ For unreleased changes, use path dependencies and read `docs/` in this checkout.
 
 ## First terminal from crates.io
 
-On Linux or macOS, install Rust 1.96 or newer and Zig 0.17.1.
+On Linux or macOS, install Rust 1.96 or newer and Zig 0.17.1. macOS is not tested or packaged.
 Run `cargo new first-terminal`. In `first-terminal/Cargo.toml`, add this line under `[dependencies]`:
 
 ```toml
@@ -83,14 +83,13 @@ The [roadmap to 1.0](https://github.com/reyamira/terminal-engine/blob/v2.0.1/doc
 These links target published version `2.0.1`. For unreleased changes, read `docs/` in your checkout.
 See [runnable examples](https://github.com/reyamira/terminal-engine/blob/v2.0.1/docs/examples.md) and the [client support tiers](https://github.com/reyamira/terminal-engine/blob/v2.0.1/docs/compatibility.md#client-support-tiers).
 Use path dependencies for unreleased features.
-Commands that use `scripts/`, `crates/`, or examples require a checkout or extracted source bundle.
+Commands that use `scripts/`, `crates/`, or examples require a checkout.
 
-In this checkout, Python, Swift, Kotlin, Node.js/TypeScript, Go and C# use the same C ABI.
+In this checkout, Python, Node.js/TypeScript and Go use the same C ABI.
 The generated Node.js API lives in `@terminal-engine/node`; it replaces the separate `@terminal-engine/native` package.
 See [client interfaces](docs/client-interfaces.md) and the [Node.js guide](docs/node.md) for current checkout instructions.
-The seven-SDK distribution targets Linux x86-64 with glibc.
-The Node package also has six native package targets; build coverage does not establish execution on each target.
-These checkout changes do not alter the published 1.7.0 packages or their signed release records.
+The C, Python, Node.js and Go SDKs and the browser host target Linux x86_64 with glibc 2.39 or newer.
+Other platforms are not tested or packaged.
 
 ## Build a multi-device environment
 
@@ -116,7 +115,7 @@ terminal-engine = { version = "=2.0.1", features = ["automation"] }
 
 Import `Session`, `View`, `Scheduler`, and their core options from `terminal_engine`.
 The default build enables `shared-io` (including `pty`), `png`, and `schema`.
-Native sessions target Linux and macOS.
+Native sessions target Linux and macOS. macOS is not tested or packaged.
 Builds require Rust 1.96 or newer and Zig 0.17.1 for Ghostty.
 See [build requirements and examples](https://github.com/reyamira/terminal-engine/blob/v2.0.1/docs/development.md).
 
@@ -192,17 +191,15 @@ A restored checkpoint does not restore a running process.
 Protocol support, operation grants, and writer ownership remain separate checks.
 See the [compatibility policy](https://github.com/reyamira/terminal-engine/blob/v2.0.1/docs/compatibility.md) before upgrading or generating clients.
 
-## Source distribution and releases
+## Source and releases
 
-All eight workspace packages target `2.0.2`. Source bundles support offline builds.
 The native packages use `terminal-engine-vt` and `terminal-engine-vt-sys`.
 The patched renderer uses `terminal-engine-glyphon`; the optional Linux transport uses `terminal-engine-render-interop`.
 Exact sibling versions prevent accidental substitution. Rust import names stay unchanged.
 Consumers need no workspace `[patch]`.
 
-See [distribution and release preparation](https://github.com/reyamira/terminal-engine/blob/v2.0.1/docs/distribution.md) for source archives, Python wheels, consumer checks, and registry releases.
-Maintainers: use [`release.py ship` and `resume`](docs/distribution.md#ship-and-resume) for checked builds, signing and exact-byte publication.
-Use the [focused development guide](docs/development.md) for local checks and [manual diagnostics](docs/distribution.md#hosted-validation-and-export-diagnostics) for selected hosts.
+Maintainers: see [releasing](docs/releasing.md).
+Use the [focused development guide](docs/development.md) for local checks.
 See [performance checks](https://github.com/reyamira/terminal-engine/blob/v2.0.1/docs/performance.md) for scoped measurements and their limits.
 See the [rendering parity audit](https://github.com/reyamira/terminal-engine/blob/v2.0.1/docs/rendering-parity.md) before replacing a native renderer.
 

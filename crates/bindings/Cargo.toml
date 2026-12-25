@@ -7,7 +7,7 @@ description = "Shared Rust API for terminal-engine native SDKs"
 license = "MIT OR Apache-2.0"
 rust-version = "1.96"
 repository = "https://github.com/reyamira/terminal-engine"
-include = ["Cargo.toml", "src/**", "examples/**", "python/**", "swift/**", "kotlin/**", "typescript/**", "go/**", "csharp/**", "licenses/**", "*.sh", "LICENSE-*"]
+include = ["Cargo.toml", "src/**", "examples/**", "python/**", "typescript/**", "go/**", "licenses/**", "*.sh", "*.py", "LICENSE-*"]
 
 [features]
 remote = ["dep:terminal-engine-remote", "dep:tokio"]
@@ -15,10 +15,10 @@ device = ["remote", "terminal-engine-remote/device"]
 directory = ["device", "terminal-engine-remote/directory"]
 
 [dependencies]
-terminal-engine = { path = "../..", version = "=2.0.2", features = ["automation", "document"] }
+terminal-engine = { path = "../..", features = ["automation", "document"] }
 thiserror = "2"
 serde_json = "1"
-terminal-engine-remote = { path = "../remote", version = "=2.0.2", optional = true }
+terminal-engine-remote = { path = "../remote", optional = true }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"], optional = true }
 
 [dev-dependencies]

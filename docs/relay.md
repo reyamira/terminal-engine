@@ -78,7 +78,7 @@ terminal-engine-device relay manage bootstrap \
   /var/lib/terminal-engine-relay/east RELEASE_ID
 ```
 
-Install `terminal-engine-relay@.service` from the tools archive or `scripts/relay/` in the systemd unit directory.
+Install `terminal-engine-relay@.service` from `scripts/relay/` in the systemd unit directory.
 Load the unit, then start `terminal-engine-relay@east.service` through your normal service administration process.
 For a foreground instance, run this command as the relay user:
 

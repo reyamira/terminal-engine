@@ -397,15 +397,12 @@ No result establishes OS candidate-window placement, monitor transitions, compos
 ### Remote Metal availability
 
 Read-only GitHub queries found zero repository self-hosted runners.
-The optional Metal job requires `self-hosted`, `macOS`, and `gpu`. It does not wait for the hosted compilation matrix.
-On a Mac outside Actions, run `bash scripts/check-gpu-portability.sh hardware --backend metal`.
 The organization runner query returned HTTP 403, so organization-level availability remains unknown.
 The configured SSH host inventory exposed no identifiable macOS acceptance host.
 
-[Existing workflow run 49713645598](https://github.com/reyamira/terminal-engine/actions/runs/49713645598) passed its hosted `macos-15` compile/link job.
+[Workflow run 49713645598](https://github.com/reyamira/terminal-engine/actions/runs/49713645598) passed its hosted `macos-15` compile/link job.
 Its hardware job was skipped. This is compilation evidence, not a Metal rendering result.
-No workflow was dispatched, no new runner was registered, and no external CI was triggered by this acceptance work.
-Metal hardware acceptance remains unverified through the available authorized infrastructure.
+Metal hardware acceptance remains unverified. macOS is not tested or packaged now.
 
 ### Unverified results
 

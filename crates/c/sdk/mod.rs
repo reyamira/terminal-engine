@@ -12,10 +12,6 @@ use std::{
     ptr, slice,
     sync::Arc,
 };
-#[cfg(next_sdk)]
-#[path = "../contract/next-sdk.rs"]
-mod api;
-#[cfg(not(next_sdk))]
 use terminal_engine_bindings as api;
 use wire::{Decode, Decoder, Encode, Encoder, WireResult};
 

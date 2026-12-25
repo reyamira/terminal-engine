@@ -27,7 +27,7 @@ export const descriptions = {
   observability: 'Inspect resource metrics, input latency, bounded traces, and remote health without capturing terminal content.',
   compatibility: 'Understand the stability contracts for Rust APIs, remote protocols, native state, and generated bindings.',
   development: 'Prepare native build requirements and run focused development, API, and remote reliability checks.',
-  distribution: 'Build source bundles, Python wheels, browser packages, and registry releases for independent consumers.',
+  releasing: 'Release the crates, npm package and Linux x86_64 SDKs with one workflow.',
   performance: 'Compare scaled workloads, resource budgets, and endurance measurements within their documented limits.',
   'rendering-parity': 'Compare native Ghostty, portable GPU, and CPU rendering under matching terminal and font conditions.',
 };

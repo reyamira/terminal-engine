@@ -1,0 +1,252 @@
+# Release one version everywhere: crates.io, a GitHub release, then npm. docs/releasing.md explains reruns.
+# crates.io and npm trust this file name and the two environments.
+name: Release
+run-name: Release ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New stable version, for example 2.1.0
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release
+  queue: max # The default cancels a waiting release when another one starts.
+
+env:
+  VERSION: ${{ inputs.version }}
+  TAG: v${{ inputs.version }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # Push the release branch.
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # The script compares this commit with the base of an existing release branch.
+      - id: commit
+        run: scripts/prepare-release.sh "$VERSION"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit || 'no-release-commit' }} # An empty ref would select main.
+          persist-credentials: false
+      - name: Build the release files, or get them from the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A published release cannot change, and a second build can differ from it.
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2> "$RUNNER_TEMP/error") ||
+            grep -q 'release not found' "$RUNNER_TEMP/error" || { cat "$RUNNER_TEMP/error"; exit 1; }
+          if [[ $draft == false ]]; then
+            gh release download "$TAG" --dir "target/release-files/$VERSION"
+            scripts/build-release.sh --check "$VERSION" "target/release-files/$VERSION"
+          else
+            scripts/build-release.sh "$VERSION"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files-${{ needs.prepare.outputs.commit }}
+          path: target/release-files/${{ inputs.version }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true # A rerun of all jobs builds again.
+
+  # Compile the packaged crates here, where no publishing credential exists.
+  verify:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit || 'no-release-commit' }} # An empty ref would select main.
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+      - run: cargo publish --locked --dry-run --workspace --exclude terminal-engine-bindings
+
+  # This job compiles nothing, so no build script or other crate code runs near the credential.
+  crates:
+    needs: [prepare, build, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # The checks come from main, so a fix there also reaches a partly published release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: source
+          ref: ${{ needs.prepare.outputs.commit || 'no-release-commit' }} # An empty ref would select main.
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - id: state
+        env:
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          state=$(scripts/release-state.sh "$VERSION" "$COMMIT")
+          read -r _ _ missing <<< "$state"
+          echo "missing=$missing" | tee -a "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+        if: steps.state.outputs.missing != ''
+      - name: Publish the missing crates
+        if: steps.state.outputs.missing != ''
+        working-directory: source
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          MISSING: ${{ steps.state.outputs.missing }}
+        run: |
+          # Cargo publishes in dependency order and waits for the index.
+          read -ra missing <<< "$MISSING"
+          cargo publish --locked --no-verify "${missing[@]/#/--package=}"
+
+  github:
+    needs: [prepare, build, crates]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files-${{ needs.prepare.outputs.commit }}
+          path: files
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          scripts/release-state.sh "$VERSION" "$COMMIT" --all-crates
+          scripts/build-release.sh --check "$VERSION" files
+          # Print true for a draft, false for a published release, and nothing if there is no release.
+          is_draft() {
+            gh release view "$TAG" --json isDraft --jq .isDraft 2> "$RUNNER_TEMP/error" ||
+              grep -q 'release not found' "$RUNNER_TEMP/error" || { cat "$RUNNER_TEMP/error" >&2; return 1; }
+          }
+          # Always start from an empty draft. An earlier run can have left a partial one.
+          draft=$(is_draft)
+          if [[ $draft == true ]]; then
+            gh release delete "$TAG" --yes
+            draft=$(is_draft)
+            [[ $draft != true ]] || { echo "::error::GitHub still has a draft. Re-run this job."; exit 1; }
+          fi
+          if [[ -z $draft ]]; then
+            # GitHub accepts only a commit that a branch has.
+            head=$(git ls-remote origin "refs/heads/release/$TAG" | cut -f 1)
+            if [[ -z $head ]]; then
+              gh api "repos/$GH_REPO/git/refs" --silent -f "ref=refs/heads/release/$TAG" -f "sha=$COMMIT"
+            elif [[ $head != "$COMMIT" ]]; then
+              echo "::error::Branch release/$TAG has another commit, $head. Re-run all jobs."
+              exit 1
+            fi
+            gh release create "$TAG" --draft --target "$COMMIT" --title "Terminal Engine $VERSION" --generate-notes \
+              -- files/*
+          fi
+          # Compare the names and digests that GitHub reports, also for an already published release.
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' |
+            sort | diff <(cd files && sha256sum -- * | sort) -
+          if [[ -z $draft ]]; then
+            # A retry of an old release must not become the latest release.
+            state=$(scripts/release-state.sh "$VERSION" "$COMMIT" --all-crates)
+            read -r latest _ <<< "$state"
+            gh release edit "$TAG" --draft=false --latest="$latest"
+          fi
+          tagged=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f 1)
+          [[ $tagged == "$COMMIT" ]] || { echo "::error::Tag $TAG is at '$tagged', not $COMMIT."; exit 1; }
+
+  npm:
+    needs: [prepare, github]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: npm-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files-${{ needs.prepare.outputs.commit }}
+          path: files
+      - name: Publish the npm package
+        env:
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          archive=files/reyamira-terminal-engine-$VERSION.tgz
+          integrity=sha512-$(openssl dgst -sha512 -binary "$archive" | base64 --wrap=0)
+          registry=https://registry.npmjs.org
+          tar -xzOf "$archive" package/package.json |
+            jq --exit-status --arg version "$VERSION" '.name == "@reyamira/terminal-engine" and .version == $version'
+          # Succeed only if npm has these contents. Return 1 only if npm does not have the version.
+          published() {
+            local status
+            status=$(curl --silent --show-error --retry 3 --output published.json --write-out '%{http_code}' \
+              "$registry/@reyamira%2fterminal-engine/$VERSION")
+            case $status in
+              200) [[ $(jq -r .dist.integrity published.json) == "$integrity" ]] ||
+                { echo "::error::npm has other contents for $VERSION."; exit 1; } ;;
+              404) return 1 ;;
+              *) echo "::error::npm returned HTTP $status."; exit 1 ;;
+            esac
+          }
+          # A retry of an old release must not move latest back.
+          state=$(scripts/release-state.sh "$VERSION" "$COMMIT" --all-crates)
+          read -r newest _ <<< "$state"
+          if ! published; then
+            if [[ $newest == true ]]; then tag=latest; else tag=previous; fi
+            npm publish "./$archive" --tag "$tag" --ignore-scripts --provenance=false --access public
+          fi
+          for _ in {1..60}; do # The public registry can show a new version late.
+            latest=$(curl --silent --show-error --retry 3 "$registry/-/package/@reyamira%2fterminal-engine/dist-tags" |
+              jq -r .latest)
+            if [[ $latest == "$VERSION" || $newest == false ]] && published; then
+              echo "npm has $VERSION. npm latest is $latest."
+              exit
+            fi
+            sleep 5
+          done
+          echo "::error::npm latest is $latest. If npm has $VERSION with integrity $integrity and latest is older," \
+            "run: npm dist-tag add @reyamira/terminal-engine@$VERSION latest"
+          exit 1

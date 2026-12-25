@@ -17,26 +17,10 @@
 #if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "The SDK wire format requires a little-endian target"
 #endif
-#if defined(__x86_64__)
-#define TE_ARCH "x64"
-#elif defined(__aarch64__)
-#define TE_ARCH "arm64"
-#else
-#error "Terminal Engine supports x64 and arm64"
+#if !defined(__linux__) || !defined(__x86_64__) || !defined(__GLIBC__)
+#error "Terminal Engine for Node.js supports Linux x64 with glibc"
 #endif
-// The npm target name. musl defines no macro of its own.
-#if defined(__APPLE__)
-#define TE_TARGET "darwin-" TE_ARCH
-#define TE_LIBRARY "libterminal_engine_interop.dylib"
-#elif defined(__linux__) && defined(__GLIBC__)
-#define TE_TARGET "linux-" TE_ARCH "-gnu"
 #define TE_LIBRARY "libterminal_engine_interop.so.1"
-#elif defined(__linux__)
-#define TE_TARGET "linux-" TE_ARCH "-musl"
-#define TE_LIBRARY "libterminal_engine_interop.so.1"
-#else
-#error "Terminal Engine supports Linux and macOS"
-#endif
 
 namespace {
 // The native owner must not block, so a listener that falls behind loses events.
@@ -582,11 +566,9 @@ napi_value init(napi_env env, napi_value exports) {
   if (!api->validate || !api->call || !api->release || !api->free_buffer)
     return fail(env, (path + " lacks required Terminal Engine SDK symbols").c_str());
   auto owner = std::make_unique<ApiOwner>(api);
-  napi_value name, target, bundled;
-  if (!check(env, napi_create_string_utf8(env, TE_TARGET, NAPI_AUTO_LENGTH, &target)) ||
-      !check(env, napi_get_boolean(env, !file && !prefix, &bundled))) return nullptr;
+  napi_value name, bundled;
+  if (!check(env, napi_get_boolean(env, !file && !prefix, &bundled))) return nullptr;
   const napi_property_descriptor properties[] = {
-    {"target", nullptr, nullptr, nullptr, nullptr, target, napi_enumerable, nullptr},
     {"bundled", nullptr, nullptr, nullptr, nullptr, bundled, napi_enumerable, nullptr},
     {"validate", nullptr, guarded<sdk_validate>, nullptr, nullptr, nullptr, napi_default, owner.get()},
     {"buildInfo", nullptr, guarded<sdk_build_info>, nullptr, nullptr, nullptr, napi_default, owner.get()},

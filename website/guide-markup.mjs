@@ -23,7 +23,6 @@ const callouts = {
     ['The command is not sandboxed.', 'WARNING'],
     ['Public values, paths, artifact labels, and explicitly retained output', 'WARNING'],
   ],
-  distribution: [['Use a fresh output directory for each build.', 'NOTE']],
   performance: [['Use these as local investigation thresholds', 'NOTE']],
 };
 
@@ -52,7 +51,7 @@ function tabs(examples) {
 
 // Group only adjacent alternatives. Setup commands and sequential steps stay visible.
 function commandTabs(slug, block) {
-  if (!['operations', 'distribution', 'development'].includes(slug)) return block;
+  if (!['operations', 'development'].includes(slug)) return block;
   const match = block.match(/^```sh\n([\s\S]*?)\n```$/);
   if (!match) return block;
   const lines = match[1].split('\n');

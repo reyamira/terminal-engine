@@ -1,120 +1,81 @@
 #!/usr/bin/env bash
 set -euo pipefail
-binding_root="$(cd -P "$(dirname "$0")" && pwd)"
+binding_root=$(cd -P "$(dirname "$0")" && pwd)
+root=$(cd "$binding_root/../.." && pwd)
 usage() {
     cat <<'HELP'
-Usage: run-language-proof.sh python|swift|kotlin [GENERATOR_OPTIONS...]
-Run packaged native clients against a real local PTY. --remote also runs a private
-direct-host integration with typed input, receipts, semantic watches and permissions.
-Swift requires swift. Kotlin requires kotlinc, java, and JNA_JAR.
-No dependency is downloaded. Proofs require /bin/sh and POSIX PTYs.
-GENERATOR_OPTIONS include --library FILE, --out-dir DIR, and --profile debug|release.
---remote passes through to generation and requires Cargo to build the host fixture.
+Usage: run-language-proof.sh python [GENERATOR_OPTIONS...]
+       run-language-proof.sh go|node SDK_PREFIX
+Run a native client against a real local PTY.
+
+python  Generate the client with generate-bindings.sh options. With --remote, --device or
+        --directory, also build a private host with Cargo and run the remote contracts.
+        run-device-proof.sh covers device clients.
+go      Package the module of an extracted --directory C SDK, then test it as a consumer.
+        Requires go and a C compiler.
+node    Package an extracted --directory C SDK, then install and test the archive.
+        Requires node, npm and a C++ compiler. npm can download the pinned TypeScript compiler.
+
+Two variables with absolute executable paths add contracts to go and node:
+  REMOTE_FIXTURE  the remote_python example of terminal-engine-bindings, for remote clients
+  DEVICE_BIN      terminal-engine-device with the directory feature, for device clients
+crates/c/run-proof.sh tests the C SDK. Proofs require /bin/sh and POSIX PTYs.
 HELP
 }
-case "${1:-}" in
+language=${1:-}
+case $language in
     --help|-h) usage; exit 0 ;;
-    python|swift|kotlin) language="$1"; shift ;;
+    python) shift ;;
+    go|node) [[ $# == 2 && -f $2/BUILD.json ]] || { usage >&2; exit 2; }; sdk=$(cd "$2" && pwd) ;;
     *) usage >&2; exit 2 ;;
 esac
-require() { command -v "$1" >/dev/null || { echo "Missing required tool: $1" >&2; exit 2; }; }
-python="${PYTHON:-python3}"
-case "$language" in
-    python) require "$python" ;;
-    swift) require swift ;;
-    kotlin)
-        require kotlinc
-        require java
-        [[ -f "${JNA_JAR:-}" ]] || { echo "Set JNA_JAR to an existing JNA runtime jar." >&2; exit 2; }
-        [[ "$JNA_JAR" == /* ]] || export JNA_JAR="$PWD/$JNA_JAR"
-        ;;
-esac
-remote=false
-profile=release
-profile_value=false
-feature_value=false
-skip_value=false
-for argument in "$@"; do
-    if $skip_value; then skip_value=false; continue; fi
-    if $profile_value; then profile=$argument; profile_value=false; continue; fi
-    if $feature_value; then
-        case ",$argument," in
-            *,remote,*|*,device,*|*,directory,*) remote=true ;;
-        esac
-        feature_value=false
-        continue
-    fi
-    case $argument in
-        --remote|--device|--directory) remote=true ;;
-        --features) feature_value=true ;;
-        --profile) profile_value=true ;;
-        --library|--out-dir) skip_value=true ;;
-    esac
-done
-if [[ "$language" == python ]]; then
-    generated="$("$binding_root/generate-bindings.sh" "$language" "$@")"
-    destination="$generated/$language"
-else
-    destination="$("$binding_root/package-native.sh" "$language" "$@")"
-fi
-run_remote() {
-    workspace="$(cd "$binding_root/../.." && pwd)"
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$workspace/target/graphics}"
-    [[ "$CARGO_TARGET_DIR" == /* ]] || export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
-    if [[ -z "${GHOSTTY_SOURCE_DIR:-}" && -z "${GHOSTTY_SOURCE_ARCHIVE:-}" && -f "$workspace/target/sources/ghostty.tar.gz" ]]; then
-        export GHOSTTY_SOURCE_ARCHIVE="$workspace/target/sources/ghostty.tar.gz"
-    fi
-    if [[ -z "${GHOSTTY_ZIG_SYSTEM_DIR:-}" && -d "$workspace/target/sources/deps" ]]; then
-        export GHOSTTY_ZIG_SYSTEM_DIR="$workspace/target/sources/deps"
-    fi
-    build_flags=(--locked --offline --manifest-path "$binding_root/Cargo.toml" --features remote --example remote_python)
-    [[ "$profile" != release ]] || build_flags+=(--release)
-    cargo build "${build_flags[@]}" >&2
+export PYTHON=${PYTHON:-python3}
+unset LD_LIBRARY_PATH LD_PRELOAD
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+prove_python() {
+    local generated profile=release previous='' argument
+    generated=$("$binding_root/generate-bindings.sh" "$@" python)
+    export PYTHONPATH=$generated/python${PYTHONPATH:+:$PYTHONPATH}
+    "$PYTHON" "$binding_root/python/proof.py"
+    "$PYTHON" "$binding_root/python/contracts.py"
+    "$PYTHON" -c 'import sys, terminal_engine_bindings as te; sys.exit(not hasattr(te, "RemoteClient"))' || return 0
+    for argument in "$@"; do
+        [[ $previous != --profile ]] || profile=$argument
+        previous=$argument
+    done
+    source "$root/scripts/native-build-env.sh"
+    te_native_build_env "$root"
+    local flags=(--locked --manifest-path "$binding_root/Cargo.toml" --features remote --example remote_python)
+    [[ $profile != release ]] || flags+=(--release)
+    cargo build "${flags[@]}" >&2
     # Do not inherit Cargo's loader paths into the foreign client.
-    "$CARGO_TARGET_DIR/$profile/examples/remote_python" "$@"
+    "$CARGO_TARGET_DIR/$profile/examples/remote_python" "$PYTHON" "$binding_root/python/remote-proof.py"
 }
-case "$language" in
-    python)
-        PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" "$python" "$binding_root/python/proof.py"
-        PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" "$python" "$binding_root/python/contracts.py"
-        if $remote; then
-            PYTHONPATH="$destination${PYTHONPATH:+:$PYTHONPATH}" run_remote "$python" "$binding_root/python/remote-proof.py"
-        fi
-        ;;
-    swift)
-        reference="$destination-reference"
-        mkdir -p "$reference/Sources/LocalProof" "$reference/Sources/RemoteProof"
-        cp "$binding_root/swift/proof.swift" "$reference/Sources/LocalProof/proof.swift"
-        cp "$binding_root/swift/remote-proof.swift" "$reference/Sources/RemoteProof/proof.swift"
-        cat > "$reference/Package.swift" <<'SWIFT'
-// swift-tools-version: 5.9
-import PackageDescription
-let package = Package(
-    name: "TerminalEngineReference",
-    dependencies: [.package(path: "../swift-package")],
-    targets: [
-        .executableTarget(name: "LocalProof", dependencies: [.product(name: "TerminalEngine", package: "swift-package")]),
-        .executableTarget(name: "RemoteProof", dependencies: [.product(name: "TerminalEngine", package: "swift-package")]),
-    ]
-)
-SWIFT
-        swift build --package-path "$reference" --configuration release --product LocalProof >&2
-        binary_dir="$(swift build --package-path "$reference" --configuration release --show-bin-path)"
-        "$binary_dir/LocalProof"
-        if $remote; then
-            swift build --package-path "$reference" --configuration release --product RemoteProof >&2
-            run_remote "$binary_dir/RemoteProof"
-        fi
-        ;;
-    kotlin)
-        classpath="$destination/terminal-engine.jar:$JNA_JAR"
-        kotlinc -classpath "$classpath" "$binding_root/kotlin/proof.kt" \
-            -include-runtime -d "$destination/proof.jar"
-        java -cp "$destination/proof.jar:$classpath" ProofKt
-        if $remote; then
-            kotlinc -classpath "$classpath" "$binding_root/kotlin/remote-proof.kt" \
-                -include-runtime -d "$destination/remote-proof.jar"
-            run_remote java -cp "$destination/remote-proof.jar:$classpath" RemoteProof
-        fi
-        ;;
+
+prove_go() {
+    local archive module=$work/terminal-engine-go name=github.com/reyamira/terminal-engine/sdk/go
+    archive=$("$PYTHON" "$binding_root/go/package.py" "$sdk" "$work")
+    tar -xzf "$archive" -C "$work"
+    mkdir "$work/consumer"
+    cp "$binding_root/go/proof.go" "$work/consumer/main.go"
+    printf 'module example.invalid/proof\n\ngo 1.23\n\nrequire %s v0.0.0\nreplace %s => "%s"\n' \
+        "$name" "$name" "$module" > "$work/consumer/go.mod"
+    # The installed module supplies its own headers and library, without a download.
+    unset CGO_CFLAGS CGO_CPPFLAGS CGO_LDFLAGS
+    export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOENV=off GOWORK=off CGO_ENABLED=1
+    export LD_LIBRARY_PATH=$module/lib
+    cd "$work/consumer"
+    go test "$name"
+    go build -trimpath -o proof .
+    ./proof local "$sdk/schema.json"
+    [[ -z ${REMOTE_FIXTURE:-} ]] || "$REMOTE_FIXTURE" ./proof remote "$sdk/schema.json"
+    [[ -z ${DEVICE_BIN:-} ]] || "$PYTHON" "$binding_root/device-fixture.py" ./proof device "$sdk/schema.json"
+}
+
+case $language in
+    python) prove_python "$@" ;;
+    go) prove_go ;;
+    node) bash "$binding_root/typescript/package.sh" "$sdk" "$work" ;;
 esac

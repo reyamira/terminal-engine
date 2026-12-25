@@ -46,7 +46,7 @@ for feature, symbol in [('remote', 'RemoteClient'), ('device', 'DeviceClient'),
         expected.append(feature)
 assert info['features'] == expected, info
 assert info['variant'] == expected[-1], info
-libraries = list(root.glob('*.so')) + list(root.glob('*.dylib'))
+libraries = list(root.glob('*.so'))
 assert len(libraries) == 1 and not libraries[0].is_symlink(), libraries
 assert hashlib.sha256(libraries[0].read_bytes()).hexdigest() == info['target']['library_sha256']
 assert hashlib.sha256((root / '_schema.json').read_bytes()).hexdigest() == info['schema_sha256']
@@ -82,11 +82,10 @@ with tempfile.TemporaryDirectory(prefix='terminal-engine-mismatch-') as temporar
     mismatched['features'] = ['not-a-native-feature']
     manifest.write_text(json.dumps(mismatched))
     rejected('native version or features do not match')
-    if sys.platform == 'linux':
-        mismatched = json.loads(original)
-        mismatched['target']['minimum_glibc'] = '999.0'
-        manifest.write_text(json.dumps(mismatched))
-        rejected('requires Linux with glibc 999.0 or newer')
+    mismatched = json.loads(original)
+    mismatched['target']['minimum_glibc'] = '999.0'
+    manifest.write_text(json.dumps(mismatched))
+    rejected('requires Linux with glibc 999.0 or newer')
     manifest.write_text(original)
     with (destination / libraries[0].name).open('ab') as library:
         library.write(b'mismatch')
@@ -153,10 +152,8 @@ def main():
             parser.error("SDK schema does not match its build input digest")
         if json.loads(schema_data)["features"] != info["features"]:
             parser.error("SDK schema features do not match the wheel")
-        library_name = {"linux": "libterminal_engine_bindings.so",
-                        "darwin": "libterminal_engine_bindings.dylib"}[info["target"]["os"]]
-        library_path = "terminal_engine_bindings/" + library_name
-        libraries = [name for name in names if name.endswith((".so", ".dylib"))]
+        library_path = "terminal_engine_bindings/libterminal_engine_bindings.so"
+        libraries = [name for name in names if name.endswith(".so")]
         if libraries != [library_path]:
             parser.error("Expected exactly the target native library")
         if hashlib.sha256(archive.read(library_path)).hexdigest() != info["target"]["library_sha256"]:
@@ -202,8 +199,7 @@ def main():
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)
         environment.pop("PYTHONHOME", None)
-        for variable in ("LD_LIBRARY_PATH", "LD_PRELOAD", "DYLD_LIBRARY_PATH",
-                         "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"):
+        for variable in ("LD_LIBRARY_PATH", "LD_PRELOAD"):
             environment.pop(variable, None)
         venv_path = directory / "venv"
         venv.EnvBuilder(with_pip=True).create(venv_path)
@@ -241,7 +237,7 @@ def main():
         parity = directory / "parity.py"
         shutil.copyfile(Path(__file__).with_name("parity.py"), parity)
         run(
-            [str(python), "-I", str(parity), str(schema), str(schema), str(venv_path)],
+            [str(python), "-I", str(parity), str(schema), str(venv_path)],
             directory, environment,
         )
         conformance = directory / "conformance.py"

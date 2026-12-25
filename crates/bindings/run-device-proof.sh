@@ -8,7 +8,7 @@ Generate Python bindings and test approved application calls against real device
 Build DEVICE_BIN from terminal-engine-remote with --features device (or directory).
 Pass --directory to include the typed directory contract.
 GENERATOR_OPTIONS match generate-bindings.sh, including --library and --profile.
-No dependencies are downloaded. Requires python3, /bin/cat, and POSIX PTYs.
+Requires Python 3.11+ (PYTHON), /bin/cat, and POSIX PTYs.
 HELP
 }
 case "${1:-}" in
@@ -19,7 +19,6 @@ device_bin="$1"
 shift
 [[ "$device_bin" == /* ]] || device_bin="$PWD/$device_bin"
 [[ -x "$device_bin" ]] || { echo "Missing device CLI executable: $device_bin" >&2; exit 2; }
-command -v python3 >/dev/null || { echo "Missing required tool: python3" >&2; exit 2; }
-generated="$("$binding_root/generate-bindings.sh" --device python "$@")"
+generated="$("$binding_root/generate-bindings.sh" --device "$@" python)"
 PYTHONPATH="$generated/python${PYTHONPATH:+:$PYTHONPATH}" \
-    python3 "$binding_root/python/device-proof.py" "$device_bin"
+    "${PYTHON:-python3}" "$binding_root/python/device-proof.py" "$device_bin"

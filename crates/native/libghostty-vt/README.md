@@ -46,7 +46,7 @@ cargo run --release -p terminal-engine-vt --no-default-features --example vt
 VT-only uses the upstream static native build and does not compile the GPU stack.
 It needs Rust 1.96+, pinned Zig 0.17.1, and Ghostty's native build dependencies.
 VT-only builds disable the Ghostty executable and do not need EGL, GBM, or renderer font libraries.
-`ZIG` selects the compiler. The upstream VT build supports its existing target mapping, including Linux and macOS.
+`ZIG` selects the compiler. The upstream VT build supports its existing target mapping, including Linux and macOS. This repository does not test or package macOS.
 `GHOSTTY_SOURCE_DIR` selects an immutable pinned Git object from a local checkout.
 Without a source override, the build downloads and verifies the pinned source archive.
 

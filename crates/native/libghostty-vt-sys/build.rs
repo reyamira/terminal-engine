@@ -83,8 +83,6 @@ fn main() {
         return;
     }
     for name in [
-        "TE_CI_VT",
-        "TE_CI_VT_MANIFEST_SHA256",
         "GHOSTTY_SOURCE_DIR",
         "GHOSTTY_SOURCE_ARCHIVE",
         "GHOSTTY_ZIG_SYSTEM_DIR",
@@ -100,16 +98,6 @@ fn main() {
         env::var_os("GHOSTTY_SOURCE_DIR").is_none()
             || env::var_os("GHOSTTY_SOURCE_ARCHIVE").is_none(),
         "set only one of GHOSTTY_SOURCE_DIR and GHOSTTY_SOURCE_ARCHIVE"
-    );
-
-    if let Some(prefix) = env::var_os("TE_CI_VT") {
-        track_vt_inputs();
-        import_ci_vt(PathBuf::from(prefix));
-        return;
-    }
-    assert!(
-        env::var_os("TE_CI_VT_MANIFEST_SHA256").is_none(),
-        "TE_CI_VT_MANIFEST_SHA256 requires TE_CI_VT"
     );
 
     if env::var_os("CARGO_FEATURE_OFFSCREEN").is_some() {
@@ -164,79 +152,6 @@ fn track_vt_inputs() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     println!("cargo:rerun-if-changed=build.rs");
-}
-
-fn import_ci_vt(install_prefix: PathBuf) {
-    let target = env::var("TARGET").expect("TARGET must be set");
-    let host = env::var("HOST").expect("HOST must be set");
-    assert!(
-        host == "x86_64-unknown-linux-gnu" && target == host,
-        "TE_CI_VT requires host == target == x86_64-unknown-linux-gnu"
-    );
-    let link_mode = LinkMode::current();
-    assert!(
-        matches!(link_mode, LinkMode::Static)
-            && cfg!(feature = "kitty-graphics")
-            && cfg!(feature = "osc-context")
-            && !cfg!(feature = "offscreen")
-            && !cfg!(feature = "pkg-config")
-            && !cfg!(feature = "bindgen-tool"),
-        "TE_CI_VT requires static linking, kitty-graphics and osc-context, \
-         without offscreen, pkg-config or bindgen-tool"
-    );
-    assert!(
-        env::var_os("LIBGHOSTTY_VT_SYS_CPU").is_none_or(|cpu| cpu == "baseline"),
-        "TE_CI_VT requires the baseline CPU"
-    );
-    for name in [
-        "TERMINAL_ENGINE_GLIBC",
-        "GHOSTTY_SOURCE_DIR",
-        "GHOSTTY_SOURCE_ARCHIVE",
-        "GHOSTTY_ZIG_SYSTEM_DIR",
-    ] {
-        assert!(
-            env::var_os(name).is_none(),
-            "TE_CI_VT does not support an explicit {name} override"
-        );
-    }
-    assert!(
-        zig_optimize_mode() == "fast",
-        "TE_CI_VT requires effective ReleaseFast optimization"
-    );
-    assert!(
-        install_prefix.is_absolute() && install_prefix.is_dir(),
-        "TE_CI_VT must name an absolute, verified install directory: {}",
-        install_prefix.display()
-    );
-    let trusted_manifest = env::var("TE_CI_VT_MANIFEST_SHA256").expect(
-        "TE_CI_VT requires TE_CI_VT_MANIFEST_SHA256 from the attestation-verified artifact",
-    );
-    let package =
-        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"));
-    if package.join("Cargo.toml.orig").exists() {
-        println!("cargo:rerun-if-changed=Cargo.toml.orig");
-    }
-    // Reuse the producer's packaged verifier. Never trust the install's own
-    // manifest without the digest supplied by the authenticated transport.
-    let mut verify = Command::new("python3");
-    verify
-        .arg("-B")
-        .arg(package.join("native/ci_vt.py"))
-        .arg("verify")
-        .arg(&install_prefix)
-        .arg(trusted_manifest);
-    run(
-        verify,
-        "CI VT identity, trusted manifest and inventory verification",
-    );
-    // Cargo tracks the full tree, including the verified inventory and headers.
-    println!("cargo:rerun-if-changed={}", install_prefix.display());
-    let include_dir = install_prefix.join("include");
-    emit_install(link_mode, &target, &install_prefix, include_dir);
-    println!(
-        "cargo:warning=reusing verified CI libghostty-vt installation at {}",
-        install_prefix.display()
-    );
 }
 
 /// Build libghostty-vt from source via zig. The zig build itself generates
