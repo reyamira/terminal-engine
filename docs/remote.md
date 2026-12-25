@@ -124,13 +124,13 @@ If neither estimate is available, it compresses the payload and sends the smalle
 Both compressed and uncompressed images use the same negotiated protocol.
 If an update exceeds the image transfer budget, the host uses a checkpoint instead of incomplete deltas.
 
-The registry pins below use published version `2.0.0`.
+The registry pins below use published version `2.0.1`.
 For unreleased features, use matching path dependencies from this checkout.
 
 ```toml
 [dependencies]
-terminal-engine = "=2.0.0"
-terminal-engine-remote = "=2.0.0"
+terminal-engine = "=2.0.1"
+terminal-engine-remote = "=2.0.1"
 ```
 
 Direct PTY connections need no optional remote features.
