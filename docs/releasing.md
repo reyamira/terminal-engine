@@ -37,6 +37,9 @@ Every publishing job first checks the live state of crates.io, npm and GitHub wi
 It stops if someone other than `arimxyer` started or re-ran it, if a crate of this version is yanked,
 or if a public crate comes from another commit.
 
+After a release, update the version in the install examples and links of `README.md`, `docs/embedding.md` and
+`docs/remote.md` on `main`, with a pull request. The published copies already have it.
+
 You can delete the branch `release/vVERSION` after the release is complete. If it is deleted earlier, run
 **Re-run all jobs**: the public crates name their commit, and the workflow makes the branch again.
 
