@@ -30,7 +30,7 @@ if [[ -n $check ]]; then check_files "$check"; exit; fi
 
 cd -- "$root"
 [[ $version == "$found" ]] || die "This checkout has version $found, not $version."
-cache=$PWD/target/release-cache files=$PWD/target/release-files/$version
+cache=${TE_RELEASE_CACHE:-$PWD/target/release-cache} files=$PWD/target/release-files/$version
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 # BUILD.json names the commit, but only if the tracked files have no other changes.
 commit=''
@@ -42,8 +42,12 @@ rm -rf -- "$files.new"
 mkdir -p -- "$cache/home" "${files%/*}"
 docker build --platform linux/amd64 --iidfile "$tmp/image" - < scripts/release.Dockerfile
 image=$(<"$tmp/image")
+# Rootless Docker maps container root to the account that owns the bind mounts.
+security=$(docker info --format '{{json .SecurityOptions}}')
+user="$(id -u):$(id -g)"
+if [[ $security == *'"name=rootless"'* ]]; then user=0:0; fi
 # A linked worktree needs the common Git directory at its original path.
-docker run --rm --init --user "$(id -u):$(id -g)" --env "VERSION=$version" --env "TOOL_IMAGE=$image" \
+docker run --rm --init --user "$user" --env "VERSION=$version" --env "TOOL_IMAGE=$image" \
     --env "RELEASE_COMMIT=$commit" --volume "$PWD:/work:ro" --volume "$common:$common:ro" \
     --volume "$cache:/cache" --volume "${files%/*}:/files" \
     "$image" gihon --store /cache/gihon build --local --jobs 6 --output "/files/$version.new"
