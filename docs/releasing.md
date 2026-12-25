@@ -95,6 +95,9 @@ cargo fmt --all --check
 cargo test --locked --workspace
 ```
 
+The job skips both commands only when all changes are under `docs/` or `website/`.
+Every change to the root `README.md` runs both commands because rustdoc tests its examples.
+
 The merge and the release run no tests. Release only from a green `main`.
 
 Nothing else is checked. There is no API or ABI comparison, no replay of earlier clients, no privacy scan

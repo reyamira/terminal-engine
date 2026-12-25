@@ -22,20 +22,33 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2 # The merge commit and main, to list the changed files.
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      # README.md stays in scope because rustdoc tests its examples.
+      - id: changes
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet HEAD^ HEAD -- . ':(exclude)docs/**' ':(exclude)website/**'; then
+            echo "Only docs/ or website/ changed. Skipping the Rust checks."
+            echo "docs=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changes.outputs.docs != 'true'
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           components: rustfmt
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - if: steps.changes.outputs.docs != 'true'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
           use-cache: false # It would save one more cache in every run. rust-cache keeps the built library.
       # The Git tree ID changes with each name, mode or content in the Ghostty crate.
       - id: ghostty
+        if: steps.changes.outputs.docs != 'true'
         run: |
           tree=$(git rev-parse --verify HEAD:crates/native/libghostty-vt-sys)
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
       - id: cache
+        if: steps.changes.outputs.docs != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The action adds the job, Rust version, manifests and Cargo.lock to this key.
@@ -45,10 +58,11 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # Cargo compares file times, and a checkout makes all files new, so it would build Ghostty again.
       # Old times are correct here: the key lets only a cache of the same Ghostty crate through.
-      - run: find crates/native/libghostty-vt-sys -exec touch -h -d @1 {} +
+      - if: steps.changes.outputs.docs != 'true'
+        run: find crates/native/libghostty-vt-sys -exec touch -h -d @1 {} +
       - if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: cargo test --locked --workspace --no-run
-      - if: github.event_name == 'pull_request'
+      - if: github.event_name == 'pull_request' && steps.changes.outputs.docs != 'true'
         run: cargo fmt --all --check
-      - if: github.event_name == 'pull_request'
+      - if: github.event_name == 'pull_request' && steps.changes.outputs.docs != 'true'
         run: cargo test --locked --workspace
