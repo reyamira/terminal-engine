@@ -20,8 +20,7 @@ use std::{
     time::Duration,
 };
 
-// Stops a stuck test. It is long because a busy machine can be slow, and a passing test never waits for it.
-const DEADLINE: Duration = Duration::from_secs(60);
+const DEADLINE: Duration = Duration::from_secs(3);
 
 struct Process {
     child: Option<Child>,
@@ -212,7 +211,7 @@ fn multiple_readers_explicit_handoff_disconnect_and_shutdown() {
     second.denied("terminate", json!({}), "input_required");
     let captured = second.call(
         "capture",
-        json!({"condition":{"geometry":{"columns":80,"rows":24}},"timeout_ms":60000}),
+        json!({"condition":{"geometry":{"columns":80,"rows":24}},"timeout_ms":2000}),
     );
     assert_eq!(captured["status"], "matched");
     assert_eq!(captured["snapshot"]["session"]["id"], id);
@@ -230,7 +229,7 @@ fn multiple_readers_explicit_handoff_disconnect_and_shutdown() {
     );
     second.send(
         "wait",
-        json!({"condition":{"visible_text":"shared:ready"},"timeout_ms":60000}),
+        json!({"condition":{"visible_text":"shared:ready"},"timeout_ms":2000}),
     );
     first.call("send", json!({"text":"ready\n"}));
     let matched = second.read();
@@ -407,7 +406,7 @@ fn cli_cancellation_preserves_accepted_interaction_receipt() {
     ]);
     observer.call(
         "wait",
-        json!({"condition":{"visible_text":"accepted-input"},"timeout_ms":60000}),
+        json!({"condition":{"visible_text":"accepted-input"},"timeout_ms":2000}),
     );
     kill(
         Pid::from_raw(client.child.as_ref().unwrap().id() as i32),
@@ -553,7 +552,7 @@ fn document_capture_requires_connection_lease_and_explicit_consent() {
     consent["capture_consent"] = json!(true);
     writer.call("document_start", consent);
     writer.call("send", json!({"text":"ready\n"}));
-    reader.call("wait", json!({"condition":{"command_completed":{"after_revision":0,"exit_code":0}},"timeout_ms":60000}));
+    reader.call("wait", json!({"condition":{"command_completed":{"after_revision":0,"exit_code":0}},"timeout_ms":2000}));
     let history = reader.call("document_history", json!({"limit":1}));
     assert_eq!(history["commands"][0]["output"]["value"], "public-output");
     assert!(history["commands"][0].get("screen").is_none());
@@ -785,7 +784,7 @@ fn socket_workflow_enforces_attachment_permissions_and_input_lease() {
     let id = &spawned["session"]["id"];
     let mut reader = Connection::new(&host.socket);
     reader.call("attach", json!({"session":id}));
-    let request = json!({"timeout_ms":60000,"steps":[
+    let request = json!({"timeout_ms":2000,"steps":[
         {"id":"input","session":id,"action":{"type":"input","bytes":[111,107,10],"guard":spawned["revisions"]}},
         {"id":"wait","session":id,"dependencies":["input"],"action":{"type":"wait","condition":{"visible_text":"socket-flow:ok"}}}
     ]});

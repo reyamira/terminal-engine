@@ -91,8 +91,8 @@ cargo fmt --all --check
 cargo test --locked --workspace
 ```
 
-If only `docs/`, `website/` or `README.md` changed, the job skips both commands and passes.
-It still runs them if a Rust example in `README.md` changed, because the tests compile it.
+The job skips both commands only when all changes are under `docs/` or `website/`.
+Every change to the root `README.md` runs both commands because rustdoc tests its examples.
 
 The merge and the release run no tests. Release only from a green `main`.
 

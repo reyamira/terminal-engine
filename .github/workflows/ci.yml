@@ -24,17 +24,12 @@ jobs:
         with:
           fetch-depth: 2 # The merge commit and main, to list the changed files.
           persist-credentials: false
-      # Documentation needs no build, except the examples in README.md: they are compiled as tests.
+      # README.md stays in scope because rustdoc tests its examples.
       - id: changes
         if: github.event_name == 'pull_request'
         run: |
-          examples() {
-            git show "$1:README.md" |
-              awk '/^[ >]*(```|~~~)/ { open = !open; if (open) test = !/(```|~~~)(toml|sh)$/ } open ? test : /^(    |\t)/'
-          }
-          files=$(git diff --no-renames --name-only HEAD^ HEAD)
-          if ! grep -qvE '^(docs/|website/|README\.md$)' <<< "$files" && [[ $(examples HEAD^) == "$(examples HEAD)" ]]; then
-            echo "Only documentation changed. The build and tests are skipped."
+          if git diff --quiet HEAD^ HEAD -- . ':(exclude)docs/**' ':(exclude)website/**'; then
+            echo "Only docs/ or website/ changed. Skipping the Rust checks."
             echo "docs=true" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.changes.outputs.docs != 'true'
@@ -48,6 +43,7 @@ jobs:
           use-cache: false # It would save one more cache in every run. rust-cache keeps the built library.
       # The Git tree ID changes with each name, mode or content in the Ghostty crate.
       - id: ghostty
+        if: steps.changes.outputs.docs != 'true'
         run: |
           tree=$(git rev-parse --verify HEAD:crates/native/libghostty-vt-sys)
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
@@ -62,7 +58,8 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # Cargo compares file times, and a checkout makes all files new, so it would build Ghostty again.
       # Old times are correct here: the key lets only a cache of the same Ghostty crate through.
-      - run: find crates/native/libghostty-vt-sys -exec touch -h -d @1 {} +
+      - if: steps.changes.outputs.docs != 'true'
+        run: find crates/native/libghostty-vt-sys -exec touch -h -d @1 {} +
       - if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: cargo test --locked --workspace --no-run
       - if: github.event_name == 'pull_request' && steps.changes.outputs.docs != 'true'
