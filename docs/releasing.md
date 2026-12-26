@@ -84,14 +84,14 @@ Each runner downloads the pinned Ghostty archive once into its own cache.
 Each native build checks the archive checksum before extracting its private copy.
 
 Local SDK and browser scripts use `target/packaging` unless you set `CARGO_TARGET_DIR`.
-For a local crates.io dry run, use `cargo verify-release` from the repository root.
-It uses `target/verify-release` and publishes nothing.
+For a local crates.io dry run, use `bash scripts/verify-release.sh` from the repository root.
+It publishes nothing and removes its temporary Cargo builds after the check.
 
 The verification runner keeps Cargo's target directory and Zig's caches outside the checkout.
 On Linux, you can use the same native build cache with `rsync` and `flock` installed:
 
 ```sh
-ZIG="$PWD/scripts/cache-zig.sh" ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/terminal-engine-verify/zig-global" cargo verify-release
+ZIG="$PWD/scripts/cache-zig.sh" ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/terminal-engine-verify/zig-global" bash scripts/verify-release.sh
 ```
 
 Each packaged crate still stages its own verified sources and gets its own installed library.

@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Terminal Engine build cache size daily in %f
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

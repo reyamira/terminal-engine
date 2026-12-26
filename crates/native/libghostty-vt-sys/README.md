@@ -45,9 +45,9 @@ VT-only builds disable the Ghostty executable and do not require renderer librar
 
 ## Reuse native build inputs
 
-Set `ZIG_GLOBAL_CACHE_DIR` to share Zig's package downloads and compiler cache across Cargo profiles, feature sets, and workspaces.
-Both VT-only and offscreen builds respect this standard Zig variable.
-For example, run this from the workspace root before building:
+This repository's Cargo configuration shares `target/zig-global-cache` across local
+profiles and feature sets. Both VT-only and offscreen builds respect `ZIG_GLOBAL_CACHE_DIR`.
+To override the default or share a cache from another workspace, set it before building:
 
 ```sh
 export ZIG_GLOBAL_CACHE_DIR="$PWD/target/zig-global-cache"
@@ -55,7 +55,7 @@ export ZIG_GLOBAL_CACHE_DIR="$PWD/target/zig-global-cache"
 
 Relative paths resolve from the Cargo package directory, not the private staged source directory.
 An empty value is an error.
-Without this variable, each build keeps its global cache under Cargo's `OUT_DIR`, as before.
+Outside this checkout, builds without that variable keep the global cache under Cargo's `OUT_DIR`.
 Local build caches, staged sources, and installed libraries remain private to each Cargo build.
 Zig decides which cached artifacts it can reuse; different source paths or build options can still require compilation.
 Use a writable cache that you trust. Do not use an untrusted shared cache.

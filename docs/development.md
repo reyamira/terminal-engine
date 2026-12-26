@@ -22,9 +22,31 @@ Cargo uses the baseline CPU and shares `target/zig-global-cache` across local bu
 The first build after changing these defaults can rebuild Ghostty. Explicit environment
 variables override the defaults. Set experimental options on one command, not in the shell profile.
 
-From the repository root, use `cargo perf-run` for release-mode benchmarks and
-`cargo verify-release` for the crates.io dry run. They use `target/bench` and
-`target/verify-release` respectively, separate from normal development builds.
+From the repository root, use `cargo perf-run` for benchmarks in `target/bench`.
+Run `bash scripts/verify-release.sh` for a crates.io dry run. It removes its
+temporary Cargo builds when the check finishes. Both commands share the Zig cache.
+
+### Limit local build storage
+
+From the checkout root, run `python3 scripts/prune-build-cache.py` to preview cleanup.
+Add `--apply` to remove old Cargo build artifacts. The default budget is 48 GiB
+with a minimum age of seven days. Set `--budget-gib` and `--min-age-days` to
+change these limits. The budget is a target, not a hard quota. Recent or busy
+builds can keep usage above it. Cargo rebuilds missing artifacts on demand.
+Cleanup leaves benchmark results, release archives and the shared Zig cache alone.
+
+For daily cleanup on Linux, install a trusted copy outside the checkout:
+
+```sh
+install -Dm644 scripts/prune-build-cache.py "$HOME/.local/share/terminal-engine/prune-build-cache.py"
+install -Dm644 -t "$HOME/.config/systemd/user" scripts/terminal-engine-cache@.{service,timer}
+systemctl --user daemon-reload
+timer=$(systemd-escape --path --template=terminal-engine-cache@.timer "$PWD")
+systemctl --user enable --now "$timer"
+```
+
+Repeat the installation after updating the cleanup policy. To stop automatic
+cleanup, run `systemctl --user disable --now "$timer"` with the same timer name.
 
 ### Why did Cargo rebuild?
 
