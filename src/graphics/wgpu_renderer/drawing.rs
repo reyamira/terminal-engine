@@ -78,17 +78,28 @@ impl GpuRenderer {
             vertices.push(Vertex { position, color });
         }
     }
+
+    fn update_output_hold(&mut self, source: &mut Source<'_>) -> Result<bool> {
+        if !self.scene.sync.same_source(source) {
+            self.invalidate();
+        }
+        self.scene.hold(source)
+    }
+
+    /// Refresh the live session's hold and its original timeout without drawing.
+    #[cfg(target_arch = "wasm32")]
+    pub fn output_held(&mut self, session: &mut crate::Session) -> Result<bool> {
+        self.update_output_hold(&mut Source::Session(session))
+    }
+
     pub(super) fn encode_inner(
         &mut self,
         source: Source<'_>,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
         let mut source = source;
-        if !self.scene.sync.same_source(&source) {
-            self.invalidate();
-        }
-        let held = self.scene.hold(&mut source)?;
-        if held && !self.clear_target {
+        let held = self.update_output_hold(&mut source)?;
+        if held && (self.targets_evicted || !self.clear_target) {
             return Ok(());
         }
         let frame = source.frame()?;
@@ -102,16 +113,8 @@ impl GpuRenderer {
         if !self.external_target
             && (self.texture.width() != width || self.texture.height() != height)
         {
-            self.texture = texture(&self.device, width, height, "terminal output", TARGET_USAGE);
-            (self.paint_texture, self.view, self.paint_binding) = Self::paint_target(
-                &self.device,
-                &self.texture,
-                false,
-                self.scene.options.appearance.background_alpha(),
-                &self.resources.0.borrow().resolve,
-            );
-            self.presentation_bindings.get_mut().clear();
-            self.clear_target = true;
+            let target = texture(&self.device, width, height, "terminal output", TARGET_USAGE);
+            self.install_output(target, false);
         }
         let previous = self.previous_output.take();
         if held {
@@ -347,6 +350,7 @@ impl GpuRenderer {
             self.clear_target || self.scene.dirty.len() == self.scene.rows.len(),
         );
         self.clear_target = false;
+        self.targets_evicted = false;
         self.layers.mark_drawn();
         Ok(())
     }

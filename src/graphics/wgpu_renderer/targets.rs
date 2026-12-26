@@ -48,6 +48,45 @@ impl GpuRenderer {
         Ok(())
     }
 
+    /// Release renderer-owned frame textures and detach host layers.
+    ///
+    /// Submit previous commands first. Clones of renderer-owned targets become
+    /// invalid. On a healthy device, the internal target shrinks to one pixel.
+    /// Do not present until the output revision advances. Reattach external
+    /// targets and host layers if needed. A hold defers reconstruction.
+    pub fn evict_targets(&mut self) -> Result<()> {
+        self.resources.ensure_unbatched()?;
+        if let Some(previous) = self.previous_output.take()
+            && !self.previous_output_external
+            && previous != self.texture
+            && previous != self.paint_texture
+        {
+            previous.destroy();
+        }
+        let replace =
+            self.external_target || self.texture.width() != 1 || self.texture.height() != 1;
+        if replace {
+            if !self.external_target {
+                self.texture.destroy();
+            }
+            if self.paint_texture != self.texture {
+                self.paint_texture.destroy();
+            }
+        }
+        if replace && self.device_loss().is_none() {
+            let target = texture(&self.device, 1, 1, "terminal output", TARGET_USAGE);
+            self.install_output(target, false);
+        } else {
+            self.presentation_bindings.get_mut().clear();
+        }
+        self.layers.detach();
+        self.effects.trim_caches();
+        self.images.evict_snapshot();
+        self.targets_evicted = true;
+        self.invalidate();
+        Ok(())
+    }
+
     fn replace_output(&mut self, target: wgpu::Texture, external: bool) {
         // The source can enter synchronized output between the last draw and
         // this target switch. Keep that frame until we know whether to copy it.
@@ -55,6 +94,11 @@ impl GpuRenderer {
             self.previous_output = Some(self.texture.clone());
             self.previous_output_external = self.external_target;
         }
+        self.install_output(target, external);
+        self.scene.invalidate();
+    }
+
+    pub(super) fn install_output(&mut self, target: wgpu::Texture, external: bool) {
         self.texture = target;
         (self.paint_texture, self.view, self.paint_binding) = Self::paint_target(
             &self.device,
@@ -65,7 +109,6 @@ impl GpuRenderer {
         );
         self.presentation_bindings.get_mut().clear();
         self.external_target = external;
-        self.scene.invalidate();
         self.clear_target = true;
     }
     pub(super) fn check_dimensions(device: &wgpu::Device, width: u32, height: u32) -> Result<()> {

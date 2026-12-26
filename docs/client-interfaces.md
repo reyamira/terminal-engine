@@ -332,7 +332,8 @@ surface = await createWebGpuSurface({
 });
 ```
 
-The layers are retained. Terminal output redraws only its own rows and does not call your functions.
+The surface keeps one full-size texture for each callback you supply. Omit unused callbacks to save memory.
+Terminal output redraws only its own rows and does not call your functions.
 Call `surface.invalidate()` when your graphics change, for example once for each animation frame.
 A frame uses one terminal submission, plus one submission when your graphics change.
 
@@ -366,6 +367,17 @@ Each pane keeps its own terminal, canvas, input, selection and effects.
 When hiding a pane, set `surface.suspended = true` to pause drawing, animations and the local mount's text mirror.
 The terminal still accepts output and resizes. An explicit `onFrame` callback still receives frames.
 Set `surface.suspended = false` to display the current output. Losing focus does not suspend a pane.
+
+Suspension keeps the last frame and its textures ready for a quick return.
+If a pane will stay hidden, you can also call the experimental `surface.evict()` while it is suspended.
+This clears the canvas and releases its large drawing targets without closing the terminal or flushing shared caches.
+It returns `true` on eviction and `false` for an active, already evicted or disposed surface.
+The terminal keeps processing output and resizes. Cell animations keep their anchors unless terminal changes remove the anchored cells.
+
+On resume, the first draw rebuilds the targets and redraws the whole grid, including your graphics.
+During synchronized output, the canvas stays empty until the application ends the update or the original timeout expires.
+If you drive drawing yourself, wait for `render()` to return `true` before revealing the canvas.
+Continue to handle output, `onInvalidate` and `nextDeadline` while you wait.
 
 Dispose the mount, then the surface, then free its terminal. Release any application-owned pane resources yourself.
 The last surface releases the device. You can use the same pool again.

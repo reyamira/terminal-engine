@@ -101,9 +101,9 @@ export interface WebGpuSurfaceOptions {
   theme?: TerminalTheme;
   /** CSS pixels around the grid. */
   padding?: number;
-  /** Draw under the cells. Cells with the default background show this layer. */
+  /** Draw under the cells. Cells with the default background show this layer. An omitted layer uses no GPU memory. */
   below?(scene: HostScene): void;
-  /** Draw over the cells, before effects. */
+  /** Draw over the cells, before effects. An omitted layer uses no GPU memory. */
   above?(scene: HostScene): void;
   /** Trusted WGSL. See `setEffects`. */
   effects?: string[];
@@ -130,8 +130,22 @@ export interface WebGpuSurface extends TerminalSurface {
   readonly device: GPUDevice;
   /** False between device loss and recovery. Rendering is then a no-op. */
   readonly ready: boolean;
-  /** Stop drawing and animation deadlines. Defaults to false. State changes invalidate the surface. */
+  /**
+   * Stop drawing and animation deadlines. Defaults to false. State changes invalidate
+   * the surface. GPU targets stay allocated, so resuming is fast. See `evict`.
+   */
   suspended: boolean;
+  /**
+   * Experimental. Discard the canvas contents and full-size GPU targets of a suspended
+   * surface, for example a pane that stays hidden for a long time. Terminal state,
+   * layout, fonts, effects and cell animations stay. Set `suspended = false` to resume.
+   * The canvas is then blank until the first complete frame: `render` returns false
+   * while synchronized output is held, and `nextDeadline` includes its timeout.
+   * Returns true when the surface becomes evicted. Returns false when it is active,
+   * already evicted or disposed. If you suspend again before the first complete frame,
+   * the surface is still evicted. Another call then only discards the partial targets.
+   */
+  evict(): boolean;
   readonly geometry: GridGeometry;
   readonly nextDeadline: number | null;
   /** Anchor already printed ASCII cells. Animations change only drawn text and foreground color. */

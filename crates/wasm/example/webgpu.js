@@ -141,6 +141,12 @@ class WebGpuSurface {
   #lease;
   #unwatch;
   #suspended = false;
+  /** GPU targets were discarded and no complete frame has replaced them yet. */
+  #evicted = false;
+  /** The first frame after eviction waits for synchronized output to finish. */
+  #held = false;
+  /** Counts evictions, so that a draw can detect one inside a host callback. */
+  #evictions = 0;
   #effectRequest = 0;
   #animations = new Map();
   /** Called when a draw is needed for a reason other than terminal output. */
@@ -174,6 +180,23 @@ class WebGpuSurface {
     this.#suspended = value;
     this.#reader.invalidate();
     this.invalidate();
+  }
+
+  /**
+   * Experimental. Discard the canvas and full-size GPU targets of a suspended
+   * surface. Terminal state, layout, fonts, effects and animations stay.
+   */
+  evict() {
+    if (this.#disposed || !this.#suspended) return false;
+    // Repeat the release when already evicted: an interrupted resume can have
+    // allocated targets without completing a frame.
+    this.#renderer.evict();
+    this.#canvas.getContext('webgpu').unconfigure();
+    this.#views = null;
+    this.#evictions++;
+    const changed = !this.#evicted;
+    this.#evicted = true;
+    return changed;
   }
 
   /** Grid placement in canvas pixels, shared by terminal and host graphics. */
@@ -463,7 +486,8 @@ class WebGpuSurface {
   get nextDeadline() {
     if (this.#disposed || !this.#ready || this.#suspended) return null;
     let deadline = this.#renderer.nextDeadline() ?? null;
-    if (!this.#animations.size || this.#canvas.ownerDocument.hidden) return deadline;
+    // Overdue animations cannot run before the held frame is complete.
+    if (this.#held || !this.#animations.size || this.#canvas.ownerDocument.hidden) return deadline;
     const now = performance.now();
     for (const { nextFrame } of this.#animations.values()) {
       if (nextFrame === null) continue;
@@ -476,18 +500,34 @@ class WebGpuSurface {
   /** Draw if anything changed. `time` is seconds on the application's clock. */
   render({ time = performance.now() / 1000 } = {}) {
     if (!this.#ready || this.#disposed || this.#suspended || !this.#box) return false;
+    if (this.#outputHeld()) return false;
+    const evictions = this.#evictions;
     this.#animateCells();
-    if (!this.#ready || this.#disposed || this.#suspended) return false;
+    if (this.#interrupted(evictions)) return false;
     if (this.#fonts.deferred) this.#requestFonts();
+    if (this.#interrupted(evictions)) return false;
     this.#grid = { columns: this.#terminal.columns, rows: this.#terminal.rows };
-    if (this.#hosted) this.#drawGraphics(time);
-    if (!this.#ready || this.#disposed || this.#suspended) return false;
+    if (this.#hosted) this.#drawGraphics(time, evictions);
+    // A host callback can also start synchronized output.
+    if (this.#interrupted(evictions) || this.#outputHeld()) return false;
     const drawn = this.#renderer.render(this.#terminal, time);
     if (drawn) {
+      this.#evicted = false;
       const { width, height, pixelRatio } = this.geometry;
       Object.assign(this.#canvas.style, { width: `${width / pixelRatio}px`, height: `${height / pixelRatio}px` });
     }
     return drawn;
+  }
+
+  /** An evicted canvas has no earlier frame to show, so it must not start with a partial one. */
+  #outputHeld() {
+    this.#held = this.#evicted && this.#renderer.outputHeld(this.#terminal);
+    return this.#held;
+  }
+
+  /** Host callbacks can suspend, evict or dispose the surface that is drawing. */
+  #interrupted(evictions) {
+    return this.#disposed || !this.#ready || this.#suspended || evictions !== this.#evictions;
   }
 
   #requestFonts() {
@@ -509,19 +549,23 @@ class WebGpuSurface {
     }, this.#report);
   }
 
-  #drawGraphics(time) {
-    const textures = this.#renderer.layers(this.#terminal);
-    if (textures) this.#views = textures.map(texture => texture.createView({ format: PAINT_FORMAT }));
-    if (!textures && !this.#graphicsChanged) return;
-    // One host submission carries both layers. The terminal then reuses them.
-    const { device } = this;
+  #drawGraphics(time, evictions) {
+    const { below, above } = this.#options;
+    const textures = this.#renderer.layers(this.#terminal, Boolean(below), Boolean(above));
+    if (textures) {
+      this.#views = textures.map(texture => texture?.createView({ format: PAINT_FORMAT }));
+      this.#graphicsChanged = true;
+    }
+    if (!this.#graphicsChanged) return;
+    // One host submission carries every layer. The terminal then reuses them.
+    const { device, geometry } = this;
     const encoder = device.createCommandEncoder({ label: 'host graphics' });
-    const { geometry } = this;
-    for (const [index, draw] of [this.#options.below, this.#options.above].entries()) {
+    for (const [index, draw] of [below, above].entries()) {
+      if (!draw) continue;
       const view = this.#views[index];
       encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store' }] }).end();
-      draw?.({ device, encoder, view, format: PAINT_FORMAT, geometry, time });
-      if (this.#disposed || !this.#ready || this.#suspended) return;
+      draw({ device, encoder, view, format: PAINT_FORMAT, geometry, time });
+      if (this.#interrupted(evictions)) return;
     }
     device.queue.submit([encoder.finish()]);
     this.#renderer.layersChanged();

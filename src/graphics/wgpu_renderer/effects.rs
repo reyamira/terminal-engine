@@ -99,9 +99,19 @@ impl EffectsState {
     }
 
     pub(crate) fn trim_caches(&mut self) {
-        self.targets.clear();
-        self.background = None;
+        for target in self.targets.drain(..) {
+            target.texture.destroy();
+        }
+        if let Some(background) = self.background.take() {
+            background.destroy();
+        }
         self.background_generation = 0;
+    }
+
+    pub(super) fn keep_clock(&mut self, previous: &Self) {
+        self.time = previous.time;
+        self.frame = previous.frame;
+        self.previous_time = previous.previous_time;
     }
 }
 
@@ -109,9 +119,7 @@ impl GpuRenderer {
     pub(super) async fn restore_effects_from(&mut self, previous: &Self) -> Result<()> {
         self.set_postprocess_shaders(&previous.effects.shaders)
             .await?;
-        self.effects.time = previous.effects.time;
-        self.effects.frame = previous.effects.frame;
-        self.effects.previous_time = previous.effects.previous_time;
+        self.effects.keep_clock(&previous.effects);
         Ok(())
     }
 

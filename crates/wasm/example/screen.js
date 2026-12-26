@@ -110,7 +110,8 @@ export function bindScreen({ root, viewport, input, terminal, surface, signal, c
     const { clientWidth, clientHeight } = viewport;
     const grid = surface.fit(clientWidth, clientHeight);
     if (!grid) return;
-    if (grid.columns !== Number(viewport.dataset.columns) || grid.rows !== Number(viewport.dataset.rows)) resize(grid.columns, grid.rows);
+    // The last painted grid can be several resizes behind while suspended.
+    if (!state || grid.columns !== terminal.columns || grid.rows !== terminal.rows) resize(grid.columns, grid.rows);
     // A resized canvas is blank. Draw now, before the browser shows it.
     paint();
   }

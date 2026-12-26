@@ -4,6 +4,7 @@
 // BROWSER_EVIDENCE_DIR retains screenshots.
 import assert from 'node:assert/strict';
 import { launch, launchFirefox, origin, requested, server } from './page.mjs';
+import { checkSurfaceMemory } from './webgpu-surface-memory.mjs';
 
 // Runs in the page against the public modules.
 async function checkSurface() {
@@ -679,6 +680,39 @@ async function checkDemo(browser) {
   return { settle, text, type, key, command, mouse, place };
 }
 
+async function checkMountedHiddenResize() {
+  const { surface, terminal } = terminalDemo;
+  const viewport = document.querySelector('#viewport');
+  const originalColumns = terminal.columns;
+  const original = [originalColumns, terminal.rows].join();
+  const width = viewport.style.width;
+  const painted = () => [viewport.dataset.columns, viewport.dataset.rows].join();
+  const changeWidth = value => new Promise(resolve => {
+    const observer = new ResizeObserver(() => {
+      observer.disconnect();
+      requestAnimationFrame(resolve);
+    });
+    observer.observe(viewport);
+    viewport.style.width = value;
+  });
+  surface.suspended = true;
+  try {
+    if (!surface.evict()) throw new Error('mounted pane did not evict');
+    await changeWidth(`${Math.floor(viewport.clientWidth * 0.7)}px`);
+    if (terminal.columns >= originalColumns || painted() !== original) {
+      throw new Error('hidden resize must change the live terminal, not the last painted grid');
+    }
+    await changeWidth(width);
+    if ([terminal.columns, terminal.rows].join() !== original) {
+      throw new Error('hidden A→B→A resize did not restore the live terminal dimensions');
+    }
+  } finally {
+    viewport.style.width = width;
+    surface.suspended = false;
+  }
+  await new Promise(requestAnimationFrame);
+}
+
 const software = process.argv.includes('--software');
 if (process.argv.includes('--firefox')) {
   const firefox = await launchFirefox();
@@ -686,6 +720,7 @@ if (process.argv.includes('--firefox')) {
     await firefox.open('/blank.html');
     console.log(`Firefox ${firefox.version} surface`, await firefox.run(checkSurface.toString()));
     console.log('Cell animation', await firefox.run(checkCellAnimations.toString()));
+    console.log('Surface memory', await firefox.run(checkSurfaceMemory.toString()));
     console.log('Shared device', await firefox.run(checkPool.toString()));
     console.log('Failures', await firefox.run(checkFailures.toString()));
   } finally { await firefox.close(); server.close(); }
@@ -703,6 +738,7 @@ try {
   console.log('Surface', await browser.run(checkSurface.toString()));
   assert.deepEqual(browser.errors, []);
   console.log('Cell animation', await browser.run(checkCellAnimations.toString()));
+  console.log('Surface memory', await browser.run(checkSurfaceMemory.toString()));
   console.log('Shared device', await browser.run(checkPool.toString()));
   console.log('Failures', await browser.run(checkFailures.toString()));
   assert.deepEqual(browser.errors, []);
@@ -827,6 +863,7 @@ try {
   assert.deepEqual(after.terminal, [after.columns, after.rows]);
   assert(after.width <= after.css * 2 && after.width > after.css * 2 - after.cellWidth, 'the canvas fills whole cells');
   await browser.screenshot('resized');
+  await browser.run(checkMountedHiddenResize.toString());
   await key('Tab', 9, 8);
   assert.notEqual(await browser.run('() => document.activeElement.className'), 'terminal-local-input', 'Shift+Tab leaves the terminal');
   // A lost device returns while the mounted terminal keeps working.

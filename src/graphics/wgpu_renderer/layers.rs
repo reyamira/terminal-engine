@@ -43,6 +43,12 @@ impl HostLayers {
         self.changed = false;
     }
 
+    pub(super) fn detach(&mut self) {
+        self.below = None;
+        self.above = None;
+        self.changed = true;
+    }
+
     pub(super) fn validate(&self, output: &wgpu::Texture) -> Result<()> {
         for layer in [&self.below, &self.above].into_iter().flatten() {
             if layer.texture.size() != output.size() {

@@ -24,12 +24,14 @@ impl GpuRenderer {
     pub fn rebind(&mut self, resources: &GpuResources) -> Result<()> {
         self.resources.ensure_unbatched()?;
         resources.ensure_unbatched()?;
-        let mut replacement = Self::new_with_fonts(
+        let mut replacement = Self::new_with_target(
             resources,
             self.scene.options.clone(),
             Some(self.font_data()),
+            self.targets_evicted,
         )?;
         replacement.take_scene_from(self);
+        replacement.effects.keep_clock(&self.effects);
         *self = replacement;
         Ok(())
     }
@@ -44,7 +46,12 @@ impl GpuRenderer {
     ) -> Result<()> {
         self.resources.ensure_unbatched()?;
         let fonts = fonts.unwrap_or_else(|| self.font_data());
-        let mut next = Self::new_with_fonts(&self.resources, options.clone(), Some(fonts))?;
+        let mut next = Self::new_with_target(
+            &self.resources,
+            options.clone(),
+            Some(fonts),
+            self.targets_evicted,
+        )?;
         next.take_scene_from(self);
         next.scene.options = options;
         next.effects = std::mem::take(&mut self.effects);
@@ -67,10 +74,11 @@ impl GpuRenderer {
 
     pub(super) async fn recovery_renderer(&self, resources: &GpuResources) -> Result<Self> {
         resources.ensure_unbatched()?;
-        let mut replacement = Self::new_with_fonts(
+        let mut replacement = Self::new_with_target(
             resources,
             self.scene.options.clone(),
             Some(self.font_data()),
+            self.targets_evicted,
         )?;
         replacement.restore_effects_from(self).await?;
         Ok(replacement)

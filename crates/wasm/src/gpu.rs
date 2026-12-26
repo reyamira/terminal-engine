@@ -123,13 +123,20 @@ async fn open(instance: wgpu::Instance, request: &Request) -> Result<Gpu, JsErro
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presentation {
+    Stale,
+    AwaitingFrame,
+    Revision(u64),
+}
+
 struct State {
     renderer: GpuRenderer,
     gpu: Rc<Gpu>,
-    layers: Option<[wgpu::Texture; 2]>,
+    layers: [Option<wgpu::Texture>; 2],
     config: Option<wgpu::SurfaceConfiguration>,
     /// The output revision on the canvas.
-    presented: Option<u64>,
+    presented: Presentation,
     effect_request: u32,
     /// Keep installed sources while recovery rebuilds device-local pipelines.
     effects: Vec<PostprocessShader>,
@@ -189,9 +196,9 @@ impl WebGpuResources {
             state: RefCell::new(State {
                 renderer,
                 gpu: self.0.clone(),
-                layers: None,
+                layers: [None, None],
                 config: None,
-                presented: None,
+                presented: Presentation::Stale,
                 effect_request: 0,
                 effects: Vec::new(),
                 effect_revision: 0,
@@ -297,56 +304,78 @@ impl WebGpuRenderer {
         self.0.state.borrow_mut().renderer.set_focused(focused);
     }
 
-    /// Make host layers that match the next render. Returns `[below, above]` when
-    /// they are new, and undefined when the current textures still fit.
-    #[wasm_bindgen(unchecked_return_type = "[GPUTexture, GPUTexture] | undefined")]
-    pub fn layers(&self, terminal: &LiveTerminal) -> Result<JsValue, JsError> {
+    /// Return `[below, above]` on a mask or size change. A missing side is null.
+    #[wasm_bindgen(unchecked_return_type = "[GPUTexture | null, GPUTexture | null] | undefined")]
+    pub fn layers(
+        &self,
+        terminal: &LiveTerminal,
+        below: bool,
+        above: bool,
+    ) -> Result<JsValue, JsError> {
         let mut state = self.0.state.borrow_mut();
-        let size = terminal.terminal.size;
-        let (width, height) = state
-            .renderer
-            .options()
-            .dimensions(size.columns.into(), size.rows.into())
-            .map_err(js)?;
-        if state
-            .layers
-            .as_ref()
-            .is_some_and(|[below, _]| (below.width(), below.height()) == (width, height))
+        let mask = [below, above];
+        let size = if below || above {
+            let grid = terminal.terminal.size;
+            Some(
+                state
+                    .renderer
+                    .options()
+                    .dimensions(grid.columns.into(), grid.rows.into())
+                    .map_err(js)?,
+            )
+        } else {
+            None
+        };
+        if mask == state.layers.each_ref().map(Option::is_some)
+            && size
+                == state
+                    .layers
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|texture| (texture.width(), texture.height()))
         {
             return Ok(JsValue::UNDEFINED);
         }
-        let textures = ["host graphics below", "host graphics above"].map(|label| {
-            state.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                texture_binding_view_dimension: None,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        let textures = if let Some((width, height)) = size {
+            let sides = [
+                (below, "host graphics below"),
+                (above, "host graphics above"),
+            ];
+            sides.map(|(show, label)| {
+                show.then(|| {
+                    state.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        texture_binding_view_dimension: None,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+                    })
+                })
             })
-        });
+        } else {
+            [None, None]
+        };
         let [below, above] = textures.clone();
-        state
-            .renderer
-            .set_host_layers(Some(below), Some(above))
-            .map_err(js)?;
+        state.renderer.set_host_layers(below, above).map_err(js)?;
         let result = Array::new();
         for texture in &textures {
-            if let Some(texture) = texture.as_webgpu() {
-                result.push(texture);
-            }
+            match texture.as_ref().and_then(wgpu::Texture::as_webgpu) {
+                Some(texture) => result.push(texture),
+                None => result.push(&JsValue::NULL),
+            };
         }
-        if let Some(old) = state.layers.replace(textures) {
-            old.iter().for_each(wgpu::Texture::destroy);
-        }
+        state.destroy_layers();
+        state.layers = textures;
         Ok(result.into())
     }
 
@@ -354,6 +383,26 @@ impl WebGpuRenderer {
     #[wasm_bindgen(js_name = layersChanged)]
     pub fn layers_changed(&self) {
         self.0.state.borrow_mut().renderer.host_layers_changed();
+    }
+
+    /// Release canvas-sized resources. JavaScript unconfigures the canvas.
+    pub fn evict(&self) -> Result<(), JsError> {
+        let mut state = self.0.state.borrow_mut();
+        state.renderer.evict_targets().map_err(js)?;
+        state.destroy_layers();
+        state.config = None;
+        state.presented = Presentation::AwaitingFrame;
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = outputHeld)]
+    pub fn output_held(&self, terminal: &mut LiveTerminal) -> Result<bool, JsError> {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .output_held(&mut terminal.terminal.session)
+            .map_err(js)
     }
 
     #[wasm_bindgen(js_name = liveCursorRow)]
@@ -421,8 +470,16 @@ impl WebGpuRenderer {
             .encode(&mut terminal.terminal.session, &mut encoder)
             .map_err(js)?;
         let revision = state.renderer.output_revision();
-        if state.presented == Some(revision) {
-            return Ok(false);
+        match state.presented {
+            Presentation::Revision(previous) if previous == revision => return Ok(false),
+            Presentation::AwaitingFrame
+                if state.renderer.synchronized_output().deadline.is_some() =>
+            {
+                // Do not present if a host callback began a new synchronized update.
+                state.renderer.invalidate();
+                return Ok(false);
+            }
+            _ => {}
         }
         let output = state.renderer.native_texture();
         let (width, height) = (output.width(), output.height());
@@ -456,7 +513,7 @@ impl WebGpuRenderer {
         let queue = state.renderer.queue();
         queue.submit([encoder.finish()]);
         queue.present(frame);
-        state.presented = Some(revision);
+        state.presented = Presentation::Revision(revision);
         Ok(true)
     }
 
@@ -524,9 +581,9 @@ impl WebGpuRenderer {
                 return Promise::reject(&JsValue::from(js(error)));
             }
             state.gpu = gpu.clone();
-            state.layers = None;
+            state.destroy_layers();
             state.config = None;
-            state.presented = None;
+            state.invalidate_presentation();
             if let Some((options, files)) = &state.deferred {
                 let options = options.clone();
                 let files = files.clone();
@@ -562,6 +619,18 @@ impl WebGpuRenderer {
 }
 
 impl State {
+    fn destroy_layers(&mut self) {
+        for texture in self.layers.iter_mut().filter_map(Option::take) {
+            texture.destroy();
+        }
+    }
+
+    fn invalidate_presentation(&mut self) {
+        if self.presented != Presentation::AwaitingFrame {
+            self.presented = Presentation::Stale;
+        }
+    }
+
     fn options(&self) -> &RenderOptions {
         match &self.deferred {
             Some((options, _)) => options,
@@ -577,7 +646,7 @@ impl State {
         }
         self.renderer.reconfigure(options, files).map_err(js)?;
         // Revisions restart with the replacement renderer.
-        self.presented = None;
+        self.invalidate_presentation();
         Ok(())
     }
 }
