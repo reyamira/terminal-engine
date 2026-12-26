@@ -408,6 +408,36 @@ When `placements` is not null, it is the complete list of visible images.
 Cache textures by `imageId` and `generation`. Read pixels with `terminal.imagePixels(imageId)` only when the generation is new.
 Several readers can follow one terminal. `terminal.frame()` still returns complete JSON frames.
 
+#### Track a primary-screen image
+
+`imageInfo(id)` and `imagePixels(id)` look up the ID on the active screen only.
+An alternate-screen program can hide the primary image or use the same ID for another image.
+Neither case means the primary image was deleted. Check `frame.modes.alternateScreen` before deciding to stop tracking it.
+
+This example tracks one placement of `imageId`. Call `updateOverlay` on each draw.
+`setOverlay(undefined)` clears the overlay without stopping it. `stopTracking()` ends the animation.
+
+```js
+const imageReader = new FrameReader(terminal);
+let alternate = false;
+let placement;
+
+function updateOverlay() {
+  imageReader.read(frame => {
+    alternate = frame.modes.alternateScreen;
+    if (alternate) placement = undefined;
+    else if (frame.placements !== null) {
+      placement = frame.placements.find(item => item.imageId === imageId);
+    }
+  });
+  setOverlay(placement);
+  if (!alternate && !placement && !terminal.imageInfo(imageId)) stopTracking();
+}
+```
+
+Keep the screen flag between draws. `FrameReader.read` skips the callback when nothing changed.
+A stored image can also scroll out of view. In that case, `imageInfo` still returns its metadata.
+
 #### Connect a browser shell
 
 `LocalBackend` does not depend on a particular shell. For an interpreter with an `execute(line)` function, start from
