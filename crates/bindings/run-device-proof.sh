@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 binding_root="$(cd -P "$(dirname "$0")" && pwd)"
+root=$(cd "$binding_root/../.." && pwd)
 usage() {
     cat <<'HELP'
 Usage: run-device-proof.sh DEVICE_BIN [GENERATOR_OPTIONS...]
@@ -19,6 +20,13 @@ device_bin="$1"
 shift
 [[ "$device_bin" == /* ]] || device_bin="$PWD/$device_bin"
 [[ -x "$device_bin" ]] || { echo "Missing device CLI executable: $device_bin" >&2; exit 2; }
-generated="$("$binding_root/generate-bindings.sh" --device "$@" python)"
-PYTHONPATH="$generated/python${PYTHONPATH:+:$PYTHONPATH}" \
-    "${PYTHON:-python3}" "$binding_root/python/device-proof.py" "$device_bin"
+
+prove_device() {
+    local generated
+    generated=$("$binding_root/generate-bindings.sh" --device "$@" python)
+    PYTHONPATH="$generated/python${PYTHONPATH:+:$PYTHONPATH}" \
+        "${PYTHON:-python3}" "$binding_root/python/device-proof.py" "$device_bin"
+}
+
+source "$root/scripts/verification-workspace.sh"
+te_verify_run "$root" device-proof prove_device "$@"

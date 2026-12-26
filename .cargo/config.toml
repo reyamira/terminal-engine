@@ -5,4 +5,3 @@ LIBGHOSTTY_VT_SYS_CPU = "baseline"
 
 [alias]
 perf-run = "run --target-dir target/bench --release --locked"
-verify-release = "publish --target-dir target/verify-release --locked --dry-run --workspace --exclude terminal-engine-bindings"

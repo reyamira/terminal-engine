@@ -12,7 +12,6 @@ if [[ ! "$runs" =~ ^[0-9]+$ ]] || (( runs < 1 || runs > 4096 )); then
   echo 'RUNS must be from 1 through 4096' >&2
   exit 2
 fi
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$repo/target/graphics}
 export GHOSTTY_SOURCE_ARCHIVE=${GHOSTTY_SOURCE_ARCHIVE:-$repo/target/sources/ghostty.tar.gz}
 export GHOSTTY_ZIG_SYSTEM_DIR=${GHOSTTY_ZIG_SYSTEM_DIR:-$repo/target/sources/deps}
 seconds=${FUZZ_SECONDS:-5}
@@ -29,16 +28,20 @@ esac
 # Coverage remains portable; AddressSanitizer is opt-in on supported targets.
 export RUSTFLAGS="${RUSTFLAGS:-} ${sanitizer_flags[*]} -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Cllvm-args=-sanitizer-coverage-trace-compares --cfg fuzzing"
 target_triple=$(rustc +nightly -vV | sed -n 's/^host: //p')
-# An explicit target keeps coverage flags away from host build scripts.
-cargo +nightly build --locked --release --target "$target_triple" --manifest-path "$here/Cargo.toml" --bins -j "${FUZZ_BUILD_JOBS:-4}"
-output="$repo/target/fuzz-smoke"
-mkdir -p "$output"
-work=$(mktemp -d "$output/corpus.XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT
-for target in terminal_ingest remote_protocol recording_document persistence wasm_replay; do
-  mkdir -p "$work/$target" "$output/artifacts/$target"
-  # Writable mutations stay temporary; source seeds remain reproducible.
-  "$CARGO_TARGET_DIR/$target_triple/release/$target" "$work/$target" "$here/corpus/$target" \
-    -runs="$runs" -seed=1 -max_total_time="$seconds" -max_len=16384 -timeout=2 \
-    -rss_limit_mb=1024 -dict="$here/terminal.dict" -artifact_prefix="$output/artifacts/$target/"
-done
+
+run_smoke() {
+  # An explicit target keeps coverage flags away from host build scripts.
+  cargo +nightly build --locked --release --target "$target_triple" --manifest-path "$here/Cargo.toml" --bins -j "${FUZZ_BUILD_JOBS:-4}"
+  local output="$repo/target/fuzz-smoke/artifacts" target corpus
+  for target in terminal_ingest remote_protocol recording_document persistence wasm_replay; do
+    corpus=$TE_VERIFY_WORK/corpus/$target
+    mkdir -p "$corpus" "$output/$target"
+    # Writable mutations stay temporary; source seeds remain reproducible.
+    "$CARGO_TARGET_DIR/$target_triple/release/$target" "$corpus" "$here/corpus/$target" \
+      -runs="$runs" -seed=1 -max_total_time="$seconds" -max_len=16384 -timeout=2 \
+      -rss_limit_mb=1024 -dict="$here/terminal.dict" -artifact_prefix="$output/$target/"
+  done
+}
+
+source "$repo/scripts/verification-workspace.sh"
+te_verify_run "$repo" fuzz-smoke run_smoke

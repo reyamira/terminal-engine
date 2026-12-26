@@ -31,8 +31,7 @@ case $language in
 esac
 export PYTHON=${PYTHON:-python3}
 unset LD_LIBRARY_PATH LD_PRELOAD
-work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+source "$root/scripts/verification-workspace.sh"
 
 prove_python() {
     local generated profile=release previous='' argument
@@ -55,6 +54,7 @@ prove_python() {
 }
 
 prove_go() {
+    local work=$TE_VERIFY_WORK
     local archive module=$work/terminal-engine-go name=github.com/reyamira/terminal-engine/sdk/go
     archive=$("$PYTHON" "$binding_root/go/package.py" "$sdk" "$work")
     tar -xzf "$archive" -C "$work"
@@ -74,8 +74,12 @@ prove_go() {
     [[ -z ${DEVICE_BIN:-} ]] || "$PYTHON" "$binding_root/device-fixture.py" ./proof device "$sdk/schema.json"
 }
 
+prove_node() {
+    TMPDIR=$TE_VERIFY_WORK bash "$binding_root/typescript/package.sh" "$sdk" "$TE_VERIFY_WORK"
+}
+
 case $language in
-    python) prove_python "$@" ;;
-    go) prove_go ;;
-    node) bash "$binding_root/typescript/package.sh" "$sdk" "$work" ;;
+    python) te_verify_run "$root" language-proof prove_python "$@" ;;
+    go) te_verify_run "$root" language-proof prove_go ;;
+    node) te_verify_run "$root" language-proof prove_node ;;
 esac

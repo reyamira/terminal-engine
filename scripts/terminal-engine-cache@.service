@@ -1,0 +1,12 @@
+[Unit]
+Description=Prune old Terminal Engine build caches in %f
+ConditionPathExists=%f/Cargo.toml
+ConditionPathIsDirectory=%f/target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%f
+ExecStart=/usr/bin/python3 -I %h/.local/share/terminal-engine/prune-build-cache.py --apply
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
