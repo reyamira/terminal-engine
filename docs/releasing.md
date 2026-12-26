@@ -80,7 +80,18 @@ The files are in `target/release-files/VERSION`, where VERSION is the version of
 The container uses `target/release-cache` by default. The local build runner sets `TE_RELEASE_CACHE` outside the checkout.
 Local SDK and browser scripts use `target/packaging` unless you set `CARGO_TARGET_DIR`.
 For a local crates.io dry run, use `cargo verify-release` from the repository root.
-It uses `target/verify-release` and publishes nothing. The verification runner uses its own `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR`.
+It uses `target/verify-release` and publishes nothing.
+
+The verification runner keeps Cargo's target directory and Zig's caches outside the checkout.
+On Linux, you can use the same native build cache with `rsync` and `flock` installed:
+
+```sh
+ZIG="$PWD/scripts/verify-zig.sh" ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/terminal-engine-verify/zig-global" cargo verify-release
+```
+
+Each packaged crate still stages its own verified sources and gets its own installed library.
+The launcher copies changed inputs to stable paths under `~/.cache/terminal-engine-verify` so Zig can reuse unchanged work.
+Only the verification account should write to its cache. The SDK builds and publishing jobs do not use it.
 
 ## One-time setup
 
