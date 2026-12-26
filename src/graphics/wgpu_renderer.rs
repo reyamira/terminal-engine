@@ -128,6 +128,7 @@ pub struct GpuRenderer {
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: u64,
     clear_target: bool,
+    targets_evicted: bool,
     previous_output: Option<wgpu::Texture>,
     previous_output_external: bool,
     presentation_damage: damage::DamageState,
@@ -145,12 +146,26 @@ impl GpuRenderer {
         options: RenderOptions,
         fonts: Option<Vec<std::sync::Arc<Vec<u8>>>>,
     ) -> Result<Self> {
+        Self::new_with_target(resources, options, fonts, false)
+    }
+
+    fn new_with_target(
+        resources: &GpuResources,
+        options: RenderOptions,
+        fonts: Option<Vec<std::sync::Arc<Vec<u8>>>>,
+        targets_evicted: bool,
+    ) -> Result<Self> {
         if let Some(error) = resources.device_loss() {
             return Err(error);
         }
         let (width, height) = options.dimensions(1, 1)?;
         let mut shared = resources.0.borrow_mut();
         Self::check_dimensions(&shared.device, width, height)?;
+        let (width, height) = if targets_evicted {
+            (1, 1)
+        } else {
+            (width, height)
+        };
         let text_group = match fonts {
             Some(fonts) => shared.text_group_with_fonts(&options, fonts)?,
             None => shared.text_group(&options)?,
@@ -206,6 +221,7 @@ impl GpuRenderer {
             vertex_buffer,
             vertex_capacity,
             clear_target: true,
+            targets_evicted,
             previous_output: None,
             previous_output_external: false,
             presentation_damage: damage::DamageState::default(),

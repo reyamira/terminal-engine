@@ -290,6 +290,13 @@ impl Images {
             external_texture_bytes: 0,
         }
     }
+
+    pub(super) fn evict_snapshot(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            snapshot.texture.destroy();
+        }
+    }
+
     pub(super) fn trim(&mut self, device: &wgpu::Device) {
         self.textures = HashMap::new();
         let mut shared = self.shared.borrow_mut();
