@@ -72,7 +72,10 @@ export function bindScreen({ root, viewport, input, terminal, surface, signal, c
     Object.assign(input.style, hiddenStyle);
   });
   surface.focused = root.ownerDocument.activeElement === input;
-  surface.onInvalidate = schedule;
+  surface.onInvalidate = () => {
+    if (surface.suspended) clearTimeout(deadline);
+    else schedule();
+  };
 
   function placeInput() {
     const box = surface.cellBox(state.cursor.column, state.cursor.row);
@@ -84,6 +87,7 @@ export function bindScreen({ root, viewport, input, terminal, surface, signal, c
 
   function paint() {
     clearTimeout(deadline);
+    if (surface.suspended) return;
     const now = performance.now();
     const image = terminal.tickImages(now);
     reader.read(frame => {

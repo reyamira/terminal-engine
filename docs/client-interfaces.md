@@ -348,7 +348,28 @@ A request that the GPU cannot satisfy rejects with `WebGpuUnavailableError` and 
 
 You can submit your own command encoders to `device.queue` at any time. You cannot record into the engine's encoder.
 Submit work that a layer depends on before the next `render`. Queue order then keeps the result correct.
-Do not call `device.destroy()`. `surface.dispose()` releases the device, together with everything that you created on it.
+Do not call `device.destroy()`. By default, `surface.dispose()` releases the private device and everything you created on it.
+
+To share one device across independent canvases, pass the same `WebGpuPool` to each surface:
+
+```js
+import { WebGpuPool, createWebGpuSurface } from '@reyamira/terminal-engine/webgpu';
+
+const pool = new WebGpuPool();
+const surfaces = await Promise.all(panes.map(({ canvas, terminal }) =>
+  createWebGpuSurface({ canvas, terminal, fonts, pool })));
+```
+
+Pass any device request to `new WebGpuPool(deviceRequest)` instead of individual surfaces.
+The pool shares pipelines and, for matching font bytes and text settings, font and glyph caches.
+Each pane keeps its own terminal, canvas, input, selection and effects.
+When hiding a pane, set `surface.suspended = true` to pause drawing, animations and the local mount's text mirror.
+The terminal still accepts output and resizes. An explicit `onFrame` callback still receives frames.
+Set `surface.suspended = false` to display the current output. Losing focus does not suspend a pane.
+
+Dispose the mount, then the surface, then free its terminal. Release any application-owned pane resources yourself.
+The last surface releases the device. You can use the same pool again.
+Device loss affects every pane in the pool. They share one replacement device, but each runs its own callbacks.
 
 After device loss, the surface calls `onDeviceLost`, creates a replacement and calls `onDevice` again.
 Create every pipeline, buffer and texture again in `onDevice`. Fonts, effects and terminal contents return by themselves.

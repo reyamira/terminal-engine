@@ -453,6 +453,80 @@ async function checkFailures() {
   return 'passed';
 }
 
+// A pane may close or fail to rebuild its own pipelines while its siblings recover.
+async function checkPool() {
+  const { WebGpuPool, createWebGpuSurface, createWebGpuTerminal } = await import('/webgpu.js');
+  const assert = (value, message) => { if (!value) throw new Error(message); };
+  const pool = new WebGpuPool();
+  const fonts = [await (await fetch('/fonts/latin.ttf')).arrayBuffer()];
+  const encoder = new TextEncoder();
+  const pane = async (options = {}) => {
+    const terminal = await createWebGpuTerminal(12, 3);
+    const canvas = document.createElement('canvas');
+    const surface = await createWebGpuSurface({ canvas, terminal, pool, fonts, ...options });
+    return { surface, write: text => terminal.feed(encoder.encode(text)),
+      dispose() { surface.dispose(); terminal.free(); } };
+  };
+  let failSetup = false;
+  let report;
+  const failed = new Promise(resolve => { report = resolve; });
+  const [first, second, third] = await Promise.all([pane(), pane({
+    onDevice() { if (failSetup) throw new Error('pane setup failed'); },
+    onError: report,
+  }), pane()]);
+  const old = first.surface.device;
+  assert(second.surface.device === old && third.surface.device === old, 'concurrent panes share one device');
+  first.write('first');
+  second.write('second');
+  assert(first.surface.render() && second.surface.render(), 'both panes draw');
+  first.surface.suspended = true;
+  first.write(' hidden');
+  assert(!first.surface.render() && first.surface.nextDeadline === null, 'suspended pane does not draw or wake');
+  first.surface.suspended = false;
+  assert(first.surface.render(), 'resume draws buffered output');
+  third.dispose();
+  second.write(' still live');
+  assert(second.surface.render() && second.surface.device === old, 'closing a sibling preserves the device');
+
+  failSetup = true;
+  const recovered = new Promise(resolve => {
+    first.surface.onInvalidate = () => { if (first.surface.ready && first.surface.device !== old) resolve(); };
+  });
+  old.destroy();
+  await recovered;
+  assert((await failed).message === 'pane setup failed' && !second.surface.ready, 'failure stays local');
+  const replacement = first.surface.device;
+  assert(first.surface.render(), 'the other pane recovers and repaints');
+  failSetup = false;
+  await second.surface.recover();
+  assert(second.surface.device === replacement && second.surface.render(), 'retry rejoins the same device');
+  first.dispose();
+  second.dispose();
+  assert((await replacement.lost).reason === 'destroyed', 'last pane releases the device');
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let initial;
+  const next = await pane({ onDevice(device) {
+    if (!initial) { initial = device; return; }
+    entered.resolve(device);
+    return resume.promise;
+  } });
+  assert(next.surface.device !== replacement && next.surface.render(), 'an empty pool can be used again');
+  initial.destroy();
+  const held = await entered.promise;
+  const recovering = next.surface.recover();
+  next.dispose();
+  // Reuse the pool before resolving the callback, so a leaked lease fails without a timeout.
+  const fresh = await pane();
+  assert(fresh.surface.device !== held, 'a pending host callback must not retain the last device');
+  assert((await held.lost).reason === 'destroyed', 'dispose releases the replacement during host setup');
+  resume.resolve();
+  await recovering;
+  assert(fresh.surface.render(), 'late setup completion leaves the new generation intact');
+  fresh.dispose();
+  return 'passed';
+}
+
 async function measure() {
   const { createWebGpuSurface, createWebGpuTerminal } = await import('/webgpu.js');
   const encoder = new TextEncoder();
@@ -513,6 +587,7 @@ if (process.argv.includes('--firefox')) {
     await firefox.open('/blank.html');
     console.log(`Firefox ${firefox.version} surface`, await firefox.run(checkSurface.toString()));
     console.log('Cell animation', await firefox.run(checkCellAnimations.toString()));
+    console.log('Shared device', await firefox.run(checkPool.toString()));
     console.log('Failures', await firefox.run(checkFailures.toString()));
   } finally { await firefox.close(); server.close(); }
   process.exit();
@@ -529,6 +604,7 @@ try {
   console.log('Surface', await browser.run(checkSurface.toString()));
   assert.deepEqual(browser.errors, []);
   console.log('Cell animation', await browser.run(checkCellAnimations.toString()));
+  console.log('Shared device', await browser.run(checkPool.toString()));
   console.log('Failures', await browser.run(checkFailures.toString()));
   assert.deepEqual(browser.errors, []);
   if (!software) console.log('CPU milliseconds per frame', await browser.run(measure.toString()));
