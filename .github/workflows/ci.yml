@@ -39,14 +39,39 @@ jobs:
         uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           components: rustfmt
-      # The tree ID covers every file name, mode and content in the Ghostty crate.
+      # Both hashFiles and rust-cache read the raw Cargo config. CI uses no aliases.
+      - name: Exclude local aliases from both cache keys
+        if: steps.changes.outputs.docs != 'true'
+        shell: python3 {0}
+        run: |
+          import re
+          import tomllib
+          from pathlib import Path
+
+          path = Path(".cargo/config.toml")
+          if path.exists():
+              source = path.read_text()
+              settings = tomllib.loads(source)
+              settings.pop("alias", None)
+              # Keep other sections verbatim. For unfamiliar syntax, hash the full file.
+              filtered = re.sub(r"(?ms)^[ \t]*\[alias\][^\n]*\n.*?(?=^[ \t]*\[|\Z)", "", source)
+              filtered = filtered.rstrip() + "\n"
+              try:
+                  if tomllib.loads(filtered) == settings:
+                      path.write_text(filtered)
+              except tomllib.TOMLDecodeError:
+                  pass
       - id: ghostty
         if: steps.changes.outputs.docs != 'true'
         run: |
           # Cargo also fingerprints build dependencies and workspace features.
           cargo_inputs="${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'Cargo.toml', 'crates/**/Cargo.toml') }}"
           crate=crates/native/libghostty-vt-sys
-          tree=$(git rev-parse --verify "HEAD:$crate")
+          # Include names, modes and content IDs. Exclude only package documentation and notices.
+          tree=$(git ls-files --stage -z -- "$crate" \
+            ":(exclude)$crate/README.md" ":(exclude)$crate/UPSTREAM" \
+            ":(exclude)$crate/LICENSE" ":(exclude)$crate/LICENSE-APACHE" \
+            ":(exclude)$crate/licenses/**" | sha256sum | cut -d' ' -f1)
           zig=$(sed -nE 's/^pub const ZIG_VERSION: &str = "([0-9]+\.[0-9]+\.[0-9]+)";$/\1/p' "$crate/native/inputs.rs")
           : "${zig:?Missing Zig version in $crate/native/inputs.rs}"
           rust=$(rustc -vV | sha256sum | cut -d' ' -f1)
