@@ -96,7 +96,13 @@ jobs:
         with:
           version: 0.17.1
           use-cache: false
-      - run: cargo publish --locked --dry-run --workspace --exclude terminal-engine-bindings
+      - run: |
+          # Recovery can select an immutable release commit from before the launcher existed.
+          if [[ -f scripts/verify-zig.sh ]]; then
+            export ZIG="$PWD/scripts/verify-zig.sh"
+            export ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/terminal-engine-verify/zig-global"
+          fi
+          cargo publish --locked --dry-run --workspace --exclude terminal-engine-bindings
 
   # This job compiles nothing, so no build script or other crate code runs near the credential.
   crates:
