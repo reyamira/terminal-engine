@@ -98,9 +98,10 @@ jobs:
           use-cache: false
       - run: |
           # Recovery can select an immutable release commit from before the launcher existed.
-          if [[ -f scripts/verify-zig.sh ]]; then
-            export ZIG="$PWD/scripts/verify-zig.sh"
+          if [[ -f scripts/cache-zig.sh ]]; then
+            export ZIG="$PWD/scripts/cache-zig.sh"
             export ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/terminal-engine-verify/zig-global"
+            export TE_GHOSTTY_ARCHIVE_CACHE="$HOME/.cache/terminal-engine-verify/archives"
           fi
           cargo publish --locked --dry-run --workspace --exclude terminal-engine-bindings
 

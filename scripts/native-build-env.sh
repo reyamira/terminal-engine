@@ -9,6 +9,9 @@ te_native_build_env() {
     [[ $CARGO_TARGET_DIR == /* ]] || export CARGO_TARGET_DIR=$PWD/$CARGO_TARGET_DIR
     export ZIG_GLOBAL_CACHE_DIR=${ZIG_GLOBAL_CACHE_DIR:-$root/target/zig-global-cache}
     [[ $ZIG_GLOBAL_CACHE_DIR == /* ]] || export ZIG_GLOBAL_CACHE_DIR=$PWD/$ZIG_GLOBAL_CACHE_DIR
+    if [[ -n ${TE_ZIG_BUILD_CACHE:-} ]]; then
+        export ZIG="$root/scripts/cache-zig.sh"
+    fi
     # Use the pinned native inputs of this checkout, if they exist.
     if [[ -z ${GHOSTTY_SOURCE_DIR:-} && -f $sources/ghostty.tar.gz ]]; then
         export GHOSTTY_SOURCE_ARCHIVE=${GHOSTTY_SOURCE_ARCHIVE:-$sources/ghostty.tar.gz}
@@ -73,8 +76,21 @@ te_native_path_maps() {
 # Apply the same names to C code. terminal-engine-vt-sys reads the first two variables.
 te_native_cflags() {
     local target=${1//-/_} variable flags=("${TE_NATIVE_PATH_MAPS[@]/#/-ffile-prefix-map=}") escaped
+    local zig_flags=("${flags[@]}")
+    if [[ -n ${TE_ZIG_BUILD_CACHE:-} ]]; then
+        # Release products have distinct temporary roots. Ghostty compiles in
+        # stable cache paths, so its flags must not contain those product roots.
+        zig_flags=(
+            -ffile-prefix-map=/cache=/build-cache
+            -ffile-prefix-map=/tmp=/build-tmp
+            -ffile-prefix-map=/work=/terminal-engine
+            -ffile-prefix-map=/opt=/build-tools
+            -ffile-prefix-map=/opt/rustup=/rust-toolchain
+            -ffile-prefix-map=/opt/zig=/zig-toolchain
+        )
+    fi
     export TE_PRIVATE_BUILD=1 TE_NATIVE_CFLAGS
-    TE_NATIVE_CFLAGS=$(IFS=$'\x1f'; printf '%s' "${flags[*]}")
+    TE_NATIVE_CFLAGS=$(IFS=$'\x1f'; printf '%s' "${zig_flags[*]}")
     # cc-rs reads shell-escaped flags, and prefers target-specific variables.
     export CC_SHELL_ESCAPED_FLAGS=1
     printf -v escaped ' %q' "${flags[@]}"

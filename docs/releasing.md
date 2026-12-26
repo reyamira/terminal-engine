@@ -78,6 +78,11 @@ bash scripts/build-release.sh
 This needs Linux x86_64, Git and Docker. It works on any branch and publishes nothing.
 The files are in `target/release-files/VERSION`, where VERSION is the version of the checkout.
 The container uses `target/release-cache` by default. The local build runner sets `TE_RELEASE_CACHE` outside the checkout.
+The container keeps separate Zig workspaces for native, browser and WebGPU builds under `/cache/ghostty`.
+Only use a trusted, writable build cache. The verification runner has a separate cache.
+Each runner downloads the pinned Ghostty archive once into its own cache.
+Each native build checks the archive checksum before extracting its private copy.
+
 Local SDK and browser scripts use `target/packaging` unless you set `CARGO_TARGET_DIR`.
 For a local crates.io dry run, use `cargo verify-release` from the repository root.
 It uses `target/verify-release` and publishes nothing.
@@ -86,7 +91,7 @@ The verification runner keeps Cargo's target directory and Zig's caches outside 
 On Linux, you can use the same native build cache with `rsync` and `flock` installed:
 
 ```sh
-ZIG="$PWD/scripts/verify-zig.sh" ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/terminal-engine-verify/zig-global" cargo verify-release
+ZIG="$PWD/scripts/cache-zig.sh" ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/terminal-engine-verify/zig-global" cargo verify-release
 ```
 
 Each packaged crate still stages its own verified sources and gets its own installed library.

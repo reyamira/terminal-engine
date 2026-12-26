@@ -113,9 +113,21 @@ pub fn extract_source(out: &Path, stage: &Path) {
                 .canonicalize()
                 .expect("resolve GHOSTTY_SOURCE_ARCHIVE")
         } else {
-            let archive = out.join(format!("ghostty-{COMMIT}.tar.gz"));
+            let cache = env::var_os("TE_GHOSTTY_ARCHIVE_CACHE").map(PathBuf::from);
+            let dir = cache.as_deref().unwrap_or(out);
+            fs::create_dir_all(dir).expect("create Ghostty archive cache");
+            let archive = dir.join(format!("ghostty-{COMMIT}.tar.gz"));
+            // Concurrent release products can request the same pin. Publish
+            // only a verified file, with an atomic rename on the same volume.
+            let _lock = if cache.is_some() && !archive.exists() {
+                let lock = fs::File::create(dir.join("download.lock")).expect("open download lock");
+                lock.lock().expect("lock Ghostty archive cache");
+                Some(lock)
+            } else {
+                None
+            };
             if !archive.exists() {
-                let partial = out.join("ghostty-download.tar.gz");
+                let partial = dir.join("ghostty-download.tar.gz");
                 // A stalled attempt ends after 20 seconds, so a retry can use a new connection.
                 run(Command::new("curl")
                     .args(["--fail", "--location", "--retry", "2"])

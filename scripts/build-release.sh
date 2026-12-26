@@ -50,7 +50,9 @@ if [[ $security == *'"name=rootless"'* ]]; then user=0:0; fi
 docker run --rm --init --user "$user" --env "VERSION=$version" --env "TOOL_IMAGE=$image" \
     --env "RELEASE_COMMIT=$commit" --volume "$PWD:/work:ro" --volume "$common:$common:ro" \
     --volume "$cache:/cache" --volume "${files%/*}:/files" \
-    "$image" gihon --store /cache/gihon build --local --jobs 6 --output "/files/$version.new"
+    "$image" gihon --store /cache/gihon build --local --jobs 6 \
+    --product c --product python --product node --product go --product npm --product host \
+    --output "/files/$version.new"
 cd -- "$files.new"
 # Gihon accepts no + in a file name, but pip requires it.
 mv -- "terminal_engine_bindings-$version"{_,+}directory-py3-none-linux_x86_64.whl
