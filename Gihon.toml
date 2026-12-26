@@ -10,7 +10,7 @@ environment = ["TOOL_IMAGE", "VERSION"]
 [files]
 engine = [
     "Cargo.toml", "Cargo.lock", "README.md", "LICENSE-APACHE", "LICENSE-MIT", "build.rs", "src", "examples", "tests",
-    "resources", "crates/native", "crates/vendor", "crates/remote", "scripts/native-build-env.sh",
+    "resources", "crates/native", "crates/vendor", "crates/remote", "scripts/native-build-env.sh", "scripts/cache-zig.sh",
 ]
 sdk = ["crates/c", "crates/bindings"]
 browser = ["crates/wasm", "crates/c/native_package.py", "crates/bindings/licenses"]
@@ -61,21 +61,38 @@ python3 crates/bindings/go/package.py "$sdk" "$out"
 mv "$out"/*.tar.gz "$GIHON_OUTPUT"
 ''']
 
+[products.wasm_base]
+tracked_groups = ["engine", "browser"]
+target = "wasm32-unknown-unknown"
+outputs = [
+    "terminal_engine_wasm.js", "terminal_engine_wasm.d.ts",
+    "terminal_engine_wasm_bg.wasm", "terminal_engine_wasm_bg.wasm.d.ts",
+]
+command = ["bash", "-euc", '''
+export CARGO_TARGET_DIR=/cache/cargo/npm
+bash crates/wasm/build.sh --base
+mv crates/wasm/example/pkg/terminal_engine_wasm{.js,.d.ts,_bg.wasm,_bg.wasm.d.ts} "$GIHON_OUTPUT/"
+''']
+
 [products.npm]
+dependencies = ["wasm_base"]
 tracked_groups = ["engine", "browser"]
 filename = "reyamira-terminal-engine-${VERSION}.tgz"
 command = ["bash", "-euc", '''
 export CARGO_TARGET_DIR=/cache/cargo/npm
 out=$(mktemp -d)
-bash crates/wasm/package.sh "$out"
+bash crates/wasm/package.sh "$out" --prebuilt-base "$GIHON_DEP_wasm_base"
 mv "$out"/*.tgz "$GIHON_OUTPUT"
 ''']
 
 [products.host]
+dependencies = ["wasm_base"]
 tracked_groups = ["engine", "browser"]
 filename = "terminal-engine-browser-host-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 command = ["bash", "-euc", '''
 export CARGO_TARGET_DIR=/cache/cargo/host
+mkdir -p crates/wasm/example/pkg
+cp -- "$GIHON_DEP_wasm_base/"* crates/wasm/example/pkg/
 out=$(mktemp -d)
 bash crates/wasm/host/package.sh "$out"
 mv "$out"/*.tar.gz "$GIHON_OUTPUT"

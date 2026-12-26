@@ -13,7 +13,7 @@ FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e79042
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      binutils build-essential ca-certificates curl git ncurses-bin pkg-config python3 python3-venv xz-utils \
+      binutils build-essential ca-certificates curl git ncurses-bin pkg-config python3 python3-venv rsync util-linux xz-utils \
     && rm -rf /var/lib/apt/lists/*
 RUN python3 -m venv /opt/python \
     && /opt/python/bin/pip install --no-cache-dir build==1.2.2.post1 packaging==25.0 setuptools==80.9.0 wheel==0.45.1
@@ -39,5 +39,7 @@ COPY --from=rust /tools/bin /usr/local/bin
 ENV PATH=/opt/python/bin:/opt/cargo/bin:/opt/zig:/usr/local/bin:/usr/bin:/bin \
     RUSTUP_HOME=/opt/rustup RUSTUP_TOOLCHAIN=1.96.0 HOME=/cache/home \
     CARGO_HOME=/cache/cargo-home CARGO_TARGET_DIR=/cache/cargo CARGO_INCREMENTAL=0 \
-    ZIG_GLOBAL_CACHE_DIR=/cache/zig npm_config_cache=/cache/npm PYTHONDONTWRITEBYTECODE=1
+    ZIG_GLOBAL_CACHE_DIR=/cache/zig TE_ZIG_BUILD_CACHE=/cache/ghostty \
+    TE_GHOSTTY_ARCHIVE_CACHE=/cache/archives \
+    npm_config_cache=/cache/npm PYTHONDONTWRITEBYTECODE=1
 WORKDIR /work

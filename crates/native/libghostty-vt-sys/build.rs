@@ -85,6 +85,7 @@ fn main() {
     for name in [
         "GHOSTTY_SOURCE_DIR",
         "GHOSTTY_SOURCE_ARCHIVE",
+        "TE_GHOSTTY_ARCHIVE_CACHE",
         "GHOSTTY_ZIG_SYSTEM_DIR",
         "ZIG",
         "ZIG_GLOBAL_CACHE_DIR",
