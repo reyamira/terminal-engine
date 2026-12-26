@@ -26,7 +26,7 @@ cd first-terminal
 Add this dependency under `[dependencies]` in `Cargo.toml`:
 
 ```toml
-terminal-engine = { version = "=2.0.1", default-features = false, features = ["session"] }
+terminal-engine = { version = "=2.2.0", default-features = false, features = ["session"] }
 ```
 
 The `session` feature provides replay sessions and views.

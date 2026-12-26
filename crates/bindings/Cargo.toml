@@ -1,6 +1,6 @@
 [package]
 name = "terminal-engine-bindings"
-version = "2.0.2"
+version = "2.2.0"
 edition = "2024"
 publish = false
 description = "Shared Rust API for terminal-engine native SDKs"
