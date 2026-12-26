@@ -21,6 +21,8 @@ export interface TerminalSurface {
   onInvalidate: (() => void) | null;
   /** Milliseconds until the surface needs another draw, or null. */
   readonly nextDeadline?: number | null;
+  /** Pause screen updates, not terminal output. Call onInvalidate when this changes. */
+  readonly suspended?: boolean;
   dispose(): void;
 }
 

@@ -54,7 +54,7 @@ export function mountLocalTerminal(root, { viewport, terminal, backend, surface,
   const writable = () => !disposed && !exited;
 
   function scheduleFrame() {
-    if (disposed || pendingFrame !== null) return;
+    if (disposed || pendingFrame !== null || (surface?.suspended && !onFrame)) return;
     pendingFrame = window.requestAnimationFrame(() => {
       pendingFrame = null;
       if (disposed) return;

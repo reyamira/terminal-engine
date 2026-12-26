@@ -84,6 +84,7 @@ impl Request {
 }
 
 struct Gpu {
+    instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     resources: GpuResources,
@@ -94,14 +95,10 @@ fn unavailable(error: impl std::fmt::Display) -> JsError {
     js(format!("GPU unavailable: {error}"))
 }
 
-async fn open(
-    instance: &wgpu::Instance,
-    surface: &wgpu::Surface<'static>,
-    request: &Request,
-) -> Result<Gpu, JsError> {
+async fn open(instance: wgpu::Instance, request: &Request) -> Result<Gpu, JsError> {
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(surface),
+            compatible_surface: None,
             power_preference: request.power,
             ..Default::default()
         })
@@ -119,6 +116,7 @@ async fn open(
     let resources = GpuResources::new(&device, &queue);
     resources.install_device_lost_callback();
     Ok(Gpu {
+        instance,
         adapter,
         device,
         resources,
@@ -127,21 +125,86 @@ async fn open(
 
 struct State {
     renderer: GpuRenderer,
-    gpu: Gpu,
+    gpu: Rc<Gpu>,
     layers: Option<[wgpu::Texture; 2]>,
     config: Option<wgpu::SurfaceConfiguration>,
     /// The output revision on the canvas.
     presented: Option<u64>,
     effect_request: u32,
+    /// Keep installed sources while recovery rebuilds device-local pipelines.
+    effects: Vec<PostprocessShader>,
+    effect_revision: u64,
     /// Settings that changed while the device was lost. Recovery applies them.
     deferred: Option<(RenderOptions, Option<Fonts>)>,
 }
 
 struct Shared {
-    instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
-    request: Request,
     state: RefCell<State>,
+}
+
+/// Internal device and caches. JavaScript owns pool leases and device disposal.
+#[wasm_bindgen]
+pub struct WebGpuResources(Rc<Gpu>);
+
+#[wasm_bindgen]
+impl WebGpuResources {
+    pub async fn create(
+        #[wasm_bindgen(unchecked_param_type = "WebGpuDeviceRequest | undefined")] request: JsValue,
+    ) -> Result<WebGpuResources, JsError> {
+        let request = Request::parse(&request)?;
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
+        let instance = wgpu::Instance::new(descriptor);
+        Ok(Self(Rc::new(open(instance, &request).await?)))
+    }
+
+    #[wasm_bindgen(getter, unchecked_return_type = "GPUDevice")]
+    pub fn device(&self) -> JsValue {
+        device(&self.0)
+    }
+
+    #[wasm_bindgen(js_name = createRenderer)]
+    pub fn create_renderer(
+        &self,
+        canvas: web_sys::HtmlCanvasElement,
+        files: Vec<Uint8Array>,
+    ) -> Result<WebGpuRenderer, JsError> {
+        let files = fonts(&files);
+        let mut options = RenderOptions::default();
+        options.padding = 0;
+        configure(&mut options, &files)?;
+        let surface = self
+            .0
+            .instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+            .map_err(js)?;
+        let renderer = self
+            .0
+            .resources
+            .renderer_with_fonts(options, files)
+            .map_err(js)?;
+        Ok(WebGpuRenderer(Rc::new(Shared {
+            surface,
+            state: RefCell::new(State {
+                renderer,
+                gpu: self.0.clone(),
+                layers: None,
+                config: None,
+                presented: None,
+                effect_request: 0,
+                effects: Vec::new(),
+                effect_revision: 0,
+                deferred: None,
+            }),
+        })))
+    }
+}
+
+fn device(gpu: &Gpu) -> JsValue {
+    gpu.device
+        .as_webgpu()
+        .map_or(JsValue::UNDEFINED, |device| device.clone().into())
 }
 
 /// Internal to the SDK. Use `createWebGpuSurface`.
@@ -182,52 +245,10 @@ pub fn check_font(file: &Uint8Array) -> Result<(), JsError> {
 
 #[wasm_bindgen]
 impl WebGpuRenderer {
-    pub async fn create(
-        canvas: web_sys::HtmlCanvasElement,
-        files: Vec<Uint8Array>,
-        #[wasm_bindgen(unchecked_param_type = "WebGpuDeviceRequest | undefined")] request: JsValue,
-    ) -> Result<WebGpuRenderer, JsError> {
-        let request = Request::parse(&request)?;
-        let files = fonts(&files);
-        let mut options = RenderOptions::default();
-        options.padding = 0;
-        configure(&mut options, &files)?;
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
-        let instance = wgpu::Instance::new(descriptor);
-        let surface = instance
-            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
-            .map_err(js)?;
-        let gpu = open(&instance, &surface, &request).await?;
-        let renderer = gpu
-            .resources
-            .renderer_with_fonts(options, files)
-            .map_err(js)?;
-        Ok(Self(Rc::new(Shared {
-            instance,
-            surface,
-            request,
-            state: RefCell::new(State {
-                renderer,
-                gpu,
-                layers: None,
-                config: None,
-                presented: None,
-                effect_request: 0,
-                deferred: None,
-            }),
-        })))
-    }
-
     /// The device that Rust created. It changes after recovery.
     #[wasm_bindgen(getter, unchecked_return_type = "GPUDevice")]
     pub fn device(&self) -> JsValue {
-        let state = self.0.state.borrow();
-        state
-            .gpu
-            .device
-            .as_webgpu()
-            .map_or(JsValue::UNDEFINED, |device| device.clone().into())
+        device(&self.0.state.borrow().gpu)
     }
 
     /// Replace every font file. Cached glyphs are rebuilt; effects and layers stay.
@@ -482,47 +503,59 @@ impl WebGpuRenderer {
                     .renderer
                     .install_postprocess(prepared)
                     .map_err(|error| JsValue::from(js(error)))?;
+                state.effects = shaders;
+                state.effect_revision += 1;
                 return Ok(true.into());
             }
         })
     }
 
-    /// Create a replacement device and move fonts, colors, focus and effects to it.
+    /// Move fonts, colors, focus and effects to a replacement resource pool.
     /// Host layers and pipelines belong to the old device; make them again.
     #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
-    pub fn recover(&self) -> Promise {
+    pub fn recover(&self, resources: &WebGpuResources) -> Promise {
+        // wasm-bindgen releases both JS borrows before this future can suspend.
+        // Cloned owners keep the native state safe if either wrapper is freed.
         let shared = self.0.clone();
-        future_to_promise(async move {
-            let fail = |error: JsError| JsValue::from(error);
-            let gpu = open(&shared.instance, &shared.surface, &shared.request)
-                .await
-                .map_err(fail)?;
-            let compile = {
-                let mut state = shared.state.borrow_mut();
-                let effects = state.renderer.postprocess_shaders().to_vec();
-                state
-                    .renderer
-                    .rebind(&gpu.resources)
-                    .map_err(|error| fail(js(error)))?;
-                state.gpu = gpu;
-                state.layers = None;
-                state.config = None;
-                state.presented = None;
-                if let Some((options, files)) = state.deferred.take() {
-                    state.reconfigure(options, files).map_err(fail)?;
+        let gpu = resources.0.clone();
+        let (compile, revision) = {
+            let mut state = shared.state.borrow_mut();
+            if let Err(error) = state.renderer.rebind(&gpu.resources) {
+                return Promise::reject(&JsValue::from(js(error)));
+            }
+            state.gpu = gpu.clone();
+            state.layers = None;
+            state.config = None;
+            state.presented = None;
+            if let Some((options, files)) = &state.deferred {
+                let options = options.clone();
+                let files = files.clone();
+                if let Err(error) = state.renderer.reconfigure(options, files) {
+                    return Promise::reject(&JsValue::from(js(error)));
                 }
-                state.renderer.prepare_postprocess_shaders(&effects)
-            };
+                state.deferred = None;
+            }
+            (
+                state.renderer.prepare_postprocess_shaders(&state.effects),
+                state.effect_revision,
+            )
+        };
+        future_to_promise(async move {
+            let fail = |error| JsValue::from(js(error));
             let prepared = match compile {
                 Ok(compile) => compile.await,
                 Err(error) => Err(error),
             }
-            .map_err(|error| fail(js(error)))?;
+            .map_err(fail)?;
             let mut state = shared.state.borrow_mut();
-            state
-                .renderer
-                .install_postprocess(prepared)
-                .map_err(|error| fail(js(error)))?;
+            if !Rc::ptr_eq(&state.gpu, &gpu) {
+                return Err(JsValue::from(js("GPU recovery was superseded")));
+            }
+            // A newer successful setEffects owns the chain, including an empty one.
+            if state.effect_revision != revision {
+                return Ok(JsValue::UNDEFINED);
+            }
+            state.renderer.install_postprocess(prepared).map_err(fail)?;
             Ok(JsValue::UNDEFINED)
         })
     }

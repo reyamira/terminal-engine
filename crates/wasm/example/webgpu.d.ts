@@ -84,6 +84,14 @@ export interface CellAnimation {
   dispose(): void;
 }
 
+/**
+ * Share a device and native font/glyph caches across surfaces. The last surface
+ * releases the device. The pool remains reusable.
+ */
+export class WebGpuPool {
+  constructor(deviceRequest?: WebGpuDeviceRequest);
+}
+
 export interface WebGpuSurfaceOptions {
   canvas: HTMLCanvasElement;
   /** From `createWebGpuTerminal`. */
@@ -99,9 +107,14 @@ export interface WebGpuSurfaceOptions {
   above?(scene: HostScene): void;
   /** Trusted WGSL. See `setEffects`. */
   effects?: string[];
-  /** Features and limits that host graphics need. */
+  /** Share a device and native caches. Omit this to use a private device. */
+  pool?: WebGpuPool;
+  /** Features and limits for a private device. Cannot be combined with `pool`. */
   deviceRequest?: WebGpuDeviceRequest;
-  /** Create host pipelines here. Called at the start and after each recovery. Drawing waits for it. */
+  /**
+   * Create host pipelines at startup and after device loss. Drawing waits for setup.
+   * A new device can arrive before earlier setup finishes. Discard stale results.
+   */
   onDevice?(device: GPUDevice): void | Promise<void>;
   /** Recovery starts by itself after this call. */
   onDeviceLost?(info: { reason: GPUDeviceLostReason; message: string }): void;
@@ -117,6 +130,8 @@ export interface WebGpuSurface extends TerminalSurface {
   readonly device: GPUDevice;
   /** False between device loss and recovery. Rendering is then a no-op. */
   readonly ready: boolean;
+  /** Stop drawing and animation deadlines. Defaults to false. State changes invalidate the surface. */
+  suspended: boolean;
   readonly geometry: GridGeometry;
   readonly nextDeadline: number | null;
   /** Anchor already printed ASCII cells. Animations change only drawn text and foreground color. */

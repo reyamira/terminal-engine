@@ -206,8 +206,9 @@ impl LiveTerminal {
         unsafe { Uint32Array::view(&self.packed.placements) }
     }
 
-    /// Width, height, and the low and high words of the pixel generation.
-    /// Undefined after the image is deleted or evicted.
+    /// Width, height, and the low and high words of the pixel generation on the active screen.
+    /// Returns undefined if this screen does not store the image. Switching screens
+    /// can hide an image without deleting it. The same ID can name a different image there.
     #[wasm_bindgen(js_name = imageInfo)]
     pub fn image_info(&self, id: u32) -> Result<Option<Vec<u32>>, JsError> {
         self.terminal
@@ -222,7 +223,8 @@ impl LiveTerminal {
             .map_err(js)
     }
 
-    /// Borrowed straight-alpha RGBA bytes. Upload or copy them immediately.
+    /// Borrowed straight-alpha RGBA bytes for this ID on the active screen, or
+    /// undefined if absent. Upload or copy them immediately.
     #[wasm_bindgen(js_name = imagePixels)]
     pub fn image_pixels(&mut self, id: u32) -> Result<Option<Uint8Array>, JsError> {
         let mut rgba = Vec::new();
@@ -248,8 +250,8 @@ impl LiveTerminal {
         Ok(native.map(|view| view.unwrap_or_else(|| unsafe { Uint8Array::view(&self.pixels) })))
     }
 
-    /// Advance animated images on a monotonic millisecond clock.
-    /// Returns when the next image frame is due, or undefined when nothing plays.
+    /// Advance animated images on the active screen using a monotonic millisecond clock.
+    /// Returns the next frame time, or undefined when nothing plays on this screen.
     #[wasm_bindgen(js_name = tickImages)]
     pub fn tick_images(&mut self, now_ms: f64) -> Result<Option<f64>, JsError> {
         Ok(self

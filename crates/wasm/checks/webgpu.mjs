@@ -453,6 +453,179 @@ async function checkFailures() {
   return 'passed';
 }
 
+// A pane may close or fail to rebuild its own pipelines while its siblings recover.
+async function checkPool() {
+  const { WebGpuPool, createWebGpuSurface, createWebGpuTerminal } = await import('/webgpu.js');
+  const assert = (value, message) => { if (!value) throw new Error(message); };
+  const pool = new WebGpuPool();
+  const fonts = [await (await fetch('/fonts/latin.ttf')).arrayBuffer()];
+  const encoder = new TextEncoder();
+  const pane = async (options = {}) => {
+    const terminal = await createWebGpuTerminal(12, 3);
+    const canvas = document.createElement('canvas');
+    const surface = await createWebGpuSurface({ canvas, terminal, pool, fonts, ...options });
+    return { surface, write: text => terminal.feed(encoder.encode(text)),
+      dispose() { surface.dispose(); terminal.free(); } };
+  };
+  let failSetup = false;
+  let report;
+  const failed = new Promise(resolve => { report = resolve; });
+  const [first, second, third] = await Promise.all([pane(), pane({
+    onDevice() { if (failSetup) throw new Error('pane setup failed'); },
+    onError: report,
+  }), pane()]);
+  const old = first.surface.device;
+  assert(second.surface.device === old && third.surface.device === old, 'concurrent panes share one device');
+  first.write('first');
+  second.write('second');
+  assert(first.surface.render() && second.surface.render(), 'both panes draw');
+  first.surface.suspended = true;
+  first.write(' hidden');
+  assert(!first.surface.render() && first.surface.nextDeadline === null, 'suspended pane does not draw or wake');
+  first.surface.suspended = false;
+  assert(first.surface.render(), 'resume draws buffered output');
+  third.dispose();
+  second.write(' still live');
+  assert(second.surface.render() && second.surface.device === old, 'closing a sibling preserves the device');
+
+  failSetup = true;
+  const recovered = new Promise(resolve => {
+    first.surface.onInvalidate = () => { if (first.surface.ready && first.surface.device !== old) resolve(); };
+  });
+  old.destroy();
+  await recovered;
+  assert((await failed).message === 'pane setup failed' && !second.surface.ready, 'failure stays local');
+  const replacement = first.surface.device;
+  assert(first.surface.render(), 'the other pane recovers and repaints');
+  failSetup = false;
+  await second.surface.recover();
+  assert(second.surface.device === replacement && second.surface.render(), 'retry rejoins the same device');
+  first.dispose();
+  second.dispose();
+  assert((await replacement.lost).reason === 'destroyed', 'last pane releases the device');
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let initial;
+  const next = await pane({ onDevice(device) {
+    if (!initial) { initial = device; return; }
+    entered.resolve(device);
+    return resume.promise;
+  } });
+  assert(next.surface.device !== replacement && next.surface.render(), 'an empty pool can be used again');
+  initial.destroy();
+  const held = await entered.promise;
+  const recovering = next.surface.recover();
+  next.dispose();
+  // Reuse the pool before resolving the callback, so a leaked lease fails without a timeout.
+  const fresh = await pane();
+  assert(fresh.surface.device !== held, 'a pending host callback must not retain the last device');
+  assert((await held.lost).reason === 'destroyed', 'dispose releases the replacement during host setup');
+  resume.resolve();
+  await recovering;
+  assert(fresh.surface.render(), 'late setup completion leaves the new generation intact');
+  fresh.dispose();
+
+  const live = new Set();
+  const errors = [];
+  const blocked = Promise.withResolvers();
+  const obsolete = Promise.withResolvers();
+  let closed = false;
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('shared recovery did not finish')), 10000);
+  });
+  const bounded = promise => Promise.race([promise, deadline]);
+  const open = options => bounded(pane({ ...options, onError: error => errors.push(error) }).then(value => {
+    if (closed) { value.dispose(); throw new Error('shared recovery already ended'); }
+    live.add(value);
+    return value;
+  }));
+  const readyAfter = (value, device) => bounded(new Promise(resolve => {
+    const check = () => {
+      if (!value.surface.ready || value.surface.device === device) return;
+      value.surface.onInvalidate = null;
+      resolve(value.surface.device);
+    };
+    value.surface.onInvalidate = check;
+    check();
+  }));
+  const dispose = value => { live.delete(value); value.surface.onInvalidate = null; value.dispose(); };
+  const unhandled = event => errors.push(event.reason);
+  globalThis.addEventListener('unhandledrejection', unhandled);
+  let turn;
+  try {
+    let original;
+    let heldDevice;
+    let left = await open({ onDevice(device) {
+      if (!original) { original = device; return; }
+      if (!heldDevice) {
+        heldDevice = device;
+        blocked.resolve(device);
+        return obsolete.promise;
+      }
+    } });
+    let right = await open();
+    assert(right.surface.device === original, 'recovery panes share the original device');
+    const siblingReady = readyAfter(right, original);
+    original.destroy();
+    const heldReplacement = await bounded(blocked.promise);
+    assert(await siblingReady === heldReplacement, 'the sibling joins the held replacement');
+    assert(left.surface.device === heldReplacement && !left.surface.ready, 'one pane waits for host setup');
+    const recoveringHeld = left.surface.recover();
+    const rejoined = Promise.all([readyAfter(left, heldReplacement), readyAfter(right, heldReplacement)]);
+    heldReplacement.destroy();
+    const [thirdDevice, siblingDevice] = await bounded(rejoined);
+    await bounded(recoveringHeld);
+    assert(thirdDevice !== original && thirdDevice !== heldReplacement && siblingDevice === thirdDevice,
+      'both panes rejoin a third device before obsolete setup settles');
+    left.write('held recovered');
+    right.write('peer recovered');
+    assert(left.surface.render() && right.surface.render(), 'both panes render while obsolete setup is pending');
+    await bounded(thirdDevice.queue.onSubmittedWorkDone());
+
+    obsolete.reject(new Error('obsolete host setup failed'));
+    // A task boundary lets a stale, unobserved rejection reach the browser error handler.
+    turn = new MessageChannel();
+    await bounded(new Promise(resolve => {
+      turn.port1.onmessage = resolve;
+      turn.port2.postMessage(null);
+    }));
+    assert(errors.length === 0, 'obsolete setup rejection reports no errors');
+    left.write(' still healthy');
+    right.write(' still healthy');
+    assert(left.surface.render() && right.surface.render(), 'obsolete rejection leaves both panes rendering');
+    await bounded(thirdDevice.queue.onSubmittedWorkDone());
+
+    for (let cycle = 0; cycle < 2; cycle++) {
+      const previous = left.surface.device;
+      dispose(left);
+      dispose(right);
+      assert((await bounded(previous.lost)).reason === 'destroyed', 'disposing both panes releases their device');
+      [left, right] = await Promise.all([open(), open()]);
+      assert(left.surface.device !== previous && left.surface.device === right.surface.device,
+        'recreated panes share a new device');
+      left.write('new left');
+      right.write('new right');
+      assert(left.surface.render() && right.surface.render(), 'recreated panes both render');
+      await bounded(left.surface.device.queue.onSubmittedWorkDone());
+    }
+    const lastDevice = left.surface.device;
+    dispose(left);
+    dispose(right);
+    assert((await bounded(lastDevice.lost)).reason === 'destroyed', 'the final panes release their device');
+    assert(errors.length === 0, 'recovery and repeated recreation report no errors');
+  } finally {
+    closed = true;
+    clearTimeout(timer);
+    obsolete.resolve();
+    turn?.port1.close();
+    turn?.port2.close();
+    globalThis.removeEventListener('unhandledrejection', unhandled);
+    for (const value of live) dispose(value);
+  }
+  return 'passed';
+}
+
 async function measure() {
   const { createWebGpuSurface, createWebGpuTerminal } = await import('/webgpu.js');
   const encoder = new TextEncoder();
@@ -513,6 +686,7 @@ if (process.argv.includes('--firefox')) {
     await firefox.open('/blank.html');
     console.log(`Firefox ${firefox.version} surface`, await firefox.run(checkSurface.toString()));
     console.log('Cell animation', await firefox.run(checkCellAnimations.toString()));
+    console.log('Shared device', await firefox.run(checkPool.toString()));
     console.log('Failures', await firefox.run(checkFailures.toString()));
   } finally { await firefox.close(); server.close(); }
   process.exit();
@@ -529,6 +703,7 @@ try {
   console.log('Surface', await browser.run(checkSurface.toString()));
   assert.deepEqual(browser.errors, []);
   console.log('Cell animation', await browser.run(checkCellAnimations.toString()));
+  console.log('Shared device', await browser.run(checkPool.toString()));
   console.log('Failures', await browser.run(checkFailures.toString()));
   assert.deepEqual(browser.errors, []);
   if (!software) console.log('CPU milliseconds per frame', await browser.run(measure.toString()));
