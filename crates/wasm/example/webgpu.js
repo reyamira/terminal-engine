@@ -186,6 +186,8 @@ class WebGpuSurface {
       pixelRatio: this.#box?.pixelRatio ?? 1 };
   }
 
+  #interruptSetup = null;
+
   #watch() {
     const lease = this.#lease;
     this.#unwatch = lease.subscribe(({ reason, message }) => {
@@ -193,6 +195,8 @@ class WebGpuSurface {
       this.#ready = false;
       try { this.#options.onDeviceLost?.({ reason, message }); }
       catch (error) { this.#report(error); }
+      // The running recovery loop will follow the new generation itself.
+      if (this.#interruptSetup) { this.#interruptSetup(); return; }
       if (!this.#disposed) this.recover().then(() => this.recover()).catch(this.#report);
     });
   }
@@ -239,7 +243,18 @@ class WebGpuSurface {
       this.#views = null;
       // A failed host callback affects only this surface. Retry it on the same
       // healthy device instead of destroying a device used by other surfaces.
-      await this.#options.onDevice?.(this.device);
+      if (this.#options.onDevice) {
+        // Stop waiting for obsolete host work. Promise.race also observes late
+        // rejections without retaining a listener on the shared device.
+        const interrupted = new Promise(resolve => { this.#interruptSetup = resolve; });
+        try {
+          await Promise.race([this.#options.onDevice(this.device), interrupted]);
+        } catch (error) {
+          if (!this.#disposed && !this.#lease.lost) throw error;
+        } finally {
+          this.#interruptSetup = null;
+        }
+      }
       if (this.#disposed) return;
       if (this.#lease.lost) continue;
       this.#ready = true;
@@ -519,6 +534,7 @@ class WebGpuSurface {
     this.#disposed = true;
     this.#ready = false;
     this.#unwatch();
+    this.#interruptSetup?.();
     this.onInvalidate = null;
     this.#canvas.ownerDocument.removeEventListener('visibilitychange', this.#visibilityChanged);
     for (const id of this.#animations.keys()) this.#renderer.removeCells(id);

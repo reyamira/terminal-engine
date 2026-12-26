@@ -524,6 +524,105 @@ async function checkPool() {
   await recovering;
   assert(fresh.surface.render(), 'late setup completion leaves the new generation intact');
   fresh.dispose();
+
+  const live = new Set();
+  const errors = [];
+  const blocked = Promise.withResolvers();
+  const obsolete = Promise.withResolvers();
+  let closed = false;
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('shared recovery did not finish')), 10000);
+  });
+  const bounded = promise => Promise.race([promise, deadline]);
+  const open = options => bounded(pane({ ...options, onError: error => errors.push(error) }).then(value => {
+    if (closed) { value.dispose(); throw new Error('shared recovery already ended'); }
+    live.add(value);
+    return value;
+  }));
+  const readyAfter = (value, device) => bounded(new Promise(resolve => {
+    const check = () => {
+      if (!value.surface.ready || value.surface.device === device) return;
+      value.surface.onInvalidate = null;
+      resolve(value.surface.device);
+    };
+    value.surface.onInvalidate = check;
+    check();
+  }));
+  const dispose = value => { live.delete(value); value.surface.onInvalidate = null; value.dispose(); };
+  const unhandled = event => errors.push(event.reason);
+  globalThis.addEventListener('unhandledrejection', unhandled);
+  let turn;
+  try {
+    let original;
+    let heldDevice;
+    let left = await open({ onDevice(device) {
+      if (!original) { original = device; return; }
+      if (!heldDevice) {
+        heldDevice = device;
+        blocked.resolve(device);
+        return obsolete.promise;
+      }
+    } });
+    let right = await open();
+    assert(right.surface.device === original, 'recovery panes share the original device');
+    const siblingReady = readyAfter(right, original);
+    original.destroy();
+    const heldReplacement = await bounded(blocked.promise);
+    assert(await siblingReady === heldReplacement, 'the sibling joins the held replacement');
+    assert(left.surface.device === heldReplacement && !left.surface.ready, 'one pane waits for host setup');
+    const recoveringHeld = left.surface.recover();
+    const rejoined = Promise.all([readyAfter(left, heldReplacement), readyAfter(right, heldReplacement)]);
+    heldReplacement.destroy();
+    const [thirdDevice, siblingDevice] = await bounded(rejoined);
+    await bounded(recoveringHeld);
+    assert(thirdDevice !== original && thirdDevice !== heldReplacement && siblingDevice === thirdDevice,
+      'both panes rejoin a third device before obsolete setup settles');
+    left.write('held recovered');
+    right.write('peer recovered');
+    assert(left.surface.render() && right.surface.render(), 'both panes render while obsolete setup is pending');
+    await bounded(thirdDevice.queue.onSubmittedWorkDone());
+
+    obsolete.reject(new Error('obsolete host setup failed'));
+    // A task boundary lets a stale, unobserved rejection reach the browser error handler.
+    turn = new MessageChannel();
+    await bounded(new Promise(resolve => {
+      turn.port1.onmessage = resolve;
+      turn.port2.postMessage(null);
+    }));
+    assert(errors.length === 0, 'obsolete setup rejection reports no errors');
+    left.write(' still healthy');
+    right.write(' still healthy');
+    assert(left.surface.render() && right.surface.render(), 'obsolete rejection leaves both panes rendering');
+    await bounded(thirdDevice.queue.onSubmittedWorkDone());
+
+    for (let cycle = 0; cycle < 2; cycle++) {
+      const previous = left.surface.device;
+      dispose(left);
+      dispose(right);
+      assert((await bounded(previous.lost)).reason === 'destroyed', 'disposing both panes releases their device');
+      [left, right] = await Promise.all([open(), open()]);
+      assert(left.surface.device !== previous && left.surface.device === right.surface.device,
+        'recreated panes share a new device');
+      left.write('new left');
+      right.write('new right');
+      assert(left.surface.render() && right.surface.render(), 'recreated panes both render');
+      await bounded(left.surface.device.queue.onSubmittedWorkDone());
+    }
+    const lastDevice = left.surface.device;
+    dispose(left);
+    dispose(right);
+    assert((await bounded(lastDevice.lost)).reason === 'destroyed', 'the final panes release their device');
+    assert(errors.length === 0, 'recovery and repeated recreation report no errors');
+  } finally {
+    closed = true;
+    clearTimeout(timer);
+    obsolete.resolve();
+    turn?.port1.close();
+    turn?.port2.close();
+    globalThis.removeEventListener('unhandledrejection', unhandled);
+    for (const value of live) dispose(value);
+  }
   return 'passed';
 }
 

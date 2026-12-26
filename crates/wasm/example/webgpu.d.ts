@@ -111,7 +111,10 @@ export interface WebGpuSurfaceOptions {
   pool?: WebGpuPool;
   /** Features and limits for a private device. Cannot be combined with `pool`. */
   deviceRequest?: WebGpuDeviceRequest;
-  /** Create host pipelines here. Called at the start and after each recovery. Drawing waits for it. */
+  /**
+   * Create host pipelines at startup and after device loss. Drawing waits for setup.
+   * A new device can arrive before earlier setup finishes. Discard stale results.
+   */
   onDevice?(device: GPUDevice): void | Promise<void>;
   /** Recovery starts by itself after this call. */
   onDeviceLost?(info: { reason: GPUDeviceLostReason; message: string }): void;
