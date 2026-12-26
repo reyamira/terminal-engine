@@ -1,4 +1,5 @@
 name: CI
+run-name: ${{ github.event_name == 'push' && 'Warm CI cache' || github.event.pull_request.title }}
 # A pull request can restore caches from main, but not from other pull requests.
 # So a push to main only fills the cache and runs no tests. Pull requests only read it.
 on:
@@ -15,6 +16,7 @@ concurrency:
 
 jobs:
   ci:
+    name: ${{ github.event_name == 'push' && 'Warm CI cache' || 'ci' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -41,34 +43,65 @@ jobs:
       - id: ghostty
         if: steps.changes.outputs.docs != 'true'
         run: |
+          # Cargo also fingerprints build dependencies and workspace features.
+          cargo_inputs="${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'Cargo.toml', 'crates/**/Cargo.toml') }}"
           crate=crates/native/libghostty-vt-sys
           tree=$(git rev-parse --verify "HEAD:$crate")
           zig=$(sed -nE 's/^pub const ZIG_VERSION: &str = "([0-9]+\.[0-9]+\.[0-9]+)";$/\1/p' "$crate/native/inputs.rs")
           : "${zig:?Missing Zig version in $crate/native/inputs.rs}"
-          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          rust=$(rustc -vV | sha256sum | cut -d' ' -f1)
+          echo "key=ghostty-v1-$RUNNER_OS-$RUNNER_ARCH-$rust-$CARGO_PROFILE_DEV_DEBUG-$zig-$tree-$cargo_inputs" >> "$GITHUB_OUTPUT"
           echo "zig=$zig" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.docs != 'true'
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ steps.ghostty.outputs.zig }}
-          use-cache: false # It would save one more cache in every run. rust-cache keeps the built library.
+          use-cache: false
+      # Check main's native entry first. A native miss needs the Rust dependencies
+      # downloaded even on main, but two hits require no download or compilation.
+      - id: probe
+        if: github.event_name == 'push'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ghostty.outputs.key }}
+          lookup-only: true
+          path: &native-paths |
+            target/debug/.fingerprint/terminal-engine-vt-sys-*
+            target/debug/build/terminal-engine-vt-sys-*/build-script-build
+            target/debug/build/terminal-engine-vt-sys-*/build_script_build-*
+            target/debug/build/terminal-engine-vt-sys-*/invoked.timestamp
+            target/debug/build/terminal-engine-vt-sys-*/output
+            target/debug/build/terminal-engine-vt-sys-*/root-output
+            target/debug/build/terminal-engine-vt-sys-*/stderr
+            target/debug/build/terminal-engine-vt-sys-*/out/ghostty-install
+            target/debug/deps/liblibghostty_vt_sys-*
+            target/debug/deps/libghostty_vt_sys-*.d
       - id: cache
         if: steps.changes.outputs.docs != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # rust-cache includes Rust, OS, architecture and CARGO_* (including the debug profile)
-          # in the restore key. Cargo config, manifests and dependencies refine the exact key.
-          key: ${{ steps.ghostty.outputs.tree }}-zig-${{ steps.ghostty.outputs.zig }}
-          env-vars: CI_TEST_ARGS LIBGHOSTTY_VT_SYS_ GHOSTTY_ TERMINAL_ENGINE_GLIBC TE_NATIVE_CFLAGS TE_PRIVATE_BUILD ZIG
-          cache-workspace-crates: true
-          lookup-only: ${{ github.event_name == 'push' }}
+          # Keep only dependencies here. No native tree or Zig version in this key.
+          key: dependencies-v1
+          env-vars: CI_TEST_ARGS
+          cache-workspace-crates: false
+          lookup-only: ${{ steps.probe.outputs.cache-hit == 'true' }}
           save-if: ${{ github.event_name == 'push' }}
-      # Cargo compares file times, and a checkout makes all files new, so it would build Ghostty again.
-      # Old times are correct here: the key lets only a cache of the same Ghostty crate through.
-      - if: steps.changes.outputs.docs != 'true'
+      - id: native
+        if: steps.changes.outputs.docs != 'true' && (github.event_name == 'pull_request' || (steps.probe.outputs.cache-hit == 'true' && steps.cache.outputs.cache-hit != 'true'))
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ghostty.outputs.key }}
+          path: *native-paths
+      # Only an exact native hit permits backdating the checkout for Cargo.
+      - if: steps.native.outputs.cache-hit == 'true'
         run: find crates/native/libghostty-vt-sys -exec touch -h -d @1 {} +
-      - if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+      - if: github.event_name == 'push' && (steps.cache.outputs.cache-hit != 'true' || steps.probe.outputs.cache-hit != 'true')
         run: cargo test ${{ env.CI_TEST_ARGS }} --no-run
+      - if: github.event_name == 'push' && steps.probe.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ghostty.outputs.key }}
+          path: *native-paths
       - if: github.event_name == 'pull_request' && steps.changes.outputs.docs != 'true'
         run: cargo fmt --all --check
       - if: github.event_name == 'pull_request' && steps.changes.outputs.docs != 'true'
