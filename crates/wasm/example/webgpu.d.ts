@@ -49,6 +49,68 @@ export interface GridGeometry {
   readonly pixelRatio: number;
 }
 
+/** The last complete terminal grid actually submitted to the GPU. Frozen with its geometry. */
+export interface SubmittedFrame {
+  /** Increases for this surface across device recovery. */
+  readonly revision: number;
+  readonly geometry: GridGeometry;
+}
+
+/** A rectangle in application workspace pixels, not canvas backing pixels. */
+export interface WorkspaceRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface Placement {
+  /** Use `submittedFrame.geometry`, not a pending fit. */
+  readonly geometry: GridGeometry;
+  /** The complete displayed canvas content rectangle, before clipping. */
+  readonly rect: WorkspaceRect;
+  /** An optional visible rectangle in the same workspace coordinates. */
+  readonly clip?: WorkspaceRect;
+}
+
+export interface WorkspacePoint {
+  readonly x: number;
+  readonly y: number;
+  readonly visible: boolean;
+}
+
+/** Fractional coordinates relative to the top-left cell origin. */
+export interface GridCell {
+  readonly column: number;
+  readonly row: number;
+}
+
+export type GlyphCoverageFontState = 'pending' | 'settled' | 'failed';
+
+/** Complete submitted glyph alpha before pane occlusion; excludes non-glyph graphics. */
+export interface GlyphCoverageFrame extends SubmittedFrame {
+  /** Relevant font load state, not proof that the fonts contain every character. */
+  readonly fonts: GlyphCoverageFontState;
+}
+
+export interface GlyphCoverageOptions {
+  /** Coalesced microtask notification. Read `lease.current` for the new state. */
+  onChange?(): void;
+}
+
+export interface GlyphCoverageLease {
+  /** Null until a complete mask is submitted, after invalidation, or after disposal. */
+  readonly current: GlyphCoverageFrame | null;
+  /** Release interest. The last lease immediately frees the shared mask. Idempotent. */
+  dispose(): void;
+}
+
+/** Valid only during the synchronous standalone draw that returned it. */
+export interface GlyphCoverageSample extends GlyphCoverageFrame {
+  /** Sample `.r` from this `r8unorm` mask. Do not retain the view. */
+  readonly view: GPUTextureView;
+}
+
 export interface HostScene {
   readonly device: GPUDevice;
   /** Shared by both layers and submitted by the SDK. Do not finish it. */
@@ -58,6 +120,62 @@ export interface HostScene {
   readonly format: typeof PAINT_FORMAT;
   readonly geometry: GridGeometry;
   readonly time: number;
+}
+
+/** Standalone canvas backing dimensions, with the effective device-limited density. */
+export interface WebGpuHostGeometry {
+  readonly width: number;
+  readonly height: number;
+  readonly pixelRatio: number;
+}
+
+export interface WebGpuHostScene {
+  readonly device: GPUDevice;
+  /** Submitted by the SDK after `draw` returns. Do not finish or submit it. */
+  readonly encoder: GPUCommandEncoder;
+  /** Cleared transparent by the SDK. Attach with `loadOp: 'load'`. */
+  readonly view: GPUTextureView;
+  readonly format: typeof PAINT_FORMAT;
+  readonly geometry: WebGpuHostGeometry;
+  /** Seconds, supplied to `render` by the application. */
+  readonly time: number;
+  /** Synchronous draw only. Foreign pools throw; unavailable or stale-generation samples return null. */
+  sample(lease: GlyphCoverageLease): GlyphCoverageSample | null;
+}
+
+export interface WebGpuHostSurfaceOptions {
+  canvas: HTMLCanvasElement;
+  /** Share the pool used by sampled terminal panes. */
+  pool?: WebGpuPool;
+  /** For a private device. Cannot be combined with `pool`. */
+  deviceRequest?: WebGpuDeviceRequest;
+  /** Record synchronously in linear premultiplied color, targeting `scene.format`. */
+  draw(scene: WebGpuHostScene): void;
+  /** Create device resources at startup and after loss. Discard stale asynchronous results. */
+  onDevice?(device: GPUDevice): void | Promise<void>;
+  /** Automatic recovery starts after this callback. */
+  onDeviceLost?(info: { reason: GPUDeviceLostReason; message: string }): void;
+  /** Defaults to `console.error`. A failed recovery can be retried with `recover`. */
+  onError?(error: Error): void;
+}
+
+/** Application-owned graphics without a terminal, fonts, input, or SDK animation loop. */
+export interface WebGpuHostSurface {
+  readonly device: GPUDevice;
+  readonly ready: boolean;
+  suspended: boolean;
+  /** Zero dimensions until the first resize, or while the CSS area is empty. */
+  readonly geometry: WebGpuHostGeometry;
+  /** Application scheduler hook. The SDK does not request animation frames. */
+  onInvalidate: (() => void) | null;
+  /** Required before drawing. CSS pixels; density defaults to display density and clamps to device limits. Invalid values throw RangeError. */
+  resize(cssWidth: number, cssHeight: number, pixelRatio?: number): void;
+  invalidate(): void;
+  /** Draw only after invalidation. Return true after submission; empty, suspended and unready surfaces do not draw. */
+  render(options?: { time?: number }): boolean;
+  recover(): Promise<void>;
+  /** Release this pool lease and canvas resources. Idempotent. */
+  dispose(): void;
 }
 
 export interface CellAnimationOptions {
@@ -147,6 +265,10 @@ export interface WebGpuSurface extends TerminalSurface {
    */
   evict(): boolean;
   readonly geometry: GridGeometry;
+  /** Null before the first complete submission and after eviction, loss, or disposal. Skipped draws retain it. */
+  readonly submittedFrame: SubmittedFrame | null;
+  /** Share a retained glyph-only mask. First interest requests a full repaint without replacing `onInvalidate`. */
+  acquireGlyphCoverage(options?: GlyphCoverageOptions): GlyphCoverageLease;
   readonly nextDeadline: number | null;
   /** Anchor already printed ASCII cells. Animations change only drawn text and foreground color. */
   animateCells(options: CellAnimationOptions): CellAnimation;
@@ -190,3 +312,9 @@ export function loadWebGpu(source?: string | URL | Request | Response | BufferSo
 /** Rejects with `WebGpuUnavailableError` before downloading the module when no GPU is available. */
 export function createWebGpuTerminal(columns: number, rows: number, options?: LiveTerminalOptions): Promise<LiveTerminal>;
 export function createWebGpuSurface(options: WebGpuSurfaceOptions): Promise<WebGpuSurface>;
+export function createWebGpuHostSurface(options: WebGpuHostSurfaceOptions): Promise<WebGpuHostSurface>;
+
+/** Map fractional cell coordinates. Outside grid/clip points have `visible: false`; empty placement returns null. */
+export function cellToWorkspace(placement: Placement, column: number, row: number): WorkspacePoint | null;
+/** Return fractional cell coordinates. Rectangles and grid bounds are half-open; outside points return null. */
+export function workspaceToCell(placement: Placement, x: number, y: number): GridCell | null;

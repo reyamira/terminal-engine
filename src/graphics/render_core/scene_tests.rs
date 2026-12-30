@@ -20,6 +20,7 @@ fn cell_animation_updates_only_changed_rows_and_rejects_partial_frames() -> Resu
         show_cursor: false,
         ..Default::default()
     });
+    scene.track_font_text = true;
     scene.update(Source::Session(&mut session))?;
     let id = scene.cell_regions.add(&mut session, 0, 1, 3, 2)?;
     let first = ["\x1b[38;2;12;34;56m###\x1b[0m", "   "];
@@ -27,6 +28,9 @@ fn cell_animation_updates_only_changed_rows_and_rejects_partial_frames() -> Resu
     scene.update(Source::Session(&mut session))?;
     assert_eq!(scene.dirty, [1, 2]);
     assert_eq!(scene.rows[1].text[0].color, 0x0c2238);
+    // Substitutes replace the static text. Blank cells never ask for a font.
+    assert_eq!(scene.rows[1].font_text.as_deref(), Some("###label"));
+    assert_eq!(scene.rows[2].font_text.as_deref(), Some("state"));
     scene.cell_regions.set_frame(id, &first)?;
     for bad in [
         "ab",

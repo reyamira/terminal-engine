@@ -98,7 +98,7 @@ impl CursorRenderState {
             let text = "\u{f023}";
             options.check_bytes(*budget, size_of::<super::scene::Text>())?;
             *budget += size_of::<super::scene::Text>();
-            row.text.push(super::scene::Text {
+            row.cursor_text = Some(super::scene::Text {
                 buffer: resources.shape(
                     text,
                     &[(0, 0), (text.len(), (width / options.cell_width) as usize)],

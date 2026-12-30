@@ -2,7 +2,7 @@ use super::{Result, invalid};
 use crate::render_core::{RenderOptions, SharedText, TextResources};
 use glyphon::{Cache, TextAtlas};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     rc::{Rc, Weak},
     sync::{Arc, Mutex, OnceLock},
@@ -25,6 +25,7 @@ pub(super) struct Resources {
     pub text_groups: Vec<(RenderOptions, Vec<Arc<Vec<u8>>>, Weak<RefCell<TextGroup>>)>,
     pub rectangles: wgpu::RenderPipeline,
     pub resolve: wgpu::RenderPipeline,
+    pub coverage: OnceCell<super::coverage::CoveragePipelines>,
     pub native_images: super::images::ImageResources,
     pub presentation:
         HashMap<(wgpu::TextureFormat, super::present::PresentationKind), wgpu::RenderPipeline>,
@@ -224,6 +225,7 @@ impl GpuResources {
                 None,
                 false,
             ),
+            coverage: OnceCell::new(),
             native_images: super::images::ImageResources::new(device),
             presentation: HashMap::new(),
             loss: DeviceLossNotifier::default(),

@@ -395,6 +395,104 @@ After repeated GPU crashes, Chrome refuses new devices for a while. In one test,
 A mounted terminal cannot change its surface. To switch to the text surface, dispose the session and mount again.
 `session.dispose()` also disposes the backend, so keep any shell state that you need outside it.
 
+#### Draw a standalone workspace scene
+
+Use `createWebGpuHostSurface` for a canvas without a terminal or fonts.
+Keep a fresh-login scene in the pane's existing `HostScene`.
+Use a standalone surface for a workspace-wide title or returning transition.
+The application owns layout, borders, animation, title art, shaders, input and fallback policy.
+
+```js
+import { createWebGpuHostSurface, WebGpuPool } from '@reyamira/terminal-engine/webgpu';
+
+const pool = new WebGpuPool();
+// Pass this pool to every terminal pane sampled by drawTitle.
+const title = await createWebGpuHostSurface({
+  canvas: workspaceCanvas, pool,
+  onDevice: prepareTitleResources,
+  draw: drawTitle,
+  onError: showGraphicsError,
+});
+title.resize(workspaceWidth, workspaceHeight, devicePixelRatio);
+title.onInvalidate = scheduleWorkspaceDraw;
+// In the application's scheduled frame:
+title.render({ time: performance.now() / 1000 });
+```
+
+Call `resize(cssWidth, cssHeight, pixelRatio?)` before the first draw and after each size or density change.
+`geometry` contains backing-pixel dimensions and the effective density, clamped to device limits.
+Zero-area, suspended and unready surfaces do not draw.
+Call `invalidate()` when scene content changes; the SDK does not start an animation loop.
+`resize` rejects non-finite or negative sizes and non-finite or non-positive density with `RangeError`.
+
+`draw(scene)` must record synchronously with the supplied encoder.
+The SDK clears `scene.view` to transparent before calling it.
+Use `loadOp: 'load'`, target `scene.format` (`PAINT_FORMAT`), and write linear premultiplied color.
+The SDK submits the encoder and resolves the result to the premultiplied canvas.
+Do not finish or submit that encoder yourself.
+Unchanged scenes return `false` from `render()`. A synchronous draw error propagates and leaves the scene ready to retry.
+
+`ready`, `device`, `suspended`, `recover()` and device callbacks follow the terminal surface contract.
+Recreate resources in `onDevice`; discard results from stale asynchronous setup.
+Call `dispose()` when removing the scene. The last terminal or standalone pool lease releases the device.
+
+#### Place submitted cells and sample glyph coverage
+
+`pane.submittedFrame` is a frozen `SubmittedFrame` with `revision` and `geometry`.
+It describes the last complete grid actually submitted, not a pending fit or held synchronized update.
+Revisions increase across recovery. Skipped draws keep the last valid frame.
+Before the first submission, and after eviction, device loss or disposal, the value is `null`.
+
+Build a `Placement` from that geometry and the complete displayed canvas content rectangle.
+Use workspace pixels for `rect` and optional `clip`, including any application scale or translation.
+The SDK does not maintain a layout registry.
+
+```js
+import { cellToWorkspace, workspaceToCell } from '@reyamira/terminal-engine/webgpu';
+
+const frame = pane.submittedFrame;
+if (frame) {
+  const placement = { geometry: frame.geometry, rect: paneContentRect, clip: paneClipRect };
+  const anchor = cellToWorkspace(placement, 3.5, 2);
+  const cell = workspaceToCell(placement, pointerX, pointerY);
+}
+```
+
+Both helpers preserve fractional cell coordinates and scale each axis from backing pixels to `rect`.
+Empty geometry or rectangles return `null`. Grid, rectangle and clip bounds exclude their right and bottom edges.
+Forward mapping returns `visible: false` outside those bounds; inverse mapping returns `null`.
+
+Call `pane.acquireGlyphCoverage({ onChange })` to acquire a `GlyphCoverageLease`.
+The first lease requests a complete repaint and wakes an existing mount without replacing `onInvalidate`.
+No mask work occurs without a lease. Multiple leases share one retained mask.
+The last `dispose()` immediately releases it.
+
+`lease.current` is a frozen `GlyphCoverageFrame`, or `null` when no valid complete mask exists.
+It adds `fonts: 'pending' | 'settled' | 'failed'` to the submitted revision and geometry.
+Font state tracks relevant visible text, not the font's complete character repertoire.
+Fallback replacement stays pending until its pixels are submitted.
+Failed loads notify without new pixels; `retryFonts()` can settle them.
+`onChange` coalesces publications, revisions, invalidations and relevant font changes into microtask notifications.
+Read `lease.current` in the callback. Disposing a lease cancels its queued notification.
+
+During a standalone `draw(scene)`, call `scene.sample(lease)` for a `GlyphCoverageSample` or `null`.
+Use the same pool for that scene and the terminal pane. A foreign pool is rejected.
+Loss, incompatible geometry or configuration, eviction and disposal invalidate coverage.
+Recovery requests a new complete mask.
+Sample `.r` from the `r8unorm` view; do not retain the view beyond the synchronous callback.
+Calling `scene.sample` after the callback returns throws.
+There is no raw texture, atlas access or CPU readback API.
+
+Coverage contains actual glyph alpha before pane occlusion, including color glyphs, wide and combining text, Japanese fallback and procedural grid symbols.
+It excludes backgrounds, cursor, decorations, images, application layers and effects. Blank terminal content is valid.
+Coverage never publishes partial synchronized output.
+Panes have no atomic shared revision. Match each sample's geometry and revision to its own placement.
+To freeze a transition, compose clipped samples into an application-owned GPU texture during one draw.
+Retain that texture until the application finishes the transition; release source leases after submission.
+
+Public types include `WebGpuHostSurface`, `WebGpuHostSurfaceOptions`, `WebGpuHostScene`, `WebGpuHostGeometry`, `SubmittedFrame`, `Placement`, `WorkspaceRect`, `WorkspacePoint` and `GridCell`.
+Coverage types are `GlyphCoverageLease`, `GlyphCoverageOptions`, `GlyphCoverageFrame`, `GlyphCoverageFontState` and `GlyphCoverageSample`.
+
 #### Read packed frames in another renderer
 
 `FrameReader` from `@reyamira/terminal-engine/packed` supplies only the rows that changed after your last successful draw.

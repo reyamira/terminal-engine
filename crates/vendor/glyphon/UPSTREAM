@@ -11,4 +11,6 @@ Local changes:
   Function layout decorations (gfx-rs/wgpu#7696).
 - TextAtlas, TextRenderer and Viewport expose read-only allocation byte counts
   for resource budgeting.
+- TextRenderer::render_coverage draws the alpha of prepared glyphs into an
+  R8Unorm mask. Its pipeline is created on first use.
 - The package supports the repository's WGPU 31 dependency.

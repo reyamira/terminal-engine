@@ -18,6 +18,8 @@ pub struct TextRenderer {
     vertex_buffer_size: u64,
     pipeline: RenderPipeline,
     glyph_vertices: Vec<GlyphToRender>,
+    /// The first instance of the last prepared text area.
+    last_area: usize,
 }
 
 impl TextRenderer {
@@ -43,6 +45,7 @@ impl TextRenderer {
             vertex_buffer_size,
             pipeline,
             glyph_vertices: Vec::new(),
+            last_area: 0,
         }
     }
 
@@ -141,6 +144,7 @@ impl TextRenderer {
         ) -> Option<RasterizedCustomGlyph>,
     ) -> Result<(), PrepareError> {
         self.glyph_vertices.clear();
+        self.last_area = 0;
 
         let state = State { device, queue };
         let mut system = GlyphSystem {
@@ -151,6 +155,7 @@ impl TextRenderer {
         let resolution = viewport.resolution();
 
         for text_area in text_areas {
+            self.last_area = self.glyph_vertices.len();
             let x_min = text_area.bounds.left.max(0);
             let y_min = text_area.bounds.top.max(0);
 
@@ -363,13 +368,53 @@ impl TextRenderer {
             return Ok(());
         }
 
-        pass.set_pipeline(&self.pipeline);
+        self.draw(
+            &self.pipeline,
+            self.glyph_vertices.len(),
+            atlas,
+            viewport,
+            pass,
+        );
+
+        Ok(())
+    }
+
+    /// Draws the alpha of the glyphs provided to `prepare` into a single-sample `R8Unorm`
+    /// attachment without depth. The pass must have the resolution of `viewport`.
+    ///
+    /// `skip_last_area` omits the last prepared text area, for example a cursor glyph.
+    pub fn render_coverage(
+        &self,
+        device: &Device,
+        atlas: &TextAtlas,
+        viewport: &Viewport,
+        pass: &mut RenderPass<'_>,
+        skip_last_area: bool,
+    ) {
+        let instances = if skip_last_area {
+            self.last_area
+        } else {
+            self.glyph_vertices.len()
+        };
+        if instances != 0 {
+            let pipeline = atlas.coverage_pipeline(device);
+            self.draw(pipeline, instances, atlas, viewport, pass);
+        }
+    }
+
+    fn draw(
+        &self,
+        pipeline: &RenderPipeline,
+        instances: usize,
+        atlas: &TextAtlas,
+        viewport: &Viewport,
+        pass: &mut RenderPass<'_>,
+    ) {
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &atlas.bind_group, &[]);
         pass.set_bind_group(1, &viewport.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..4, 0..self.glyph_vertices.len() as u32);
-
-        Ok(())
+        pass.draw(0..4, 0..instances as u32);
     }
 }
 

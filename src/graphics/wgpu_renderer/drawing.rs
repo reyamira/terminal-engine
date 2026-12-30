@@ -5,6 +5,9 @@ use crate::render_core::{Rectangle, TextResources, rgb};
 use crate::{Error, ErrorKind};
 use glyphon::{Resolution, TextArea, TextBounds};
 
+/// Vertices that each rectangle appends.
+pub(super) const RECTANGLE_VERTICES: u32 = 6;
+
 impl GpuRenderer {
     fn clear(&self, encoder: &mut wgpu::CommandEncoder, background: u32) {
         let color = rgb(background);
@@ -43,6 +46,20 @@ impl GpuRenderer {
             })],
             ..Default::default()
         })
+    }
+
+    /// Draw a full-target triangle inside each run of dirty rows. Padding is excluded.
+    pub(super) fn draw_dirty_rows(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let options = &self.scene.options;
+        for rows in self.scene.dirty.chunk_by(|a, b| a + 1 == *b) {
+            pass.set_scissor_rect(
+                options.padding,
+                options.padding + rows[0] as u32 * options.cell_height,
+                self.texture.width() - 2 * options.padding,
+                rows.len() as u32 * options.cell_height,
+            );
+            pass.draw(0..3, 0..1);
+        }
     }
 
     pub(super) fn vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
@@ -158,6 +175,7 @@ impl GpuRenderer {
         if self.clear_target
             || self.effects.active()
             || self.layers.changed()
+            || self.coverage.pending()
             || (!self.scene.dirty.is_empty()
                 && self.scene.options.appearance.background_alpha() != 255)
         {
@@ -175,7 +193,7 @@ impl GpuRenderer {
         let atlas = &mut group.atlas;
         let mut text_resources = self.scene.resources.borrow_mut();
         for &y in &self.scene.dirty {
-            for text in &self.scene.rows[y].text {
+            for text in self.scene.rows[y].texts() {
                 text_resources.prepare_custom(&text.buffer)?;
             }
         }
@@ -199,6 +217,13 @@ impl GpuRenderer {
                     .dirty
                     .iter()
                     .flat_map(|&y| self.scene.rows[y].text.iter())
+                    // Glyph coverage omits this area, so it must stay last.
+                    .chain(
+                        self.scene
+                            .dirty
+                            .iter()
+                            .filter_map(|&y| self.scene.rows[y].cursor_text.as_ref()),
+                    )
                     .map(|text| TextArea {
                         buffer: empty,
                         left: text.x + pad,
@@ -263,8 +288,10 @@ impl GpuRenderer {
             }
         }
         let underline_end = self.vertices.len() as u32;
+        // A thick decoration can reach the next row, whose glyphs must cover it.
         for &y in &self.scene.dirty {
-            for rect in &self.scene.rows[y].decorations {
+            let row = &self.scene.rows[y];
+            for rect in row.glyphs.iter().chain(&row.decorations) {
                 Self::append_rectangle(&mut self.vertices, rect, width, height, pad);
             }
         }
@@ -341,6 +368,7 @@ impl GpuRenderer {
         self.encode_host_layer(encoder, super::layers::HostLayer::Above, full);
         self.resolve_paint(encoder);
         self.encode_effects(encoder)?;
+        self.encode_glyph_coverage(encoder, full, underline_end);
         self.presentation_damage.record(
             width,
             height,

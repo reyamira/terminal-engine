@@ -393,6 +393,10 @@ impl TextAtlas {
             .get_or_create_pipeline(device, self.format, multisample, depth_stencil)
     }
 
+    pub(crate) fn coverage_pipeline(&self, device: &Device) -> &RenderPipeline {
+        self.cache.coverage_pipeline(device)
+    }
+
     fn rebind(&mut self, device: &wgpu::Device) {
         self.bind_group = self.cache.create_atlas_bind_group(
             device,

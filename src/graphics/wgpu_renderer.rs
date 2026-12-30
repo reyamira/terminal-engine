@@ -7,9 +7,12 @@
 mod batch;
 mod budget;
 mod cells;
+mod coverage;
 mod damage;
 mod drawing;
 mod effects;
+#[cfg(any(target_arch = "wasm32", test))]
+mod font_text;
 mod images;
 mod layers;
 mod managed;
@@ -121,6 +124,7 @@ pub struct GpuRenderer {
     images: images::Images,
     effects: effects::EffectsState,
     layers: layers::HostLayers,
+    coverage: coverage::GlyphCoverage,
     pub(crate) scene: Scene,
     viewport: Viewport,
     text_renderer: TextRenderer,
@@ -214,6 +218,7 @@ impl GpuRenderer {
             images,
             effects: Default::default(),
             layers: Default::default(),
+            coverage: Default::default(),
             scene: Scene::new(text, options),
             viewport,
             text_renderer,
@@ -269,6 +274,7 @@ impl GpuRenderer {
         self.scene.invalidate();
         self.previous_output = None;
         self.clear_target = true;
+        self.coverage.invalidate();
     }
 
     /// Earliest host wake-up for a blinking cursor or synchronized output release.

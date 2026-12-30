@@ -50,12 +50,15 @@ impl GpuRenderer {
 
     /// Release renderer-owned frame textures and detach host layers.
     ///
-    /// Submit previous commands first. Clones of renderer-owned targets become
-    /// invalid. On a healthy device, the internal target shrinks to one pixel.
-    /// Do not present until the output revision advances. Reattach external
-    /// targets and host layers if needed. A hold defers reconstruction.
+    /// Submit previous commands first. Clones of renderer-owned targets and of the
+    /// glyph coverage mask become invalid. On a healthy device, the internal target
+    /// shrinks to one pixel. Do not present until the output revision advances.
+    /// Reattach external targets and host layers if needed. A hold defers
+    /// reconstruction.
     pub fn evict_targets(&mut self) -> Result<()> {
         self.resources.ensure_unbatched()?;
+        // Replacing the output detaches the mask, so destroy it first.
+        self.coverage.evict();
         if let Some(previous) = self.previous_output.take()
             && !self.previous_output_external
             && previous != self.texture
@@ -110,6 +113,7 @@ impl GpuRenderer {
         self.presentation_bindings.get_mut().clear();
         self.external_target = external;
         self.clear_target = true;
+        self.coverage.detach();
     }
     pub(super) fn check_dimensions(device: &wgpu::Device, width: u32, height: u32) -> Result<()> {
         let limit = device.limits().max_texture_dimension_2d;

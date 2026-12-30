@@ -171,16 +171,7 @@ impl GpuRenderer {
             return;
         }
         // Unchanged rows already contain both layers; blending again would darken them.
-        let options = &self.scene.options;
-        for rows in self.scene.dirty.chunk_by(|a, b| a + 1 == *b) {
-            pass.set_scissor_rect(
-                options.padding,
-                options.padding + rows[0] as u32 * options.cell_height,
-                self.texture.width() - 2 * options.padding,
-                rows.len() as u32 * options.cell_height,
-            );
-            pass.draw(0..3, 0..1);
-        }
+        self.draw_dirty_rows(&mut pass);
     }
 }
 

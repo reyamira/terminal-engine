@@ -27,9 +27,23 @@ pub(crate) struct Text {
 pub(crate) struct Row {
     pub backgrounds: Vec<Rectangle>,
     pub underlines: Vec<Rectangle>,
+    /// Box, block and other glyphs that the renderer draws as geometry.
+    pub glyphs: Vec<Rectangle>,
     pub decorations: Vec<Rectangle>,
     pub text: Vec<Text>,
     pub cursor: Option<Rectangle>,
+    /// A cursor shape that is a font glyph. It paints over the row's text.
+    pub cursor_text: Option<Text>,
+    /// Text of the drawn font runs without blank cells, while a host needs it.
+    #[cfg(all(feature = "render-gpu", any(target_arch = "wasm32", test)))]
+    pub font_text: Option<String>,
+}
+
+impl Row {
+    /// Every font glyph run, in paint order.
+    pub fn texts(&self) -> impl Iterator<Item = &Text> {
+        self.text.iter().chain(&self.cursor_text)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -66,6 +80,9 @@ pub(crate) struct Scene {
     search: SearchHighlights,
     #[cfg(feature = "render-gpu")]
     pub(crate) cell_regions: super::cell_regions::CellRegions,
+    /// Fill [`Row::font_text`] in every row that an update rebuilds.
+    #[cfg(all(feature = "render-gpu", any(target_arch = "wasm32", test)))]
+    pub(crate) track_font_text: bool,
     pub layers_changed: bool,
     cursor: Option<CursorState>,
     delta: FrameDeltaCursor,
@@ -95,6 +112,8 @@ impl Scene {
             search: Default::default(),
             #[cfg(feature = "render-gpu")]
             cell_regions: Default::default(),
+            #[cfg(all(feature = "render-gpu", any(target_arch = "wasm32", test)))]
+            track_font_text: false,
             layers_changed: false,
             cursor: None,
             delta: FrameDeltaCursor::default(),
@@ -285,9 +304,15 @@ impl Scene {
                 let row = &mut self.rows[y];
                 row.backgrounds.clear();
                 row.underlines.clear();
+                row.glyphs.clear();
                 row.decorations.clear();
                 row.text.clear();
                 row.cursor = None;
+                row.cursor_text = None;
+                #[cfg(all(feature = "render-gpu", any(target_arch = "wasm32", test)))]
+                if self.track_font_text {
+                    row.font_text.get_or_insert_default().clear();
+                }
                 let cells = frame
                     .lines
                     .get(y)
@@ -412,6 +437,12 @@ fn build_row(
                  resources: &mut TextResources| {
         if !run.is_empty() && !run.trim().is_empty() {
             anchors.push((run.len(), end - start));
+            #[cfg(all(feature = "render-gpu", any(target_arch = "wasm32", test)))]
+            if let Some(text) = &mut row.font_text {
+                // Frames store cells that were never written as spaces too.
+                let cells = anchors.windows(2).map(|pair| &run[pair[0].0..pair[1].0]);
+                text.extend(cells.filter(|cell| *cell != " "));
+            }
             row.text.push(Text {
                 buffer: resources.shape(run, anchors, style.0, style.1),
                 x: start as f32 * cw,
@@ -523,7 +554,7 @@ fn build_row(
                             if underline {
                                 &mut row.underlines
                             } else {
-                                &mut row.decorations
+                                &mut row.glyphs
                             },
                             Rectangle {
                                 x: x + dx as f32,

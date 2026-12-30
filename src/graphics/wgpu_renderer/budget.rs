@@ -131,6 +131,7 @@ impl GpuRenderer {
                 bytes
                     .saturating_add(vector_bytes(&row.backgrounds))
                     .saturating_add(vector_bytes(&row.underlines))
+                    .saturating_add(vector_bytes(&row.glyphs))
                     .saturating_add(vector_bytes(&row.decorations))
                     .saturating_add(vector_bytes(&row.text))
             },
@@ -178,7 +179,8 @@ impl GpuRenderer {
         usage.texture_bytes = usage
             .texture_bytes
             .saturating_add(images.texture_bytes)
-            .saturating_add(effects.texture_bytes);
+            .saturating_add(effects.texture_bytes)
+            .saturating_add(self.coverage.texture_bytes());
         usage.buffer_bytes = usage
             .buffer_bytes
             .saturating_add(images.buffer_bytes)
