@@ -325,7 +325,7 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
         }
         rectangles(pixmap, &row.underlines, options.padding);
         let data = pixmap.data_mut();
-        for text in &row.text {
+        for text in row.texts() {
             let foreground_luminance = crate::render_core::appearance::luminance(text.color)
                 * f32::from(text.opacity)
                 / 255.0;
@@ -396,6 +396,7 @@ fn rasterize(scene: &Scene, pixmap: &mut Pixmap, repaint: bool) {
                 );
             }
         }
+        rectangles(pixmap, &row.glyphs, options.padding);
         rectangles(pixmap, &row.decorations, options.padding);
         if let Some(over) = &scene.layers.over {
             for y in top..bottom {

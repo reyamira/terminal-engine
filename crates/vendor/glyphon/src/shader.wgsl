@@ -115,24 +115,33 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
     return VertexOutput(position, vertex_color, vec2<f32>(uv) / vec2<f32>(dim), content_type, in_vert.background_luminance);
 }
 
-@fragment
-fn fs_main(in_frag: VertexOutput) -> @location(0) vec4<f32> {
-    switch in_frag.content_type {
+// Take fields, not VertexOutput, for the same reason.
+fn glyph_color(color: vec4<f32>, uv: vec2<f32>, content_type: u32, background: f32) -> vec4<f32> {
+    switch content_type {
         case 0u: {
-            return textureSampleLevel(color_atlas_texture, atlas_sampler, in_frag.uv, 0.0);
+            return textureSampleLevel(color_atlas_texture, atlas_sampler, uv, 0.0);
         }
         case 1u: {
-            var coverage = textureSampleLevel(mask_atlas_texture, atlas_sampler, in_frag.uv, 0.0).x;
-            let foreground = dot(in_frag.color.rgb * in_frag.color.a, vec3<f32>(0.2126, 0.7152, 0.0722));
-            let background = in_frag.background_luminance;
+            var coverage = textureSampleLevel(mask_atlas_texture, atlas_sampler, uv, 0.0).x;
+            let foreground = dot(color.rgb * color.a, vec3<f32>(0.2126, 0.7152, 0.0722));
             if background >= 0.0 && abs(foreground - background) > 0.001 {
                 let blended = srgb_to_linear(linear_to_srgb(foreground) * coverage + linear_to_srgb(background) * (1.0 - coverage));
                 coverage = clamp((blended - background) / (foreground - background), 0.0, 1.0);
             }
-            return vec4<f32>(in_frag.color.rgb, in_frag.color.a * coverage);
+            return vec4<f32>(color.rgb, color.a * coverage);
         }
         default: {
             return vec4<f32>(0.0);
         }
     }
+}
+
+@fragment
+fn fs_main(in_frag: VertexOutput) -> @location(0) vec4<f32> {
+    return glyph_color(in_frag.color, in_frag.uv, in_frag.content_type, in_frag.background_luminance);
+}
+
+@fragment
+fn fs_coverage(in_frag: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(glyph_color(in_frag.color, in_frag.uv, in_frag.content_type, in_frag.background_luminance).a);
 }

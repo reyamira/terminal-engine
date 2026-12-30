@@ -87,6 +87,7 @@ impl GpuRenderer {
     pub(super) fn take_scene_from(&mut self, previous: &mut Self) {
         std::mem::swap(&mut self.scene, &mut previous.scene);
         self.scene.resources = self.text_group.borrow().text.clone();
+        self.coverage.set_enabled(previous.coverage.enabled());
         self.invalidate();
     }
 }

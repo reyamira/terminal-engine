@@ -1,119 +1,21 @@
-import { CELL_WORDS, FrameReader } from './packed.js';
+import { Coverage } from './coverage.js';
 import { FontLoadError, FontSet, JAPANESE_RANGES } from './fonts.js';
+import { DeviceLifecycle, PAINT_FORMAT, acquirePool, deviceError, loadWebGpu, poolFor } from './gpu-device.js';
 
-export { FontLoadError, JAPANESE_RANGES };
-/** Host pipelines that draw into a layer must target this format. */
-export const PAINT_FORMAT = 'rgba8unorm-srgb';
+export { FontLoadError, JAPANESE_RANGES, PAINT_FORMAT, loadWebGpu };
+export { WebGpuPool, WebGpuUnavailableError } from './gpu-device.js';
+export { createHostSurface as createWebGpuHostSurface } from './host-surface.js';
+export { cellToWorkspace, workspaceToCell } from './placement.js';
+
 const MAX_COLUMNS = 512;
 const MAX_ROWS = 256;
 const MAX_CELL = 256;
 const DEFAULT_THEME = { selectionBackground: 0x364f73, selectionForeground: null, backgroundOpacity: 1 };
 
-/** `code` is `unsupported` (no API or insecure page), `no-adapter` or `no-device`. */
-export class WebGpuUnavailableError extends Error {
-  constructor(code, message, options) {
-    super(message, options);
-    this.name = 'WebGpuUnavailableError';
-    this.code = code;
-  }
-}
-
-let engine;
-/**
- * Load the WebGPU module. Rejects with `WebGpuUnavailableError` before downloading
- * it when the browser has no usable adapter. `source` overrides the WASM location.
- */
-export async function loadWebGpu(source) {
-  if (!globalThis.navigator?.gpu) throw new WebGpuUnavailableError('unsupported', 'This browser or page does not provide WebGPU');
-  if (!await navigator.gpu.requestAdapter()) throw new WebGpuUnavailableError('no-adapter', 'No compatible GPU is available');
-  // Concurrent callers share one instance and its memory. A failed load can be retried.
-  engine ??= import('./pkg-webgpu/terminal_engine_webgpu.js').then(async module => {
-    await module.default(source === undefined ? undefined : { module_or_path: source });
-    return module;
-  }).catch(error => { engine = undefined; throw error; });
-  return engine;
-}
-
 /** Create a terminal that a WebGPU surface can draw. It has the `LiveTerminal` interface. */
 export async function createWebGpuTerminal(columns, rows, options = {}) {
   const { LiveTerminal } = await loadWebGpu();
   return LiveTerminal.withOptions(columns, rows, options);
-}
-
-const pools = new WeakMap();
-
-/**
- * Share a device and native GPU/font caches between surfaces. The last surface
- * releases the device. The pool can create another device when used again.
- */
-export class WebGpuPool {
-  constructor(deviceRequest) {
-    pools.set(this, { deviceRequest, current: null });
-  }
-}
-
-function releaseGeneration(state, generation) {
-  if (--generation.users) return;
-  if (state.current === generation) state.current = null;
-  generation.listeners.clear();
-  destroyGeneration(generation);
-}
-
-function destroyGeneration(generation) {
-  generation.resources?.free();
-  generation.resources = null;
-  generation.device?.destroy();
-  generation.device = null;
-}
-
-async function acquirePool(pool) {
-  const state = pools.get(pool);
-  for (;;) {
-    let generation = state.current;
-    if (!generation) {
-      generation = { users: 0, resources: null, device: null, lost: null, listeners: new Set() };
-      state.current = generation;
-      // The caller has loaded the module. Each generation has one resource request.
-      generation.pending = engine.then(module => module.WebGpuResources.create(state.deviceRequest)).then(resources => {
-        generation.resources = resources;
-        generation.device = resources.device;
-        if (!generation.users) { destroyGeneration(generation); return; }
-        // This promise retains only the generation, not any disposed surface.
-        generation.device.lost.then(info => {
-          generation.lost = info;
-          if (state.current === generation) state.current = null;
-          for (const listener of generation.listeners) {
-            try { listener(info); } catch (error) { console.error(error); }
-          }
-          generation.listeners.clear();
-        });
-      }).catch(error => {
-        if (state.current === generation) state.current = null;
-        throw deviceError(error);
-      });
-    }
-    generation.users++;
-    try { await generation.pending; }
-    catch (error) { releaseGeneration(state, generation); throw error; }
-    if (generation.lost) { releaseGeneration(state, generation); continue; }
-    let released = false;
-    return {
-      get resources() { return generation.resources; },
-      get lost() { return generation.lost; },
-      subscribe(listener) {
-        generation.listeners.add(listener);
-        if (generation.lost) queueMicrotask(() => {
-          if (generation.listeners.has(listener)) listener(generation.lost);
-        });
-        return () => generation.listeners.delete(listener);
-      },
-      release() {
-        if (released) return;
-        released = true;
-        releaseGeneration(state, generation);
-      },
-    };
-  }
 }
 
 class WebGpuSurface {
@@ -133,13 +35,14 @@ class WebGpuSurface {
   #views = null;
   #hosted;
   #graphicsChanged = true;
-  #reader;
-  #ready = false;
   #disposed = false;
-  #recovery = null;
   #pool;
-  #lease;
-  #unwatch;
+  #lifecycle;
+  #submittedFrame = null;
+  /** Counts complete frames. Recovery does not restart it. */
+  #submissions = 0;
+  /** Exists only while a lease needs glyph coverage. */
+  #coverage = null;
   #suspended = false;
   /** GPU targets were discarded and no complete frame has replaced them yet. */
   #evicted = false;
@@ -159,26 +62,30 @@ class WebGpuSurface {
     this.#options = options;
     this.#canvas = options.canvas;
     this.#terminal = options.terminal;
-    this.#reader = new FrameReader(options.terminal);
     this.#font = { size: 16, ligatures: false, ...options.font };
     this.#theme = { ...DEFAULT_THEME, ...options.theme };
     this.#hosted = Boolean(options.below || options.above);
     this.#pool = pool;
-    this.#lease = lease;
-    this.#watch();
+    this.#lifecycle = new DeviceLifecycle(options, pool, lease, {
+      lost: () => this.#withdrawFrame(),
+      rebind: next => {
+        this.#views = null;
+        return this.#renderer.recover(next.resources);
+      },
+      restored: () => this.invalidate(),
+    });
   }
 
   /** The GPUDevice that the engine created. Recovery replaces it. */
   get device() { return this.#renderer.device; }
   /** False between device loss and recovery. Rendering is then a no-op. */
-  get ready() { return this.#ready; }
+  get ready() { return !this.#disposed && this.#lifecycle.ready; }
   /** Suspend drawing and animation deadlines without changing terminal state. */
   get suspended() { return this.#suspended; }
   set suspended(value) {
     value = Boolean(value);
     if (this.#disposed || value === this.#suspended) return;
     this.#suspended = value;
-    this.#reader.invalidate();
     this.invalidate();
   }
 
@@ -192,6 +99,7 @@ class WebGpuSurface {
     // allocated targets without completing a frame.
     this.#renderer.evict();
     this.#canvas.getContext('webgpu').unconfigure();
+    this.#withdrawFrame();
     this.#views = null;
     this.#evictions++;
     const changed = !this.#evicted;
@@ -209,28 +117,37 @@ class WebGpuSurface {
       pixelRatio: this.#box?.pixelRatio ?? 1 };
   }
 
-  #interruptSetup = null;
+  /**
+   * The last complete terminal frame on the canvas, or null when it shows none.
+   * `geometry` above can already describe a later fit.
+   */
+  get submittedFrame() { return this.#submittedFrame; }
 
-  #watch() {
-    const lease = this.#lease;
-    this.#unwatch = lease.subscribe(({ reason, message }) => {
-      if (this.#disposed || lease !== this.#lease) return;
-      this.#ready = false;
-      try { this.#options.onDeviceLost?.({ reason, message }); }
-      catch (error) { this.#report(error); }
-      // The running recovery loop will follow the new generation itself.
-      if (this.#interruptSetup) { this.#interruptSetup(); return; }
-      if (!this.#disposed) this.recover().then(() => this.recover()).catch(this.#report);
-    });
+  /** The canvas no longer shows the submitted frame. */
+  #withdrawFrame() {
+    this.#submittedFrame = null;
+    this.#coverage?.invalidate();
   }
 
-  #report = error => {
-    if (this.#disposed) return;
-    try {
-      if (this.#options.onError) this.#options.onError(error);
-      else console.error(error);
-    } catch (callbackError) { console.error(callbackError); }
-  };
+  /**
+   * Retain a mask of the submitted glyphs for standalone host graphics. Leases
+   * share it, and the last one to be disposed releases it.
+   */
+  acquireGlyphCoverage({ onChange } = {}) {
+    if (this.#disposed) throw new Error('The surface is disposed');
+    if (onChange !== undefined && typeof onChange !== 'function') throw new TypeError('onChange must be a function');
+    this.#coverage ??= new Coverage({
+      pool: this.#pool,
+      renderer: this.#renderer,
+      wake: () => this.onInvalidate?.(),
+      report: this.#lifecycle.report,
+      empty: () => { this.#coverage = null; },
+      request: (fonts, dependencies) => {
+        if (fonts === this.#fonts) fonts.requestDependencies(dependencies, ...this.#fontCallbacks(fonts));
+      },
+    });
+    return this.#coverage.acquire({ onChange });
+  }
 
   #visibilityChanged = () => {
     if (!this.#canvas.ownerDocument.hidden) this.onInvalidate?.();
@@ -240,51 +157,7 @@ class WebGpuSurface {
    * Replace a lost device. This runs by itself after a loss. Call it again to retry
    * after `onError`, for example when the GPU becomes available later.
    */
-  recover() {
-    if (this.#disposed || this.#ready) return Promise.resolve();
-    this.#recovery ??= Promise.resolve().then(() => this.#replaceDevice()).finally(() => {
-      this.#recovery = null;
-    });
-    return this.#recovery;
-  }
-
-  async #replaceDevice() {
-    if (this.#disposed) return;
-    for (;;) {
-      if (this.#lease.lost) {
-        const next = await acquirePool(this.#pool);
-        if (this.#disposed) { next.release(); return; }
-        try { await this.#renderer.recover(next.resources); }
-        catch (error) { next.release(); throw deviceError(error); }
-        if (this.#disposed) { next.release(); return; }
-        this.#unwatch();
-        this.#lease.release();
-        this.#lease = next;
-        this.#watch();
-        if (next.lost) continue;
-      }
-      this.#views = null;
-      // A failed host callback affects only this surface. Retry it on the same
-      // healthy device instead of destroying a device used by other surfaces.
-      if (this.#options.onDevice) {
-        // Stop waiting for obsolete host work. Promise.race also observes late
-        // rejections without retaining a listener on the shared device.
-        const interrupted = new Promise(resolve => { this.#interruptSetup = resolve; });
-        try {
-          await Promise.race([this.#options.onDevice(this.device), interrupted]);
-        } catch (error) {
-          if (!this.#disposed && !this.#lease.lost) throw error;
-        } finally {
-          this.#interruptSetup = null;
-        }
-      }
-      if (this.#disposed) return;
-      if (this.#lease.lost) continue;
-      this.#ready = true;
-      this.invalidate();
-      return;
-    }
-  }
+  recover() { return this.#lifecycle.recover(); }
 
   #configure() {
     const { pixelRatio } = this.#box;
@@ -292,6 +165,8 @@ class WebGpuSurface {
     this.#padding = Math.round((this.#options.padding ?? 0) * pixelRatio);
     this.#cell = [...this.#renderer.configure(this.#fonts.primary, this.#font.size * pixelRatio, this.#font.lineHeight,
       this.#padding, this.#font.ligatures, selectionBackground, selectionForeground ?? undefined, backgroundOpacity)];
+    // The canvas keeps its frame, but the next mask will not match the old one.
+    this.#coverage?.invalidate();
   }
 
   /**
@@ -325,20 +200,22 @@ class WebGpuSurface {
   /** Replace the font files. Resolves to the grid that now fits, or null when a later call won. */
   async setFonts(fonts) {
     const next = this.#fontRequest = new FontSet(fonts, this.#checkFont);
-    await next.loadRequired(this.#report);
+    await next.loadRequired(error => { if (this.#fontRequest === next) this.#lifecycle.report(error); });
     if (this.#disposed || this.#fontRequest !== next) return null;
-    this.#renderer.setFonts(next.files);
-    this.#fonts = next;
-    this.#reader.invalidate();
+    this.#coverage?.invalidate();
+    this.#installFonts(next);
     return this.setFont({});
   }
 
   /** Try fonts that failed again, for example after the network returns. */
   retryFonts() {
-    this.#fonts.retry();
-    this.#reader.invalidate();
+    const fonts = this.#fonts;
+    fonts.retry();
     // Fonts without ranges load now. Others load if their characters are visible.
-    this.#loadFonts([]);
+    fonts.requestUnranged(...this.#fontCallbacks(fonts));
+    if (this.#coverage) this.#coverage.fontsChanged(fonts);
+    // An idle terminal must draw its text again to find the visible characters.
+    else if (!this.#disposed && fonts.deferred) this.#renderer.requestFontRefresh();
     this.onInvalidate?.();
   }
 
@@ -367,7 +244,7 @@ class WebGpuSurface {
         await new Promise(resolve => setTimeout(resolve));
         // Recovery can also have finished by now, so compare devices, not only state.
         if (this.#disposed) return false;
-        if (!this.#lease.lost && device === this.device) throw error;
+        if (!this.#lifecycle.lost && device === this.device) throw error;
         await this.recover();
         if (request !== this.#effectRequest || this.#disposed) return false;
       }
@@ -443,7 +320,7 @@ class WebGpuSurface {
         animation.nextFrame = now + animation.intervalMs;
         const frame = animation.frame;
         const lines = frame(now - animation.started);
-        if (this.#disposed || !this.#ready || this.#suspended) return;
+        if (!this.ready || this.#suspended) return;
         if (!this.#animations.has(id)) continue;
         if (!Array.isArray(lines) || lines.length !== animation.rows) {
           throw new TypeError(`frame must return an array of exactly ${animation.rows} strings`);
@@ -457,8 +334,8 @@ class WebGpuSurface {
         this.#renderer.setCellFrame(id, lines);
       } catch (error) {
         this.#removeAnimation(id, false);
-        this.#report(error);
-        if (this.#disposed || !this.#ready || this.#suspended) return;
+        this.#lifecycle.report(error);
+        if (!this.ready || this.#suspended) return;
       }
     }
   }
@@ -484,7 +361,7 @@ class WebGpuSurface {
 
   /** Milliseconds until a cursor blink or visible cell animation, or null. */
   get nextDeadline() {
-    if (this.#disposed || !this.#ready || this.#suspended) return null;
+    if (!this.ready || this.#suspended) return null;
     let deadline = this.#renderer.nextDeadline() ?? null;
     // Overdue animations cannot run before the held frame is complete.
     if (this.#held || !this.#animations.size || this.#canvas.ownerDocument.hidden) return deadline;
@@ -499,24 +376,39 @@ class WebGpuSurface {
 
   /** Draw if anything changed. `time` is seconds on the application's clock. */
   render({ time = performance.now() / 1000 } = {}) {
-    if (!this.#ready || this.#disposed || this.#suspended || !this.#box) return false;
+    if (!this.ready || this.#suspended || !this.#box) return false;
     if (this.#outputHeld()) return false;
     const evictions = this.#evictions;
     this.#animateCells();
-    if (this.#interrupted(evictions)) return false;
-    if (this.#fonts.deferred) this.#requestFonts();
     if (this.#interrupted(evictions)) return false;
     this.#grid = { columns: this.#terminal.columns, rows: this.#terminal.rows };
     if (this.#hosted) this.#drawGraphics(time, evictions);
     // A host callback can also start synchronized output.
     if (this.#interrupted(evictions) || this.#outputHeld()) return false;
-    const drawn = this.#renderer.render(this.#terminal, time);
-    if (drawn) {
-      this.#evicted = false;
-      const { width, height, pixelRatio } = this.geometry;
-      Object.assign(this.#canvas.style, { width: `${width / pixelRatio}px`, height: `${height / pixelRatio}px` });
-    }
-    return drawn;
+    // Record drawn text only while a font could still depend on it. Coverage also
+    // reports loading and failed fonts. Host callbacks can change leases.
+    const trackFonts = this.#coverage ? this.#fonts.hasMissingFonts : this.#fonts.deferred;
+    let drawn = false;
+    try { drawn = this.#renderer.render(this.#terminal, time, trackFonts); }
+    finally { if (!drawn) this.#checkCanvas(); }
+    if (!drawn) return false;
+    this.#evicted = false;
+    const { geometry } = this;
+    const { width, height, pixelRatio } = geometry;
+    Object.assign(this.#canvas.style, { width: `${width / pixelRatio}px`, height: `${height / pixelRatio}px` });
+    // Synchronized output can present a placeholder, which is not a terminal frame.
+    if (this.#renderer.submittedGrid()) {
+      this.#submittedFrame = Object.freeze({ revision: ++this.#submissions, geometry: Object.freeze(geometry) });
+      if (this.#coverage) this.#coverage.submitted(this.#submittedFrame, this.#fonts, trackFonts);
+      else if (trackFonts) this.#fonts.requestRendered(this.#renderer.renderedText(false), ...this.#fontCallbacks(this.#fonts));
+    } else this.#withdrawFrame();
+    return true;
+  }
+
+  /** A draw that fails after it resized the canvas has also cleared it. */
+  #checkCanvas() {
+    const geometry = this.#submittedFrame?.geometry;
+    if (geometry && (geometry.width !== this.#canvas.width || geometry.height !== this.#canvas.height)) this.#withdrawFrame();
   }
 
   /** An evicted canvas has no earlier frame to show, so it must not start with a partial one. */
@@ -527,26 +419,29 @@ class WebGpuSurface {
 
   /** Host callbacks can suspend, evict or dispose the surface that is drawing. */
   #interrupted(evictions) {
-    return this.#disposed || !this.#ready || this.#suspended || evictions !== this.#evictions;
+    return !this.ready || this.#suspended || evictions !== this.#evictions;
   }
 
-  #requestFonts() {
-    this.#reader.read(({ cells, clusters }) => {
-      const seen = new Set();
-      for (let at = 0; at < cells.length; at += CELL_WORDS) if (cells[at] > 0x24f && cells[at] < 0x80000000) seen.add(cells[at]);
-      for (let at = 0; at < clusters.length; at += clusters[at] + 1) {
-        for (let index = 1; index <= clusters[at]; index++) seen.add(clusters[at + index]);
-      }
-      if (seen.size) this.#loadFonts([...seen]);
-    });
-  }
-
-  #loadFonts(codePoints) {
-    this.#fonts.request(codePoints, () => {
-      if (this.#disposed) return;
-      this.#renderer.setFonts(this.#fonts.files);
+  /** What to do after one font of `fonts` loads or fails. A set that `setFonts` replaced does nothing. */
+  #fontCallbacks(fonts) {
+    const current = () => !this.#disposed && fonts === this.#fonts;
+    return [() => {
+      if (!current()) return;
+      this.#installFonts(fonts);
       this.onInvalidate?.();
-    }, this.#report);
+    }, error => {
+      if (!current()) return;
+      // An `onError` handler can read the failed state and call `retryFonts`.
+      this.#coverage?.fontsChanged(fonts);
+      this.#lifecycle.report(error);
+    }];
+  }
+
+  #installFonts(fonts) {
+    this.#renderer.setFonts(fonts.files);
+    fonts.markInstalled();
+    this.#fonts = fonts;
+    this.#coverage?.fontsChanged(fonts);
   }
 
   #drawGraphics(time, evictions) {
@@ -576,24 +471,18 @@ class WebGpuSurface {
   dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.#ready = false;
-    this.#unwatch();
-    this.#interruptSetup?.();
     this.onInvalidate = null;
+    this.#submittedFrame = null;
     this.#canvas.ownerDocument.removeEventListener('visibilitychange', this.#visibilityChanged);
     for (const id of this.#animations.keys()) this.#renderer.removeCells(id);
     this.#animations.clear();
+    this.#coverage?.dispose();
+    this.#coverage = null;
     // Rust owns any in-flight rebind. A host's onDevice may never settle.
     this.#renderer.free();
-    this.#lease.release();
+    this.#lifecycle.dispose();
     this.#views = null;
   }
-}
-
-/** Bad fonts and unknown names are caller errors, not missing hardware. */
-function deviceError(error) {
-  if (!error?.message?.startsWith('GPU unavailable: ')) return error;
-  return new WebGpuUnavailableError('no-device', 'The GPU did not provide the requested device', { cause: error });
 }
 
 /**
@@ -601,11 +490,7 @@ function deviceError(error) {
  * graphics and effects. The engine creates the GPUDevice; `onDevice` shares it.
  */
 export async function createWebGpuSurface(options) {
-  if (options.pool !== undefined && options.deviceRequest !== undefined) {
-    throw new TypeError('Set deviceRequest on the pool, not on a pooled surface');
-  }
-  const pool = options.pool === undefined ? new WebGpuPool(options.deviceRequest) : options.pool;
-  if (!pools.has(pool)) throw new TypeError('pool must be a WebGpuPool');
+  const pool = poolFor(options);
   const module = await loadWebGpu();
   if (!(options.terminal instanceof module.LiveTerminal)) {
     throw new TypeError('Create the terminal with createWebGpuTerminal, so that it shares the renderer\'s memory');
@@ -617,6 +502,7 @@ export async function createWebGpuSurface(options) {
   let surface;
   try {
     renderer = lease.resources.createRenderer(options.canvas, fonts.files);
+    fonts.markInstalled();
     surface = new WebGpuSurface(renderer, fonts, module.checkFont, options, pool, lease);
   } catch (error) {
     renderer?.free();

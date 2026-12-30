@@ -1,9 +1,11 @@
-// Run after build.sh: node crates/wasm/checks/webgpu.mjs [--software | --firefox]
+// Run after build.sh: node crates/wasm/checks/webgpu.mjs [--software | --firefox] [--contract]
 // Needs font files from subset-fonts.py in example/fonts: latin.ttf, latin-bold.ttf and japanese.otf.
 // Needs Chrome or Chromium (CHROMIUM=/path). Uses the real GPU, or SwiftShader with --software.
 // BROWSER_EVIDENCE_DIR retains screenshots.
 import assert from 'node:assert/strict';
 import { launch, launchFirefox, origin, requested, server } from './page.mjs';
+import { checkCoverageContract } from './webgpu-coverage-contract.mjs';
+import { checkHostContract } from './webgpu-host-contract.mjs';
 import { checkSurfaceMemory } from './webgpu-surface-memory.mjs';
 
 // Runs in the page against the public modules.
@@ -713,22 +715,44 @@ async function checkMountedHiddenResize() {
   await new Promise(requestAnimationFrame);
 }
 
+async function checkContract(browser) {
+  await browser.open('/blank.html');
+  const start = requested.length;
+  console.log('Standalone WebGPU', await browser.run(checkHostContract.toString()));
+  assert(!requested.slice(start).some(path => path.startsWith('/fonts/')), 'standalone hosts never request terminal fonts');
+  console.log('Glyph coverage', await browser.run(checkCoverageContract.toString(), Boolean(browser.screenshot && process.env.BROWSER_EVIDENCE_DIR)));
+  await browser.screenshot?.('glyph-coverage');
+  assert.deepEqual(browser.errors ?? [], []);
+}
+
 const software = process.argv.includes('--software');
+const contractOnly = process.argv.includes('--contract');
 if (process.argv.includes('--firefox')) {
   const firefox = await launchFirefox();
   try {
-    await firefox.open('/blank.html');
-    console.log(`Firefox ${firefox.version} surface`, await firefox.run(checkSurface.toString()));
-    console.log('Cell animation', await firefox.run(checkCellAnimations.toString()));
-    console.log('Surface memory', await firefox.run(checkSurfaceMemory.toString()));
-    console.log('Shared device', await firefox.run(checkPool.toString()));
-    console.log('Failures', await firefox.run(checkFailures.toString()));
+    if (contractOnly) await checkContract(firefox);
+    else {
+      await firefox.open('/blank.html');
+      console.log(`Firefox ${firefox.version} surface`, await firefox.run(checkSurface.toString()));
+      console.log('Cell animation', await firefox.run(checkCellAnimations.toString()));
+      console.log('Surface memory', await firefox.run(checkSurfaceMemory.toString()));
+      console.log('Shared device', await firefox.run(checkPool.toString()));
+      console.log('Failures', await firefox.run(checkFailures.toString()));
+    }
   } finally { await firefox.close(); server.close(); }
   process.exit();
 }
 const flags = software ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist',
   '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--use-angle=swiftshader']
   : ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan'];
+if (contractOnly) {
+  let chrome;
+  try {
+    chrome = await launch(flags);
+    await checkContract(chrome);
+  } finally { await chrome?.close(); server.close(); }
+  process.exit();
+}
 let browser;
 try {
   browser = await launch(flags);
@@ -742,6 +766,7 @@ try {
   console.log('Shared device', await browser.run(checkPool.toString()));
   console.log('Failures', await browser.run(checkFailures.toString()));
   assert.deepEqual(browser.errors, []);
+  await checkContract(browser);
   if (!software) console.log('CPU milliseconds per frame', await browser.run(measure.toString()));
 
   const { settle, text, type, key, command, mouse, place } = await checkDemo(browser);

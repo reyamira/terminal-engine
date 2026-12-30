@@ -12,3 +12,7 @@ struct VertexOutput {
 @fragment fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return input.color;
 }
+
+@fragment fn fs_coverage(input: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(input.color.a);
+}

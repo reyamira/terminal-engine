@@ -23,11 +23,30 @@ async function read(source) {
   return bytes;
 }
 
+function includesCode(ranges, code) {
+  for (const [first, last] of ranges) {
+    if (code >= first && code <= last) return true;
+  }
+  return false;
+}
+
+/** Read each rendered row without copying its code points. */
+export function visitRenderedRows(text, visit) {
+  for (let start = 0; start < text.length;) {
+    const row = text[start++];
+    const count = text[start++];
+    const end = start + count;
+    if (visit(row, start, end) === false) return;
+    start = end;
+  }
+}
+
 /** Loads required fonts first, and each optional font when its characters appear. */
 export class FontSet {
   #entries;
   #check;
-  #loading = new Set();
+  #revision = 0;
+  #installedRevision = 0;
 
   /** `check` throws for bytes that the renderer cannot use. */
   constructor(fonts, check) {
@@ -36,47 +55,123 @@ export class FontSet {
     this.#entries = fonts.map(font => {
       const plain = typeof font === 'string' || typeof font === 'function' || font instanceof URL || font instanceof ArrayBuffer || ArrayBuffer.isView(font);
       const { source, ranges } = plain ? { source: font } : font;
-      return { source, ranges, bytes: null, failed: false };
+      return { source, ranges, bytes: null, failed: false, loading: false, revision: 0 };
     });
     if (this.#entries[0].ranges) throw new TypeError('The first font must not have ranges, because it sets the cell size');
   }
 
-  async #load(entry) {
+  async #read(entry) {
     try {
       const bytes = await read(entry.source);
       this.#check(bytes);
-      entry.bytes = bytes;
+      return bytes;
     } catch (error) {
-      entry.failed = true;
       throw new FontLoadError(entry.source, error);
     }
+  }
+
+  #loaded(entry, bytes) {
+    entry.bytes = bytes;
+    entry.revision = ++this.#revision;
   }
 
   /** Only the first font is essential. Text stays readable without the others. */
   async loadRequired(failed) {
     await Promise.all(this.#entries.map(async (entry, index) => {
       if (entry.ranges) return;
-      try { await this.#load(entry); }
-      catch (error) { if (index === 0) throw error; failed(error); }
+      try { this.#loaded(entry, await this.#read(entry)); }
+      catch (error) {
+        entry.failed = true;
+        if (index === 0) throw error;
+        failed(error);
+      }
     }));
   }
 
   get primary() { return this.#entries[0].bytes; }
   get files() { return this.#entries.flatMap(entry => entry.bytes ?? []); }
-  /** True while an optional font could still be needed. */
-  get deferred() { return this.#entries.some(entry => !entry.bytes && !entry.failed && !this.#loading.has(entry)); }
+  /** True while a ranged font can still be requested. */
+  get deferred() {
+    for (const entry of this.#entries) {
+      if (entry.ranges?.length && this.#requestable(entry)) return true;
+    }
+    return false;
+  }
+  get installedRevision() { return this.#installedRevision; }
+
+  /** Record the files after the renderer accepts them, not when their bytes arrive. */
+  markInstalled() { this.#installedRevision = this.#revision; }
+
+  get hasMissingFonts() {
+    return this.#entries.some(entry => !entry.revision || entry.revision > this.#installedRevision);
+  }
+
+  /** Collect dependencies that the renderer has not yet used. */
+  collectDependencies(code, dependencies) {
+    for (const entry of this.#entries) {
+      if (entry.revision && entry.revision <= this.#installedRevision) continue;
+      if (!entry.ranges || includesCode(entry.ranges, code)) (dependencies ??= new Set()).add(entry);
+    }
+    return dependencies;
+  }
+
+  /** A loaded dependency is still pending if this frame predates its pixels. */
+  coverageStatus(dependencies, submittedRevision) {
+    let pending = false;
+    for (const entry of dependencies) {
+      if (entry.failed) return 'failed';
+      if (!entry.revision || entry.revision > submittedRevision) pending = true;
+    }
+    return pending ? 'pending' : 'settled';
+  }
 
   /** Let failed fonts load again when they are requested. */
   retry() { for (const entry of this.#entries) entry.failed = false; }
 
-  /** Start loading fonts whose ranges contain a code point. Failed fonts wait for `retry`. */
-  request(codePoints, loaded, failed) {
+  requestUnranged(loaded, failed) {
     for (const entry of this.#entries) {
-      if (entry.bytes || entry.failed || this.#loading.has(entry)) continue;
-      if (entry.ranges && !entry.ranges.some(([first, last]) => codePoints.some(code => code >= first && code <= last))) continue;
-      this.#loading.add(entry);
-      this.#load(entry).finally(() => this.#loading.delete(entry)).then(loaded, failed);
+      if (!entry.ranges) this.#request(entry, loaded, failed);
     }
+  }
+
+  /** Match new rendered text without keeping viewport dependencies. */
+  requestRendered(text, loaded, failed) {
+    if (!text.length) return;
+    let remaining = 0;
+    for (const entry of this.#entries) {
+      if (entry.ranges?.length && this.#requestable(entry)) remaining++;
+    }
+    if (!remaining) return;
+    visitRenderedRows(text, (_row, start, end) => {
+      for (let at = start; at < end; at++) {
+        const code = text[at];
+        for (const entry of this.#entries) {
+          if (!entry.ranges?.length || !this.#requestable(entry) || !includesCode(entry.ranges, code)) continue;
+          this.#request(entry, loaded, failed);
+          if (--remaining === 0) return false;
+        }
+      }
+    });
+  }
+
+  requestDependencies(dependencies, loaded, failed) {
+    for (const entry of dependencies) this.#request(entry, loaded, failed);
+  }
+
+  #requestable(entry) { return !entry.bytes && !entry.failed && !entry.loading; }
+
+  #request(entry, loaded, failed) {
+    if (!this.#requestable(entry)) return;
+    entry.loading = true;
+    Promise.resolve().then(() => this.#read(entry)).then(bytes => {
+      entry.loading = false;
+      this.#loaded(entry, bytes);
+      loaded();
+    }, error => {
+      entry.loading = false;
+      entry.failed = true;
+      failed(error);
+    });
   }
 }
 

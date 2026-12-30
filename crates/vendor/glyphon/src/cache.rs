@@ -4,7 +4,7 @@ use std::{
     mem,
     num::NonZeroU64,
     ops::Deref,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry,
@@ -40,6 +40,7 @@ struct Inner {
     uniforms_layout: BindGroupLayout,
     pipeline_layout: PipelineLayout,
     cache: InnerCache,
+    coverage: OnceLock<RenderPipeline>,
 }
 
 impl Cache {
@@ -161,6 +162,7 @@ impl Cache {
             atlas_layout,
             pipeline_layout,
             cache: Mutex::new(Vec::new()),
+            coverage: OnceLock::new(),
         }))
     }
 
@@ -208,54 +210,86 @@ impl Cache {
         multisample: MultisampleState,
         depth_stencil: Option<DepthStencilState>,
     ) -> RenderPipeline {
-        let Inner {
-            cache,
-            pipeline_layout,
-            shader,
-            vertex_buffers,
-            ..
-        } = self.0.deref();
-
-        let mut cache = cache.lock().expect("Write pipeline cache");
+        let mut cache = self.0.cache.lock().expect("Write pipeline cache");
 
         cache
             .iter()
             .find(|(fmt, ms, ds, _)| fmt == &format && ms == &multisample && ds == &depth_stencil)
             .map(|(_, _, _, p)| p.clone())
             .unwrap_or_else(|| {
-                let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-                    label: Some("glyphon pipeline"),
-                    layout: Some(pipeline_layout),
-                    vertex: VertexState {
-                        module: shader,
-                        entry_point: Some("vs_main"),
-                        buffers: vertex_buffers,
-                        compilation_options: PipelineCompilationOptions::default(),
-                    },
-                    fragment: Some(FragmentState {
-                        module: shader,
-                        entry_point: Some("fs_main"),
-                        targets: &[Some(ColorTargetState {
-                            format,
-                            blend: Some(BlendState::ALPHA_BLENDING),
-                            write_mask: ColorWrites::default(),
-                        })],
-                        compilation_options: PipelineCompilationOptions::default(),
-                    }),
-                    primitive: PrimitiveState {
-                        topology: PrimitiveTopology::TriangleStrip,
-                        ..Default::default()
-                    },
-                    depth_stencil: depth_stencil.clone(),
+                let pipeline = self.create_pipeline(
+                    device,
+                    "fs_main",
+                    format,
+                    BlendState::ALPHA_BLENDING,
                     multisample,
-                    cache: None,
-                    multiview_mask: None,
-                });
+                    depth_stencil.clone(),
+                );
 
                 cache.push((format, multisample, depth_stencil, pipeline.clone()));
 
                 pipeline
             })
             .clone()
+    }
+
+    /// Accumulates glyph alpha in a single-sample `R8Unorm` attachment.
+    pub(crate) fn coverage_pipeline(&self, device: &Device) -> &RenderPipeline {
+        self.0.coverage.get_or_init(|| {
+            self.create_pipeline(
+                device,
+                "fs_coverage",
+                TextureFormat::R8Unorm,
+                BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                MultisampleState::default(),
+                None,
+            )
+        })
+    }
+
+    fn create_pipeline(
+        &self,
+        device: &Device,
+        fragment: &str,
+        format: TextureFormat,
+        blend: BlendState,
+        multisample: MultisampleState,
+        depth_stencil: Option<DepthStencilState>,
+    ) -> RenderPipeline {
+        let Inner {
+            pipeline_layout,
+            shader,
+            vertex_buffers,
+            ..
+        } = self.0.deref();
+
+        device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("glyphon pipeline"),
+            layout: Some(pipeline_layout),
+            vertex: VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                buffers: vertex_buffers,
+                compilation_options: PipelineCompilationOptions::default(),
+            },
+            fragment: Some(FragmentState {
+                module: shader,
+                entry_point: Some(fragment),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: ColorWrites::default(),
+                })],
+                compilation_options: PipelineCompilationOptions::default(),
+            }),
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil,
+            multisample,
+            cache: None,
+            multiview_mask: None,
+        })
     }
 }

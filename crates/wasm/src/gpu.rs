@@ -1,5 +1,6 @@
 //! The native WGPU renderer on a device that Rust creates and JavaScript shares.
-//! `example/webgpu.js` owns browser policy: fonts, layout, host drawing and recovery.
+//! `example/webgpu.js` owns fonts, layout and host layers.
+//! `example/gpu-device.js` owns device pools and loss notification.
 use crate::live::LiveTerminal;
 use js_sys::{Array, Promise, Reflect, Uint8Array};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -90,7 +91,7 @@ struct Gpu {
     resources: GpuResources,
 }
 
-/// `webgpu.js` recognizes this prefix. Browsers word their own messages differently.
+/// `gpu-device.js` recognizes this prefix. Browsers word their own messages differently.
 fn unavailable(error: impl std::fmt::Display) -> JsError {
     js(format!("GPU unavailable: {error}"))
 }
@@ -137,6 +138,9 @@ struct State {
     config: Option<wgpu::SurfaceConfiguration>,
     /// The output revision on the canvas.
     presented: Presentation,
+    submitted_grid: bool,
+    /// Keep the submitted mask alive if the next encoder is abandoned.
+    coverage: Option<wgpu::Texture>,
     effect_request: u32,
     /// Keep installed sources while recovery rebuilds device-local pipelines.
     effects: Vec<PostprocessShader>,
@@ -199,6 +203,8 @@ impl WebGpuResources {
                 layers: [None, None],
                 config: None,
                 presented: Presentation::Stale,
+                submitted_grid: false,
+                coverage: None,
                 effect_request: 0,
                 effects: Vec::new(),
                 effect_revision: 0,
@@ -385,13 +391,60 @@ impl WebGpuRenderer {
         self.0.state.borrow_mut().renderer.host_layers_changed();
     }
 
+    /// Keep a glyph mask only while the SDK has at least one lease.
+    #[wasm_bindgen(js_name = setGlyphCoverage)]
+    pub fn set_glyph_coverage(&self, enabled: bool) {
+        let mut state = self.0.state.borrow_mut();
+        state.renderer.set_glyph_coverage(enabled);
+        if !enabled {
+            state.destroy_coverage();
+        }
+    }
+
+    /// Read the submitted mask immediately after a complete grid draw.
+    #[wasm_bindgen(js_name = glyphCoverage, unchecked_return_type = "GPUTexture | undefined")]
+    pub fn glyph_coverage(&self) -> JsValue {
+        let state = self.0.state.borrow();
+        state
+            .coverage
+            .as_ref()
+            .filter(|_| state.submitted_grid && state.renderer.device_loss().is_none())
+            .and_then(wgpu::Texture::as_webgpu)
+            .map_or(JsValue::UNDEFINED, |texture| texture.clone().into())
+    }
+
+    /// Read code points by row from the just-submitted grid.
+    #[wasm_bindgen(js_name = renderedText)]
+    pub fn rendered_text(&self, full: bool) -> Vec<u32> {
+        let state = self.0.state.borrow();
+        if state.submitted_grid {
+            state.renderer.rendered_text(full)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Request a new grid submission for an idle font retry.
+    #[wasm_bindgen(js_name = requestFontRefresh)]
+    pub fn request_font_refresh(&self) {
+        self.0.state.borrow_mut().renderer.request_font_refresh();
+    }
+
+    /// The last render submitted a complete grid, not a hold placeholder.
+    #[wasm_bindgen(js_name = submittedGrid)]
+    pub fn submitted_grid(&self) -> bool {
+        self.0.state.borrow().submitted_grid
+    }
+
     /// Release canvas-sized resources. JavaScript unconfigures the canvas.
     pub fn evict(&self) -> Result<(), JsError> {
         let mut state = self.0.state.borrow_mut();
         state.renderer.evict_targets().map_err(js)?;
+        state.destroy_coverage();
         state.destroy_layers();
         state.config = None;
         state.presented = Presentation::AwaitingFrame;
+        state.submitted_grid = false;
         Ok(())
     }
 
@@ -456,13 +509,20 @@ impl WebGpuRenderer {
 
     /// Draw and present changes in one submission. Returns false when the canvas is
     /// already current, or while the device is lost.
-    pub fn render(&self, terminal: &mut LiveTerminal, time: f32) -> Result<bool, JsError> {
+    pub fn render(
+        &self,
+        terminal: &mut LiveTerminal,
+        time: f32,
+        track_font_text: bool,
+    ) -> Result<bool, JsError> {
         let mut state = self.0.state.borrow_mut();
         let state = &mut *state;
+        state.submitted_grid = false;
         if state.renderer.device_loss().is_some() {
             return Ok(false);
         }
         state.renderer.set_postprocess_time(time).map_err(js)?;
+        state.renderer.set_track_font_text(track_font_text);
         let device = &state.gpu.device;
         let mut encoder = device.create_command_encoder(&Default::default());
         state
@@ -470,16 +530,15 @@ impl WebGpuRenderer {
             .encode(&mut terminal.terminal.session, &mut encoder)
             .map_err(js)?;
         let revision = state.renderer.output_revision();
-        match state.presented {
-            Presentation::Revision(previous) if previous == revision => return Ok(false),
-            Presentation::AwaitingFrame
-                if state.renderer.synchronized_output().deadline.is_some() =>
-            {
-                // Do not present if a host callback began a new synchronized update.
-                state.renderer.invalidate();
-                return Ok(false);
-            }
-            _ => {}
+        if state.presented == Presentation::Revision(revision) {
+            return Ok(false);
+        }
+        let held = state.renderer.synchronized_output().deadline.is_some();
+        if held && (state.presented == Presentation::AwaitingFrame || state.config.is_some()) {
+            // Retain the canvas through a hold even if encoding rebuilt its source.
+            // An evicted canvas must also wait for a complete grid.
+            state.renderer.invalidate();
+            return Ok(false);
         }
         let output = state.renderer.native_texture();
         let (width, height) = (output.width(), output.height());
@@ -488,11 +547,14 @@ impl WebGpuRenderer {
             .as_ref()
             .is_none_or(|config| (config.width, config.height) != (width, height))
         {
-            let mut config = self
-                .0
-                .surface
-                .get_default_config(&state.gpu.adapter, width, height)
-                .ok_or_else(|| js("the canvas has no supported configuration"))?;
+            let Some(mut config) =
+                self.0
+                    .surface
+                    .get_default_config(&state.gpu.adapter, width, height)
+            else {
+                state.renderer.invalidate();
+                return Err(js("the canvas has no supported configuration"));
+            };
             config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
             // This also sizes the canvas and clears it, just before the new pixels.
             self.0.surface.configure(device, &config);
@@ -506,14 +568,18 @@ impl WebGpuRenderer {
                 return Ok(false);
             }
         };
-        state
-            .renderer
-            .encode_present(&mut encoder, &frame.texture)
-            .map_err(js)?;
+        if let Err(error) = state.renderer.encode_present(&mut encoder, &frame.texture) {
+            state.renderer.invalidate();
+            return Err(js(error));
+        }
         let queue = state.renderer.queue();
         queue.submit([encoder.finish()]);
         queue.present(frame);
         state.presented = Presentation::Revision(revision);
+        if !held {
+            state.remember_coverage();
+            state.submitted_grid = true;
+        }
         Ok(true)
     }
 
@@ -582,6 +648,7 @@ impl WebGpuRenderer {
             }
             state.gpu = gpu.clone();
             state.destroy_layers();
+            state.destroy_coverage();
             state.config = None;
             state.invalidate_presentation();
             if let Some((options, files)) = &state.deferred {
@@ -619,6 +686,21 @@ impl WebGpuRenderer {
 }
 
 impl State {
+    fn remember_coverage(&mut self) {
+        let coverage = self.renderer.glyph_coverage();
+        if self.coverage.as_ref() != coverage
+            && let Some(previous) = std::mem::replace(&mut self.coverage, coverage.cloned())
+        {
+            previous.destroy();
+        }
+    }
+
+    fn destroy_coverage(&mut self) {
+        if let Some(texture) = self.coverage.take() {
+            texture.destroy();
+        }
+    }
+
     fn destroy_layers(&mut self) {
         for texture in self.layers.iter_mut().filter_map(Option::take) {
             texture.destroy();
@@ -626,6 +708,7 @@ impl State {
     }
 
     fn invalidate_presentation(&mut self) {
+        self.submitted_grid = false;
         if self.presented != Presentation::AwaitingFrame {
             self.presented = Presentation::Stale;
         }
@@ -640,6 +723,7 @@ impl State {
 
     fn reconfigure(&mut self, options: RenderOptions, files: Option<Fonts>) -> Result<(), JsError> {
         if self.renderer.device_loss().is_some() {
+            self.submitted_grid = false;
             let earlier = self.deferred.take().and_then(|(_, files)| files);
             self.deferred = Some((options, files.or(earlier)));
             return Ok(());
@@ -648,5 +732,11 @@ impl State {
         // Revisions restart with the replacement renderer.
         self.invalidate_presentation();
         Ok(())
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.destroy_coverage();
     }
 }
