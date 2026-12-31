@@ -1,7 +1,7 @@
 # Python sessions and clients
 
 Use Python to embed local terminal sessions or connect to an approved remote host.
-Distributed wheels support Python 3.10 or later on Linux x86_64 with glibc.
+Distributed wheels support Python 3.10 or later on Linux x86_64 with glibc 2.39 or newer.
 They include the full local, remote, device, and directory APIs.
 Python has no runtime package dependencies.
 The wheel includes a generated ctypes module and its matching [native C library](client-interfaces.md#native-c-sdk).
@@ -9,11 +9,11 @@ Installing a wheel does not require Rust, Zig, a C compiler, or Python build too
 
 ## Install an independent package
 
-Download the wheel and `SHA256SUMS` from the same release. Verify the checksum before installation.
+Get `terminal_engine_bindings-VERSION+directory-py3-none-linux_x86_64.whl` and `SHA256SUMS` from the [same release](https://github.com/reyamira/terminal-engine/releases/latest).
+The wheel is a GitHub release asset, not a PyPI package. Verify the checksum before installation.
 The checksum detects changed bytes, not their origin.
-Version 1.6.0 wheels remain previews.
-Version 1.7.0 starts the documented stable native C ABI contract on Linux x86_64 with glibc.
-This contract is not a new stability guarantee for Python source APIs.
+Version 1.6.0 wheels remain previews. Version 1.7.0 starts the [stable native C ABI contract](compatibility.md#forward-native-c-abi-contract).
+This contract does not stabilize Python source APIs.
 
 ```sh
 cd /path/to/tested-wheels
@@ -59,7 +59,7 @@ finally:
 
 ### Versions, features, and upgrades
 
-Wheel versions include `+local`, `+remote`, `+device`, or `+directory`.
+Releases ship the full `+directory` wheel. Source builds can also produce `+local`, `+remote`, or `+device` variants.
 Wheel metadata uses PEP 440 versions; `engine_version` keeps the exact engine SemVer.
 For engine `1.0.0-rc.1`, the local wheel version is `1.0.0rc1+local`.
 Other variants use `1.0.0rc1+remote`, `1.0.0rc1+device`, or `1.0.0rc1+directory`.
@@ -96,7 +96,7 @@ Those checks do not extend the distributed binary support contract.
 
 ### Build from a native SDK
 
-Wheel producers need Python 3.11+, `venv` with `ensurepip`, and the following packaging tools.
+Wheel producers need Python 3.11 or later, `venv` with `ensurepip`, `packaging`, `build`, `setuptools>=77`, and `wheel>=0.45`.
 Consumers need only Python and pip.
 Use an extracted full-directory SDK from the same source revision. `--library` accepts only a library inside such an SDK.
 The builder checks its `SHA256SUMS`, native identity, schema, and library digest.
@@ -111,7 +111,7 @@ PYTHON="$PWD/target/python-tools/bin/python" \
   --out-dir /tmp/python-directory
 ```
 
-Use an empty output directory.
+Use an empty output directory. The command prints the wheel directory, `/tmp/python-directory/wheels` in this example.
 The package includes `_schema.json` and its digest alongside the native library and build record.
 The script installs the wheel offline outside the checkout, without Python build tools.
 It checks the complete installed API, real local PTYs, terminal contracts, and shared conformance vectors.
@@ -341,8 +341,8 @@ Generate the Python module with `bash crates/bindings/generate-bindings.sh pytho
 from a source checkout.
 Use `shutdown()` for terminal shutdown.
 
-Run `bash crates/bindings/run-python-proof.sh` to generate the module and run both
-the real PTY example and [Python contracts](../crates/bindings/python/contracts.py).
+Run `bash crates/bindings/run-language-proof.sh python` to generate the module and run the real PTY example and [Python contracts](../crates/bindings/python/contracts.py).
+Add `--remote` to run the direct remote contracts against a private local host.
 The contracts cover keyboard admission, privacy, documents, controllers, observers, and scoped semantic evidence.
 Output callbacks run on the owner thread and can contain sensitive data.
 Do not block or call back into the session from a callback.
@@ -350,10 +350,10 @@ Such re-entry raises `BindingError.ReentrantCall`.
 
 ## Updating generated clients
 
-Regenerate every language module after changing the native library or selected features.
-Install generated code and its native library together.
-Do not reuse an older UniFFI library with these clients. The direct C ABI version alone does not describe the generated records.
-Do not mix generated modules or libraries from different releases.
+For an installed wheel, upgrade the complete wheel and restart Python. Do not replace its generated module or shared library separately.
+For a new source build, regenerate the module and keep it with the library and expected schema from that build.
+For an unchanged client outside wheel packaging, see the [forward native ABI contract](compatibility.md#forward-native-c-abi-contract).
+Do not reuse an older UniFFI library. The direct C ABI version alone does not describe the generated records.
 
 Added record fields have binding constructor defaults:
 `CommandInfo.parent_id`, `ProgressSignal.context_id`, and `TerminalIntelligence.application` default to `None`.

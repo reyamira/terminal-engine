@@ -216,8 +216,8 @@ Claim explicitly before writing. After a cancelled or failed write, query
 the receipt and reclaim or release. `close` releases the writer without
 closing other targets. Never automatically retry uncertain input.
 
-For Python, use
-`crates/bindings/generate-bindings.sh --device python`.
+For Python, use the [native SDK](python.md). To generate it from source, run
+`bash crates/bindings/generate-bindings.sh --device python`.
 
 ## Private session directory
 
@@ -274,14 +274,15 @@ apps and clients. Restarting the host does not restore running processes.
 The service rejects malformed authorization stores without repairing them.
 Current invitations must retain their guest role and revocation generation.
 Duplicate identity entries are rejected instead of replacing earlier grants.
-Version 1 stores keep their migration path; current 0.9 stores remain readable.
+Version 1 stores keep their migration path. Stores from 0.9 remain readable.
 If a store is damaged, stop the service and use a known private backup with `recover`.
 Recovery requires new approvals; do not remove authorization fields to make a store open.
 
 ## Optional private infrastructure
 
-The `serve` JSON accepts `relays` and `files` as above. Discovery defaults
-to a private in-memory directory. With `discovery`, set `discovery.mdns` to `true` only on
+For `relays`, list URLs such as `["https://relay.example.org"]`.
+Use `files` to configure a [private file root](remote.md#set-connection-budgets).
+Discovery defaults to a private in-memory directory. With `discovery`, set `discovery.mdns` to `true` only on
 trusted LANs. Set `discovery.dns` to your DNS origin and `discovery.publisher`
 to your own pkarr URL for signed relay publication. No public lookup is required.
 Use `discover` to inspect addresses; `remember` saves a verified host.

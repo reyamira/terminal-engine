@@ -187,4 +187,4 @@ Record the candidate, target, workload and observed results for each claim. A su
   Require that unchanged binary to pass the same scenarios without rebuilding, regenerating bindings or relinking.
   Reject incompatible ABI versions before creating a session. Check older headers against new releases as a separate source test.
 - Run the same contract through each advertised language wrapper. The [native C SDK](client-interfaces.md#native-c-sdk)
-  is a preview. Language generator support alone does not establish binary compatibility.
+  has a stable ABI on its supported target from 1.7.0. Language generator support alone does not establish binary compatibility.

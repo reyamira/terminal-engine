@@ -2,16 +2,18 @@
 
 ## Interactive browser terminal (preview)
 
-Install the WASM tools listed under [browser replay](#browser-replay).
-Start the native host from the repository root. Use a disposable command first:
+Use the [published browser host](#browser-host-archive) on Linux x86-64 with glibc. Set `host` to the extracted `bin/terminal-engine-browser-host` path.
+For a source build, install the [WASM tools](#browser-replay) and run `crates/wasm/build.sh --host` from the checkout root.
+Then set `host` to `${CARGO_TARGET_DIR:-target/packaging}/release/terminal-engine-browser-host`.
+
+Use a disposable command first:
 
 ```sh
-crates/wasm/build.sh --host
 umask 077
 token=$(mktemp)
 openssl rand -hex 32 > "$token"
 printf 'Access token file: %s\n' "$token"
-"${CARGO_TARGET_DIR:-target/packaging}/release/terminal-engine-browser-host" --token-file "$token" -- /bin/cat
+"$host" --token-file "$token" -- /bin/cat
 ```
 
 Open the printed loopback URL. Copy the token from the private file into **Access token**.
@@ -46,7 +48,8 @@ The optional native companion carries HTTP and WebSocket traffic over authentica
 The browser still connects to loopback. It does not open a QUIC socket or store a device key.
 Use two trusted machines. Reserve the same loopback port on both so the browser origin matches.
 
-1. Run `crates/wasm/build.sh --iroh` on both machines. The commands below assume the release binaries are on `PATH`.
+1. Extract the [browser host archive](#browser-host-archive) on each machine, or build from source with `crates/wasm/build.sh --iroh`.
+   Put both binaries on `PATH`.
 2. On the terminal machine, run `terminal-engine-browser-iroh keygen host.key`.
 3. On the browser machine, run `terminal-engine-browser-iroh keygen companion.key`.
 4. Exchange only the printed public identities over a trusted channel. Keep each key file private.
@@ -76,11 +79,13 @@ The tunnel never replays browser input. After connection loss, reconnect and cla
 
 ### Embed the browser client
 
-Install the browser SDK with `npm install @reyamira/terminal-engine`.
-For offline installation, use `npm install ./reyamira-terminal-engine-VERSION.tgz` with the downloaded version.
-The original GitHub 1.2.0 tarball uses the earlier package name. Use the npm package for the imports below.
+Install the [browser SDK from npm](https://www.npmjs.com/package/@reyamira/terminal-engine) with `npm install @reyamira/terminal-engine`.
+For offline installation, get `reyamira-terminal-engine-VERSION.tgz` and `SHA256SUMS` from the [same release](https://github.com/reyamira/terminal-engine/releases/latest).
+Verify the archive with `sha256sum --check --ignore-missing SHA256SUMS`.
+Run `npm install --offline ./reyamira-terminal-engine-VERSION.tgz` with the actual version.
+The original GitHub 1.2.0 tarball used an earlier package name.
 The application does not need Rust, Zig or the engine checkout.
-To build the same package locally, run `npm pack --pack-destination /tmp` from `crates/wasm`.
+From the checkout root, use `bash crates/wasm/package.sh /tmp` to build and pack both WASM modules and their notices.
 Use an ES module bundler that copies `new URL(..., import.meta.url)` assets. Serve WASM as `application/wasm`.
 
 ```js
@@ -112,9 +117,14 @@ The client retains unresolved input IDs until disposal. It never persists them a
 
 ### Browser host archive
 
-For a standalone session, download the `terminal-engine-browser-host-*.tar.gz` release archive.
+If you use the npm SDK, run `npm ls @reyamira/terminal-engine` in your project to find its installed version.
+Choose the matching `vVERSION` from [GitHub releases](https://github.com/reyamira/terminal-engine/releases).
+If you only use the embedded client, choose the latest stable release.
+Download `terminal-engine-browser-host-VERSION-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` from that release.
+Verify the archive with `sha256sum --check --ignore-missing SHA256SUMS`.
 Extract it and run the binaries under `bin/`. Check `PLATFORM.txt` for the required shared libraries and glibc version.
-The archive includes the browser assets inside the host. The Iroh companion is optional.
+The archive includes `terminal-engine-browser-host` with the embedded interactive browser client and `terminal-engine-browser-iroh` for the optional tunnel.
+For app-owned WebGPU rendering, use the separate [browser npm package](#draw-with-webgpu).
 From a checkout, `bash crates/wasm/host/package.sh DIR` builds the same archive.
 
 ### Choose browser limits
@@ -194,7 +204,7 @@ When unmounting, call `session.dispose()` before `terminal.free()`.
 ### Draw with WebGPU
 
 Supply a `surface` instead of `onFrame` to let the SDK draw. The native engine renderer runs in the browser,
-so one canvas holds text, images and your own graphics.
+so one canvas holds text, images and your own graphics. Use a secure context, such as HTTPS or a loopback development origin.
 
 ```js
 import { mountLocalTerminal } from '@reyamira/terminal-engine/local';
@@ -222,7 +232,7 @@ const session = mountLocalTerminal(container, { viewport, terminal, surface, bac
 ```
 
 The WebGPU module is a separate download. The SDK checks for a GPU adapter before it requests the module.
-Clients that do not import `/webgpu`, and browsers without WebGPU, never download it.
+If you use only the base module, or no WebGPU adapter is available, the WebGPU module is not downloaded.
 Create the terminal with `createWebGpuTerminal`, because the renderer reads it in the same WASM memory.
 
 Put the canvas inside `viewport`, and give `viewport` a size. The container needs `position: relative`.
@@ -321,6 +331,8 @@ Pipelines must target `PAINT_FORMAT`. Colors are premultiplied. Cells with the d
 `geometry` gives the grid origin and cell size in canvas pixels, so graphics can align with text.
 
 ```js
+import { createWebGpuSurface, PAINT_FORMAT } from '@reyamira/terminal-engine/webgpu';
+
 surface = await createWebGpuSurface({
   canvas, terminal, fonts,
   deviceRequest: { features: ['float32-filterable'], limits: { maxBindGroups: 4 } },
@@ -351,7 +363,8 @@ You can submit your own command encoders to `device.queue` at any time. You cann
 Submit work that a layer depends on before the next `render`. Queue order then keeps the result correct.
 Do not call `device.destroy()`. By default, `surface.dispose()` releases the private device and everything you created on it.
 
-To share one device across independent canvases, pass the same `WebGpuPool` to each surface:
+Create a separate terminal for each canvas with `createWebGpuTerminal`.
+To share one device across those canvases, pass the same `WebGpuPool` to each surface:
 
 ```js
 import { WebGpuPool, createWebGpuSurface } from '@reyamira/terminal-engine/webgpu';
@@ -398,6 +411,7 @@ A mounted terminal cannot change its surface. To switch to the text surface, dis
 #### Draw a standalone workspace scene
 
 Use `createWebGpuHostSurface` for a canvas without a terminal or fonts.
+The published browser SDK includes standalone host surfaces, placement helpers and glyph coverage from version 2.4.0.
 Keep a fresh-login scene in the pane's existing `HostScene`.
 Use a standalone surface for a workspace-wide title or returning transition.
 The application owns layout, borders, animation, title art, shaders, input and fallback policy.
@@ -499,6 +513,8 @@ Coverage types are `GlyphCoverageLease`, `GlyphCoverageOptions`, `GlyphCoverageF
 It works with terminals from both modules.
 
 ```js
+import { FrameReader, CELL_WORDS, cellText, cellForeground } from '@reyamira/terminal-engine/packed';
+
 const reader = new FrameReader(terminal);
 reader.read(frame => {
   if (frame.change === 'full') resetGrid(frame.columns, frame.rows);
@@ -555,11 +571,11 @@ A stored image can also scroll out of view. In that case, `imageInfo` still retu
 
 For a real shell, `crates/wasm/example/bashkit` runs [Bashkit](https://github.com/everruns/bashkit) with line editing, pipes, `vi` and images.
 Its `backend.js` is the complete adapter. Copy it into your application. Bashkit is a dependency of that example only, not of the SDK.
-Run `npm ci` in the example directory, then open `/example/bashkit/`. The check is `node crates/wasm/checks/bashkit.mjs`.
+Run `npm ci` in `crates/wasm/example/bashkit`, then open `/example/bashkit/` on the local server. The check is `node crates/wasm/checks/bashkit.mjs`.
 
 Build the SDK and the font files above, serve `crates/wasm` as described below, and open `/example/local.html` for a complete integration.
 Run `node crates/wasm/checks/webgpu.mjs` to test it in Chrome on your GPU. Add `--software` for a computer without one, or `--firefox` for the renderer checks in Firefox.
-The renderer checks pass in Chrome and in Firefox 162 on Linux, with WebGPU enabled by preference in both. Safari is not tested.
+The renderer checks have run in Chrome and Firefox on Linux. Check WebGPU on the browser and device that you deploy. Safari is not tested.
 
 #### Limits
 
@@ -578,16 +594,19 @@ With the [native build inputs](development.md#build-and-examples) available, run
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked --root target/wasm-bindgen-0.2.130
-crates/wasm/build.sh
+export WASM_BINDGEN="$PWD/target/wasm-bindgen-0.2.130/bin/wasm-bindgen"
+crates/wasm/build.sh --base
 node crates/wasm/checks/replay.mjs
 python3 -m http.server 8179 --bind 127.0.0.1 --directory crates/wasm
 ```
+
+For the WebGPU examples, run `crates/wasm/build.sh` without `--base` to build both modules.
 
 Open `http://127.0.0.1:8179/example/` and select a recording.
 
 ## Native Node.js
 
-Use `@terminal-engine/node` for the generated JavaScript and TypeScript API over the [shared C SDK](#native-c-sdk).
+Use the `@terminal-engine/node` release tarball for the generated JavaScript and TypeScript API over the [shared C SDK](#native-c-sdk).
 Node.js 18 or later is required. CommonJS and ESM use the same runtime.
 The package includes local sessions, observers and documents, plus remote, device and directory APIs from its full SDK profile.
 Available APIs do not grant remote access, writer ownership or device approval.
@@ -607,7 +626,7 @@ The engine package version and C ABI version are independent.
 
 ### Install the C SDK
 
-Download `terminal-engine-c-*-directory.tar.gz` and `SHA256SUMS` from the same release.
+Download `terminal-engine-c-VERSION-x86_64-unknown-linux-gnu-directory.tar.gz` and `SHA256SUMS` from the [same release](https://github.com/reyamira/terminal-engine/releases/latest).
 Installation needs no source checkout, Rust, Zig or Python.
 
 ```sh
@@ -632,7 +651,8 @@ Rebuild your application's runtime path after you move the SDK. Keep the notices
 
 ### Go SDK
 
-Download `terminal-engine-go-VERSION-x86_64-unknown-linux-gnu.tar.gz` from the release.
+Download `terminal-engine-go-VERSION-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` from the [same release](https://github.com/reyamira/terminal-engine/releases/latest).
+Verify the archive with `sha256sum --check --ignore-missing SHA256SUMS`.
 From a consumer directory, set `archive` to its absolute path:
 
 ```sh
@@ -662,7 +682,7 @@ bash crates/bindings/typescript/package.sh --bundle "$sdk" "$(mktemp -d)"
 python3 crates/bindings/go/package.py "$sdk" "$(mktemp -d)"
 ```
 
-Neither package step compiles the engine again.
+Neither package step compiles the engine again. Go packaging uses Python 3.11+ and `gofmt`.
 
 The Node bridge queues up to 4,096 events or 8 MiB per session.
 If JavaScript falls behind, `EventListener.on_overflow` reports the missing sequence range, event count and output bytes.
@@ -854,9 +874,13 @@ Keep all receipts when deciding whether to retry.
 
 ## Focused real-client checks
 
-Run `crates/bindings/run-language-proof.sh python --remote` for local PTY and document contracts.
-After generation, set `PYTHONPATH` to the generated Python directory.
-Run `cargo run --target-dir target/packaging --release -p terminal-engine-bindings --features remote --example remote_python` for direct remote semantic contracts.
-The proof starts a private local host and does not use public discovery or relays.
-Run `crates/operations/run-typescript-proof.sh target/graphics/release/terminal-engine-operations` after building operations with `remote`.
-This check compiles CLI, socket, MCP, and remote bindings and runs a real local PTY client.
+Run `bash crates/bindings/run-language-proof.sh python --remote` for the local PTY, document and direct remote semantic contracts.
+The script generates the module, sets its temporary `PYTHONPATH`, and starts a private local host without discovery or relays.
+For CLI, socket, MCP and remote TypeScript bindings, use `tsc` and Node.js 22 or later:
+
+```sh
+cargo build --release --locked --target-dir target/packaging -p terminal-engine-operations --features remote
+bash crates/operations/run-typescript-proof.sh target/packaging/release/terminal-engine-operations
+```
+
+The TypeScript proof compiles the generated types and runs a real local PTY client.

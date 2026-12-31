@@ -4,16 +4,6 @@ Start from the repository root. Each example uses the public engine API.
 The window example is a separate workspace. It does not add window dependencies to the library.
 
 Use the repository's native build prerequisites from [development](development.md).
-For this checkout's prepared native sources, set:
-
-```sh
-export CARGO_TARGET_DIR="$PWD/target/graphics"
-export GHOSTTY_SOURCE_ARCHIVE="$PWD/target/sources/ghostty.tar.gz"
-export GHOSTTY_ZIG_SYSTEM_DIR="$PWD/target/sources/deps"
-export PYTHONDONTWRITEBYTECODE=1
-```
-
-Omit the two `GHOSTTY_*` variables if you use the normal source download path.
 
 ## Choose a path
 

@@ -15,7 +15,7 @@ Cargo permits only one `links = "ghostty-vt"` source in a dependency graph.
 Do not mix a registry release with an incompatible path dependency or upstream native package.
 
 The guides on `main` describe the current checkout and can include unreleased additions.
-Use the matching release source for registry consumers.
+For published packages, use the documentation from the [matching release](https://github.com/reyamira/terminal-engine/releases).
 Use path dependencies when you need unreleased features.
 Public registry examples and README release links use a published stable version.
 Preparing an unreleased checkout does not advance those examples or links.
@@ -74,11 +74,12 @@ Use the engine's re-exports when possible. Do not assume that two installed vers
 | --- | --- | --- |
 | Stable from 1.0 | Published Rust APIs, documented CLI, MCP and Opcon operations | Use the 1.x contracts above. This does not stabilize generated machine code or a Rust dynamic ABI. |
 | Source and generated integrations | Python and Node.js/TypeScript | Generated language APIs remain preview. Check the application before regenerating a wrapper. Node uses its matching C SDK and Node-API bridge. |
-| Preview | WASM recording replay | Use the matching JavaScript glue and WASM binary. No browser PTY or remote host guarantee. |
+| Preview | WASM replay, browser-local sessions, optional WebGPU rendering, and attachment to a native PTY host | Keep the JavaScript glue and WASM binaries from one package. Upgrade the interactive client and host together unless you have verified their protocol compatibility. |
 | Stable from 1.7.0 | [Native C SDK](client-interfaces.md#native-c-sdk) | Version 1.7.0 starts the family 1 contract on Linux x86-64 with glibc. Earlier builds remain preview. |
 | Generated integrations | Go | The generated API remains preview. Unchanged clients use the stable C ABI only on the supported native target. |
 
-Support does not imply publication to PyPI or npm. See [client interfaces](client-interfaces.md).
+The browser SDK is on npm as `@reyamira/terminal-engine`. GitHub Releases carries the browser host and the native C, Python, Node.js and Go packages.
+See [client interfaces](client-interfaces.md) for installation and runtime requirements.
 
 ### Forward native C ABI contract
 
@@ -108,6 +109,7 @@ Generated language source APIs and package-manager versions are not the C ABI.
 Regeneration can require application changes while an unchanged earlier client remains compatible.
 Keep the client's expected schema when replacing its library.
 Language runtimes and external system dependencies must still meet the saved client's requirements.
+The packaged Python runtime verifies its exact bundled library. Upgrade the complete wheel rather than replacing that library.
 
 Releases do not replay earlier clients or compare the ABI. Check compatibility yourself before you change the C interface.
 
@@ -209,8 +211,8 @@ Run the preserved client checks before replacement.
 When migrating from UniFFI, replace both the generated code and library.
 The generated Python module keeps the `terminal_engine_bindings` name.
 
-A wheel's platform tag does not certify binary portability.
-Review `BUILD.json`, system libraries, fonts, native notices and redistribution terms before sharing a binary.
+A wheel's platform tag does not certify binary portability. Read `_build.json` for its glibc requirement.
+For the C, Node and Go archives, see `BUILD.json`. Review linked system libraries and redistribution notices before sharing any binary.
 See [Python](python.md).
 
 ## Platform and hardware evidence
@@ -228,6 +230,11 @@ Process-group shutdown does not stop descendants that detach into other sessions
 A live process needs a live owner. Recovery files cannot replace the [supervisor](supervisor.md).
 
 ## Upgrade notes
+
+### Browser SDK in `2.4.0`
+
+The `/webgpu` export includes pooled devices, suspended-surface eviction, standalone host surfaces, fractional cell placement and glyph coverage.
+See [Draw with WebGPU](client-interfaces.md#draw-with-webgpu) for browser requirements, fallbacks and resource ownership.
 
 ### Changes after `2.0.1`
 

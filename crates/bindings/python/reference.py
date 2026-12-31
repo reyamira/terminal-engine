@@ -1,6 +1,8 @@
-"""Terminal Engine Python bindings
+r"""Terminal Engine Python bindings
 
-Install a wheel with: python -m pip install /path/to/terminal_engine_bindings-*.whl
+Download the wheel and SHA256SUMS from the same Terminal Engine GitHub release.
+Verify the checksum before installation. Releases ship the +directory wheel.
+Install it with: python -m pip install --no-index --no-deps /path/to/WHEEL.whl
 Distributed wheels require Python 3.10 or later on Linux x86_64 with glibc. No Python runtime
 dependencies or build tools are needed to install the wheel. Each wheel contains
 the generated Python API and its native C library. The linux_x86_64 platform tag
@@ -13,7 +15,7 @@ Run a program and print its final screen:
 python -m terminal_engine_bindings.example run /usr/bin/printf 'hello\n'
 The terminal-engine-example command provides the same interface.
 
-Wheel versions have a +local, +remote, +device, or +directory suffix. Every variant
+Source builds can produce +local, +remote, +device, or +directory wheels. Every variant
 supports local PTYs. Remote adds RemoteClient. Device adds DeviceClient. Directory
 adds authenticated directory lookup. Variants replace each other; they cannot be
 installed together. Python extras do not enable native Cargo features. Select the
@@ -21,8 +23,9 @@ wheel with the required suffix. The bundled _build.json records its actual API.
 
 Build from the checkout with crates/bindings/package-python.sh --out-dir target/python-local.
 Add --remote, --device, or --directory and use a separate output directory for each
-variant. The script needs build, setuptools>=77, and wheel>=0.45 in the selected
-PYTHON environment. It uses the locked Cargo sources and publishes nothing.
+variant. The selected PYTHON environment needs Python 3.11 or later, venv with
+ensurepip, packaging, build, setuptools>=77, and wheel>=0.45. The script uses
+locked Cargo sources and publishes nothing.
 It installs the wheel offline into a temporary environment without Python build tools.
 Run python crates/bindings/python/verify-wheel.py WHEEL to check an installed wheel
 in a temporary environment outside the source tree. Add --remote-proof EXECUTABLE

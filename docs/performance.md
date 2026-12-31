@@ -129,7 +129,8 @@ Remote evidence uses loopback, not a WAN, route change, or remote host.
 Journal limits depend on the original filesystem and durability policy.
 They include durable stop; fast feed time cannot replace that check.
 
-Check archived non-PTY captures without rerunning benchmarks:
+If you have the archived non-PTY captures, check them without rerunning benchmarks.
+These files are not part of a source checkout.
 
 ```sh
 base=target/perf-match-080-069f503
@@ -242,9 +243,11 @@ The runner tests slow readers, cancellation under pressure and cancellation befo
 It checks child reaping and compares resource counts with warmed workers.
 A bounded run does not prove long-term memory stability.
 
-With nightly Rust and the native build inputs available, run `bash fuzz/smoke.sh 64`.
+With nightly Rust, the pinned Ghostty archive, and its Zig dependencies available, run `bash fuzz/smoke.sh 64`.
 This exercises terminal input, remote messages, recording and document data, persistence and replay.
-For the actual WASM runtime, build with `bash fuzz/build-wasm.sh` and run `node fuzz/wasm-smoke.mjs`.
+For the WebAssembly smoke, also install the `wasm32-unknown-unknown` Rust target and `wasm-bindgen` 0.2.130.
+Use the tool location in [Browser replay](client-interfaces.md#browser-replay), or set `WASM_BINDGEN` to the executable path.
+Build with `bash fuzz/build-wasm.sh` and run `node fuzz/wasm-smoke.mjs`.
 Keep extended campaigns separate from normal push checks.
 
 ## Reproduce

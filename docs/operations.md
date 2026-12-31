@@ -3,14 +3,13 @@
 Run these examples from the repository root on a Unix host.
 The remote example needs `/bin/sh` and `stty`.
 The integration client needs Python 3.11 or later, with no additional packages.
-Build the native prerequisites described in the repository README first.
+Install the native build prerequisites from [development](development.md).
+The build downloads the pinned Ghostty sources and Zig dependencies if you do not supply local inputs.
 
 ## Build once
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/graphics"
-export GHOSTTY_SOURCE_ARCHIVE="$PWD/target/sources/ghostty.tar.gz"
-export GHOSTTY_ZIG_SYSTEM_DIR="$PWD/target/sources/deps"
 export PYTHONDONTWRITEBYTECODE=1
 cargo build --release --locked \
   -p terminal-engine-operations --bin terminal-engine-operations \

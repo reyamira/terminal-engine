@@ -17,7 +17,13 @@ For releases, see [releasing](releasing.md).
 
 ## Build and examples
 
-Use Rust 1.96 or newer. Native sessions target Linux and macOS and require Zig 0.17.1, `curl` and `tar`. macOS is not tested or packaged. Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`. Cold builds fetch pinned Ghostty sources and Zig dependencies. `GHOSTTY_SOURCE_ARCHIVE` can point to the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` to a prepared Zig package directory.
+Use Rust 1.96 or newer. Native session source builds need Zig 0.17.1 and `tar`.
+The default download path also needs `curl`. Release checks cover Linux x86_64 GNU only.
+The source includes macOS support, but releases do not test or package it.
+Install ncurses `tic` for embedded Ghostty terminfo with `pty`. Without it the engine uses `xterm-256color`.
+Cold builds fetch pinned Ghostty sources and Zig dependencies.
+Use `GHOSTTY_SOURCE_ARCHIVE` for the pinned archive and `GHOSTTY_ZIG_SYSTEM_DIR` for a prepared Zig package directory.
+See the [native build guide](https://github.com/reyamira/terminal-engine/blob/main/crates/native/libghostty-vt-sys/README.md#reuse-native-build-inputs) for details.
 Cargo uses the baseline CPU and shares `target/zig-global-cache` across local builds.
 The first build after changing these defaults can rebuild Ghostty. Explicit environment
 variables override the defaults. Set experimental options on one command, not in the shell profile.
@@ -185,8 +191,7 @@ Use typed error categories, not display text, for decisions.
 Cancellation stops future work; it cannot retract submitted input.
 A timeout does not prove cancellation, delivery or process completion.
 Dependency type changes can break callers even when local function names stay unchanged.
-The foreign-type inventory includes explicit impl headers and generic bounds, but macro expansion can still hide coupling.
-Public dependency policy violations fail even when the version permits breaking changes.
+When reviewing public dependencies, inspect explicit impl headers and generic bounds. Macro expansion can hide additional uses.
 
 ## Related guidance
 

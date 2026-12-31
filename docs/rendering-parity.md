@@ -146,7 +146,7 @@ These are separate contracts. Opaque fixtures cannot prove transparent compositi
 | Image alpha and sRGB | Implemented shader mechanism; complete parity unverified | sRGB source textures filter straight linear RGB/alpha. The shader blends with a destination snapshot and writes premultiplied sRGB code values. [P23] |
 | Image upload and retained invalidation | Implemented resource cache; performance unverified | Resource generations reuse unchanged textures. RGB sources expand on the CPU; RGBA uploads borrow native bytes. Placement changes invalidate scene rows. [P1, P23] |
 | External target image composition | Implemented destination-snapshot path; runtime unverified | GPU composition samples a separate destination snapshot and writes RGBA8 Unorm output. It does not require an external sRGB-compatible view. [P23] |
-| Captured-frame image rendering | Missing by design | `Source::Frame` has no native image storage and rejects placements. Use a session/view or supply a separate host image contract. [P2, P5] |
+| Detached image rendering | Implemented with explicit capture | `Source::Frame` has no pixel storage and rejects image placements. Use `RenderableFrame::capture` with a session or view to retain their image resources under explicit limits. [P2, P5] |
 | File/shared-memory image access | Shared security policy | Switching renderers must not enable native external image access. Views do not acquire new file/shared-memory images. [P14] |
 
 ## Shader and configuration inventory
