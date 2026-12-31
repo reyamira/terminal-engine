@@ -1,9 +1,9 @@
-# libghostty-vt-sys local derivative
+# terminal-engine-vt-sys: Ghostty VT bindings
 
 This package preserves Uzaaft's raw Ghostty VT bindings under MIT OR Apache-2.0.
 Package `terminal-engine-vt-sys` uses a separate registry identity from upstream.
 See `UPSTREAM` and `LICENSE` for attribution.
-Use the matching `terminal-engine-vt` package for the safe public API.
+Use `terminal-engine-vt` at the same engine version for the safe public API.
 
 The default build retains upstream static VT linking without GPU dependencies.
 The optional `offscreen` feature builds the pinned VT and renderer in one Zig module.
@@ -11,7 +11,7 @@ All adapter sources and source acquisition code live under this package's `nativ
 The renderer supports matching Linux x86_64 GNU host/target, pinned Zig 0.17.1, EGL and desktop OpenGL 4.3+.
 It needs system Fontconfig, FreeType, HarfBuzz, GBM, EGL/GL development files and their runtime libraries.
 Cold builds fetch pinned upstream sources and native dependencies unless local inputs supply them.
-This source package is not an offline binary bundle.
+The crates.io package contains sources, not native binaries.
 
 The safe package's README describes scheduling, leases, external EGL lifetimes, shared device loss, and deployment.
 The `native/` adapter symbols are private implementation details, not a stable standalone C renderer ABI.

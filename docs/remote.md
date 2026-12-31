@@ -8,7 +8,7 @@ Choose native remote sessions for authenticated replicas, writer leases, and rec
 
 | Need | Start path |
 | --- | --- |
-| Existing SSH, Docker, or Podman setup | [Process adapters](#remote-and-container-terminals) |
+| Existing SSH, Docker, or Podman setup | [Process adapters](#process-adapters) |
 | One authenticated host and client | [Native remote sessions](#native-remote-sessions) |
 | Shared routing, approved applications, or enrollment | [Device service](device.md) |
 | Shells independent of an application and device restart | [Supervisor](supervisor.md) |
@@ -17,7 +17,7 @@ Choose native remote sessions for authenticated replicas, writer leases, and rec
 The engine does not connect to external peers until you configure and start that connection.
 Pair only authorized machines. A writer can run commands as the host user.
 
-## Remote and container terminals
+## Process adapters
 
 With `pty`, use `remote::Ssh` for OpenSSH or `remote::Container` for Docker
 and Podman. Use `spawn` for an interactive session or pass the adapter's
@@ -45,8 +45,8 @@ while the host stays alive. Stopping a standalone host ends its PTYs.
 An embedded application retains its own sessions. A saved checkpoint
 restores terminal state for replay, not a running process.
 
-This checkout negotiates a common protocol version and capabilities with
-new peers. It also accepts `terminal-engine/remote/2` peers with a limited
+Native remote sessions negotiate a common protocol version and capabilities with
+new peers. They also accept `terminal-engine/remote/2` peers with a limited
 feature set. This does not extend to 0.1.3 endpoints or make arbitrary native
 checkpoints portable. The local broker and applications must agree on
 `terminal-engine/control/2`. New readers accept version 1 parser continuations.
@@ -124,13 +124,13 @@ If neither estimate is available, it compresses the payload and sends the smalle
 Both compressed and uncompressed images use the same negotiated protocol.
 If an update exceeds the image transfer budget, the host uses a checkpoint instead of incomplete deltas.
 
-The registry pins below use published version `2.3.0`.
+The registry pins below use published version `2.4.0`.
 For unreleased features, use matching path dependencies from this checkout.
 
 ```toml
 [dependencies]
-terminal-engine = "=2.3.0"
-terminal-engine-remote = "=2.3.0"
+terminal-engine = "=2.4.0"
+terminal-engine-remote = "=2.4.0"
 ```
 
 Direct PTY connections need no optional remote features.
@@ -170,14 +170,14 @@ restores a native checkpoint and requires compatible native builds.
 
 Build the host and client from the same checkout. Generate a separate key
 locally on each device. The command prints only its public ID.
+These commands use Cargo's default output directory. If you set `CARGO_TARGET_DIR`, use that directory instead.
 
 ```sh
-cargo build --release -p terminal-engine-remote -p terminal-engine-operations --features terminal-engine-operations/remote
-terminal-engine-remote keygen device.key
+cargo build --release --locked -p terminal-engine-remote -p terminal-engine-operations --features terminal-engine-operations/remote
+target/release/terminal-engine-remote keygen device.key
 ```
 
-Use the built binaries from Cargo's release directory. On the host, replace
-`CLIENT_PUBLIC_ID` with the client's ID in `host.json`:
+On the host, replace `CLIENT_PUBLIC_ID` with the client's ID in `host.json`:
 
 ```json
 {
@@ -188,19 +188,20 @@ Use the built binaries from Cargo's release directory. On the host, replace
 }
 ```
 
-Run `terminal-engine-remote serve host.json > endpoint.json` on the host.
+Run `target/release/terminal-engine-remote serve host.json > endpoint.json` on the host.
 Copy only `endpoint.json` to the client. Verify its host ID. Keep each private
 key on its own machine. The direct addresses in the file must be reachable.
 
 ```sh
-terminal-engine-operations remote --key-file device.key --endpoint-file endpoint.json list
-terminal-engine-operations --allow claim --allow send remote --key-file device.key --endpoint-file endpoint.json --attach UUID --claim repl
+target/release/terminal-engine-operations remote --key-file device.key --endpoint-file endpoint.json list
+target/release/terminal-engine-operations --allow claim --allow send remote --key-file device.key --endpoint-file endpoint.json --attach UUID --claim repl
 ```
 
 Replace `UUID` with the listed session ID. Use `remote ... batch` for JSON
 lines or `remote ... mcp` for MCP. The client grants do not override host
 policy. The Rust API also supports live revocation with `Server::set_access`.
-To generate the native Python client, run `bash crates/bindings/generate-bindings.sh --remote python`.
+For Python, use the [native SDK](python.md). To generate it from a source checkout, run
+`bash crates/bindings/generate-bindings.sh --remote python`.
 
 Direct mode disables relays and public endpoint lookup. For a self-hosted
 [Iroh relay](https://docs.iroh.computer/concepts/relays), set `"relays":
@@ -210,7 +211,7 @@ additional routes from peers. Enforce strict relay destinations with network
 egress controls. Refresh direct address files after address changes when no
 configured route remains usable.
 
-In this checkout, relay-enabled endpoints use a 2-second keepalive interval
+Relay-enabled endpoints use a 2-second keepalive interval
 and a 6-second idle timeout for direct paths. This costs extra idle traffic
 but gives QUIC time to switch to a working relay within the 10-second request
 deadline. Switching paths preserves the connection and writer grant. It does

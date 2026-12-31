@@ -12,13 +12,13 @@ Packaging, CI and releases support Linux x86_64 GNU only.
   [Go](client-interfaces.md#go-sdk) SDKs, the [browser host](client-interfaces.md#browser-host-archive),
   the npm `.tgz` and `SHA256SUMS`.
 
-All binaries come from one Ubuntu 24.04 container and need glibc 2.39 or newer.
+One Ubuntu 24.04 container builds the release files. The native binaries need glibc 2.39 or newer.
 Rust code uses the normal release optimization. Ghostty uses `ReleaseFast`.
 The packages include their license notices and required source notices.
 
 ## Release a version
 
-On GitHub, open Actions, select **Release**, then **Run workflow** on `main`. Enter a version such as `2.1.0`.
+On GitHub, open Actions, select **Release**, then **Run workflow** on `main`.
 Use a stable `X.Y.Z` version that is newer than the newest `v*` tag and npm `latest`.
 
 Choose **Local** (default) or **GitHub-hosted** for `build` and `verify`. Preparation and publishing always use GitHub-hosted runners.
@@ -29,8 +29,9 @@ To switch, cancel the waiting run and start a new run with the same version and 
 
 1. `prepare` sets the version in the manifests, lock files and documentation, in one commit on top of `main`.
    It pushes this commit as branch `release/vVERSION`.
-   `main` does not change: it keeps the old version number and install examples. The tags carry the released version.
-2. `build` builds the six packages and `SHA256SUMS` in the container. No package is published yet.
+   It does not change `main`. The release tag carries the released version.
+2. `build` builds the six packages and `SHA256SUMS` in the container. This job publishes nothing.
+   If the GitHub release already exists and is public, this job downloads and checks its files instead.
 3. `verify` runs alongside `build`. It compiles the seven packaged crates without any publishing credential.
 4. `crates` publishes the missing crates to crates.io. It compiles nothing.
 5. `github` uploads the files to a draft, compares their names and digests, then publishes the release.
@@ -41,8 +42,10 @@ Every publishing job first checks the live state of crates.io, npm and GitHub wi
 It stops if someone other than `arimxyer` started or re-ran it, if a crate of this version is yanked,
 or if a public crate comes from another commit.
 
-After a release, update the version in the install examples and links of `README.md`, `docs/embedding.md` and
-`docs/remote.md` on `main`, with a pull request. The published copies already have it.
+After a release, update the install examples and links on `main` with a pull request.
+Check `README.md`, `docs/embedding.md`, `docs/remote.md`, `website/content/quickstart.md` and the registry example in `crates/native/libghostty-vt/README.md`.
+Keep the VT path dependency aligned with its checkout manifest.
+The release commit already has these updates.
 
 You can delete the branch `release/vVERSION` after the release is complete. If it is deleted earlier, run
 **Re-run all jobs**: the public crates name their commit, and the workflow makes the branch again.
@@ -118,9 +121,10 @@ cargo test --locked --workspace
 The job skips both commands only when all changes are under `docs/` or `website/`.
 Every change to the root `README.md` runs both commands because rustdoc tests its examples.
 
-The merge and the release run no tests. Release only from a green `main`.
+A push to `main` can compile test targets to fill the CI cache, but it does not run the tests.
+The release workflow compiles packaged crates but does not run the test suite. Release only from a green `main`.
 
-Nothing else is checked. There is no API or ABI comparison, no replay of earlier clients, no privacy scan
-and no license review; packages only collect the notices of what they contain. There is no GPU, browser or other platform run.
+CI and releases do not compare APIs or ABIs, replay calls from earlier clients, scan for private data, or review licenses.
+Packages collect their license notices. CI and releases do not run GPU, browser, or other platform tests.
 Releases have no custom signature or attestation. `SHA256SUMS` detects changed bytes, not their origin.
 For other checks that you need, see [development](development.md) and [performance](performance.md).

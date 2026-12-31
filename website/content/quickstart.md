@@ -6,7 +6,7 @@ This example starts no process and needs no window, GPU, or renderer.
 ## Requirements
 
 <Callout title="Rust and Zig are required">
-Use Linux or macOS with Rust 1.96 or newer and Zig 0.17.1 installed. macOS is not tested or packaged.
+Use Linux or macOS with Rust 1.96 or newer, Zig 0.17.1, `curl`, and `tar` installed. macOS is not tested or packaged.
 The `session` feature builds Ghostty, so this replay example also needs Zig.
 See [development](/docs/development) for build requirements.
 </Callout>
@@ -26,7 +26,7 @@ cd first-terminal
 Add this dependency under `[dependencies]` in `Cargo.toml`:
 
 ```toml
-terminal-engine = { version = "=2.0.1", default-features = false, features = ["session"] }
+terminal-engine = { version = "=2.4.0", default-features = false, features = ["session"] }
 ```
 
 The `session` feature provides replay sessions and views.

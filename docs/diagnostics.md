@@ -15,8 +15,9 @@ Do not parse error messages or treat silence as application readiness.
 | Native remote connection | `Client::diagnostics().await` | Connection lifecycle, generation, negotiated support, routes, and command evidence |
 | Typed remote telemetry | `Client::telemetry()` and `telemetry::RemoteTelemetry` | Identifier-free local command evidence, connection transitions, and path health |
 | Fixed remote target | `TargetClient::diagnostics()` | Local lease evidence, synchronization, exit, drain, and the last uncertain input ID |
-| Python session | `diagnostics_json()` | Content-free session state |
-| Renderer | `fallback_diagnostic()` and `fallback_reason()` | Backend selection and fallback cause |
+| Python or Node.js session | `Session.diagnostics_json()` | Content-free session state |
+| Rust renderer | `fallback_diagnostic()` and `fallback_reason()` | Backend selection and fallback cause |
+| Browser WebGPU | `WebGpuUnavailableError.code`, `FontLoadError`, and `onDeviceLost` | Initial availability, font loading, and device loss |
 | Durable capture | Journal handle or `archive.status()` | Capture failure or queue exhaustion, not terminal failure |
 | Device owner panel | `diagnostics` | Local service counters |
 
@@ -100,6 +101,14 @@ Keep one `observability::FramePacing` per surface. Call `record` with the render
 `metrics()` counts skipped frames and work time. `intervals()` tracks time between successful frames.
 Call `pause()` when the surface becomes hidden. Use compositor feedback to measure display cadence;
 submission timestamps measure application throughput instead.
+
+## Diagnose browser WebGPU
+
+`unsupported` means the browser or page has no WebGPU API. Check the browser and use a secure context.
+`no-adapter` means the browser found no compatible adapter. `no-device` means it could not supply the requested device.
+For `FontLoadError`, check the font URL and file format. Additional font failures reach `onError`.
+After device loss, wait for recovery. If recovery fails, use `surface.recover()` or remount with the text surface.
+See [Draw with WebGPU](client-interfaces.md#draw-with-webgpu) for the fallback sequence and device ownership.
 
 ## Share diagnostics without content
 

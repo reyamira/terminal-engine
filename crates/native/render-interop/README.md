@@ -37,7 +37,8 @@ cargo test --release --locked -p terminal-engine-render-interop \
   native::tests::vulkan_nonblocking_retirement -- --ignored --exact
 ```
 
-The probes require the configured Ghostty source archive and Zig dependencies. The library-only build does not require them.
+The terminal rendering examples use Ghostty and Zig. Only the native EGL probe needs the offscreen system libraries.
+The library-only build and focused retirement test do not need Ghostty or Zig.
 
 The examples accept `render-node columns rows iterations`. Use positive dimensions.
 The single-process Vulkan example uses three slots and needs at least four frames.
@@ -49,8 +50,7 @@ Six frames exercise two full batches.
 
 Enable `vulkan-interop` for the transport. Add `render-gpu` on the terminal
 producer if you need glyphon rendering. Use `terminal_engine::dmabuf::wgpu`
-for matching WGPU types. The transport is also available as the workspace
-crate `render-interop`.
+for matching WGPU types. For direct use, depend on `terminal-engine-render-interop` and import `render_interop`.
 
 ### Device and storage
 
@@ -200,7 +200,7 @@ Unsupported configurations fail. There is no CPU rendering or implicit-sync fall
 
 A compositor must negotiate its accepted formats and modifiers. This path does not establish scanout support or cross-GPU support.
 
-The repository uses its local patched glyphon dependency. The production shader fix avoids the prior Naga/SPIR-V validation error without disabling validation.
+The terminal's `render-gpu` feature uses the `terminal-engine-glyphon` package with a shader fix for Naga/SPIR-V validation.
 
 ## Hardware result
 

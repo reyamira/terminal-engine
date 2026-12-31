@@ -6,15 +6,15 @@ The full SDK profile includes local sessions, observers, documents, remote clien
 Node.js 18 or later is required. The bridge uses Node-API 8.
 Native waits and shutdown joins run outside the JavaScript event loop.
 
-This guide describes version 2.0.0, which replaces the 1.7.0 Node packages.
-Published 1.7.0 archives retain their original APIs and package names.
-For those archives, use the documentation from the matching release source.
-For a 1.7.0 application, start with [migration guidance](#migrate-existing-node-applications).
+This guide covers the current native package. The unified C-backed package first replaced the two earlier Node packages in 2.0.0.
+Published 1.7.0 archives retain their original APIs and package names. Use the documentation from that release for those archives.
+To upgrade an application from 1.7.0, see [migration guidance](#migrate-existing-node-applications).
 
 ## Build and install
 
-Each release has one self-contained Linux x86_64 glibc tarball:
-`terminal-engine-node-VERSION-x86_64-unknown-linux-gnu.tgz`.
+Get `terminal-engine-node-VERSION-x86_64-unknown-linux-gnu.tgz` and `SHA256SUMS` from the [same release](https://github.com/reyamira/terminal-engine/releases/latest).
+This native package is a GitHub release asset, not the browser SDK on npm.
+Verify the archive with `sha256sum --check --ignore-missing SHA256SUMS`.
 The installed application needs no Rust, Zig, C++ compiler or source checkout.
 The package includes the bridge, C library, schema, build metadata and redistribution notices.
 Keep the packaged native files together.
@@ -29,8 +29,8 @@ Set `archive` to the absolute path of the downloaded tarball. From the applicati
 npm install --offline --ignore-scripts --omit=optional "$archive"
 ```
 
-For a source build, configure the [native build inputs](development.md#build-and-examples).
-The build needs Rust, Zig, Python, Node headers, a C++17 compiler, npm and cached build dependencies.
+To build the C SDK, configure the [native build inputs](development.md#build-and-examples).
+To package an extracted SDK, use Python 3.11 or later, Node headers, a C++17 compiler, Node.js and npm.
 Run these commands from the checkout:
 
 ```sh
@@ -47,12 +47,12 @@ npm install --offline --ignore-scripts --omit=optional --no-audit --no-fund "$js
 ./node_modules/.bin/terminal-engine-node run /usr/bin/printf 'hello\n'
 ```
 
-`package.sh` requires an SDK prefix and an empty output directory outside the checkout.
+Pass an extracted C SDK and an output directory to `package.sh`.
+If the build cannot find Node headers, set `NODE_INCLUDE_DIR` to the directory that contains `node_api.h`.
 It prints the archive path.
 npm uses its cache first. Set `npm_config_cache` to select a cache.
 These commands build local packages. They do not publish packages.
 Without `--bundle`, the script also installs the archive and checks it.
-
 
 The packaged `local` example exchanges input with a real shell.
 The `run` command executes a literal program with separate arguments.
@@ -258,8 +258,8 @@ The package targets Linux x86_64 with glibc 2.39 or newer. Other platforms are n
 Each tarball includes `BUILD.json` and notices.
 Inspect both the bridge and C library's linked dependencies and runtime requirements.
 No package implies Windows, browser, mobile, Electron-specific packaging or GPU-rendering support.
+For a browser terminal, use [`@reyamira/terminal-engine`](client-interfaces.md#embed-the-browser-client) instead.
 Node 18 support needs installed-consumer execution on Node 18; Node-API version alone is not that evidence.
-
 
 ## Migrate existing Node applications
 
@@ -275,7 +275,7 @@ The name stays the same for direct-addon users, but its source API changes.
 This is not a library-only upgrade. Update application code and its package lock together.
 No old runtime aliases or camel-case facade remain.
 
-Download the Linux x86_64 glibc archive from the release files, or [build the package](#build-and-install).
+Download the Linux x86_64 glibc archive from the [release files](https://github.com/reyamira/terminal-engine/releases/latest), or [build the package](#build-and-install).
 Set the dependency to that archive and keep the lock file with it.
 Remove a direct dependency on `@terminal-engine/native` or an old native package from the application.
 Do not copy a 1.7.0 `.node` file into the new package.
@@ -439,7 +439,8 @@ The output event count can vary. Do not use that count as a success condition.
 For ESM, replace the `require` line with `import * as te from '@terminal-engine/node'` and use `.mjs`.
 For TypeScript, use the same import and type the helper parameter as `te.WaitOperation`.
 
-Run the packaged-consumer check before deployment, and test on the application's actual Node version and native target.
+Before deployment, run `bash crates/bindings/run-language-proof.sh node "$sdk"` with an extracted C SDK.
+Test the installed archive on the application's actual Node version and native target.
 Exercise cancellation, overflow handling and application-specific permissions as well as a successful shell exchange.
 The [cancellation example](#ownership-waits-and-cancellation) shows the new `AbortSignal` contract.
 An application that never requests raw output should pass `null` instead of creating an `EventCollector`.

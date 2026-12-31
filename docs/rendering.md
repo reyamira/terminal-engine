@@ -209,8 +209,13 @@ Then prepare its shader chain again as described below.
 
 Use `set_host_layers(below, above)` to composite application textures under and over
 the terminal, before postprocessing. The textures must match the output size and use
-`Rgba8Unorm` with an `Rgba8UnormSrgb` view. The renderer retains them. Call
-`host_layers_changed()` after drawing into them again, and replace them after a resize.
+`Rgba8Unorm` with an `Rgba8UnormSrgb` view and `TEXTURE_BINDING` usage. Draw through the sRGB view on the same device.
+Submit host draws before the renderer's next submission, on the same queue. Call `host_layers_changed()` after each layer update.
+Replace the textures after a resize.
+
+Enable `set_glyph_coverage(true)` for a retained `R8Unorm` mask of terminal glyph alpha.
+Read it with `glyph_coverage()` after a complete grid update. Backgrounds, decorations, images, and host layers are excluded.
+Submit commands that sample the mask before disabling it. Disabling it destroys the texture.
 
 `set_postprocess_shaders` waits while it borrows the renderer. To continue drawing,
 await `prepare_postprocess_shaders(&shaders)?` separately, then call `install_postprocess`.
@@ -404,7 +409,7 @@ redraw the entire target. Pass an empty shader slice to disable them.
 
 ## Shader compatibility
 
-The engine uses `terminal-engine-glyphon` 2.0.2, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
+The engine uses `terminal-engine-glyphon` at the same version as `terminal-engine`, based on glyphon 0.12 sources in `crates/vendor/glyphon`.
 The vertex shader constructs its output directly to avoid invalid SPIR-V layout
 decorations on Vulkan 1.3. See [wgpu #7696](https://github.com/gfx-rs/wgpu/issues/7696).
 

@@ -39,7 +39,7 @@ login profiles, but Bash does not set `login_shell` or run its logout file.
 Use Bash 4.4 or later with `promptvars` enabled for completion events.
 If the Bash profile already installs systemd's OSC 3008 prompt and command
 hooks, the engine uses them instead of reporting duplicate contexts.
-To check all three shells, run `cargo test --features pty --test shell_integration -- --ignored`.
+With Bash 4.4+, Zsh and Fish on `PATH`, run `cargo test --features pty --test shell_integration -- --ignored`.
 Set `shell_integration` to `false` for unmodified login-shell startup.
 Use `ShellIntegration::for_executable` to discover the bundled hook selection without launching a child. This does not verify its version. `sh` and other unmatched executables receive no bundled hook.
 The hooks use OSC 3008 to delimit shell and command contexts. Bash and Zsh
@@ -144,8 +144,8 @@ Disable default features to embed the contracts and host execution alone.
 Select `standalone` for an asynchronous `Client` with its own owner.
 Select `cli`, `mcp`, `typescript` or `persistent` for individual adapters.
 The executable requires `cli`. Its subcommands depend on the selected features.
-`shared-io` enables the engine's sharded transport. The default enables all adapters
-and `shared-io`. If the host already owns a `Scheduler`,
+The default enables those four adapters and `shared-io` for the sharded PTY transport.
+Enable `remote` separately for native remote operations. If the host already owns a `Scheduler`,
 use `TerminalOperations` with that scheduler. Service sessions, dispatch requests,
 and pass the same update batch to pending operations. Drop finished operations
 to release their slots. The default limit is 128 pending operations.

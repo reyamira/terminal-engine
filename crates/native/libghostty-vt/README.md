@@ -1,6 +1,6 @@
 # Reusable Ghostty VT and optional GPU rendering
 
-This is `terminal-engine-vt` 2.0.2, derived from Uzaaft's `libghostty-vt` 0.2.1 safe Rust bindings.
+The `terminal-engine-vt` package derives from Uzaaft's `libghostty-vt` 0.2.1 safe Rust bindings.
 It retains the upstream API and MIT OR Apache-2.0 license.
 See `UPSTREAM` for the exact Rust revision and local changes.
 Ghostty native code is pinned to `58deb5fb92503433c9da25047f9e7932b0ef1a2c` (VT 1.1.0).
@@ -18,6 +18,13 @@ For a repository checkout, depend directly on the safe package:
 ```toml
 [dependencies]
 libghostty-vt = { package = "terminal-engine-vt", path = "/path/to/crates/native/libghostty-vt", version = "=2.0.2", default-features = false, features = ["kitty-graphics", "png"] }
+```
+
+For a registry build, use the matching published engine version instead of the checkout path:
+
+```toml
+[dependencies]
+libghostty-vt = { package = "terminal-engine-vt", version = "=2.4.0", default-features = false, features = ["kitty-graphics", "png"] }
 ```
 
 Add `offscreen` to enable GPU rendering. No consumer root `[patch]` is required.
@@ -58,8 +65,8 @@ Set only one of `GHOSTTY_SOURCE_ARCHIVE` and `GHOSTTY_SOURCE_DIR`.
 Archive extraction needs `tar`; verification uses the portable Rust `sha2` crate.
 `GHOSTTY_ZIG_SYSTEM_DIR` selects a pre-populated Zig package cache through `--system`.
 The archive does not include Zig's dependency packages.
-For VT-only builds, `pkg-config` accepts system VT versions from 1.1.0 up to, but not including, 2.0.0.
-If none matches, Cargo builds from source. `link-dynamic` selects the shared library.
+For VT-only builds, enable the `pkg-config` feature to look for a system VT library from 1.1.0 up to, but not including, 2.0.0.
+If none matches, Cargo builds from source. `link-dynamic` selects shared instead of static linking.
 
 The optional `osc-context` feature forwards OSC 3008 through `Terminal::on_unknown_sequence` when `Terminal::set_unknown_max_bytes` enables capture.
 Ignore truncated reports. Standalone OSC parsing is unchanged.
@@ -161,7 +168,7 @@ The optional build verifies the pinned archive hash before applying adapters.
 With `GHOSTTY_SOURCE_DIR`, it archives the immutable pinned Git commit, not modified checkout files.
 It ignores system VT discovery and rejects `link-dynamic` because a separate native VT would break compatibility.
 Cargo locates the shared library for `cargo run`; deployed applications must stage that exact library and provide scoped loader lookup.
-The executable alone is not a portable distribution. This repository supplies no binary packaging tool.
+The executable alone is not portable. The published C SDK and browser host archives do not include the EGL renderer.
 Native dependencies include glslang, SPIRV-Cross, Dear ImGui, Oniguruma, libxev, z2d, Unicode data, and system font libraries.
 Their pinned manifests and licenses remain in the downloaded source/cache; the sys package also includes relevant notices.
 Binary distributors must preserve all applicable licenses and source obligations, including MPL-2.0 for z2d.
